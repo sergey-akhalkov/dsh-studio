@@ -9,7 +9,12 @@ import {
 import { openOwnerPage } from './browser.js'
 import { captureFocusRestorer } from './focus.js'
 import type { Translate } from './locale.js'
-import { joinPresentation, LanJoinClient } from './onboarding.js'
+import {
+  joinPresentation,
+  joinProgressVisible,
+  joinRetryMode,
+  LanJoinClient,
+} from './onboarding.js'
 import { type NodeRole, roleChangeKinds, roleLabel, roleOfNode } from './roles.js'
 import {
   type HostRuntime,
@@ -186,6 +191,12 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
     setNotice(t('Join request canceled.'))
   }
 
+  const retryLanPoll = async (): Promise<void> => {
+    await joinClient.poll()
+    await props.host.refresh()
+    setNotice(t('Retrying join provisioning…'))
+  }
+
   const approveLanJoin = async (pending: {
     readonly invitationId: string
     readonly joinerNodeId: string
@@ -303,6 +314,106 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
       {configured && join?.stage === 'joined' ? (
         <div className="ra-settings-notice ok" role="status">
           {t('This PC joined the cluster.')}
+        </div>
+      ) : null}
+      {joinProgressVisible(join) ? (
+        <div
+          className={`ra-settings-notice${joinView.state === 'denied' || joinView.state === 'expired' || joinView.state === 'error' ? ' error' : ''}`}
+          role={
+            joinView.state === 'denied' ||
+            joinView.state === 'expired' ||
+            joinView.state === 'error'
+              ? 'alert'
+              : 'status'
+          }
+          aria-live="polite"
+        >
+          {join.target === undefined ? null : (
+            <p>{t('Joining PC {pc}', { pc: join.target.label })}</p>
+          )}
+          {joinView.state === 'confirm-code' && join.code !== undefined ? (
+            <>
+              <p>
+                {t('Matching code on this PC:')} <code>{join.code}</code>
+              </p>
+              <p>{t('Compare this code with the trusted PC, then confirm it on both PCs.')}</p>
+              <button
+                type="button"
+                className="ra-btn ra-primary"
+                disabled={busy}
+                onClick={() => void run(confirmLanJoin)}
+              >
+                {t('Confirm this code')}
+              </button>
+            </>
+          ) : null}
+          {joinView.state === 'waiting-approval' ? (
+            <p>{t('Waiting for approval on the trusted PC…')}</p>
+          ) : null}
+          {joinView.state === 'syncing' ? (
+            <p>{t('Cluster parameters received. Syncing membership and owner trust…')}</p>
+          ) : null}
+          {joinView.state === 'denied' ? (
+            <>
+              <p>
+                {join.error?.code === 'node-revoked'
+                  ? t('This PC was revoked from the cluster.')
+                  : t('The trusted PC denied this join request.')}
+              </p>
+              {joinRetryMode(join) === 'new-request' ? (
+                <button
+                  type="button"
+                  className="ra-btn"
+                  disabled={busy}
+                  onClick={() => void run(retryLanJoin)}
+                >
+                  {t('Find clusters and retry')}
+                </button>
+              ) : null}
+            </>
+          ) : null}
+          {joinView.state === 'expired' && joinRetryMode(join) === 'new-request' ? (
+            <>
+              <p>{t('The join request expired. Start a new request.')}</p>
+              <button
+                type="button"
+                className="ra-btn"
+                disabled={busy}
+                onClick={() => void run(retryLanJoin)}
+              >
+                {t('Find clusters and retry')}
+              </button>
+            </>
+          ) : null}
+          {joinView.state === 'error' ? (
+            <>
+              <p>
+                {t('Join failed: {message}', {
+                  message: join.error?.message ?? t('unknown error'),
+                })}
+              </p>
+              <button
+                type="button"
+                className="ra-btn"
+                disabled={busy}
+                onClick={() =>
+                  void run(joinRetryMode(join) === 'new-request' ? retryLanJoin : retryLanPoll)
+                }
+              >
+                {t('Retry join')}
+              </button>
+            </>
+          ) : null}
+          {joinView.state === 'confirm-code' || joinView.state === 'waiting-approval' ? (
+            <button
+              type="button"
+              className="ra-btn"
+              disabled={busy}
+              onClick={() => void run(cancelLanJoin)}
+            >
+              {t('Cancel')}
+            </button>
+          ) : null}
         </div>
       ) : null}
       {busy ? (
@@ -444,103 +555,6 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
               </div>
             ))
           )}
-          {join !== undefined &&
-          join.stage !== 'idle' &&
-          join.stage !== 'scanning' &&
-          join.stage !== 'joined' ? (
-            <div
-              className={`ra-settings-notice${joinView.state === 'denied' || joinView.state === 'expired' || joinView.state === 'error' ? ' error' : ''}`}
-              role={
-                joinView.state === 'denied' ||
-                joinView.state === 'expired' ||
-                joinView.state === 'error'
-                  ? 'alert'
-                  : 'status'
-              }
-              aria-live="polite"
-            >
-              {join.target === undefined ? null : (
-                <p>{t('Joining PC {pc}', { pc: join.target.label })}</p>
-              )}
-              {joinView.state === 'confirm-code' && join.code !== undefined ? (
-                <>
-                  <p>
-                    {t('Matching code on this PC:')} <code>{join.code}</code>
-                  </p>
-                  <p>{t('Compare this code with the trusted PC, then confirm it on both PCs.')}</p>
-                  <button
-                    type="button"
-                    className="ra-btn ra-primary"
-                    disabled={busy}
-                    onClick={() => void run(confirmLanJoin)}
-                  >
-                    {t('Confirm this code')}
-                  </button>
-                </>
-              ) : null}
-              {joinView.state === 'waiting-approval' ? (
-                <p>{t('Waiting for approval on the trusted PC…')}</p>
-              ) : null}
-              {joinView.state === 'syncing' ? (
-                <p>{t('Cluster parameters received. Syncing membership and owner trust…')}</p>
-              ) : null}
-              {joinView.state === 'denied' ? (
-                <>
-                  <p>{t('The trusted PC denied this join request.')}</p>
-                  <button
-                    type="button"
-                    className="ra-btn"
-                    disabled={busy}
-                    onClick={() => void run(retryLanJoin)}
-                  >
-                    {t('Find clusters and retry')}
-                  </button>
-                </>
-              ) : null}
-              {joinView.state === 'expired' ? (
-                <>
-                  <p>{t('The join request expired. Start a new request.')}</p>
-                  <button
-                    type="button"
-                    className="ra-btn"
-                    disabled={busy}
-                    onClick={() => void run(retryLanJoin)}
-                  >
-                    {t('Find clusters and retry')}
-                  </button>
-                </>
-              ) : null}
-              {joinView.state === 'error' ? (
-                <>
-                  <p>
-                    {t('Join failed: {message}', {
-                      message: join.error?.message ?? t('unknown error'),
-                    })}
-                  </p>
-                  <button
-                    type="button"
-                    className="ra-btn"
-                    disabled={busy}
-                    onClick={() => void run(retryLanJoin)}
-                  >
-                    {t('Find clusters and retry')}
-                  </button>
-                </>
-              ) : null}
-              {joinView.state === 'confirm-code' ||
-              joinView.state === 'waiting-approval' ||
-              joinView.state === 'syncing' ? (
-                <button
-                  type="button"
-                  className="ra-btn"
-                  disabled={busy}
-                  onClick={() => void run(cancelLanJoin)}
-                >
-                  {t('Cancel')}
-                </button>
-              ) : null}
-            </div>
-          ) : null}
         </>
       ) : null}
       {admin?.configured === true ? (

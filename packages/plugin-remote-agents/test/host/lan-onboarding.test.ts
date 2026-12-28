@@ -1,6 +1,7 @@
 import { generateKeyPairSync, sign, verify } from 'node:crypto'
 import { createSocket } from 'node:dgram'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -17,6 +18,7 @@ import {
   ClusterError,
   LOCAL_OWNER_UI,
   membershipProofBinding,
+  nodeRevokeProofBinding,
   type RemoteAgentsCluster,
 } from '../../src/host/cluster.js'
 import {
@@ -486,9 +488,12 @@ describe('console-free LAN onboarding over real loopback', () => {
         endpoint: RaftPeerEndpoint,
         proof?: OwnerProof,
       ) => Promise<unknown>
+      membershipOperationState: (nodeId: string, proofId: string) => string
     }
     const originalAddWorker = cluster.addNodeWorker.bind(cluster)
+    const originalOperationState = cluster.membershipOperationState.bind(trusted.cluster)
     let dropped = false
+    let operationPending = true
     cluster.addNodeWorker = async () => {
       if (!dropped) {
         dropped = true
@@ -496,6 +501,8 @@ describe('console-free LAN onboarding over real loopback', () => {
       }
       return await originalAddWorker(LOCAL_OWNER_UI, 'pc-b', target.endpoint, proof)
     }
+    cluster.membershipOperationState = (nodeId, proofId) =>
+      operationPending ? 'pending' : originalOperationState(nodeId, proofId)
 
     await expect(
       trusted.onboarding.approveJoin(requested.invitationId, requested.code, proof),
@@ -512,8 +519,15 @@ describe('console-free LAN onboarding over real loopback', () => {
     await expect(fresh.onboarding.requestJoin('pc-a')).rejects.toMatchObject({
       code: 'admission-unresolved',
     })
+    await expect(fresh.onboarding.pollJoin()).resolves.toMatchObject({
+      stage: 'awaiting-approval',
+    })
+    expect(trusted.onboarding.admissionViews()).toMatchObject([
+      { invitationId: requested.invitationId, state: 'unresolved' },
+    ])
 
     await waitUntil(() => trusted.cluster.status().activeLeader)
+    operationPending = false
     await cluster.addNodeWorker(LOCAL_OWNER_UI, 'pc-b', target.endpoint, proof)
     await waitUntil(() => trusted.cluster.status().workers.includes('pc-b'))
     await trusted.onboarding.reconcileAdmissions()
@@ -560,15 +574,20 @@ describe('console-free LAN onboarding over real loopback', () => {
         endpoint: RaftPeerEndpoint,
         proof?: OwnerProof,
       ) => Promise<unknown>
+      membershipOperationState: (nodeId: string, proofId: string) => string
     }
     const originalAddWorker = cluster.addNodeWorker.bind(cluster)
+    const originalOperationState = cluster.membershipOperationState.bind(trusted.cluster)
     let unavailable = true
+    let operationPending = true
     cluster.addNodeWorker = async () => {
       if (unavailable) {
         throw new ClusterError('leader-unavailable', 'cluster has no active quorum')
       }
       return await originalAddWorker(LOCAL_OWNER_UI, 'pc-b', target.endpoint, proof)
     }
+    cluster.membershipOperationState = (nodeId, proofId) =>
+      operationPending ? 'pending' : originalOperationState(nodeId, proofId)
     await expect(
       trusted.onboarding.approveJoin(requested.invitationId, requested.code, proof),
     ).rejects.toMatchObject({ code: 'admission-unresolved' })
@@ -584,6 +603,7 @@ describe('console-free LAN onboarding over real loopback', () => {
     })
 
     unavailable = false
+    operationPending = false
     await cluster.addNodeWorker(LOCAL_OWNER_UI, 'pc-b', target.endpoint, proof)
     await waitUntil(() => trusted.cluster.status().workers.includes('pc-b'))
     await trusted.onboarding.reconcileAdmissions()
@@ -605,6 +625,169 @@ describe('console-free LAN onboarding over real loopback', () => {
     expect(
       trusted.cluster.adminStatus(LOCAL_OWNER_UI).workers.filter((id) => id === 'pc-b'),
     ).toHaveLength(1)
+  })
+
+  it('releases a conclusively uncommitted admission so a fresh request can succeed', async () => {
+    const pair = await createPair()
+    const { trusted, fresh } = pair
+    const requested = await discoverAndRequest(pair)
+    await fresh.onboarding.confirmJoin(requested.code)
+    const target = trusted.onboarding.approvalTarget(requested.invitationId)
+    if (target === undefined) throw new Error('missing approval target')
+    const { proof } = workerProof(
+      trusted.cluster,
+      pair.owner,
+      'pc-b',
+      target.endpoint,
+      'proof-absent',
+      Date.now(),
+    )
+    const cluster = trusted.cluster as unknown as {
+      addNodeWorker: (
+        caller: typeof LOCAL_OWNER_UI,
+        nodeId: string,
+        endpoint: RaftPeerEndpoint,
+        proof?: OwnerProof,
+      ) => Promise<unknown>
+    }
+    const originalAddWorker = cluster.addNodeWorker.bind(cluster)
+    cluster.addNodeWorker = async () => {
+      throw new ClusterError('timeout', 'simulated crash before proposing membership')
+    }
+    await expect(
+      trusted.onboarding.approveJoin(requested.invitationId, requested.code, proof),
+    ).rejects.toMatchObject({ code: 'admission-unresolved' })
+    expect(trusted.onboarding.admissionViews()).toMatchObject([
+      { invitationId: requested.invitationId, state: 'unresolved' },
+    ])
+
+    const retried = await fresh.onboarding.requestJoin('pc-a')
+    expect(retried.stage).toBe('requested')
+    expect(retried.invitationId).not.toBe(requested.invitationId)
+    expect(trusted.cluster.trustedNodes(LOCAL_OWNER_UI)).toEqual([])
+    expect(trusted.cluster.status().workers).not.toContain('pc-b')
+    if (retried.invitationId === undefined || retried.code === undefined) {
+      throw new Error('fresh request returned no code')
+    }
+    await fresh.onboarding.confirmJoin(retried.code)
+    const freshTarget = trusted.onboarding.approvalTarget(retried.invitationId)
+    if (freshTarget === undefined) throw new Error('missing fresh approval target')
+    const next = workerProof(
+      trusted.cluster,
+      pair.owner,
+      'pc-b',
+      freshTarget.endpoint,
+      'proof-absent-retry',
+      Date.now(),
+    )
+    cluster.addNodeWorker = originalAddWorker
+    await expect(
+      trusted.onboarding.approveJoin(retried.invitationId, retried.code, next.proof),
+    ).resolves.toMatchObject({ stage: 'joined' })
+    expect(trusted.cluster.status().workers.filter((id) => id === 'pc-b')).toHaveLength(1)
+  })
+
+  it('invalidates approved provisioning when the joining PC is revoked before fetch', async () => {
+    const pair = await createPair()
+    const { trusted, fresh } = pair
+    const requested = await discoverAndRequest(pair)
+    await fresh.onboarding.confirmJoin(requested.code)
+    const target = trusted.onboarding.approvalTarget(requested.invitationId)
+    if (target === undefined) throw new Error('missing approval target')
+    const { proof } = workerProof(
+      trusted.cluster,
+      pair.owner,
+      'pc-b',
+      target.endpoint,
+      'proof-revoked',
+      Date.now(),
+    )
+    await trusted.onboarding.approveJoin(requested.invitationId, requested.code, proof)
+    await waitUntil(() => trusted.cluster.status().workers.includes('pc-b'))
+    const clusterId = trusted.cluster.status().clusterId
+    if (clusterId === undefined) throw new Error('missing cluster id')
+    const revokeProof = makeProof(
+      pair.owner,
+      'owner-1',
+      nodeRevokeProofBinding(clusterId, 'pc-b'),
+      'revoke-joiner',
+      Date.now(),
+    )
+    await trusted.cluster.revokeNode(LOCAL_OWNER_UI, 'pc-b', revokeProof)
+    await waitUntil(
+      () =>
+        trusted.cluster.isNodeRevoked('pc-b') && !trusted.cluster.status().workers.includes('pc-b'),
+    )
+    await trusted.stop()
+    const restarted = createRemoteAgentsHost(pair.trustedOptions)
+    runtimes.push(restarted)
+    await restarted.start()
+    await waitUntil(() => restarted.cluster.status().activeLeader)
+
+    const view = await fresh.onboarding.pollJoin()
+    expect(view.stage).toBe('denied')
+    expect(view.error?.code).toBe('node-revoked')
+    expect(fresh.cluster.status().configured).toBe(false)
+    expect(restarted.onboarding.admissionViews()).toEqual([])
+    expect(restarted.cluster.trustedNodes(LOCAL_OWNER_UI)).toEqual([])
+  })
+
+  it('recovers an approved join session after a provisioning startup failure and restart', async () => {
+    const pair = await createPair()
+    const { trusted, fresh } = pair
+    const requested = await discoverAndRequest(pair)
+    await fresh.onboarding.confirmJoin(requested.code)
+    const target = trusted.onboarding.approvalTarget(requested.invitationId)
+    if (target === undefined) throw new Error('missing approval target')
+    const { proof } = workerProof(
+      trusted.cluster,
+      pair.owner,
+      'pc-b',
+      target.endpoint,
+      'proof-retry-startup',
+      Date.now(),
+    )
+    await trusted.onboarding.approveJoin(requested.invitationId, requested.code, proof)
+    await waitUntil(() => trusted.cluster.status().workers.includes('pc-b'))
+    const saved = JSON.parse(readFileSync(join(pair.freshDir, 'join-session.json'), 'utf8')) as {
+      readonly meshPort: number
+    }
+    const blocker = createServer()
+    await new Promise<void>((resolve, reject) => {
+      blocker.once('error', reject)
+      blocker.listen(saved.meshPort, '0.0.0.0', () => resolve())
+    })
+    try {
+      const failed = await fresh.onboarding.pollJoin()
+      expect(failed.stage).toBe('error')
+      expect(existsSync(join(pair.freshDir, 'join-session.json'))).toBe(true)
+      expect(fresh.cluster.status().configured).toBe(false)
+    } finally {
+      await new Promise<void>((resolve) => blocker.close(() => resolve()))
+    }
+    await fresh.stop()
+    const restarted = await pair.startFresh()
+    let view = await restarted.onboarding.pollJoin()
+    for (let attempt = 0; attempt < 100 && view.stage !== 'joined'; attempt += 1) {
+      if (view.stage === 'syncing') {
+        await waitUntil(
+          () =>
+            restarted.cluster.status().configured &&
+            restarted.cluster.status().ownerConfigured &&
+            restarted.cluster.status().leaderId === 'pc-a',
+          1000,
+        ).catch(() => undefined)
+      }
+      view = await restarted.onboarding.pollJoin()
+    }
+    expect(view.stage).toBe('joined')
+    expect(
+      restarted.cluster.adminStatus(LOCAL_OWNER_UI).owners.map((item) => item.credentialId),
+    ).toEqual(['owner-1'])
+    expect(
+      trusted.cluster.adminStatus(LOCAL_OWNER_UI).workers.filter((id) => id === 'pc-b'),
+    ).toHaveLength(1)
+    expect(trusted.onboarding.admissionViews()).toHaveLength(1)
   })
 
   it('keeps syncing state across joiner restart and reports success only after replicated trust arrives', async () => {

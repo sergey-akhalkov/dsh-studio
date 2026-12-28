@@ -2188,6 +2188,11 @@ export class RemoteAgentsCluster {
     )
   }
 
+  membershipOperationState(nodeId: string, proofId: string): 'committed' | 'pending' | 'absent' {
+    if (this.raft === undefined) return 'pending'
+    return this.raft.membershipOperationState(nodeId, proofId)
+  }
+
   /** Remove an uncommitted pairing trust entry after an uncertain admission is reconciled. */
   discardJoinTrust(nodeId: string, publicKey: string): void {
     if (this.localTrust === undefined) return

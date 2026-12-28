@@ -423,6 +423,7 @@ export class RemoteJoinCoordinator {
                     joinerLabel: raw.joinerLabel,
                     endpoint: { host: raw.endpoint.host, port: raw.endpoint.port },
                     sessionKey: raw.sessionKey,
+                    ...(typeof raw.proofId === 'string' ? { proofId: raw.proofId } : {}),
                     state: raw.state,
                     approvedAt: raw.approvedAt,
                     invitationExpiresAt: raw.invitationExpiresAt,
@@ -495,7 +496,8 @@ export class RemoteJoinCoordinator {
                 (parsed.stage !== 'requested' &&
                     parsed.stage !== 'awaiting-approval' &&
                     parsed.stage !== 'confirmed' &&
-                    parsed.stage !== 'syncing')) {
+                    parsed.stage !== 'syncing' &&
+                    parsed.stage !== 'error')) {
                 return;
             }
             const sessionKeyBytes = Buffer.from(parsed.sessionKey, 'base64');
@@ -549,7 +551,6 @@ export class RemoteJoinCoordinator {
             current.stage === 'joined' ||
             current.stage === 'denied' ||
             current.stage === 'expired' ||
-            current.stage === 'error' ||
             current.stage === 'idle') {
             try {
                 if (existsSync(this.localJoinPath))
@@ -560,13 +561,15 @@ export class RemoteJoinCoordinator {
             }
             return;
         }
-        const stage = current.stage === 'syncing'
-            ? 'syncing'
-            : current.stage === 'awaiting-approval'
-                ? 'awaiting-approval'
-                : current.stage === 'confirmed'
-                    ? 'confirmed'
-                    : 'requested';
+        const stage = current.stage === 'error'
+            ? 'error'
+            : current.stage === 'syncing'
+                ? 'syncing'
+                : current.stage === 'awaiting-approval'
+                    ? 'awaiting-approval'
+                    : current.stage === 'confirmed'
+                        ? 'confirmed'
+                        : 'requested';
         writePrivateJson(this.localJoinPath, {
             schema: 1,
             target: current.target,
@@ -845,7 +848,7 @@ export class RemoteJoinCoordinator {
         }
         catch (error) {
             const failure = safeError(error);
-            if (failure.code === 'pairing-denied') {
+            if (failure.code === 'pairing-denied' || failure.code === 'node-revoked') {
                 local.stage = 'denied';
                 local.error = failure;
                 this.persistLocalJoin();
@@ -910,9 +913,13 @@ export class RemoteJoinCoordinator {
         catch (error) {
             const failure = safeError(error);
             if (failure.code === 'pairing-denied' ||
+                failure.code === 'node-revoked' ||
                 failure.code === 'invitation-expired' ||
                 failure.code === 'unknown-pairing') {
-                local.stage = failure.code === 'pairing-denied' ? 'denied' : 'expired';
+                local.stage =
+                    failure.code === 'pairing-denied' || failure.code === 'node-revoked'
+                        ? 'denied'
+                        : 'expired';
                 local.error =
                     failure.code === 'unknown-pairing'
                         ? {
@@ -1042,6 +1049,12 @@ export class RemoteJoinCoordinator {
     async reconcileAdmissions() {
         let changed = false;
         for (const [invitationId, record] of [...this.admissions]) {
+            if (this.cluster.isNodeRevoked(record.joinerNodeId)) {
+                this.admissions.delete(invitationId);
+                this.cluster.discardJoinTrust(record.joinerNodeId, record.joinerPublicKey);
+                changed = true;
+                continue;
+            }
             if (record.state === 'approved')
                 continue;
             if (this.cluster.hasCommittedMembership(record.joinerNodeId) &&
@@ -1065,13 +1078,22 @@ export class RemoteJoinCoordinator {
                     continue;
                 }
             }
-            if (this.cluster.isNodeRevoked(record.joinerNodeId)) {
+            if (record.proofId === undefined) {
+                this.cluster.discardJoinTrust(record.joinerNodeId, record.joinerPublicKey);
+                this.admissions.delete(invitationId);
+                changed = true;
+                continue;
+            }
+            const operation = this.cluster.membershipOperationState(record.joinerNodeId, record.proofId);
+            if (operation === 'absent' || operation === 'committed') {
                 this.cluster.discardJoinTrust(record.joinerNodeId, record.joinerPublicKey);
                 this.admissions.delete(invitationId);
                 changed = true;
             }
-            // Unresolved operations may still commit once quorum returns; keep the
-            // admission, trust and re-enrollment block in place until conclusive.
+            else if (record.state !== 'unresolved') {
+                this.admissions.set(invitationId, { ...record, state: 'unresolved' });
+                changed = true;
+            }
         }
         if (changed)
             this.persistAdmissions();
@@ -1091,6 +1113,12 @@ export class RemoteJoinCoordinator {
         }
         const existing = this.admissions.get(invitationId);
         if (existing?.state === 'approved') {
+            if (this.cluster.isNodeRevoked(existing.joinerNodeId)) {
+                this.admissions.delete(invitationId);
+                this.cluster.discardJoinTrust(existing.joinerNodeId, existing.joinerPublicKey);
+                this.persistAdmissions();
+                throw new JoinError('node-revoked', 'this PC has been revoked from the cluster');
+            }
             return this.serverApprovedView(existing);
         }
         if (existing?.state === 'unresolved') {
@@ -1098,6 +1126,9 @@ export class RemoteJoinCoordinator {
             const reconciled = this.admissions.get(invitationId);
             if (reconciled?.state === 'approved')
                 return this.serverApprovedView(reconciled);
+            if (reconciled === undefined) {
+                throw new JoinError('unknown-pairing', 'join admission could not commit; start a new request');
+            }
             throw new JoinError('admission-unresolved', 'join admission is awaiting cluster quorum confirmation');
         }
         const session = this.sessions.get(invitationId);
@@ -1106,6 +1137,9 @@ export class RemoteJoinCoordinator {
             if (recorded?.state === 'approved')
                 return this.serverApprovedView(recorded);
             throw new JoinError('unknown-pairing', 'pairing session not found');
+        }
+        if (this.cluster.isNodeRevoked(session.joinerNodeId)) {
+            throw new JoinError('node-revoked', 'this PC has been revoked from the cluster');
         }
         if (session.state === 'denied')
             throw new JoinError('pairing-denied', 'join request was denied');
@@ -1139,6 +1173,7 @@ export class RemoteJoinCoordinator {
             joinerLabel: session.joinerLabel,
             endpoint,
             sessionKey: session.sessionKey.toString('base64'),
+            ...(proof?.proofId === undefined ? {} : { proofId: proof.proofId }),
             state: 'approving',
             approvedAt: this.now(),
             invitationExpiresAt: session.expiresAt,
@@ -1455,6 +1490,10 @@ export class RemoteJoinCoordinator {
             expiresAt - requestedAt > 10 * 60_000) {
             throw new JoinError('invitation-expired', 'join prepare request has expired');
         }
+        await this.reconcileAdmissions();
+        if (this.cluster.isNodeRevoked(joinerNodeId)) {
+            throw new JoinError('node-revoked', 'this PC has been revoked from the cluster');
+        }
         for (const record of this.admissions.values()) {
             if (record.joinerNodeId === joinerNodeId && record.state !== 'approved') {
                 throw new JoinError('admission-unresolved', 'join admission is awaiting cluster quorum confirmation');
@@ -1568,6 +1607,9 @@ export class RemoteJoinCoordinator {
         const session = this.sessions.get(body.invitationId);
         if (session === undefined)
             throw new JoinError('unknown-pairing', 'pairing session not found');
+        if (this.cluster.isNodeRevoked(session.joinerNodeId)) {
+            throw new JoinError('node-revoked', 'this PC has been revoked from the cluster');
+        }
         if (session.state === 'denied')
             throw new JoinError('pairing-denied', 'join request was denied');
         if (session.state === 'expired' || this.now() >= session.expiresAt) {
@@ -1598,6 +1640,9 @@ export class RemoteJoinCoordinator {
         const session = this.sessions.get(invitationId);
         if (session === undefined)
             throw new JoinError('unknown-pairing', 'pairing session not found');
+        if (this.cluster.isNodeRevoked(session.joinerNodeId)) {
+            throw new JoinError('node-revoked', 'this PC has been revoked from the cluster');
+        }
         if (session.state === 'denied')
             throw new JoinError('pairing-denied', 'join request was denied');
         if (session.state === 'expired' || this.now() >= session.expiresAt) {
@@ -1639,15 +1684,39 @@ export class RemoteJoinCoordinator {
         }), body.signature)) {
             throw new JoinError('invalid-signature', 'join completion signature is invalid');
         }
+        if (this.cluster.isNodeRevoked(joinerNodeId)) {
+            const revoked = this.admissions.get(invitationId);
+            if (revoked !== undefined) {
+                this.admissions.delete(invitationId);
+                this.cluster.discardJoinTrust(revoked.joinerNodeId, revoked.joinerPublicKey);
+                this.persistAdmissions();
+            }
+            throw new JoinError('node-revoked', 'this PC has been revoked from the cluster');
+        }
         let admission = this.admissions.get(invitationId);
         if (admission !== undefined) {
             if (admission.joinerNodeId !== joinerNodeId ||
                 admission.joinerPublicKey !== joinerPublicKey) {
                 throw new JoinError('admin-forbidden', 'join admission belongs to another PC');
             }
+            if (this.cluster.isNodeRevoked(joinerNodeId)) {
+                this.admissions.delete(invitationId);
+                this.cluster.discardJoinTrust(admission.joinerNodeId, admission.joinerPublicKey);
+                this.persistAdmissions();
+                throw new JoinError('node-revoked', 'this PC has been revoked from the cluster');
+            }
             if (admission.state !== 'approved') {
                 await this.reconcileAdmissions();
                 admission = this.admissions.get(invitationId);
+            }
+            if (admission?.state === 'approved' && !this.cluster.hasCommittedMembership(joinerNodeId)) {
+                this.admissions.delete(invitationId);
+                this.cluster.discardJoinTrust(admission.joinerNodeId, admission.joinerPublicKey);
+                this.persistAdmissions();
+                throw new JoinError('not-trusted', 'joining PC is not a cluster member');
+            }
+            if (admission === undefined) {
+                throw new JoinError('unknown-pairing', 'join admission was not committed; start a new request');
             }
             if (admission?.state === 'approved' && admission.payload !== undefined) {
                 if (body.acknowledge === true) {

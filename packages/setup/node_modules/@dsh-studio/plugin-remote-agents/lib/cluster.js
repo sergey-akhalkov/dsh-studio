@@ -1624,6 +1624,11 @@ export class RemoteAgentsCluster {
         this.syncLocalTrustFromReplicated();
         return (this.raft?.workers.includes(nodeId) === true || this.raft?.voters.includes(nodeId) === true);
     }
+    membershipOperationState(nodeId, proofId) {
+        if (this.raft === undefined)
+            return 'pending';
+        return this.raft.membershipOperationState(nodeId, proofId);
+    }
     /** Remove an uncommitted pairing trust entry after an uncertain admission is reconciled. */
     discardJoinTrust(nodeId, publicKey) {
         if (this.localTrust === undefined)

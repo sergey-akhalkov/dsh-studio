@@ -247,6 +247,12 @@ export declare class RaftNode<TState> {
     get workers(): readonly string[];
     get membershipRole(): MembershipRole | undefined;
     roleOf(nodeId: string): MembershipRole | undefined;
+    /**
+     * Outcome of a specific membership operation correlated by node and owner
+     * proof id: committed in the current configuration, still pending in the
+     * uncommitted log, or absent from both (conclusively unable to commit here).
+     */
+    membershipOperationState(nodeId: string, proofId: string): 'committed' | 'pending' | 'absent';
     get quorum(): number;
     get jointWith(): readonly string[] | undefined;
     get clusterEndpoints(): Readonly<Record<string, RaftPeerEndpoint>>;

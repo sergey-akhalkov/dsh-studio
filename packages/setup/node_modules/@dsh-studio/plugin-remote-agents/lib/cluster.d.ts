@@ -366,6 +366,7 @@ export declare class RemoteAgentsCluster {
         readonly afterPairing?: (result: PairingResult) => void | Promise<void>;
     }): Promise<PairingResult>;
     hasCommittedMembership(nodeId: string): boolean;
+    membershipOperationState(nodeId: string, proofId: string): 'committed' | 'pending' | 'absent';
     /** Remove an uncommitted pairing trust entry after an uncertain admission is reconciled. */
     discardJoinTrust(nodeId: string, publicKey: string): void;
     restorePendingJoin(invitation: PairingInvitation, request: JoinRequest): void;

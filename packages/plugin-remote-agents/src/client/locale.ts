@@ -327,6 +327,9 @@ export const RU: Readonly<Record<string, string>> = {
   'Fallback only: configure as an additional member without using LAN discovery.':
     'Только запасной вариант: настроить как дополнительного участника без обнаружения в локальной сети.',
   'This PC joined the cluster.': 'Этот ПК подключился к кластеру.',
+  'This PC was revoked from the cluster.': 'Этот ПК был отозван из кластера.',
+  'Retry join': 'Повторить подключение',
+  'Retrying join provisioning…': 'Повторное получение параметров подключения…',
 }
 
 export const EN: Readonly<Record<string, string>> = Object.fromEntries(

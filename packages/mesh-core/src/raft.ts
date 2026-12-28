@@ -972,6 +972,37 @@ export class RaftNode<TState> {
     return membershipRoleOf(this.clusterConfig, nodeId)
   }
 
+  /**
+   * Outcome of a specific membership operation correlated by node and owner
+   * proof id: committed in the current configuration, still pending in the
+   * uncommitted log, or absent from both (conclusively unable to commit here).
+   */
+  membershipOperationState(nodeId: string, proofId: string): 'committed' | 'pending' | 'absent' {
+    if (
+      typeof nodeId !== 'string' ||
+      nodeId === '' ||
+      typeof proofId !== 'string' ||
+      proofId === ''
+    ) {
+      return 'pending'
+    }
+    if (membershipRoleOf(this.clusterConfig, nodeId) !== undefined) return 'committed'
+    for (const entry of this.log) {
+      if (entry.membership === undefined || entry.membership.nodeId !== nodeId) continue
+      const authorization = entry.membership.authorization
+      if (
+        typeof authorization !== 'object' ||
+        authorization === null ||
+        !('proofId' in authorization) ||
+        (authorization as { readonly proofId?: unknown }).proofId !== proofId
+      ) {
+        continue
+      }
+      return entry.index <= this.commitIndexValue ? 'committed' : 'pending'
+    }
+    return 'absent'
+  }
+
   get quorum(): number {
     return Math.floor(this.clusterConfig.voters.length / 2) + 1
   }

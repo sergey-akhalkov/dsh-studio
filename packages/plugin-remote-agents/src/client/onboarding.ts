@@ -77,6 +77,25 @@ export function joinPresentation(join: JoinState | undefined): {
   }
 }
 
+export function joinProgressVisible(join: JoinState | undefined): join is JoinState {
+  return (
+    join !== undefined &&
+    join.stage !== 'idle' &&
+    join.stage !== 'scanning' &&
+    join.stage !== 'joined'
+  )
+}
+
+export function joinRetryMode(join: JoinState | undefined): 'none' | 'poll' | 'new-request' {
+  if (join?.stage === 'denied') return join.error?.code === 'node-revoked' ? 'none' : 'new-request'
+  if (join?.stage === 'expired') return 'new-request'
+  if (join?.stage !== 'error') return 'none'
+  const code = join.error?.code
+  return code === 'not-trusted' || code === 'invitation-expired' || code === 'unknown-pairing'
+    ? 'new-request'
+    : 'poll'
+}
+
 export class LanJoinClient {
   constructor(private readonly call: AdminCall) {}
 

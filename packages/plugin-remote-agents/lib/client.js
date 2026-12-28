@@ -303,7 +303,10 @@ window.__ModuleLoader__.load({
       "PC {node} admission is awaiting cluster quorum confirmation.": "\u041F\u0440\u0438\u043D\u044F\u0442\u0438\u0435 \u041F\u041A {node} \u043E\u0436\u0438\u0434\u0430\u0435\u0442 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u044F \u043A\u0432\u043E\u0440\u0443\u043C\u0430 \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0430.",
       "Advanced: manual pairing invitation": "\u0414\u043E\u043F\u043E\u043B\u043D\u0438\u0442\u0435\u043B\u044C\u043D\u043E: \u0440\u0443\u0447\u043D\u043E\u0435 \u043F\u0440\u0438\u0433\u043B\u0430\u0448\u0435\u043D\u0438\u0435 \u0434\u043B\u044F \u0441\u043E\u043F\u0440\u044F\u0436\u0435\u043D\u0438\u044F",
       "Fallback only: configure as an additional member without using LAN discovery.": "\u0422\u043E\u043B\u044C\u043A\u043E \u0437\u0430\u043F\u0430\u0441\u043D\u043E\u0439 \u0432\u0430\u0440\u0438\u0430\u043D\u0442: \u043D\u0430\u0441\u0442\u0440\u043E\u0438\u0442\u044C \u043A\u0430\u043A \u0434\u043E\u043F\u043E\u043B\u043D\u0438\u0442\u0435\u043B\u044C\u043D\u043E\u0433\u043E \u0443\u0447\u0430\u0441\u0442\u043D\u0438\u043A\u0430 \u0431\u0435\u0437 \u043E\u0431\u043D\u0430\u0440\u0443\u0436\u0435\u043D\u0438\u044F \u0432 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0439 \u0441\u0435\u0442\u0438.",
-      "This PC joined the cluster.": "\u042D\u0442\u043E\u0442 \u041F\u041A \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u043B\u0441\u044F \u043A \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0443."
+      "This PC joined the cluster.": "\u042D\u0442\u043E\u0442 \u041F\u041A \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u043B\u0441\u044F \u043A \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0443.",
+      "This PC was revoked from the cluster.": "\u042D\u0442\u043E\u0442 \u041F\u041A \u0431\u044B\u043B \u043E\u0442\u043E\u0437\u0432\u0430\u043D \u0438\u0437 \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0430.",
+      "Retry join": "\u041F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u044C \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u0435",
+      "Retrying join provisioning\u2026": "\u041F\u043E\u0432\u0442\u043E\u0440\u043D\u043E\u0435 \u043F\u043E\u043B\u0443\u0447\u0435\u043D\u0438\u0435 \u043F\u0430\u0440\u0430\u043C\u0435\u0442\u0440\u043E\u0432 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u044F\u2026"
     };
     var EN = Object.fromEntries(
       Object.keys(RU).map((key) => [key, key])
@@ -1803,6 +1806,16 @@ window.__ModuleLoader__.load({
           return { state: "idle", retry: false, polling: false };
       }
     }
+    function joinProgressVisible(join) {
+      return join !== void 0 && join.stage !== "idle" && join.stage !== "scanning" && join.stage !== "joined";
+    }
+    function joinRetryMode(join) {
+      if (join?.stage === "denied") return join.error?.code === "node-revoked" ? "none" : "new-request";
+      if (join?.stage === "expired") return "new-request";
+      if (join?.stage !== "error") return "none";
+      const code = join.error?.code;
+      return code === "not-trusted" || code === "invitation-expired" || code === "unknown-pairing" ? "new-request" : "poll";
+    }
     var LanJoinClient = class {
       constructor(call) {
         this.call = call;
@@ -2013,6 +2026,11 @@ window.__ModuleLoader__.load({
         await joinClient.cancel();
         setNotice(t("Join request canceled."));
       };
+      const retryLanPoll = async () => {
+        await joinClient.poll();
+        await props.host.refresh();
+        setNotice(t("Retrying join provisioning\u2026"));
+      };
       const approveLanJoin = async (pending) => {
         const code = pending.code ?? "";
         if (code === "") throw new Error(t("The matching code is not available yet"));
@@ -2094,6 +2112,88 @@ window.__ModuleLoader__.load({
         notice === null ? null : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-settings-notice ok", role: "status", children: notice }),
         error === null ? null : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-settings-notice error", role: "alert", children: error }),
         configured && join?.stage === "joined" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-settings-notice ok", role: "status", children: t("This PC joined the cluster.") }) : null,
+        joinProgressVisible(join) ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
+          "div",
+          {
+            className: `ra-settings-notice${joinView.state === "denied" || joinView.state === "expired" || joinView.state === "error" ? " error" : ""}`,
+            role: joinView.state === "denied" || joinView.state === "expired" || joinView.state === "error" ? "alert" : "status",
+            "aria-live": "polite",
+            children: [
+              join.target === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t("Joining PC {pc}", { pc: join.target.label }) }),
+              joinView.state === "confirm-code" && join.code !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("p", { children: [
+                  t("Matching code on this PC:"),
+                  " ",
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("code", { children: join.code })
+                ] }),
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t("Compare this code with the trusted PC, then confirm it on both PCs.") }),
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                  "button",
+                  {
+                    type: "button",
+                    className: "ra-btn ra-primary",
+                    disabled: busy,
+                    onClick: () => void run(confirmLanJoin),
+                    children: t("Confirm this code")
+                  }
+                )
+              ] }) : null,
+              joinView.state === "waiting-approval" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t("Waiting for approval on the trusted PC\u2026") }) : null,
+              joinView.state === "syncing" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t("Cluster parameters received. Syncing membership and owner trust\u2026") }) : null,
+              joinView.state === "denied" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: join.error?.code === "node-revoked" ? t("This PC was revoked from the cluster.") : t("The trusted PC denied this join request.") }),
+                joinRetryMode(join) === "new-request" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                  "button",
+                  {
+                    type: "button",
+                    className: "ra-btn",
+                    disabled: busy,
+                    onClick: () => void run(retryLanJoin),
+                    children: t("Find clusters and retry")
+                  }
+                ) : null
+              ] }) : null,
+              joinView.state === "expired" && joinRetryMode(join) === "new-request" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t("The join request expired. Start a new request.") }),
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                  "button",
+                  {
+                    type: "button",
+                    className: "ra-btn",
+                    disabled: busy,
+                    onClick: () => void run(retryLanJoin),
+                    children: t("Find clusters and retry")
+                  }
+                )
+              ] }) : null,
+              joinView.state === "error" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t("Join failed: {message}", {
+                  message: join.error?.message ?? t("unknown error")
+                }) }),
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                  "button",
+                  {
+                    type: "button",
+                    className: "ra-btn",
+                    disabled: busy,
+                    onClick: () => void run(joinRetryMode(join) === "new-request" ? retryLanJoin : retryLanPoll),
+                    children: t("Retry join")
+                  }
+                )
+              ] }) : null,
+              joinView.state === "confirm-code" || joinView.state === "waiting-approval" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                "button",
+                {
+                  type: "button",
+                  className: "ra-btn",
+                  disabled: busy,
+                  onClick: () => void run(cancelLanJoin),
+                  children: t("Cancel")
+                }
+              ) : null
+            ]
+          }
+        ) : null,
         busy ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-settings-notice", role: "status", children: t("Working\u2026") }) : null,
         /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h3", { children: t("This PC") }),
         /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "ra-settings-row", children: [
@@ -2228,89 +2328,7 @@ window.__ModuleLoader__.load({
                 children: t("Request to join")
               }
             )
-          ] }, target.nodeId)),
-          join !== void 0 && join.stage !== "idle" && join.stage !== "scanning" && join.stage !== "joined" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
-            "div",
-            {
-              className: `ra-settings-notice${joinView.state === "denied" || joinView.state === "expired" || joinView.state === "error" ? " error" : ""}`,
-              role: joinView.state === "denied" || joinView.state === "expired" || joinView.state === "error" ? "alert" : "status",
-              "aria-live": "polite",
-              children: [
-                join.target === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t("Joining PC {pc}", { pc: join.target.label }) }),
-                joinView.state === "confirm-code" && join.code !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("p", { children: [
-                    t("Matching code on this PC:"),
-                    " ",
-                    /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("code", { children: join.code })
-                  ] }),
-                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t("Compare this code with the trusted PC, then confirm it on both PCs.") }),
-                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-                    "button",
-                    {
-                      type: "button",
-                      className: "ra-btn ra-primary",
-                      disabled: busy,
-                      onClick: () => void run(confirmLanJoin),
-                      children: t("Confirm this code")
-                    }
-                  )
-                ] }) : null,
-                joinView.state === "waiting-approval" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t("Waiting for approval on the trusted PC\u2026") }) : null,
-                joinView.state === "syncing" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t("Cluster parameters received. Syncing membership and owner trust\u2026") }) : null,
-                joinView.state === "denied" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t("The trusted PC denied this join request.") }),
-                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-                    "button",
-                    {
-                      type: "button",
-                      className: "ra-btn",
-                      disabled: busy,
-                      onClick: () => void run(retryLanJoin),
-                      children: t("Find clusters and retry")
-                    }
-                  )
-                ] }) : null,
-                joinView.state === "expired" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t("The join request expired. Start a new request.") }),
-                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-                    "button",
-                    {
-                      type: "button",
-                      className: "ra-btn",
-                      disabled: busy,
-                      onClick: () => void run(retryLanJoin),
-                      children: t("Find clusters and retry")
-                    }
-                  )
-                ] }) : null,
-                joinView.state === "error" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t("Join failed: {message}", {
-                    message: join.error?.message ?? t("unknown error")
-                  }) }),
-                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-                    "button",
-                    {
-                      type: "button",
-                      className: "ra-btn",
-                      disabled: busy,
-                      onClick: () => void run(retryLanJoin),
-                      children: t("Find clusters and retry")
-                    }
-                  )
-                ] }) : null,
-                joinView.state === "confirm-code" || joinView.state === "waiting-approval" || joinView.state === "syncing" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-                  "button",
-                  {
-                    type: "button",
-                    className: "ra-btn",
-                    disabled: busy,
-                    onClick: () => void run(cancelLanJoin),
-                    children: t("Cancel")
-                  }
-                ) : null
-              ]
-            }
-          ) : null
+          ] }, target.nodeId))
         ] }) : null,
         admin?.configured === true ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "ra-settings-row", children: [
           /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(

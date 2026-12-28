@@ -5,7 +5,9 @@ import {
   joinDenyPayload,
   joinPollPayload,
   joinPresentation,
+  joinProgressVisible,
   joinRequestPayload,
+  joinRetryMode,
   joinScanPayload,
   LanJoinClient,
 } from '../../src/client/onboarding.js'
@@ -194,5 +196,19 @@ describe('console-free LAN join Client flow', () => {
       retry: false,
       polling: false,
     })
+    expect(joinProgressVisible(joinState({ stage: 'syncing' }))).toBe(true)
+    expect(joinProgressVisible(joinState({ stage: 'joined' }))).toBe(false)
+    expect(joinProgressVisible(joinState({ stage: 'scanning' }))).toBe(false)
+    expect(joinProgressVisible(undefined)).toBe(false)
+    expect(
+      joinRetryMode(joinState({ stage: 'error', error: { code: 'transport', message: 'x' } })),
+    ).toBe('poll')
+    expect(
+      joinRetryMode(joinState({ stage: 'error', error: { code: 'not-trusted', message: 'x' } })),
+    ).toBe('new-request')
+    expect(
+      joinRetryMode(joinState({ stage: 'denied', error: { code: 'node-revoked', message: 'x' } })),
+    ).toBe('none')
+    expect(joinRetryMode(joinState({ stage: 'expired' }))).toBe('new-request')
   })
 })
