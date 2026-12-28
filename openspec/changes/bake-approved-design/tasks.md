@@ -40,7 +40,7 @@
 **Owns:** `packages/plugin-openspec/lib/**`, `packages/setup/**`,
 `openspec/changes/bake-approved-design/**`
 
-- [ ] 2.1 Regenerate compiled and setup-vendored outputs with `node scripts/build.ts` and
+- [x] 2.1 Regenerate compiled and setup-vendored outputs with `node scripts/build.ts` and
   `node scripts/generate.ts`; verify `node scripts/generate.ts --check`, `pnpm validate:repo` and
   `pnpm exec biome check` on touched source, test and Markdown files pass.
 - [ ] 2.2 Conformance — map every delta requirement and scenario, proposal goal and design decision
