@@ -194,11 +194,20 @@ export async function apply(rawCtx, rawConfig) {
     };
     const hasSessionAccess = sessionSurfaces.sessions !== undefined || sessionSurfaces.sessionQuery !== undefined;
     const services = workerServices(ctx);
+    const allowedWorkspaceRoots = config.allowedWorkspaceRoots.length > 0
+        ? [...config.allowedWorkspaceRoots]
+        : config.workspaces.map((workspace) => workspace.path);
     const workerFactory = makeWorkerFactory(config, ownerVerification, services);
     const runtime = createRemoteAgentsHost({
         stateDir: config.stateDir,
         rpId: config.rpId,
         origin: config.origin,
+        profileId: config.profileId,
+        instanceId: config.instanceId,
+        readModelAccess: {
+            allowedWorkspaceRoots,
+            allowedWorkspaceIds: config.workspaces.map((workspace) => workspace.id),
+        },
         verifier: ownerVerification,
         registrationVerifier: {
             verify: (registration, config) => ownerVerification.verifyRegistration(registration, config),

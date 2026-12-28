@@ -17,7 +17,6 @@ import {
   MeshRpcError,
   type MeshTransport,
   type NodeRole,
-  type OwnerProof,
   type OwnerProofVerifier,
   type PairingInvitation,
   type PairingResult,
@@ -26,7 +25,6 @@ import {
   type RaftPeerEndpoint,
   type RequestVoteRequest,
   type TrustedNode,
-  verifyOwnerProofAtIngress,
 } from '@dsh-studio/mesh-core'
 import type { BoardCommand, BoardCommandResult, BoardState } from './board.js'
 import {
@@ -68,8 +66,8 @@ import {
   type RemoteReadModelOptions,
   type RemoteRelationLinks,
   RemoteSessionReadModel,
-  remoteInteractionProofBinding,
 } from './read-model.js'
+import { applyRemoteDecision, RemoteDecisionError } from './remote-decision.js'
 import {
   createOrchestrationTools,
   type LeadCaller,
@@ -110,6 +108,8 @@ export interface RemoteAgentsHostConfig {
   /** Stable profile-level WebAuthn origin; required to activate cluster services. */
   readonly origin?: string
   readonly hasOwnerUi?: boolean
+  readonly profileId?: string
+  readonly instanceId?: string
   readonly role?: NodeRole
   readonly nodeId?: string
   readonly label?: string
@@ -139,6 +139,8 @@ export interface ResolvedRemoteAgentsHostConfig {
   readonly rpId: string
   readonly origin: string
   readonly hasOwnerUi: boolean
+  readonly profileId: string
+  readonly instanceId: string
   readonly role: NodeRole
   readonly nodeId?: string
   readonly label?: string
@@ -272,6 +274,10 @@ export function resolveRemoteAgentsConfig(raw: unknown = {}): ResolvedRemoteAgen
   const origin = optionalString(raw.origin, 'origin')
   const ownerOrigin = resolveOwnerOrigin(origin, rpId)
   const nodeId = optionalId(raw.nodeId, 'nodeId')
+  const profileId =
+    optionalString(raw.profileId, 'profileId') ?? process.env.DSH_PROFILE ?? 'default'
+  const instanceId =
+    optionalString(raw.instanceId, 'instanceId') ?? process.env.DSH_INSTANCE_ID ?? 'default'
   const label = optionalString(raw.label, 'label')
   const clusterId = optionalId(raw.clusterId, 'clusterId')
   const resourceSlots = parseResourceSlots(raw.resourceSlots)
@@ -291,6 +297,8 @@ export function resolveRemoteAgentsConfig(raw: unknown = {}): ResolvedRemoteAgen
     rpId: ownerOrigin.rpId,
     origin: ownerOrigin.origin,
     hasOwnerUi: booleanValue(raw.hasOwnerUi, 'hasOwnerUi', true),
+    profileId,
+    instanceId,
     role,
     ...(nodeId === undefined ? {} : { nodeId }),
     ...(label === undefined ? {} : { label }),
@@ -363,6 +371,8 @@ export interface RemoteAgentsHostOptions {
   readonly verifier: OwnerProofVerifier
   readonly registrationVerifier?: OwnerRegistrationVerifier
   readonly hasOwnerUi: boolean
+  readonly profileId?: string
+  readonly instanceId?: string
   readonly role?: NodeRole
   readonly nodeId?: string
   readonly label?: string
@@ -383,6 +393,11 @@ export interface RemoteAgentsHostOptions {
     RemoteReadModelOptions,
     'controller' | 'sessions' | 'sessionTitle' | 'sessionQuery' | 'workspaceRegistry'
   >
+  /** Workspace allowlist enforced by the remotely reachable read model. */
+  readonly readModelAccess?: {
+    readonly allowedWorkspaceRoots: readonly string[]
+    readonly allowedWorkspaceIds: readonly string[]
+  }
   /** Explicit worker directory, used by tests or a future cross-node transport. */
   readonly workers?: OrchestrationWorkers
   readonly workerFactory?: (
@@ -411,6 +426,17 @@ function stoppedStatus(nodeId: string | undefined): LeadReplicationStatus {
 function meshRpcFailure(error: unknown): MeshRpcError {
   if (error instanceof MeshRpcError) return error
   if (error instanceof ClusterError) return new MeshRpcError(error.code, error.message)
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    typeof (error as { code?: unknown }).code === 'string'
+  ) {
+    return new MeshRpcError(
+      (error as { code: string }).code,
+      error instanceof Error ? error.message : 'remote-agents RPC failed',
+    )
+  }
   return new MeshRpcError('internal', 'remote-agents RPC failed')
 }
 
@@ -444,7 +470,7 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
   /** Actual loopback/LAN listener port while configured and running. */
   get networkPort(): number | undefined {
     const mesh = this.mesh
-    return mesh !== undefined && mesh.isListening ? mesh.port : undefined
+    return mesh?.isListening === true ? mesh.port : undefined
   }
 
   /** True while the configured UDP discovery socket is running. */
@@ -604,6 +630,14 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
       this.readModelCached = new RemoteSessionReadModel({
         nodeId: status.nodeId,
         clusterId: status.clusterId,
+        profileId: this.options.profileId ?? 'default',
+        instanceId: this.options.instanceId ?? 'default',
+        ...(this.options.readModelAccess === undefined
+          ? {}
+          : {
+              allowedWorkspaceRoots: this.options.readModelAccess.allowedWorkspaceRoots,
+              allowedWorkspaceIds: this.options.readModelAccess.allowedWorkspaceIds,
+            }),
         ...(this.options.readModelServices ?? {}),
         interactions: this.interactions,
         relations: () => this.relationLinks(),
@@ -645,14 +679,13 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
     const worker = this.workerSupervisor
     if (worker !== undefined) {
       for (const link of worker.sessionLinks()) {
+        const task = state?.board.tasks[link.taskId]
         helpers.push({
           sessionId: link.sessionId,
-          ...(binding === undefined ? {} : { leadSessionId: binding.sessionId }),
+          ...(link.leadSessionId === undefined ? {} : { leadSessionId: link.leadSessionId }),
           leadNodeId: link.leadNodeId,
           taskId: link.taskId,
-          ...(state?.board.tasks[link.taskId]?.title === undefined
-            ? {}
-            : { title: state.board.tasks[link.taskId]!.title }),
+          ...(task?.title === undefined ? {} : { title: task.title }),
           status: link.status,
         })
       }
@@ -664,10 +697,12 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
   }
 
   /** Watch a remote session for this peer so its pending interactions are bridged. */
-  touchRemoteWatch(from: string, sessionId: string): void {
+  async touchRemoteWatch(from: string, sessionId: string): Promise<void> {
     const key = `${from}\u0000${sessionId}`
     if (!this.watchDisposers.has(key)) {
-      this.watchDisposers.set(key, this.interactions.watch(sessionId))
+      const dispose = await this.readModel.watch(sessionId)
+      if (this.watchDisposers.has(key)) dispose()
+      else this.watchDisposers.set(key, dispose)
     }
     const previous = this.watchTimers.get(key)
     if (previous !== undefined) clearTimeout(previous)
@@ -1161,12 +1196,12 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
     )
     mesh.register(
       REMOTE_AGENTS_RPC_METHODS.remoteSessionOpen,
-      guarded((params, from) => {
+      guarded(async (params, from) => {
         this.cluster.assertPeerAuthorized(from)
         if (!isRecord(params) || typeof params.sessionId !== 'string') {
           throw new ClusterError('invalid-request', 'session id is required')
         }
-        this.touchRemoteWatch(from, params.sessionId)
+        await this.touchRemoteWatch(from, params.sessionId)
         return this.readModel.openSession(params.sessionId, {
           ...(typeof params.afterSeq === 'number' ? { afterSeq: params.afterSeq } : {}),
           ...(typeof params.limit === 'number' ? { limit: params.limit } : {}),
@@ -1175,22 +1210,27 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
     )
     mesh.register(
       REMOTE_AGENTS_RPC_METHODS.remoteSessionStream,
-      guarded((params, from) => {
+      guarded(async (params, from) => {
         this.cluster.assertPeerAuthorized(from)
         if (!isRecord(params) || typeof params.sessionId !== 'string') {
           throw new ClusterError('invalid-request', 'session id is required')
         }
-        this.touchRemoteWatch(from, params.sessionId)
+        await this.touchRemoteWatch(from, params.sessionId)
         return this.readModel.stream(
           params.sessionId,
           typeof params.cursor === 'number' ? params.cursor : undefined,
-          typeof params.limit === 'number' ? { limit: params.limit } : {},
+          {
+            ...(typeof params.limit === 'number' ? { limit: params.limit } : {}),
+            ...(typeof params.interactionCursor === 'number'
+              ? { interactionCursor: params.interactionCursor }
+              : {}),
+          },
         )
       }),
     )
     mesh.register(
       REMOTE_AGENTS_RPC_METHODS.remotePrompt,
-      guarded((params, from) => {
+      guarded(async (params, from) => {
         this.cluster.assertPeerAuthorized(from)
         if (
           !isRecord(params) ||
@@ -1200,7 +1240,7 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
         ) {
           throw new ClusterError('invalid-request', 'session id, text and request id are required')
         }
-        this.touchRemoteWatch(from, params.sessionId)
+        await this.touchRemoteWatch(from, params.sessionId)
         return this.readModel.prompt(params.sessionId, params.text, params.requestId)
       }),
     )
@@ -1232,47 +1272,33 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
             'interaction id and decision value are required',
           )
         }
-        const interaction = this.interactions.get(params.interactionId)
-        if (interaction === undefined) {
-          throw new ClusterError('interaction-not-found', 'the pending interaction does not exist')
-        }
-        if (interaction.status !== 'pending') {
-          throw new ClusterError('interaction-closed', 'the pending interaction is already closed')
-        }
-        const proof = isRecord(params.proof) ? (params.proof as unknown as OwnerProof) : undefined
-        if (proof === undefined) {
-          throw new ClusterError('owner-proof-required', 'owner-device proof is required')
-        }
         const status = this.cluster.status()
-        const host = this.cluster.replicationHost
-        if (
-          !status.configured ||
-          status.clusterId === undefined ||
-          status.nodeId === undefined ||
-          host === undefined
-        ) {
+        if (!status.configured || status.clusterId === undefined || status.nodeId === undefined) {
           throw new ClusterError('unconfigured', 'remote agents cluster is not configured')
         }
         try {
-          await verifyOwnerProofAtIngress(
-            proof,
-            remoteInteractionProofBinding(interaction, params.value, status.nodeId),
-            host.state.ownerTrust,
-            { clusterId: status.clusterId, rpId: this.options.rpId, origin: this.options.origin },
-            this.options.verifier,
-            (this.options.wallClock ?? Date.now)(),
-          )
+          return await applyRemoteDecision(this.interactions, {
+            interactionId: params.interactionId,
+            value: params.value,
+            proof: params.proof,
+            ...(typeof params.requestId === 'string' && params.requestId !== ''
+              ? { requestId: params.requestId }
+              : {}),
+            trust: this.cluster.ownerTrustView(this.options.ownerTrustStalenessMs ?? 30_000),
+            config: {
+              clusterId: status.clusterId,
+              rpId: this.options.rpId,
+              origin: this.options.origin,
+            },
+            verifier: this.options.verifier,
+            nodeId: status.nodeId,
+            now: (this.options.wallClock ?? Date.now)(),
+            maxStalenessMs: this.options.ownerTrustStalenessMs ?? 30_000,
+          })
         } catch (error) {
-          throw new ClusterError(
-            error instanceof Error && 'code' in error
-              ? String((error as { code: unknown }).code)
-              : 'invalid-proof',
-            error instanceof Error ? error.message : 'owner proof is invalid',
-          )
-        }
-        try {
-          return this.interactions.decide(params.interactionId, params.value, 'remote-owner')
-        } catch (error) {
+          if (error instanceof RemoteDecisionError) {
+            throw new ClusterError(error.code, error.message)
+          }
           if (error instanceof BridgeError) throw new ClusterError(error.code, error.message)
           throw error
         }
@@ -1504,7 +1530,7 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
     const wantsWorker = role === 'worker' || role === 'both'
     const revoked = this.cluster.isNodeRevoked(status.nodeId)
     const existing = this.workerSupervisor
-    if (existing !== undefined && existing.status().revoked) {
+    if (existing?.status().revoked === true) {
       existing.stop()
       if (this.workerActive || existing.status().online) existing.setOnline(false)
       this.workerActive = false

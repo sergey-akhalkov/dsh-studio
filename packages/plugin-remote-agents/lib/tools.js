@@ -602,6 +602,7 @@ export class OrchestrationTools {
             taskId,
             attemptId,
             leaderNodeId: caller.nodeId,
+            leadSessionId: caller.sessionId,
             term: caller.term,
             epoch: caller.epoch,
             prompt,

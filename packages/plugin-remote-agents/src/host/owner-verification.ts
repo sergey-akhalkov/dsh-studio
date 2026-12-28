@@ -40,6 +40,8 @@ export type OwnerVerificationErrorCode =
   | 'invalid-assertion'
   | 'unsupported-authenticator'
   | 'user-verification-required'
+  | 'cancelled'
+  | 'missing-browser'
   | 'timed-out'
   | 'not-started'
 
@@ -72,6 +74,12 @@ export interface OwnerAssertionRequest {
   readonly device: Pick<OwnerDeviceRecord, 'credentialId' | 'publicKey' | 'rpId' | 'origin'>
   readonly binding: OwnerProofBinding
   readonly ttlMs?: number
+  readonly context?: {
+    readonly title: string
+    readonly detail?: string
+    readonly action?: string
+    readonly targetNode?: string
+  }
 }
 
 export type OwnerVerificationRequestState = 'pending' | 'completed' | 'failed'
@@ -112,6 +120,12 @@ interface PendingAssertion extends PendingBase {
   readonly kind: 'assertion'
   readonly unsigned: OwnerProof
   readonly devicePublicKey: string
+  readonly context?: {
+    readonly title: string
+    readonly detail?: string
+    readonly action?: string
+    readonly targetNode?: string
+  }
   proof?: OwnerProof
 }
 
@@ -217,7 +231,8 @@ function readLength(
 function decodeCbor(buffer: Buffer, start = 0, depth = 0): CborResult {
   if (depth > 32) throw new OwnerVerificationError('invalid-request', 'CBOR nesting is too deep')
   if (start >= buffer.length) throw new OwnerVerificationError('invalid-request', 'truncated CBOR')
-  const initial = buffer[start]!
+  const initial = buffer[start]
+  if (initial === undefined) throw new OwnerVerificationError('invalid-request', 'truncated CBOR')
   const major = initial >> 5
   const additional = initial & 0x1f
   let offset = start + 1
@@ -418,7 +433,8 @@ function parseAuthenticatorData(value: Buffer): AuthenticatorData {
     throw new OwnerVerificationError('invalid-request', 'authenticator data is truncated')
   }
   const rpIdHash = value.subarray(0, 32)
-  const flags = value[32]!
+  const flags = value[32]
+  if (flags === undefined) throw new OwnerVerificationError('invalid-request', 'flags are missing')
   const signCount = value.readUInt32BE(33)
   if ((flags & 0x40) === 0) return { rpIdHash, flags, signCount }
   if (value.length < 55) {
@@ -542,7 +558,8 @@ button:disabled{opacity:.5;cursor:default}code{color:#a9c1ff}.status{margin-top:
     const r=await fetch('/api/owner/request?id='+encodeURIComponent(id));const data=await r.json();
     if(!r.ok||data.state!=='pending'){copy.textContent='This verification request is no longer active.';return}
     options=data.options;run.disabled=false;
-    copy.textContent=data.kind==='registration'?'Enroll this device as an owner authenticator.':'Confirm this owner action with your authenticator.';
+    const context=options.context||{title:data.kind==='registration'?'Enroll this device as an owner authenticator':'Confirm this owner action'};
+    copy.textContent=context.title+(context.detail?' — '+context.detail:'')+(context.action?' ['+context.action+(context.targetNode?' on '+context.targetNode:'')+']':'');
   }
   run.onclick=async()=>{
     run.disabled=true;status.textContent='Waiting for your authenticator…';
@@ -555,14 +572,20 @@ button:disabled{opacity:.5;cursor:default}code{color:#a9c1ff}.status{margin-top:
         const result=await fetch('/api/owner/register?id='+encodeURIComponent(id),{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({response})});
         const data=await result.json();if(!result.ok)throw new Error(data.error||'Registration failed');status.textContent='Owner device enrolled. You may close this page.';
       }else{
-        const publicKey={challenge,rpId:options.rpId,allowCredentials:options.allowCredentials,timeout:options.timeout,userVerification:'required'};
+        const allowCredentials=(options.allowCredentials||[]).map(item=>{const raw=atob(String(item.id).replace(/-/g,'+').replace(/_/g,'/'));const bytes=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);return {type:item.type,id:bytes}});
+        const publicKey={challenge,rpId:options.rpId,allowCredentials,timeout:options.timeout,userVerification:'required'};
         const cred=await navigator.credentials.get({publicKey});
         const response={id:cred.id,rawId:b64u(cred.rawId),type:cred.type,response:{clientDataJSON:b64u(cred.response.clientDataJSON),authenticatorData:b64u(cred.response.authenticatorData),signature:b64u(cred.response.signature),userHandle:cred.response.userHandle?b64u(cred.response.userHandle):undefined}};
         const result=await fetch('/api/owner/assert?id='+encodeURIComponent(id),{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({response})});
         const data=await result.json();if(!result.ok)throw new Error(data.error||'Verification failed');status.textContent='Owner action verified. Return to DeepSeek Harness.';
       }
       run.hidden=true;
-    }catch(error){status.textContent=(error&&error.message)||'Verification was not completed.';run.disabled=false}
+    }catch(error){
+      const name=(error&&error.name)||'';const message=(error&&error.message)||'Verification was not completed.';
+      const code=name==='NotSupportedError'?'unsupported-authenticator':name==='SecurityError'?'origin-mismatch':name==='AbortError'?'cancelled':name==='NotAllowedError'&&/timed? ?out/i.test(message)?'timed-out':'cancelled';
+      try{await fetch('/api/owner/fail?id='+encodeURIComponent(id),{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({code,message})})}catch(_){}
+      status.textContent=message;run.disabled=false;
+    }
   };
   load().catch(()=>{copy.textContent='The owner verification page could not load.'});
 })();
@@ -740,6 +763,7 @@ export class OwnerVerificationService implements OwnerProofVerifier {
       state: 'pending',
       unsigned,
       devicePublicKey: input.device.publicKey,
+      ...(input.context === undefined ? {} : { context: { ...input.context } }),
     }
     this.pending.set(requestId, pending)
     return {
@@ -767,6 +791,36 @@ export class OwnerVerificationService implements OwnerProofVerifier {
         : {}),
       ...(pending.error === undefined ? {} : { error: { ...pending.error } }),
     }
+  }
+
+  /** Report a browser or authenticator failure without waiting for the generic timeout. */
+  failRequest(requestId: string, code: string, message?: string): OwnerVerificationRequestView {
+    const pending = this.pending.get(requestId)
+    if (pending === undefined) {
+      throw new OwnerVerificationError('invalid-request', 'owner verification request is unknown')
+    }
+    if (pending.state === 'pending') {
+      const allowed = new Set([
+        'unsupported-authenticator',
+        'cancelled',
+        'timed-out',
+        'missing-browser',
+        'origin-mismatch',
+      ])
+      pending.state = 'failed'
+      pending.error = {
+        code: allowed.has(code) ? (code as OwnerVerificationErrorCode) : 'invalid-request',
+        message:
+          message === undefined || message.trim() === ''
+            ? 'owner verification was not completed'
+            : message,
+      }
+    }
+    const view = this.getRequest(requestId)
+    if (view === undefined) {
+      throw new OwnerVerificationError('invalid-request', 'owner verification request is unknown')
+    }
+    return view
   }
 
   /** Complete a registration with the browser credential response. */
@@ -1094,6 +1148,22 @@ export class OwnerVerificationService implements OwnerProofVerifier {
         jsonResponse(response, 200, view)
         return
       }
+      if (request.method === 'POST' && url.pathname === '/api/owner/fail') {
+        if (request.headers.origin !== undefined && request.headers.origin !== this.origin) {
+          jsonResponse(response, 403, { error: 'origin mismatch' })
+          return
+        }
+        const body = await readJsonBody(request)
+        const record =
+          typeof body === 'object' && body !== null ? (body as Record<string, unknown>) : {}
+        const view = this.failRequest(
+          url.searchParams.get('id') ?? '',
+          typeof record.code === 'string' ? record.code : 'invalid-request',
+          typeof record.message === 'string' ? record.message : undefined,
+        )
+        jsonResponse(response, 200, { ok: true, request: view })
+        return
+      }
       if (
         request.method === 'POST' &&
         (url.pathname === '/api/owner/register' || url.pathname === '/api/owner/assert')
@@ -1144,6 +1214,10 @@ export class OwnerVerificationService implements OwnerProofVerifier {
           challenge: pending.challenge,
           rpId: this.rpId,
           timeout: this.defaultTtlMs,
+          context: {
+            title: 'Enroll this device as an owner authenticator',
+            ...(pending.label === undefined ? {} : { detail: pending.label }),
+          },
         },
       }
     }
@@ -1155,6 +1229,7 @@ export class OwnerVerificationService implements OwnerProofVerifier {
         rpId: this.rpId,
         timeout: Math.max(1, pending.expiresAt - this.now()),
         allowCredentials: [{ type: 'public-key', id: pending.unsigned.credentialId }],
+        ...(pending.context === undefined ? {} : { context: pending.context }),
       },
     }
   }

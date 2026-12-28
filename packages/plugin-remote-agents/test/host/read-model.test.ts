@@ -262,4 +262,186 @@ describe('RemoteSessionReadModel', () => {
     })
     await expect(h.readModel.stop('session-1', '')).rejects.toThrow(/request id/)
   })
+
+  it('enforces the configured workspace scope on catalog, history, watch and commands', async () => {
+    const h = harness()
+    const callbacks = {
+      readSession: vi.fn(async (id: string) => {
+        if (id === 'cold-allowed') {
+          return { session: { cwd: 'C:\\work\\project' }, events: [] }
+        }
+        if (id === 'cold-denied') {
+          return { session: { cwd: 'C:\\work\\office' }, events: [] }
+        }
+        throw new Error('session not found')
+      }),
+      readTitle: vi.fn(async () => ({ title: 'Title' })),
+    }
+    const restricted = new RemoteSessionReadModel({
+      nodeId: 'pc-workstation',
+      clusterId: 'cluster-1',
+      controller: h.controller as never,
+      sessions: {
+        get: (id: string) =>
+          id === 'session-1'
+            ? {
+                id,
+                header: { cwd: 'C:\\work\\project' },
+                snapshotEvents: () => h.sessionEvents,
+              }
+            : id === 'session-2'
+              ? {
+                  id,
+                  header: { cwd: 'C:\\work\\office' },
+                  snapshotEvents: () => h.sessionEvents,
+                }
+              : undefined,
+        flush: h.flush,
+      },
+      sessionTitle: {
+        get: () => ({ title: 'Scoped' }),
+      },
+      sessionQuery: callbacks as never,
+      workspaceRegistry: {
+        list: () => [
+          { id: 'ws-alpha', title: 'dsh-studio', path: 'C:\\work\\project' },
+          { id: 'ws-beta', title: 'office', path: 'C:\\work\\office' },
+        ],
+        archivedSessionIds: [],
+      },
+      allowedWorkspaceRoots: ['C:\\work\\project'],
+    })
+    const catalog = await restricted.catalog()
+    expect(catalog.workspaces.map((row) => row.id)).toEqual(['ws-alpha'])
+    expect(catalog.sessions.map((row) => row.sessionId)).toEqual(['session-1'])
+    await expect(restricted.openSession('session-1')).resolves.toMatchObject({
+      sessionId: 'session-1',
+    })
+    await expect(restricted.openSession('cold-allowed')).resolves.toMatchObject({
+      sessionId: 'cold-allowed',
+    })
+    for (const action of [
+      () => restricted.openSession('session-2'),
+      () => restricted.openSession('cold-denied'),
+      () => restricted.stream('session-2'),
+      () => restricted.prompt('session-2', 'hi', 'r1'),
+      () => restricted.stop('session-2', 'r2'),
+      () => restricted.watch('session-2'),
+    ]) {
+      await expect(action()).rejects.toThrow(/permitted workspaces|session not found/)
+    }
+    await expect(restricted.watch('session-1')).resolves.toBeTypeOf('function')
+  })
+
+  it('carries profile and instance identity and environment in composite addresses', async () => {
+    const h = harness()
+    const first = new RemoteSessionReadModel({
+      nodeId: 'pc-workstation',
+      profileId: 'desktop',
+      instanceId: 'instance-a',
+      controller: h.controller as never,
+      sessions: {
+        get: (id: string) =>
+          id === 'session-1'
+            ? {
+                id,
+                header: { cwd: 'C:\\work\\project' },
+                snapshotEvents: () => h.sessionEvents,
+              }
+            : undefined,
+        flush: async () => true,
+      },
+      sessionTitle: { get: () => ({ title: 'Same id' }) },
+      workspaceRegistry: {
+        list: () => [{ id: 'ws-alpha', title: 'project', path: 'C:\\work\\project' }],
+        archivedSessionIds: [],
+      },
+    })
+    const second = new RemoteSessionReadModel({
+      nodeId: 'pc-workstation',
+      profileId: 'web-dev',
+      instanceId: 'instance-b',
+      controller: h.controller as never,
+      sessions: {
+        get: (id: string) =>
+          id === 'session-1'
+            ? {
+                id,
+                header: { cwd: 'C:\\work\\project' },
+                snapshotEvents: () => h.sessionEvents,
+              }
+            : undefined,
+        flush: async () => true,
+      },
+      sessionTitle: { get: () => ({ title: 'Same id' }) },
+      workspaceRegistry: {
+        list: () => [{ id: 'ws-alpha', title: 'project', path: 'C:\\work\\project' }],
+        archivedSessionIds: [],
+      },
+    })
+    const openedFirst = await first.openSession('session-1')
+    const openedSecond = await second.openSession('session-1')
+    expect(openedFirst.address).toMatchObject({
+      nodeId: 'pc-workstation',
+      profileId: 'desktop',
+      instanceId: 'instance-a',
+      sessionId: 'session-1',
+    })
+    expect(openedSecond.address).toMatchObject({
+      profileId: 'web-dev',
+      instanceId: 'instance-b',
+      sessionId: 'session-1',
+    })
+    expect(openedFirst.address).not.toEqual(openedSecond.address)
+    expect(openedFirst.environment).toMatchObject({
+      workspacePath: 'C:\\work\\project',
+      cwd: 'C:\\work\\project',
+      profileId: 'desktop',
+      instanceId: 'instance-a',
+    })
+  })
+
+  it('streams pending interaction changes with cursors', async () => {
+    const h = harness()
+    const opened = await h.readModel.openSession('session-1')
+    expect(opened.interactionCursor).toBe(0)
+    const release = await h.readModel.watch('session-1')
+    const approval = h.interactions.handleApproval(
+      { agent: { id: 'session-1' }, toolName: 'shell', reason: 'Run tests' },
+      async () => 'unavailable',
+    )
+    const streamedOpen = await h.readModel.stream('session-1', opened.cursor, {
+      interactionCursor: opened.interactionCursor,
+    })
+    expect(streamedOpen.interactionEvents).toMatchObject([
+      { type: 'opened', interaction: { kind: 'approval', status: 'pending' } },
+    ])
+    const interaction = h.interactions.pending('session-1')[0]
+    if (interaction === undefined) throw new Error('expected pending interaction')
+    h.readModel.decide(interaction.id, 'allowed-once', 'local-owner-ui', 'decide-1')
+    await expect(approval).resolves.toBe('allowed-once')
+    const streamedDecided = await h.readModel.stream('session-1', opened.cursor, {
+      interactionCursor: streamedOpen.interactionCursor,
+    })
+    expect(streamedDecided.interactionEvents).toMatchObject([
+      { type: 'decided', interaction: { status: 'answered' } },
+    ])
+    const reset = await h.readModel.stream('session-1', opened.cursor, {
+      interactionCursor: 999,
+    })
+    expect(reset).toMatchObject({
+      interactionReset: true,
+      pendingInteractions: [expect.objectContaining({ status: 'answered' })],
+    })
+    release()
+  })
+
+  it('refuses request id reuse across different commands or payloads', async () => {
+    const h = harness()
+    await h.readModel.prompt('session-1', 'first', 'shared-id')
+    await expect(h.readModel.prompt('session-1', 'second', 'shared-id')).rejects.toThrow(
+      /another command/,
+    )
+    await expect(h.readModel.stop('session-1', 'shared-id')).rejects.toThrow(/another command/)
+  })
 })

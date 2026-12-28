@@ -139,6 +139,7 @@ export interface WorkerTaskRequest {
   readonly taskId: string
   readonly attemptId: string
   readonly leaderNodeId: string
+  readonly leadSessionId?: string
   readonly term: number
   readonly epoch: number
   readonly workspaceId?: string
@@ -242,6 +243,7 @@ export interface WorkerAttempt {
   readonly attemptId: string
   readonly nodeId: string
   readonly leaderNodeId: string
+  readonly leadSessionId?: string
   readonly term: number
   readonly epoch: number
   readonly status: WorkerAttemptStatus
@@ -370,6 +372,7 @@ interface StoredAttempt {
   taskId: string
   attemptId: string
   leaderNodeId: string
+  leadSessionId?: string
   term: number
   epoch: number
   workspaceId?: string
@@ -411,6 +414,7 @@ interface NormalizedTaskRequest {
   readonly taskId: string
   readonly attemptId: string
   readonly leaderNodeId: string
+  readonly leadSessionId?: string
   readonly term: number
   readonly epoch: number
   readonly workspaceId?: string
@@ -579,6 +583,7 @@ function copyAttempt(attempt: StoredAttempt, nodeId: string): WorkerAttempt {
     attemptId: attempt.attemptId,
     nodeId,
     leaderNodeId: attempt.leaderNodeId,
+    ...(attempt.leadSessionId === undefined ? {} : { leadSessionId: attempt.leadSessionId }),
     term: attempt.term,
     epoch: attempt.epoch,
     status: attempt.status,
@@ -765,6 +770,15 @@ export class WorkerSupervisor {
       return { ok: false, ...refuse('invalid-request', 'prompt is required') }
     }
     if (
+      input.leadSessionId !== undefined &&
+      (typeof input.leadSessionId !== 'string' || input.leadSessionId.trim() === '')
+    ) {
+      return {
+        ok: false,
+        ...refuse('invalid-request', 'leadSessionId must be a non-empty string'),
+      }
+    }
+    if (
       input.agentPreset !== undefined &&
       (typeof input.agentPreset !== 'string' || input.agentPreset.trim() === '')
     ) {
@@ -831,6 +845,7 @@ export class WorkerSupervisor {
         taskId: input.taskId,
         attemptId: input.attemptId,
         leaderNodeId: input.leaderNodeId,
+        ...(input.leadSessionId === undefined ? {} : { leadSessionId: input.leadSessionId }),
         term: input.term,
         epoch: input.epoch,
         ...(input.workspaceId === undefined ? {} : { workspaceId: input.workspaceId }),
@@ -852,6 +867,7 @@ export class WorkerSupervisor {
           taskId: request.taskId,
           attemptId: request.attemptId,
           leaderNodeId: request.leaderNodeId,
+          leadSessionId: request.leadSessionId ?? null,
           term: request.term,
           epoch: request.epoch,
           workspaceId: request.workspaceId ?? null,
@@ -1161,6 +1177,7 @@ export class WorkerSupervisor {
         taskId: request.taskId,
         attemptId: request.attemptId,
         leaderNodeId: request.leaderNodeId,
+        ...(request.leadSessionId === undefined ? {} : { leadSessionId: request.leadSessionId }),
         term: request.term,
         epoch: request.epoch,
         ...(workspace.workspaceId === undefined ? {} : { workspaceId: workspace.workspaceId }),
@@ -1979,6 +1996,7 @@ export class WorkerSupervisor {
     readonly taskId: string
     readonly attemptId: string
     readonly leadNodeId: string
+    readonly leadSessionId?: string
     readonly status: WorkerAttemptStatus
     readonly updatedAt: number
   }[] {
@@ -1991,6 +2009,9 @@ export class WorkerSupervisor {
               taskId: attempt.taskId,
               attemptId: attempt.attemptId,
               leadNodeId: attempt.leaderNodeId,
+              ...(attempt.leadSessionId === undefined
+                ? {}
+                : { leadSessionId: attempt.leadSessionId }),
               status: attempt.status,
               updatedAt: attempt.updatedAt,
             },

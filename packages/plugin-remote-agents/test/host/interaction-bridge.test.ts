@@ -74,7 +74,10 @@ describe('pending interaction bridge', () => {
     const interaction = firstPending(bridge)
     controller.abort()
     await expect(pending).resolves.toBe('cancelled')
-    expect(bridge.get(interaction.id)).toMatchObject({ status: 'closed' })
+    expect(bridge.get(interaction.id)).toMatchObject({
+      status: 'closed',
+      closedReason: 'cancelled',
+    })
     expect(() => bridge.decide(interaction.id, 'allowed-once', 'local-owner-ui')).toThrow(
       /already closed/,
     )
@@ -99,8 +102,99 @@ describe('pending interaction bridge', () => {
     expect(() => bridge.decide(interaction.id, 'not-an-answer', 'local-owner-ui')).toThrow(
       /answers array/,
     )
-    expect(() => bridge.decide(interaction.id, { answers: [] }, 'local-owner-ui')).not.toThrow()
-    await expect(pending).resolves.toEqual({ answers: [] })
+    expect(() => bridge.decide(interaction.id, { answers: [] }, 'local-owner-ui')).toThrow(
+      /every question needs exactly one answer/,
+    )
+    expect(() =>
+      bridge.decide(
+        interaction.id,
+        { answers: [{ id: 'q1', selected: ['unknown-option'] }] },
+        'local-owner-ui',
+      ),
+    ).toThrow(/not a question option/)
+    expect(bridge.get(interaction.id)).toMatchObject({ status: 'pending' })
+    expect(() =>
+      bridge.decide(
+        interaction.id,
+        { answers: [{ id: 'q1', selected: ['main'] }] },
+        'local-owner-ui',
+      ),
+    ).not.toThrow()
+    await expect(pending).resolves.toEqual({
+      answers: [{ id: 'q1', selected: ['main'] }],
+    })
+  })
+
+  it('records a timeout reason from the DSH deadline abort and exposes expiresAt', async () => {
+    const bridge = new PendingInteractionBridge({ now: () => 1_000 })
+    bridge.watch('session-1')
+    const controller = new AbortController()
+    const pending = bridge.handleQuestion(
+      {
+        agent: { id: 'session-1' },
+        questions: [{ id: 'q1', question: 'Continue?', options: [{ label: 'yes' }] }],
+        timeout: { id: 'deadline-1', remainingMs: 50 },
+        signal: controller.signal,
+      },
+      async () => ({ answers: [] }),
+    )
+    const interaction = firstPending(bridge, 'session-1')
+    expect(interaction).toMatchObject({ expiresAt: 1_050 })
+    controller.abort(
+      Object.assign(new Error('question timed out'), {
+        name: 'TimeoutError',
+        code: 'ASK_TIMED_OUT',
+      }),
+    )
+    await expect(pending).rejects.toThrow(/timed out/i)
+    expect(bridge.get(interaction.id)).toMatchObject({
+      status: 'closed',
+      closedReason: 'timed-out',
+    })
+  })
+
+  it('streams opened, decided and closed interaction events from a consistent cursor', async () => {
+    const bridge = new PendingInteractionBridge()
+    bridge.watch('session-1')
+    const baseline = bridge.snapshot('session-1')
+    expect(baseline).toEqual({ cursor: 0, interactions: [] })
+    const pending = bridge.handleApproval(approvalEvent(), async () => 'unavailable')
+    const opened = bridge.eventsSince(baseline.cursor, 'session-1')
+    expect(opened).toMatchObject({
+      reset: false,
+      events: [{ type: 'opened', interaction: { kind: 'approval', status: 'pending' } }],
+    })
+    const interaction = firstPending(bridge, 'session-1')
+    bridge.decide(interaction.id, 'allowed-once', 'local-owner-ui')
+    await expect(pending).resolves.toBe('allowed-once')
+    const decided = bridge.eventsSince(opened.cursor, 'session-1')
+    expect(decided).toMatchObject({
+      reset: false,
+      events: [{ type: 'decided', interaction: { status: 'answered' } }],
+    })
+    expect(bridge.eventsSince(999, 'session-1')).toMatchObject({
+      reset: true,
+      interactions: [{ id: interaction.id, status: 'answered' }],
+    })
+    expect(bridge.snapshot('other-session')).toEqual({
+      cursor: decided.cursor,
+      interactions: [],
+    })
+  })
+
+  it('keeps an idempotent receipt for a retried decision request id', async () => {
+    const bridge = new PendingInteractionBridge()
+    bridge.watch('session-1')
+    const pending = bridge.handleApproval(approvalEvent(), async () => 'unavailable')
+    const interaction = firstPending(bridge)
+    const first = bridge.decide(interaction.id, 'allowed-once', 'remote-owner', 'decision-1')
+    await expect(pending).resolves.toBe('allowed-once')
+    expect(bridge.decide(interaction.id, 'allowed-once', 'remote-owner', 'decision-1')).toEqual(
+      first,
+    )
+    expect(() => bridge.decide(interaction.id, 'rejected', 'remote-owner', 'decision-1')).toThrow(
+      /already used for another decision/,
+    )
   })
 
   it('does not claim a question once aborted or after dispose', async () => {

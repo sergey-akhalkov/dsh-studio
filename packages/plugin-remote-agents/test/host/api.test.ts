@@ -277,7 +277,12 @@ describe('remote agents Host HTTP routes', () => {
       body: JSON.stringify({ node: 'local', interactionId: 'i1', value: 'allowed-once' }),
     })
     expect(local.status).toBe(200)
-    expect(h.readModel.decide).toHaveBeenCalledWith('i1', 'allowed-once', 'local-owner-ui')
+    expect(h.readModel.decide).toHaveBeenCalledWith(
+      'i1',
+      'allowed-once',
+      'local-owner-ui',
+      expect.any(String),
+    )
 
     const refused = await call(h.routes, ROUTES.decision, {
       method: 'POST',
@@ -290,13 +295,19 @@ describe('remote agents Host HTTP routes', () => {
     const proof = { version: 1, proofId: 'p1' }
     const remote = await call(h.routes, ROUTES.decision, {
       method: 'POST',
-      body: JSON.stringify({ node: 'pc-b', interactionId: 'i2', value: 'allowed-once', proof }),
+      body: JSON.stringify({
+        node: 'pc-b',
+        interactionId: 'i2',
+        value: 'allowed-once',
+        proof,
+        requestId: 'decision-1',
+      }),
     })
     expect(remote.status).toBe(200)
     expect(h.requestPeer).toHaveBeenCalledWith(
       'pc-b',
       REMOTE_AGENTS_RPC_METHODS.remoteDecision,
-      { interactionId: 'i2', value: 'allowed-once', proof },
+      { interactionId: 'i2', value: 'allowed-once', proof, requestId: 'decision-1' },
       8000,
     )
   })

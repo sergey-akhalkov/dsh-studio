@@ -1,7 +1,7 @@
 import { type OwnerAuthorityConfig, type OwnerDeviceRecord, type OwnerDeviceRegistration, type OwnerProof, type OwnerProofBinding, type OwnerProofVerifier } from '@dsh-studio/mesh-core';
 export declare const DEFAULT_OWNER_ORIGIN = "http://localhost:47823";
 export declare const DEFAULT_OWNER_RP_ID = "localhost";
-export type OwnerVerificationErrorCode = 'owner-ui-unavailable' | 'busy-port' | 'origin-mismatch' | 'invalid-request' | 'invalid-registration' | 'invalid-assertion' | 'unsupported-authenticator' | 'user-verification-required' | 'timed-out' | 'not-started';
+export type OwnerVerificationErrorCode = 'owner-ui-unavailable' | 'busy-port' | 'origin-mismatch' | 'invalid-request' | 'invalid-registration' | 'invalid-assertion' | 'unsupported-authenticator' | 'user-verification-required' | 'cancelled' | 'missing-browser' | 'timed-out' | 'not-started';
 export declare class OwnerVerificationError extends Error {
     readonly code: OwnerVerificationErrorCode;
     readonly name = "OwnerVerificationError";
@@ -26,6 +26,12 @@ export interface OwnerAssertionRequest {
     readonly device: Pick<OwnerDeviceRecord, 'credentialId' | 'publicKey' | 'rpId' | 'origin'>;
     readonly binding: OwnerProofBinding;
     readonly ttlMs?: number;
+    readonly context?: {
+        readonly title: string;
+        readonly detail?: string;
+        readonly action?: string;
+        readonly targetNode?: string;
+    };
 }
 export type OwnerVerificationRequestState = 'pending' | 'completed' | 'failed';
 export interface OwnerVerificationRequestView {
@@ -75,6 +81,8 @@ export declare class OwnerVerificationService implements OwnerProofVerifier {
     beginAssertion(input: OwnerAssertionRequest): OwnerVerificationHandle;
     /** Poll the public state of one ceremony. */
     getRequest(requestId: string): OwnerVerificationRequestView | undefined;
+    /** Report a browser or authenticator failure without waiting for the generic timeout. */
+    failRequest(requestId: string, code: string, message?: string): OwnerVerificationRequestView;
     /** Complete a registration with the browser credential response. */
     completeRegistration(requestId: string, credential: unknown): OwnerDeviceRegistration;
     /** Complete an assertion with the browser credential response. */

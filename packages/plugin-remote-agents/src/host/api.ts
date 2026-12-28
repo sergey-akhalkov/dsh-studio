@@ -4,11 +4,16 @@
  * The Client talks only to its local Host; this Host reads peers over the
  * authenticated mesh and owns the loopback owner verification ceremony.
  */
-import { LOCAL_OWNER_UI } from './cluster.js'
+
+import { randomUUID } from 'node:crypto'
+import { ownerTrustCommandBinding } from '@dsh-studio/mesh-core'
+import { LOCAL_OWNER_UI, nodeRevokeProofBinding } from './cluster.js'
+import type { BridgeInteraction } from './interaction-bridge.js'
 import { REMOTE_AGENTS_RPC_METHODS } from './network.js'
 import type { OwnerVerificationService } from './owner-verification.js'
 import {
   type RemoteCatalog,
+  type RemoteCommandOutcome,
   type RemoteSessionOpen,
   type RemoteSessionStream,
   remoteInteractionProofBinding,
@@ -26,6 +31,10 @@ export const ROUTES = {
   decision: `${API_BASE}/decision`,
   owner: `${API_BASE}/owner`,
   ownerBegin: `${API_BASE}/owner/begin`,
+  ownerFail: `${API_BASE}/owner/fail`,
+  relations: `${API_BASE}/relations`,
+  admin: `${API_BASE}/admin`,
+  adminBegin: `${API_BASE}/admin/begin`,
 } as const
 
 interface FetchRoute {
@@ -60,13 +69,55 @@ function errorResponse(error: unknown, nodeId?: string): Response {
         ? 403
         : code === 'session-not-found' || code === 'interaction-not-found'
           ? 404
-          : code === 'interaction-closed'
+          : code === 'interaction-closed' || code === 'request-id-conflict'
             ? 409
             : 503
   return json(status, {
     ok: false,
     error: { code, message, ...(nodeId === undefined ? {} : { nodeId }) },
   })
+}
+
+const DEFINITE_COMMAND_REFUSALS = new Set([
+  'invalid-request',
+  'forbidden',
+  'not-trusted',
+  'node-revoked',
+  'session-not-found',
+  'owner-proof-required',
+  'invalid-proof',
+  'interaction-not-found',
+  'interaction-closed',
+  'request-id-conflict',
+  'unconfigured',
+  'node-offline',
+  'unknown-owner-device',
+  'origin-mismatch',
+])
+
+function transportOutcome(
+  error: unknown,
+  requestId: string,
+  sessionId: string,
+): {
+  readonly requestId: string
+  readonly sessionId: string
+  readonly outcome: 'refused' | 'unknown'
+  readonly code: string
+  readonly message: string
+} {
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code: unknown }).code)
+      : 'delivery-unknown'
+  const definite = DEFINITE_COMMAND_REFUSALS.has(code)
+  return {
+    requestId,
+    sessionId,
+    outcome: definite ? 'refused' : 'unknown',
+    code: definite ? code : 'delivery-unknown',
+    message: error instanceof Error ? error.message : 'the addressed command outcome is unknown',
+  }
 }
 
 async function readJson(request: Request): Promise<Record<string, unknown>> {
@@ -202,7 +253,89 @@ export function registerRemoteAgentsRoutes(
           }
         }),
       )
-      return json(200, { ok: true, configured: true, localNodeId: self, peers })
+      let local: RemoteCatalog | undefined
+      try {
+        local = await runtime.readModel.catalog()
+      } catch {
+        local = undefined
+      }
+      return json(200, {
+        ok: true,
+        configured: true,
+        localNodeId: self,
+        peers,
+        ...(local === undefined ? {} : { local }),
+      })
+    },
+  }
+
+  const relationsRoute: FetchRoute = {
+    path: ROUTES.relations,
+    methods: ['GET'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      const url = new URL(request.url)
+      const sessionId = url.searchParams.get('sessionId') ?? ''
+      try {
+        const status = runtime.cluster.status()
+        if (!status.configured || status.nodeId === undefined) {
+          return json(200, { ok: true, kind: 'none', rows: [] })
+        }
+        const self = status.nodeId
+        const catalogs: RemoteCatalog[] = []
+        try {
+          catalogs.push(await runtime.readModel.catalog())
+        } catch {
+          // Local catalog failure still lets paired catalogs answer.
+        }
+        const trusted = runtime.cluster.adminStatus(LOCAL_OWNER_UI).trustedNodes
+        await Promise.all(
+          trusted
+            .filter(
+              (node) =>
+                node.nodeId !== self &&
+                runtime.cluster.isNodeTrusted(node.nodeId) &&
+                !runtime.cluster.isNodeRevoked(node.nodeId),
+            )
+            .map(async (node) => {
+              try {
+                catalogs.push(
+                  await runtime.requestPeer<RemoteCatalog>(
+                    node.nodeId,
+                    REMOTE_AGENTS_RPC_METHODS.remoteCatalog,
+                    {},
+                    1500,
+                  ),
+                )
+              } catch {
+                // An offline PC contributes no rows but does not break the section.
+              }
+            }),
+        )
+        const allRows = catalogs.flatMap((catalog) => [...catalog.sessions, ...catalog.subagents])
+        const own = allRows.find((row) => row.nodeId === self && row.sessionId === sessionId)
+        if (own?.role === 'lead') {
+          const rows = allRows.filter(
+            (row) => row.role === 'helper' && row.leadSessionId === sessionId,
+          )
+          return json(200, { ok: true, kind: 'lead', rows })
+        }
+        if (own?.role === 'helper') {
+          const lead = allRows.find(
+            (row) =>
+              row.role === 'lead' &&
+              (own.leadSessionId === undefined || row.sessionId === own.leadSessionId),
+          )
+          return json(200, {
+            ok: true,
+            kind: 'helper',
+            rows: lead === undefined ? [] : [lead],
+          })
+        }
+        return json(200, { ok: true, kind: 'none', rows: [] })
+      } catch (error) {
+        return errorResponse(error)
+      }
     },
   }
 
@@ -279,13 +412,19 @@ export function registerRemoteAgentsRoutes(
         }
         const cursor = url.searchParams.get('cursor')
         const limit = url.searchParams.get('limit')
+        const interactionCursor = url.searchParams.get('interactionCursor')
         const self = localNodeId()
         const result: RemoteSessionStream =
           nodeId === self
             ? await runtime.readModel.stream(
                 sessionId,
                 cursor === null ? undefined : Number(cursor),
-                limit === null ? {} : { limit: Number(limit) },
+                {
+                  ...(limit === null ? {} : { limit: Number(limit) }),
+                  ...(interactionCursor === null
+                    ? {}
+                    : { interactionCursor: Number(interactionCursor) }),
+                },
               )
             : await runtime.requestPeer<RemoteSessionStream>(
                 nodeId,
@@ -294,6 +433,9 @@ export function registerRemoteAgentsRoutes(
                   sessionId,
                   ...(cursor === null ? {} : { cursor: Number(cursor) }),
                   ...(limit === null ? {} : { limit: Number(limit) }),
+                  ...(interactionCursor === null
+                    ? {}
+                    : { interactionCursor: Number(interactionCursor) }),
                 },
                 4000,
               )
@@ -316,15 +458,21 @@ export function registerRemoteAgentsRoutes(
         const text = stringField(body, 'text')
         const requestId = stringField(body, 'requestId')
         const self = localNodeId()
-        const outcome =
-          nodeId === self
-            ? await runtime.readModel.prompt(sessionId, text, requestId)
-            : await runtime.requestPeer(
-                nodeId,
-                REMOTE_AGENTS_RPC_METHODS.remotePrompt,
-                { sessionId, text, requestId },
-                10_000,
-              )
+        let outcome: RemoteCommandOutcome
+        if (nodeId === self) {
+          outcome = await runtime.readModel.prompt(sessionId, text, requestId)
+        } else {
+          try {
+            outcome = await runtime.requestPeer(
+              nodeId,
+              REMOTE_AGENTS_RPC_METHODS.remotePrompt,
+              { sessionId, text, requestId },
+              10_000,
+            )
+          } catch (error) {
+            outcome = transportOutcome(error, requestId, sessionId)
+          }
+        }
         return json(200, { ok: true, nodeId, outcome })
       } catch (error) {
         return errorResponse(error)
@@ -343,15 +491,21 @@ export function registerRemoteAgentsRoutes(
         const sessionId = stringField(body, 'sessionId')
         const requestId = stringField(body, 'requestId')
         const self = localNodeId()
-        const outcome =
-          nodeId === self
-            ? await runtime.readModel.stop(sessionId, requestId)
-            : await runtime.requestPeer(
-                nodeId,
-                REMOTE_AGENTS_RPC_METHODS.remoteStop,
-                { sessionId, requestId },
-                5000,
-              )
+        let outcome: RemoteCommandOutcome
+        if (nodeId === self) {
+          outcome = await runtime.readModel.stop(sessionId, requestId)
+        } else {
+          try {
+            outcome = await runtime.requestPeer(
+              nodeId,
+              REMOTE_AGENTS_RPC_METHODS.remoteStop,
+              { sessionId, requestId },
+              5000,
+            )
+          } catch (error) {
+            outcome = transportOutcome(error, requestId, sessionId)
+          }
+        }
         return json(200, { ok: true, nodeId, outcome })
       } catch (error) {
         return errorResponse(error)
@@ -371,9 +525,18 @@ export function registerRemoteAgentsRoutes(
         if (body.value === undefined) {
           throw Object.assign(new Error('value is required'), { code: 'invalid-request' })
         }
+        const requestId =
+          typeof body.requestId === 'string' && body.requestId.trim() !== ''
+            ? body.requestId
+            : randomUUID()
         const self = localNodeId()
         if (nodeId === self) {
-          const decided = runtime.readModel.decide(interactionId, body.value, 'local-owner-ui')
+          const decided = runtime.readModel.decide(
+            interactionId,
+            body.value,
+            'local-owner-ui',
+            requestId,
+          )
           return json(200, { ok: true, nodeId, interaction: decided })
         }
         if (body.proof === undefined || body.proof === null) {
@@ -381,12 +544,33 @@ export function registerRemoteAgentsRoutes(
             code: 'owner-proof-required',
           })
         }
-        const decided = await runtime.requestPeer(
-          nodeId,
-          REMOTE_AGENTS_RPC_METHODS.remoteDecision,
-          { interactionId, value: body.value, proof: body.proof },
-          8000,
-        )
+        let decided: unknown
+        try {
+          decided = await runtime.requestPeer(
+            nodeId,
+            REMOTE_AGENTS_RPC_METHODS.remoteDecision,
+            { interactionId, value: body.value, proof: body.proof, requestId },
+            8000,
+          )
+        } catch (error) {
+          const code =
+            typeof error === 'object' && error !== null && 'code' in error
+              ? String((error as { code: unknown }).code)
+              : 'delivery-unknown'
+          if (DEFINITE_COMMAND_REFUSALS.has(code)) throw error
+          return json(200, {
+            ok: true,
+            nodeId,
+            outcome: {
+              requestId,
+              interactionId,
+              outcome: 'unknown',
+              code: 'delivery-unknown',
+              message:
+                error instanceof Error ? error.message : 'decision delivery could not be confirmed',
+            },
+          })
+        }
         return json(200, { ok: true, nodeId, interaction: decided })
       } catch (error) {
         return errorResponse(error)
@@ -438,13 +622,41 @@ export function registerRemoteAgentsRoutes(
             })
           }
           let binding: unknown
+          let context:
+            | { title: string; detail?: string; action?: string; targetNode?: string }
+            | undefined
           if (body.interaction !== undefined && typeof body.node === 'string') {
-            const interaction = body.interaction as Parameters<
-              typeof remoteInteractionProofBinding
-            >[0]
+            const interaction = body.interaction as BridgeInteraction
+            const action =
+              interaction.kind === 'approval'
+                ? body.value === 'allowed-once'
+                  ? 'Approve'
+                  : body.value === 'rejected'
+                    ? 'Deny'
+                    : 'Decide'
+                : 'Answer question'
+            const detail =
+              interaction.kind === 'approval'
+                ? `${interaction.toolName ?? 'tool'}${interaction.reason === undefined ? '' : ` — ${interaction.reason}`}`
+                : 'Session question'
+            context = {
+              title: `${action} remote action from ${body.node}`,
+              detail,
+              action,
+              targetNode: body.node,
+            }
             binding = remoteInteractionProofBinding(interaction, body.value, body.node)
           } else {
             binding = body.binding
+            context =
+              typeof body.context === 'object' && body.context !== null
+                ? (body.context as {
+                    title: string
+                    detail?: string
+                    action?: string
+                    targetNode?: string
+                  })
+                : undefined
           }
           if (typeof binding !== 'object' || binding === null) {
             throw Object.assign(new Error('proof binding is required'), { code: 'invalid-request' })
@@ -452,12 +664,184 @@ export function registerRemoteAgentsRoutes(
           const handle = owner.beginAssertion({
             device,
             binding: binding as Parameters<typeof owner.beginAssertion>[0]['binding'],
+            ...(context === undefined ? {} : { context }),
           })
           return json(200, { ok: true, handle })
         }
         throw Object.assign(new Error('verification kind must be registration or assertion'), {
           code: 'invalid-request',
         })
+      } catch (error) {
+        return errorResponse(error)
+      }
+    },
+  }
+
+  const ownerFailRoute: FetchRoute = {
+    path: ROUTES.ownerFail,
+    methods: ['POST'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      try {
+        const body = await readJson(request)
+        const requestId = stringField(body, 'requestId')
+        const status = owner.failRequest(
+          requestId,
+          typeof body.code === 'string' ? body.code : 'invalid-request',
+          typeof body.message === 'string' ? body.message : undefined,
+        )
+        return json(200, { ok: true, request: status })
+      } catch (error) {
+        return errorResponse(error)
+      }
+    },
+  }
+
+  const adminRoute: FetchRoute = {
+    path: ROUTES.admin,
+    methods: ['POST'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      try {
+        const body = await readJson(request)
+        const action = stringField(body, 'action')
+        const proof = body.proof
+        switch (action) {
+          case 'configure': {
+            const status = await runtime.cluster.configureCluster(LOCAL_OWNER_UI, {
+              ...(typeof body.role === 'string' ? { role: body.role as never } : {}),
+              ...(typeof body.clusterId === 'string' ? { clusterId: body.clusterId } : {}),
+              ...(typeof body.label === 'string' ? { label: body.label } : {}),
+              ...(body.bootstrapOwner === undefined
+                ? {}
+                : { bootstrapOwner: body.bootstrapOwner as never }),
+            })
+            return json(200, { ok: true, status })
+          }
+          case 'disable': {
+            await runtime.cluster.disable()
+            return json(200, { ok: true, status: runtime.cluster.adminStatus(LOCAL_OWNER_UI) })
+          }
+          case 'reset': {
+            await runtime.cluster.resetLocalCluster(LOCAL_OWNER_UI)
+            return json(200, { ok: true, status: runtime.cluster.adminStatus(LOCAL_OWNER_UI) })
+          }
+          case 'invite': {
+            const invitation = runtime.cluster.createPairingInvitation(
+              LOCAL_OWNER_UI,
+              typeof body.ttlMs === 'number' ? { ttlMs: body.ttlMs } : {},
+            )
+            return json(200, { ok: true, invitation })
+          }
+          case 'pair.confirm': {
+            const invitationId = stringField(body, 'invitationId')
+            const code = stringField(body, 'code')
+            const pending = runtime.cluster.confirmPairingOnTrusted(
+              LOCAL_OWNER_UI,
+              invitationId,
+              code,
+            )
+            return json(200, { ok: true, pending })
+          }
+          case 'pair.join': {
+            const invitation = body.invitation as Parameters<
+              typeof runtime.joinPairingInvitation
+            >[0]
+            const inviterNodeId = stringField(body, 'inviterNodeId')
+            const invitationId = stringField(body, 'invitationId')
+            const code = stringField(body, 'code')
+            await runtime.joinPairingInvitation(invitation, LOCAL_OWNER_UI)
+            await runtime.confirmPairingJoin(invitationId, code, inviterNodeId, LOCAL_OWNER_UI)
+            const trusted = await runtime.finishPairingJoin(inviterNodeId, invitationId)
+            return json(200, { ok: true, trusted })
+          }
+          case 'owner.add': {
+            const registration = body.registration as Parameters<
+              typeof runtime.cluster.addOwnerDevice
+            >[1]
+            const status = await runtime.cluster.addOwnerDevice(
+              LOCAL_OWNER_UI,
+              registration,
+              proof as never,
+            )
+            return json(200, { ok: true, status })
+          }
+          case 'owner.remove': {
+            const credentialId = stringField(body, 'credentialId')
+            const status = await runtime.cluster.removeOwnerDevice(
+              LOCAL_OWNER_UI,
+              credentialId,
+              proof as never,
+            )
+            return json(200, { ok: true, status })
+          }
+          case 'revoke': {
+            const nodeId = stringField(body, 'nodeId')
+            const status = await runtime.cluster.revokeNode(LOCAL_OWNER_UI, nodeId, proof as never)
+            return json(200, { ok: true, status })
+          }
+          default:
+            throw Object.assign(new Error(`unsupported admin action: ${action}`), {
+              code: 'invalid-request',
+            })
+        }
+      } catch (error) {
+        return errorResponse(error)
+      }
+    },
+  }
+
+  const adminBeginRoute: FetchRoute = {
+    path: ROUTES.adminBegin,
+    methods: ['POST'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      try {
+        const body = await readJson(request)
+        const action = stringField(body, 'action')
+        const credentialId = stringField(body, 'credentialId')
+        const status = runtime.cluster.adminStatus(LOCAL_OWNER_UI)
+        const device = status.owners.find((item) => item.credentialId === credentialId)
+        if (device === undefined) {
+          throw Object.assign(new Error('owner device is not trusted'), {
+            code: 'unknown-owner-device',
+          })
+        }
+        if (status.clusterId === undefined) {
+          throw Object.assign(new Error('cluster is not configured'), { code: 'unconfigured' })
+        }
+        let binding: Parameters<typeof owner.beginAssertion>[0]['binding']
+        if (action === 'owner.add') {
+          binding = ownerTrustCommandBinding({
+            clusterId: status.clusterId,
+            kind: 'owner.add',
+            targetNode: status.clusterId,
+            device: body.registration as Parameters<typeof ownerTrustCommandBinding>[0]['device'],
+          })
+        } else if (action === 'owner.remove') {
+          binding = ownerTrustCommandBinding({
+            clusterId: status.clusterId,
+            kind: 'owner.remove',
+            targetNode: status.clusterId,
+            credentialId: stringField(body, 'targetCredentialId'),
+          })
+        } else if (action === 'revoke') {
+          binding = nodeRevokeProofBinding(status.clusterId, stringField(body, 'nodeId'))
+        } else {
+          throw Object.assign(new Error(`unsupported admin verification action: ${action}`), {
+            code: 'invalid-request',
+          })
+        }
+        const handle = owner.beginAssertion({
+          device,
+          binding,
+          context: {
+            title: `Owner verification for ${action}`,
+            action,
+            targetNode: status.clusterId,
+          },
+        })
+        return json(200, { ok: true, handle })
       } catch (error) {
         return errorResponse(error)
       }
@@ -474,6 +858,10 @@ export function registerRemoteAgentsRoutes(
     decisionRoute,
     ownerRoute,
     ownerBeginRoute,
+    ownerFailRoute,
+    relationsRoute,
+    adminRoute,
+    adminBeginRoute,
   ]
   const disposers: (() => void)[] = []
   for (const route of routes) {

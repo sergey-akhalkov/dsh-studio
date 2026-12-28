@@ -45,6 +45,7 @@ export interface BridgeApprovalRequest {
     readonly createdAt: number;
     readonly expiresAt?: number;
     readonly status: 'pending' | 'answered' | 'closed';
+    readonly closedReason?: 'cancelled' | 'timed-out' | 'unavailable';
     readonly decision?: BridgeDecision;
 }
 export interface BridgeQuestionRequest {
@@ -58,9 +59,25 @@ export interface BridgeQuestionRequest {
     readonly createdAt: number;
     readonly expiresAt?: number;
     readonly status: 'pending' | 'answered' | 'closed';
+    readonly closedReason?: 'cancelled' | 'timed-out' | 'unavailable';
     readonly decision?: BridgeDecision;
 }
 export type BridgeInteraction = BridgeApprovalRequest | BridgeQuestionRequest;
+export interface BridgeEvent {
+    readonly seq: number;
+    readonly type: 'opened' | 'decided' | 'closed';
+    readonly interaction: BridgeInteraction;
+}
+export interface BridgeSnapshot {
+    readonly cursor: number;
+    readonly interactions: readonly BridgeInteraction[];
+}
+export interface BridgeEventPage {
+    readonly events: readonly BridgeEvent[];
+    readonly cursor: number;
+    readonly reset: boolean;
+    readonly interactions?: readonly BridgeInteraction[];
+}
 export interface BridgeDecision {
     readonly value: BridgeDecisionValue;
     readonly source: 'local-owner-ui' | 'remote-owner';
@@ -70,6 +87,9 @@ export interface BridgeDecision {
 export declare class PendingInteractionBridge {
     private readonly records;
     private readonly watches;
+    private readonly events;
+    private readonly receipts;
+    private eventSeq;
     private readonly now;
     private disposed;
     constructor(options?: {
@@ -91,11 +111,18 @@ export declare class PendingInteractionBridge {
     /** Pending interactions for one session. */
     pending(sessionId?: string): readonly BridgeInteraction[];
     get(interactionId: string): BridgeInteraction | undefined;
+    /** Consistent baseline for a session view: pending snapshot plus a stream cursor. */
+    snapshot(sessionId?: string): BridgeSnapshot;
+    /** Interaction changes after a cursor, or an explicit reset when the cursor is unusable. */
+    eventsSince(cursor: number | undefined, sessionId?: string): BridgeEventPage;
+    /** Return the recorded answer for an idempotent addressed retry. */
+    receipt(requestId: string): BridgeInteraction | undefined;
     /** Deliver the first valid answer to the original waiting DSH request. */
-    decide(interactionId: string, value: unknown, source: 'local-owner-ui' | 'remote-owner'): BridgeInteraction;
+    decide(interactionId: string, value: unknown, source: 'local-owner-ui' | 'remote-owner', requestId?: string): BridgeInteraction;
     /** Close a pending interaction without applying its action. */
     close(interactionId: string, reason: 'cancelled' | 'unavailable' | 'timed-out'): BridgeInteraction;
     dispose(): void;
     private addRecord;
     private detachAbort;
+    private emit;
 }

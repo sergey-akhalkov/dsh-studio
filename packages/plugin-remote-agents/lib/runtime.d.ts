@@ -20,6 +20,8 @@ export interface RemoteAgentsHostConfig {
     /** Stable profile-level WebAuthn origin; required to activate cluster services. */
     readonly origin?: string;
     readonly hasOwnerUi?: boolean;
+    readonly profileId?: string;
+    readonly instanceId?: string;
     readonly role?: NodeRole;
     readonly nodeId?: string;
     readonly label?: string;
@@ -48,6 +50,8 @@ export interface ResolvedRemoteAgentsHostConfig {
     readonly rpId: string;
     readonly origin: string;
     readonly hasOwnerUi: boolean;
+    readonly profileId: string;
+    readonly instanceId: string;
     readonly role: NodeRole;
     readonly nodeId?: string;
     readonly label?: string;
@@ -98,6 +102,8 @@ export interface RemoteAgentsHostOptions {
     readonly verifier: OwnerProofVerifier;
     readonly registrationVerifier?: OwnerRegistrationVerifier;
     readonly hasOwnerUi: boolean;
+    readonly profileId?: string;
+    readonly instanceId?: string;
     readonly role?: NodeRole;
     readonly nodeId?: string;
     readonly label?: string;
@@ -115,6 +121,11 @@ export interface RemoteAgentsHostOptions {
     readonly leadSessionHost?: LeadSessionHost;
     /** Real DSH session/workspace services for the Host remote read model. */
     readonly readModelServices?: Pick<RemoteReadModelOptions, 'controller' | 'sessions' | 'sessionTitle' | 'sessionQuery' | 'workspaceRegistry'>;
+    /** Workspace allowlist enforced by the remotely reachable read model. */
+    readonly readModelAccess?: {
+        readonly allowedWorkspaceRoots: readonly string[];
+        readonly allowedWorkspaceIds: readonly string[];
+    };
     /** Explicit worker directory, used by tests or a future cross-node transport. */
     readonly workers?: OrchestrationWorkers;
     readonly workerFactory?: (context: RemoteAgentsWorkerFactoryContext) => WorkerSupervisor | undefined;
@@ -162,7 +173,7 @@ export declare class RemoteAgentsHostRuntime implements OrchestrationLeadService
     get readModel(): RemoteSessionReadModel;
     private relationLinks;
     /** Watch a remote session for this peer so its pending interactions are bridged. */
-    touchRemoteWatch(from: string, sessionId: string): void;
+    touchRemoteWatch(from: string, sessionId: string): Promise<void>;
     /** Send one authenticated request to a paired peer over the running mesh. */
     requestPeer<T>(nodeId: string, method: string, params: unknown, timeoutMs?: number): Promise<T>;
     /** Lead-session authority for the currently configured cluster; refuses while unconfigured. */

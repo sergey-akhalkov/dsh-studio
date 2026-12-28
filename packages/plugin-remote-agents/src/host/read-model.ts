@@ -6,7 +6,9 @@
  * commands. Nothing here is replicated through Raft; histories stay local.
  */
 import { randomBytes } from 'node:crypto'
+import { isAbsolute, relative, resolve } from 'node:path'
 import type {
+  AdapterColdSessionSnapshot,
   AdapterPromptContentPart,
   AdapterSession,
   AdapterSessionController,
@@ -16,7 +18,11 @@ import type {
   AdapterSessionTitleService,
 } from '@dsh-studio/mesh-core'
 import { interactionDecisionBinding, type OwnerProofBinding } from '@dsh-studio/mesh-core'
-import { type BridgeInteraction, PendingInteractionBridge } from './interaction-bridge.js'
+import {
+  type BridgeEvent,
+  type BridgeInteraction,
+  PendingInteractionBridge,
+} from './interaction-bridge.js'
 
 const DEFAULT_PAGE_EVENTS = 200
 const MAX_PAGE_EVENTS = 1000
@@ -59,6 +65,12 @@ export interface RemoteRelationLinks {
 export interface RemoteReadModelOptions {
   readonly nodeId: string
   readonly clusterId?: string
+  readonly profileId?: string
+  readonly instanceId?: string
+  /** Workspace roots this Host permits remote views to read and control. */
+  readonly allowedWorkspaceRoots?: readonly string[]
+  /** Workspace ids explicitly permitted regardless of path. */
+  readonly allowedWorkspaceIds?: readonly string[]
   readonly controller?: AdapterSessionController
   readonly sessions?: AdapterSessions
   readonly sessionTitle?: AdapterSessionTitleService
@@ -80,6 +92,8 @@ export interface RemoteWorkspaceRow {
 export interface RemoteSessionRow {
   readonly nodeId: string
   readonly clusterId?: string
+  readonly profileId: string
+  readonly instanceId: string
   readonly sessionId: string
   readonly title: string
   readonly workspaceId?: string
@@ -93,6 +107,16 @@ export interface RemoteSessionRow {
   readonly role?: 'lead' | 'helper'
   readonly leadSessionId?: string
   readonly taskId?: string
+  readonly leadNodeId?: string
+  readonly environment: {
+    readonly nodeId: string
+    readonly profileId: string
+    readonly instanceId: string
+    readonly workspaceId?: string
+    readonly workspaceTitle?: string
+    readonly workspacePath?: string
+    readonly cwd?: string
+  }
   readonly attention: boolean
   readonly attentionCount: number
 }
@@ -100,6 +124,8 @@ export interface RemoteSessionRow {
 export interface RemoteCatalog {
   readonly nodeId: string
   readonly clusterId?: string
+  readonly profileId: string
+  readonly instanceId: string
   readonly workspaces: readonly RemoteWorkspaceRow[]
   readonly sessions: readonly RemoteSessionRow[]
   readonly subagents: readonly RemoteSessionRow[]
@@ -116,7 +142,17 @@ export interface RemoteHistoryEvent {
 export interface RemoteSessionOpen {
   readonly nodeId: string
   readonly clusterId?: string
+  readonly profileId: string
+  readonly instanceId: string
   readonly sessionId: string
+  readonly address: {
+    readonly clusterId?: string
+    readonly nodeId: string
+    readonly profileId: string
+    readonly instanceId: string
+    readonly workspaceId?: string
+    readonly sessionId: string
+  }
   readonly title: string
   readonly session: RemoteSessionRow | null
   readonly history: readonly RemoteHistoryEvent[]
@@ -125,8 +161,11 @@ export interface RemoteSessionOpen {
   readonly reset: boolean
   readonly capabilities: RemoteSessionCapabilities
   readonly pendingInteractions: readonly BridgeInteraction[]
+  readonly interactionCursor: number
+  readonly interactionEvents: readonly BridgeEvent[]
   readonly subagents: readonly RemoteSessionRow[]
   readonly workspace?: RemoteWorkspaceRow
+  readonly environment: RemoteSessionRow['environment']
 }
 
 export interface RemoteSessionStream {
@@ -136,6 +175,10 @@ export interface RemoteSessionStream {
   readonly cursor: number
   readonly truncated: boolean
   readonly reset: boolean
+  readonly interactionEvents: readonly BridgeEvent[]
+  readonly interactionCursor: number
+  readonly interactionReset: boolean
+  readonly pendingInteractions?: readonly BridgeInteraction[]
 }
 
 export interface RemoteSessionCapabilities {
@@ -213,9 +256,17 @@ function pendingCount(
 export class RemoteSessionReadModel {
   readonly nodeId: string
   readonly clusterId?: string
+  readonly profileId: string
+  readonly instanceId: string
   readonly interactions: PendingInteractionBridge
   private readonly options: RemoteReadModelOptions
-  private readonly commandResults = new Map<string, RemoteCommandOutcome>()
+  private readonly commandResults = new Map<
+    string,
+    { readonly fingerprint: string; readonly result: RemoteCommandOutcome }
+  >()
+  private readonly allowedRoots: readonly string[]
+  private readonly allowedWorkspaceIds: ReadonlySet<string>
+  private readonly unrestricted: boolean
   private readonly now: () => number
   private readonly pageEvents: number
 
@@ -225,15 +276,102 @@ export class RemoteSessionReadModel {
     }
     this.options = options
     this.nodeId = options.nodeId
+    this.profileId = options.profileId ?? 'default'
+    this.instanceId = options.instanceId ?? 'default'
     if (options.clusterId !== undefined) this.clusterId = options.clusterId
     this.interactions = options.interactions ?? new PendingInteractionBridge()
     this.now = options.now ?? Date.now
     this.pageEvents = clampLimit(options.pageEvents, DEFAULT_PAGE_EVENTS)
+    this.allowedRoots = (options.allowedWorkspaceRoots ?? []).map((root) => resolve(root))
+    this.allowedWorkspaceIds = new Set(options.allowedWorkspaceIds ?? [])
+    this.unrestricted = this.allowedRoots.length === 0 && this.allowedWorkspaceIds.size === 0
   }
 
   /** Watch a session so the bridge claims its real DSH question/approval requests. */
-  watch(sessionId: string): () => void {
+  async watch(sessionId: string): Promise<() => void> {
+    await this.assertSessionAllowed(sessionId)
     return this.interactions.watch(sessionId)
+  }
+
+  private pathAllowed(path: string | undefined): boolean {
+    if (this.unrestricted) return true
+    if (path === undefined || !isAbsolute(path)) return false
+    const target = resolve(path)
+    return this.allowedRoots.some((root) => {
+      const rel = relative(root, target)
+      return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+    })
+  }
+
+  private workspaceAllowed(
+    workspace: ReadModelWorkspaceLike & { readonly path?: string },
+  ): boolean {
+    if (this.unrestricted) return true
+    return this.allowedWorkspaceIds.has(workspace.id) || this.pathAllowed(workspace.path)
+  }
+
+  private registryWorkspaces(): readonly (ReadModelWorkspaceLike & { readonly path?: string })[] {
+    const listed = this.options.workspaceRegistry?.list?.() ?? []
+    return listed.map((workspace) => {
+      let path = workspace.path
+      if (path === undefined && workspace.defaultEnvironmentId !== undefined) {
+        try {
+          path = this.options.workspaceRegistry?.environments?.mainDirectory(
+            workspace.defaultEnvironmentId,
+          )
+        } catch {
+          path = undefined
+        }
+      }
+      return { ...workspace, ...(path === undefined ? {} : { path }) }
+    })
+  }
+
+  private workspaceForSession(
+    sessionId: string,
+  ): (ReadModelWorkspaceLike & { readonly path?: string }) | undefined {
+    const workspaces = this.registryWorkspaces()
+    const direct = workspaces.find((workspace) => workspace.sessionIds?.includes(sessionId))
+    if (direct !== undefined) return direct
+    try {
+      return this.options.workspaceRegistry?.resolveBySession?.(sessionId)
+    } catch {
+      return undefined
+    }
+  }
+
+  /** Refuse sessions outside the configured permitted workspaces. */
+  async assertSessionAllowed(sessionId: string, depth = 0): Promise<void> {
+    if (this.unrestricted) return
+    if (depth > 8) {
+      throw new ReadModelError('forbidden', 'session relation depth exceeds the permitted scope')
+    }
+    const workspace = this.workspaceForSession(sessionId)
+    if (workspace !== undefined && this.workspaceAllowed(workspace)) return
+    const live = this.options.sessions?.get(sessionId)
+    if (live !== undefined) {
+      if (this.pathAllowed(live.header.cwd)) return
+      if (live.header.parentSession !== undefined) {
+        await this.assertSessionAllowed(live.header.parentSession, depth + 1)
+        return
+      }
+    } else if (this.options.sessionQuery !== undefined) {
+      let snapshot: AdapterColdSessionSnapshot
+      try {
+        snapshot = await this.options.sessionQuery.readSession(sessionId)
+      } catch (error) {
+        throw new ReadModelError(
+          'session-not-found',
+          error instanceof Error ? error.message : 'the session could not be read',
+        )
+      }
+      if (this.pathAllowed(snapshot.session.cwd)) return
+      if (snapshot.session.parentSession !== undefined) {
+        await this.assertSessionAllowed(snapshot.session.parentSession, depth + 1)
+        return
+      }
+    }
+    throw new ReadModelError('forbidden', 'session is outside the permitted workspaces')
   }
 
   /** Pending and recently closed interactions, optionally for one session. */
@@ -244,24 +382,15 @@ export class RemoteSessionReadModel {
   /** Build the real DSH workspace/session catalog for this PC. */
   async catalog(): Promise<RemoteCatalog> {
     const registry = this.options.workspaceRegistry
-    const listed: readonly ReadModelWorkspaceLike[] = registry?.list?.() ?? []
-    const workspaces: RemoteWorkspaceRow[] = listed.map((workspace) => {
-      let path = workspace.path
-      if (path === undefined && workspace.defaultEnvironmentId !== undefined) {
-        try {
-          path = registry?.environments?.mainDirectory(workspace.defaultEnvironmentId)
-        } catch {
-          path = undefined
-        }
-      }
-      return {
-        id: workspace.id,
-        title: workspace.title,
-        ...(path === undefined ? {} : { path }),
-        sessionIds: [...(workspace.sessionIds ?? [])],
-      }
-    })
-    const workspaceById = new Map(workspaces.map((workspace) => [workspace.id, workspace]))
+    const listed = this.registryWorkspaces()
+    const allWorkspaces: RemoteWorkspaceRow[] = listed.map((workspace) => ({
+      id: workspace.id,
+      title: workspace.title,
+      ...(workspace.path === undefined ? {} : { path: workspace.path }),
+      sessionIds: [...(workspace.sessionIds ?? [])],
+    }))
+    const workspaces = allWorkspaces.filter((workspace) => this.workspaceAllowed(workspace))
+    const workspaceById = new Map(allWorkspaces.map((workspace) => [workspace.id, workspace]))
     const archived = new Set(registry?.archivedSessionIds ?? [])
     const relations = this.options.relations?.() ?? {}
     const lead = relations.lead
@@ -285,8 +414,7 @@ export class RemoteSessionReadModel {
       }
     }
 
-    const sessions: RemoteSessionRow[] = []
-    const subagents: RemoteSessionRow[] = []
+    const allRows: RemoteSessionRow[] = []
     for (const item of items) {
       if (!isNonEmptyString(item.sessionId)) continue
       const live = this.options.sessions?.get(item.sessionId)
@@ -307,7 +435,7 @@ export class RemoteSessionReadModel {
         }
       }
       let workspaceId: string | undefined
-      for (const workspace of workspaces) {
+      for (const workspace of allWorkspaces) {
         if (workspace.sessionIds.includes(item.sessionId)) {
           workspaceId = workspace.id
           break
@@ -321,7 +449,7 @@ export class RemoteSessionReadModel {
         }
       }
       if (workspaceId === undefined && cwd !== undefined) {
-        const match = workspaces.find(
+        const match = allWorkspaces.find(
           (workspace) =>
             workspace.path !== undefined &&
             (cwd === workspace.path ||
@@ -333,12 +461,13 @@ export class RemoteSessionReadModel {
       if (workspaceId !== undefined && !workspaceById.has(workspaceId)) workspaceId = undefined
       const interactionCount = pendingCount(this.interactions, item.sessionId)
       const helper = helpers.get(item.sessionId)
-      const isSubagent = origin === 'subagent' || parentSessionId !== undefined
       const isLead =
         lead !== undefined && lead.sessionId === item.sessionId && lead.nodeId === this.nodeId
       const row: RemoteSessionRow = {
         nodeId: this.nodeId,
         ...(this.clusterId === undefined ? {} : { clusterId: this.clusterId }),
+        profileId: this.profileId,
+        instanceId: this.instanceId,
         sessionId: item.sessionId,
         title: title ?? shortId(item.sessionId),
         ...(workspaceId === undefined ? {} : { workspaceId }),
@@ -364,16 +493,63 @@ export class RemoteSessionReadModel {
                   ? {}
                   : { leadSessionId: helper.leadSessionId }),
                 ...(helper.taskId === undefined ? {} : { taskId: helper.taskId }),
+                ...(helper.leadNodeId === undefined ? {} : { leadNodeId: helper.leadNodeId }),
               }),
+        environment: {
+          nodeId: this.nodeId,
+          profileId: this.profileId,
+          instanceId: this.instanceId,
+          ...(workspaceId === undefined ? {} : { workspaceId }),
+          ...(workspaceId === undefined || workspaceById.get(workspaceId)?.title === undefined
+            ? {}
+            : { workspaceTitle: workspaceById.get(workspaceId)?.title }),
+          ...(workspaceId === undefined || workspaceById.get(workspaceId)?.path === undefined
+            ? {}
+            : { workspacePath: workspaceById.get(workspaceId)?.path }),
+          ...(cwd === undefined ? {} : { cwd }),
+        },
         attention: interactionCount > 0,
         attentionCount: interactionCount,
       }
-      if (isSubagent) subagents.push(row)
-      else sessions.push(row)
+      allRows.push(row)
+    }
+    const allowedWorkspaceIds = new Set(workspaces.map((workspace) => workspace.id))
+    const allowedSessionIds = new Set<string>()
+    const sessions: RemoteSessionRow[] = []
+    const subagents: RemoteSessionRow[] = []
+    if (this.unrestricted) {
+      for (const row of allRows) {
+        allowedSessionIds.add(row.sessionId)
+        if (row.origin === 'subagent' || row.parentSessionId !== undefined) subagents.push(row)
+        else sessions.push(row)
+      }
+    } else {
+      let changed = true
+      while (changed) {
+        changed = false
+        for (const row of allRows) {
+          if (allowedSessionIds.has(row.sessionId)) continue
+          const allowed =
+            (row.workspaceId !== undefined && allowedWorkspaceIds.has(row.workspaceId)) ||
+            this.pathAllowed(row.cwd) ||
+            (row.parentSessionId !== undefined && allowedSessionIds.has(row.parentSessionId))
+          if (allowed) {
+            allowedSessionIds.add(row.sessionId)
+            changed = true
+          }
+        }
+      }
+      for (const row of allRows) {
+        if (!allowedSessionIds.has(row.sessionId)) continue
+        if (row.origin === 'subagent' || row.parentSessionId !== undefined) subagents.push(row)
+        else sessions.push(row)
+      }
     }
     return {
       nodeId: this.nodeId,
       ...(this.clusterId === undefined ? {} : { clusterId: this.clusterId }),
+      profileId: this.profileId,
+      instanceId: this.instanceId,
       workspaces,
       sessions,
       subagents,
@@ -387,6 +563,7 @@ export class RemoteSessionReadModel {
     options: { readonly afterSeq?: number; readonly limit?: number } = {},
   ): Promise<RemoteSessionOpen> {
     this.assertSessionId(sessionId)
+    await this.assertSessionAllowed(sessionId)
     const view = await this.readEvents(sessionId)
     const limit = clampLimit(options.limit, this.pageEvents)
     let history: readonly RemoteHistoryEvent[]
@@ -396,10 +573,11 @@ export class RemoteSessionReadModel {
       if (!Number.isFinite(options.afterSeq) || options.afterSeq < 0) {
         throw new ReadModelError('invalid-request', 'history cursor is invalid')
       }
-      history = view.events.filter((event) => event.seq > options.afterSeq!)
+      const afterSeq = options.afterSeq
+      history = view.events.filter((event) => event.seq > afterSeq)
       if (
-        options.afterSeq > view.lastSeq ||
-        (view.events.length > 0 && options.afterSeq < (view.firstSeq ?? 0) - 1)
+        afterSeq > view.lastSeq ||
+        (view.events.length > 0 && afterSeq < (view.firstSeq ?? 0) - 1)
       ) {
         reset = true
         history = view.events.slice(-limit)
@@ -421,10 +599,21 @@ export class RemoteSessionReadModel {
       session?.workspaceId === undefined
         ? undefined
         : catalog.workspaces.find((row) => row.id === session.workspaceId)
+    const interactionSnapshot = this.interactions.snapshot(sessionId)
     return {
       nodeId: this.nodeId,
       ...(this.clusterId === undefined ? {} : { clusterId: this.clusterId }),
+      profileId: this.profileId,
+      instanceId: this.instanceId,
       sessionId,
+      address: {
+        ...(this.clusterId === undefined ? {} : { clusterId: this.clusterId }),
+        nodeId: this.nodeId,
+        profileId: this.profileId,
+        instanceId: this.instanceId,
+        ...(session?.workspaceId === undefined ? {} : { workspaceId: session.workspaceId }),
+        sessionId,
+      },
       title: session?.title ?? shortId(sessionId),
       session,
       history,
@@ -439,9 +628,19 @@ export class RemoteSessionReadModel {
         archive: false,
         attachments: false,
       },
-      pendingInteractions: this.interactions.list(sessionId),
+      pendingInteractions: interactionSnapshot.interactions,
+      interactionCursor: interactionSnapshot.cursor,
+      interactionEvents: [],
       subagents: catalog.subagents.filter((row) => row.parentSessionId === sessionId),
       ...(workspace === undefined ? {} : { workspace }),
+      environment: session?.environment ?? {
+        nodeId: this.nodeId,
+        profileId: this.profileId,
+        instanceId: this.instanceId,
+        ...(workspace?.id === undefined ? {} : { workspaceId: workspace.id }),
+        ...(workspace?.title === undefined ? {} : { workspaceTitle: workspace.title }),
+        ...(workspace?.path === undefined ? {} : { workspacePath: workspace.path }),
+      },
     }
   }
 
@@ -449,14 +648,24 @@ export class RemoteSessionReadModel {
   async stream(
     sessionId: string,
     cursor?: number,
-    options: { readonly limit?: number } = {},
+    options: { readonly limit?: number; readonly interactionCursor?: number } = {},
   ): Promise<RemoteSessionStream> {
     this.assertSessionId(sessionId)
+    await this.assertSessionAllowed(sessionId)
     if (cursor !== undefined && (!Number.isFinite(cursor) || cursor < 0)) {
       throw new ReadModelError('invalid-request', 'history cursor is invalid')
     }
     const view = await this.readEvents(sessionId)
     const limit = clampLimit(options.limit, this.pageEvents)
+    const interactionPage = this.interactions.eventsSince(options.interactionCursor, sessionId)
+    const interactionFields = {
+      interactionEvents: interactionPage.events,
+      interactionCursor: interactionPage.cursor,
+      interactionReset: interactionPage.reset,
+      ...(interactionPage.interactions === undefined
+        ? {}
+        : { pendingInteractions: interactionPage.interactions }),
+    }
     if (cursor === undefined)
       return {
         nodeId: this.nodeId,
@@ -465,6 +674,7 @@ export class RemoteSessionReadModel {
         cursor: view.events.at(-1)?.seq ?? 0,
         truncated: view.events.length > limit,
         reset: false,
+        ...interactionFields,
       }
     if (cursor > view.lastSeq || (view.events.length > 0 && cursor < (view.firstSeq ?? 0) - 1)) {
       const events = view.events.slice(-limit)
@@ -475,6 +685,7 @@ export class RemoteSessionReadModel {
         cursor: events.at(-1)?.seq ?? 0,
         truncated: view.events.length > limit,
         reset: true,
+        ...interactionFields,
       }
     }
     const remaining = view.events.filter((event) => event.seq > cursor)
@@ -486,22 +697,33 @@ export class RemoteSessionReadModel {
       cursor: events.at(-1)?.seq ?? cursor,
       truncated: remaining.length > events.length,
       reset: false,
+      ...interactionFields,
     }
   }
 
   /** Deliver a prompt to the real DSH session with request-id idempotence. */
   async prompt(sessionId: string, text: string, requestId: string): Promise<RemoteCommandOutcome> {
     this.assertSessionId(sessionId)
+    await this.assertSessionAllowed(sessionId)
     if (!isNonEmptyString(text)) {
       throw new ReadModelError('invalid-request', 'prompt text is required')
     }
     if (!isNonEmptyString(requestId)) {
       throw new ReadModelError('invalid-request', 'request id is required')
     }
+    const fingerprint = `prompt\u0000${sessionId}\u0000${requestId}\u0000${text}`
     const previous = this.commandResults.get(requestId)
-    if (previous !== undefined) return previous
+    if (previous !== undefined) {
+      if (previous.fingerprint !== fingerprint) {
+        throw new ReadModelError(
+          'request-id-conflict',
+          'request id was already used for another command',
+        )
+      }
+      return previous.result
+    }
     if (this.options.controller === undefined) {
-      return this.record({
+      return this.record(fingerprint, {
         requestId,
         sessionId,
         outcome: 'refused',
@@ -529,7 +751,7 @@ export class RemoteSessionReadModel {
         code: uncertain ? 'delivery-unknown' : 'prompt-refused',
         message: error instanceof Error ? error.message : 'prompt delivery failed',
       }
-      return uncertain ? result : this.record(result)
+      return uncertain ? result : this.record(fingerprint, result)
     }
     const live = this.options.sessions?.get(sessionId)
     if (live === undefined) {
@@ -558,19 +780,29 @@ export class RemoteSessionReadModel {
         }
       }
     }
-    return this.record({ requestId, sessionId, outcome: 'accepted' })
+    return this.record(fingerprint, { requestId, sessionId, outcome: 'accepted' })
   }
 
   /** Stop the current run of a real DSH session. */
   async stop(sessionId: string, requestId: string): Promise<RemoteCommandOutcome> {
     this.assertSessionId(sessionId)
+    await this.assertSessionAllowed(sessionId)
     if (!isNonEmptyString(requestId)) {
       throw new ReadModelError('invalid-request', 'request id is required')
     }
+    const fingerprint = `stop\u0000${sessionId}\u0000${requestId}`
     const previous = this.commandResults.get(requestId)
-    if (previous !== undefined) return previous
+    if (previous !== undefined) {
+      if (previous.fingerprint !== fingerprint) {
+        throw new ReadModelError(
+          'request-id-conflict',
+          'request id was already used for another command',
+        )
+      }
+      return previous.result
+    }
     if (this.options.controller === undefined) {
-      return this.record({
+      return this.record(fingerprint, {
         requestId,
         sessionId,
         outcome: 'refused',
@@ -581,9 +813,9 @@ export class RemoteSessionReadModel {
     try {
       const result = this.options.controller.cancel({ sessionId })
       if (result.accepted === true) {
-        return this.record({ requestId, sessionId, outcome: 'accepted' })
+        return this.record(fingerprint, { requestId, sessionId, outcome: 'accepted' })
       }
-      return this.record({
+      return this.record(fingerprint, {
         requestId,
         sessionId,
         outcome: 'refused',
@@ -592,7 +824,7 @@ export class RemoteSessionReadModel {
       })
     } catch (error) {
       const uncertain = error instanceof Error && error.name === 'TimeoutError'
-      return this.record({
+      return this.record(fingerprint, {
         requestId,
         sessionId,
         outcome: uncertain ? 'unknown' : 'refused',
@@ -607,8 +839,9 @@ export class RemoteSessionReadModel {
     interactionId: string,
     value: unknown,
     source: 'local-owner-ui' | 'remote-owner',
+    requestId?: string,
   ): BridgeInteraction {
-    return this.interactions.decide(interactionId, value, source)
+    return this.interactions.decide(interactionId, value, source, requestId)
   }
 
   private assertSessionId(sessionId: string): void {
@@ -617,8 +850,8 @@ export class RemoteSessionReadModel {
     }
   }
 
-  private record(result: RemoteCommandOutcome): RemoteCommandOutcome {
-    this.commandResults.set(result.requestId, result)
+  private record(fingerprint: string, result: RemoteCommandOutcome): RemoteCommandOutcome {
+    this.commandResults.set(result.requestId, { fingerprint, result })
     if (this.commandResults.size > 512) {
       const first = this.commandResults.keys().next().value
       if (first !== undefined) this.commandResults.delete(first)

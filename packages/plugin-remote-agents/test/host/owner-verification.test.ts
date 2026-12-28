@@ -1,5 +1,6 @@
 import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto'
 import { createServer } from 'node:net'
+import { runInNewContext } from 'node:vm'
 import {
   canonicalOwnerProofMessage,
   type OwnerAuthorityConfig,
@@ -116,9 +117,16 @@ async function startService(): Promise<{
 function registrationResponse(
   pendingChallenge: string,
   credential: ReturnType<typeof makeCredential>,
+  overrides: {
+    readonly flags?: number
+    readonly challenge?: string
+    readonly origin?: string
+    readonly rpId?: string
+    readonly cose?: CborInput
+  } = {},
 ): unknown {
-  const rpIdHash = sha256(credential.rpId)
-  const flags = Buffer.from([0x45])
+  const rpIdHash = sha256(overrides.rpId ?? credential.rpId)
+  const flags = Buffer.from([overrides.flags ?? 0x45])
   const count = Buffer.alloc(4)
   const aaguid = Buffer.alloc(16)
   const idLength = Buffer.alloc(2)
@@ -130,7 +138,7 @@ function registrationResponse(
     aaguid,
     idLength,
     credential.credentialId,
-    cborEncode(credential.cose),
+    cborEncode(overrides.cose ?? credential.cose),
   ])
   const attestation = cborEncode(
     new Map<CborInput, CborInput>([
@@ -142,8 +150,8 @@ function registrationResponse(
   const clientData = Buffer.from(
     JSON.stringify({
       type: 'webauthn.create',
-      challenge: pendingChallenge,
-      origin: credential.origin,
+      challenge: overrides.challenge ?? pendingChallenge,
+      origin: overrides.origin ?? credential.origin,
     }),
   )
   return {
@@ -160,17 +168,23 @@ function registrationResponse(
 function assertionResponse(
   pendingChallenge: string,
   credential: ReturnType<typeof makeCredential>,
+  overrides: {
+    readonly flags?: number
+    readonly challenge?: string
+    readonly origin?: string
+    readonly rpId?: string
+  } = {},
 ): unknown {
   const clientData = Buffer.from(
     JSON.stringify({
       type: 'webauthn.get',
-      challenge: pendingChallenge,
-      origin: credential.origin,
+      challenge: overrides.challenge ?? pendingChallenge,
+      origin: overrides.origin ?? credential.origin,
     }),
   )
   const authData = Buffer.concat([
-    sha256(credential.rpId),
-    Buffer.from([0x05]),
+    sha256(overrides.rpId ?? credential.rpId),
+    Buffer.from([overrides.flags ?? 0x05]),
     Buffer.from([0, 0, 0, 1]),
   ])
   const signature = sign('sha256', Buffer.concat([authData, sha256(clientData)]), {
@@ -244,14 +258,13 @@ describe('plugin-owned loopback owner verification', () => {
       assertionResponse(assertionOptions.challenge, credential),
     )
     expect(proof).toMatchObject({ ...binding, userVerified: true })
-    expect(service.verify(proof, canonicalOwnerProofMessage(proof), registration, config)).toBe(
-      true,
-    )
+    const device = { ...registration, addedAt: 1 }
+    expect(service.verify(proof, canonicalOwnerProofMessage(proof), device, config)).toBe(true)
     expect(
       service.verify(
         { ...proof, payloadHash: 'another-payload' },
         canonicalOwnerProofMessage({ ...proof, payloadHash: 'another-payload' }),
-        registration,
+        device,
         config,
       ),
     ).toBe(false)
@@ -259,7 +272,7 @@ describe('plugin-owned loopback owner verification', () => {
       service.verify(
         proof,
         canonicalOwnerProofMessage({ ...proof, sessionId: 'other-session' }),
-        registration,
+        device,
         config,
       ),
     ).toBe(false)
@@ -377,5 +390,227 @@ describe('plugin-owned loopback owner verification', () => {
     })
     expect((await service.start()).state).toBe('unavailable')
     expect(() => service.beginRegistration()).toThrow(/owner UI/)
+  })
+
+  it('rejects wrong UP/UV flags, challenge, origin, RP hash and unsupported COSE keys', async () => {
+    const { service, config, origin } = await startService()
+    const credential = makeCredential(origin, config.rpId)
+    const badRegistrations: readonly [string, (challenge: string) => unknown][] = [
+      [
+        'user verification',
+        (challenge) => registrationResponse(challenge, credential, { flags: 0x01 }),
+      ],
+      [
+        'user presence',
+        (challenge) => registrationResponse(challenge, credential, { flags: 0x04 }),
+      ],
+      [
+        'challenge',
+        (challenge) => registrationResponse(challenge, credential, { challenge: 'wrong' }),
+      ],
+      [
+        'origin',
+        (challenge) => registrationResponse(challenge, credential, { origin: 'http://evil.local' }),
+      ],
+      [
+        'RP ID hash',
+        (challenge) => registrationResponse(challenge, credential, { rpId: 'evil.local' }),
+      ],
+      [
+        'credential key',
+        (challenge) =>
+          registrationResponse(challenge, credential, {
+            cose: new Map<CborInput, CborInput>([
+              [1, 4],
+              [3, -7],
+            ]),
+          }),
+      ],
+    ]
+    for (const [pattern, make] of badRegistrations) {
+      const pending = service.beginRegistration()
+      const options = await pageOptions(origin, pending.requestId)
+      expect(() =>
+        service.completeRegistration(pending.requestId, make(options.challenge)),
+      ).toThrow(new RegExp(pattern, 'i'))
+      expect(service.getRequest(pending.requestId)).toMatchObject({ state: 'failed' })
+    }
+
+    const registrationRequest = service.beginRegistration()
+    const registrationOptions = await pageOptions(origin, registrationRequest.requestId)
+    const registration = service.completeRegistration(
+      registrationRequest.requestId,
+      registrationResponse(registrationOptions.challenge, credential),
+    )
+    const badAssertions: readonly [string, (challenge: string) => unknown][] = [
+      [
+        'user verification',
+        (challenge) => assertionResponse(challenge, credential, { flags: 0x01 }),
+      ],
+      ['user presence', (challenge) => assertionResponse(challenge, credential, { flags: 0x04 })],
+      [
+        'challenge',
+        (challenge) => assertionResponse(challenge, credential, { challenge: 'wrong' }),
+      ],
+      [
+        'origin',
+        (challenge) => assertionResponse(challenge, credential, { origin: 'http://evil.local' }),
+      ],
+      [
+        'RP ID hash',
+        (challenge) => assertionResponse(challenge, credential, { rpId: 'evil.local' }),
+      ],
+    ]
+    for (const [pattern, make] of badAssertions) {
+      const assertion = service.beginAssertion({ device: registration, binding })
+      const options = await pageOptions(origin, assertion.requestId)
+      expect(() => service.completeAssertion(assertion.requestId, make(options.challenge))).toThrow(
+        new RegExp(pattern, 'i'),
+      )
+      expect(service.getRequest(assertion.requestId)).toMatchObject({ state: 'failed' })
+    }
+  })
+
+  it('reports browser cancellation and missing-browser failures and shows owner context', async () => {
+    const { service, origin } = await startService()
+    const credential = makeCredential(origin, '127.0.0.1')
+    const registrationRequest = service.beginRegistration()
+    const registrationOptions = await pageOptions(origin, registrationRequest.requestId)
+    const registration = service.completeRegistration(
+      registrationRequest.requestId,
+      registrationResponse(registrationOptions.challenge, credential),
+    )
+    const assertion = service.beginAssertion({
+      device: registration,
+      binding,
+      context: {
+        title: 'Approve shell approval from pc-b',
+        detail: 'shell — Run full test suite',
+        action: 'Approve',
+        targetNode: 'pc-b',
+      },
+    })
+    const response = await fetch(
+      `${origin}/api/owner/request?id=${encodeURIComponent(assertion.requestId)}`,
+    )
+    const body = (await response.json()) as {
+      options: { context: { title: string; detail?: string; action?: string; targetNode?: string } }
+    }
+    expect(body.options.context).toMatchObject({
+      title: 'Approve shell approval from pc-b',
+      detail: 'shell — Run full test suite',
+      action: 'Approve',
+      targetNode: 'pc-b',
+    })
+    const failed = service.failRequest(assertion.requestId, 'cancelled', 'owner cancelled')
+    expect(failed).toMatchObject({
+      state: 'failed',
+      error: { code: 'cancelled', message: 'owner cancelled' },
+    })
+
+    const another = service.beginRegistration()
+    const httpFail = await fetch(
+      `${origin}/api/owner/fail?id=${encodeURIComponent(another.requestId)}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin },
+        body: JSON.stringify({ code: 'missing-browser', message: 'no system browser' }),
+      },
+    )
+    expect(httpFail.status).toBe(200)
+    expect(service.getRequest(another.requestId)).toMatchObject({
+      state: 'failed',
+      error: { code: 'missing-browser' },
+    })
+  })
+
+  it('runs the served owner page against a strict WebAuthn boundary and completes an assertion', async () => {
+    const { service, origin, config } = await startService()
+    const credential = makeCredential(origin, config.rpId)
+    const registrationRequest = service.beginRegistration()
+    const registrationOptions = await pageOptions(origin, registrationRequest.requestId)
+    const registration = service.completeRegistration(
+      registrationRequest.requestId,
+      registrationResponse(registrationOptions.challenge, credential),
+    )
+    const assertion = service.beginAssertion({
+      device: registration,
+      binding,
+      context: { title: 'Approve shell approval from pc-b', action: 'Approve', targetNode: 'pc-b' },
+    })
+
+    const page = await fetch(`${origin}/`)
+    const html = await page.text()
+    const match = /<script>([\s\S]*?)<\/script>/u.exec(html)
+    if (match?.[1] === undefined) throw new Error('owner page script not found')
+    const elements: Record<string, Record<string, unknown>> = {
+      copy: { textContent: '' },
+      run: { disabled: true, hidden: false, onclick: undefined },
+      status: { textContent: '' },
+    }
+    const bytes = (value: string): Uint8Array => Buffer.from(value, 'base64url')
+    let sawBinaryCredentialId = false
+    const navigator = {
+      credentials: {
+        async get({ publicKey }: { publicKey: Record<string, unknown> }) {
+          const allow = publicKey.allowCredentials as readonly { id: unknown }[]
+          const first = allow[0]?.id
+          sawBinaryCredentialId = first instanceof Uint8Array
+          const challenge = Buffer.from(publicKey.challenge as Uint8Array).toString('base64url')
+          const raw = assertionResponse(challenge, credential) as {
+            id: string
+            rawId: string
+            type: string
+            response: { clientDataJSON: string; authenticatorData: string; signature: string }
+          }
+          return {
+            id: raw.id,
+            rawId: bytes(raw.rawId),
+            type: 'public-key',
+            response: {
+              clientDataJSON: bytes(raw.response.clientDataJSON),
+              authenticatorData: bytes(raw.response.authenticatorData),
+              signature: bytes(raw.response.signature),
+            },
+          }
+        },
+      },
+    }
+    const fakeFetch = (input: string, init?: RequestInit): Promise<Response> =>
+      fetch(input.startsWith('http') ? input : `${origin}${input}`, init)
+    runInNewContext(match[1], {
+      document: { getElementById: (id: string) => elements[id] },
+      location: { search: `?request=${encodeURIComponent(assertion.requestId)}` },
+      URLSearchParams,
+      navigator,
+      Uint8Array,
+      fetch: fakeFetch,
+      btoa,
+      atob,
+      console,
+    })
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      if (elements.run?.disabled === false) break
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    expect(elements.run?.disabled).toBe(false)
+    expect(String(elements.copy?.textContent)).toContain('Approve shell approval from pc-b')
+    expect(String(elements.copy?.textContent)).toContain('Approve on pc-b')
+    const run = elements.run
+    if (run === undefined) throw new Error('owner page run button is missing')
+    await (run.onclick as () => Promise<void>)()
+    const view = service.getRequest(assertion.requestId)
+    expect(view).toMatchObject({ state: 'completed' })
+    expect(sawBinaryCredentialId).toBe(true)
+    expect(String(elements.status?.textContent)).toContain('verified')
+    if (view?.proof === undefined) throw new Error('expected owner proof from served page')
+    expect(
+      service.verify(
+        view.proof as never,
+        canonicalOwnerProofMessage(view.proof as never),
+        { ...registration, addedAt: 1 },
+        config,
+      ),
+    ).toBe(true)
   })
 })
