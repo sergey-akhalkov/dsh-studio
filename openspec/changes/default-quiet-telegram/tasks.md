@@ -75,8 +75,8 @@
   `docs/telegram.md`, `docs/plugins.md`, `docs/principles.md`, and the root `README.md`; document
   the rolling-upgrade order for the new replicated `topic.patch` command (followers first, old
   leader last or stop-the-world, no new leader or patch before every voter is upgraded, no
-  `/verbose` or `/quiet` in a mixed cluster, old followers ignore it and an old leader may
-  overwrite via stale `topic.bind`); run `pnpm exec biome check --write
+  `/verbose` or `/quiet` in a mixed cluster, old followers do not recognize it so their replica
+  state becomes invalid, old leader may overwrite via stale `topic.bind`); run `pnpm exec biome check --write
   docs/telegram.md docs/plugins.md docs/principles.md README.md` until clean.
 - [x] 3.2 Rebuild and regenerate the packaged artifacts with `pnpm build` and `pnpm gen`, then run
   `pnpm gen:check` and inspect the committed diff to confirm only the expected `lib/**` and setup

@@ -110,10 +110,10 @@ leader changes, restarts, and title refreshes, and never affects another topic. 
 admitted as a session prompt; outside a session topic they are ignored. Topic updates, including
 title refreshes and pins, use the new replicated `topic.patch` command, so upgrade every Hub voter
 before any new node becomes leader or emits a patch: update followers first and the old leader
-last, or stop all nodes for a stop-the-world upgrade. Old followers ignore `topic.patch` and
-diverge; an old leader may overwrite fields through a stale `topic.bind`, keeps streaming by
-default, and may treat an unrecognized command in a topic as a prompt. Do not use `/verbose` or
-`/quiet` in a mixed cluster.
+last, or stop all nodes for a stop-the-world upgrade. Old followers do not recognize `topic.patch`;
+their state machine yields no state for the unknown command, corrupting the replica. An old leader
+may overwrite fields through a stale `topic.bind`, keeps streaming by default, and may treat an
+unrecognized command in a topic as a prompt. Do not use `/verbose` or `/quiet` in a mixed cluster.
 
 Topic text is admitted through `sessionController.prompt` and deduplicated by a stable request id;
 `/stop` cancels only the current turn. `/machines` and `/sessions` list cluster nodes and root

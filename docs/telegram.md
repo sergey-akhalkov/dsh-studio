@@ -440,9 +440,10 @@ rejected as a removed mode.
 - Rolling upgrade: `topic.patch` is a new replicated command sent by title refresh, pin updates,
   and `/verbose` or `/quiet`. Upgrade every Hub voter before any new node becomes leader or emits a
   patch: update followers first and the old leader last, or stop all nodes for a stop-the-world
-  upgrade. Old followers ignore `topic.patch` and diverge, and an old leader can overwrite title,
-  pin, or verbosity through a stale `topic.bind`; do not use `/verbose` or `/quiet` in a mixed
-  cluster. An old leader keeps the pre-change streaming default and may admit an unrecognized
+  upgrade. Old followers do not recognize `topic.patch`; their state machine yields no state for
+  the unknown command, corrupting the replica. An old leader can overwrite title, pin, or
+  verbosity through a stale `topic.bind`; do not use `/verbose` or `/quiet` in a mixed cluster. An
+  old leader keeps the pre-change streaming default and may admit an unrecognized
   `/verbose` or `/quiet` in a session topic as a prompt. Existing topics have no stored mode and
   become quiet automatically; `/verbose` opts a topic in after the upgrade.
 - If the bridge is configured in the setup layer, a profile `cordis.patch.yml` value still wins. Do

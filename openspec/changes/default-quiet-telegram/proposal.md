@@ -56,10 +56,10 @@ Telegram.
 - Rolling-upgrade limitation: the new replicated `topic.patch` command is emitted by title refresh,
   pin updates, and `/verbose` or `/quiet`, so every Hub voter must be upgraded before any new node
   leads or patches (update followers first and the old leader last, or stop the world). Old
-  followers ignore the command and diverge; an old leader keeps streaming by default, admits an
-  unrecognized `/verbose` or `/quiet` in a session topic as a prompt, and may overwrite fields
-  through a stale `topic.bind`. A legacy connector's silent turn-end without final text falls back
-  to the generic completion notice.
+  followers do not recognize the command (their state machine yields no state, corrupting the
+  replica); an old leader keeps streaming by default, admits an unrecognized `/verbose` or `/quiet`
+  in a session topic as a prompt, and may overwrite fields through a stale `topic.bind`. A legacy
+  connector's silent turn-end without final text falls back to the generic completion notice.
 - Other limitations: quiet mode does not reclassify or drop errors or lifecycle notices; only root
   sessions receive topics. A turn whose final assistant message was already streamed in verbose mode
   is not repeated if the topic is switched to `/quiet` before the turn ends because the completion

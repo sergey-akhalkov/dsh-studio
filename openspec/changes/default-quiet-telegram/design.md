@@ -82,9 +82,10 @@ proposing the topic patch and enqueuing one plain notice in the topic:
 
 `topic.patch` is a new replicated command: every title refresh, pin update, and verbosity change
 produces it. A mixed-version cluster is therefore unsafe until all Hub voters run the new state
-machine: an old follower silently ignores the unknown command and diverges from the new leader, and
-an old leader (or a replayed old `topic.bind` snapshot) can later overwrite the title, verbosity, or
-pin with stale values. No capability negotiation exists in the mesh protocol, so the supported
+machine: an old follower has no handler for the unknown command, so its state machine yields no
+state for it and its replica becomes invalid/diverges from the new leader, and an old leader (or a
+replayed old `topic.bind` snapshot) can later overwrite the title, verbosity, or pin with stale
+values. No capability negotiation exists in the mesh protocol, so the supported
 upgrade order is to update followers first and the old leader last (or stop all nodes for a
 stop-the-world upgrade), and not let any new node lead or emit a patch until every voter is
 upgraded. Owners must not use `/verbose` or `/quiet` before that point; an old leader also admits
@@ -123,9 +124,10 @@ those unrecognized commands in a topic as prompts.
 - [Legacy connector events from a mixed-version cluster have no `final`] -> A quiet turn-end without
   `final` sends one generic fallback completion, never silence; no duplicate or malformed message
   is produced.
-- [Mixed-version Hub leadership and the new `topic.patch` command] -> Old followers ignore the
-  unknown `topic.patch` command and diverge; an old leader ignores `verbose`, streams by default,
-  admits `/verbose` or `/quiet` as prompts, and can overwrite title/pin/verbosity through a stale
+- [Mixed-version Hub leadership and the new `topic.patch` command] -> Old followers have no handler
+  for the unknown `topic.patch` command, so their state machine yields no state and their replica
+  becomes invalid/diverges; an old leader ignores `verbose`, streams by default, admits `/verbose`
+  or `/quiet` as prompts, and can overwrite title/pin/verbosity through a stale
   full `topic.bind`. Mitigation: document the safe upgrade order (followers first, old leader last,
   or stop the world; no new leader or patch before every voter is upgraded) and the command
   restriction until then. A capability gate or fallback to `topic.bind` for mixed versions is not

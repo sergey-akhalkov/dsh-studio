@@ -153,7 +153,8 @@ worsened here).
 - `DSH_SKIP_UPDATE=1 pnpm validate:composition`: setup bundle composes on DSH 0.4.0-rc.1 (all
   checks ok).
 - `DSH_SKIP_UPDATE=1 pnpm validate:installer`: passed — `install.ps1 enables the setup on DSH
-  0.4.0-rc.1` (all installer checks ok; final background validator exit code 0).
+  0.4.0-rc.1` (all installer checks ok; background process exit code 0, started on the post-
+  `f0952f43e` tree; later edits were documentation wording only).
 - `openspec validate default-quiet-telegram --strict`: valid.
 
 ## Environment-only limits
