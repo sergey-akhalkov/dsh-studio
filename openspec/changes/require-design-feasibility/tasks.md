@@ -16,7 +16,9 @@
   `packages/plugin-openspec/test/skill-provider.test.ts` with assertions for the feasibility gate
   before options, verified prototype mechanism, unapproved external changes, independent reviewer
   feasibility checks, blocking upstream prerequisites and reassessment when the base or scope
-  changes; run `pnpm exec vitest run packages/plugin-openspec/test/explore-guidance.test.ts
+  changes, direct Propose/Update without Explore, in-scope task feasibility, and suspended or
+  unavailable Codex collaboration keeping the lead-only evidence threshold; run
+  `pnpm exec vitest run packages/plugin-openspec/test/explore-guidance.test.ts
   packages/plugin-openspec/test/skill-provider.test.ts` and expect RED. Then update
   `packages/plugin-openspec/assets/guidance/explore-context.md` and
   `packages/plugin-openspec/assets/guidance/delivery-guidance.md` with concise wording that keeps
@@ -52,4 +54,6 @@
 - [ ] 2.5 GIF — this change has no visible runtime behavior; record that a GIF is not applicable.
 - [ ] 2.6 PR — fetch the target branch, rebase or merge it into the working branch, rerun required
   checks if the base changed, push and open the PR with the change link, review records and gate
-  results only after the owner authorizes publication; leave merging to the owner.
+  results only after the owner authorizes publication; resolve every conflict, rerun the full
+  gate and renew integration review when code or base changed, confirm the PR has no merge
+  conflicts before completion, and leave merging to the owner.

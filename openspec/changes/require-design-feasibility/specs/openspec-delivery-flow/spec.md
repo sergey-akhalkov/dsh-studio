@@ -4,17 +4,25 @@
 
 ### Requirement: Verified design feasibility before options
 
-The delivery guidance SHALL require designs to use actual source and contracts of the pinned/
-installed target version and allowed repositories. `design.md` SHALL record the target base,
-allowed change boundaries, extension points and their scope/data/lifecycle/states, checked
-evidence, dependencies and unresolved assumptions. Options needing missing capabilities, assumed
-or future APIs, or unapproved changes to another repository or product MUST NOT be selectable.
+The delivery guidance SHALL require the lead to verify each essential mechanism before offering
+options or showing prototypes, including direct Propose or Update without Explore. Designs SHALL
+use actual source and contracts of the pinned/installed target version and allowed repositories;
+in-scope tasks SHALL themselves have verified feasibility. `design.md` SHALL record the target
+base, allowed boundaries and checked evidence.
 
 #### Scenario: Option recorded with evidence
 
 - **WHEN** a plan offers an option for UI, API, tool or skill behavior
 - **THEN** `design.md` records the pinned/installed target base, allowed change boundaries, the
   mechanism and its checked evidence, dependencies and unresolved assumptions
+
+#### Scenario: Direct Propose shows no unverified prototype
+
+- **WHEN** Propose or Update has had no preceding Explore and presents options or prototypes
+- **THEN** the lead verifies each essential mechanism before showing them
+- **AND** interactions with unresolved critical assumptions are excluded from selectable or
+  demonstrated behavior
+- **AND** an in-scope task has verified feasibility rather than an unchecked assumption
 
 #### Scenario: Out-of-scope or unavailable dependency
 
@@ -26,14 +34,15 @@ or future APIs, or unapproved changes to another repository or product MUST NOT 
 ### Requirement: Prototype mapping and feasibility reassessment
 
 Approving a prototype MUST NOT authorize changes outside the allowed scope. Approved prototype
-interactions SHALL map to verified existing mechanisms or in-scope tasks. A changed pinned/
-installed platform base, allowed change boundary or approved UX SHALL require reassessment of the
-affected feasibility evidence before the plan remains ready.
+interactions SHALL map to verified existing mechanisms or verified in-scope tasks. A changed
+pinned/installed platform base, allowed change boundary or approved UX SHALL require reassessment
+of the affected feasibility evidence before the plan remains ready.
 
 #### Scenario: Approved prototype maps to mechanisms
 
 - **WHEN** a prototype or UX direction is approved
-- **THEN** every demonstrated interaction maps to a verified existing mechanism or an in-scope task
+- **THEN** every demonstrated interaction maps to a verified existing mechanism or verified
+  in-scope task
 - **AND** approval does not authorize changes outside the allowed scope
 
 #### Scenario: Platform base or scope changes

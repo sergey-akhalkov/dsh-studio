@@ -48,8 +48,10 @@ Update `explore-context.md` in three places:
 
 1. Require both the lead's independent investigation and the Codex draft to verify the essential
    mechanisms of each candidate option against the actual source and contracts of the pinned/
-   installed target version and the allowed repositories. The lead surfaces material disagreements
-   before offering options.
+   installed target version and the allowed repositories. Codex verification applies when
+   collaboration is active and Codex is available; suspended or unavailable collaboration keeps
+   the same evidence threshold in the lead-only draft and discloses the limitation. The lead
+   surfaces material disagreements before offering options.
 2. Add a feasibility gate before showing options or detailed mockups: record each option's target
    version, extension point and scope, data/actions/lifecycle/states, checked evidence,
    dependencies, unresolved assumptions and status. Only confirmed or feasible options are offered
@@ -70,10 +72,12 @@ implementation approval.
 Update `delivery-guidance.md`:
 
 - Under interface criteria and feasibility, require designs to use existing or explicitly in-scope
-  mechanisms of the pinned/installed target version and authorized repositories. Fix the target
-  base, allowed change boundaries and evidence in `design.md`; approval of a mockup does not
-  authorize another repository/product or an external release. Reassess when the platform base,
-  scope or approved UX changes.
+  mechanisms of the pinned/installed target version and authorized repositories before offering
+  options or showing prototypes, including direct Propose/Update without Explore. In-scope tasks
+  must themselves have verified feasibility and unresolved critical assumptions are excluded from
+  selectable or demonstrated interactions. Fix the target base, allowed change boundaries and
+  evidence in `design.md`; approval of a mockup does not authorize another repository/product or
+  an external release. Reassess when the platform base, scope or approved UX changes.
 - In the spec-review criteria, require the reviewer to independently inspect critical existing
   contracts/source and verify allowed scope. Missing capability, unverified mandatory prerequisite
   or unapproved/unavailable external change blocks PASS even when precisely recorded as an
@@ -89,7 +93,8 @@ Update `delivery-guidance.md`:
   validation; Explore still shows the full guidance text.
 - Tests assert the delivered Explore and task-skill guidance contains the gate, prototype and
   review clauses, the rulebook reflects them, guidance assets stay within size budgets and only the
-  intended skills receive them. These are delivery tests, not proof of agent behavior.
+  intended skills receive them. Delivery guidance stays within 10,240 bytes; Explore guidance has
+  no byte-budget assertion. These are delivery tests, not proof of agent behavior.
 
 ## Risks / Trade-offs
 
@@ -102,5 +107,7 @@ Update `delivery-guidance.md`:
 
 ## Migration Plan
 
-The assets are loaded on the next skill invocation; existing loaded skill bodies are unchanged until
-reloaded. Regenerate setup copies and compiled output. No data migration.
+`OpenSpecSkills` reads the guidance assets when the provider is constructed, so updated assets are
+delivered after the OpenSpec provider is recreated by the normal plugin lifecycle, not by hot
+reload; already loaded skill bodies stay unchanged. Regenerate setup copies and compiled output.
+No data migration.

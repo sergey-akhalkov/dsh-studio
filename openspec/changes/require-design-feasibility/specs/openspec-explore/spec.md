@@ -4,19 +4,30 @@
 
 ### Requirement: Feasible option verification in Explore
 
-Before offering options, the Explore guidance SHALL require the lead and independent Codex draft
-to verify each essential mechanism against actual source and contracts of the pinned/installed
-target version and allowed repositories. Options SHALL record their mechanism and checked evidence;
-missing, future-API or unapproved external dependencies MUST NOT be offered as selectable.
+Before offering options, the Explore guidance SHALL require the lead to verify each essential
+mechanism against actual source and contracts of the pinned/installed target version and allowed
+repositories. Active, available Codex collaboration SHALL independently verify the same. Options
+SHALL record checked evidence; missing, future-API or unapproved external dependencies MUST NOT be
+selectable.
 
 #### Scenario: Option verified against real contracts
 
 - **WHEN** Explore offers a UI, API, tool or skill option
-- **THEN** the lead and independent Codex draft verify its essential mechanism against the actual
-  source and contracts of the pinned/installed target version and the allowed repositories
+- **THEN** the lead verifies its essential mechanism against the actual source and contracts of the
+  pinned/installed target version and the allowed repositories
+- **AND** when collaboration is active and Codex is available, the independent Codex draft verifies
+  it too
 - **AND** the lead merges material disagreements before offering options
 - **AND** the offered option states its mechanism, scope, checked evidence, dependencies,
   unresolved assumptions, status and remaining limits
+
+#### Scenario: Collaboration suspended or Codex unavailable
+
+- **WHEN** Explore collaboration is suspended or Codex is unavailable, fails, times out or returns
+  no usable draft
+- **THEN** the lead-only draft keeps the same feasibility evidence threshold and discloses the
+  limitation without fabricating Codex contribution
+- **AND** it does not treat the lead-only check as a review verdict
 
 #### Scenario: Missing or future capability
 
