@@ -65,3 +65,15 @@ Run with the bundled Node runtime on the worktree branch; pnpm pre-hooks were no
 - `node scripts/validate-repo.ts` — exit 0 (2082 files, 26 plugin packages); `node scripts/validate-composition.ts` — exit 0; `node scripts/validate-installer.ts` — exit 0; `openspec validate "add-remote-agents" --strict` — valid.
 - Mounted Web check: installed DSH Web `0.4.0-rc.1` on two isolated throwaway hosts with a virtual authenticator completed cluster creation, LAN discovery, request, matching-code confirmation on both hosts, owner-approved admission, encrypted provisioning and replication of owner trust/worker role; recorded in `reviews/owner-acceptance.md` with screenshots in `reviews/ui/`. This is automated loopback evidence only.
 - These are affected checks for the onboarding change, not the final integration/full gate; 6.1/6.3–6.5 and the remaining 4.8/4.10 acceptance gaps stay open.
+
+## Pre-release full gate for v11.0.0-rc81 (95060a076)
+
+Run directly with bundled Node v24.22.3 before `release-prepare --version 11.0.0-rc81`; pnpm pre-hooks were not invoked for tests/build/generation.
+
+- `node node_modules/typescript/bin/tsc -p tsconfig.check.json --noEmit` — exit 0.
+- `node node_modules/@biomejs/biome/bin/biome check .` — exit 0 (125 warnings, 33 infos, no errors).
+- `node scripts/build.ts` — exit 0 (26 packages, 10 client bundles); `node scripts/generate.ts` — exit 0 (890 files); `node scripts/generate.ts --check` — exit 0.
+- `node node_modules/vitest/vitest.mjs run` — 272 files passed, 1 skipped (273); 3613 tests passed, 5 skipped (3618); exit 0.
+- `node scripts/validate-repo.ts` — exit 0 (2082 files, 26 plugin packages); `node scripts/validate-composition.ts` — exit 0; `node scripts/validate-installer.ts` — exit 0; `openspec validate "add-remote-agents" --strict` — valid; build/generation drift — none.
+- `release-prepare` static gate (`verify:changed:static`: typecheck, lint, build, gen:check, validate:repo) — exit 0; all packages set to `11.0.0-rc81`.
+- This is a clean full-tree run, but not the final delivery acceptance: 4.8 real Windows Hello/hardware/Desktop/two-PC evidence, 4.10 G2/G3 lane evidence, 6.1 refreshed conformance, 6.3 integration review, 6.4 GIF and 6.5 PR/merge closure remain open and are not claimed here.
