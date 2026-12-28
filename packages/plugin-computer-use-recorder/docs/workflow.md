@@ -40,3 +40,7 @@ Record OS build/architecture, DSH and media-runtime versions, DPI/zoom, crop geo
 encoding attempts, final dimensions/bytes/duration, cancellation outcome and whether each check was observed,
 failed or not run. Windows success does not verify macOS. Do not run this matrix against the live profile from a
 hosted session; use a separately authorized test environment.
+
+The opt-in `DSH_RECORDER_ACCEPTANCE=1` Windows suite (`test/windows-acceptance.test.ts`) exercises the packaged
+FFmpeg/gifski runtimes against a disposable sanitized window and verifies the real invalid-HWND failure path.
+The current verification record is in the archived change's `conformance.md`.

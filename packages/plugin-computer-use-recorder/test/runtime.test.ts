@@ -54,8 +54,10 @@ describe('packaged runtime provider', () => {
   })
 
   it('reports unsupported platforms without requesting a runtime', async () => {
-    const provider = new PackagedRuntimeProvider('unused', resolveConfig({}), 'linux', {})
-    await expect(provider.resolve()).rejects.toThrow(/only on Windows Desktop/)
+    for (const platform of ['darwin', 'linux'] as const) {
+      const provider = new PackagedRuntimeProvider('unused', resolveConfig({}), platform, {})
+      await expect(provider.resolve()).rejects.toThrow(/only on Windows Desktop/)
+    }
     const arm = new PackagedRuntimeProvider('unused', resolveConfig({}), 'win32', {}, 'arm64')
     await expect(arm.resolve()).rejects.toThrow(/only on Windows x64 Desktop/)
   })

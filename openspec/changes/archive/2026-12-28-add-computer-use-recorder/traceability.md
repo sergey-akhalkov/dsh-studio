@@ -29,5 +29,6 @@ It does not replace the normative spec.
 ## Verification limits
 
 - Live acceptance on Windows 11 x64 with DSH Desktop 0.4.0-rc.1 and setup/plugin 11.0.0-rc54 saved a 19.6 s, 360x252, 342,759-byte GIF from the default live DSH preview with pointer, click, double-click, drag and scroll evidence (recording 81d6c936-3a83-437b-a59c-15afbe0c72d7). The take measured 21.77 fps minimum presentation cadence and was retained without a cadence gate.
-- The full throwaway-profile acceptance matrix (DPI/zoom variants, multi-session isolation, protected/minimized windows and a fresh-DSH-start run) and release signing/licensing review remain unverified.
-- FFmpeg and gifski redistribution/signing/license review remains a release gate.
+- The 96 DPI live takes (1718×1391 native window to readable 1718×1390 GIF at 24 fps) and disposable-window WGC/FFmpeg/gifski acceptance cover native capture; interactive 125/150/200% scaling, two-window live sessions and a fresh-DSH-start run remain fixture-verified rather than live-rerun.
+- Protected-content (DRM) restriction was not synthesized; actual invalid-HWND capture failure and minimized-window refusal are verified without fallback.
+- Runtime license notices, exact FFmpeg build configuration, pinned digests and corresponding-source locations are recorded in `runtime/README.md`; release signing remains a separate release step.

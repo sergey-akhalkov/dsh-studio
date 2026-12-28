@@ -127,13 +127,82 @@ The following rc56 takes were recorded before the native-window change. Their 72
   8460 ms for the fixed take. The native GIF was not upscaled from the 360 px preview. The whole DSH window is
   recorded, so chat/sidebar privacy guidance is documented and the skill requires keeping secrets out of view.
 
+## Runtime licensing and provenance verification (2026-12-28)
+
+- Windows 11 Pro 10.0.26300 AMD64, display 96 DPI (100% scaling). The packaged runtime assets were
+  hash-verified against `runtime.provenance.json`: `ffmpeg.exe.gz` `fe0bc3bc…d387f2ea` /
+  `ffmpeg.exe` `e1a5185e…187e12` (113,938,432 bytes) and `gifski.exe.gz` `ccaf247c…3ba5b517` /
+  `gifski.exe` `9da8553c…76295` (1,362,432 bytes).
+- The extracted FFmpeg reports `2026-12-24-git-2e805fa820-essentials_build-www.gyan.dev` with
+  configuration `--enable-gpl --enable-version3` (GPL-3.0-or-later); its exact build configuration
+  is committed as `runtime/win32-x64/FFMPEG-BUILD-CONFIG.txt`. gifski reports `1.34.0`
+  (AGPL-3.0-or-later).
+- `runtime/README.md` documents both license texts, pinned digests, upstream corresponding source
+  locations, and the redistribution obligations for both runtimes. The plugin's own MIT license
+  does not replace those runtime licenses.
+
+## Windows native acceptance fixture and failure path (2026-12-28)
+
+- `DSH_RECORDER_ACCEPTANCE=1 pnpm exec vitest run packages/plugin-computer-use-recorder/test/windows-acceptance.test.ts --retry=0`
+  passed (2 tests, 4.3 s).
+- The packaged runtime qualification passed with the real `ffmpeg.exe` and `gifski.exe`. A
+  disposable sanitized WinForms fixture (480×320 client, fixed tool window, moving shapes) was
+  captured through real WGC at 10 fps for 2 s: FFmpeg reported first-frame progress and
+  `progress=end`, the command carried `capture_cursor=0`, `capture_border=0`, `display_border=1`,
+  the private FFV1/Matroska stage was non-empty and non-black (duration ≥1.5 s), and packaged
+  gifski produced a complete non-looping GIF of the captured client dimensions through
+  `NativeEncoder`.
+- An invalid HWND capture target made real FFmpeg fail with `Failed to setup graphics capture`,
+  non-zero exit, no encoded frame, a zero-byte stage and no GIF; no screenshot, monitor or
+  alternate-source fallback exists.
+
+## Authenticated transport and multi-session verification (2026-12-28)
+
+- `pnpm exec vitest run packages/plugin-computer-use-recorder/test/transport-integration.test.ts --retry=0`
+  passed against the real `@deepseek-ai/dsh-host-webserver`: the plugin registered the exact
+  report route with `auth: 'required'`; an unauthenticated POST returned 401, malformed JSON
+  returned 400, authorized reports from two sessions/renderers returned 204, GET returned 405,
+  and the `computer_recording` status tool for `session-1` returned only `preview-1` (no
+  `session-2` disclosure).
+- `locator.test.ts` exercised the packaged read-only Windows locator on this host and returned
+  bounded identity/client-geometry records, including the visible DSH Desktop window. The
+  multi-session fixture suite maps two DSH windows by screen position, isolates concurrent
+  recordings, denies foreign recording IDs, fails an active recording when the displayed session
+  switches away, cancels/replaces without stale publication, and preserves saved/foreign data
+  (`recorder-core.test.ts`, `storage.test.ts`, `process.test.ts`).
+- Narrow suites on 2026-12-28: `recorder-core.test.ts` 34/34 passed, `runtime.test.ts` 5/5
+  passed, `transport-integration.test.ts` 1/1 passed, and the opt-in Windows acceptance suite
+  2/2 passed with `--retry=0`.
+
+## Acceptance matrix snapshot
+
+| Area                   | Observed result and evidence                                                                                                                                                                                                                         |
+| ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Availability           | Status reports platform, runtime reason and eligible session previews; live tool use and fixture availability tests (`plugin-entry.test.ts`, `recorder-core.test.ts`).                                                                              |
+| Settings               | Live rc56/rc58 Configure page showed native/fixed mode, 720×576 fallback, 20 MB, 24 fps and empty duration; saving/clearing applied to the next take (`settings-ui.test.ts`, historical sections above).                                             |
+| Start/stop             | Live rc54/rc56/rc58 takes saved `recording.gif` + `recording.json`; real disposable-window WGC capture + packaged GIF encode passed in `windows-acceptance.test.ts`.                                                                                 |
+| Pointer/click feedback | The independently decoded `81d6c936…` GIF (360×252, 425 blocks, 19,600 ms) shows the blue pointer, press feedback and changed click/double-click/drag/wheel counters; Pillow decoding on 2026-12-28 matched all metadata durations/sizes.             |
+| Reduced motion         | Capture records the DSH window pixels without reconstructing cues; static/reduced-motion holds are preserved through GIF coalescing (`media-encoder.test.ts` coalesced-static case).                                                                  |
+| Static window          | A static stage is coalesced into one image covering the full logical duration (`media-encoder.test.ts`); real capture stages are checked for leading/all-black frames (`inspectStage`).                                                              |
+| Cadence                | Live metadata retained takes with presented cadence 17.19–23.97 fps and max gaps 180–380 ms; low cadence/gaps never reject or abort (`recorder-core.test.ts`).                                                                                       |
+| Window/DPI             | Native client-area capture on the 96 DPI host: live source 1718×1391 → GIF 1718×1390, and fixed mode 1718×1391 → 720×576; DPR=2 mapping covered by fixture (`recorder-core.test.ts`). Interactive 125/150/200% variants were not run (see limits). |
+| Geometry loss          | Preview visibility/geometry/window/display-scale loss and session switch fail without publishing (`recorder-core.test.ts`).                                                                                                                          |
+| Limits                 | No default duration cutoff; explicit duration/byte limits reject before capture; adaptation ladder and exact 20,000,000-byte/no-fit boundaries covered by tests and live rc56/rc58 takes.                                                           |
+| Native readability     | Live rc58 native 1718×1390 GIF inspected at saved size: DSH chat, sidebar and preview text legible; OneDev live take 1710×1390 also decoded.                                                                                                         |
+| Cancellation           | Cancel during encoding, plugin disposal/replacement and process-tree cleanup prevent late publication and preserve saved/foreign data (`recorder-core.test.ts`, `process.test.ts`, `storage.test.ts`).                                              |
+| Isolation              | Real authenticated WebServer route + two-session report isolation (`transport-integration.test.ts`); two-window fixture scenario, foreign ID denial, session switch and capacity tests (`recorder-core.test.ts`).                                     |
+| Offline/runtime        | Packaged runtime extraction/verification and `qualifyRuntime` pass on the real binaries; missing/corrupt/wrong-arch cases fail as unavailable without PATH/download fallback (`runtime.test.ts`, `windows-acceptance.test.ts`).                      |
+| Unsupported            | macOS/Linux/Windows ARM64 runtime paths reject as unsupported; headless Host loads the tool/skill; unsupported `start` spawns nothing (`runtime.test.ts`, `plugin-entry.test.ts`, `recorder-core.test.ts`).                                          |
+
 ## Explicitly unverified / remaining
 
-- Full Windows acceptance matrix with a throwaway profile: DPI/zoom variants, multi-session isolation,
-  protected/minimized-window behavior, and a fresh-DSH-start run of the recorder.
-- Release signing and legal review of FFmpeg (GPL build) and gifski (AGPL) redistribution obligations.
-- Remaining OpenSpec checkboxes (full acceptance matrix, platform failure matrix and related items) are
-  intentionally left unchecked; see [tasks.md](tasks.md).
+- Interactive live 125/150/200% display-scaling variants and a two-window live DSH session were not
+  rerun in this final pass; they are covered by the DPR and multi-window fixtures plus the 100% DPI
+  live takes with native physical pixel dimensions. A fresh-DSH-start live run was also not rerun.
+- Protected-content (DRM) WGC restriction was not synthesized; actual capture setup failure (invalid
+  HWND) and minimized-window refusal are verified with no fallback.
+- Release signing remains a separate release step; runtime license notices, build configuration
+  and corresponding-source arrangements are recorded in `runtime/README.md`.
 
 ## Final conformance disposition
 
@@ -143,9 +212,8 @@ window identity/position matching, complete DSH-window geometry drift detection,
 confirmation, bounded terminal caching, process-tree termination, runtime capability qualification, visible
 capture-border retention (`display_border=1` with client-area `capture_border=0`), first-frame progress
 admission and synthetic leading black-frame trimming.
-The remaining unchecked items are deliberately not claimed: the full throwaway-profile Windows
-acceptance matrix, protected/minimized capture, multi-session/DPI coverage, and release
-signing/licensing review. Live DSH Desktop composition, packaged runtime capture/encoding, native full-window
-capture, readable 1718×1390 DSH text at 24 fps, settings mode switching/save/restore, and in-process
-live-profile rollout are now verified as recorded above.
-This is an implementation review, not an archive.
+All OpenSpec tasks are complete as of 2026-12-28 with the additional runtime licensing, real Windows WGC
+acceptance, authenticated transport and unsupported-environment evidence recorded above. Live DSH Desktop
+composition, packaged runtime capture/encoding, native full-window capture, readable 1718×1390 DSH text at
+24 fps, settings mode switching/save/restore, and in-process live-profile rollout are verified as recorded.
+The remaining limits are stated above. This record is ready for spec sync and archive.

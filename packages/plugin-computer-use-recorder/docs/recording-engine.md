@@ -102,5 +102,8 @@ static 2 s clips); a 24 fps stage encoded at 720×576 with exact 48-frame durati
 schema, native/fixed output modes, no default duration cutoff, explicit configured and per-call limits, live
 per-recording settings snapshots, the settings page, and changed-only set/unset operations. Live DSH Desktop takes
 saved GIFs with pointer/click feedback; an experimental native full-window capture of the live DSH window at
-1718×1391 encoded to a readable 1718×1390 GIF at quality 100. DPI/zoom variants, multi-session acceptance and the
-full Windows matrix remain pending; see [workflow.md](workflow.md).
+1718×1391 encoded to a readable 1718×1390 GIF at quality 100. The authenticated DSH report route, session
+isolation, multi-window mapping, unsupported platforms, minimized-window refusal and real WGC failure paths have
+automated coverage; the opt-in `test/windows-acceptance.test.ts` exercises the packaged runtimes on a disposable
+window. Interactive 125/150/200% scaling and a two-window live DSH run remain covered by fixtures rather than live
+reruns; see [workflow.md](workflow.md) and the OpenSpec conformance record.
