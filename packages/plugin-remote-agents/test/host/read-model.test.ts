@@ -12,7 +12,7 @@ function events(count: number): AdapterSessionEvent[] {
   }))
 }
 
-function makeLive(sessionEvents: AdapterSessionEvent[], cwd = 'C:\\work\\project'): AdapterSession {
+function makeLive(sessionEvents: AdapterSessionEvent[], cwd = '/work/project'): AdapterSession {
   return {
     id: 'session-1',
     header: { cwd },
@@ -61,7 +61,7 @@ function harness() {
     ],
     environments: {
       mainDirectory: (id: string) =>
-        id === 'env-alpha' ? 'C:\\work\\project' : 'C:\\work\\office',
+        id === 'env-alpha' ? '/work/project' : '/work/office',
     },
     archivedSessionIds: ['session-archived'],
   }
@@ -106,8 +106,8 @@ describe('RemoteSessionReadModel', () => {
       nodeId: 'pc-workstation',
       clusterId: 'cluster-1',
       workspaces: [
-        { id: 'ws-alpha', title: 'dsh-studio', path: 'C:\\work\\project' },
-        { id: 'ws-beta', title: 'office', path: 'C:\\work\\office' },
+        { id: 'ws-alpha', title: 'dsh-studio', path: '/work/project' },
+        { id: 'ws-beta', title: 'office', path: '/work/office' },
       ],
     })
     expect(catalog.sessions.map((row) => row.sessionId)).toEqual([
@@ -160,7 +160,7 @@ describe('RemoteSessionReadModel', () => {
     expect(opened.pendingInteractions).toHaveLength(1)
     expect(opened).toMatchObject({ sessionId: 'session-1', title: 'Fix flaky auth tests' })
     expect(opened.subagents.map((row) => row.sessionId)).toEqual(['session-child'])
-    expect(opened.workspace).toMatchObject({ id: 'ws-alpha', path: 'C:\\work\\project' })
+    expect(opened.workspace).toMatchObject({ id: 'ws-alpha', path: '/work/project' })
     expect(opened.capabilities).toMatchObject({
       prompt: true,
       stop: true,
@@ -268,10 +268,10 @@ describe('RemoteSessionReadModel', () => {
     const callbacks = {
       readSession: vi.fn(async (id: string) => {
         if (id === 'cold-allowed') {
-          return { session: { cwd: 'C:\\work\\project' }, events: [] }
+          return { session: { cwd: '/work/project' }, events: [] }
         }
         if (id === 'cold-denied') {
-          return { session: { cwd: 'C:\\work\\office' }, events: [] }
+          return { session: { cwd: '/work/office' }, events: [] }
         }
         throw new Error('session not found')
       }),
@@ -286,13 +286,13 @@ describe('RemoteSessionReadModel', () => {
           id === 'session-1'
             ? {
                 id,
-                header: { cwd: 'C:\\work\\project' },
+                header: { cwd: '/work/project' },
                 snapshotEvents: () => h.sessionEvents,
               }
             : id === 'session-2'
               ? {
                   id,
-                  header: { cwd: 'C:\\work\\office' },
+                  header: { cwd: '/work/office' },
                   snapshotEvents: () => h.sessionEvents,
                 }
               : undefined,
@@ -304,12 +304,12 @@ describe('RemoteSessionReadModel', () => {
       sessionQuery: callbacks as never,
       workspaceRegistry: {
         list: () => [
-          { id: 'ws-alpha', title: 'dsh-studio', path: 'C:\\work\\project' },
-          { id: 'ws-beta', title: 'office', path: 'C:\\work\\office' },
+          { id: 'ws-alpha', title: 'dsh-studio', path: '/work/project' },
+          { id: 'ws-beta', title: 'office', path: '/work/office' },
         ],
         archivedSessionIds: [],
       },
-      allowedWorkspaceRoots: ['C:\\work\\project'],
+      allowedWorkspaceRoots: ['/work/project'],
     })
     const catalog = await restricted.catalog()
     expect(catalog.workspaces.map((row) => row.id)).toEqual(['ws-alpha'])
@@ -360,7 +360,7 @@ describe('RemoteSessionReadModel', () => {
           id === 'session-1'
             ? {
                 id,
-                header: { cwd: 'C:\\work\\project' },
+                header: { cwd: '/work/project' },
                 snapshotEvents: () => h.sessionEvents,
               }
             : undefined,
@@ -368,7 +368,7 @@ describe('RemoteSessionReadModel', () => {
       },
       sessionTitle: { get: () => ({ title: 'Same id' }) },
       workspaceRegistry: {
-        list: () => [{ id: 'ws-alpha', title: 'project', path: 'C:\\work\\project' }],
+        list: () => [{ id: 'ws-alpha', title: 'project', path: '/work/project' }],
         archivedSessionIds: [],
       },
     })
@@ -382,7 +382,7 @@ describe('RemoteSessionReadModel', () => {
           id === 'session-1'
             ? {
                 id,
-                header: { cwd: 'C:\\work\\project' },
+                header: { cwd: '/work/project' },
                 snapshotEvents: () => h.sessionEvents,
               }
             : undefined,
@@ -390,7 +390,7 @@ describe('RemoteSessionReadModel', () => {
       },
       sessionTitle: { get: () => ({ title: 'Same id' }) },
       workspaceRegistry: {
-        list: () => [{ id: 'ws-alpha', title: 'project', path: 'C:\\work\\project' }],
+        list: () => [{ id: 'ws-alpha', title: 'project', path: '/work/project' }],
         archivedSessionIds: [],
       },
     })
@@ -409,8 +409,8 @@ describe('RemoteSessionReadModel', () => {
     })
     expect(openedFirst.address).not.toEqual(openedSecond.address)
     expect(openedFirst.environment).toMatchObject({
-      workspacePath: 'C:\\work\\project',
-      cwd: 'C:\\work\\project',
+      workspacePath: '/work/project',
+      cwd: '/work/project',
       profileId: 'desktop',
       instanceId: 'instance-a',
     })
