@@ -68,13 +68,17 @@ first registered candidate) when any, and whether that reviewer differs from the
 no candidate is registered it reports no Host-effective reviewer. The resolver never mutates
 preferences.
 
-The settings page obtains this view from the Host with no live session. Availability means the tool
-is registered in the Host at read time; it does not probe login, quota or an Agent preset's tool
-allowlist. If the optional tools service is unavailable, the view reports an unavailable status;
-it must not present an empty list as proof that no reviewer exists. Host-effective is observational
-only: the agent still checks which tools it can call in its own session when following the
-delivered guidance. A registered tool hidden by the current preset does not change the Host view,
-but can make the actual review incomplete when no callable fallback exists.
+The settings page obtains this view from the Host with no live session. Availability means the
+reviewer backend is registered in the Host at read time: a reviewer tool is registered directly, or
+for the native `subagent` backend its `spawn` provider is registered. The native `subagent` tool is
+normally registered inside Agent presets, so the root tool registry cannot see it until a preset is
+mounted; its Host-registered `spawn` provider is the stable registration signal. The check does not
+probe login, quota or an Agent preset's tool allowlist. If the optional tools service is unavailable
+or throws, the view reports an unavailable status; it must not present an empty list as proof that
+no reviewer exists. Host-effective is observational only: the agent still checks which tools it can
+call in its own session when following the delivered guidance. A registered backend hidden by the
+current preset does not change the Host view, but can make the actual review incomplete when no
+callable fallback exists.
 
 Alternative rejected: inspecting provider packages or running availability probes. Package
 presence is not registration, and a probe would add startup/login side effects and still not prove
@@ -118,10 +122,13 @@ outside OpenSpec work and would overlap the existing Explore and change-delegati
 
 ### D5. Existing settings page gains an editable reviewer section; the rulebook stays read-only
 
-Keep the `plugins.row.config` registration for both plugin installation forms. Read the current
-config and write dirty reviewer keys through the Host-provided configuration form (`form.state`,
-`form.mutate`) so revision conflicts and profile write rules stay owned by DSH. Add three labeled
-controls (`Spec review`, `Lane review`, `Integration review`) above the existing read-only rulebook.
+Keep the `plugins.row.config` registration for both plugin installation forms. Mark the reviewer
+config fields `.volatile()` so DSH's settings form projection exposes them; read their live values
+through the volatile getter and write dirty reviewer keys through the Host-provided configuration
+form (`form.state`, `form.mutate`) so revision conflicts and profile write rules stay owned by DSH.
+Add three labeled controls (`Spec review`, `Lane review`, `Integration review`) above the existing
+read-only rulebook, with an explicit note that routing is prompt-level guidance and does not
+technically enforce reviewer choice or a read-only reviewer boundary.
 Offer only currently registered tools as selectable options. If the saved preference is not
 available, show it as saved but unavailable together with the effective fallback; do not silently
 replace it. Show save, saved, read-only and error states with the existing DSH primitives. When the

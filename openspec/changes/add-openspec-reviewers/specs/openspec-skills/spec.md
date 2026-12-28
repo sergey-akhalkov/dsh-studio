@@ -34,14 +34,16 @@ all three kinds.
 ### Requirement: Reviewer tool mapping and availability
 
 The plugin SHALL map reviewer IDs to DSH tools: `codex` to `subagent_codex`, `claude` to
-`subagent_claude_code` and `subagent` to `subagent`. Available reviewers MUST be those whose tool is
-registered in the Host. Package presence, login state and Agent-preset allowlists MUST NOT be
-reported as host availability. Selectable settings options SHALL include only available reviewer
-IDs.
+`subagent_claude_code` and `subagent` to `subagent`. Available reviewers MUST be those whose
+reviewer tool is registered in the Host, or for the native `subagent` backend whose `spawn`
+provider is registered when its tool is preset-scoped. Package presence, login state and
+Agent-preset allowlists MUST NOT be reported as host availability. Selectable settings options
+SHALL include only available reviewer IDs.
 
 #### Scenario: Current profile without Claude
 
-- **WHEN** the Host registers `subagent_codex` and `subagent` but not `subagent_claude_code`
+- **WHEN** the Host registers `subagent_codex` and the native Subagent `spawn` provider, but not
+  `subagent_claude_code`
 - **THEN** Codex and Subagent are available and Claude is not offered as a selectable option
 - **AND** the plugin does not install or enable a Claude provider
 

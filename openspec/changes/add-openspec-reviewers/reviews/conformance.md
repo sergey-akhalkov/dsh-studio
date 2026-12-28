@@ -10,7 +10,7 @@ Change `add-openspec-reviewers` at implementation commit `23ba6fcaf`.
 | Reviewer preferences and defaults — each review kind has its own preference | met | `reviewers.test.ts` (`keeps each review kind preference`); `src/host/reviewers.ts` `normalizeReviewerPreferences`; `skill-provider.test.ts` custom integration preference. |
 | Reviewer preferences and defaults — unknown reviewer ID rejected | met | `reviewers.test.ts` (`keeps each review kind preference and rejects an unknown ID`); schemastery schema rejects it. |
 | Reviewer preferences and defaults — fresh setup receives explicit Codex defaults | met | `packages/setup/defaults.yml` `dsh-studio-openspec` row; `scripts/test/openspec.test.ts` defaults guard passes 12/12. |
-| Reviewer tool mapping and availability — current profile without Claude | met | `reviewers.test.ts` `resolves only Host-effective reviewers from registered tool names`; `panel.test.ts` `shows reviewer controls with only available tools` expects options `codex`, `subagent` and no Claude; docs state no automatic provider install. |
+| Reviewer tool mapping and availability — current profile without Claude | met | `rulebook.test.ts` `reports native Subagent available through its registered spawn provider` checks Codex tool plus `spawn` provider yields `['codex','subagent']`; `panel.test.ts` settings test expects options Codex and Subagent and no Claude; actual isolated-host demo showed Codex and Subagent options with Claude absent. Docs state no automatic provider install. |
 | Reviewer tool mapping and availability — registered reviewer is not logged in | met | Availability is based only on registered tool names in `src/host/reviewers.ts` and `rulebookReviewerView`; `rulebook.test.ts` route tests use a registry-only predicate and no auth probe; `skill-provider.test.ts` covers technical-failure fallback wording. |
 | Reviewer tool mapping and availability — tools service unavailable | met | `rulebook.test.ts` tests `ctx.get('tools')` absent, throwing `get()` and throwing `getAll()`; each returns `reviewers.status: 'unavailable'` with workflows/runtime intact. |
 | Effective reviewer resolution and fallback order — default Codex available | met | `reviewers.test.ts` (`resolves only Host-effective reviewers...`); `rulebook.test.ts` ready route; `skill-provider.test.ts` generated routing uses `subagent_codex`. |
@@ -36,6 +36,7 @@ Change `add-openspec-reviewers` at implementation commit `23ba6fcaf`.
 | Reviewer settings preserve read-only rulebook — availability fails | met | `rulebook.test.ts` registry failure tests keep workflows/runtime; `panel.test.ts` unavailable-reviewer section shows error with retry and RulebookSettings passes rulebook to `RulebookView`; existing rulebook render test covers the read-only rulebook. |
 | Reviewer settings preserve read-only rulebook — no side effects | met | `rulebook.test.ts` asserts no runtime acquire/refresh calls; rulebook route only reads typed registry and runtime status; client reads only `fetch(RULES_PATH)` and writes only through explicit Save (`panel.test.ts` Save disabled until change). |
 | Reviewer settings preserve read-only rulebook — no live session | met | `rulebook.test.ts` route tests call `GET /rules` without a session id or workspace and receive 200; the route has no session dependency. |
+| Reviewer settings actual form and save | met | Isolated-host run against a throwaway `DSH_HOME` with the local setup and Codex provider: the existing OpenSpec row page showed three editable selects, only Codex/Subagent selectable, saved unavailable Claude with Codex fallback, then saved Lane = Subagent and refreshed Host-effective routing to Subagent; see `reviews/gif-evidence.md` and `reviews/reviewer-settings.gif`. |
 
 ## Proposal goals, non-goals and design decisions
 
@@ -47,11 +48,11 @@ Change `add-openspec-reviewers` at implementation commit `23ba6fcaf`.
 | Existing configs remain valid with Codex defaults | met | `Config({})` and missing-field tests; `normalizeReviewerPreferences` defaults; setup defaults guard. |
 | Setup defaults, manifest files and generated surfaces | met | `packages/setup/defaults.yml`; `scripts/test/openspec.test.ts`; package `files` manifest test in `reviewers.test.ts`; generated outputs are produced and checked in tasks 3.2/3.3. |
 | D1 reviewer IDs map to tools, not LLM model IDs | met | `REVIEWER_TOOLS` and docs table; `Config` enum; no provider model selection added. |
-| D2 Host-effective is registration-only and not per-session callability | met | `resolveReviewerRouting` predicate only takes registered tool names; rulebook tests; guidance and docs state the distinction. |
-| D3 fallback is a guidance contract; no scheduler or enforcement service | met | No new service or engine added; guidance text and tests define fallback/disclosure; docs state prompt-level limit. |
+| D2 Host-effective is backend registration and not per-session callability | met | `resolveReviewerRouting` accepts only the Host registration predicate; `rulebookReviewerView` checks the reviewer tool and, for native Subagent, its `spawn` provider; `rulebook.test.ts` provider test, throwing-registry tests and guidance/docs distinguish the Host view from session callability. |
+| D3 fallback is a guidance contract; no scheduler or enforcement service; settings copy states the limit | met | No new service or engine added; guidance text and tests define fallback/disclosure; `panel.test.ts` asserts the settings copy says routing is guidance, not technical enforcement, and does not enforce a read-only reviewer boundary; docs state the prompt-level limit. |
 | D4 generated block placement, load-time generation and 2,048-byte bound | met | `OpenSpecSkills.get` ordering tests; mutable-load test; 27-combination bound tests; static asset 10,240-byte test. |
-| D5 existing settings page uses Host config form; `/rules` additive view; unavailable state | met | `ReviewerSettingsSection` uses `form.state`/`form.mutate`; panel mutation/conflict/read-only tests; rulebook route tests; `rulebook.ts` additive `reviewers` field. |
-| D6 Codex defaults in plugin and setup; new modules publishable; generated copy check | met | Plugin schema defaults; setup defaults + guard; manifest assertion for `lib/config.*` and `lib/reviewers.*`; `pnpm build`/`pnpm gen` and verification are the next serial task before the full gate. |
+| D5 existing settings page uses Host config form; reviewer fields volatile; `/rules` additive view; unavailable state | met | `Config` marks the three reviewer fields `.volatile()` and `reviewers.test.ts` asserts the schema flags and unwraps live getters; `ReviewerSettingsSection` uses `form.state`/`form.mutate`; panel mutation/conflict/read-only tests; isolated-host demo showed editable selects and a saved change; rulebook route tests cover the additive view. |
+| D6 Codex defaults in plugin and setup; new modules publishable; generated copy check | met | Plugin schema defaults; setup defaults + guard; manifest assertion for `lib/config.*` and `lib/reviewers.*`; `pnpm build`/`pnpm gen` produced and vendored all new modules; both built and vendored `lib/index.js` imported with `apply`, `Config` and `registerRulebookRoute`. |
 | Non-goal: hard read-only enforcement | met | No permission-mode or provider code changed; guidance/docs explicitly describe prompt-level limit. |
 | Non-goal: pin Subagent to a specific DeepSeek model | met | No model route added; docs explicitly say Subagent is not a fixed DeepSeek model. |
 | Non-goal: live rewrite of loaded skill or always-on prompt section | met | `OpenSpecSkills.get` builds on load; no prompt section added in `skills.ts`; next-load test and docs. |
@@ -59,14 +60,10 @@ Change `add-openspec-reviewers` at implementation commit `23ba6fcaf`.
 
 ## Serial gate evidence
 
-- `pnpm build` and `pnpm gen` produced the committed `lib/config.*`, `lib/reviewers.*`, client bundle,
-  setup patch and vendored plugin files; both built and vendored `lib/index.js` imported successfully
-  with `apply`, `Config` and `registerRulebookRoute` exports.
-- `pnpm gen:check`: 805 generated files match (25 plugins).
-- `pnpm check`: exit 0; Vitest 225 files passed, 3238 tests passed, 3 skipped.
-- `pnpm validate:repo`: 1825 files scanned, 25 plugin packages, no problems.
-- `pnpm validate:composition`: setup bundle composes on DSH 0.4.0-rc.1, all composition checks ok.
-- `pnpm validate:installer`: DSH 0.4.0-rc.1 installer checks ok, setup enabled, exit 0.
+The final gate is rerun after the volatile-field, native-Subagent-availability and UI-limitation
+fixes; see the latest `reviews/integration-review.md` for the reviewed commit and gate results.
+Previous gate outputs on the pre-fix tree were green but do not cover those fixes.
 
-No gaps found in the delta scenarios, proposal goals or design decisions. Implementation, lane
-checks and the full gate are complete; integration review follows in task 3.4.
+No gaps found in the delta scenarios, proposal goals or design decisions after applying the review
+fixes. Implementation and lane checks are complete; final full-gate evidence and integration review
+follow before delivery.

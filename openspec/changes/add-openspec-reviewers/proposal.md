@@ -16,10 +16,12 @@ select the reviewer for each review kind.
 - Resolve the reviewer for a review kind in this order: the saved preference when its tool is
   available, then `codex`, `claude`, `subagent`. Keep the saved preference when its tool is
   temporarily unavailable. Record the preferred and actual reviewer, with the fallback reason.
-- Add a read-only Host view of currently registered reviewer tools and the effective routing.
-  Offer only available tools for selection in the existing OpenSpec plugin settings page. Keep a
-  saved but unavailable preference visible as unavailable, show the effective fallback, and save
-  only reviewer fields through the Host configuration form.
+- Add a read-only Host view of currently available reviewer backends and the effective routing.
+  Codex and Claude are available through their registered tools; the native Subagent backend is
+  available when its tool or its `spawn` provider is registered, since its tool is normally
+  preset-scoped. Offer only available backends for selection in the existing OpenSpec plugin
+  settings page. Keep a saved but unavailable preference visible as unavailable, show the
+  effective fallback, and save only reviewer fields through the Host configuration form.
 - Generate an explicit reviewer-routing block into the delivery guidance delivered with
   `openspec-propose`, `openspec-update-change` and `openspec-apply-change`. Name the concrete tool
   for each review kind, keep the author/reviewer independence rules, require secret redaction before
