@@ -48,7 +48,7 @@
     "dsh-studio-telegram": true,
     "dsh-studio-weekly-git-cleanup": true,
     "dsh-studio-weekly-git-cleanup-lifecycle": true,
-    "dsh-studio-working-principles": false,
+    "dsh-studio-working-principles": true,
     "preset-goal-validator": true
   }
 }

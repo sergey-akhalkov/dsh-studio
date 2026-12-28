@@ -44,9 +44,11 @@ describe('OpenSpec rulebook', () => {
     expect(propose?.instructions).toContain('delivery guidance')
     expect(propose?.instructions).toContain('current target branch')
     expect(propose?.instructions).toContain('verifying no merge conflicts')
+    expect(propose?.instructions).toContain('never merged by an agent')
     const apply = rulebook.workflows.find((workflow) => workflow.id === 'apply')
     expect(apply?.custom).toBe(true)
     expect(apply?.instructions).toContain('delivery guidance')
+    expect(apply?.instructions).toContain('never merged by an agent')
     for (const workflow of rulebook.workflows.filter((entry) => entry.id === 'archive')) {
       expect(workflow.custom).toBe(false)
       expect(workflow.instructions).toContain('No plugin-owned instructions')

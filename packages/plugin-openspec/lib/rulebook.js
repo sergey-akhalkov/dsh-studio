@@ -41,7 +41,7 @@ export function buildOpenSpecRulebook(guidance, runtime, reviewers) {
                 skill: 'openspec-propose',
                 draft: '/openspec-propose ',
                 custom: true,
-                instructions: 'The official openspec-propose skill is loaded with the plugin-owned delivery guidance: scope and consent, model spec review before human handoff, executable tasks and lane reviews, conformance and the full gate, integration review, GIF evidence, and the PR task including updating the branch from the current target branch and verifying no merge conflicts.',
+                instructions: 'The official openspec-propose skill is loaded with the plugin-owned delivery guidance: fresh main before any code work, scope and consent, model spec review before human handoff, executable tasks and lane reviews, conformance and the full gate, integration review, GIF evidence, and the PR task including updating the branch from the current target branch and verifying no merge conflicts. The PR is opened for the human owner and is never merged by an agent.',
                 notes: [
                     'Official skills are materialized from the selected managed OpenSpec CLI into the plugin cache and refreshed automatically when the runtime selection changes.',
                     'Spec, lane and integration reviewers follow the configured reviewer tools and fallback order in the generated routing block.',
@@ -55,7 +55,7 @@ export function buildOpenSpecRulebook(guidance, runtime, reviewers) {
                 skill: 'openspec-apply-change',
                 draft: '/openspec-apply-change <name>',
                 custom: true,
-                instructions: 'The official openspec-apply-change skill is loaded with the plugin-owned delivery guidance: scope and consent, executable tasks, lane review, conformance, full gate, integration review, GIF evidence, and the PR task including updating the branch from the current target branch and verifying no merge conflicts.',
+                instructions: 'The official openspec-apply-change skill is loaded with the plugin-owned delivery guidance: fresh main before any code work, scope and consent, executable tasks, lane review, conformance, full gate, integration review, GIF evidence, and the PR task including updating the branch from the current target branch and verifying no merge conflicts. The PR is opened for the human owner and is never merged by an agent.',
                 notes: [
                     'Official skills are materialized from the selected managed OpenSpec CLI and refreshed automatically with the runtime; local user/project skills keep precedence.',
                     'Spec, lane and integration reviewers follow the configured reviewer tools and fallback order in the generated routing block.',
