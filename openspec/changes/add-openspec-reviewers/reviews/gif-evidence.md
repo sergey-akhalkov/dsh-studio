@@ -1,6 +1,8 @@
 # GIF Evidence
 
 - **Artifact**: `openspec/changes/add-openspec-reviewers/reviews/reviewer-settings.gif`
+- **Artifact metadata**: 880×630, 4 frames (2000/2600/1800/2600 ms, loop 0), 125,364 bytes,
+  SHA-256 `25806d5495132d0292ab35946b170db30fbb2a293180d4dce7acf74a60900133`.
 - **Environment**: isolated throwaway `DSH_HOME` under `.tmp/gif-home`, profile created from the web
   template, local setup bundle linked from this worktree, Codex subagent bundle installed; the
   profile patch seeded `reviewers` `spec: codex`, `lane: codex`, `integration: claude` so both the

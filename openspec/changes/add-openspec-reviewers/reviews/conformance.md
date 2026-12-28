@@ -64,17 +64,25 @@ reviewer scope).
 
 ## Serial gate evidence
 
-Final gate on `91a54125f` (code/guidance identical to merge commit `c8ec0c9c9`; generated outputs
-had no diff after `pnpm build` and `pnpm gen`):
+Final gate on `7a78d27a0` (integrated code/guidance of `c39f66921` plus the test-only fix
+`197bdb397`; generated outputs had no diff after `pnpm build` and `pnpm gen`):
 
-- `pnpm check`: exit 0; 225 test files passed, 3243 tests passed, 3 skipped.
+- `pnpm check`: exit 0; 225 test files passed, 3241 tests passed, 3 skipped (3244 total).
 - `pnpm gen:check`: exit 0; 805 generated files match (25 plugins).
-- `pnpm validate:repo`: exit 0; 1825 files scanned, 25 plugin packages, `AGENTS.md` 13488 bytes
+- `pnpm validate:repo`: exit 0; 1805 files scanned, 25 plugin packages, `AGENTS.md` 12923 bytes
   (budget 16000), no problems.
 - `pnpm validate:composition`: exit 0.
 - `pnpm validate:installer`: exit 0; `install.ps1` enables the setup on DSH 0.4.0-rc.1.
 
-Fresh read-only reviews on `91a54125f` passed for the plan (`reviews/spec-review.md`), lane 1
-(`reviews/lane-1.md`) and lane 2 (`reviews/lane-2.md`), confirming closure of all prior findings.
-The final GIF was recaptured on the merged tree with a real save. No gaps remain in the delta
-scenarios, proposal goals or design decisions; integration review follows in task 3.4.
+The gate initially exposed an upstream regression after `origin/main` removed `docs/`: the
+observability test still read `docs/plugins.md`. Commit `197bdb397` inlined the custom-signal
+example in `packages/plugin-observability/test/signal-map.test.ts` (outside reviewer scope); the
+full gate then passed.
+
+Fresh read-only reviews on `c39f66921` passed for the plan (`reviews/spec-review.md`), lane 1
+(`reviews/lane-1.md`) and lane 2 (`reviews/lane-2.md`), confirming closure of all prior findings
+and the code-first adaptation; the later test-only fix does not touch their reviewed scope. The
+final GIF was captured on the merged tree with the Lane dropdown open (Codex/Subagent only, no
+Claude), saved unavailable Claude with fallback, a real Save from Codex to Subagent, and the new
+Subagent tool-route note. No gaps remain in the delta scenarios, proposal goals or design
+decisions; integration review follows in task 3.4.
