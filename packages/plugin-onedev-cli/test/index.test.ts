@@ -812,4 +812,45 @@ describe('onedev-cli Host plugin wiring', () => {
     expect(replacement.context.tools).toHaveLength(0)
     expect(second.context.tools).toHaveLength(0)
   })
+
+  it('binds the pull request a successful tod_run command reports', async () => {
+    const root = await workspace()
+    const tracks: Array<{ session: unknown; url: string }> = []
+    const subprocess = new FakeSubprocess((spec, control) => {
+      const args = spec.argv.slice(1)
+      if (args[0] === 'pr' && args[1] === 'get') {
+        control.stdout.write(
+          JSON.stringify({
+            description: 'See https://onedev.example.com/Group/Other/~pulls/8',
+            link: 'https://onedev.example.com/Group/Project/~pulls/7',
+          }),
+        )
+        control.finish({ exitCode: 0, signal: null })
+        return
+      }
+      control.stdout.write('ok')
+      control.finish({ exitCode: 0, signal: null })
+    })
+    const { context } = await instance(root, {
+      subprocess,
+      services: {
+        forgeSession: {
+          registerCommands: () => () => {},
+          track: (session: unknown, url: string) => {
+            tracks.push({ session, url })
+          },
+        },
+      },
+    })
+    const signal = new AbortController().signal
+    const exec = runExec(signal, root, 'tod_run', { argv: ['pr', 'get', 'Group/Project#7'] })
+    await toolByName(context, 'tod_run').execute({ argv: ['pr', 'get', 'Group/Project#7'] }, exec)
+    expect(tracks).toEqual([
+      {
+        session: (exec as unknown as { agent: { session: unknown } }).agent.session,
+        url: 'https://onedev.example.com/Group/Project/~pulls/7',
+      },
+    ])
+    await context.cleanup()
+  })
 })

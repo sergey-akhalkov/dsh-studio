@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "OneDev CLI",
-    "description": "Keeps a verified private tod (TheOneDev CLI), provides native settings for the server and trust-certs file, stores the write-only token in the DSH credentials store, reports sanitized configuration state, exposes tod_status, tod_help and tod_run, and loads OneDev workflow guidance on demand"
+    "description": "Keeps a verified private tod (TheOneDev CLI), provides native settings for the server and trust-certs file, stores the write-only token in the DSH credentials store, reports sanitized configuration state, exposes tod_status, tod_help and tod_run, loads OneDev workflow guidance on demand, and shows OneDev pull-request status in the DSH Change requests panel and Session list"
   }
 }

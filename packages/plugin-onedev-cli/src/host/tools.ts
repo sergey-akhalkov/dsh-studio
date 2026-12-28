@@ -35,6 +35,12 @@ export interface TodToolsDeps {
   help: HelpCatalog
   executor: TodExecutor
   policy: TodRunPolicy
+  /** Observe a settled tod_run call for Session change-request bindings. */
+  onCommand?: (
+    exec: ToolRunContext,
+    argv: readonly string[],
+    output: Awaited<ReturnType<TodExecutor['execute']>>,
+  ) => void
 }
 
 function recordOf(value: unknown): Record<string, unknown> {
@@ -159,11 +165,17 @@ export function createTodTools(deps: TodToolsDeps): ToolDefinition[] {
           `writePolicy "deny" permits only conservatively classified reads; this ${assessment.kind} operation is refused.`,
           'TOD_BLOCKED',
         )
-      return deps.executor.execute(exec, executable, parsed.argv, {
+      const output = await deps.executor.execute(exec, executable, parsed.argv, {
         ...(parsed.cwd === undefined ? {} : { cwd: parsed.cwd }),
         ...(parsed.timeoutMs === undefined ? {} : { timeoutMs: parsed.timeoutMs }),
         ...(parsed.maxOutputBytes === undefined ? {} : { maxOutputBytes: parsed.maxOutputBytes }),
       })
+      try {
+        deps.onCommand?.(exec, parsed.argv, output)
+      } catch {
+        // Binding observation must never fail the tod command that already ran.
+      }
+      return output
     },
   }
 
