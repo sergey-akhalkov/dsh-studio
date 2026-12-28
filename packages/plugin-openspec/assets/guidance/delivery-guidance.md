@@ -29,8 +29,9 @@ retry or undo. Reuse shipped components, tokens and patterns.
 - The lead authors and repairs proposal, design, delta specs and tasks unless the user names another
   author. Codex may research facts and review, but the reviewer must be a fresh read-only session and
   never the plan's author. If Codex authored the plan, the lead or another fresh context reviews it.
-- Before any Codex call, redact credentials, tokens, keys and secrets with synthetic markers and
-  name the redacted categories.
+- Before any Codex call and before every reviewer call, including Claude, Subagent, a fallback and a
+  repeated round, replace credentials, tokens, keys and secret values with synthetic markers and
+  name the redacted categories without exposing values.
 - A reviewer never edits files or writes a PASS for unreviewed or failed work. Report a failed or
   unavailable review as not completed, never approval.
 
@@ -39,10 +40,11 @@ retry or undo. Reuse shipped components, tokens and patterns.
 1. Complete proposal, design, every delta spec and `tasks.md`; commit the planning artifacts.
    For a change declaring `skip_specs: true`, review proposal, design and tasks as the complete
    plan without creating missing delta specs.
-2. Start a fresh read-only reviewer. It checks outcome and non-goals, observable requirements and
-   failure paths, task traceability, pinned interfaces and values, lane shape, final
-   conformance/review tasks, and data, security, compatibility and migration risks; it does not
-   require runtime reproduction of not-yet-built behavior.
+2. Start a fresh read-only reviewer using the reviewer tool and fallback order named in the
+   generated Reviewer routing block for spec review. It checks outcome and non-goals, observable
+   requirements and failure paths, task traceability, pinned interfaces and values, lane shape,
+   final conformance/review tasks, and data, security, compatibility and migration risks; it does
+   not require runtime reproduction of not-yet-built behavior.
 3. Blocking findings name the location, concrete contradiction or failure, and required repair.
    Conformance gaps, contradictions of approved results and risks to supported behavior block
    regardless of P0/P1 labels; style comments do not.
@@ -103,9 +105,11 @@ verifies the PR has no merge conflicts. No implementation work follows this grou
 2. **Full gate.** Run the integrated build, generated-file check, affected tests, repository
    validation, typecheck, lint and configured release validators on the pinned tree. Fix failures and
    rerun affected checks; do not repeat the full gate between review rounds.
-3. **Integration review.** An independent reviewer checks the combined tree after all lane reviews
-   pass, lanes merge and the full gate passes. It returns `met` or `gap` evidence for every
-   requirement and scenario; any gap, missing row or proposal/design contradiction blocks PASS.
+3. **Integration review.** Use the integration reviewer tool and fallback order named in the
+   generated Reviewer routing block for an independent reviewer. It checks the combined tree after
+   all lane reviews pass, lanes merge and the full gate passes. It returns `met` or `gap` evidence
+   for every requirement and scenario; any gap, missing row or proposal/design contradiction blocks
+   PASS.
    The first round is full; later rounds focus on changed inputs and prior findings. New code,
    merges, conflicts or base updates invalidate PASS. Record the conformance matrix and verdict in
    `reviews/integration-review.md`. No PR opens before PASS.

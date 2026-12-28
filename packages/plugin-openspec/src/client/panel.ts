@@ -6,6 +6,7 @@
 
 import type { RelativeTimeUnit, TagTone } from '@deepseek-ai/dsh-client-ui-primitives'
 import * as primitives from '@deepseek-ai/dsh-client-ui-primitives'
+import type { ReviewerSettingsView } from '../host/reviewers.ts'
 
 /** Document-relative Host route for the change list (active rows + archive). */
 export const CHANGES_PATH = 'api/plugins/dsh-studio-openspec/changes'
@@ -196,6 +197,7 @@ export interface RulebookWorkflowInfo {
 export interface OpenSpecRulebookInfo {
   readonly runtime: RulebookRuntimeInfo | null
   readonly workflows: readonly RulebookWorkflowInfo[]
+  readonly reviewers?: ReviewerSettingsView
 }
 
 /** The totals read: the counts a family's own read resolved. */

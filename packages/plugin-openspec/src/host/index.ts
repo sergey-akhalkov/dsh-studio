@@ -41,7 +41,9 @@ import {
   type WorkspaceChangeRow,
 } from './change-list.js'
 import { currentOpenSpecCli, invalidateOpenSpecCli, withOpenSpecCli } from './cli-context.js'
+import type { OpenSpecPluginConfig } from './config.js'
 import { loadExploreContextGuidance } from './explore-guidance.js'
+import { buildReviewerSettingsView } from './reviewers.js'
 import { buildOpenSpecRulebook } from './rulebook.js'
 import { OpenSpecRuntimeError, OpenSpecRuntimeManager } from './runtime.js'
 import { registerOpenSpecSkills } from './skills.js'
@@ -62,17 +64,11 @@ import { type VersionedRead, type WorkspaceChangeRows, WorkspaceReads } from './
 /** Cordis plugin name, equal to the package name. */
 export const name = '@dsh-studio/plugin-openspec'
 
-/** Row configuration; `alwaysOn: false` hides the change-delegation section. */
-interface BundleConfig {
-  autoInstall?: boolean
-  cacheDir?: string
-  executable?: string
-  updateIntervalHours?: number
-  alwaysOn?: boolean
-}
+/** Re-export the Cordis config schema consumed by the Plugins page form. */
+export { Config } from './config.js'
 
 /** Register the private runtime and retained panel routes. */
-export function apply(ctx: Context, config: BundleConfig = {}): void {
+export function apply(ctx: Context, config: OpenSpecPluginConfig = {}): void {
   const log = (message: string): void => {
     ctx.logger?.warn(message)
   }
@@ -87,6 +83,7 @@ export function apply(ctx: Context, config: BundleConfig = {}): void {
   })
   const skills = registerOpenSpecSkills(ctx, runtime, log, {
     ...(config.alwaysOn === undefined ? {} : { alwaysOn: config.alwaysOn }),
+    reviewers: () => config.reviewers,
   })
   let guidance = ''
   try {
@@ -105,7 +102,7 @@ export function apply(ctx: Context, config: BundleConfig = {}): void {
       // Another generation already owns the optional observation service.
     }
   }
-  registerRulebookRoute(ctx, runtime, guidance)
+  registerRulebookRoute(ctx, runtime, guidance, () => config.reviewers)
   registerChangeRoute(ctx, runtime)
   ctx.effect(() => {
     const stopSkills = runtime.onChange(() => {
@@ -1242,10 +1239,35 @@ function registerRoutes(ctx: Context, runtime: OpenSpecRuntimeManager): void {
  * or a live session. The settings page must still explain the managed rules
  * while installation is pending or unavailable.
  */
+interface ToolRegistryLike {
+  get?(name: string): unknown
+  getAll?(): readonly { readonly name: string }[]
+}
+
+function reviewerTools(ctx: Context): ((tool: string) => boolean) | undefined {
+  let tools: ToolRegistryLike | undefined
+  try {
+    tools = ctx.get('tools') as ToolRegistryLike | undefined
+  } catch {
+    return undefined
+  }
+  if (tools === undefined) return undefined
+  if (typeof tools.get === 'function') {
+    const get = tools.get.bind(tools)
+    return (tool) => get(tool) !== undefined
+  }
+  if (typeof tools.getAll === 'function') {
+    const getAll = tools.getAll.bind(tools)
+    return (tool) => getAll().some((entry) => entry.name === tool)
+  }
+  return undefined
+}
+
 export function registerRulebookRoute(
   ctx: Context,
   runtime: OpenSpecRuntimeManager,
   guidance: string,
+  reviewers: () => unknown = () => ({}),
 ): void {
   const connection = ctx.get('connection') as
     | { readonly fetch?: { register(route: FetchRoute): () => void } }
@@ -1254,7 +1276,7 @@ export function registerRulebookRoute(
   if (registry === undefined || typeof registry.register !== 'function') {
     if (typeof ctx.inject !== 'function') return
     ctx.inject(['connection'], (serviceCtx) => {
-      registerRulebookRoute(serviceCtx, runtime, guidance)
+      registerRulebookRoute(serviceCtx, runtime, guidance, reviewers)
     })
     return
   }
@@ -1263,7 +1285,8 @@ export function registerRulebookRoute(
     methods: ['GET'],
     requestBody: 'buffered',
     async fetch() {
-      return jsonResponse(200, buildOpenSpecRulebook(guidance, runtime.status()))
+      const reviewerView = buildReviewerSettingsView(reviewers(), reviewerTools(ctx))
+      return jsonResponse(200, buildOpenSpecRulebook(guidance, runtime.status(), reviewerView))
     },
   }
   const register = (): (() => void) => registry.register(route)

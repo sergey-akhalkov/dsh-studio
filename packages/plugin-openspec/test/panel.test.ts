@@ -110,6 +110,7 @@ import {
   PANEL_CSS,
   RequirementList,
   type ResourceFacts,
+  ReviewerSettingsSection,
   RootBody,
   RootView,
   type RootViewProps,
@@ -267,6 +268,28 @@ const COPY: Record<string, string> = {
   'rulebook.behavior': 'Behavior and safeguards',
   'rulebook.loading': 'Loading OpenSpec rules…',
   'rulebook.error': 'The OpenSpec rules could not be loaded.',
+  'reviewers.title': 'Reviewer preferences',
+  'reviewers.note':
+    'Choose the reviewer tool for each review kind. Availability reflects tools registered in this profile, not the current session preset. Changes apply when the skill is loaded next.',
+  'reviewers.spec': 'Spec review',
+  'reviewers.lane': 'Lane review',
+  'reviewers.integration': 'Integration review',
+  'reviewers.effective': 'Host-effective in this profile',
+  'reviewers.fallbackFrom': 'fallback from',
+  'reviewers.none': 'No registered reviewer',
+  'reviewers.savedUnavailable': 'saved, unavailable',
+  'reviewers.save': 'Save',
+  'reviewers.saving': 'Saving…',
+  'reviewers.discard': 'Discard',
+  'reviewers.saved': 'Reviewer preferences saved.',
+  'reviewers.saveFailed':
+    'Reviewer preferences were not saved. The configuration may have changed; discard and try again.',
+  'reviewers.loading': 'Loading reviewer preferences…',
+  'reviewers.unavailable': 'Reviewer availability could not be loaded.',
+  'reviewers.readOnlyForm':
+    'Reviewer settings are read-only because the Host configuration form is unavailable.',
+  'reviewers.readOnlyProfile': 'Reviewer settings are read-only in this profile.',
+  'reviewers.noTools': 'No reviewer tools are registered in this profile.',
   'specs.emptyTitle': 'No accepted specs yet',
   'specs.emptyBody': 'Archive a completed change to add one.',
   'specs.archive': 'Open archive',
@@ -2333,6 +2356,337 @@ describe('OpenSpec root view', () => {
     await settle()
     body.render()
     expect(fetchMock).toHaveBeenCalledTimes(2)
+    body.destroy()
+  })
+
+  type ReviewerKind = 'spec' | 'lane' | 'integration'
+  type ReviewerChoice = 'codex' | 'claude' | 'subagent'
+  const reviewerIds: ReviewerChoice[] = ['codex', 'claude', 'subagent']
+
+  function reviewerRoute(
+    kind: ReviewerKind,
+    preferred: ReviewerChoice,
+    effective: ReviewerChoice | null,
+    fallback = false,
+  ) {
+    return {
+      kind,
+      preferred,
+      candidates: [preferred, ...reviewerIds.filter((id) => id !== preferred)],
+      effective,
+      fallback,
+    }
+  }
+
+  function reviewerView(
+    available: ReviewerChoice[] = ['codex', 'subagent'],
+    routes: Partial<Record<ReviewerKind, ReturnType<typeof reviewerRoute>>> = {},
+  ) {
+    return {
+      status: 'ready',
+      available,
+      routes: {
+        spec: reviewerRoute('spec', 'codex', 'codex'),
+        lane: reviewerRoute('lane', 'codex', 'codex'),
+        integration: reviewerRoute('integration', 'codex', 'codex'),
+        ...routes,
+      },
+    }
+  }
+
+  function reviewerForm(
+    value: unknown,
+    mutate: (ops: readonly unknown[], revision?: number) => Promise<boolean>,
+    overrides: {
+      revision?: number
+      writable?: boolean
+      status?: 'loading' | 'ready' | 'unavailable'
+    } = {},
+  ) {
+    return {
+      state: {
+        status: overrides.status ?? 'ready',
+        value,
+        ...(overrides.revision === undefined ? {} : { revision: overrides.revision }),
+        writable: overrides.writable ?? true,
+      },
+      mutate,
+    }
+  }
+
+  function reviewerSelects(tree: unknown): Found[] {
+    return nodes(tree).filter((node) => node.type === 'select')
+  }
+
+  function reviewerSelect(tree: unknown, label: string): Found {
+    const select = reviewerSelects(tree).find((node) => node.props['aria-label'] === label)
+    if (select === undefined) throw new Error(`reviewer select missing: ${label}`)
+    return select
+  }
+
+  function buttonByLabel(tree: unknown, label: string): Found | undefined {
+    return typed(tree, 'Button').find((node) => textOf(node.props.children) === label)
+  }
+
+  function clickButton(tree: unknown, label: string): void {
+    const button = buttonByLabel(tree, label)
+    if (button === undefined) throw new Error(`button missing: ${label}`)
+    ;(button.props.onClick as () => void)()
+  }
+
+  it('shows reviewer controls with only available tools and default Codex values', () => {
+    const body = mount(ReviewerSettingsSection as never, {
+      form: reviewerForm(
+        { reviewers: { spec: 'codex', lane: 'codex', integration: 'codex' } },
+        async () => true,
+      ),
+      reviewers: reviewerView(),
+      t,
+    })
+    body.render()
+    const tree = body.tree
+    const text = textOf(tree)
+    expect(text).toContain('Reviewer preferences')
+    expect(text).toContain('Availability reflects tools registered in this profile')
+    expect(text).toContain('Host-effective in this profile: Codex (subagent_codex)')
+    const selects = reviewerSelects(tree)
+    expect(selects).toHaveLength(3)
+    for (const select of selects) {
+      expect(select.props.value).toBe('codex')
+      const options = nodes(select.props.children).filter((node) => node.type === 'option')
+      expect(options.map((option) => option.props.value)).toEqual(['codex', 'subagent'])
+    }
+    expect(text).not.toContain('Claude')
+    expect(buttonByLabel(tree, 'Save')?.props.disabled).toBe(true)
+    body.destroy()
+  })
+
+  it('keeps a saved unavailable preference visible with its Host-effective fallback', () => {
+    const body = mount(ReviewerSettingsSection as never, {
+      form: reviewerForm(
+        { reviewers: { spec: 'claude', lane: 'codex', integration: 'claude' } },
+        async () => true,
+      ),
+      reviewers: reviewerView(['codex', 'subagent'], {
+        spec: reviewerRoute('spec', 'claude', 'codex', true),
+        integration: reviewerRoute('integration', 'claude', 'subagent', true),
+      }),
+      t,
+    })
+    body.render()
+    const tree = body.tree
+    const text = textOf(tree)
+    expect(text).toContain('Claude (saved, unavailable)')
+    expect(text).toContain('Host-effective in this profile: Codex (subagent_codex)')
+    expect(text).toContain('fallback from Claude')
+    expect(text).toContain('Host-effective in this profile: Subagent (subagent)')
+    const spec = reviewerSelect(tree, 'Spec review')
+    expect(spec.props.value).toBe('claude')
+    const options = nodes(spec.props.children).filter((node) => node.type === 'option')
+    expect(options.find((option) => option.props.value === 'claude')?.props.disabled).toBe(true)
+    expect(
+      options
+        .filter((option) => option.props.disabled !== true)
+        .map((option) => option.props.value),
+    ).toEqual(['codex', 'subagent'])
+    expect(reviewerSelect(tree, 'Lane review').props.value).toBe('codex')
+    body.destroy()
+  })
+
+  it('saves only changed reviewer fields with the form revision and reports success', async () => {
+    const mutate = vi.fn(async (_ops: readonly unknown[], _revision?: number) => true)
+    const body = mount(ReviewerSettingsSection as never, {
+      form: reviewerForm(
+        {
+          cacheDir: '/opt/cache',
+          alwaysOn: false,
+          reviewers: { spec: 'claude', lane: 'codex', integration: 'codex' },
+        },
+        mutate,
+        { revision: 7 },
+      ),
+      reviewers: reviewerView(['codex', 'subagent'], {
+        spec: reviewerRoute('spec', 'claude', 'codex', true),
+      }),
+      t,
+    })
+    body.render()
+    const lane = reviewerSelect(body.tree, 'Lane review')
+    ;(lane.props.onChange as (event: { target: { value: string } }) => void)({
+      target: { value: 'subagent' },
+    })
+    body.render()
+    const save = buttonByLabel(body.tree, 'Save')
+    expect(save?.props.disabled).toBe(false)
+    clickButton(body.tree, 'Save')
+    await settle()
+    body.render()
+    expect(mutate).toHaveBeenCalledTimes(1)
+    expect(mutate).toHaveBeenCalledWith(
+      [{ op: 'set', path: ['reviewers', 'lane'], value: 'subagent' }],
+      7,
+    )
+    expect(textOf(body.tree)).toContain('Reviewer preferences saved.')
+    expect(reviewerSelect(body.tree, 'Spec review').props.value).toBe('claude')
+    expect(reviewerSelect(body.tree, 'Lane review').props.value).toBe('subagent')
+    body.destroy()
+  })
+
+  it('keeps the draft and reports a rejected save, then Discard restores saved values', async () => {
+    const mutate = vi.fn(async () => false)
+    const body = mount(ReviewerSettingsSection as never, {
+      form: reviewerForm(
+        { reviewers: { spec: 'codex', lane: 'codex', integration: 'codex' } },
+        mutate,
+        { revision: 3 },
+      ),
+      reviewers: reviewerView(),
+      t,
+    })
+    body.render()
+    ;(
+      reviewerSelect(body.tree, 'Integration review').props.onChange as (event: {
+        target: { value: string }
+      }) => void
+    )({ target: { value: 'subagent' } })
+    body.render()
+    clickButton(body.tree, 'Save')
+    await settle()
+    body.render()
+    expect(textOf(body.tree)).toContain('Reviewer preferences were not saved')
+    expect(reviewerSelect(body.tree, 'Integration review').props.value).toBe('subagent')
+    clickButton(body.tree, 'Discard')
+    body.render()
+    expect(reviewerSelect(body.tree, 'Integration review').props.value).toBe('codex')
+    expect(textOf(body.tree)).not.toContain('Reviewer preferences were not saved')
+    expect(mutate).toHaveBeenCalledTimes(1)
+    body.destroy()
+  })
+
+  it('sends the old revision after a newer config arrives and Discard loads the newer values', async () => {
+    const mutate = vi.fn(async (_ops: readonly unknown[], _revision?: number) => false)
+    const reviewers = reviewerView(['codex', 'subagent'], {
+      spec: reviewerRoute('spec', 'claude', 'codex', true),
+    })
+    const firstProps = {
+      form: reviewerForm(
+        { reviewers: { spec: 'codex', lane: 'codex', integration: 'codex' } },
+        mutate,
+        { revision: 3 },
+      ),
+      reviewers,
+      t,
+    }
+    const body = mount(ReviewerSettingsSection as never, firstProps)
+    body.render()
+    ;(
+      reviewerSelect(body.tree, 'Integration review').props.onChange as (event: {
+        target: { value: string }
+      }) => void
+    )({ target: { value: 'subagent' } })
+    body.render()
+    body.render({
+      ...firstProps,
+      form: reviewerForm(
+        { reviewers: { spec: 'claude', lane: 'codex', integration: 'codex' } },
+        mutate,
+        { revision: 4 },
+      ),
+    } as never)
+    body.render()
+    clickButton(body.tree, 'Save')
+    await settle()
+    body.render()
+    expect(mutate).toHaveBeenCalledWith(expect.any(Array), 3)
+    expect(textOf(body.tree)).toContain('Reviewer preferences were not saved')
+    clickButton(body.tree, 'Discard')
+    body.render()
+    expect(reviewerSelect(body.tree, 'Spec review').props.value).toBe('claude')
+    expect(reviewerSelect(body.tree, 'Integration review').props.value).toBe('codex')
+    body.destroy()
+  })
+
+  it('shows read-only reviewer state when the profile or form is not writable', () => {
+    const readonlyBody = mount(ReviewerSettingsSection as never, {
+      form: reviewerForm(
+        { reviewers: { spec: 'codex', lane: 'codex', integration: 'codex' } },
+        async () => true,
+        { writable: false },
+      ),
+      reviewers: reviewerView(),
+      t,
+    })
+    readonlyBody.render()
+    const readonly = readonlyBody.tree
+    expect(textOf(readonly)).toContain('Reviewer settings are read-only in this profile.')
+    for (const select of reviewerSelects(readonly)) expect(select.props.disabled).toBe(true)
+    expect(buttonByLabel(readonly, 'Save')?.props.disabled).toBe(true)
+    readonlyBody.destroy()
+
+    const noFormBody = mount(ReviewerSettingsSection as never, {
+      reviewers: reviewerView(),
+      t,
+    })
+    noFormBody.render()
+    const noForm = noFormBody.tree
+    const text = textOf(noForm)
+    expect(text).toContain('Host configuration form is unavailable')
+    expect(text).toContain('Host-effective in this profile: Codex (subagent_codex)')
+    expect(reviewerSelects(noForm)).toHaveLength(0)
+    noFormBody.destroy()
+  })
+
+  it('shows a retryable reviewer error without hiding the read-only rulebook', async () => {
+    const onRetry = vi.fn()
+    const unavailableReviewers = {
+      status: 'unavailable' as const,
+      available: [],
+      routes: {
+        spec: reviewerRoute('spec', 'codex', null),
+        lane: reviewerRoute('lane', 'codex', null),
+        integration: reviewerRoute('integration', 'codex', null),
+      },
+    }
+    const unavailableBody = mount(ReviewerSettingsSection as never, {
+      reviewers: unavailableReviewers,
+      t,
+      onRetry,
+    })
+    unavailableBody.render()
+    const unavailable = unavailableBody.tree
+    expect(textOf(unavailable)).toContain('Reviewer availability could not be loaded.')
+    clickButton(unavailable, 'Retry')
+    expect(onRetry).toHaveBeenCalledTimes(1)
+    unavailableBody.destroy()
+
+    const fetchMock = vi.fn(async () =>
+      response({
+        runtime: null,
+        workflows: [
+          {
+            id: 'propose',
+            label: 'Propose',
+            skill: 'openspec-propose',
+            draft: '/openspec-propose ',
+            custom: true,
+            instructions: 'Managed rule.',
+            notes: [],
+          },
+        ],
+        reviewers: unavailableReviewers,
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const body = mount(RulebookSettings as never, { view: 'page', t, form: undefined })
+    body.render()
+    await settle()
+    body.render()
+    const rendered = nodes(body.tree).find((node) => node.type === RulebookView)
+    expect(rendered?.props.rulebook).toMatchObject({
+      workflows: [{ id: 'propose', instructions: 'Managed rule.' }],
+    })
+    expect(rendered?.props.reviewerSection).toBeDefined()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
     body.destroy()
   })
 

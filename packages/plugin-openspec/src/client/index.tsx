@@ -26,6 +26,14 @@ import {
 import type { ReactNode } from 'react'
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  isReviewerId,
+  REVIEW_KINDS,
+  REVIEWER_LABELS,
+  REVIEWER_TOOLS,
+  type ReviewerRoute,
+  type ReviewerSettingsView,
+} from '../host/reviewers.ts'
+import {
   AbsentItemError,
   ARTIFACT_KINDS,
   type ArtifactKind,
@@ -138,6 +146,13 @@ import {
   workspaceOf,
   writeSegment,
 } from './panel.ts'
+import {
+  buildReviewerSettingsOps,
+  type ReviewerSettingsDraft,
+  type ReviewerSettingsOp,
+  reviewerDraftFromValues,
+  sameReviewerDraft,
+} from './reviewer-settings.ts'
 
 /**
  * Document-relative form of the Host route that lists the session workspace's
@@ -244,6 +259,28 @@ const EN: Record<string, string> = {
   'rulebook.behavior': 'Behavior and safeguards',
   'rulebook.loading': 'Loading OpenSpec rules…',
   'rulebook.error': 'The OpenSpec rules could not be loaded.',
+  'reviewers.title': 'Reviewer preferences',
+  'reviewers.note':
+    'Choose the reviewer tool for each review kind. Availability reflects tools registered in this profile, not the current session preset. Changes apply when the skill is loaded next.',
+  'reviewers.spec': 'Spec review',
+  'reviewers.lane': 'Lane review',
+  'reviewers.integration': 'Integration review',
+  'reviewers.effective': 'Host-effective in this profile',
+  'reviewers.fallbackFrom': 'fallback from',
+  'reviewers.none': 'No registered reviewer',
+  'reviewers.savedUnavailable': 'saved, unavailable',
+  'reviewers.save': 'Save',
+  'reviewers.saving': 'Saving…',
+  'reviewers.discard': 'Discard',
+  'reviewers.saved': 'Reviewer preferences saved.',
+  'reviewers.saveFailed':
+    'Reviewer preferences were not saved. The configuration may have changed; discard and try again.',
+  'reviewers.loading': 'Loading reviewer preferences…',
+  'reviewers.unavailable': 'Reviewer availability could not be loaded.',
+  'reviewers.readOnlyForm':
+    'Reviewer settings are read-only because the Host configuration form is unavailable.',
+  'reviewers.readOnlyProfile': 'Reviewer settings are read-only in this profile.',
+  'reviewers.noTools': 'No reviewer tools are registered in this profile.',
   'specs.emptyTitle': 'No accepted specs yet',
   'specs.emptyBody': 'Archive a completed change to add one.',
   'specs.archive': 'Open archive',
@@ -466,8 +503,11 @@ export function registerPanel(ctx: ClientContext): void {
   ctx.effect(() =>
     slots.inject('plugins.row.config', () => {
       const component = (props: TabBodyProps): ReactNode => {
-        const view = (props as unknown as { readonly view?: 'summary' | 'page' }).view
-        return <RulebookSettings view={view ?? 'page'} t={t} />
+        const page = props as unknown as {
+          readonly view?: 'summary' | 'page'
+          readonly form?: OpenSpecConfigForm
+        }
+        return <RulebookSettings view={page.view ?? 'page'} t={t} form={page.form} />
       }
       const disposeSetup = slots.register(
         {
@@ -506,10 +546,258 @@ function decodeRulebook(value: unknown): OpenSpecRulebookInfo | undefined {
   return value as OpenSpecRulebookInfo
 }
 
+interface OpenSpecConfigFormSnapshot {
+  readonly status?: 'loading' | 'ready' | 'unavailable'
+  readonly value?: unknown
+  readonly revision?: number
+  readonly writable?: boolean
+}
+
+export interface OpenSpecConfigForm {
+  readonly state?: OpenSpecConfigFormSnapshot
+  readonly mutate?: (
+    ops: readonly ReviewerSettingsOp[],
+    expectedRevision?: number,
+  ) => Promise<boolean>
+}
+
+interface ReviewerFormState {
+  readonly draft: ReviewerSettingsDraft
+  readonly base: ReviewerSettingsDraft
+  readonly revision?: number
+}
+
+export interface ReviewerSettingsSectionProps {
+  readonly form?: OpenSpecConfigForm
+  readonly reviewers?: ReviewerSettingsView
+  readonly t: Translate
+  readonly onRetry?: () => void
+}
+
+function reviewerRouteLabel(route: ReviewerRoute, t: Translate): string {
+  const effective =
+    route.effective === null
+      ? t('reviewers.none')
+      : `${REVIEWER_LABELS[route.effective]} (${REVIEWER_TOOLS[route.effective]})`
+  const fallback =
+    route.fallback && route.effective !== null
+      ? ` · ${t('reviewers.fallbackFrom')} ${REVIEWER_LABELS[route.preferred]}`
+      : ''
+  return `${t('reviewers.effective')}: ${effective}${fallback}`
+}
+
+/** Editable reviewer preferences above the read-only rulebook. */
+export function ReviewerSettingsSection(props: ReviewerSettingsSectionProps): ReactNode {
+  const { form, reviewers, t } = props
+  const stableState = form?.state
+  const stableRevision = stableState?.revision
+  const stableStatus = stableState?.status
+  const initialBase = reviewerDraftFromValues(stableState?.value)
+  const [formState, setFormState] = useState<ReviewerFormState>({
+    draft: initialBase,
+    base: initialBase,
+    ...(stableRevision === undefined ? {} : { revision: stableRevision }),
+  })
+  const [saving, setSaving] = useState(false)
+  const [saved, setSaved] = useState(false)
+  const [failed, setFailed] = useState(false)
+  const latestRevision = useRef<number | undefined>(stableRevision)
+  latestRevision.current = stableRevision
+
+  useEffect(() => {
+    const nextBase = reviewerDraftFromValues(stableState?.value)
+    setFormState((previous) => {
+      if (sameReviewerDraft(previous.draft, previous.base)) {
+        return {
+          draft: nextBase,
+          base: nextBase,
+          ...(stableRevision === undefined ? {} : { revision: stableRevision }),
+        }
+      }
+      return { ...previous, base: nextBase }
+    })
+  }, [stableRevision, stableStatus])
+
+  const readyReviewers = reviewers?.status === 'ready' ? reviewers : undefined
+  const formReady =
+    form !== undefined &&
+    form.mutate !== undefined &&
+    stableState !== undefined &&
+    stableStatus !== 'loading' &&
+    stableStatus !== 'unavailable'
+  const writable = formReady && stableState.writable !== false
+  const ops = buildReviewerSettingsOps(formState.draft, formState.base)
+  const dirty = ops.length > 0
+  const disabled = saving || !writable
+
+  const updateDraft = (kind: (typeof REVIEW_KINDS)[number], value: string): void => {
+    if (!isReviewerId(value)) return
+    setFormState((previous) => ({
+      ...previous,
+      draft: { ...previous.draft, [kind]: value },
+    }))
+    setSaved(false)
+    setFailed(false)
+  }
+
+  const discard = (): void => {
+    const base = reviewerDraftFromValues(stableState?.value)
+    setFormState({
+      draft: base,
+      base,
+      ...(stableRevision === undefined ? {} : { revision: stableRevision }),
+    })
+    setSaved(false)
+    setFailed(false)
+  }
+
+  const save = async (): Promise<void> => {
+    if (!formReady || form?.mutate === undefined || ops.length === 0) return
+    setSaving(true)
+    setSaved(false)
+    setFailed(false)
+    try {
+      const accepted = await form.mutate(ops, formState.revision)
+      if (accepted !== true) {
+        setFailed(true)
+        return
+      }
+      setFormState((previous) => ({
+        ...previous,
+        base: previous.draft,
+        ...(latestRevision.current === undefined ? {} : { revision: latestRevision.current }),
+      }))
+      setSaved(true)
+    } catch {
+      setFailed(true)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const routeFacts = readyReviewers
+    ? REVIEW_KINDS.map((kind) => (
+        <li key={kind}>
+          {`${t(`reviewers.${kind}`)}: ${REVIEWER_LABELS[formState.draft[kind]]} · ${reviewerRouteLabel(readyReviewers.routes[kind], t)}`}
+        </li>
+      ))
+    : null
+
+  return (
+    <section className="dsh-openspec-rule-card dsh-openspec-reviewers">
+      <h4>{t('reviewers.title')}</h4>
+      {readyReviewers === undefined ? (
+        <div className="dsh-openspec-reviewers-unavailable">
+          <p className="dsh-openspec-rule-text" role="alert">
+            {t('reviewers.unavailable')}
+          </p>
+          {props.onRetry === undefined ? null : (
+            <Button type="button" variant="outline" size="sm" onClick={props.onRetry}>
+              {t('state.retry')}
+            </Button>
+          )}
+        </div>
+      ) : (
+        <>
+          <p className="dsh-openspec-rule-text">{t('reviewers.note')}</p>
+          {stableStatus === 'loading' ? (
+            <p className="dsh-openspec-rule-text" role="status">
+              {t('reviewers.loading')}
+            </p>
+          ) : null}
+          {stableStatus !== 'loading' && !formReady ? (
+            <>
+              <p className="dsh-openspec-rule-text" role="status">
+                {t('reviewers.readOnlyForm')}
+              </p>
+              <ul className="dsh-openspec-reviewers-facts">{routeFacts}</ul>
+            </>
+          ) : null}
+          {formReady ? (
+            <>
+              {!writable ? (
+                <p className="dsh-openspec-rule-text" role="status">
+                  {t('reviewers.readOnlyProfile')}
+                </p>
+              ) : null}
+              {readyReviewers.available.length === 0 ? (
+                <p className="dsh-openspec-rule-text">{t('reviewers.noTools')}</p>
+              ) : null}
+              <div className="dsh-openspec-reviewers-grid">
+                {REVIEW_KINDS.map((kind) => {
+                  const current = formState.draft[kind]
+                  const label = t(`reviewers.${kind}`)
+                  const savedUnavailable = !readyReviewers.available.includes(current)
+                  return (
+                    <label key={kind} className="dsh-openspec-reviewers-field">
+                      <span>{label}</span>
+                      <select
+                        aria-label={label}
+                        value={current}
+                        disabled={disabled}
+                        onChange={(event) => updateDraft(kind, event.target.value)}
+                      >
+                        {savedUnavailable ? (
+                          <option value={current} disabled>
+                            {`${REVIEWER_LABELS[current]} (${t('reviewers.savedUnavailable')})`}
+                          </option>
+                        ) : null}
+                        {readyReviewers.available.map((id) => (
+                          <option key={id} value={id}>
+                            {REVIEWER_LABELS[id]}
+                          </option>
+                        ))}
+                      </select>
+                      <small>{reviewerRouteLabel(readyReviewers.routes[kind], t)}</small>
+                    </label>
+                  )
+                })}
+              </div>
+              <div className="dsh-openspec-reviewers-actions">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={disabled || !dirty}
+                  onClick={() => {
+                    void save()
+                  }}
+                >
+                  {saving ? t('reviewers.saving') : t('reviewers.save')}
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={disabled || !dirty}
+                  onClick={discard}
+                >
+                  {t('reviewers.discard')}
+                </Button>
+              </div>
+              {saved ? (
+                <p className="dsh-openspec-rule-text" role="status">
+                  {t('reviewers.saved')}
+                </p>
+              ) : null}
+              {failed ? (
+                <p className="dsh-openspec-rule-text" role="alert">
+                  {t('reviewers.saveFailed')}
+                </p>
+              ) : null}
+            </>
+          ) : null}
+        </>
+      )}
+    </section>
+  )
+}
+
 /** Fetch the read-only rulebook shown on the plugin row's settings page. */
 export function RulebookSettings(props: {
   readonly view: 'summary' | 'page'
   readonly t: Translate
+  readonly form?: OpenSpecConfigForm
 }): ReactNode {
   const { t } = props
   const [state, setState] = useState<RulebookState>({ phase: 'loading' })
@@ -567,6 +855,14 @@ export function RulebookSettings(props: {
       rulebook={state.rulebook}
       t={t}
       onRetry={() => setAttempt((value) => value + 1)}
+      reviewerSection={
+        <ReviewerSettingsSection
+          form={props.form}
+          reviewers={state.rulebook.reviewers}
+          t={t}
+          onRetry={() => setAttempt((value) => value + 1)}
+        />
+      }
     />
   )
 }
@@ -637,11 +933,13 @@ export function RulebookView(props: {
   readonly rulebook: OpenSpecRulebookInfo
   readonly t: Translate
   readonly onRetry?: () => void
+  readonly reviewerSection?: ReactNode
 }): ReactNode {
   const { rulebook, t } = props
   return (
     <div className="dsh-openspec-rulebook">
       <style>{PANEL_CSS}</style>
+      {props.reviewerSection}
       <header className="dsh-openspec-rulebook-header">
         <div>
           <h3>{t('rulebook.title')}</h3>
@@ -5334,6 +5632,60 @@ export const PANEL_CSS = `
   min-width: 84px;
   font: var(--dsw-font-xxs-12);
   color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-reviewers-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+}
+.dsh-openspec-reviewers-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  font: var(--dsw-font-xs-13);
+}
+.dsh-openspec-reviewers-field > span {
+  color: var(--dsw-alias-label-primary);
+  font: var(--dsw-font-xxs-strong-12);
+}
+.dsh-openspec-reviewers-field select {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+}
+.dsh-openspec-reviewers-field select:disabled {
+  opacity: .6;
+}
+.dsh-openspec-reviewers-field small {
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxs-12);
+}
+.dsh-openspec-reviewers-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.dsh-openspec-reviewers-facts {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding-left: 18px;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+}
+.dsh-openspec-reviewers-unavailable {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 .dsh-openspec-rulebook {
   display: flex;
