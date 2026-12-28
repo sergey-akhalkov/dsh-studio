@@ -25,3 +25,23 @@ Run directly with the bundled Node runtime; pnpm pre-hooks (`prebuild`, `pretype
 ## Not yet final
 
 The tree still has open 4.3 (full local Workspaces parity), 4.8 (real Windows Hello/hardware-key Desktop/installed-Web and two-PC acceptance) and 4.10 (lane-4 PASS), so conformance (6.1), integration review (6.3), GIF (6.4) and PR (6.5) are not started. If code or base changes after this record, rerun the affected checks and this gate.
+
+## Current-tree rerun (`cc632859b`, code through `002b1a2ff`)
+
+Run directly with the bundled Node runtime (pnpm pre-hooks not invoked, so the pinned DSH version was not changed).
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Full repository tests | `node node_modules/vitest/vitest.mjs run` | 269 files passed, 1 failed, 1 skipped; 3597 tests passed, 1 failed, 5 skipped (3603 total), 90.08s. The single failure was `packages/plugin-onedev-cli/test/index.test.ts` — `publishes parameter schemas accepted by the installed DSH validator` — transient Windows `ENOTEMPTY` removing its temp `cache` directory. Isolated rerun of that file: **14/14 passed**. |
+| Typecheck | `node node_modules/typescript/bin/tsc -p tsconfig.check.json --noEmit` | exit 0 |
+| Lint/format | `node node_modules/@biomejs/biome/bin/biome check .` | exit 0; 125 warnings, 33 infos, no errors |
+| Build | `node scripts/build.ts` | exit 0 |
+| Generation | `node scripts/generate.ts` | exit 0 |
+| Build/generation drift | `git diff --exit-code` after build/gen | exit 0, no diff |
+| Generated-file check | `node scripts/generate.ts --check` | exit 0 |
+| Repository validation | `node scripts/validate-repo.ts` | 2074 files scanned, 26 plugins, no problems |
+| Composition validation | `node scripts/validate-composition.ts` | exit 0 |
+| Installer validation | `node scripts/validate-installer.ts` | exit 0 |
+| OpenSpec validation | `openspec validate "add-remote-agents" --strict` | valid |
+
+This rerun is not the final delivery gate: 4.8 (real Windows Hello/hardware-key Desktop/installed-Web and two-PC acceptance), 4.10 (mounted browser/Tab/focus/visual and live drag-and-drop evidence), conformance 6.1, integration review 6.3, GIF 6.4 and PR 6.5 remain open. The failed full-suite test is unrelated to this change and passed on isolated rerun; no source change was needed.
