@@ -1263,12 +1263,20 @@ window.__ModuleLoader__.load({
         waiting: pending.length > 0,
         relation: relationVisible
       });
-      const relationRank = visibleSections.indexOf("relation");
+      const relationUpRef = (0, import_react.useRef)(null);
+      const relationDownRef = (0, import_react.useRef)(null);
       const moveRelation = (direction) => {
         const next = moveSectionAmong(sectionOrder, "relation", direction, visibleSections);
         if (next.join("|") === sectionOrder.join("|")) return;
         setSectionOrder(next);
         writeSectionOrder(next);
+        const nextVisible = visibleSectionIds(next, {
+          waiting: pending.length > 0,
+          relation: relationVisible
+        });
+        const atEdge = direction === -1 ? nextVisible[0] === "relation" : nextVisible[nextVisible.length - 1] === "relation";
+        const focusRef = atEdge ? direction === -1 ? relationDownRef : relationUpRef : direction === -1 ? relationUpRef : relationDownRef;
+        requestAnimationFrame(() => focusRef.current?.focus());
       };
       const openRelated = (row) => {
         if (row.nodeId === localNodeId) {
@@ -1415,6 +1423,7 @@ window.__ModuleLoader__.load({
             {
               type: "button",
               className: "ra-icon-btn",
+              ref: relationUpRef,
               title: t("Move section up"),
               "aria-label": t("Move section up"),
               disabled: visibleSections[0] === "relation",
@@ -1427,6 +1436,7 @@ window.__ModuleLoader__.load({
             {
               type: "button",
               className: "ra-icon-btn",
+              ref: relationDownRef,
               title: t("Move section down"),
               "aria-label": t("Move section down"),
               disabled: visibleSections[visibleSections.length - 1] === "relation",
@@ -1458,6 +1468,91 @@ window.__ModuleLoader__.load({
           remoteAddressKey(row)
         ))
       ] }) : null;
+      const environmentSection = /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-section", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-panel-head", children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: t("Environment") }) }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-value", children: [
+          t("PC: {node}", { node: target.nodeId }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("br", {}),
+          t("Workspace: {title}", {
+            title: result?.workspace?.title ?? t("unassigned")
+          }),
+          result?.workspace?.path === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("br", {}),
+            result.workspace.path
+          ] })
+        ] })
+      ] });
+      const subagentsSection = /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-section", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-head", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: t("Subagents") }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-panel-count", children: result?.subagents.length ?? 0 })
+        ] }),
+        (result?.subagents ?? []).length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-empty", children: t("No subagents") }) : (result?.subagents ?? []).map((row) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+          "button",
+          {
+            type: "button",
+            className: "ra-panel-row",
+            onClick: () => openRelated(row),
+            children: [
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-panel-row-title", children: row.title }),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-panel-row-sub", children: offline ? t("Last known") : row.running ? t("Running") : row.attention ? t("Needs you") : t("Done") })
+            ]
+          },
+          row.sessionId
+        ))
+      ] });
+      const waitingSection = /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_jsx_runtime.Fragment, { children: pending.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-section", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-head", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: t("Waiting for you") }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-panel-count", children: pending.length })
+        ] }),
+        pending.map(
+          (interaction) => interaction.kind === "approval" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-card", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-card-title", children: t("Approval needed: {tool}", {
+              tool: interaction.toolName ?? t("tool")
+            }) }),
+            interaction.reason === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-card-desc", children: interaction.reason }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-card-actions", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                "button",
+                {
+                  type: "button",
+                  className: "ra-btn ra-primary",
+                  disabled: busy || offline || verification !== null || !initialized,
+                  onClick: () => void decide(interaction, "allowed-once"),
+                  children: t("Allow")
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                "button",
+                {
+                  type: "button",
+                  className: "ra-btn ra-danger",
+                  disabled: busy || offline || verification !== null || !initialized,
+                  onClick: () => void decide(interaction, "rejected"),
+                  children: t("Deny")
+                }
+              )
+            ] }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-card-note", children: localNodeId === target.nodeId ? t("Decided as the local owner UI on this PC.") : t("Opens this PC\u2019s loopback owner page for user verification.") })
+          ] }, interaction.id) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            QuestionCard,
+            {
+              interaction,
+              disabled: busy || offline || verification !== null || !initialized,
+              onSubmit: (value) => void decide(interaction, value),
+              t
+            },
+            interaction.id
+          )
+        )
+      ] }) });
+      const sections = {
+        environment: environmentSection,
+        subagents: subagentsSection,
+        waiting: waitingSection,
+        relation: relationSection
+      };
       return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
         "section",
         {
@@ -1590,91 +1685,7 @@ window.__ModuleLoader__.load({
                   )
                 ] })
               ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("aside", { className: "ra-panel-side", "aria-label": t("Session panel"), children: [
-                relationRank === 0 ? relationSection : null,
-                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-section", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-panel-head", children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: t("Environment") }) }),
-                  /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-value", children: [
-                    t("PC: {node}", { node: target.nodeId }),
-                    /* @__PURE__ */ (0, import_jsx_runtime.jsx)("br", {}),
-                    t("Workspace: {title}", {
-                      title: result?.workspace?.title ?? t("unassigned")
-                    }),
-                    result?.workspace?.path === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("br", {}),
-                      result.workspace.path
-                    ] })
-                  ] })
-                ] }),
-                relationRank === 1 ? relationSection : null,
-                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-section", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-head", children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: t("Subagents") }),
-                    /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-panel-count", children: result?.subagents.length ?? 0 })
-                  ] }),
-                  (result?.subagents ?? []).length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-empty", children: t("No subagents") }) : (result?.subagents ?? []).map((row) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
-                    "button",
-                    {
-                      type: "button",
-                      className: "ra-panel-row",
-                      onClick: () => openRelated(row),
-                      children: [
-                        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-panel-row-title", children: row.title }),
-                        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-panel-row-sub", children: offline ? t("Last known") : row.running ? t("Running") : row.attention ? t("Needs you") : t("Done") })
-                      ]
-                    },
-                    row.sessionId
-                  ))
-                ] }),
-                relationRank === 2 ? relationSection : null,
-                pending.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-section", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-head", children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: t("Waiting for you") }),
-                    /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-panel-count", children: pending.length })
-                  ] }),
-                  pending.map(
-                    (interaction) => interaction.kind === "approval" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-card", children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-card-title", children: t("Approval needed: {tool}", {
-                        tool: interaction.toolName ?? t("tool")
-                      }) }),
-                      interaction.reason === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-card-desc", children: interaction.reason }),
-                      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-card-actions", children: [
-                        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-                          "button",
-                          {
-                            type: "button",
-                            className: "ra-btn ra-primary",
-                            disabled: busy || offline || verification !== null || !initialized,
-                            onClick: () => void decide(interaction, "allowed-once"),
-                            children: t("Allow")
-                          }
-                        ),
-                        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-                          "button",
-                          {
-                            type: "button",
-                            className: "ra-btn ra-danger",
-                            disabled: busy || offline || verification !== null || !initialized,
-                            onClick: () => void decide(interaction, "rejected"),
-                            children: t("Deny")
-                          }
-                        )
-                      ] }),
-                      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-card-note", children: localNodeId === target.nodeId ? t("Decided as the local owner UI on this PC.") : t("Opens this PC\u2019s loopback owner page for user verification.") })
-                    ] }, interaction.id) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-                      QuestionCard,
-                      {
-                        interaction,
-                        disabled: busy || offline || verification !== null || !initialized,
-                        onSubmit: (value) => void decide(interaction, value),
-                        t
-                      },
-                      interaction.id
-                    )
-                  )
-                ] }),
-                relationRank === 3 ? relationSection : null
-              ] })
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("aside", { className: "ra-panel-side", "aria-label": t("Session panel"), children: visibleSections.map((id) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_react.Fragment, { children: sections[id] }, id)) })
             ] })
           ] })
         }

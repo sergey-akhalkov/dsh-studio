@@ -1,4 +1,5 @@
 import {
+  Fragment,
   type ReactNode,
   useCallback,
   useEffect,
@@ -542,12 +543,29 @@ function SessionView(props: {
     waiting: pending.length > 0,
     relation: relationVisible,
   })
-  const relationRank = visibleSections.indexOf('relation')
+  const relationUpRef = useRef<HTMLButtonElement | null>(null)
+  const relationDownRef = useRef<HTMLButtonElement | null>(null)
   const moveRelation = (direction: -1 | 1): void => {
     const next = moveSectionAmong(sectionOrder, 'relation', direction, visibleSections)
     if (next.join('|') === sectionOrder.join('|')) return
     setSectionOrder(next)
     writeSectionOrder(next)
+    const nextVisible = visibleSectionIds(next, {
+      waiting: pending.length > 0,
+      relation: relationVisible,
+    })
+    const atEdge =
+      direction === -1
+        ? nextVisible[0] === 'relation'
+        : nextVisible[nextVisible.length - 1] === 'relation'
+    const focusRef = atEdge
+      ? direction === -1
+        ? relationDownRef
+        : relationUpRef
+      : direction === -1
+        ? relationUpRef
+        : relationDownRef
+    requestAnimationFrame(() => focusRef.current?.focus())
   }
 
   const openRelated = (row: CatalogSession): void => {
@@ -713,6 +731,7 @@ function SessionView(props: {
         <button
           type="button"
           className="ra-icon-btn"
+          ref={relationUpRef}
           title={t('Move section up')}
           aria-label={t('Move section up')}
           disabled={visibleSections[0] === 'relation'}
@@ -723,6 +742,7 @@ function SessionView(props: {
         <button
           type="button"
           className="ra-icon-btn"
+          ref={relationDownRef}
           title={t('Move section down')}
           aria-label={t('Move section down')}
           disabled={visibleSections[visibleSections.length - 1] === 'relation'}
@@ -763,6 +783,121 @@ function SessionView(props: {
       )}
     </div>
   ) : null
+
+  const environmentSection = (
+    <div className="ra-panel-section">
+      <div className="ra-panel-head">
+        <span>{t('Environment')}</span>
+      </div>
+      <div className="ra-panel-value">
+        {t('PC: {node}', { node: target.nodeId })}
+        <br />
+        {t('Workspace: {title}', {
+          title: result?.workspace?.title ?? t('unassigned'),
+        })}
+        {result?.workspace?.path === undefined ? null : (
+          <>
+            <br />
+            {result.workspace.path}
+          </>
+        )}
+      </div>
+    </div>
+  )
+  const subagentsSection = (
+    <div className="ra-panel-section">
+      <div className="ra-panel-head">
+        <span>{t('Subagents')}</span>
+        <span className="ra-panel-count">{result?.subagents.length ?? 0}</span>
+      </div>
+      {(result?.subagents ?? []).length === 0 ? (
+        <div className="ra-empty">{t('No subagents')}</div>
+      ) : (
+        (result?.subagents ?? []).map((row) => (
+          <button
+            key={row.sessionId}
+            type="button"
+            className="ra-panel-row"
+            onClick={() => openRelated(row)}
+          >
+            <span className="ra-panel-row-title">{row.title}</span>
+            <span className="ra-panel-row-sub">
+              {offline
+                ? t('Last known')
+                : row.running
+                  ? t('Running')
+                  : row.attention
+                    ? t('Needs you')
+                    : t('Done')}
+            </span>
+          </button>
+        ))
+      )}
+    </div>
+  )
+  const waitingSection = (
+    <>
+      {pending.length === 0 ? null : (
+        <div className="ra-panel-section">
+          <div className="ra-panel-head">
+            <span>{t('Waiting for you')}</span>
+            <span className="ra-panel-count">{pending.length}</span>
+          </div>
+          {pending.map((interaction) =>
+            interaction.kind === 'approval' ? (
+              <div key={interaction.id} className="ra-card">
+                <div className="ra-card-title">
+                  {t('Approval needed: {tool}', {
+                    tool: interaction.toolName ?? t('tool'),
+                  })}
+                </div>
+                {interaction.reason === undefined ? null : (
+                  <div className="ra-card-desc">{interaction.reason}</div>
+                )}
+                <div className="ra-card-actions">
+                  <button
+                    type="button"
+                    className="ra-btn ra-primary"
+                    disabled={busy || offline || verification !== null || !initialized}
+                    onClick={() => void decide(interaction, 'allowed-once')}
+                  >
+                    {t('Allow')}
+                  </button>
+                  <button
+                    type="button"
+                    className="ra-btn ra-danger"
+                    disabled={busy || offline || verification !== null || !initialized}
+                    onClick={() => void decide(interaction, 'rejected')}
+                  >
+                    {t('Deny')}
+                  </button>
+                </div>
+                <div className="ra-card-note">
+                  {localNodeId === target.nodeId
+                    ? t('Decided as the local owner UI on this PC.')
+                    : t('Opens this PC\u2019s loopback owner page for user verification.')}
+                </div>
+              </div>
+            ) : (
+              <QuestionCard
+                key={interaction.id}
+                interaction={interaction}
+                disabled={busy || offline || verification !== null || !initialized}
+                onSubmit={(value) => void decide(interaction, value)}
+                t={t}
+              />
+            ),
+          )}
+        </div>
+      )}
+    </>
+  )
+  const sections = {
+    environment: environmentSection,
+    subagents: subagentsSection,
+    waiting: waitingSection,
+    relation: relationSection,
+  }
 
   return (
     <section
@@ -923,110 +1058,9 @@ function SessionView(props: {
             </div>
           </div>
           <aside className="ra-panel-side" aria-label={t('Session panel')}>
-            {relationRank === 0 ? relationSection : null}
-            <div className="ra-panel-section">
-              <div className="ra-panel-head">
-                <span>{t('Environment')}</span>
-              </div>
-              <div className="ra-panel-value">
-                {t('PC: {node}', { node: target.nodeId })}
-                <br />
-                {t('Workspace: {title}', {
-                  title: result?.workspace?.title ?? t('unassigned'),
-                })}
-                {result?.workspace?.path === undefined ? null : (
-                  <>
-                    <br />
-                    {result.workspace.path}
-                  </>
-                )}
-              </div>
-            </div>
-            {relationRank === 1 ? relationSection : null}
-            <div className="ra-panel-section">
-              <div className="ra-panel-head">
-                <span>{t('Subagents')}</span>
-                <span className="ra-panel-count">{result?.subagents.length ?? 0}</span>
-              </div>
-              {(result?.subagents ?? []).length === 0 ? (
-                <div className="ra-empty">{t('No subagents')}</div>
-              ) : (
-                (result?.subagents ?? []).map((row) => (
-                  <button
-                    key={row.sessionId}
-                    type="button"
-                    className="ra-panel-row"
-                    onClick={() => openRelated(row)}
-                  >
-                    <span className="ra-panel-row-title">{row.title}</span>
-                    <span className="ra-panel-row-sub">
-                      {offline
-                        ? t('Last known')
-                        : row.running
-                          ? t('Running')
-                          : row.attention
-                            ? t('Needs you')
-                            : t('Done')}
-                    </span>
-                  </button>
-                ))
-              )}
-            </div>
-            {relationRank === 2 ? relationSection : null}
-            {pending.length === 0 ? null : (
-              <div className="ra-panel-section">
-                <div className="ra-panel-head">
-                  <span>{t('Waiting for you')}</span>
-                  <span className="ra-panel-count">{pending.length}</span>
-                </div>
-                {pending.map((interaction) =>
-                  interaction.kind === 'approval' ? (
-                    <div key={interaction.id} className="ra-card">
-                      <div className="ra-card-title">
-                        {t('Approval needed: {tool}', {
-                          tool: interaction.toolName ?? t('tool'),
-                        })}
-                      </div>
-                      {interaction.reason === undefined ? null : (
-                        <div className="ra-card-desc">{interaction.reason}</div>
-                      )}
-                      <div className="ra-card-actions">
-                        <button
-                          type="button"
-                          className="ra-btn ra-primary"
-                          disabled={busy || offline || verification !== null || !initialized}
-                          onClick={() => void decide(interaction, 'allowed-once')}
-                        >
-                          {t('Allow')}
-                        </button>
-                        <button
-                          type="button"
-                          className="ra-btn ra-danger"
-                          disabled={busy || offline || verification !== null || !initialized}
-                          onClick={() => void decide(interaction, 'rejected')}
-                        >
-                          {t('Deny')}
-                        </button>
-                      </div>
-                      <div className="ra-card-note">
-                        {localNodeId === target.nodeId
-                          ? t('Decided as the local owner UI on this PC.')
-                          : t('Opens this PC\u2019s loopback owner page for user verification.')}
-                      </div>
-                    </div>
-                  ) : (
-                    <QuestionCard
-                      key={interaction.id}
-                      interaction={interaction}
-                      disabled={busy || offline || verification !== null || !initialized}
-                      onSubmit={(value) => void decide(interaction, value)}
-                      t={t}
-                    />
-                  ),
-                )}
-              </div>
-            )}
-            {relationRank === 3 ? relationSection : null}
+            {visibleSections.map((id) => (
+              <Fragment key={id}>{sections[id]}</Fragment>
+            ))}
           </aside>
         </div>
       </div>
