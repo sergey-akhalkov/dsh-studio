@@ -44,14 +44,14 @@
 - [x] 2.1 Regenerate compiled and setup-vendored outputs with `pnpm build` and `pnpm gen`; verify
   `pnpm gen:check`, `pnpm validate:repo` and `pnpm exec biome check` on the touched source, test
   and Markdown files pass with no unrelated generated drift.
-- [ ] 2.2 Seam simplification pass — run the bounded behavior-preserving seam pass over the merged
+- [x] 2.2 Seam simplification pass — run the bounded behavior-preserving seam pass over the merged
   change diff (guidance, rulebook, tests and generated outputs) and look for duplicate mechanisms,
   duplicate state or rules and unnecessary adapters introduced by this change; keep behavior,
   contracts and tests green, remain within the approved scope and allow "no safe simplification".
   If the pass changes code, regenerate affected outputs, refresh the affected lane review and
   rerun affected checks before conformance. Record the result or "no safe simplification" in
   `reviews/conformance.md`; add no separate artifact or user gate.
-- [ ] 2.3 Conformance — map every delta requirement and scenario, proposal goal and design
+- [x] 2.3 Conformance — map every delta requirement and scenario, proposal goal and design
   decision to guidance, rulebook, test and check evidence; record the matrix in
   `openspec/changes/add-green-refactor-pass/reviews/conformance.md`, including the seam-pass
   result; fix gaps before the gate.
