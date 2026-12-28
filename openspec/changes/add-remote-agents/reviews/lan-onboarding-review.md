@@ -30,3 +30,4 @@
 
 - This is automated two-local-host/loopback and virtual-authenticator evidence, not real two-PC, real Windows Hello/hardware-key or DSH Desktop acceptance. On the shared local machine host B's loopback owner page reports `busy-port` because host A owns `localhost:47823`; separate physical PCs have separate loopback ports.
 - Tasks 4.8 (real authenticator/Desktop/second physical PC failure states), 4.10 (mounted remote Workspaces/remote panel/Tab/focus/theme/narrow-layout and live drag/drop gaps), 6.1 refreshed conformance map, 6.2 final full gate, 6.3 integrated review, 6.4 GIF and 6.5 PR remain open and are not claimed by this review.
+- Post-PASS test-harness stabilization in `3729d086a` only makes the startup-failure test's blocking TCP server destroy accepted sockets (preventing a teardown wait under concurrent Raft client connections); product code is unchanged from the reviewed `2a34c3d2a` tree, and the affected suite rerun passed 313/313 in 4.94s.
