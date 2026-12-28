@@ -696,7 +696,7 @@ The admin surface SHALL be a `settings.section` page and provide cluster enable 
 
 ### Requirement: Cluster activation states
 
-The plugin SHALL distinguish disabled, unconfigured and configured states. Disabled: no listener, discovery, pairing, Workspaces override or relation sections. Enabled/unconfigured: only the settings admin page is available. Configured: the cluster service starts and the plugin registers the Workspaces override and two session-panel activity sources. Disabling cluster setup stops the service and releases them. Offline remote PCs do not change the activation state.
+The plugin SHALL distinguish disabled, unconfigured and configured states. Disabled: no listener, discovery, pairing or UI override. Enabled/unconfigured: only the settings admin page; explicit LAN discovery opt-in may open a scan-only discovery socket and grants no trust. Configured: the cluster service starts, publishes a join target and registers the Workspaces override and relation sources. Disabling stops it and releases them.
 
 #### Scenario: Setup default is disabled
 
@@ -706,7 +706,7 @@ The plugin SHALL distinguish disabled, unconfigured and configured states. Disab
 #### Scenario: Plugin enabled before cluster setup
 
 - **WHEN** the owner enables the bundle but has not enabled cluster setup
-- **THEN** the settings admin page is available and no network listener, Workspaces override or relation sections appear
+- **THEN** the settings admin page is available and no cluster service, Workspaces override or relation sections appear; only an explicit LAN discovery opt-in may open a scan-only discovery socket and still grants no trust
 
 #### Scenario: Cluster is configured
 
@@ -722,6 +722,30 @@ The plugin SHALL distinguish disabled, unconfigured and configured states. Disab
 
 - **WHEN** the plugin row is disabled or the Client bundle is absent
 - **THEN** local Workspaces and native Conversation remain functional with no remote tree or relation sections
+
+### Requirement: Settings-only LAN cluster onboarding
+
+The admin surface SHALL provide the console-free cluster flow: create a cluster on the first PC, discover a LAN join target from a fresh PC, request to join, confirm the same matching code on both PCs, approve or deny with owner verification on the trusted PC, and show waiting, success, denied, expired and retry states. The normal path MUST NOT require pasted JSON, node id, endpoint, IP, PSK, script or config edit.
+
+#### Scenario: Create a cluster from Settings
+
+- **WHEN** the owner opens Settings on the first PC and confirms cluster creation with the local owner device
+- **THEN** the cluster starts with generated network material, publishes its join target on the LAN and shows its identity and cluster state, with no console, JSON, PSK or config editing required
+
+#### Scenario: Fresh PC discovers and requests to join
+
+- **WHEN** a person opens Settings on a fresh PC in the same LAN and chooses to find clusters and request to join the discovered trusted PC
+- **THEN** the trusted PC appears from discovery as the only listed target, the request needs no pasted JSON, node id, endpoint, PSK or IP input, and a matching code is shown on both PCs
+
+#### Scenario: Pending request approve or deny on the trusted PC
+
+- **WHEN** the trusted owner views a pending join request with the code and confirms the code on this PC
+- **THEN** approving with owner verification adds the PC to the replicated roster and provisions it automatically, while denying closes the request with an explicit denial and no trust or membership change
+
+#### Scenario: Joining PC waiting, success, expiry and retry states
+
+- **WHEN** the joining PC has confirmed the code and waits for trusted approval
+- **THEN** the UI shows a localized waiting state, transitions to success after provisioning without further input, shows explicit denial/expiry/error outcomes with retry, preserves accessible labels and restores focus after each async action
 
 ### Requirement: Offline and no-quorum human states
 

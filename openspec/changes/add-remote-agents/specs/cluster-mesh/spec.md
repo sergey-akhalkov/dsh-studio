@@ -73,6 +73,45 @@ LAN discovery SHALL only offer a PC as a join candidate in the admin surface. Di
 - **WHEN** a discovery packet names an unknown PC or claims a role
 - **THEN** the packet changes no membership and no leader state
 
+### Requirement: Console-free LAN join channel
+
+A configured trusted PC SHALL publish a LAN join target and accept signed join requests through a plugin-owned join listener. Discovery SHALL carry only public metadata and grant no trust. Both PCs SHALL confirm the same short code; trusted-owner approval SHALL provision the joiner over an encrypted authenticated channel with cluster id, PSK, peer endpoints, roster and replicated owner trust. Deny, expiry, mismatch and retry MUST be explicit, idempotent and create no trust on failure.
+
+#### Scenario: Trusted PC publishes a join target
+
+- **WHEN** a configured PC with an owner UI is running its cluster service
+- **THEN** it advertises only its node id, label, mesh port, join port, public key and timestamp as a join target, and accepts signed join requests on its plugin-owned join listener
+
+#### Scenario: Fresh PC discovers without trust
+
+- **WHEN** an unconfigured PC explicitly opts in to LAN discovery
+- **THEN** the trusted PC appears only as a join target in its admin surface, no trust, identity credential, membership or cluster configuration is created, and no PSK or owner data is disclosed
+
+#### Scenario: Request creates no trust
+
+- **WHEN** a fresh PC sends a signed join request to a trusted join target
+- **THEN** the trusted PC lists a pending request with the matching short code shown on both PCs, while neither PC has committed trust or roster membership yet
+
+#### Scenario: Code-confirmed approval provisions the joiner
+
+- **WHEN** the joining PC confirms the matching code and the trusted owner confirms the code and approves with owner verification
+- **THEN** the trusted PC admits the joiner to the replicated roster, and the joiner atomically receives the same cluster id, network PSK, peer endpoints and roster over the encrypted authenticated channel and replicates owner trust and roles through the existing Raft log
+
+#### Scenario: Deny, expiry or mismatch commits nothing
+
+- **WHEN** a join request is denied, expires, or is confirmed with a mismatched code on either PC
+- **THEN** the request closes with a named outcome and neither trust, membership nor joiner cluster configuration is committed
+
+#### Scenario: Retry after a lost response is idempotent
+
+- **WHEN** a confirmation, approval or provisioning response is lost and the same request is retried
+- **THEN** the outcome is the same, the roster keeps a single entry for the joiner and no second credential or membership is created
+
+#### Scenario: No secrets in discovery, status or logs
+
+- **WHEN** discovery packets, admin status and diagnostics are inspected during onboarding
+- **THEN** they contain no network PSK, private key, owner data or invitation JSON, and the PSK exists only in an owner-protected file and the encrypted join payload
+
 ### Requirement: Pluggable authorization policy
 
 The shared mesh SHALL authorize plugin cluster actions through a policy supplied by each plugin and MUST NOT impose remote-agents owner-authenticator proofs on Telegram. A replicated command SHALL carry the authorization context its policy requires so every applying node verifies the same command; the library provides replicated owner-trust and nonce primitives for policies that use them.
