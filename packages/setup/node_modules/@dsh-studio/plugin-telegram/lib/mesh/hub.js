@@ -1,12 +1,12 @@
 /** Active elected Hub: single Telegram poller, replicated state driver and outbox sender. */
 import { randomUUID } from 'node:crypto';
+import { MeshRpcError } from '@dsh-studio/mesh-core';
 import { formatOwnerQuote, formatTelegramHtml, isParseEntitiesError, splitFormattedHtml, stripTelegramHtml, trimFormattedHtml, } from '../format.js';
 import { MAX_OUTBOUND_FILE_BYTES, sanitizeFileName } from '../media.js';
 import { TelegramError, } from '../telegram-client.js';
 import { actionToken, classifyHubCallback, classifyHubMessage, findInteraction, renderInboxPanel, renderInteractionOutcome, renderMachinesPanel, renderNewMachines, renderNewPresets, renderNewWorkspaces, renderSessionsPanel, } from './hub-router.js';
 import { DRAFT_KEY, describeAnswer, renderInteractionCard } from './model.js';
 import { interactionKey, sessionDisplayTitle, sessionFallbackTitle, sessionTitleOf, topicKey, } from './protocol.js';
-import { MeshRpcError } from './raft-transport.js';
 const MAX_TEXT = 3900;
 const SILENT_TURN_TEXT = '✅ Turn completed without assistant text.';
 const SILENT_TURN_NOTICE_INTERVAL_MS = 30_000;

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Remote agents",
+    "description": "Paired PCs elect a leader and expose their real workspaces and sessions inside Workspaces. Remote actions require an owner device verified by the loopback owner page."
+  }
+}

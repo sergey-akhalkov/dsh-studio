@@ -93,6 +93,19 @@ function fixture(): string {
       '',
     ].join('\n'),
   )
+  write(
+    root,
+    'packages/mesh-core/package.json',
+    `${JSON.stringify(
+      {
+        name: '@dsh-studio/mesh-core',
+        version: '1.0.0',
+        engines: { dsh: '>=0.3.0-rc.5' },
+      },
+      null,
+      2,
+    )}\n`,
+  )
   return root
 }
 
@@ -107,6 +120,7 @@ describe('applyDshUpdate', () => {
       'dsh.json',
       'install.ps1',
       'package.json',
+      'packages/mesh-core/package.json',
       'packages/plugin-dependencies/dependencies.yml',
       'packages/plugin-one/package.json',
     ])
@@ -134,6 +148,8 @@ describe('applyDshUpdate', () => {
       '@deepseek-ai/cordis': '4.3.0',
       '@deepseek-ai/dsh-tools': '0.4.0',
     })
+    const meshCore = JSON.parse(readFileSync(join(root, 'packages/mesh-core/package.json'), 'utf8'))
+    expect(meshCore.engines.dsh).toBe('>=0.4.0')
     const inventory = readFileSync(
       join(root, 'packages/plugin-dependencies/dependencies.yml'),
       'utf8',

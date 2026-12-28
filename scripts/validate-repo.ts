@@ -8,7 +8,12 @@ import {
   loadInventory,
 } from './lib/dependencies.ts'
 import { parseCompositionFragment } from './lib/fragments.ts'
-import { parseDefaults, validateDefaultsTargets, validateSetupManifest } from './lib/generate.ts'
+import {
+  parseDefaults,
+  validateDefaultsTargets,
+  validateSetupManifest,
+  validateVendoredLibraries,
+} from './lib/generate.ts'
 import {
   HINDSIGHT_PACKAGE,
   HINDSIGHT_PLUGIN_PACKAGE,
@@ -30,6 +35,7 @@ import {
 import {
   checkInstructionBudget,
   type InstructionBudget,
+  listLibraryPackages,
   listPluginPackages,
   type PackageManifest,
   readDshVersions,
@@ -147,6 +153,7 @@ function checkGitBundles(problems: string[], specs: readonly string[]): void {
 function checkManifests(problems: string[]): void {
   const versions = readDshVersions()
   const plugins = listPluginPackages()
+  const libraries = listLibraryPackages()
   if (plugins.length === 0) problems.push('no plugin packages found under packages/plugin-*')
 
   for (const pkg of plugins) {
@@ -164,8 +171,12 @@ function checkManifests(problems: string[]): void {
   for (const problem of validateSetupManifest(
     setupManifest,
     plugins.map((pkg) => pkg.manifest),
+    libraries.map((pkg) => pkg.manifest),
   )) {
     problems.push(`packages/setup/package.json: ${problem}`)
+  }
+  for (const problem of validateVendoredLibraries(libraries)) {
+    problems.push(`packages/setup/node_modules: ${problem}`)
   }
 
   const hindsight = plugins.find((pkg) => pkg.manifest.name === HINDSIGHT_PLUGIN_PACKAGE)
@@ -261,7 +272,7 @@ function checkProjectReferences(problems: string[]): void {
     problems.push(`tsconfig.json: ${error instanceof Error ? error.message : String(error)}`)
     return
   }
-  for (const pkg of listPluginPackages()) {
+  for (const pkg of [...listPluginPackages(), ...listLibraryPackages()]) {
     if (!referenced.has(pkg.relativeDir)) {
       problems.push(`tsconfig.json: project references are missing ${pkg.relativeDir}`)
     }

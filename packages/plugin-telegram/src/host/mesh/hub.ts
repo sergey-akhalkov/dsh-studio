@@ -1,6 +1,7 @@
 /** Active elected Hub: single Telegram poller, replicated state driver and outbox sender. */
 
 import { randomUUID } from 'node:crypto'
+import { MeshRpcError } from '@dsh-studio/mesh-core'
 import {
   formatOwnerQuote,
   formatTelegramHtml,
@@ -62,7 +63,6 @@ import {
   sessionTitleOf,
   topicKey,
 } from './protocol.js'
-import { MeshRpcError } from './raft-transport.js'
 
 const MAX_TEXT = 3900
 const SILENT_TURN_TEXT = '✅ Turn completed without assistant text.'

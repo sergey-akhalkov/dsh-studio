@@ -1,7 +1,20 @@
 /** Symmetric runtime: every node runs a Connector, a Raft voter and a hot-standby Hub. */
-import { existsSync, mkdirSync, readFileSync } from 'node:fs'
-import { rename, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+import {
+  createMeshRaftTransport,
+  FileRaftStorage,
+  type LogEntry,
+  type MeshPeerEndpoint,
+  type MeshPskConfig,
+  MeshRpcError,
+  type MeshTlsConfig,
+  MeshTransport,
+  type RaftClusterConfig,
+  RaftNode,
+  type RaftPeerEndpoint,
+  registerRaftHandlers,
+} from '@dsh-studio/mesh-core'
 import type {
   BridgeLogger,
   SessionControllerLike,
@@ -20,28 +33,7 @@ import {
 } from './hub.js'
 import { applyHubCommand, HubStateMachine } from './model.js'
 import { emptyHubState, type HubCommand, type HubState } from './protocol.js'
-import {
-  type LogEntry,
-  type RaftClusterConfig,
-  RaftNode,
-  type RaftPeerEndpoint,
-  type RaftPersistedState,
-  type RaftStorage,
-} from './raft.js'
-import {
-  createMeshRaftTransport,
-  type MeshPeerEndpoint,
-  type MeshPskConfig,
-  MeshRpcError,
-  type MeshTlsConfig,
-  MeshTransport,
-  registerRaftHandlers,
-} from './raft-transport.js'
 import { loadMeshTls, type MeshConfig, meshPeers, meshVoters } from './settings.js'
-
-interface FileRaftStorageOptions {
-  readonly path: string
-}
 
 const REPLACE_ATTEMPTS = 5
 
@@ -64,24 +56,6 @@ export async function replaceFileWithRetry(
       if (attempt >= REPLACE_ATTEMPTS - 1 || !isRetryableReplaceError(error)) throw error
       await new Promise<void>((resolve) => setTimeout(resolve, 25 * 2 ** attempt))
     }
-  }
-}
-
-/** Durable Raft term/vote/log file. Corrupt state fails closed; it is never silently reset. */
-class FileRaftStorage implements RaftStorage {
-  constructor(private readonly options: FileRaftStorageOptions) {}
-
-  load(): RaftPersistedState | null {
-    if (!existsSync(this.options.path)) return null
-    const raw: unknown = JSON.parse(readFileSync(this.options.path, 'utf8'))
-    return raw as RaftPersistedState
-  }
-
-  async save(state: RaftPersistedState): Promise<void> {
-    mkdirSync(dirname(this.options.path), { recursive: true })
-    const temp = `${this.options.path}.${process.pid}.tmp`
-    await writeFile(temp, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
-    await replaceFileWithRetry(rename, temp, this.options.path)
   }
 }
 
@@ -162,7 +136,6 @@ export class MeshRuntime {
       peers: options.peers ?? meshPeers(options.mesh),
       requestTimeoutMs: Math.max(5000, options.mesh.rpcTimeoutMs ?? 15_000),
     })
-    this.hubMachine = new HubStateMachine(options.initialHubState ?? emptyHubState())
     const voters = [...(options.voters ?? meshVoters(options.nodeId, options.mesh))]
     const pollTimeoutSec = Math.min(
       10,
@@ -187,14 +160,12 @@ export class MeshRuntime {
       transport: createMeshRaftTransport(this.transport, {
         timeoutMs: rpcTimeoutMs,
       }),
-      storage: new FileRaftStorage({ path: join(this.stateDir, `raft-${options.nodeId}.json`) }),
+      storage: new FileRaftStorage<HubState>({
+        path: join(this.stateDir, `raft-${options.nodeId}.json`),
+      }),
       initialState: () => options.initialHubState ?? emptyHubState(),
-      onApply: (state, entry: LogEntry) => {
-        if (entry.noop === true) return state
-        const next = applyHubCommand(state, entry.command as HubCommand)
-        this.hubMachine.reset(next)
-        return next
-      },
+      onApply: (state: HubState, entry: LogEntry) =>
+        entry.noop === true ? state : applyHubCommand(state, entry.command as HubCommand),
       heartbeatIntervalMs,
       electionTimeoutMs,
       leaseDurationMs,
@@ -203,6 +174,10 @@ export class MeshRuntime {
       onError: (error) => options.logger?.warn(`telegram mesh Raft error: ${messageOf(error)}`),
       onConfigChange: (config) => this.applyClusterConfig(config),
     })
+    this.hubMachine = new HubStateMachine(
+      options.initialHubState ?? emptyHubState(),
+      () => this.raft.state,
+    )
     const hubRpc: HubRpc = {
       call: <T>(
         method: string,
@@ -314,6 +289,7 @@ export class MeshRuntime {
     }
     const known = new Set<string>([
       ...config.voters,
+      ...(config.workers ?? []),
       ...(config.jointWith ?? []),
       ...Object.keys(config.endpoints),
     ])
@@ -328,8 +304,7 @@ export class MeshRuntime {
     method: string,
     params: unknown,
   ): Promise<unknown> {
-    void from
-    return await this.connector.handle(method, params)
+    return await this.connector.handle(method, params, from)
   }
 
   private async callConnector<T>(

@@ -1,9 +1,8 @@
+import { type MeshPeerEndpoint, type MeshPskConfig, type MeshTlsConfig, MeshTransport, type RaftClusterConfig, RaftNode, type RaftPeerEndpoint } from '@dsh-studio/mesh-core';
 import type { BridgeLogger, SessionControllerLike, SessionsLike, SessionTitleLike } from '../surfaces.js';
 import { Connector } from './connector.js';
 import { Hub, type HubTelegram } from './hub.js';
 import { type HubState } from './protocol.js';
-import { type RaftClusterConfig, RaftNode, type RaftPeerEndpoint } from './raft.js';
-import { type MeshPeerEndpoint, type MeshPskConfig, type MeshTlsConfig, MeshTransport } from './raft-transport.js';
 import { type MeshConfig } from './settings.js';
 /** Windows antivirus and readers can briefly lock the destination during replace. */
 export declare function replaceFileWithRetry(replace: (source: string, target: string) => Promise<void>, source: string, target: string): Promise<void>;

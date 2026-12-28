@@ -107,19 +107,19 @@ function cloneJson<T>(value: T): T {
 }
 
 /** JSON-round-tripping injected storage. */
-class MemoryStorage implements RaftStorage {
-  state: RaftPersistedState | null
+class MemoryStorage implements RaftStorage<TestState> {
+  state: RaftPersistedState<TestState> | null
   saves = 0
 
-  constructor(initial: RaftPersistedState | null = null) {
+  constructor(initial: RaftPersistedState<TestState> | null = null) {
     this.state = initial === null ? null : cloneJson(initial)
   }
 
-  load(): RaftPersistedState | null {
+  load(): RaftPersistedState<TestState> | null {
     return this.state === null ? null : cloneJson(this.state)
   }
 
-  save(state: RaftPersistedState): void {
+  save(state: RaftPersistedState<TestState>): void {
     this.saves += 1
     this.state = cloneJson(state)
   }
@@ -753,7 +753,7 @@ describe('RaftNode', () => {
       node.handleRequestVote({ term: 3, candidateId: 'n3', lastLogIndex: 3, lastLogTerm: 1 }),
     ).resolves.toEqual({ term: 3, voteGranted: true })
     expect(storage.state).toMatchObject({ currentTerm: 3, votedFor: 'n3' })
-    expect(storage.state?.log).toEqual(TERM_ONE_LOG)
+    expect(storage.state).toMatchObject({ entries: TERM_ONE_LOG })
     await node.stop()
 
     clock = new ManualClock()
@@ -834,7 +834,8 @@ describe('RaftNode', () => {
       releaseSave = resolve
     })
     storage.save = (state) => {
-      if (state.log.length === 2) return saveGate.then(() => realSave(state))
+      const entries = 'entries' in state ? state.entries : state.log
+      if (entries.length === 2) return saveGate.then(() => realSave(state))
       realSave(state)
     }
 
