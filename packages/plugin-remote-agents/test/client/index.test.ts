@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { translateEn } from '../../src/client/locale.js'
 import { workspacesFlag } from '../../src/client/state.js'
 import { name, registerClientSurfaces } from '../../src/client/surfaces.js'
 
@@ -98,7 +99,7 @@ describe('remote-agents Client bundle', () => {
       },
     }
     workspacesFlag.set(true)
-    registerClientSurfaces(ctx as never, host as never, {
+    registerClientSurfaces(ctx as never, host as never, translateEn, {
       workspaces: () => null,
       remotePanel: () => null,
       settings: () => null,

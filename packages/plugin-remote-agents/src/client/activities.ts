@@ -1,4 +1,5 @@
 import { fetchRelations } from './api.js'
+import { type Translate, translateEn } from './locale.js'
 import { type HostRuntime, remoteSelection } from './state.js'
 import { type LayoutService, REMOTE_PANEL_ID, type UiWorkspaceLike } from './types.js'
 
@@ -48,6 +49,7 @@ function buildSource(
   kind: 'lead' | 'helper',
   services: ActivityServices,
   host: HostRuntime,
+  t: Translate,
 ): (sessionId: string) => ActivitySnapshotSource {
   const sources = new Map<string, ActivitySnapshotSource>()
   return (sessionId) => {
@@ -97,9 +99,9 @@ function buildSource(
             action: { kind: 'goto' as const, onClick },
             details: {
               description: [
-                `PC: ${row.nodeId}`,
-                ...(row.taskId === undefined ? [] : [`Task: ${row.taskId}`]),
-                ...(row.attention ? ['Waiting for owner approval or answer'] : []),
+                t('PC: {node}', { node: row.nodeId }),
+                ...(row.taskId === undefined ? [] : [t('Task: {task}', { task: row.taskId })]),
+                ...(row.attention ? [t('Waiting for owner approval or answer')] : []),
               ],
             },
           }
@@ -141,20 +143,24 @@ function buildSource(
   }
 }
 
-export function createActivityDefinitions(services: ActivityServices, host: HostRuntime) {
-  const leadSource = buildSource('lead', services, host)
-  const helperSource = buildSource('helper', services, host)
+export function createActivityDefinitions(
+  services: ActivityServices,
+  host: HostRuntime,
+  t: Translate = translateEn,
+) {
+  const leadSource = buildSource('lead', services, host, t)
+  const helperSource = buildSource('helper', services, host, t)
   return [
     {
       id: 'remote-agents',
       order: 210,
-      title: () => 'Remote subordinary agents',
+      title: () => t('Remote subordinary agents'),
       observe: (sessionId: string) => leadSource(sessionId),
     },
     {
       id: 'remote-agents-lead',
       order: 211,
-      title: () => 'Lead agent',
+      title: () => t('Lead agent'),
       observe: (sessionId: string) => helperSource(sessionId),
     },
   ] as const

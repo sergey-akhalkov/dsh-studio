@@ -7,6 +7,7 @@ import {
   waitForOwnerRequest,
 } from './api.js'
 import { captureFocusRestorer } from './focus.js'
+import type { Translate } from './locale.js'
 import { type NodeRole, roleChangeKinds, roleLabel, roleOfNode } from './roles.js'
 import {
   type HostRuntime,
@@ -18,11 +19,12 @@ import type { AdminStatus, OwnerDevice } from './types.js'
 
 export interface SettingsProps {
   readonly host: HostRuntime
+  readonly t: Translate
 }
 
-function openOwnerPage(url: string): void {
+function openOwnerPage(url: string, t: Translate): void {
   if (typeof window === 'undefined' || typeof window.open !== 'function') {
-    throw new Error('system browser is not available')
+    throw new Error(t('system browser is not available'))
   }
   window.open(url, '_blank', 'noopener,noreferrer')
 }
@@ -32,6 +34,7 @@ function messageOf(error: unknown): string {
 }
 
 export function RemoteSettings(props: SettingsProps): ReactNode {
+  const t = props.t
   const state = useSyncExternalStore(props.host.state.subscribe, props.host.state.getSnapshot)
   const flag = useSyncExternalStore(workspacesFlag.subscribe, workspacesFlag.getSnapshot)
   const preferred = useSyncExternalStore(
@@ -81,14 +84,14 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
     readonly nodeId?: string
   }): Promise<unknown> => {
     if (signingCredential === undefined) {
-      throw new Error('No trusted owner device is available to prove this action')
+      throw new Error(t('No trusted owner device is available to prove this action'))
     }
     const handle = await beginAdminAssertion({
       ...input,
       credentialId: signingCredential,
     })
     try {
-      openOwnerPage(handle.url)
+      openOwnerPage(handle.url, t)
     } catch (browserError) {
       await failOwnerRequest(handle.requestId, 'missing-browser', messageOf(browserError)).catch(
         () => undefined,
@@ -96,14 +99,14 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
       throw browserError
     }
     const view = await waitForOwnerRequest(handle.requestId)
-    if (view.proof === undefined) throw new Error('owner verification returned no proof')
+    if (view.proof === undefined) throw new Error(t('owner verification returned no proof'))
     return view.proof
   }
 
   const enrollOwner = async (): Promise<void> => {
     const handle = await beginOwnerRegistration(ownerLabel.trim() || undefined)
     try {
-      openOwnerPage(handle.url)
+      openOwnerPage(handle.url, t)
     } catch (browserError) {
       await failOwnerRequest(handle.requestId, 'missing-browser', messageOf(browserError)).catch(
         () => undefined,
@@ -111,7 +114,9 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
       throw browserError
     }
     const view = await waitForOwnerRequest(handle.requestId)
-    if (view.registration === undefined) throw new Error('registration returned no credential')
+    if (view.registration === undefined) {
+      throw new Error(t('registration returned no credential'))
+    }
     const registration = view.registration
     if (!configured) {
       await adminAction({
@@ -120,20 +125,28 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
         ...(ownerLabel.trim() === '' ? {} : { label: ownerLabel.trim() }),
         bootstrapOwner: { registration, localConfirmation: true },
       })
-      setNotice(`Cluster configured with owner device ${registration.credentialId.slice(0, 8)}.`)
+      setNotice(
+        t('Cluster configured with owner device {id}.', {
+          id: registration.credentialId.slice(0, 8),
+        }),
+      )
       setOwnerLabel('')
       return
     }
     const proof = await assertWithOwner({ action: 'owner.add', registration })
     await adminAction({ action: 'owner.add', registration, proof })
-    setNotice(`Owner device ${registration.credentialId.slice(0, 8)} added.`)
+    setNotice(t('Owner device {id} added.', { id: registration.credentialId.slice(0, 8) }))
     setOwnerLabel('')
   }
 
   const removeOwner = async (owner: OwnerDevice): Promise<void> => {
     if (
       typeof window !== 'undefined' &&
-      !window.confirm(`Revoke owner device ${owner.label ?? owner.credentialId.slice(0, 8)}?`)
+      !window.confirm(
+        t('Revoke owner device {label}?', {
+          label: owner.label ?? owner.credentialId.slice(0, 8),
+        }),
+      )
     ) {
       return
     }
@@ -142,31 +155,31 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
       targetCredentialId: owner.credentialId,
     })
     await adminAction({ action: 'owner.remove', credentialId: owner.credentialId, proof })
-    setNotice('Owner device removed.')
+    setNotice(t('Owner device removed.'))
   }
 
   const createInvitation = async (): Promise<void> => {
     const result = await adminAction<{ invitation: unknown }>({ action: 'invite' })
     setInvitationText(JSON.stringify(result.invitation))
-    setNotice('Pairing invitation created. Share it with the joining PC.')
+    setNotice(t('Pairing invitation created. Share it with the joining PC.'))
   }
 
   const confirmPairing = async (invitationId: string): Promise<void> => {
     const code = (pairingCode[invitationId] ?? '').trim()
-    if (code === '') throw new Error('Enter the code shown on the joining PC')
+    if (code === '') throw new Error(t('Enter the code shown on the joining PC'))
     await adminAction({ action: 'pair.confirm', invitationId, code })
-    setNotice('Pairing confirmation recorded.')
+    setNotice(t('Pairing confirmation recorded.'))
   }
 
   const denyPairing = async (invitationId: string, joinerNodeId: string): Promise<void> => {
     if (
       typeof window !== 'undefined' &&
-      !window.confirm(`Deny pairing request from ${joinerNodeId}?`)
+      !window.confirm(t('Deny pairing request from {node}?', { node: joinerNodeId }))
     ) {
       return
     }
     await adminAction({ action: 'pair.deny', invitationId })
-    setNotice(`Pairing request from ${joinerNodeId} denied.`)
+    setNotice(t('Pairing request from {node} denied.', { node: joinerNodeId }))
   }
 
   const joinPairing = async (): Promise<void> => {
@@ -178,26 +191,35 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
       invitationId: joinId.trim(),
       code: joinCode.trim(),
     })
-    setNotice('Joined the trusted PC.')
+    setNotice(t('Joined the trusted PC.'))
   }
 
   const revokeNode = async (nodeId: string): Promise<void> => {
-    if (typeof window !== 'undefined' && !window.confirm(`Revoke paired PC ${nodeId}?`)) return
+    if (
+      typeof window !== 'undefined' &&
+      !window.confirm(t('Revoke paired PC {node}?', { node: nodeId }))
+    )
+      return
     const proof = await assertWithOwner({ action: 'revoke', nodeId })
     await adminAction({ action: 'revoke', nodeId, proof })
-    setNotice(`Node ${nodeId} revoked.`)
+    setNotice(t('Node {node} revoked.', { node: nodeId }))
   }
 
   const changeRole = async (nodeId: string, target: NodeRole): Promise<void> => {
     const current = roleOfNode(admin?.voters, admin?.workers, nodeId)
     if (current === target) {
-      setNotice(`Role for ${nodeId} is already ${roleLabel(target)}.`)
+      setNotice(
+        t('Role for {node} is already {role}.', { node: nodeId, role: t(roleLabel(target)) }),
+      )
       return
     }
     if (
       typeof window !== 'undefined' &&
       !window.confirm(
-        `Change role of ${nodeId} from ${roleLabel(current)} to ${roleLabel(target)}? The trusted nodes receive the change only after owner verification.`,
+        t(
+          'Change role of {node} from {current} to {target}? The trusted nodes receive the change only after owner verification.',
+          { node: nodeId, current: t(roleLabel(current)), target: t(roleLabel(target)) },
+        ),
       )
     ) {
       return
@@ -207,15 +229,16 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
       proofs[kind] = await assertWithOwner({ action: kind, nodeId })
     }
     await adminAction({ action: 'node.role', nodeId, role: target, proofs })
-    setNotice(`Role for ${nodeId} updated to ${roleLabel(target)}.`)
+    setNotice(t('Role for {node} updated to {role}.', { node: nodeId, role: t(roleLabel(target)) }))
   }
 
   return (
     <div className="ra-settings">
-      <h2>Remote agents</h2>
+      <h2>{t('Remote agents')}</h2>
       <p>
-        Paired PCs elect a leader and expose their real workspaces and sessions inside Workspaces.
-        Remote actions require an owner device verified by this PC&apos;s loopback owner page.
+        {t(
+          "Paired PCs elect a leader and expose their real workspaces and sessions inside Workspaces. Remote actions require an owner device verified by this PC's loopback owner page.",
+        )}
       </p>
       {notice === null ? null : (
         <div className="ra-settings-notice ok" role="status">
@@ -229,44 +252,47 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
       )}
       {busy ? (
         <div className="ra-settings-notice" role="status">
-          Working…
+          {t('Working…')}
         </div>
       ) : null}
 
-      <h3>This PC</h3>
+      <h3>{t('This PC')}</h3>
       <div className="ra-settings-row">
         <span>
-          Activation:{' '}
-          <code>{state.activation ?? (configured ? 'configured' : 'enabled-unconfigured')}</code>
+          {t('Activation:')}{' '}
+          <code>{t(state.activation ?? (configured ? 'configured' : 'enabled-unconfigured'))}</code>
         </span>
         <span>
-          Node: <code>{admin?.nodeId ?? state.localNodeId ?? 'not configured'}</code>
+          {t('Node:')} <code>{admin?.nodeId ?? state.localNodeId ?? t('not configured')}</code>
         </span>
         <span>
-          Role: <code>{admin?.role ?? '—'}</code>
+          {t('Role:')} <code>{admin?.role === undefined ? '—' : t(admin.role)}</code>
         </span>
         <span>
-          Leader: <code>{admin?.leaderId ?? '—'}</code>
+          {t('Leader:')} <code>{admin?.leaderId ?? '—'}</code>
         </span>
       </div>
       <div className="ra-settings-row">
         <span>
-          Cluster: <code>{admin?.clusterId ?? '—'}</code>
+          {t('Cluster:')} <code>{admin?.clusterId ?? '—'}</code>
         </span>
         <span>
-          Fingerprint: <code>{admin?.fingerprint ?? '—'}</code>
+          {t('Fingerprint:')} <code>{admin?.fingerprint ?? '—'}</code>
         </span>
       </div>
       <div className="ra-settings-row">
         <span>
-          Loopback owner page:{' '}
+          {t('Loopback owner page:')}{' '}
           <code>{state.owner?.origin ?? admin?.origin ?? 'http://localhost:47823'}</code> (
-          {state.owner?.state ?? 'stopped'})
+          {t(state.owner?.state ?? 'stopped')})
         </span>
       </div>
       {state.owner?.error === undefined ? null : (
         <div className="ra-settings-notice error">
-          Owner verification unavailable: {state.owner.error.code} — {state.owner.error.message}
+          {t('Owner verification unavailable: {code} — {message}', {
+            code: state.owner.error.code,
+            message: state.owner.error.message,
+          })}
         </div>
       )}
       {admin?.configured === true ? (
@@ -278,16 +304,16 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
             onClick={() => {
               if (
                 typeof window !== 'undefined' &&
-                !window.confirm('Disable cluster setup on this PC?')
+                !window.confirm(t('Disable cluster setup on this PC?'))
               )
                 return
               void run(async () => {
                 await adminAction({ action: 'disable' })
-                setNotice('Cluster setup disabled.')
+                setNotice(t('Cluster setup disabled.'))
               })
             }}
           >
-            Disable cluster setup
+            {t('Disable cluster setup')}
           </button>
           <button
             type="button"
@@ -297,26 +323,30 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
               if (
                 typeof window !== 'undefined' &&
                 !window.confirm(
-                  'Reset local cluster trust? This backs up local cluster files and requires fresh bootstrap.',
+                  t(
+                    'Reset local cluster trust? This backs up local cluster files and requires fresh bootstrap.',
+                  ),
                 )
               )
                 return
               void run(async () => {
                 await adminAction({ action: 'reset' })
-                setNotice('Local cluster state reset. Configure again with a fresh owner device.')
+                setNotice(
+                  t('Local cluster state reset. Configure again with a fresh owner device.'),
+                )
               })
             }}
           >
-            Reset local trust
+            {t('Reset local trust')}
           </button>
         </div>
       ) : null}
 
-      <h3>Workspaces integration</h3>
+      <h3>{t('Workspaces integration')}</h3>
       <p>
-        Shows remote PCs, their real workspaces and sessions, and Local workspaces in a plugin-owned
-        Workspaces region. Off by default while local Workspaces parity is being verified; disabling
-        it returns the native Workspaces region immediately.
+        {t(
+          'Shows remote PCs, their real workspaces and sessions, and Local workspaces in a plugin-owned Workspaces region. Off by default while local Workspaces parity is being verified; disabling it returns the native Workspaces region immediately.',
+        )}
       </p>
       <label className="ra-settings-row">
         <input
@@ -325,24 +355,27 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
           disabled={!configured}
           onChange={(event) => workspacesFlag.set(event.target.checked)}
         />
-        <span>Enable Workspaces integration (experimental)</span>
+        <span>{t('Enable Workspaces integration (experimental)')}</span>
       </label>
 
-      <h3>Owner devices</h3>
+      <h3>{t('Owner devices')}</h3>
       <p>
-        The private key stays in the platform authenticator or hardware security key. Only the
-        public key and credential metadata are stored.
+        {t(
+          'The private key stays in the platform authenticator or hardware security key. Only the public key and credential metadata are stored.',
+        )}
       </p>
       {owners.length === 0 ? (
-        <div className="ra-settings-notice">No owner device is enrolled on this cluster.</div>
+        <div className="ra-settings-notice">
+          {t('No owner device is enrolled on this cluster.')}
+        </div>
       ) : (
         owners.map((owner) => (
           <div key={owner.credentialId} className="ra-pairing-item">
             <span>
               <code>{owner.label ?? owner.credentialId.slice(0, 12)}</code>{' '}
               <span className="ra-muted">
-                {owner.credentialId === preferred ? 'preferred signer · ' : ''}
-                added {new Date(owner.addedAt).toLocaleString()}
+                {owner.credentialId === preferred ? t('preferred signer · ') : ''}
+                {t('added {time}', { time: new Date(owner.addedAt).toLocaleString() })}
               </span>
             </span>
             <span className="ra-settings-row" style={{ margin: 0 }}>
@@ -352,7 +385,7 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
                 disabled={busy}
                 onClick={() => setPreferredOwnerCredential(owner.credentialId)}
               >
-                Use for signing
+                {t('Use for signing')}
               </button>
               <button
                 type="button"
@@ -360,12 +393,12 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
                 disabled={busy || !configured || owners.length <= 1}
                 title={
                   owners.length <= 1
-                    ? 'The last owner device cannot be removed through this surface'
+                    ? t('The last owner device cannot be removed through this surface')
                     : undefined
                 }
                 onClick={() => void run(() => removeOwner(owner))}
               >
-                Revoke
+                {t('Revoke')}
               </button>
             </span>
           </div>
@@ -374,20 +407,20 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
       <div className="ra-settings-row">
         <input
           type="text"
-          placeholder="Owner device label (optional)"
-          aria-label="Owner device label"
+          placeholder={t('Owner device label (optional)')}
+          aria-label={t('Owner device label')}
           value={ownerLabel}
           onChange={(event) => setOwnerLabel(event.target.value)}
         />
         {configured ? null : (
           <select
-            aria-label="This PC role"
+            aria-label={t('This PC role')}
             value={role}
             onChange={(event) => setRole(event.target.value)}
           >
-            <option value="voter">Voter</option>
-            <option value="worker">Worker</option>
-            <option value="both">Voter and worker</option>
+            <option value="voter">{t('Voter')}</option>
+            <option value="worker">{t('Worker')}</option>
+            <option value="both">{t('Voter and worker')}</option>
           </select>
         )}
         <button
@@ -396,16 +429,16 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
           disabled={busy || state.owner?.state !== 'running'}
           onClick={() => void run(enrollOwner)}
         >
-          {configured ? 'Enroll owner device' : 'Configure cluster with this owner device'}
+          {configured ? t('Enroll owner device') : t('Configure cluster with this owner device')}
         </button>
       </div>
       {configured && signingCredential === undefined ? (
         <div className="ra-settings-notice error">
-          Owner trust is configured but no trusted owner device is available on this PC.
+          {t('Owner trust is configured but no trusted owner device is available on this PC.')}
         </div>
       ) : null}
 
-      <h3>Pairing</h3>
+      <h3>{t('Pairing')}</h3>
       {configured ? (
         <>
           <div className="ra-settings-row">
@@ -415,14 +448,14 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
               disabled={busy}
               onClick={() => void run(createInvitation)}
             >
-              Create pairing invitation
+              {t('Create pairing invitation')}
             </button>
-            <span className="ra-muted">Share the invitation JSON with the joining PC.</span>
+            <span className="ra-muted">{t('Share the invitation JSON with the joining PC.')}</span>
           </div>
           {invitationText === '' ? null : (
             <textarea
               readOnly
-              aria-label="Pairing invitation JSON"
+              aria-label={t('Pairing invitation JSON')}
               value={invitationText}
               onFocus={(event) => event.currentTarget.select()}
             />
@@ -430,20 +463,21 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
           {(admin?.pendingPairings ?? []).map((pending) => (
             <div key={pending.invitationId} className="ra-pairing-item">
               <span>
-                Joining PC <code>{pending.joinerNodeId}</code> · invitation{' '}
-                <code>{pending.invitationId.slice(0, 8)}</code>
+                {t('Joining PC {node} · invitation {id}', {
+                  node: pending.joinerNodeId,
+                  id: pending.invitationId.slice(0, 8),
+                })}
                 {pending.code === undefined ? null : (
-                  <>
-                    {' '}
-                    · code <code>{pending.code}</code>
-                  </>
+                  <> · {t('code {code}', { code: pending.code })}</>
                 )}
               </span>
               <span className="ra-settings-row" style={{ margin: 0 }}>
                 <input
                   type="text"
-                  aria-label={`Confirmation code for ${pending.joinerNodeId}`}
-                  placeholder="Matching code"
+                  aria-label={t('Confirmation code for {node}', {
+                    node: pending.joinerNodeId,
+                  })}
+                  placeholder={t('Matching code')}
                   value={pairingCode[pending.invitationId] ?? ''}
                   onChange={(event) =>
                     setPairingCode((previous) => ({
@@ -458,7 +492,7 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
                   disabled={busy}
                   onClick={() => void run(() => confirmPairing(pending.invitationId))}
                 >
-                  Confirm matching code
+                  {t('Confirm matching code')}
                 </button>
                 <button
                   type="button"
@@ -468,16 +502,17 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
                     void run(() => denyPairing(pending.invitationId, pending.joinerNodeId))
                   }
                 >
-                  Deny
+                  {t('Deny')}
                 </button>
               </span>
             </div>
           ))}
-          <h4>Discovered PCs</h4>
+          <h4>{t('Discovered PCs')}</h4>
           {(admin?.candidates ?? []).length === 0 ? (
             <div className="ra-settings-notice">
-              No unpaired PCs discovered on the LAN. Discovery only offers candidates and never
-              enrolls them.
+              {t(
+                'No unpaired PCs discovered on the LAN. Discovery only offers candidates and never enrolls them.',
+              )}
             </div>
           ) : (
             (admin?.candidates ?? []).map((candidate) => (
@@ -491,7 +526,7 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
                       : ` · ${candidate.host}${candidate.port === undefined ? '' : `:${String(candidate.port)}`}`}
                     {candidate.seenAt === undefined
                       ? ''
-                      : ` · last seen ${new Date(candidate.seenAt).toLocaleString()}`}
+                      : ` · ${t('last seen {time}', { time: new Date(candidate.seenAt).toLocaleString() })}`}
                   </span>
                 </span>
               </div>
@@ -500,36 +535,36 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
         </>
       ) : (
         <div className="ra-settings-notice">
-          Configure this PC before creating a pairing invitation.
+          {t('Configure this PC before creating a pairing invitation.')}
         </div>
       )}
-      <h3>Join another PC</h3>
-      <p>Paste an invitation from a trusted PC and enter the matching code.</p>
+      <h3>{t('Join another PC')}</h3>
+      <p>{t('Paste an invitation from a trusted PC and enter the matching code.')}</p>
       <textarea
-        aria-label="Invitation JSON to join"
-        placeholder="Invitation JSON"
+        aria-label={t('Invitation JSON to join')}
+        placeholder={t('Invitation JSON')}
         value={joinInvitation}
         onChange={(event) => setJoinInvitation(event.target.value)}
       />
       <div className="ra-settings-row">
         <input
           type="text"
-          aria-label="Inviting PC node id"
-          placeholder="Inviting PC node id"
+          aria-label={t('Inviting PC node id')}
+          placeholder={t('Inviting PC node id')}
           value={joinNode}
           onChange={(event) => setJoinNode(event.target.value)}
         />
         <input
           type="text"
-          aria-label="Invitation id"
-          placeholder="Invitation id"
+          aria-label={t('Invitation id')}
+          placeholder={t('Invitation id')}
           value={joinId}
           onChange={(event) => setJoinId(event.target.value)}
         />
         <input
           type="text"
-          aria-label="Joining code"
-          placeholder="Matching code"
+          aria-label={t('Joining code')}
+          placeholder={t('Matching code')}
           value={joinCode}
           onChange={(event) => setJoinCode(event.target.value)}
         />
@@ -545,26 +580,26 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
           }
           onClick={() => void run(joinPairing)}
         >
-          Join PC
+          {t('Join PC')}
         </button>
       </div>
 
-      <h3>Trusted PCs</h3>
+      <h3>{t('Trusted PCs')}</h3>
       {(admin?.trustedNodes ?? []).length === 0 ? (
-        <div className="ra-settings-notice">No paired PCs yet.</div>
+        <div className="ra-settings-notice">{t('No paired PCs yet.')}</div>
       ) : (
         (admin?.trustedNodes ?? []).map((node) => (
           <div key={node.nodeId} className="ra-pairing-item">
             <span>
               <code>{node.nodeId}</code>{' '}
               <span className="ra-muted">
-                {roleLabel(roleOfNode(admin?.voters, admin?.workers, node.nodeId))}{' '}
+                {t(roleLabel(roleOfNode(admin?.voters, admin?.workers, node.nodeId)))}{' '}
                 {node.fingerprint === undefined ? '' : `· ${node.fingerprint}`}
               </span>
             </span>
             <span className="ra-settings-row" style={{ margin: 0 }}>
               <select
-                aria-label={`Role for ${node.nodeId}`}
+                aria-label={t('Role for {node}', { node: node.nodeId })}
                 value={
                   roleTargets[node.nodeId] ??
                   (roleOfNode(admin?.voters, admin?.workers, node.nodeId) === 'none'
@@ -579,9 +614,9 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
                   }))
                 }
               >
-                <option value="voter">Voter</option>
-                <option value="worker">Worker</option>
-                <option value="both">Voter and worker</option>
+                <option value="voter">{t('Voter')}</option>
+                <option value="worker">{t('Worker')}</option>
+                <option value="both">{t('Voter and worker')}</option>
               </select>
               <button
                 type="button"
@@ -607,7 +642,7 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
                   }
                 }}
               >
-                Change role
+                {t('Change role')}
               </button>
               <button
                 type="button"
@@ -615,16 +650,17 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
                 disabled={busy || admin?.configured !== true}
                 onClick={() => void run(() => revokeNode(node.nodeId))}
               >
-                Revoke
+                {t('Revoke')}
               </button>
             </span>
           </div>
         ))
       )}
-      <h3>Local first-owner reset limit</h3>
+      <h3>{t('Local first-owner reset limit')}</h3>
       <p>
-        Losing every trusted owner device has no remote recovery. Reset each voter locally and
-        bootstrap again, or restore a verified pre-loss backup.
+        {t(
+          'Losing every trusted owner device has no remote recovery. Reset each voter locally and bootstrap again, or restore a verified pre-loss backup.',
+        )}
       </p>
     </div>
   )

@@ -18,6 +18,7 @@ import {
   waitForOwnerRequest,
 } from './api.js'
 import { captureFocusRestorer } from './focus.js'
+import type { Translate } from './locale.js'
 import {
   createLatestRequestGuard,
   draftKey,
@@ -53,6 +54,7 @@ export interface SessionPanelProps {
     readonly layout?: LayoutService
     readonly uiWorkspace?: UiWorkspaceLike
   }
+  readonly t: Translate
 }
 
 const scrollPositions = new Map<string, number>()
@@ -98,13 +100,19 @@ function summarize(data: unknown): string {
   }
 }
 
-function EventRow({ event }: { readonly event: HistoryEvent }): ReactNode {
+function EventRow({
+  event,
+  t,
+}: {
+  readonly event: HistoryEvent
+  readonly t: Translate
+}): ReactNode {
   const type = event.type
   const text = eventText(event.data)
   if ((type === 'user/message' || type.startsWith('user/')) && text !== undefined) {
     return (
       <div className="ra-msg user" data-ra-event={type}>
-        <div className="ra-msg-role">You</div>
+        <div className="ra-msg-role">{t('You')}</div>
         {text}
       </div>
     )
@@ -112,7 +120,7 @@ function EventRow({ event }: { readonly event: HistoryEvent }): ReactNode {
   if ((type === 'assistant/message' || type.startsWith('assistant/')) && text !== undefined) {
     return (
       <div className="ra-msg assistant" data-ra-event={type}>
-        <div className="ra-msg-role">Assistant</div>
+        <div className="ra-msg-role">{t('Assistant')}</div>
         {text}
       </div>
     )
@@ -129,12 +137,12 @@ function EventRow({ event }: { readonly event: HistoryEvent }): ReactNode {
   )
 }
 
-function questionTitle(question: Record<string, unknown>): string {
+function questionTitle(question: Record<string, unknown>, t: Translate): string {
   return typeof question.question === 'string'
     ? question.question
     : typeof question.header === 'string'
       ? question.header
-      : 'Question'
+      : t('Question')
 }
 
 function decisionValueKey(value: unknown): string {
@@ -150,6 +158,7 @@ function QuestionCard(props: {
   readonly interaction: BridgeInteraction
   readonly disabled: boolean
   readonly onSubmit: (value: { readonly answers: readonly Record<string, unknown>[] }) => void
+  readonly t: Translate
 }): ReactNode {
   const questions = parseQuestions(props.interaction)
   const [selected, setSelected] = useState<Record<string, string[]>>({})
@@ -170,9 +179,11 @@ function QuestionCard(props: {
   }
   return (
     <div className="ra-card q">
-      <div className="ra-card-title">Question</div>
+      <div className="ra-card-title">{props.t('Question')}</div>
       {questions.length === 0 ? (
-        <div className="ra-card-desc">The session asked a question without structured details.</div>
+        <div className="ra-card-desc">
+          {props.t('The session asked a question without structured details.')}
+        </div>
       ) : (
         questions.map((question, index) => {
           const id = typeof question.id === 'string' ? question.id : `question-${String(index)}`
@@ -186,7 +197,7 @@ function QuestionCard(props: {
           return (
             <div key={id} className="ra-card-desc">
               <div>
-                <strong>{questionTitle(question)}</strong>
+                <strong>{questionTitle(question, props.t)}</strong>
               </div>
               {typeof question.detail === 'string' ? (
                 <div className="ra-card-note">{question.detail}</div>
@@ -227,8 +238,10 @@ function QuestionCard(props: {
               {options.length === 0 ? (
                 <input
                   type="text"
-                  aria-label={`Answer to ${questionTitle(question)}`}
-                  placeholder="Your answer"
+                  aria-label={props.t('Answer to {question}', {
+                    question: questionTitle(question, props.t),
+                  })}
+                  placeholder={props.t('Your answer')}
                   disabled={props.disabled}
                   value={custom[id] ?? ''}
                   onChange={(event) =>
@@ -248,10 +261,12 @@ function QuestionCard(props: {
           disabled={props.disabled}
           onClick={answer}
         >
-          Submit answer
+          {props.t('Submit answer')}
         </button>
       </div>
-      <div className="ra-card-note">Remote answers may require owner verification on this PC.</div>
+      <div className="ra-card-note">
+        {props.t('Remote answers may require owner verification on this PC.')}
+      </div>
     </div>
   )
 }
@@ -260,8 +275,9 @@ function SessionView(props: {
   readonly target: RemoteTarget
   readonly hostState: HostState
   readonly services: SessionPanelProps['services']
+  readonly t: Translate
 }): ReactNode {
-  const { target, hostState, services } = props
+  const { target, hostState, services, t } = props
   const key = draftKey(target.nodeId, target.sessionId)
   const cached = sessionCache.get(key)
   const [result, setResult] = useState<SessionOpenResult | null>(cached?.result ?? null)
@@ -325,7 +341,7 @@ function SessionView(props: {
       } catch (cause) {
         if (!requestGuardRef.current.isCurrent(requestSeq)) return
         const code = cause instanceof ApiError ? cause.code : 'network'
-        const message = cause instanceof Error ? cause.message : 'read failed'
+        const message = cause instanceof Error ? cause.message : t('read failed')
         setOffline(true)
         offlineRef.current = true
         setError(`${target.nodeId}: ${message}`)
@@ -425,17 +441,20 @@ function SessionView(props: {
         draftRef.current = ''
         await refresh()
       } else {
-        const prefix =
+        const detail = outcome.message === undefined ? '' : `: ${outcome.message}`
+        setNotice(
           outcome.outcome === 'refused'
-            ? 'Send refused'
+            ? t('Send refused{detail}', { detail })
             : outcome.outcome === 'unknown'
-              ? 'Send outcome unknown; retry reuses this request id'
-              : `Send ${outcome.outcome}`
-        setNotice(`${prefix}${outcome.message === undefined ? '' : `: ${outcome.message}`}`)
+              ? t('Send outcome unknown; retry reuses this request id{detail}', { detail })
+              : t('Send {outcome}{detail}', { outcome: outcome.outcome, detail }),
+        )
       }
     } catch (cause) {
       setNotice(
-        `Send outcome unknown; retry reuses this request id: ${cause instanceof Error ? cause.message : 'send failed'}`,
+        t('Send outcome unknown; retry reuses this request id: {message}', {
+          message: cause instanceof Error ? cause.message : t('send failed'),
+        }),
       )
     } finally {
       setBusy(false)
@@ -452,15 +471,21 @@ function SessionView(props: {
       settleStopCommand(key, requestId, outcome.outcome)
       setNotice(
         outcome.outcome === 'accepted'
-          ? 'Stop accepted.'
+          ? t('Stop accepted.')
           : outcome.outcome === 'refused'
-            ? `Stop refused${outcome.message === undefined ? '' : `: ${outcome.message}`}`
-            : `Stop outcome unknown; retry reuses this request id${outcome.message === undefined ? '' : `: ${outcome.message}`}`,
+            ? t('Stop refused{detail}', {
+                detail: outcome.message === undefined ? '' : `: ${outcome.message}`,
+              })
+            : t('Stop outcome unknown; retry reuses this request id{detail}', {
+                detail: outcome.message === undefined ? '' : `: ${outcome.message}`,
+              }),
       )
       await refresh()
     } catch (cause) {
       setNotice(
-        `Stop outcome unknown; retry reuses this request id: ${cause instanceof Error ? cause.message : 'stop failed'}`,
+        t('Stop outcome unknown; retry reuses this request id: {message}', {
+          message: cause instanceof Error ? cause.message : t('stop failed'),
+        }),
       )
     } finally {
       setBusy(false)
@@ -483,12 +508,12 @@ function SessionView(props: {
       const owners = hostState.admin?.owners ?? []
       if (owners.length === 0) {
         throw new Error(
-          'No enrolled owner device on this PC; enroll one in Remote agents settings.',
+          t('No enrolled owner device on this PC; enroll one in Remote agents settings.'),
         )
       }
       const preferred = preferredOwnerCredential.getSnapshot()
       const owner = owners.find((item) => item.credentialId === preferred) ?? owners[0]
-      if (owner === undefined) throw new Error('No enrolled owner device on this PC')
+      if (owner === undefined) throw new Error(t('No enrolled owner device on this PC'))
       const handle = await beginOwnerAssertion({
         credentialId: owner.credentialId,
         interaction,
@@ -504,22 +529,24 @@ function SessionView(props: {
       })
       try {
         if (typeof window === 'undefined' || typeof window.open !== 'function') {
-          throw new Error('system browser is not available')
+          throw new Error(t('system browser is not available'))
         }
         window.open(handle.url, '_blank', 'noopener,noreferrer')
       } catch (browserError) {
         await failOwnerRequest(
           handle.requestId,
           'missing-browser',
-          browserError instanceof Error ? browserError.message : 'system browser is not available',
+          browserError instanceof Error
+            ? browserError.message
+            : t('system browser is not available'),
         ).catch(() => undefined)
         throw new ApiError(
           'missing-browser',
-          'the system browser could not open the owner verification page',
+          t('the system browser could not open the owner verification page'),
         )
       }
       const view = await waitForOwnerRequest(handle.requestId)
-      if (view.proof === undefined) throw new Error('owner verification returned no proof')
+      if (view.proof === undefined) throw new Error(t('owner verification returned no proof'))
       await decideInteraction(target.nodeId, interaction.id, value, view.proof, requestId)
       setVerification(null)
       await refresh()
@@ -529,7 +556,7 @@ function SessionView(props: {
           ? `${cause.code}: ${cause.message}`
           : cause instanceof Error
             ? cause.message
-            : 'decision failed'
+            : t('decision failed')
       setVerificationError(message)
       setNotice(message)
     } finally {
@@ -549,8 +576,8 @@ function SessionView(props: {
           <button
             type="button"
             className="ra-icon-btn"
-            title="Return to conversation"
-            aria-label="Return to conversation"
+            title={t('Return to conversation')}
+            aria-label={t('Return to conversation')}
             onClick={() => services.layout?.selectPanel(null)}
           >
             ←
@@ -559,7 +586,7 @@ function SessionView(props: {
           <span className="ra-remote-head-meta">
             <span className={`ra-dot ${offline ? 'offline' : 'online'}`} />
             <span>{target.nodeId}</span>
-            {role === undefined ? null : <span className="ra-badge">{role}</span>}
+            {role === undefined ? null : <span className="ra-badge">{t(role)}</span>}
           </span>
           {session?.running === true && offline === false ? (
             <button
@@ -568,15 +595,16 @@ function SessionView(props: {
               disabled={busy || capability?.stop !== true}
               onClick={() => void stop()}
             >
-              Stop
+              {t('Stop')}
             </button>
           ) : null}
         </div>
         {offline ? (
           <div className="ra-banner" role="status">
-            {target.nodeId} is offline — showing the last loaded history as read-only. Sending and
-            decisions are disabled. Drafts are preserved and not auto-sent. Select Retry to
-            reconnect.
+            {t(
+              '{node} is offline — showing the last loaded history as read-only. Sending and decisions are disabled. Drafts are preserved and not auto-sent. Select Retry to reconnect.',
+              { node: target.nodeId },
+            )}
             <button
               type="button"
               className="ra-btn"
@@ -586,7 +614,7 @@ function SessionView(props: {
                 void refresh(true)
               }}
             >
-              Retry
+              {t('Retry')}
             </button>
           </div>
         ) : null}
@@ -602,11 +630,13 @@ function SessionView(props: {
         )}
         {verification === null ? null : (
           <div className="ra-banner" role="status">
-            Waiting for owner verification ({verification.label}) in the system browser.{' '}
+            {t('Waiting for owner verification ({label}) in the system browser.', {
+              label: verification.label,
+            })}{' '}
             <a href={verification.url} target="_blank" rel="noreferrer">
-              Open owner verification page
+              {t('Open owner verification page')}
             </a>
-            . The decision applies only after the waiting PC confirms it.
+            {t('. The decision applies only after the waiting PC confirms it.')}
           </div>
         )}
         <div className="ra-remote-body">
@@ -615,31 +645,31 @@ function SessionView(props: {
               className="ra-thread"
               ref={threadRef}
               role="log"
-              aria-label="Remote session history"
+              aria-label={t('Remote session history')}
             >
               {history.length === 0 ? (
                 <div className="ra-empty">
-                  {result === null ? 'Loading history…' : 'No events in this session yet.'}
+                  {result === null ? t('Loading history…') : t('No events in this session yet.')}
                 </div>
               ) : (
-                history.map((event) => <EventRow key={event.seq} event={event} />)
+                history.map((event) => <EventRow key={event.seq} event={event} t={t} />)
               )}
             </div>
             {verificationError === null ? null : (
               <div className="ra-banner error" role="alert">
-                Owner verification: {verificationError}
+                {t('Owner verification: {error}', { error: verificationError })}
               </div>
             )}
             <div className="ra-composer">
               <textarea
                 className="ra-textarea"
-                aria-label="Message the remote session"
+                aria-label={t('Message the remote session')}
                 placeholder={
                   readOnly
                     ? offline
-                      ? 'Offline — history is read-only'
-                      : 'This session cannot accept messages'
-                    : 'Message the remote session'
+                      ? t('Offline — history is read-only')
+                      : t('This session cannot accept messages')
+                    : t('Message the remote session')
                 }
                 value={draft}
                 disabled={readOnly || busy}
@@ -662,19 +692,21 @@ function SessionView(props: {
                 disabled={readOnly || busy || draft.trim() === ''}
                 onClick={() => void send()}
               >
-                Send
+                {t('Send')}
               </button>
             </div>
           </div>
-          <aside className="ra-panel-side" aria-label="Session panel">
+          <aside className="ra-panel-side" aria-label={t('Session panel')}>
             <div className="ra-panel-section">
               <div className="ra-panel-head">
-                <span>Environment</span>
+                <span>{t('Environment')}</span>
               </div>
               <div className="ra-panel-value">
-                PC: {target.nodeId}
+                {t('PC: {node}', { node: target.nodeId })}
                 <br />
-                Workspace: {result?.workspace?.title ?? 'unassigned'}
+                {t('Workspace: {title}', {
+                  title: result?.workspace?.title ?? t('unassigned'),
+                })}
                 {result?.workspace?.path === undefined ? null : (
                   <>
                     <br />
@@ -685,11 +717,11 @@ function SessionView(props: {
             </div>
             <div className="ra-panel-section">
               <div className="ra-panel-head">
-                <span>Subagents</span>
+                <span>{t('Subagents')}</span>
                 <span className="ra-panel-count">{result?.subagents.length ?? 0}</span>
               </div>
               {(result?.subagents ?? []).length === 0 ? (
-                <div className="ra-empty">No subagents</div>
+                <div className="ra-empty">{t('No subagents')}</div>
               ) : (
                 (result?.subagents ?? []).map((row) => (
                   <button
@@ -700,7 +732,7 @@ function SessionView(props: {
                   >
                     <span className="ra-panel-row-title">{row.title}</span>
                     <span className="ra-panel-row-sub">
-                      {row.running ? 'Running' : row.attention ? 'Needs you' : 'Done'}
+                      {row.running ? t('Running') : row.attention ? t('Needs you') : t('Done')}
                     </span>
                   </button>
                 ))
@@ -709,14 +741,16 @@ function SessionView(props: {
             {pending.length === 0 ? null : (
               <div className="ra-panel-section">
                 <div className="ra-panel-head">
-                  <span>Waiting for you</span>
+                  <span>{t('Waiting for you')}</span>
                   <span className="ra-panel-count">{pending.length}</span>
                 </div>
                 {pending.map((interaction) =>
                   interaction.kind === 'approval' ? (
                     <div key={interaction.id} className="ra-card">
                       <div className="ra-card-title">
-                        Approval needed: {interaction.toolName ?? 'tool'}
+                        {t('Approval needed: {tool}', {
+                          tool: interaction.toolName ?? t('tool'),
+                        })}
                       </div>
                       {interaction.reason === undefined ? null : (
                         <div className="ra-card-desc">{interaction.reason}</div>
@@ -728,7 +762,7 @@ function SessionView(props: {
                           disabled={busy || offline || verification !== null}
                           onClick={() => void decide(interaction, 'allowed-once')}
                         >
-                          Allow
+                          {t('Allow')}
                         </button>
                         <button
                           type="button"
@@ -736,13 +770,13 @@ function SessionView(props: {
                           disabled={busy || offline || verification !== null}
                           onClick={() => void decide(interaction, 'rejected')}
                         >
-                          Deny
+                          {t('Deny')}
                         </button>
                       </div>
                       <div className="ra-card-note">
                         {localNodeId === target.nodeId
-                          ? 'Decided as the local owner UI on this PC.'
-                          : 'Opens this PC\u2019s loopback owner page for user verification.'}
+                          ? t('Decided as the local owner UI on this PC.')
+                          : t('Opens this PC\u2019s loopback owner page for user verification.')}
                       </div>
                     </div>
                   ) : (
@@ -751,6 +785,7 @@ function SessionView(props: {
                       interaction={interaction}
                       disabled={busy || offline || verification !== null}
                       onSubmit={(value) => void decide(interaction, value)}
+                      t={t}
                     />
                   ),
                 )}
@@ -760,12 +795,12 @@ function SessionView(props: {
               <div className="ra-panel-section">
                 <div className="ra-panel-head">
                   <span>
-                    {relations.kind === 'lead' ? 'Remote subordinary agents' : 'Lead agent'}
+                    {relations.kind === 'lead' ? t('Remote subordinary agents') : t('Lead agent')}
                   </span>
                   <span className="ra-panel-count">{relations.rows.length}</span>
                 </div>
                 {relations.rows.length === 0 ? (
-                  <div className="ra-empty">None</div>
+                  <div className="ra-empty">{t('None')}</div>
                 ) : (
                   relations.rows.map((row) => (
                     <button
@@ -777,7 +812,11 @@ function SessionView(props: {
                       <span className="ra-panel-row-title">{row.title}</span>
                       <span className="ra-panel-row-sub">
                         {row.nodeId} ·{' '}
-                        {row.attention ? 'Needs approval' : row.running ? 'Running' : 'Done'}
+                        {row.attention
+                          ? t('Needs approval')
+                          : row.running
+                            ? t('Running')
+                            : t('Done')}
                         {row.taskId === undefined ? '' : ` · ${row.taskId}`}
                       </span>
                     </button>
@@ -798,7 +837,7 @@ export function RemoteSessionPanel(props: SessionPanelProps): ReactNode {
   if (selection === null) {
     return (
       <div className="ra-remote-panel">
-        <div className="ra-empty">Select a remote session in Workspaces.</div>
+        <div className="ra-empty">{props.t('Select a remote session in Workspaces.')}</div>
       </div>
     )
   }
@@ -808,6 +847,7 @@ export function RemoteSessionPanel(props: SessionPanelProps): ReactNode {
       target={selection}
       hostState={hostState}
       services={props.services}
+      t={props.t}
     />
   )
 }

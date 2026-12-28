@@ -1,4 +1,5 @@
 import { createActivityDefinitions } from './activities.js'
+import type { Translate } from './locale.js'
 import { createWorkspacesOverride } from './override.js'
 import type { HostRuntime } from './state.js'
 import { workspacesFlag } from './state.js'
@@ -53,6 +54,7 @@ function service<T>(scope: ClientScope, name: string): T | undefined {
 export function registerClientSurfaces(
   ctx: ClientContext,
   host: HostRuntime,
+  t: Translate,
   components: SurfaceComponents,
 ): void {
   // Workspaces override: feature-flagged, configured-only, with native fallback on release.
@@ -111,7 +113,7 @@ export function registerClientSurfaces(
     if (activities === undefined) return
     const layout = service<LayoutService>(scope, 'layout')
     const uiWorkspace = service<UiWorkspaceLike>(scope, 'uiWorkspace')
-    const definitions = createActivityDefinitions({ layout, uiWorkspace }, host)
+    const definitions = createActivityDefinitions({ layout, uiWorkspace }, host, t)
     for (const definition of definitions) {
       scope.effect(() => activities.register(definition), `remote agents activity ${definition.id}`)
     }
@@ -130,7 +132,7 @@ export function registerClientSurfaces(
               name: 'settings.section',
               id: 'remote-agents',
               order: 210,
-              label: () => 'Remote agents',
+              label: () => t('Remote agents'),
             },
             SettingsComponent as (props: never) => unknown,
           ),

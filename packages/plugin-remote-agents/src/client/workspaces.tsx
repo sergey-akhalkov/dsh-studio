@@ -1,4 +1,5 @@
 import { type ReactNode, useEffect, useState, useSyncExternalStore } from 'react'
+import type { Translate } from './locale.js'
 import { type HostRuntime, localSelection, remoteSelection } from './state.js'
 import {
   type CatalogSession,
@@ -23,8 +24,8 @@ const EMPTY_LOCAL: LocalWorkspaceSnapshot = {
   archivedSessionIds: [],
 }
 
-function formatContact(lastContact: number | null): string {
-  if (lastContact === null) return 'no contact yet'
+function formatContact(lastContact: number | null, t: Translate): string {
+  if (lastContact === null) return t('no contact yet')
   try {
     return new Date(lastContact).toLocaleString()
   } catch {
@@ -34,13 +35,14 @@ function formatContact(lastContact: number | null): string {
 
 function sessionPill(
   row: CatalogSession,
+  t: Translate,
   reachable = true,
 ): { readonly label: string; readonly tone: string } {
-  if (!reachable) return { label: 'Offline', tone: 'offline' }
-  if (row.attention) return { label: 'Needs you', tone: 'attention' }
-  if (row.running) return { label: 'Running', tone: 'running' }
-  if (row.archived) return { label: 'Archived', tone: 'done' }
-  return { label: 'Done', tone: 'done' }
+  if (!reachable) return { label: t('Offline'), tone: 'offline' }
+  if (row.attention) return { label: t('Needs you'), tone: 'attention' }
+  if (row.running) return { label: t('Running'), tone: 'running' }
+  if (row.archived) return { label: t('Archived'), tone: 'done' }
+  return { label: t('Done'), tone: 'done' }
 }
 
 function byActivity(left: CatalogSession, right: CatalogSession): number {
@@ -84,8 +86,9 @@ function RemotePcGroup(props: {
   readonly togglePc: (nodeId: string) => void
   readonly collapsedWorkspaces: ReadonlySet<string>
   readonly toggleWorkspace: (key: string) => void
+  readonly t: Translate
 }): ReactNode {
-  const { peer, services, query } = props
+  const { peer, services, query, t } = props
   const catalog = peer.catalog
   const matches = (value: string) =>
     query.trim() === '' || value.toLowerCase().includes(query.trim().toLowerCase())
@@ -98,7 +101,7 @@ function RemotePcGroup(props: {
   )
   const sessions = catalog?.sessions ?? []
   const collapsed = props.collapsedPcs.has(peer.nodeId)
-  const lastContact = formatContact(peer.lastContact)
+  const lastContact = formatContact(peer.lastContact, t)
   return (
     <div className="ra-pc" data-ra-pc={peer.nodeId}>
       <button
@@ -106,26 +109,29 @@ function RemotePcGroup(props: {
         className="ra-pc-head"
         aria-expanded={!collapsed}
         onClick={() => props.togglePc(peer.nodeId)}
-        title={`${peer.reachable ? 'Online' : 'Offline'} · last contact ${lastContact}`}
+        title={t('{status} · last contact {time}', {
+          status: peer.reachable ? t('Online') : t('Offline'),
+          time: lastContact,
+        })}
       >
         <span aria-hidden="true">{collapsed ? '▸' : '▾'}</span>
         <span
           className={`ra-dot ${peer.reachable ? 'online' : 'offline'}`}
           role="img"
-          aria-label={peer.reachable ? 'online' : 'offline'}
+          aria-label={t(peer.reachable ? 'online' : 'offline')}
         />
         <span className="ra-pc-name">{peer.label || peer.nodeId}</span>
-        {peer.nodeId === props.leaderId ? <span className="ra-badge">leader</span> : null}
+        {peer.nodeId === props.leaderId ? <span className="ra-badge">{t('leader')}</span> : null}
       </button>
       {collapsed ? null : (
-        <section aria-label={`${peer.label} workspaces`}>
+        <section aria-label={t('{label} workspaces', { label: peer.label || peer.nodeId })}>
           {catalog === undefined || catalog.workspaces.length === 0 ? (
             <div className="ra-empty">
               {peer.reachable
-                ? 'No workspaces reported'
+                ? t('No workspaces reported')
                 : catalog === undefined
-                  ? `PC offline · last contact ${lastContact}`
-                  : `Offline · last known tree · ${lastContact}`}
+                  ? t('PC offline · last contact {time}', { time: lastContact })
+                  : t('Offline · last known tree · {time}', { time: lastContact })}
             </div>
           ) : (
             workspaces.map((workspace) => {
@@ -150,10 +156,10 @@ function RemotePcGroup(props: {
                     <span className="ra-folder-title">{workspace.title}</span>
                   </button>
                   {workspaceCollapsed ? null : rows.length === 0 ? (
-                    <div className="ra-empty">No sessions</div>
+                    <div className="ra-empty">{t('No sessions')}</div>
                   ) : (
                     rows.map((row) => {
-                      const pill = sessionPill(row, peer.reachable)
+                      const pill = sessionPill(row, t, peer.reachable)
                       const selected =
                         props.activePanel === REMOTE_PANEL_ID &&
                         props.selected?.nodeId === row.nodeId &&
@@ -207,8 +213,9 @@ export function WorkspacesPanel(props: {
   readonly collapsed: boolean
   readonly wide: boolean
   readonly expandSidebar: () => void
+  readonly t: Translate
 }): ReactNode {
-  const { host, services } = props
+  const { host, services, t } = props
   const state = useSyncExternalStore(host.state.subscribe, host.state.getSnapshot)
   const catalog = useSyncExternalStore(host.catalog.subscribe, host.catalog.getSnapshot)
   const selected = useSyncExternalStore(remoteSelection.subscribe, remoteSelection.getSnapshot)
@@ -232,8 +239,8 @@ export function WorkspacesPanel(props: {
         <button
           type="button"
           className="ra-icon-btn"
-          title="Expand Workspaces"
-          aria-label="Expand Workspaces"
+          title={t('Expand Workspaces')}
+          aria-label={t('Expand Workspaces')}
           onClick={props.expandSidebar}
         >
           ▤
@@ -265,7 +272,7 @@ export function WorkspacesPanel(props: {
       setNotice(null)
       await action()
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : 'local Workspaces action failed')
+      setNotice(error instanceof Error ? error.message : t('local Workspaces action failed'))
     }
   }
 
@@ -281,13 +288,13 @@ export function WorkspacesPanel(props: {
   return (
     <div className="ra-ws">
       <div className="ra-ws-head">
-        <span className="ra-ws-title">Workspaces</span>
+        <span className="ra-ws-title">{t('Workspaces')}</span>
         <div className="ra-ws-actions">
           <button
             type="button"
             className="ra-icon-btn"
-            title="New Session"
-            aria-label="New Session"
+            title={t('New Session')}
+            aria-label={t('New Session')}
             onClick={() => services.uiWorkspace?.startSession?.()}
           >
             ＋
@@ -295,8 +302,8 @@ export function WorkspacesPanel(props: {
           <button
             type="button"
             className="ra-icon-btn"
-            title="Add workspace"
-            aria-label="Add workspace"
+            title={t('Add workspace')}
+            aria-label={t('Add workspace')}
             onClick={() => void run(addWorkspace)}
           >
             ＋▭
@@ -306,22 +313,24 @@ export function WorkspacesPanel(props: {
       <input
         className="ra-search"
         type="search"
-        placeholder="Search workspaces and sessions"
-        aria-label="Search workspaces and sessions"
+        placeholder={t('Search workspaces and sessions')}
+        aria-label={t('Search workspaces and sessions')}
         value={query}
         onChange={(event) => setQuery(event.target.value)}
       />
       {notice === null ? null : <div className="ra-error">{notice}</div>}
       {state.error === undefined ? null : (
         <div className="ra-error">
-          Remote Agents: {state.error} · local Workspaces unavailable in the override
+          {t('Remote Agents: {error} · local Workspaces unavailable in the override', {
+            error: state.error,
+          })}
         </div>
       )}
       <div className="ra-ws-scroll">
         <div className="ra-section">
           {catalog.loaded && state.configured ? (
             catalog.peers.length === 0 ? (
-              <div className="ra-empty">No paired PCs yet</div>
+              <div className="ra-empty">{t('No paired PCs yet')}</div>
             ) : (
               catalog.peers.map((peer) => (
                 <RemotePcGroup
@@ -337,19 +346,20 @@ export function WorkspacesPanel(props: {
                   togglePc={(nodeId) => toggle(setCollapsedPcs, nodeId)}
                   collapsedWorkspaces={collapsedWorkspaces}
                   toggleWorkspace={(key) => toggle(setCollapsedWorkspaces, key)}
+                  t={t}
                 />
               ))
             )
           ) : (
             <div className="ra-empty">
-              {state.configured ? 'Loading PCs…' : 'Remote Agents is not configured'}
+              {state.configured ? t('Loading PCs…') : t('Remote Agents is not configured')}
             </div>
           )}
         </div>
         <div className="ra-section">
           <div className="ra-section-head">
-            <span>Local</span>
-            {localCatalog === undefined ? <span className="ra-muted">native</span> : null}
+            <span>{t('Local')}</span>
+            {localCatalog === undefined ? <span className="ra-muted">{t('native')}</span> : null}
           </div>
           {localWorkspaces.length === 0
             ? (localSnapshot.items.length > 0 ? localSnapshot.items : []).map((workspace) => {
@@ -381,7 +391,7 @@ export function WorkspacesPanel(props: {
                         <button
                           type="button"
                           className="ra-icon-btn"
-                          aria-label={`Toggle workspace ${workspace.title}`}
+                          aria-label={t('Toggle workspace {title}', { title: workspace.title })}
                           aria-expanded={!workspaceCollapsed}
                           onClick={() => toggle(setCollapsedWorkspaces, key)}
                         >
@@ -395,8 +405,8 @@ export function WorkspacesPanel(props: {
                           <button
                             type="button"
                             className="ra-icon-btn"
-                            title="New Session in this workspace"
-                            aria-label={`New Session in ${workspace.title}`}
+                            title={t('New Session in this workspace')}
+                            aria-label={t('New Session in {title}', { title: workspace.title })}
                             onClick={() => services.uiWorkspace?.startSession?.(workspace.id)}
                           >
                             ＋
@@ -404,8 +414,8 @@ export function WorkspacesPanel(props: {
                           <button
                             type="button"
                             className="ra-icon-btn"
-                            title="Edit workspace"
-                            aria-label={`Edit workspace ${workspace.title}`}
+                            title={t('Edit workspace')}
+                            aria-label={t('Edit workspace {title}', { title: workspace.title })}
                             onClick={() => services.uiWorkspace?.editProject?.(workspace.id)}
                           >
                             ✎
@@ -413,12 +423,14 @@ export function WorkspacesPanel(props: {
                           <button
                             type="button"
                             className="ra-icon-btn"
-                            title="Delete workspace"
-                            aria-label={`Delete workspace ${workspace.title}`}
+                            title={t('Delete workspace')}
+                            aria-label={t('Delete workspace')}
                             onClick={() => {
                               if (
                                 typeof window !== 'undefined' &&
-                                !window.confirm(`Delete workspace "${workspace.title}"?`)
+                                !window.confirm(
+                                  t('Delete workspace "{title}"?', { title: workspace.title }),
+                                )
                               )
                                 return
                               void run(() => services.workspaces?.delete?.(workspace.id))
@@ -429,14 +441,14 @@ export function WorkspacesPanel(props: {
                         </span>
                       </div>
                       {workspaceCollapsed ? null : rows.length === 0 ? (
-                        <div className="ra-empty">No sessions</div>
+                        <div className="ra-empty">{t('No sessions')}</div>
                       ) : (
                         rows.map((row) => {
                           const isPinned = pinned.has(row.sessionId)
                           const isArchived = archived.has(row.sessionId) || row.archived
                           const selectedLocal =
                             activePanel === null && localSelected === row.sessionId
-                          const pill = sessionPill(row)
+                          const pill = sessionPill(row, t)
                           return (
                             <div
                               key={row.sessionId}
@@ -455,7 +467,7 @@ export function WorkspacesPanel(props: {
                                   <span className="ra-session-title">{row.title}</span>
                                   <span className="ra-session-meta">
                                     <span className={`ra-pill ${pill.tone}`}>{pill.label}</span>
-                                    <span>Local</span>
+                                    <span>{t('Local')}</span>
                                   </span>
                                 </span>
                               </button>
@@ -464,8 +476,8 @@ export function WorkspacesPanel(props: {
                                   <button
                                     type="button"
                                     className="ra-icon-btn"
-                                    title="Unarchive session"
-                                    aria-label={`Unarchive ${row.title}`}
+                                    title={t('Unarchive session')}
+                                    aria-label={t('Unarchive {title}', { title: row.title })}
                                     onClick={(event) => {
                                       event.stopPropagation()
                                       void run(() =>
@@ -480,8 +492,12 @@ export function WorkspacesPanel(props: {
                                     <button
                                       type="button"
                                       className="ra-icon-btn"
-                                      title={isPinned ? 'Unpin session' : 'Pin session'}
-                                      aria-label={`${isPinned ? 'Unpin' : 'Pin'} ${row.title}`}
+                                      title={isPinned ? t('Unpin session') : t('Pin session')}
+                                      aria-label={
+                                        isPinned
+                                          ? t('Unpin {title}', { title: row.title })
+                                          : t('Pin {title}', { title: row.title })
+                                      }
                                       onClick={(event) => {
                                         event.stopPropagation()
                                         void run(() =>
@@ -496,8 +512,8 @@ export function WorkspacesPanel(props: {
                                     <button
                                       type="button"
                                       className="ra-icon-btn"
-                                      title="Archive session"
-                                      aria-label={`Archive ${row.title}`}
+                                      title={t('Archive session')}
+                                      aria-label={t('Archive {title}', { title: row.title })}
                                       onClick={(event) => {
                                         event.stopPropagation()
                                         void run(() =>

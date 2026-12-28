@@ -553,47 +553,57 @@ button:focus-visible{outline:2px solid #8ab4ff;outline-offset:2px}main:focus,.st
 <p class="status" id="status" role="status" aria-live="polite" tabindex="-1"></p></main>
 <script>
 (function(){
+  const EN={title:'Remote agents owner verification',heading:'Remote agents owner verification',checking:'Checking this verification request…',details:'Verification details',verify:'Verify with this device',missing:'Missing verification request.',inactive:'This verification request is no longer active.',enroll:'Enroll this device as an owner authenticator',confirm:'Confirm this owner action',session:'Session: ',interaction:'Interaction: ',request:'Request: ',question:'Question: ',answer:'Answer: ',registrationFailed:'Registration failed',verificationFailed:'Verification failed',enrolled:'Owner device enrolled. You may close this page.',verified:'Owner action verified. Return to DeepSeek Harness.',notCompleted:'Verification was not completed.',loadFailed:'The owner verification page could not load.',unsupported:'WebAuthn is not available in this browser'};
+  const RU={title:'Подтверждение владельца Remote agents',heading:'Подтверждение владельца Remote agents',checking:'Проверка запроса подтверждения…',details:'Детали подтверждения',verify:'Подтвердить этим устройством',missing:'Запрос подтверждения отсутствует.',inactive:'Этот запрос подтверждения больше не активен.',enroll:'Зарегистрировать это устройство как аутентификатор владельца',confirm:'Подтвердить действие владельца',session:'Сессия: ',interaction:'Взаимодействие: ',request:'Запрос: ',question:'Вопрос: ',answer:'Ответ: ',registrationFailed:'Ошибка регистрации',verificationFailed:'Ошибка подтверждения',enrolled:'Устройство владельца зарегистрировано. Страницу можно закрыть.',verified:'Действие владельца подтверждено. Вернитесь в DeepSeek Harness.',notCompleted:'Подтверждение не завершено.',loadFailed:'Не удалось загрузить страницу подтверждения владельца.',unsupported:'WebAuthn недоступен в этом браузере'};
+  const T=(typeof navigator!=='undefined'&&navigator.language&&String(navigator.language).toLowerCase().indexOf('ru')===0)?RU:EN;
+  if(typeof document!=='undefined'){
+    document.title=T.title;
+    const titleEl=document.getElementById('owner-title');if(titleEl)titleEl.textContent=T.heading;
+    const runEl=document.getElementById('run');if(runEl)runEl.textContent=T.verify;
+    const contextLabelEl=document.getElementById('context');if(contextLabelEl&&typeof contextLabelEl.setAttribute==='function')contextLabelEl.setAttribute('aria-label',T.details);
+  }
   const p=new URLSearchParams(location.search);const id=p.get('request');
   const copy=document.getElementById('copy');const run=document.getElementById('run');const status=document.getElementById('status');const contextEl=document.getElementById('context');
+  if(copy)copy.textContent=T.checking;
   const b64u=b=>{const bytes=new Uint8Array(b);let s='';for(const x of bytes)s+=String.fromCharCode(x);return btoa(s).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/g,'')};
   let options=null;
   async function load(){
-    if(!id){copy.textContent='Missing verification request.';return}
+    if(!id){copy.textContent=T.missing;return}
     const r=await fetch('/api/owner/request?id='+encodeURIComponent(id));const data=await r.json();
-    if(!r.ok||data.state!=='pending'){copy.textContent='This verification request is no longer active.';return}
+    if(!r.ok||data.state!=='pending'){copy.textContent=T.inactive;return}
     options=data.options;run.disabled=false;if(typeof run.focus==='function')run.focus();
-    const context=options.context||{title:data.kind==='registration'?'Enroll this device as an owner authenticator':'Confirm this owner action'};
+    const context=options.context||{title:data.kind==='registration'?T.enroll:T.confirm};
     copy.textContent=context.title+(context.detail?' — '+context.detail:'')+(context.action?' ['+context.action+(context.targetNode?' on '+context.targetNode:'')+']':'');
-    if(contextEl){const lines=[];if(context.sessionId)lines.push('Session: '+context.sessionId);if(context.interactionId)lines.push('Interaction: '+context.interactionId);if(context.requestId&&context.requestId!==context.interactionId)lines.push('Request: '+context.requestId);if(context.question)lines.push('Question: '+context.question);if(context.answer)lines.push('Answer: '+context.answer);if(context.detail&&!context.question)lines.push(context.detail);contextEl.textContent=lines.join('\\n');}
+    if(contextEl){const lines=[];if(context.sessionId)lines.push(T.session+context.sessionId);if(context.interactionId)lines.push(T.interaction+context.interactionId);if(context.requestId&&context.requestId!==context.interactionId)lines.push(T.request+context.requestId);if(context.question)lines.push(T.question+context.question);if(context.answer)lines.push(T.answer+context.answer);if(context.detail&&!context.question)lines.push(context.detail);contextEl.textContent=lines.join('\\n');}
   }
   run.onclick=async()=>{
     run.disabled=true;status.textContent='Waiting for your authenticator…';
     try{
-      if(!navigator||!navigator.credentials||typeof navigator.credentials.create!=='function'||typeof navigator.credentials.get!=='function'){throw Object.assign(new Error('WebAuthn is not available in this browser'),{name:'NotSupportedError'})}
+      if(!navigator||!navigator.credentials||typeof navigator.credentials.create!=='function'||typeof navigator.credentials.get!=='function'){throw Object.assign(new Error(T.unsupported),{name:'NotSupportedError'})}
       const challenge=Uint8Array.from(atob(options.challenge.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));
       if(options.kind==='registration'){
         const publicKey={challenge,rp:{id:options.rpId,name:'DeepSeek Harness Remote Agents'},user:{id:challenge,name:'owner',displayName:'Owner'},pubKeyCredParams:[{type:'public-key',alg:-7},{type:'public-key',alg:-8}],timeout:options.timeout,attestation:'none',authenticatorSelection:{userVerification:'required',residentKey:'preferred'}};
         const cred=await navigator.credentials.create({publicKey});
         const response={id:cred.id,rawId:b64u(cred.rawId),type:cred.type,response:{clientDataJSON:b64u(cred.response.clientDataJSON),attestationObject:b64u(cred.response.attestationObject)}};
         const result=await fetch('/api/owner/register?id='+encodeURIComponent(id),{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({response})});
-        const data=await result.json();if(!result.ok)throw new Error(data.error||'Registration failed');status.textContent='Owner device enrolled. You may close this page.';if(typeof status.focus==='function')status.focus();
+        const data=await result.json();if(!result.ok)throw new Error(data.error||T.registrationFailed);status.textContent=T.enrolled;if(typeof status.focus==='function')status.focus();
       }else{
         const allowCredentials=(options.allowCredentials||[]).map(item=>{const raw=atob(String(item.id).replace(/-/g,'+').replace(/_/g,'/'));const bytes=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);return {type:item.type,id:bytes}});
         const publicKey={challenge,rpId:options.rpId,allowCredentials,timeout:options.timeout,userVerification:'required'};
         const cred=await navigator.credentials.get({publicKey});
         const response={id:cred.id,rawId:b64u(cred.rawId),type:cred.type,response:{clientDataJSON:b64u(cred.response.clientDataJSON),authenticatorData:b64u(cred.response.authenticatorData),signature:b64u(cred.response.signature),userHandle:cred.response.userHandle?b64u(cred.response.userHandle):undefined}};
         const result=await fetch('/api/owner/assert?id='+encodeURIComponent(id),{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({response})});
-        const data=await result.json();if(!result.ok)throw new Error(data.error||'Verification failed');status.textContent='Owner action verified. Return to DeepSeek Harness.';if(typeof status.focus==='function')status.focus();
+        const data=await result.json();if(!result.ok)throw new Error(data.error||T.verificationFailed);status.textContent=T.verified;if(typeof status.focus==='function')status.focus();
       }
       run.hidden=true;
     }catch(error){
-      const name=(error&&error.name)||'';const message=(error&&error.message)||'Verification was not completed.';
+      const name=(error&&error.name)||'';const message=(error&&error.message)||T.notCompleted;
       const code=name==='NotSupportedError'?'unsupported-authenticator':name==='SecurityError'?'origin-mismatch':name==='AbortError'?'cancelled':name==='NotAllowedError'&&/timed? ?out/i.test(message)?'timed-out':'cancelled';
       try{await fetch('/api/owner/fail?id='+encodeURIComponent(id),{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({code,message})})}catch(_){}
       status.textContent=message;run.disabled=false;if(typeof status.focus==='function')status.focus();
     }
   };
-  load().catch(()=>{copy.textContent='The owner verification page could not load.'});
+  load().catch(()=>{copy.textContent=T.loadFailed});
 })();
 </script></body></html>`
 

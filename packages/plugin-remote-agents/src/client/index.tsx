@@ -1,5 +1,6 @@
 /** Remote-agents Client: Workspaces-first remote PCs, remote session view and settings. */
 import { Component, type ReactNode } from 'react'
+import { type LocaleFace, registerLocale } from './locale.js'
 import { RemoteSessionPanel } from './session.js'
 import { RemoteSettings } from './settings.js'
 import { createHostRuntime } from './state.js'
@@ -44,6 +45,7 @@ function installStyles(ctx: ClientContext): void {
 
 export function apply(ctx: ClientContext): void {
   installStyles(ctx)
+  const t = registerLocale(ctx, ctx.get('locale') as LocaleFace | undefined)
   const host = createHostRuntime()
   host.start()
   ctx.effect(
@@ -52,19 +54,20 @@ export function apply(ctx: ClientContext): void {
     },
     'remote agents host polling',
   )
-  registerClientSurfaces(ctx, host, {
+  registerClientSurfaces(ctx, host, t, {
     workspaces: (props, services, onFailure) => (
       <WorkspacesRenderBoundary onFailure={onFailure}>
         <WorkspacesPanel
           host={host}
           services={services}
+          t={t}
           collapsed={props.collapsed}
           wide={props.wide}
           expandSidebar={props.expandSidebar}
         />
       </WorkspacesRenderBoundary>
     ),
-    remotePanel: (services) => <RemoteSessionPanel host={host} services={services} />,
-    settings: () => <RemoteSettings host={host} />,
+    remotePanel: (services) => <RemoteSessionPanel host={host} services={services} t={t} />,
+    settings: () => <RemoteSettings host={host} t={t} />,
   })
 }
