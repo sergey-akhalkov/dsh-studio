@@ -39,9 +39,18 @@ describe('OpenSpec rulebook', () => {
     expect(explore?.instructions).toBe(guidance)
     expect(explore?.notes.join('\n')).toContain('never modified')
     expect(explore?.notes.join('\n')).toContain('independently investigate and draft')
+    expect(explore?.notes.join('\n')).toContain(
+      'Options and prototypes are verified against actual contracts of the pinned/installed target version and allowed repositories before they are offered.',
+    )
     const propose = rulebook.workflows.find((workflow) => workflow.id === 'propose')
     expect(propose?.custom).toBe(true)
     expect(propose?.instructions).toContain('delivery guidance')
+    expect(propose?.instructions).toContain(
+      'verified feasibility of options and prototypes before user handoff',
+    )
+    expect(propose?.instructions).toContain(
+      'independent feasibility checks against real contracts and allowed scope',
+    )
     expect(propose?.instructions).toContain('current target branch')
     expect(propose?.instructions).toContain('verifying no merge conflicts')
     expect(propose?.instructions).toContain('never merged by an agent')
@@ -49,6 +58,9 @@ describe('OpenSpec rulebook', () => {
     expect(apply?.custom).toBe(true)
     expect(apply?.instructions).toContain('delivery guidance')
     expect(apply?.instructions).toContain('never merged by an agent')
+    expect(apply?.notes.join('\n')).toContain(
+      'If the platform base, allowed scope or approved UX changes, update the plan and its review instead of applying stale feasibility assumptions.',
+    )
     for (const workflow of rulebook.workflows.filter((entry) => entry.id === 'archive')) {
       expect(workflow.custom).toBe(false)
       expect(workflow.instructions).toContain('No plugin-owned instructions')

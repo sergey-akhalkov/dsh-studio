@@ -134,4 +134,28 @@ describe('managed Explore guidance asset', () => {
       'Keep scratch prototypes and screenshots under `<workspace>/.tmp/answers/`',
     )
   })
+
+  it('requires feasibility verification before options and prototypes', () => {
+    expect(guidance).toContain(
+      'verify each candidate option and prototype mechanism against the actual source and contracts of the pinned/installed target version and the allowed repositories',
+    )
+    expect(guidance).toContain(
+      'missing capability, assumed or future API, unavailable source, unresolved critical assumption or unapproved change to another repository or project',
+    )
+    expect(guidance).toContain('Only options implementable within those boundaries are selectable')
+    expect(guidance).toContain(
+      'When collaboration is suspended or Codex is unavailable, the lead-only draft keeps the same evidence threshold and discloses the limitation',
+    )
+    expect(guidance).toContain('Prototypes show only verified mechanisms')
+    expect(guidance).toContain(
+      'an illustrative label never excuses an impossible or out-of-scope flow',
+    )
+    expect(guidance).toContain(
+      'vary visual directions within a confirmed mechanism rather than inventing infeasible directions',
+    )
+    expect(guidance).toContain(
+      'Approval of a prototype does not authorize another repository or product',
+    )
+    expect(guidance).toContain('Explore never implements')
+  })
 })

@@ -11,7 +11,7 @@
 `packages/plugin-openspec/test/skill-provider.test.ts`,
 `packages/plugin-openspec/test/rulebook.test.ts`
 
-- [ ] 1.1 Add the feasibility, prototype and review rules to the delivered guidance. Test first:
+- [x] 1.1 Add the feasibility, prototype and review rules to the delivered guidance. Test first:
   extend `packages/plugin-openspec/test/explore-guidance.test.ts` and
   `packages/plugin-openspec/test/skill-provider.test.ts` with assertions for the feasibility gate
   before options, verified prototype mechanism, unapproved external changes, independent reviewer
@@ -23,7 +23,7 @@
   `packages/plugin-openspec/assets/guidance/explore-context.md` and
   `packages/plugin-openspec/assets/guidance/delivery-guidance.md` with concise wording that keeps
   the delivery guidance at most 10,240 UTF-8 bytes; rerun the two suites until PASS.
-- [ ] 1.2 Reflect the feasibility rules in the rulebook. Test first: extend
+- [x] 1.2 Reflect the feasibility rules in the rulebook. Test first: extend
   `packages/plugin-openspec/test/rulebook.test.ts` to expect the feasibility note on Explore and
   proposal/apply descriptions; run `pnpm exec vitest run
   packages/plugin-openspec/test/rulebook.test.ts` and expect RED. Then update
@@ -39,7 +39,7 @@
 **Owns:** `packages/setup/**`, `packages/plugin-openspec/lib/**`,
 `openspec/changes/require-design-feasibility/**`
 
-- [ ] 2.1 Regenerate compiled and setup-vendored outputs with `node scripts/build.ts` and
+- [x] 2.1 Regenerate compiled and setup-vendored outputs with `node scripts/build.ts` and
   `node scripts/generate.ts`; verify `node scripts/generate.ts --check`, `pnpm validate:repo` and
   `pnpm exec biome check` on touched source, test and Markdown files pass.
 - [ ] 2.2 Conformance — map every delta requirement and scenario, proposal goal and design
