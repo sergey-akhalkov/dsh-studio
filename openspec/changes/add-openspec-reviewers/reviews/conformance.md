@@ -1,0 +1,61 @@
+# Conformance
+
+Change `add-openspec-reviewers` at implementation commit `23ba6fcaf`.
+
+## Delta requirements and scenarios
+
+| Requirement / scenario | Status | Evidence |
+| --- | --- | --- |
+| Reviewer preferences and defaults — existing profile has no reviewer config | met | `packages/plugin-openspec/test/reviewers.test.ts` (`defaults every review kind to Codex`, `keeps existing runtime config fields`); `Config` defaults in `src/host/config.ts`. |
+| Reviewer preferences and defaults — each review kind has its own preference | met | `reviewers.test.ts` (`keeps each review kind preference`); `src/host/reviewers.ts` `normalizeReviewerPreferences`; `skill-provider.test.ts` custom integration preference. |
+| Reviewer preferences and defaults — unknown reviewer ID rejected | met | `reviewers.test.ts` (`keeps each review kind preference and rejects an unknown ID`); schemastery schema rejects it. |
+| Reviewer preferences and defaults — fresh setup receives explicit Codex defaults | met | `packages/setup/defaults.yml` `dsh-studio-openspec` row; `scripts/test/openspec.test.ts` defaults guard passes 12/12. |
+| Reviewer tool mapping and availability — current profile without Claude | met | `reviewers.test.ts` `resolves only Host-effective reviewers from registered tool names`; `panel.test.ts` `shows reviewer controls with only available tools` expects options `codex`, `subagent` and no Claude; docs state no automatic provider install. |
+| Reviewer tool mapping and availability — registered reviewer is not logged in | met | Availability is based only on registered tool names in `src/host/reviewers.ts` and `rulebookReviewerView`; `rulebook.test.ts` route tests use a registry-only predicate and no auth probe; `skill-provider.test.ts` covers technical-failure fallback wording. |
+| Reviewer tool mapping and availability — tools service unavailable | met | `rulebook.test.ts` tests `ctx.get('tools')` absent, throwing `get()` and throwing `getAll()`; each returns `reviewers.status: 'unavailable'` with workflows/runtime intact. |
+| Effective reviewer resolution and fallback order — default Codex available | met | `reviewers.test.ts` (`resolves only Host-effective reviewers...`); `rulebook.test.ts` ready route; `skill-provider.test.ts` generated routing uses `subagent_codex`. |
+| Effective reviewer resolution and fallback order — external fallback precedes Subagent | met | `reviewers.test.ts` Claude-only and Subagent-only cases; `reviewers.test.ts` `puts the preferred reviewer first...`; `skill-provider.test.ts` default fallback order. |
+| Effective reviewer resolution and fallback order — saved preference survives outage | met | `reviewers.test.ts` saved Claude unavailable resolves Codex while saved value stays Claude; `panel.test.ts` `keeps a saved unavailable preference visible...`; no code writes fallback back to config. |
+| Effective reviewer resolution and fallback order — no reviewer registered in Host | met | `reviewers.test.ts` `reports no Host-effective reviewer when nothing is registered`; `reviewerRouteLabel` renders `No registered reviewer`; guidance test covers no-callable-tool no-PASS rule. |
+| Effective reviewer resolution and fallback order — Host-effective tool hidden in session | met | Guidance explicitly separates Host registration from session callability (`reviewers.test.ts` generated block test; `skill-provider.test.ts` loaded content test); docs state the Host view is not per-session proof. |
+| Effective reviewer resolution and fallback order — findings do not change reviewer | met | `reviewers.test.ts` generated block requires the same reviewer after findings; `skill-provider.test.ts` loaded content test checks the phrase; docs repeat the rule. |
+| Reviewer secret redaction — non-Codex reviewer receives a request | met | `delivery-guidance.md` author/reviewer independence bullet and generated routing block; `skill-provider.test.ts` asserts both static and generated text require redaction for Claude and Subagent. |
+| Reviewer secret redaction — fallback or repeated round carries changed inputs | met | `reviewers.test.ts` generated block asserts `fallback and a repeated round`; `skill-provider.test.ts` loaded content includes that clause; docs describe reapplying redaction to changed inputs/prior findings. |
+| Generated reviewer routing — default routing names concrete tools | met | `skill-provider.test.ts` loads propose/update/apply with the default config and checks all three kind lines, tool names and fallback order. |
+| Generated reviewer routing — custom preference changes first tool | met | `reviewers.test.ts` `changes the first tool...`; `skill-provider.test.ts` `uses a changed reviewer preference on the next load` checks integration starts with Claude while spec stays Codex. |
+| Generated reviewer routing — fallback disclosed, not silently attributed | met | `reviewers.test.ts` and `skill-provider.test.ts` assert preferred/actual/reason wording; docs repeat the record requirement. |
+| Generated reviewer routing — no tool callable in session | met | `reviewers.test.ts` generated block and `skill-provider.test.ts` loaded content require reporting incomplete review, no self-review, no PASS. |
+| Generated reviewer routing — routing block stays bounded | met | `reviewers.test.ts` and `skill-provider.test.ts` iterate all 27 preference combinations and assert `<= 2,048` UTF-8 bytes; `skill-provider.test.ts` existing static-asset budget checks `<= 10,240` bytes. |
+| Generated reviewer routing — guidance applies only to task skills | met | `skill-provider.test.ts` loads all six skills: only propose/update/apply contain delivery guidance and routing; Explore/archive do not; catalog descriptions stay from upstream mock; `rulebook.test.ts` workflow notes unchanged shape. |
+| Generated reviewer routing — later load sees preference change | met | `skill-provider.test.ts` mutable preference getter: first and second loads differ while the first returned body is unchanged. |
+| Editable reviewer settings — controls show available choices | met | `panel.test.ts` `shows reviewer controls with only available tools and default Codex values` checks three selects, values Codex, options only Codex/Subagent, Save disabled initially. |
+| Editable reviewer settings — saved unavailable preference stays visible | met | `panel.test.ts` saved Claude test checks disabled saved option and separate Host-effective fallback; missing-form test checks saved Claude text without pretending Codex is saved. |
+| Editable reviewer settings — save writes only reviewer changes | met | `panel.test.ts` Save test expects exactly `[{op: 'set', path: ['reviewers','lane'], value: 'subagent'}]` with revision 7; `reviewer-settings.ts` builds only changed reviewer keys. |
+| Editable reviewer settings — stale write is rejected | met | `panel.test.ts` rejected-save test keeps the draft and Discard restores saved values; new-revision test sends old revision 3 after revision 4 arrives and Discard loads revision 4 values. |
+| Editable reviewer settings — profile or form not writable | met | `panel.test.ts` read-only profile test disables selects/Save and shows read-only reason; missing-form test shows read-only-form reason, Host route facts and no selects. |
+| Reviewer settings preserve read-only rulebook — availability fails | met | `rulebook.test.ts` registry failure tests keep workflows/runtime; `panel.test.ts` unavailable-reviewer section shows error with retry and RulebookSettings passes rulebook to `RulebookView`; existing rulebook render test covers the read-only rulebook. |
+| Reviewer settings preserve read-only rulebook — no side effects | met | `rulebook.test.ts` asserts no runtime acquire/refresh calls; rulebook route only reads typed registry and runtime status; client reads only `fetch(RULES_PATH)` and writes only through explicit Save (`panel.test.ts` Save disabled until change). |
+| Reviewer settings preserve read-only rulebook — no live session | met | `rulebook.test.ts` route tests call `GET /rules` without a session id or workspace and receive 200; the route has no session dependency. |
+
+## Proposal goals, non-goals and design decisions
+
+| Item | Status | Evidence |
+| --- | --- | --- |
+| Preferred reviewer per review kind with deterministic fallback | met | `src/host/reviewers.ts`; `reviewers.test.ts`; generated guidance in `skills.ts`; docs. |
+| Delivered guidance names concrete tools and preserves independence/redaction/no-PASS | met | `delivery-guidance.md`, `formatReviewerRouting`, `skill-provider.test.ts` loaded-content assertions. |
+| Editable settings on the existing OpenSpec row page; read-only rulebook preserved | met | `src/client/index.tsx` `ReviewerSettingsSection`; `panel.test.ts`; `rulebook.ts` additive reviewer view; docs. |
+| Existing configs remain valid with Codex defaults | met | `Config({})` and missing-field tests; `normalizeReviewerPreferences` defaults; setup defaults guard. |
+| Setup defaults, manifest files and generated surfaces | met | `packages/setup/defaults.yml`; `scripts/test/openspec.test.ts`; package `files` manifest test in `reviewers.test.ts`; generated outputs are produced and checked in tasks 3.2/3.3. |
+| D1 reviewer IDs map to tools, not LLM model IDs | met | `REVIEWER_TOOLS` and docs table; `Config` enum; no provider model selection added. |
+| D2 Host-effective is registration-only and not per-session callability | met | `resolveReviewerRouting` predicate only takes registered tool names; rulebook tests; guidance and docs state the distinction. |
+| D3 fallback is a guidance contract; no scheduler or enforcement service | met | No new service or engine added; guidance text and tests define fallback/disclosure; docs state prompt-level limit. |
+| D4 generated block placement, load-time generation and 2,048-byte bound | met | `OpenSpecSkills.get` ordering tests; mutable-load test; 27-combination bound tests; static asset 10,240-byte test. |
+| D5 existing settings page uses Host config form; `/rules` additive view; unavailable state | met | `ReviewerSettingsSection` uses `form.state`/`form.mutate`; panel mutation/conflict/read-only tests; rulebook route tests; `rulebook.ts` additive `reviewers` field. |
+| D6 Codex defaults in plugin and setup; new modules publishable; generated copy check | met | Plugin schema defaults; setup defaults + guard; manifest assertion for `lib/config.*` and `lib/reviewers.*`; `pnpm build`/`pnpm gen` and verification are the next serial task before the full gate. |
+| Non-goal: hard read-only enforcement | met | No permission-mode or provider code changed; guidance/docs explicitly describe prompt-level limit. |
+| Non-goal: pin Subagent to a specific DeepSeek model | met | No model route added; docs explicitly say Subagent is not a fixed DeepSeek model. |
+| Non-goal: live rewrite of loaded skill or always-on prompt section | met | `OpenSpecSkills.get` builds on load; no prompt section added in `skills.ts`; next-load test and docs. |
+| Non-goal: automatic provider installation or new review engine | met | No Codex/Claude dependency or install logic added; no new Host service; config only chooses existing reviewer tools. |
+
+No gaps found in the delta scenarios, proposal goals or design decisions. Implementation and lane
+checks are complete; serial build/gate evidence follows in task 3.2 and 3.3.
