@@ -23,6 +23,7 @@ import { createRefreshGate, decisionRequestId, isComposerReadOnly } from './inte
 import type { Translate } from './locale.js'
 import { resultMatchesTarget, targetFromSession } from './selection.js'
 import {
+  canApplyOlderPage,
   clearRemoteReturn,
   clearSessionOffline,
   createLatestRequestGuard,
@@ -31,6 +32,7 @@ import {
   isSessionOffline,
   markSessionOffline,
   mergeHistory,
+  nextHistoryState,
   popRemoteReturn,
   preferredOwnerCredential,
   prependHistory,
@@ -310,6 +312,8 @@ function SessionView(props: {
   const draftRef = useRef(draft)
   const offlineRef = useRef(isSessionOffline(key))
   const requestGuardRef = useRef(createLatestRequestGuard())
+  const olderGuardRef = useRef(createLatestRequestGuard())
+  const mountedRef = useRef(true)
   const refreshGateRef = useRef(createRefreshGate())
   const threadRef = useRef<HTMLDivElement | null>(null)
   const panelRef = useRef<HTMLDivElement | null>(null)
@@ -323,8 +327,13 @@ function SessionView(props: {
 
   const applyResult = useCallback(
     (next: SessionOpenResult, append: boolean): void => {
-      setResult(next)
-      if (!append) setHasOlder(next.hasOlder === true)
+      const historyState = nextHistoryState(resultRef.current, next, append)
+      setResult(historyState.result)
+      setHasOlder(historyState.hasOlder)
+      if (next.reset) {
+        olderGuardRef.current.invalidate()
+        setLoadingOlder(false)
+      }
       setHistory((previous) => {
         return mergeHistory(previous, next, append)
       })
@@ -334,9 +343,9 @@ function SessionView(props: {
       setInitialized(true)
       setError(null)
       const mergedHistory = mergeHistory(historyRef.current, next, append)
-      resultRef.current = next
+      resultRef.current = historyState.result
       historyRef.current = mergedHistory
-      sessionCache.set(key, { result: next, history: mergedHistory })
+      sessionCache.set(key, { result: historyState.result, history: mergedHistory })
     },
     [key],
   )
@@ -379,6 +388,7 @@ function SessionView(props: {
   )
 
   useEffect(() => {
+    mountedRef.current = true
     draftRef.current = drafts.get(key) ?? ''
     setDraft(draftRef.current)
     void refresh()
@@ -386,7 +396,9 @@ function SessionView(props: {
       if (!offlineRef.current) void refresh()
     }, 2600)
     return () => {
+      mountedRef.current = false
       requestGuardRef.current.invalidate()
+      olderGuardRef.current.invalidate()
       clearInterval(timer)
     }
   }, [key, refresh])
@@ -437,11 +449,23 @@ function SessionView(props: {
     const firstSeq = historyRef.current[0]?.seq
     if (firstSeq === undefined) return
     setLoadingOlder(true)
+    const request = olderGuardRef.current.begin()
+    const baselineFirstSeq = firstSeq
     const thread = threadRef.current
     const previousHeight = thread?.scrollHeight ?? 0
     const previousTop = thread?.scrollTop ?? 0
     try {
       const page = await fetchSession(target.nodeId, target.sessionId, undefined, target, firstSeq)
+      if (
+        !canApplyOlderPage(
+          mountedRef.current,
+          olderGuardRef.current.isCurrent(request),
+          baselineFirstSeq,
+          historyRef.current[0]?.seq,
+        )
+      ) {
+        return
+      }
       if (!resultMatchesTarget(target, page)) {
         throw new ApiError(
           'address-mismatch',
@@ -474,9 +498,11 @@ function SessionView(props: {
         })
       }
     } catch (cause) {
-      setNotice(`${target.nodeId}: ${cause instanceof Error ? cause.message : t('read failed')}`)
+      if (mountedRef.current && olderGuardRef.current.isCurrent(request)) {
+        setNotice(`${target.nodeId}: ${cause instanceof Error ? cause.message : t('read failed')}`)
+      }
     } finally {
-      setLoadingOlder(false)
+      if (mountedRef.current) setLoadingOlder(false)
     }
   }
 

@@ -185,6 +185,27 @@ export function prependHistory(
   return older.length === 0 ? previous : [...older, ...previous]
 }
 
+export function nextHistoryState(
+  previous: SessionOpenResult | null,
+  next: SessionOpenResult,
+  append: boolean,
+): { readonly result: SessionOpenResult; readonly hasOlder: boolean } {
+  const freshBaseline = !append || next.reset
+  const hasOlder = freshBaseline ? next.hasOlder === true : previous?.hasOlder === true
+  if (hasOlder) return { result: { ...next, hasOlder: true }, hasOlder: true }
+  const { hasOlder: _hasOlder, ...rest } = next
+  return { result: rest, hasOlder: false }
+}
+
+export function canApplyOlderPage(
+  mounted: boolean,
+  requestIsCurrent: boolean,
+  baselineFirstSeq: number,
+  currentFirstSeq: number | undefined,
+): boolean {
+  return mounted && requestIsCurrent && currentFirstSeq === baselineFirstSeq
+}
+
 export interface SessionCacheEntry {
   readonly result: Awaited<ReturnType<typeof import('./api.js').fetchSession>>
   readonly history: readonly import('./types.js').HistoryEvent[]

@@ -417,6 +417,7 @@ export class RemoteSessionReadModel {
                 reset = true;
                 history = view.events.slice(-limit);
                 truncated = view.events.length > limit;
+                hasOlder = truncated;
             }
             else {
                 truncated = history.length > limit;

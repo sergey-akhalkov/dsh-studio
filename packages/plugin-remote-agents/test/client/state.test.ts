@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  canApplyOlderPage,
   clearRemoteReturn,
   clearSessionOffline,
   createHostRuntime,
@@ -8,6 +9,7 @@ import {
   isSessionOffline,
   markSessionOffline,
   mergeHistory,
+  nextHistoryState,
   popRemoteReturn,
   prependHistory,
   promptCommandId,
@@ -280,5 +282,52 @@ describe('remote session history and stale responses', () => {
     )
     expect(older.map((event) => event.seq)).toEqual([2, 3, 4, 5])
     expect(prependHistory(older, [{ seq: 4, type: 'user/message', data: 'd' }])).toBe(older)
+  })
+
+  it('preserves older-history availability across deltas and remounts, and refreshes it on reset', () => {
+    const initial = nextHistoryState(
+      null,
+      { ...OPEN_RESULT_BASE, hasOlder: true, history: [{ seq: 201, type: 'user/message' }] },
+      false,
+    )
+    expect(initial.hasOlder).toBe(true)
+    const delta = nextHistoryState(
+      initial.result,
+      { ...OPEN_RESULT_BASE, history: [{ seq: 202, type: 'assistant/message' }] },
+      true,
+    )
+    expect(delta.hasOlder).toBe(true)
+    expect(delta.result.hasOlder).toBe(true)
+    const remounted = nextHistoryState(
+      delta.result,
+      { ...OPEN_RESULT_BASE, history: [{ seq: 203, type: 'assistant/message' }] },
+      true,
+    )
+    expect(remounted.result.hasOlder).toBe(true)
+    const resetWithOlder = nextHistoryState(
+      delta.result,
+      {
+        ...OPEN_RESULT_BASE,
+        reset: true,
+        hasOlder: true,
+        history: [{ seq: 10, type: 'user/message' }],
+      },
+      true,
+    )
+    expect(resetWithOlder.hasOlder).toBe(true)
+    const resetWithout = nextHistoryState(
+      resetWithOlder.result,
+      { ...OPEN_RESULT_BASE, reset: true, history: [{ seq: 1, type: 'user/message' }] },
+      true,
+    )
+    expect(resetWithout.hasOlder).toBe(false)
+    expect(resetWithout.result.hasOlder).toBeUndefined()
+  })
+
+  it('rejects an older-page response after unmount, invalidation or a changed baseline', () => {
+    expect(canApplyOlderPage(true, true, 10, 10)).toBe(true)
+    expect(canApplyOlderPage(false, true, 10, 10)).toBe(false)
+    expect(canApplyOlderPage(true, false, 10, 10)).toBe(false)
+    expect(canApplyOlderPage(true, true, 10, 9)).toBe(false)
   })
 })

@@ -646,6 +646,16 @@ window.__ModuleLoader__.load({
       const older = page.filter((event) => event.seq < firstSeq);
       return older.length === 0 ? previous : [...older, ...previous];
     }
+    function nextHistoryState(previous, next, append) {
+      const freshBaseline = !append || next.reset;
+      const hasOlder = freshBaseline ? next.hasOlder === true : previous?.hasOlder === true;
+      if (hasOlder) return { result: { ...next, hasOlder: true }, hasOlder: true };
+      const { hasOlder: _hasOlder, ...rest } = next;
+      return { result: rest, hasOlder: false };
+    }
+    function canApplyOlderPage(mounted, requestIsCurrent, baselineFirstSeq, currentFirstSeq) {
+      return mounted && requestIsCurrent && currentFirstSeq === baselineFirstSeq;
+    }
     var sessionCache = /* @__PURE__ */ new Map();
     function createHostRuntime() {
       const state = new Store({ loaded: false, configured: false });
@@ -923,6 +933,8 @@ window.__ModuleLoader__.load({
       const draftRef = (0, import_react.useRef)(draft);
       const offlineRef = (0, import_react.useRef)(isSessionOffline(key));
       const requestGuardRef = (0, import_react.useRef)(createLatestRequestGuard());
+      const olderGuardRef = (0, import_react.useRef)(createLatestRequestGuard());
+      const mountedRef = (0, import_react.useRef)(true);
       const refreshGateRef = (0, import_react.useRef)(createRefreshGate());
       const threadRef = (0, import_react.useRef)(null);
       const panelRef = (0, import_react.useRef)(null);
@@ -935,8 +947,13 @@ window.__ModuleLoader__.load({
       draftRef.current = draft;
       const applyResult = (0, import_react.useCallback)(
         (next, append) => {
-          setResult(next);
-          if (!append) setHasOlder(next.hasOlder === true);
+          const historyState = nextHistoryState(resultRef.current, next, append);
+          setResult(historyState.result);
+          setHasOlder(historyState.hasOlder);
+          if (next.reset) {
+            olderGuardRef.current.invalidate();
+            setLoadingOlder(false);
+          }
           setHistory((previous) => {
             return mergeHistory(previous, next, append);
           });
@@ -946,9 +963,9 @@ window.__ModuleLoader__.load({
           setInitialized(true);
           setError(null);
           const mergedHistory = mergeHistory(historyRef.current, next, append);
-          resultRef.current = next;
+          resultRef.current = historyState.result;
           historyRef.current = mergedHistory;
-          sessionCache.set(key, { result: next, history: mergedHistory });
+          sessionCache.set(key, { result: historyState.result, history: mergedHistory });
         },
         [key]
       );
@@ -989,6 +1006,7 @@ window.__ModuleLoader__.load({
         [applyResult, target.nodeId, target.sessionId]
       );
       (0, import_react.useEffect)(() => {
+        mountedRef.current = true;
         draftRef.current = drafts.get(key) ?? "";
         setDraft(draftRef.current);
         void refresh();
@@ -996,7 +1014,9 @@ window.__ModuleLoader__.load({
           if (!offlineRef.current) void refresh();
         }, 2600);
         return () => {
+          mountedRef.current = false;
           requestGuardRef.current.invalidate();
+          olderGuardRef.current.invalidate();
           clearInterval(timer);
         };
       }, [key, refresh]);
@@ -1043,11 +1063,21 @@ window.__ModuleLoader__.load({
         const firstSeq = historyRef.current[0]?.seq;
         if (firstSeq === void 0) return;
         setLoadingOlder(true);
+        const request = olderGuardRef.current.begin();
+        const baselineFirstSeq = firstSeq;
         const thread = threadRef.current;
         const previousHeight = thread?.scrollHeight ?? 0;
         const previousTop = thread?.scrollTop ?? 0;
         try {
           const page = await fetchSession(target.nodeId, target.sessionId, void 0, target, firstSeq);
+          if (!canApplyOlderPage(
+            mountedRef.current,
+            olderGuardRef.current.isCurrent(request),
+            baselineFirstSeq,
+            historyRef.current[0]?.seq
+          )) {
+            return;
+          }
           if (!resultMatchesTarget(target, page)) {
             throw new ApiError(
               "address-mismatch",
@@ -1078,9 +1108,11 @@ window.__ModuleLoader__.load({
             });
           }
         } catch (cause) {
-          setNotice(`${target.nodeId}: ${cause instanceof Error ? cause.message : t("read failed")}`);
+          if (mountedRef.current && olderGuardRef.current.isCurrent(request)) {
+            setNotice(`${target.nodeId}: ${cause instanceof Error ? cause.message : t("read failed")}`);
+          }
         } finally {
-          setLoadingOlder(false);
+          if (mountedRef.current) setLoadingOlder(false);
         }
       };
       (0, import_react.useEffect)(() => {
