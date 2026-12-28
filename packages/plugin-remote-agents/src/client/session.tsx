@@ -18,6 +18,7 @@ import {
   waitForOwnerRequest,
 } from './api.js'
 import { captureFocusRestorer } from './focus.js'
+import { decisionRequestId, isComposerReadOnly } from './interaction.js'
 import type { Translate } from './locale.js'
 import { targetFromSession } from './selection.js'
 import {
@@ -144,15 +145,6 @@ function questionTitle(question: Record<string, unknown>, t: Translate): string 
     : typeof question.header === 'string'
       ? question.header
       : t('Question')
-}
-
-function decisionValueKey(value: unknown): string {
-  if (typeof value === 'string') return value
-  try {
-    return JSON.stringify(value)
-  } catch {
-    return String(value)
-  }
 }
 
 function QuestionCard(props: {
@@ -403,7 +395,7 @@ function SessionView(props: {
   const localNodeId = hostState.localNodeId
   const session = result?.session ?? null
   const capability = result?.capabilities
-  const readOnly = offline || capability?.prompt !== true
+  const readOnly = isComposerReadOnly(offline, capability?.prompt)
   const title = result?.title ?? target.title ?? target.sessionId
   const role =
     session?.role ?? target.role ?? (relations.kind === 'none' ? undefined : relations.kind)
@@ -499,7 +491,7 @@ function SessionView(props: {
     setNotice(null)
     setVerificationError(null)
     try {
-      const requestId = `decision:${interaction.id}:${decisionValueKey(value)}`
+      const requestId = decisionRequestId(interaction.id, value)
       if (localNodeId !== undefined && target.nodeId === localNodeId) {
         await decideInteraction('local', interaction.id, value, undefined, requestId)
         await refresh()

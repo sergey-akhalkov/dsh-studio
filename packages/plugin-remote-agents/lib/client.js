@@ -443,6 +443,22 @@ window.__ModuleLoader__.load({
       };
     }
 
+    // packages/plugin-remote-agents/src/client/interaction.ts
+    function decisionValueKey(value) {
+      if (typeof value === "string") return value;
+      try {
+        return JSON.stringify(value);
+      } catch {
+        return String(value);
+      }
+    }
+    function decisionRequestId(interactionId, value) {
+      return `decision:${interactionId}:${decisionValueKey(value)}`;
+    }
+    function isComposerReadOnly(offline, canPrompt) {
+      return offline || canPrompt !== true;
+    }
+
     // packages/plugin-remote-agents/src/client/state.ts
     var Store = class {
       value;
@@ -696,14 +712,6 @@ window.__ModuleLoader__.load({
     function questionTitle(question, t) {
       return typeof question.question === "string" ? question.question : typeof question.header === "string" ? question.header : t("Question");
     }
-    function decisionValueKey(value) {
-      if (typeof value === "string") return value;
-      try {
-        return JSON.stringify(value);
-      } catch {
-        return String(value);
-      }
-    }
     function QuestionCard(props) {
       const questions = parseQuestions(props.interaction);
       const [selected, setSelected] = (0, import_react.useState)({});
@@ -896,7 +904,7 @@ window.__ModuleLoader__.load({
       const localNodeId = hostState.localNodeId;
       const session = result?.session ?? null;
       const capability = result?.capabilities;
-      const readOnly = offline || capability?.prompt !== true;
+      const readOnly = isComposerReadOnly(offline, capability?.prompt);
       const title = result?.title ?? target.title ?? target.sessionId;
       const role = session?.role ?? target.role ?? (relations.kind === "none" ? void 0 : relations.kind);
       const pending = (result?.pendingInteractions ?? []).filter((item) => item.status === "pending");
@@ -979,7 +987,7 @@ window.__ModuleLoader__.load({
         setNotice(null);
         setVerificationError(null);
         try {
-          const requestId = `decision:${interaction.id}:${decisionValueKey(value)}`;
+          const requestId = decisionRequestId(interaction.id, value);
           if (localNodeId !== void 0 && target.nodeId === localNodeId) {
             await decideInteraction("local", interaction.id, value, void 0, requestId);
             await refresh();
