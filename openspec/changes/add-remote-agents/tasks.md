@@ -64,5 +64,16 @@ All remaining tasks are plugin-side and require no DSH source change, rebuild or
 
 ## Workflow follow-up
 
+## Owner-requested follow-up after rc80 — console-free LAN onboarding (not yet implemented)
+
+- [ ] U.1 Add testable acceptance criteria to proposal/design/delta specs: from installed DSH Settings alone, a trusted PC creates a cluster; a fresh LAN PC discovers it and requests to join without pasted JSON, node/invitation ids, scripts, manual IPs, PSK or config edits; the trusted PC lists the pending request with the matching code shown on both PCs; cluster parameters reach the joiner only through the authenticated human-confirmed pairing channel; discovery alone never enrolls or grants trust; owner verification remains intact.
+- [ ] U.2 Provide an unconfigured, plugin-owned discovery/join listener with an explicit opt-in "join a discovered cluster" state so a fresh PC can see and request to join a trusted LAN cluster while disclosing no PSK, private material or owner data in broadcasts, status, logs or diagnostics.
+- [ ] U.3 Extend the Host admin API and cluster pairing primitives so a trusted configured PC publishes a join target, approves a request with matching-code confirmation on both PCs, and atomically provisions the joiner with the same clusterId, network PSK/peer endpoints, roster and replicated owner trust; denial, expiry, mismatch and retry after lost responses are explicit and idempotent and create no trust on failure.
+- [ ] U.4 Replace the primary Settings flow with Create cluster / discovered-PC Request to join / pending-request approve-deny / waiting-success-error states using localized accessible controls and focus restoration; keep manual invitation import only as a clearly secondary fallback if still justified.
+- [ ] U.5 Add real-loopback tests for trusted-plus-fresh nodes (discovery lists target only; request creates no trust; denial/expiry/mismatch grants nothing; code-confirmed approval joins and replicates trust/roles; retry after lost response does not duplicate enrollment) and Client tests proving the primary flow needs no pasted invitation/node id/endpoint/PSK and covers waiting/success/deny/expiry/retry.
+- [ ] U.6 Verify installed/mounted Web evidence with two local hosts and virtual authenticator as automated evidence only; run affected typecheck/lint/build/generated-file checks and a fresh independent review; do not label virtual/loopback evidence as real two-PC or real-owner acceptance.
+
+## Workflow follow-up
+
 - After the human merges the PR and the release checks pass, sync the delta specs into the main specs and archive the change.
 - A release is a separate owner request; merging this change does not bump the version or publish it.
