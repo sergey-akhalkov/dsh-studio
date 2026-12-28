@@ -23,7 +23,9 @@ import {
   createRefreshGate,
   decisionRequestId,
   isComposerReadOnly,
+  openLocalSession,
   shouldClearDraftAfterSend,
+  stopControlVisible,
 } from './interaction.js'
 import type { Translate } from './locale.js'
 import { resultMatchesTarget, targetFromSession } from './selection.js'
@@ -301,7 +303,10 @@ function SessionView(props: {
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
-  const [draft, setDraft] = useState(drafts.get(key) ?? '')
+  const draft = useSyncExternalStore(
+    (listener) => drafts.subscribe(key, listener),
+    () => drafts.get(key) ?? '',
+  )
   const [relations, setRelations] = useState<{
     readonly kind: 'lead' | 'helper' | 'none'
     readonly rows: readonly CatalogSession[]
@@ -396,7 +401,6 @@ function SessionView(props: {
   useEffect(() => {
     mountedRef.current = true
     draftRef.current = drafts.get(key) ?? ''
-    setDraft(draftRef.current)
     void refresh()
     const timer = setInterval(() => {
       if (!offlineRef.current) void refresh()
@@ -532,7 +536,7 @@ function SessionView(props: {
       remoteSelection.set(null)
       clearRemoteReturn()
       services.layout?.selectPanel(null)
-      services.uiWorkspace?.openSession(row.sessionId)
+      openLocalSession(services, row.sessionId)
       return
     }
     pushRemoteReturn(target)
@@ -558,10 +562,7 @@ function SessionView(props: {
       if (outcome.outcome === 'accepted') {
         if (shouldClearDraftAfterSend(drafts.get(key), text)) {
           drafts.delete(key)
-          if (mountedRef.current) {
-            setDraft('')
-            draftRef.current = ''
-          }
+          draftRef.current = ''
         }
         await refresh()
       } else {
@@ -726,13 +727,13 @@ function SessionView(props: {
             <span>{target.nodeId}</span>
             {role === undefined ? null : <span className="ra-badge">{t(role)}</span>}
           </span>
-          {initialized && session?.running === true && offline === false ? (
-            <button
-              type="button"
-              className="ra-btn"
-              disabled={busy || capability?.stop !== true || !initialized}
-              onClick={() => void stop()}
-            >
+          {stopControlVisible({
+            initialized,
+            running: session?.running === true,
+            offline,
+            canStop: capability?.stop,
+          }) ? (
+            <button type="button" className="ra-btn" disabled={busy} onClick={() => void stop()}>
               {t('Stop')}
             </button>
           ) : null}
@@ -825,7 +826,6 @@ function SessionView(props: {
                 disabled={readOnly || busy}
                 onChange={(event) => {
                   const next = event.target.value
-                  setDraft(next)
                   draftRef.current = next
                   drafts.set(key, next)
                 }}

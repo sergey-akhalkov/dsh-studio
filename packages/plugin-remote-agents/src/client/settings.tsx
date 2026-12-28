@@ -8,6 +8,7 @@ import {
 } from './api.js'
 import { openOwnerPage } from './browser.js'
 import { captureFocusRestorer } from './focus.js'
+import { memberConfigurePayload } from './interaction.js'
 import type { Translate } from './locale.js'
 import { type NodeRole, roleChangeKinds, roleLabel, roleOfNode } from './roles.js'
 import {
@@ -131,6 +132,15 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
     await adminAction({ action: 'owner.add', registration, proof })
     setNotice(t('Owner device {id} added.', { id: registration.credentialId.slice(0, 8) }))
     setOwnerLabel('')
+  }
+
+  const configureAsMember = async (): Promise<void> => {
+    await adminAction(memberConfigurePayload(role))
+    setNotice(
+      t(
+        'This PC joined the cluster as an additional member. Owner trust comes from the replicated cluster.',
+      ),
+    )
   }
 
   const removeOwner = async (owner: OwnerDevice): Promise<void> => {
@@ -425,6 +435,16 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
         >
           {configured ? t('Enroll owner device') : t('Configure cluster with this owner device')}
         </button>
+        {configured ? null : (
+          <button
+            type="button"
+            className="ra-btn"
+            disabled={busy}
+            onClick={() => void run(configureAsMember)}
+          >
+            {t('Configure as an additional member')}
+          </button>
+        )}
       </div>
       {configured && signingCredential === undefined ? (
         <div className="ra-settings-notice error">

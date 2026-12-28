@@ -1,4 +1,5 @@
 import { fetchRelations } from './api.js'
+import { openLocalSession } from './interaction.js'
 import { type Translate, translateEn } from './locale.js'
 import { clearRemoteReturn, type HostRuntime, remoteAddressKey, remoteSelection } from './state.js'
 import { type LayoutService, REMOTE_PANEL_ID, type UiWorkspaceLike } from './types.js'
@@ -94,7 +95,7 @@ function buildSource(
               remoteSelection.set(null)
               clearRemoteReturn()
               services.layout?.selectPanel(null)
-              services.uiWorkspace?.openSession(row.sessionId)
+              openLocalSession(services, row.sessionId)
               return
             }
             clearRemoteReturn()

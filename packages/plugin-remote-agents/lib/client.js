@@ -209,6 +209,8 @@ window.__ModuleLoader__.load({
       "Role for {node}": "\u0420\u043E\u043B\u044C \u0434\u043B\u044F {node}",
       "Change role": "\u0418\u0437\u043C\u0435\u043D\u0438\u0442\u044C \u0440\u043E\u043B\u044C",
       "Configure cluster with this owner device": "\u041D\u0430\u0441\u0442\u0440\u043E\u0438\u0442\u044C \u043A\u043B\u0430\u0441\u0442\u0435\u0440 \u0441 \u044D\u0442\u0438\u043C \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u043E\u043C \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430",
+      "Configure as an additional member": "\u041D\u0430\u0441\u0442\u0440\u043E\u0438\u0442\u044C \u043A\u0430\u043A \u0434\u043E\u043F\u043E\u043B\u043D\u0438\u0442\u0435\u043B\u044C\u043D\u043E\u0433\u043E \u0443\u0447\u0430\u0441\u0442\u043D\u0438\u043A\u0430",
+      "This PC joined the cluster as an additional member. Owner trust comes from the replicated cluster.": "\u042D\u0442\u043E\u0442 \u041F\u041A \u043F\u0440\u0438\u0441\u043E\u0435\u0434\u0438\u043D\u0438\u043B\u0441\u044F \u043A \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0443 \u043A\u0430\u043A \u0434\u043E\u043F\u043E\u043B\u043D\u0438\u0442\u0435\u043B\u044C\u043D\u044B\u0439 \u0443\u0447\u0430\u0441\u0442\u043D\u0438\u043A. \u0414\u043E\u0432\u0435\u0440\u0438\u0435 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0435\u0432 \u043F\u043E\u043B\u0443\u0447\u0435\u043D\u043E \u0438\u0437 \u0440\u0435\u043F\u043B\u0438\u0446\u0438\u0440\u043E\u0432\u0430\u043D\u043D\u043E\u0433\u043E \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0430.",
       "Enroll owner device": "\u0417\u0430\u0440\u0435\u0433\u0438\u0441\u0442\u0440\u0438\u0440\u043E\u0432\u0430\u0442\u044C \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u043E \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430",
       "Owner trust is configured but no trusted owner device is available on this PC.": "\u0414\u043E\u0432\u0435\u0440\u0438\u0435 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0435\u0432 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043D\u043E, \u043D\u043E \u043D\u0430 \u044D\u0442\u043E\u043C \u041F\u041A \u043D\u0435\u0442 \u0434\u043E\u0432\u0435\u0440\u0435\u043D\u043D\u043E\u0433\u043E \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0430 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430.",
       Pairing: "\u0421\u043E\u043F\u0440\u044F\u0436\u0435\u043D\u0438\u0435",
@@ -495,39 +497,6 @@ window.__ModuleLoader__.load({
       };
     }
 
-    // packages/plugin-remote-agents/src/client/interaction.ts
-    function decisionValueKey(value) {
-      if (typeof value === "string") return value;
-      try {
-        return JSON.stringify(value);
-      } catch {
-        return String(value);
-      }
-    }
-    function decisionRequestId(interactionId, value) {
-      return `decision:${interactionId}:${decisionValueKey(value)}`;
-    }
-    function isComposerReadOnly(offline, canPrompt) {
-      return offline || canPrompt !== true;
-    }
-    function createRefreshGate() {
-      let inFlight = false;
-      return {
-        tryBegin(offline, force) {
-          if (offline && !force) return false;
-          if (inFlight) return false;
-          inFlight = true;
-          return true;
-        },
-        finish() {
-          inFlight = false;
-        }
-      };
-    }
-    function shouldClearDraftAfterSend(currentDraft, sentText) {
-      return currentDraft === sentText;
-    }
-
     // packages/plugin-remote-agents/src/client/state.ts
     var Store = class {
       value;
@@ -579,7 +548,38 @@ window.__ModuleLoader__.load({
     var remoteSelection = new Store(null);
     var localSelection = new Store(null);
     var remoteReturnStack = new Store([]);
-    var drafts = /* @__PURE__ */ new Map();
+    var DraftStore = class {
+      values = /* @__PURE__ */ new Map();
+      listeners = /* @__PURE__ */ new Map();
+      get(key) {
+        return this.values.get(key);
+      }
+      set(key, value) {
+        if (this.values.get(key) === value) return;
+        this.values.set(key, value);
+        this.notify(key);
+      }
+      delete(key) {
+        if (!this.values.delete(key)) return;
+        this.notify(key);
+      }
+      subscribe(key, listener) {
+        let listeners = this.listeners.get(key);
+        if (listeners === void 0) {
+          listeners = /* @__PURE__ */ new Set();
+          this.listeners.set(key, listeners);
+        }
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+          if (listeners.size === 0) this.listeners.delete(key);
+        };
+      }
+      notify(key) {
+        for (const listener of [...this.listeners.get(key) ?? []]) listener();
+      }
+    };
+    var drafts = new DraftStore();
     function remoteAddressKey(address) {
       return [
         address.clusterId ?? "",
@@ -751,6 +751,49 @@ window.__ModuleLoader__.load({
     }
     function sameRemoteTarget(left, right) {
       return left !== null && right !== null && left.nodeId === right.nodeId && left.sessionId === right.sessionId && left.clusterId === right.clusterId && left.profileId === right.profileId && left.instanceId === right.instanceId;
+    }
+
+    // packages/plugin-remote-agents/src/client/interaction.ts
+    function decisionValueKey(value) {
+      if (typeof value === "string") return value;
+      try {
+        return JSON.stringify(value);
+      } catch {
+        return String(value);
+      }
+    }
+    function decisionRequestId(interactionId, value) {
+      return `decision:${interactionId}:${decisionValueKey(value)}`;
+    }
+    function isComposerReadOnly(offline, canPrompt) {
+      return offline || canPrompt !== true;
+    }
+    function createRefreshGate() {
+      let inFlight = false;
+      return {
+        tryBegin(offline, force) {
+          if (offline && !force) return false;
+          if (inFlight) return false;
+          inFlight = true;
+          return true;
+        },
+        finish() {
+          inFlight = false;
+        }
+      };
+    }
+    function shouldClearDraftAfterSend(currentDraft, sentText) {
+      return currentDraft === sentText;
+    }
+    function stopControlVisible(input) {
+      return input.initialized && input.running && !input.offline && input.canStop === true;
+    }
+    function openLocalSession(services, sessionId) {
+      localSelection.set(sessionId);
+      services.uiWorkspace?.openSession(sessionId);
+    }
+    function memberConfigurePayload(role) {
+      return { action: "configure", role };
     }
 
     // packages/plugin-remote-agents/src/client/selection.ts
@@ -942,7 +985,10 @@ window.__ModuleLoader__.load({
       const [error, setError] = (0, import_react.useState)(null);
       const [notice, setNotice] = (0, import_react.useState)(null);
       const [busy, setBusy] = (0, import_react.useState)(false);
-      const [draft, setDraft] = (0, import_react.useState)(drafts.get(key) ?? "");
+      const draft = (0, import_react.useSyncExternalStore)(
+        (listener) => drafts.subscribe(key, listener),
+        () => drafts.get(key) ?? ""
+      );
       const [relations, setRelations] = (0, import_react.useState)({ kind: "none", rows: [] });
       const [verification, setVerification] = (0, import_react.useState)(null);
       const [verificationError, setVerificationError] = (0, import_react.useState)(null);
@@ -1026,7 +1072,6 @@ window.__ModuleLoader__.load({
       (0, import_react.useEffect)(() => {
         mountedRef.current = true;
         draftRef.current = drafts.get(key) ?? "";
-        setDraft(draftRef.current);
         void refresh();
         const timer = setInterval(() => {
           if (!offlineRef.current) void refresh();
@@ -1150,7 +1195,7 @@ window.__ModuleLoader__.load({
           remoteSelection.set(null);
           clearRemoteReturn();
           services.layout?.selectPanel(null);
-          services.uiWorkspace?.openSession(row.sessionId);
+          openLocalSession(services, row.sessionId);
           return;
         }
         pushRemoteReturn(target);
@@ -1175,10 +1220,7 @@ window.__ModuleLoader__.load({
           if (outcome.outcome === "accepted") {
             if (shouldClearDraftAfterSend(drafts.get(key), text)) {
               drafts.delete(key);
-              if (mountedRef.current) {
-                setDraft("");
-                draftRef.current = "";
-              }
+              draftRef.current = "";
             }
             await refresh();
           } else {
@@ -1323,16 +1365,12 @@ window.__ModuleLoader__.load({
                 /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: target.nodeId }),
                 role === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-badge", children: t(role) })
               ] }),
-              initialized && session?.running === true && offline === false ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-                "button",
-                {
-                  type: "button",
-                  className: "ra-btn",
-                  disabled: busy || capability?.stop !== true || !initialized,
-                  onClick: () => void stop(),
-                  children: t("Stop")
-                }
-              ) : null
+              stopControlVisible({
+                initialized,
+                running: session?.running === true,
+                offline,
+                canStop: capability?.stop
+              }) ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", className: "ra-btn", disabled: busy, onClick: () => void stop(), children: t("Stop") }) : null
             ] }),
             offline ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-banner", role: "status", children: [
               t(
@@ -1399,7 +1437,6 @@ window.__ModuleLoader__.load({
                       disabled: readOnly || busy,
                       onChange: (event) => {
                         const next = event.target.value;
-                        setDraft(next);
                         draftRef.current = next;
                         drafts.set(key, next);
                       },
@@ -1683,6 +1720,14 @@ window.__ModuleLoader__.load({
         setNotice(t("Owner device {id} added.", { id: registration.credentialId.slice(0, 8) }));
         setOwnerLabel("");
       };
+      const configureAsMember = async () => {
+        await adminAction(memberConfigurePayload(role));
+        setNotice(
+          t(
+            "This PC joined the cluster as an additional member. Owner trust comes from the replicated cluster."
+          )
+        );
+      };
       const removeOwner = async (owner) => {
         if (typeof window !== "undefined" && !window.confirm(
           t("Revoke owner device {label}?", {
@@ -1939,6 +1984,16 @@ window.__ModuleLoader__.load({
               disabled: busy || state.owner?.state !== "running",
               onClick: () => void run(enrollOwner),
               children: configured ? t("Enroll owner device") : t("Configure cluster with this owner device")
+            }
+          ),
+          configured ? null : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+            "button",
+            {
+              type: "button",
+              className: "ra-btn",
+              disabled: busy,
+              onClick: () => void run(configureAsMember),
+              children: t("Configure as an additional member")
             }
           )
         ] }),
@@ -2301,7 +2356,7 @@ window.__ModuleLoader__.load({
                   remoteSelection.set(null);
                   clearRemoteReturn();
                   services.layout?.selectPanel(null);
-                  services.uiWorkspace?.openSession(row.sessionId);
+                  openLocalSession(services, row.sessionId);
                   return;
                 }
                 clearRemoteReturn();
@@ -2816,9 +2871,8 @@ window.__ModuleLoader__.load({
         if (path === null || path === "") return;
         await create.call(services.workspaces, { path });
       };
-      const openLocalSession = (sessionId) => {
-        localSelection.set(sessionId);
-        services.uiWorkspace?.openSession(sessionId);
+      const openLocalSession2 = (sessionId) => {
+        openLocalSession(services, sessionId);
       };
       const beginRename = (next, trigger) => {
         renameTriggerRef.current = trigger ?? null;
@@ -3116,7 +3170,7 @@ window.__ModuleLoader__.load({
                   type: "button",
                   className: "ra-session-row local",
                   "data-ra-nav": true,
-                  onClick: () => openLocalSession(sessionId),
+                  onClick: () => openLocalSession2(sessionId),
                   children: sessionId
                 },
                 sessionId
@@ -3286,7 +3340,7 @@ window.__ModuleLoader__.load({
                                     "data-ra-nav": true,
                                     "data-ra-session-focus": row.sessionId,
                                     "aria-current": selectedLocal ? "true" : void 0,
-                                    onClick: () => openLocalSession(row.sessionId),
+                                    onClick: () => openLocalSession2(row.sessionId),
                                     onKeyDown: (event) => {
                                       if (event.key === "F2") {
                                         event.preventDefault();
@@ -3451,7 +3505,7 @@ window.__ModuleLoader__.load({
                   onClick: () => {
                     const sessionId = menu.id;
                     dismissMenu(true);
-                    openLocalSession(sessionId);
+                    openLocalSession2(sessionId);
                   },
                   children: t("Open")
                 }

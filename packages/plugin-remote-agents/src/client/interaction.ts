@@ -1,3 +1,6 @@
+import { localSelection } from './state.js'
+import type { UiWorkspaceLike } from './types.js'
+
 export function decisionValueKey(value: unknown): string {
   if (typeof value === 'string') return value
   try {
@@ -40,4 +43,25 @@ export function shouldClearDraftAfterSend(
   sentText: string,
 ): boolean {
   return currentDraft === sentText
+}
+
+export function stopControlVisible(input: {
+  readonly initialized: boolean
+  readonly running: boolean
+  readonly offline: boolean
+  readonly canStop: boolean | undefined
+}): boolean {
+  return input.initialized && input.running && !input.offline && input.canStop === true
+}
+
+export function openLocalSession(
+  services: { readonly uiWorkspace?: Pick<UiWorkspaceLike, 'openSession'> },
+  sessionId: string,
+): void {
+  localSelection.set(sessionId)
+  services.uiWorkspace?.openSession(sessionId)
+}
+
+export function memberConfigurePayload(role: string): Record<string, unknown> {
+  return { action: 'configure', role }
 }

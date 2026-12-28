@@ -4,9 +4,12 @@ import {
   decisionRequestId,
   decisionValueKey,
   isComposerReadOnly,
+  memberConfigurePayload,
+  openLocalSession,
   shouldClearDraftAfterSend,
+  stopControlVisible,
 } from '../../src/client/interaction.js'
-import { draftKey, drafts } from '../../src/client/state.js'
+import { draftKey, drafts, localSelection } from '../../src/client/state.js'
 
 describe('remote interaction state', () => {
   it('derives a stable decision request id for retrying the same interaction and answer', () => {
@@ -52,5 +55,49 @@ describe('remote interaction state', () => {
     expect(shouldClearDraftAfterSend('hello', 'hello')).toBe(true)
     expect(shouldClearDraftAfterSend('newer draft', 'hello')).toBe(false)
     expect(shouldClearDraftAfterSend(undefined, 'hello')).toBe(false)
+  })
+
+  it('notifies a remounted address view when the shared draft is cleared after acceptance', () => {
+    const key = draftKey('node-a', 'session-1')
+    drafts.set(key, 'first message')
+    // The first view starts a send; the second view mounts for the same address while it is pending.
+    const secondView = { value: drafts.get(key) ?? '' }
+    const unsubscribe = drafts.subscribe(key, () => {
+      secondView.value = drafts.get(key) ?? ''
+    })
+    // Acceptance for the old send clears the shared draft; a newer draft is never overwritten.
+    expect(shouldClearDraftAfterSend(drafts.get(key), 'first message')).toBe(true)
+    drafts.delete(key)
+    expect(secondView.value).toBe('')
+    drafts.set(key, 'newer draft')
+    expect(shouldClearDraftAfterSend(drafts.get(key), 'first message')).toBe(false)
+    expect(secondView.value).toBe('newer draft')
+    unsubscribe()
+    drafts.delete(key)
+  })
+
+  it('shows Stop only for a running, initialized, online session with stop capability', () => {
+    const base = { initialized: true, running: true, offline: false, canStop: true }
+    expect(stopControlVisible(base)).toBe(true)
+    expect(stopControlVisible({ ...base, canStop: false })).toBe(false)
+    expect(stopControlVisible({ ...base, canStop: undefined })).toBe(false)
+    expect(stopControlVisible({ ...base, initialized: false })).toBe(false)
+    expect(stopControlVisible({ ...base, offline: true })).toBe(false)
+    expect(stopControlVisible({ ...base, running: false })).toBe(false)
+  })
+
+  it('syncs local selection with every local session open path', () => {
+    const opened: string[] = []
+    localSelection.set(null)
+    openLocalSession({ uiWorkspace: { openSession: (id) => opened.push(id) } }, 'session-b')
+    expect(opened).toEqual(['session-b'])
+    expect(localSelection.getSnapshot()).toBe('session-b')
+    localSelection.set(null)
+  })
+
+  it('configures an additional member without creating a second owner bootstrap', () => {
+    const payload = memberConfigurePayload('worker')
+    expect(payload).toEqual({ action: 'configure', role: 'worker' })
+    expect('bootstrapOwner' in payload).toBe(false)
   })
 })

@@ -205,6 +205,9 @@ export const RU: Readonly<Record<string, string>> = {
   'Role for {node}': 'Роль для {node}',
   'Change role': 'Изменить роль',
   'Configure cluster with this owner device': 'Настроить кластер с этим устройством владельца',
+  'Configure as an additional member': 'Настроить как дополнительного участника',
+  'This PC joined the cluster as an additional member. Owner trust comes from the replicated cluster.':
+    'Этот ПК присоединился к кластеру как дополнительный участник. Доверие владельцев получено из реплицированного кластера.',
   'Enroll owner device': 'Зарегистрировать устройство владельца',
   'Owner trust is configured but no trusted owner device is available on this PC.':
     'Доверие владельцев настроено, но на этом ПК нет доверенного устройства владельца.',

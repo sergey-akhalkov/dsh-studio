@@ -8,6 +8,7 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react'
+import { openLocalSession as openSessionThroughWorkspace } from './interaction.js'
 import type { Translate } from './locale.js'
 import { isLocalRowSelected, isRemoteRowSelected, targetFromSession } from './selection.js'
 import { clearRemoteReturn, type HostRuntime, localSelection, remoteSelection } from './state.js'
@@ -347,8 +348,7 @@ export function WorkspacesPanel(props: {
   }
 
   const openLocalSession = (sessionId: string): void => {
-    localSelection.set(sessionId)
-    services.uiWorkspace?.openSession(sessionId)
+    openSessionThroughWorkspace(services, sessionId)
   }
 
   const beginRename = (next: RenameState, trigger?: HTMLElement | null): void => {

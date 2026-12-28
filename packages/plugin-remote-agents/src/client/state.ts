@@ -70,7 +70,45 @@ export function setPreferredOwnerCredential(credentialId: string): void {
 export const remoteSelection = new Store<RemoteTarget | null>(null)
 export const localSelection = new Store<string | null>(null)
 export const remoteReturnStack = new Store<readonly RemoteTarget[]>([])
-export const drafts = new Map<string, string>()
+
+class DraftStore {
+  private readonly values = new Map<string, string>()
+  private readonly listeners = new Map<string, Set<() => void>>()
+
+  get(key: string): string | undefined {
+    return this.values.get(key)
+  }
+
+  set(key: string, value: string): void {
+    if (this.values.get(key) === value) return
+    this.values.set(key, value)
+    this.notify(key)
+  }
+
+  delete(key: string): void {
+    if (!this.values.delete(key)) return
+    this.notify(key)
+  }
+
+  subscribe(key: string, listener: () => void): () => void {
+    let listeners = this.listeners.get(key)
+    if (listeners === undefined) {
+      listeners = new Set()
+      this.listeners.set(key, listeners)
+    }
+    listeners.add(listener)
+    return () => {
+      listeners.delete(listener)
+      if (listeners.size === 0) this.listeners.delete(key)
+    }
+  }
+
+  private notify(key: string): void {
+    for (const listener of [...(this.listeners.get(key) ?? [])]) listener()
+  }
+}
+
+export const drafts = new DraftStore()
 export function remoteAddressKey(address: {
   readonly clusterId?: string
   readonly nodeId: string
