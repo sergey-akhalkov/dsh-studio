@@ -70,3 +70,20 @@ were inspected for plausibility and coverage. No visible runtime behavior change
 capture is required. PR task 2.6 remains open pending owner authorization; branch refresh, any
 required re-verification and mergeability confirmation remain prerequisites before publication.
 No code changes follow this PASS before PR preparation.
+
+## Base update re-review
+
+- **Reviewed commit**: `a9deb0058ba855f5557eb6abd2cf1b01dea5f5ff`
+- **Prior reviewed commit**: `0a9b1a3cbb19`
+- **Reviewer**: fresh read-only `subagent_codex` session `integration-base-recheck`
+- **Verdict**: PASS
+- **Base update**: merged `origin/main` `8528d1b88`; its two profile-selection commits
+  (`6618fa5ce`, `8528d1b88`) only touch `profiles/desktop.plugins.json` and cancel each other.
+
+The merge tree equals its first parent `dc29f2ea1` and matches `8528d1b88` for the profile file;
+no conflict resolution changed reviewed implementation, guidance, specs, tests or generated
+outputs. All conformance rows remain `met`, spec/lane/integration records remain valid, the
+rerun merged-tree gate is green (503 tests, tsc, biome, gen:check, validate:repo), guidance
+remains 10,222/10,240 bytes, and no out-of-scope edits, secrets or absolute machine paths were
+introduced. Explicit owner authorization satisfies the merge-ownership condition; task 2.6 remains
+pending until PR creation and mergeability verification.
