@@ -519,6 +519,9 @@ describe('openspec plugin skills', () => {
     )
     expect(text).toContain('Only implementable options are selectable')
     expect(text).toContain(
+      "ask one question with the recommended option first and each option's cost",
+    )
+    expect(text).toContain(
       'missing capability, assumed/future API, unavailable source, critical assumption or unapproved external change (e.g. upstream DSH) blocks',
     )
     expect(text).toContain(
@@ -528,7 +531,7 @@ describe('openspec plugin skills', () => {
       'Prototypes show only verified mechanisms, never impossible flows behind a label',
     )
     expect(text).toContain(
-      '`design.md` records base, boundaries, mechanisms, evidence and assumptions; reassess on base, scope or UX changes.',
+      '`design.md` records base, boundaries, mechanisms, evidence, dependencies, unresolved prerequisites and assumptions; reassess on base, scope or UX changes.',
     )
     expect(text).toContain(
       "platform feasibility in the pinned target's source/contracts within allowed scope",

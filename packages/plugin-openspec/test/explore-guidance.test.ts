@@ -146,6 +146,12 @@ describe('managed Explore guidance asset', () => {
     expect(guidance).toContain(
       'When collaboration is suspended or Codex is unavailable, the lead-only draft keeps the same evidence threshold and discloses the limitation',
     )
+    expect(guidance).toContain(
+      'When collaboration is active and Codex is available, its assignment includes independent verification of essential mechanisms against the target source/contracts and allowed repositories.',
+    )
+    expect(guidance).toContain(
+      'Resolve material feasibility disagreements before offering options.',
+    )
     expect(guidance).toContain('Prototypes show only verified mechanisms')
     expect(guidance).toContain(
       'an illustrative label never excuses an impossible or out-of-scope flow',

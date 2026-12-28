@@ -9,7 +9,8 @@ holds only repository facts and local checks.
 ### Scope and consent
 
 - Explore and Propose clarify outcome, boundaries and non-goals. When scope or acceptance has real
-  alternatives, ask one question with the recommended option and its cost; otherwise verify facts.
+  alternatives, ask one question with the recommended option first and each option's cost; otherwise
+  verify facts.
 - An approved `tasks.md` authorizes only its listed tasks, not new scope, destructive actions,
   external publication or a changed contract. Stop and update the plan instead of expanding scope.
 - Before any code work — including research and worktree creation — fetch the latest `main` from
@@ -32,8 +33,8 @@ mechanism in the pinned target's source/contracts and allowed repositories. Only
 options are selectable: missing capability, assumed/future API, unavailable source, critical
 assumption or unapproved external change (e.g. upstream DSH) blocks. Prototypes show only verified
 mechanisms, never impossible flows behind a label. Approval grants no out-of-scope work; in-scope
-tasks need verified feasibility. `design.md` records base, boundaries, mechanisms, evidence and
-assumptions; reassess on base, scope or UX changes.
+tasks need verified feasibility. `design.md` records base, boundaries, mechanisms, evidence,
+dependencies, unresolved prerequisites and assumptions; reassess on base, scope or UX changes.
 
 ### Author and reviewer independence
 
@@ -51,8 +52,8 @@ assumptions; reassess on base, scope or UX changes.
 1. Complete proposal, design, every delta spec and `tasks.md`; commit the planning artifacts.
    For a change declaring `skip_specs: true`, review proposal, design and tasks as the complete
    plan without missing delta specs.
-2. Start a fresh read-only reviewer using the reviewer tool and fallback order from the generated
-   Reviewer routing block for spec review. It independently checks outcome/non-goals,
+2. Start a fresh read-only reviewer using the reviewer tool and fallback order in the generated
+   spec-review routing. It independently checks outcome/non-goals,
    requirements/failure paths, traceability, pinned interfaces/values, platform feasibility in the
    pinned target's source/contracts within allowed scope, lane shape, final conformance/review
    tasks, and data/security/compatibility/migration risks. It does not require runtime
@@ -75,11 +76,11 @@ assumptions; reassess on base, scope or UX changes.
 
 ### Task shape and lanes
 
-- Every implementation lane is a top-level `## N.` section with owned paths. Two or more
-  independent lanes name owned paths in their headings; otherwise state one constraint
+- Every implementation lane is a top-level `## N.` section with owned paths. Independent lanes name
+  owned paths in their headings; otherwise state one constraint
   (shared hot file, generated output or serial gate). Keep shared files, generated output, full
   gates and contracts in the serial tail. Parallel lanes own disjoint paths, state and environment,
-  use separate worktrees, and freeze and commit shared contracts before workers start. Workers
+  use separate worktrees, and commit frozen shared contracts before workers start. Workers
   receive only the task, owned paths, interface, constraints and verification command, never the
   author's conversation.
 - The last tracked task of every implementation lane is `N.x Lane review`, scoped to its
@@ -136,8 +137,8 @@ merge conflicts. No implementation work follows this group.
    conflict, rerun the full gate and integration review if code or the base changed, push, and
    confirm the PR is mergeable with no merge conflicts before asking the user to merge. Every
    change's `tasks.md` final serial group MUST include this branch-update and mergeability task.
-   Open the PR with the change link, review records, gate results, GIF when applicable and deferred
-   findings. Keep the worktree. Opening the PR ends delivery; merging is the human owner's task.
+   Open the PR with the change link, review records, gate results, GIF and deferred findings. Keep
+   the worktree. Opening the PR ends delivery; merging is the human owner's task.
    Agents MUST NOT merge the PR, enable auto-merge, or
    otherwise land it; report the PR link to the user and leave it open for the human to
    merge. Merge, spec sync and archive remain separate human-owned actions.
