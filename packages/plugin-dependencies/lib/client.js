@@ -358,7 +358,7 @@ window.__ModuleLoader__.load({
       return [
         `Assess the newer release ${row.latest} of ${row.name}.`,
         `It is outside the declared range (${range}); decide whether to widen the range or stay pinned.`,
-        "If it is safe, update the owning document and the dependency inventory, then re-run the check. Do not install or change anything yet."
+        "If it is safe, update the owning file and the dependency inventory, then re-run the check. Do not install or change anything yet."
       ].join(" ");
     }
 

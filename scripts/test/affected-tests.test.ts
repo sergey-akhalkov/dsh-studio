@@ -150,7 +150,7 @@ describe('affected module selection', () => {
     ])
   })
 
-  it('falls back to the full suite for shared root configuration and ignores docs', async () => {
+  it('falls back to the full suite for shared root configuration and ignores release notes', async () => {
     const root = await workspace()
     const shared = selectAffected(
       root,
@@ -161,9 +161,14 @@ describe('affected module selection', () => {
     expect(shared.full).toBe(true)
     expect(shared.setup).toBe(true)
     expect(shared.tests).toEqual([])
-    const docs = selectAffected(root, ['docs/releasing.md', 'AGENTS.md'], files({}), files({}))
-    expect(docs.full).toBe(false)
-    expect(docs.tests).toEqual([])
+    const notes = selectAffected(
+      root,
+      ['release-notes/v2.0.0.md', 'AGENTS.md'],
+      files({}),
+      files({}),
+    )
+    expect(notes.full).toBe(false)
+    expect(notes.tests).toEqual([])
     const snapshots = selectAffected(
       root,
       ['profiles/desktop.plugins.json', 'profiles/work.plugins.json'],

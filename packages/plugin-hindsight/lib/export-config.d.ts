@@ -1,6 +1,6 @@
 /**
- * Row configuration for the durable memory export. Every field is optional and
- * documented in `docs/hindsight.md`; omission selects the documented default.
+ * Row configuration for the durable memory export. Every field is optional;
+ * omission selects the default.
  */
 export interface ExportConfig {
     /** Export at all (default true). Disabling stops every write and Git command. */

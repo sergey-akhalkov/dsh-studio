@@ -36,7 +36,7 @@ export interface ResolvedConfig {
   readonly questionTtlMs: number
 }
 
-/** Defaults documented in `docs/telegram.md` and the package README. */
+/** Defaults match the package README. */
 export const DEFAULT_CONFIG = {
   pollTimeoutSec: 30,
   approvalWaitMs: 120_000,

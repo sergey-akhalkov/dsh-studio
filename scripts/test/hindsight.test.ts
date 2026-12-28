@@ -95,9 +95,7 @@ describe('export configuration boundary', () => {
   })
 
   it('rejects a credential file or machine path in reviewed sources', () => {
-    expect(scanMachinePaths([scanFile('docs/hindsight.md', `dir: ${WINDOWS_PATH}`)])).toHaveLength(
-      1,
-    )
+    expect(scanMachinePaths([scanFile('src/hindsight.md', `dir: ${WINDOWS_PATH}`)])).toHaveLength(1)
     expect(
       scanMachinePaths([scanFile('packages/setup/defaults.yml', `dir: ${POSIX_HOME_PATH}`)]),
     ).toHaveLength(1)

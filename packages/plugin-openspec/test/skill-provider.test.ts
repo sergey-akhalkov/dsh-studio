@@ -505,6 +505,7 @@ describe('openspec plugin skills', () => {
     expect(text).toContain('Before any code work')
     expect(text).toContain('fetch the latest `main` from `origin`')
     expect(text).toContain('never from a stale `main`')
+    expect(text).toContain('The code is the only source of truth')
     expect(text).toContain("merging is the human owner's task")
     expect(text).toContain('Agents MUST NOT merge the PR')
     expect(text).toContain('enable auto-merge')

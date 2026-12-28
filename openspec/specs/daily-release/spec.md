@@ -179,7 +179,7 @@ Preparation SHALL pin excluded issue numbers in the automated release commit met
 
 ### Requirement: Prepared release notes
 
-Each automated release SHALL include tracked `docs/release-notes/v<V>.md` with a substantive English summary, eligible completed-issue links, and a comparison link. The skill SHALL supply only plain-text summary text. The Host SHALL be the sole generator of document structure and links, strip or reject summary Markdown, HTML, links, and autolinks, and validate the entire document against the canonical rendering for the planned evidence.
+Each automated release SHALL include tracked `release-notes/v<V>.md` with a substantive English summary, eligible completed-issue links, and a comparison link. The skill SHALL supply only plain-text summary text. The Host SHALL be the sole generator of document structure and links, strip or reject summary Markdown, HTML, links, and autolinks, and validate the entire document against the canonical rendering for the planned evidence.
 
 #### Scenario: Preparing notes from mixed changes
 

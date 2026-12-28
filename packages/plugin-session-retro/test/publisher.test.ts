@@ -113,7 +113,7 @@ class FakeGitHub {
   authOk = true
   repoName = REPOSITORY
   changes: string[] = []
-  tracked: string[] = ['README.md', 'scripts/x.ts', 'docs/plugins.md']
+  tracked: string[] = ['README.md', 'scripts/x.ts', 'src/plugins.md']
   /** Text appended to the stored title, simulating a mutated public title. */
   storedTitleSuffix = ''
   /** How `openspec list` fails, when it does. */
@@ -455,7 +455,7 @@ describe('session-retro sanitizer', () => {
   const tracked = new Set([
     'README.md',
     'scripts/x.ts',
-    'docs/plugins.md',
+    'src/plugins.md',
     'packages/plugin-session-retro/SKILL.md',
   ])
   const windowsPath = ['C', ':', '\\', 'Users', '\\', 'Someone', '\\', 'repo.ts'].join('')
@@ -471,7 +471,7 @@ describe('session-retro sanitizer', () => {
   const optionsWith = (set: ReadonlySet<string>) => ({ tracked: set, repository: REPOSITORY })
 
   it('accepts ordinary content with a tracked repository-relative path', () => {
-    expect(sanitizePublic('See `scripts/x.ts` and `docs/plugins.md`.', options)).toEqual([])
+    expect(sanitizePublic('See `scripts/x.ts` and `src/plugins.md`.', options)).toEqual([])
     expect(sanitizePublic('See README.md for the install steps.', options)).toEqual([])
     // Markup does not turn a safe word pair or this repository's own owner/name
     // into an untracked path.

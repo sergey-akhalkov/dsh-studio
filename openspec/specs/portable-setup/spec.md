@@ -27,7 +27,7 @@ The repository SHALL publish one setup bundle that, when installed through the n
 
 ### Requirement: One-command installation
 
-The repository SHALL ship a single installer command that reproduces the complete setup on a prepared machine: enable the documented shipped bundles through the profile's native bundle selection, install any registry bundles declared in `dsh.json` through the native plugin manager, install the setup bundle at a pinned release, verify the result, and restart DeepSeek Harness. The installation guide SHALL document that command as one PowerShell pipeline, and running it MUST NOT terminate the caller's session.
+The repository SHALL ship a single installer command that reproduces the complete setup on a prepared machine: enable the documented shipped bundles through the profile's native bundle selection, install any registry bundles declared in `dsh.json` through the native plugin manager, install the setup bundle at a pinned release, verify the result, and restart DeepSeek Harness. `README.md` SHALL document that command as one PowerShell pipeline, and running it MUST NOT terminate the caller's session.
 
 #### Scenario: Fresh machine
 
@@ -216,11 +216,11 @@ remain the final authority over every setup override.
 
 ### Requirement: Experimental bundle prerequisites documented
 
-The installation guide SHALL list every shipped optional bundle the setup expects and name the Plugins toggle that enables it. The setup bundle's patch MUST NOT duplicate shipped experimental rows. The one-command installer SHALL select exactly the documented bundle names, using the same profile selection the toggles update, and MUST NOT rewrite those bundles' rows.
+`README.md` SHALL list every shipped optional bundle the setup expects and name the Plugins toggle that enables it. The setup bundle's patch MUST NOT duplicate shipped experimental rows. The one-command installer SHALL select exactly the documented bundle names, using the same profile selection the toggles update, and MUST NOT rewrite those bundles' rows.
 
 #### Scenario: New machine guidance
 
-- **WHEN** a user sets up a new machine by following the installation guide
+- **WHEN** a user sets up a new machine by following `README.md`
 - **THEN** the documented installer command or the listed toggles, index source, and install step produce the expected capability set.
 
 #### Scenario: Manual and installer paths agree

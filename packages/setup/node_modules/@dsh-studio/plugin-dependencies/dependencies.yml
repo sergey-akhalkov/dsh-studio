@@ -5,26 +5,9 @@
 # `commit` (newest release tag's ancestry), `fork` (newest upstream package
 # version), `range` (the running runtime against the declared window), and
 # `presence` (the declared installation locations). `pnpm validate:repo` derives
-# the required set from the owning documents and fails when a row is missing or
+# the required set from the repository and fails when a row is missing or
 # disagrees. `{target}` in an update command is replaced by the computed target.
 version: 1
-
-prerequisiteCoverage:
-  - id: uv
-    document: docs/install.md
-    command: "`uv` on `PATH`"
-  - id: rtk
-    document: docs/rtk.md
-    command: "rtk --version"
-  - id: python
-    document: docs/install.md
-    command: "python -m playwright install chromium"
-  - id: playwright
-    document: docs/install.md
-    command: "pip install playwright"
-  - id: ffmpeg
-    document: docs/install.md
-    command: "ffmpeg"
 
 exclusions:
   build:
@@ -69,8 +52,8 @@ rows:
       kind: github
       repository: Fission-AI/OpenSpec
     owner:
-      document: docs/openspec.md
-      field: Runtime configuration
+      document: packages/plugin-openspec/src/host/index.ts
+      field: BundleConfig
     presence:
       command: openspec
       locations: [managed-runtime]
@@ -375,8 +358,8 @@ rows:
       command: uv
       locations: [path, home-bin]
     owner:
-      document: docs/install.md
-      field: Prerequisites
+      document: install.ps1
+      field: Hindsight phase
     update:
       class: machine
       command: "Install uv from https://docs.astral.sh/uv/"
@@ -397,11 +380,11 @@ rows:
       command: rtk
       locations: [path]
     owner:
-      document: docs/rtk.md
-      field: Install rtk first
+      document: packages/plugin-rtk/src/host/index.ts
+      field: managed runtime
     update:
       class: machine
-      command: "Install rtk from the project installation guide (winget or Homebrew)"
+      command: "Install rtk with winget or Homebrew from https://github.com/rtk-ai/rtk#installation"
       followUp:
         - "Run `rtk --version` and `rtk gain`."
     risk: The guidance plugin keeps working without rtk; the model falls back to native commands.
@@ -419,8 +402,8 @@ rows:
       command: python
       locations: [path]
     owner:
-      document: docs/install.md
-      field: huashu-design
+      document: dsh.json
+      field: installBundles.git
     update:
       class: machine
       command: "Install Python 3 from https://www.python.org/downloads/"
@@ -441,8 +424,8 @@ rows:
       command: playwright
       locations: [path]
     owner:
-      document: docs/install.md
-      field: huashu-design
+      document: dsh.json
+      field: installBundles.git
     update:
       class: machine
       command: "pip install playwright, then python -m playwright install chromium"
@@ -463,8 +446,8 @@ rows:
       command: ffmpeg
       locations: [path]
     owner:
-      document: docs/install.md
-      field: huashu-design
+      document: dsh.json
+      field: installBundles.git
     update:
       class: machine
       command: "Install ffmpeg and put it on PATH"

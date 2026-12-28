@@ -20,9 +20,8 @@ configured Hub discovers enabled PCs on the LAN and offers them in Telegram; sel
 bot token, owner/chat ids and cluster roster encrypted and join as full Hub candidates through Raft
 joint consensus. One quorum-elected leader with a renewable lease is the only Telegram consumer.
 Assistant replies are rendered as Telegram HTML, and direct GUI prompts are echoed once as a quoted
-`You:` message; prompts admitted from Telegram are not echoed. See
-[LAN mesh mode](../../docs/telegram.md#lan-mesh-mode) for firewall ports, enrollment security,
-`/machines`, `/sessions`, `/new`, `/stop`, `/inbox`, failover and limits. An explicit `mesh` object
+`You:` message; prompts admitted from Telegram are not echoed. The mesh commands, firewall ports,
+enrollment security, failover and limits live in `src/host/`. An explicit `mesh` object
 keeps the advanced static mutual-TLS mode (`node scripts/telegram-mesh-cluster.ts init` and
 `install.ps1 -TelegramMeshBundle`).
 
@@ -133,5 +132,4 @@ All cluster nodes run a Connector, a Raft voter, and a standby Hub; only the ele
 valid lease polls Telegram and sends messages. Incoming Telegram pages and outgoing sends are
 recorded in Raft. A leader change fenced in-flight calls and leaves old `sending` items marked
 unknown in `/inbox` instead of resending them. The security model, profile override, firewall ports,
-shared-token limits, failover, and the unbounded Raft log are documented in the repository's
-`docs/telegram.md`.
+shared-token limits, failover, and the unbounded Raft log live in `src/host/`.
