@@ -1792,4 +1792,285 @@ describe('mesh Hub', () => {
       }),
     ).rejects.toMatchObject({ code: 'not-ready' })
   })
+
+  it('keeps the topic verbosity when a title update races with /verbose', async () => {
+    const topics = {
+      'desk\u0000s-desk': {
+        nodeId: 'desk',
+        sessionId: 's-desk',
+        threadId: 55,
+        title: 'Old title',
+        createdAt: 1,
+      },
+    }
+    const { hub, machine, telegram, peers } = setup({ topics })
+    let releaseEdit!: () => void
+    const editGate = new Promise<void>((resolve) => {
+      releaseEdit = resolve
+    })
+    let editStarted!: () => void
+    const started = new Promise<void>((resolve) => {
+      editStarted = resolve
+    })
+    const originalEdit = telegram.editForumTopic.bind(telegram)
+    telegram.editForumTopic = async (chatId, threadId, name) => {
+      editStarted()
+      await editGate
+      return originalEdit(chatId, threadId, name)
+    }
+    peers.titles['desk:s-desk'] = 'New title'
+    const sync = (hub as unknown as { syncTopicTitles(): Promise<void> }).syncTopicTitles()
+    await started
+    telegram.queue(messageUpdate(1, '/verbose', 55))
+    hub.start()
+    await waitFor(() => machine.state.topics['desk\u0000s-desk']?.verbose === true)
+    releaseEdit()
+    await sync
+    const stored = machine.state.topics['desk\u0000s-desk']
+    expect(stored?.title).toBe('New title')
+    expect(stored?.verbose).toBe(true)
+    expect(telegram.topicEdits.some((entry) => entry.name === 'desk · New title')).toBe(true)
+    hub.stop()
+  })
+
+  it('uses the fallback completion when final text is empty or whitespace', async () => {
+    const { hub, machine, telegram } = setup()
+    await hub.handleRpc('desk', 'hub.events', {
+      nodeId: 'desk',
+      events: [
+        {
+          id: 'desk:s-desk:turn:1:done',
+          nodeId: 'desk',
+          kind: 'turn-end',
+          sessionId: 's-desk',
+          seq: 1,
+          text: 'Turn completed.',
+          turn: 1,
+          notify: false,
+          final: { seq: 1, text: '   ' },
+          title: 'Desk task',
+          createdAt: 1,
+        } satisfies ConnectorEvent,
+      ],
+    })
+    await hub.handleRpc('laptop', 'hub.events', {
+      nodeId: 'laptop',
+      events: [
+        {
+          id: 'laptop:s-laptop:turn:1:done',
+          nodeId: 'laptop',
+          kind: 'turn-end',
+          sessionId: 's-laptop',
+          seq: 1,
+          text: 'Turn completed.',
+          turn: 1,
+          notify: false,
+          final: { seq: 1, text: '' },
+          title: 'Laptop task',
+          createdAt: 2,
+        } satisfies ConnectorEvent,
+      ],
+    })
+    hub.start()
+    await waitFor(
+      () =>
+        telegram.sent.filter((entry) =>
+          entry.text.includes('Turn completed without assistant text'),
+        ).length === 2,
+    )
+    expect(telegram.topics).toHaveLength(2)
+    await waitFor(() => machine.state.pendingEvents.length === 0)
+    hub.stop()
+  })
+
+  it('delivers a quiet turn final text after /verbose when it was never streamed', async () => {
+    const topics = {
+      'laptop\u0000s-laptop': {
+        nodeId: 'laptop',
+        sessionId: 's-laptop',
+        threadId: 77,
+        title: 'Laptop task',
+        createdAt: 1,
+      },
+    }
+    const { hub, machine, telegram } = setup({ topics })
+    await hub.handleRpc('laptop', 'hub.events', {
+      nodeId: 'laptop',
+      events: [
+        {
+          id: 'laptop:s-laptop:seq:3:assistant',
+          nodeId: 'laptop',
+          kind: 'assistant',
+          sessionId: 's-laptop',
+          seq: 3,
+          text: 'Hidden final',
+          title: 'Laptop task',
+          createdAt: 1,
+        } satisfies ConnectorEvent,
+      ],
+    })
+    hub.start()
+    await waitFor(() => machine.state.pendingEvents.length === 0)
+    expect(telegram.sent).toHaveLength(0)
+    telegram.queue(messageUpdate(2, '/verbose', 77))
+    await waitFor(() => machine.state.topics['laptop\u0000s-laptop']?.verbose === true)
+    await hub.handleRpc('laptop', 'hub.events', {
+      nodeId: 'laptop',
+      events: [
+        {
+          id: 'laptop:s-laptop:turn:1:done',
+          nodeId: 'laptop',
+          kind: 'turn-end',
+          sessionId: 's-laptop',
+          seq: 4,
+          text: 'Turn completed.',
+          turn: 1,
+          notify: false,
+          final: { seq: 3, text: 'Hidden final' },
+          title: 'Laptop task',
+          createdAt: 2,
+        } satisfies ConnectorEvent,
+      ],
+    })
+    await waitFor(() => telegram.sent.some((entry) => entry.text === 'Hidden final'))
+    expect(telegram.sent.filter((entry) => entry.text === 'Hidden final')).toHaveLength(1)
+    hub.stop()
+  })
+
+  it('does not resend a failed streamed assistant identity after a quiet turn end', async () => {
+    const topics = {
+      'desk\u0000s-desk': {
+        nodeId: 'desk',
+        sessionId: 's-desk',
+        threadId: 55,
+        title: 'Desk task',
+        createdAt: 1,
+        verbose: true,
+      },
+    }
+    const { hub, machine, telegram } = setup({ topics })
+    let attempts = 0
+    telegram.sendMessage = async () => {
+      attempts += 1
+      throw new TelegramError('forbidden', 'blocked')
+    }
+    await hub.handleRpc('desk', 'hub.events', {
+      nodeId: 'desk',
+      events: [
+        {
+          id: 'desk:s-desk:seq:1:assistant',
+          nodeId: 'desk',
+          kind: 'assistant',
+          sessionId: 's-desk',
+          seq: 1,
+          text: 'refused',
+          title: 'Desk task',
+          createdAt: 1,
+        } satisfies ConnectorEvent,
+      ],
+    })
+    hub.start()
+    await waitFor(() =>
+      machine.state.completedOutboxIds.some((id) =>
+        id.startsWith('message:desk:s-desk:seq:1:assistant:'),
+      ),
+    )
+    expect(attempts).toBe(1)
+    const topic = must(topics['desk\u0000s-desk'], 'desk topic')
+    machine.apply(0, 1, { type: 'topic.bind', topic: { ...topic, verbose: false } })
+    await hub.handleRpc('desk', 'hub.events', {
+      nodeId: 'desk',
+      events: [
+        {
+          id: 'desk:s-desk:turn:1:done',
+          nodeId: 'desk',
+          kind: 'turn-end',
+          sessionId: 's-desk',
+          seq: 2,
+          text: 'Turn completed.',
+          turn: 1,
+          notify: false,
+          final: { seq: 1, text: 'refused' },
+          title: 'Desk task',
+          createdAt: 2,
+        } satisfies ConnectorEvent,
+      ],
+    })
+    await waitFor(() => machine.state.pendingEvents.length === 0)
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(attempts).toBe(1)
+    hub.stop()
+  })
+
+  it('keeps verbose and quiet topic modes independent', async () => {
+    const topics = {
+      'desk\u0000s-desk': {
+        nodeId: 'desk',
+        sessionId: 's-desk',
+        threadId: 55,
+        title: 'Desk task',
+        createdAt: 1,
+        verbose: true,
+      },
+      'laptop\u0000s-laptop': {
+        nodeId: 'laptop',
+        sessionId: 's-laptop',
+        threadId: 77,
+        title: 'Laptop task',
+        createdAt: 2,
+      },
+    }
+    const { hub, machine, telegram } = setup({ topics })
+    await hub.handleRpc('desk', 'hub.events', {
+      nodeId: 'desk',
+      events: [
+        {
+          id: 'desk:s-desk:seq:1:assistant',
+          nodeId: 'desk',
+          kind: 'assistant',
+          sessionId: 's-desk',
+          seq: 1,
+          text: 'Verbose intermediate',
+          title: 'Desk task',
+          createdAt: 1,
+        } satisfies ConnectorEvent,
+      ],
+    })
+    await hub.handleRpc('laptop', 'hub.events', {
+      nodeId: 'laptop',
+      events: [
+        {
+          id: 'laptop:s-laptop:seq:1:assistant',
+          nodeId: 'laptop',
+          kind: 'assistant',
+          sessionId: 's-laptop',
+          seq: 1,
+          text: 'Quiet intermediate',
+          title: 'Laptop task',
+          createdAt: 2,
+        } satisfies ConnectorEvent,
+        {
+          id: 'laptop:s-laptop:turn:1:done',
+          nodeId: 'laptop',
+          kind: 'turn-end',
+          sessionId: 's-laptop',
+          seq: 2,
+          text: 'Turn completed.',
+          turn: 1,
+          notify: false,
+          final: { seq: 1, text: 'Quiet final' },
+          title: 'Laptop task',
+          createdAt: 3,
+        } satisfies ConnectorEvent,
+      ],
+    })
+    hub.start()
+    await waitFor(() => telegram.sent.some((entry) => entry.text === 'Verbose intermediate'))
+    await waitFor(() => telegram.sent.some((entry) => entry.text === 'Quiet final'))
+    expect(telegram.sent.some((entry) => entry.text === 'Quiet intermediate')).toBe(false)
+    expect(telegram.sent.filter((entry) => entry.text === 'Verbose intermediate')).toHaveLength(1)
+    expect(machine.state.topics['desk\u0000s-desk']?.verbose).toBe(true)
+    expect(machine.state.topics['laptop\u0000s-laptop']?.verbose).toBeUndefined()
+    hub.stop()
+  })
 })

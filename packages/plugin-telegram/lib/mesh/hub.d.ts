@@ -181,6 +181,7 @@ export declare class Hub {
     private processOneEvent;
     private enqueueAssistantText;
     private syncQuietTopicTitle;
+    private assistantIdentityKnown;
     private deliverEvent;
     private expireInteractions;
     private resolveOutboxMessageId;

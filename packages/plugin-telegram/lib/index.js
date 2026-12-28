@@ -27,6 +27,21 @@ function listen(ctx, name, listener, options) {
     const host = ctx;
     host.on(name, listener, options);
 }
+/** Wire one mesh runtime into its Host context: artifact guidance and session listeners. */
+export function wireMeshRuntimeContext(ctx, setRuntime, runtime) {
+    setRuntime(runtime);
+    const wirePromptGuidance = (owner) => registerTelegramPromptGuidance(owner);
+    if (typeof ctx.inject === 'function')
+        ctx.inject(['systemPrompt'], wirePromptGuidance);
+    else
+        wirePromptGuidance(ctx);
+    const connector = runtime.connector;
+    listen(ctx, 'session/event', (session, event) => connector.observeEvent(session, event));
+    listen(ctx, 'session/created', (session) => connector.sessionStarted(session));
+    listen(ctx, 'workspace/session-archived', ({ sessionId }) => connector.sessionArchived(sessionId));
+    listen(ctx, 'user-questions/request', (request, next) => connector.onQuestion(request, next), { prepend: true });
+    listen(ctx, 'approval/request', (request, next) => connector.onApproval(request, next), { prepend: true });
+}
 /** Wire the bridge into one Harness host. */
 export { Config } from './config.js';
 function applyRuntime(ctx, config) {
@@ -82,18 +97,9 @@ function applyRuntime(ctx, config) {
     else
         registerTool(ctx);
     const wireMeshRuntime = (runtime) => {
-        activeRuntime = runtime;
-        const wirePromptGuidance = (owner) => registerTelegramPromptGuidance(owner);
-        if (typeof ctx.inject === 'function')
-            ctx.inject(['systemPrompt'], wirePromptGuidance);
-        else
-            wirePromptGuidance(ctx);
-        const connector = runtime.connector;
-        listen(ctx, 'session/event', (session, event) => connector.observeEvent(session, event));
-        listen(ctx, 'session/created', (session) => connector.sessionStarted(session));
-        listen(ctx, 'workspace/session-archived', ({ sessionId }) => connector.sessionArchived(sessionId));
-        listen(ctx, 'user-questions/request', (request, next) => connector.onQuestion(request, next), { prepend: true });
-        listen(ctx, 'approval/request', (request, next) => connector.onApproval(request, next), { prepend: true });
+        wireMeshRuntimeContext(ctx, (value) => {
+            activeRuntime = value;
+        }, runtime);
     };
     if (explicitMesh) {
         if (resolved.kind === 'inert') {

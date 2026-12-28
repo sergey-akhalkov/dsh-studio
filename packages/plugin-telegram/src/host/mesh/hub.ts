@@ -698,7 +698,8 @@ export class Hub {
       if (error instanceof LeaderFencedError) throw error
       return current
     }
-    const updated: HubTopic = { ...current, title }
+    const latest = this.state.topics[topicKey(topic.nodeId, topic.sessionId)] ?? current
+    const updated: HubTopic = { ...latest, title }
     await this.propose({ type: 'topic.bind', topic: updated })
     return updated
   }
@@ -1910,6 +1911,14 @@ export class Hub {
     }
   }
 
+  private assistantIdentityKnown(nodeId: string, sessionId: string, seq: number): boolean {
+    const prefix = `message:${nodeId}:${sessionId}:seq:${seq}:assistant:`
+    return (
+      this.state.outbox.some((item) => item.id.startsWith(prefix)) ||
+      this.state.completedOutboxIds.some((id) => id.startsWith(prefix))
+    )
+  }
+
   private async deliverEvent(event: ConnectorEvent): Promise<void> {
     switch (event.kind) {
       case 'session-created': {
@@ -1980,10 +1989,11 @@ export class Hub {
         const key = `${event.nodeId}:${event.sessionId}`
         await this.settleOwnerPrompt(key, OWNER_PROMPT_DONE_REACTION)
         if (event.notify === false) {
-          const topic = this.state.topics[topicKey(event.nodeId, event.sessionId)]
-          if (topic?.verbose === true) return
-          if (event.final !== undefined) {
-            await this.enqueueAssistantText(event, event.final.seq, event.final.text)
+          const final = event.final
+          if (final !== undefined && final.text.trim() !== '') {
+            if (!this.assistantIdentityKnown(event.nodeId, event.sessionId, final.seq)) {
+              await this.enqueueAssistantText(event, final.seq, final.text)
+            }
             return
           }
         }

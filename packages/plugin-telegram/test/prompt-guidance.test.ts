@@ -5,6 +5,7 @@ import {
   TELEGRAM_PROMPT_SECTION,
   TELEGRAM_PROMPT_TEXT,
 } from '../src/host/guidance.js'
+import { wireMeshRuntimeContext } from '../src/host/index.js'
 
 interface PromptSectionShape {
   readonly name: string
@@ -72,5 +73,46 @@ describe('telegram artifact prompt guidance', () => {
     }
     registerTelegramPromptGuidance(ctx as never)
     expect(effects).toBe(0)
+  })
+
+  it('registers the section when a mesh runtime is wired into the host', () => {
+    const sections: PromptSectionShape[] = []
+    const listeners: string[] = []
+    const ctx = {
+      get: (name: string) =>
+        name === 'systemPrompt'
+          ? {
+              section(section: PromptSectionShape) {
+                sections.push(section)
+                return () => undefined
+              },
+            }
+          : undefined,
+      on: (name: string) => {
+        listeners.push(name)
+      },
+      effect(execute: () => (() => void) | undefined) {
+        execute()
+      },
+    }
+    let active: unknown
+    const connector = {
+      observeEvent: () => undefined,
+      sessionStarted: () => undefined,
+      sessionArchived: () => undefined,
+      onQuestion: () => undefined,
+      onApproval: () => undefined,
+    }
+    wireMeshRuntimeContext(
+      ctx as never,
+      (runtime) => {
+        active = runtime
+      },
+      { connector } as never,
+    )
+    expect(active).toBeDefined()
+    expect(sections.map((section) => section.name)).toEqual([TELEGRAM_PROMPT_SECTION])
+    expect(sections[0]?.order).toBe(TELEGRAM_PROMPT_ORDER)
+    expect(listeners).toContain('session/event')
   })
 })
