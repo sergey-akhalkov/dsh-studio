@@ -10,6 +10,8 @@ export interface ReviewerPreferences {
 }
 export declare const DEFAULT_REVIEWER_PREFERENCES: ReviewerPreferences;
 export declare const REVIEWER_TOOLS: Readonly<Record<ReviewerId, string>>;
+/** Backing subagent provider names for the native and external reviewer tools. */
+export declare const REVIEWER_PROVIDERS: Readonly<Record<ReviewerId, string>>;
 export declare const REVIEWER_LABELS: Readonly<Record<ReviewerId, string>>;
 export interface ReviewerRoute {
     readonly kind: ReviewKind;

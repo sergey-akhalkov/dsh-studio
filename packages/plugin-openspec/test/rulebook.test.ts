@@ -150,6 +150,48 @@ describe('OpenSpec rulebook', () => {
     expect(refresh).not.toHaveBeenCalled()
   })
 
+  it('reports native Subagent available through its registered spawn provider', async () => {
+    const routes = new Map<string, { fetch(request: Request): Promise<Response> }>()
+    const runtime = {
+      acquire: vi.fn(),
+      refresh: vi.fn(),
+      status: () => status,
+      onChange: () => () => {},
+    }
+    const ctx = {
+      get(name: string) {
+        if (name === 'tools') {
+          return { get: (tool: string) => (tool === 'subagent_codex' ? {} : undefined) }
+        }
+        if (name === 'subagents') {
+          return { getProvider: (provider: string) => (provider === 'spawn' ? {} : undefined) }
+        }
+        if (name === 'connection') {
+          return {
+            fetch: {
+              register(route: { path: string }) {
+                routes.set(route.path, route as never)
+                return () => routes.delete(route.path)
+              },
+            },
+          }
+        }
+        return undefined
+      },
+      effect(callback: () => () => void) {
+        return callback()
+      },
+    }
+    registerRulebookRoute(ctx as never, runtime as never, '## Policy\nManaged guidance.')
+    const route = routes.get(RULES_ROUTE)
+    if (route === undefined) throw new Error('rulebook route was not registered')
+    const body = (await (
+      await route.fetch(new Request(`http://localhost${RULES_ROUTE}`))
+    ).json()) as { reviewers: { status: string; available: string[] } }
+    expect(body.reviewers.status).toBe('ready')
+    expect(body.reviewers.available).toEqual(['codex', 'subagent'])
+  })
+
   it('reports unavailable reviewer availability when the tools registry cannot be read', async () => {
     const routes = new Map<string, { fetch(request: Request): Promise<Response> }>()
     const runtime = {

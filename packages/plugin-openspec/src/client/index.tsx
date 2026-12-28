@@ -262,6 +262,8 @@ const EN: Record<string, string> = {
   'reviewers.title': 'Reviewer preferences',
   'reviewers.note':
     'Choose the reviewer tool for each review kind. Availability reflects tools registered in this profile, not the current session preset. Changes apply when the skill is loaded next.',
+  'reviewers.limits':
+    'Reviewer routing is guidance to the agent, not technical enforcement: the Host does not intercept a wrong reviewer tool call or enforce a read-only reviewer boundary.',
   'reviewers.spec': 'Spec review',
   'reviewers.lane': 'Lane review',
   'reviewers.integration': 'Integration review',
@@ -695,6 +697,7 @@ export function ReviewerSettingsSection(props: ReviewerSettingsSectionProps): Re
   return (
     <section className="dsh-openspec-rule-card dsh-openspec-reviewers">
       <h4>{t('reviewers.title')}</h4>
+      <p className="dsh-openspec-rule-text">{t('reviewers.limits')}</p>
       {readyReviewers === undefined ? (
         <div className="dsh-openspec-reviewers-unavailable">
           <p className="dsh-openspec-rule-text" role="alert">

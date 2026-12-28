@@ -11,6 +11,12 @@ export const REVIEWER_TOOLS = {
     claude: 'subagent_claude_code',
     subagent: 'subagent',
 };
+/** Backing subagent provider names for the native and external reviewer tools. */
+export const REVIEWER_PROVIDERS = {
+    codex: 'codex',
+    claude: 'claude-code',
+    subagent: 'spawn',
+};
 export const REVIEWER_LABELS = {
     codex: 'Codex',
     claude: 'Claude',
@@ -27,12 +33,23 @@ function isRecord(value) {
 export function isReviewerId(value) {
     return typeof value === 'string' && REVIEWER_IDS.includes(value);
 }
+/** Unwrap a live volatile config reference; plain values pass through unchanged. */
+function unwrapVolatile(value) {
+    if (typeof value === 'object' &&
+        value !== null &&
+        'get' in value &&
+        typeof value.get === 'function') {
+        return value.get();
+    }
+    return value;
+}
 /** Fill missing review kinds with Codex; reject an unknown configured value. */
 export function normalizeReviewerPreferences(input = {}) {
-    if (!isRecord(input))
+    const raw = unwrapVolatile(input);
+    if (!isRecord(raw))
         throw new Error('reviewer preferences must be an object');
     const read = (kind) => {
-        const value = input[kind];
+        const value = unwrapVolatile(raw[kind]);
         if (value === undefined)
             return DEFAULT_REVIEWER_PREFERENCES[kind];
         if (!isReviewerId(value)) {

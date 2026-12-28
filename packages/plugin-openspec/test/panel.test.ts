@@ -271,6 +271,8 @@ const COPY: Record<string, string> = {
   'reviewers.title': 'Reviewer preferences',
   'reviewers.note':
     'Choose the reviewer tool for each review kind. Availability reflects tools registered in this profile, not the current session preset. Changes apply when the skill is loaded next.',
+  'reviewers.limits':
+    'Reviewer routing is guidance to the agent, not technical enforcement: the Host does not intercept a wrong reviewer tool call or enforce a read-only reviewer boundary.',
   'reviewers.spec': 'Spec review',
   'reviewers.lane': 'Lane review',
   'reviewers.integration': 'Integration review',
@@ -2448,6 +2450,9 @@ describe('OpenSpec root view', () => {
     const text = textOf(tree)
     expect(text).toContain('Reviewer preferences')
     expect(text).toContain('Availability reflects tools registered in this profile')
+    expect(text).toContain('not technical enforcement')
+    expect(text).toContain('does not intercept a wrong reviewer tool call')
+    expect(text).toContain('read-only reviewer boundary')
     expect(text).toContain('Host-effective in this profile: Codex (subagent_codex)')
     const selects = reviewerSelects(tree)
     expect(selects).toHaveLength(3)

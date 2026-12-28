@@ -24,6 +24,13 @@ export const REVIEWER_TOOLS: Readonly<Record<ReviewerId, string>> = {
   subagent: 'subagent',
 }
 
+/** Backing subagent provider names for the native and external reviewer tools. */
+export const REVIEWER_PROVIDERS: Readonly<Record<ReviewerId, string>> = {
+  codex: 'codex',
+  claude: 'claude-code',
+  subagent: 'spawn',
+}
+
 export const REVIEWER_LABELS: Readonly<Record<ReviewerId, string>> = {
   codex: 'Codex',
   claude: 'Claude',
@@ -56,11 +63,25 @@ export function isReviewerId(value: unknown): value is ReviewerId {
   return typeof value === 'string' && (REVIEWER_IDS as readonly string[]).includes(value)
 }
 
+/** Unwrap a live volatile config reference; plain values pass through unchanged. */
+function unwrapVolatile(value: unknown): unknown {
+  if (
+    typeof value === 'object' &&
+    value !== null &&
+    'get' in value &&
+    typeof (value as { get?: unknown }).get === 'function'
+  ) {
+    return (value as { get(): unknown }).get()
+  }
+  return value
+}
+
 /** Fill missing review kinds with Codex; reject an unknown configured value. */
 export function normalizeReviewerPreferences(input: unknown = {}): ReviewerPreferences {
-  if (!isRecord(input)) throw new Error('reviewer preferences must be an object')
+  const raw = unwrapVolatile(input)
+  if (!isRecord(raw)) throw new Error('reviewer preferences must be an object')
   const read = (kind: ReviewKind): ReviewerId => {
-    const value = input[kind]
+    const value = unwrapVolatile(raw[kind])
     if (value === undefined) return DEFAULT_REVIEWER_PREFERENCES[kind]
     if (!isReviewerId(value)) {
       throw new Error(`Unknown reviewer "${String(value)}" for ${kind} review`)

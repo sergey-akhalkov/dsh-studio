@@ -36,16 +36,38 @@ describe('reviewer preferences and routing', () => {
       lane: 'codex',
       integration: 'codex',
     })
-    expect(Config({})).toMatchObject({ reviewers: DEFAULT_REVIEWER_PREFERENCES })
+    const parsed = Config({}) as { reviewers?: unknown }
+    expect(normalizeReviewerPreferences(parsed.reviewers)).toEqual(DEFAULT_REVIEWER_PREFERENCES)
+  })
+
+  it('exposes volatile reviewer fields for the Plugins configuration form', () => {
+    const schema = Config as unknown as {
+      dict?: {
+        reviewers?: {
+          dict?: Record<string, { meta?: { volatile?: boolean } }>
+        }
+      }
+    }
+    for (const kind of ['spec', 'lane', 'integration']) {
+      expect(schema.dict?.reviewers?.dict?.[kind]?.meta?.volatile).toBe(true)
+    }
+    expect(
+      normalizeReviewerPreferences({
+        spec: { get: () => 'claude' },
+        lane: { get: () => 'subagent' },
+        integration: { get: () => 'codex' },
+      }),
+    ).toEqual({ spec: 'claude', lane: 'subagent', integration: 'codex' })
   })
 
   it('keeps each review kind preference and rejects an unknown ID', () => {
-    expect(
-      Config({
-        reviewers: { spec: 'claude', lane: 'codex', integration: 'subagent' },
-      }),
-    ).toMatchObject({
+    const parsed = Config({
       reviewers: { spec: 'claude', lane: 'codex', integration: 'subagent' },
+    }) as { reviewers?: unknown }
+    expect(normalizeReviewerPreferences(parsed.reviewers)).toEqual({
+      spec: 'claude',
+      lane: 'codex',
+      integration: 'subagent',
     })
     expect(() => Config({ reviewers: { integration: 'other' } })).toThrow()
     expect(() => normalizeReviewerPreferences({ integration: 'other' as never })).toThrow(
@@ -54,22 +76,25 @@ describe('reviewer preferences and routing', () => {
   })
 
   it('keeps existing runtime config fields when the schema validates them', () => {
-    expect(
-      Config({
-        autoInstall: false,
-        cacheDir: '/tmp/openspec-cache',
-        executable: '/opt/openspec',
-        updateIntervalHours: 12,
-        alwaysOn: false,
-        reviewers: { spec: 'claude' },
-      }),
-    ).toMatchObject({
+    const parsed = Config({
       autoInstall: false,
       cacheDir: '/tmp/openspec-cache',
       executable: '/opt/openspec',
       updateIntervalHours: 12,
       alwaysOn: false,
-      reviewers: { spec: 'claude', lane: 'codex', integration: 'codex' },
+      reviewers: { spec: 'claude' },
+    }) as Record<string, unknown> & { reviewers?: unknown }
+    expect(parsed).toMatchObject({
+      autoInstall: false,
+      cacheDir: '/tmp/openspec-cache',
+      executable: '/opt/openspec',
+      updateIntervalHours: 12,
+      alwaysOn: false,
+    })
+    expect(normalizeReviewerPreferences(parsed.reviewers)).toEqual({
+      spec: 'claude',
+      lane: 'codex',
+      integration: 'codex',
     })
   })
 

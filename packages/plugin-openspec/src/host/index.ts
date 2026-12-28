@@ -43,7 +43,12 @@ import {
 import { currentOpenSpecCli, invalidateOpenSpecCli, withOpenSpecCli } from './cli-context.js'
 import type { OpenSpecPluginConfig } from './config.js'
 import { loadExploreContextGuidance } from './explore-guidance.js'
-import { buildReviewerSettingsView } from './reviewers.js'
+import {
+  buildReviewerSettingsView,
+  REVIEWER_IDS,
+  REVIEWER_PROVIDERS,
+  REVIEWER_TOOLS,
+} from './reviewers.js'
 import { buildOpenSpecRulebook } from './rulebook.js'
 import { OpenSpecRuntimeError, OpenSpecRuntimeManager } from './runtime.js'
 import { registerOpenSpecSkills } from './skills.js'
@@ -1244,22 +1249,42 @@ interface ToolRegistryLike {
   getAll?(): readonly { readonly name: string }[]
 }
 
+interface SubagentRegistryLike {
+  getProvider?(name: string): unknown
+}
+
+const REVIEWER_PROVIDER_BY_TOOL = new Map(
+  REVIEWER_IDS.map((id) => [REVIEWER_TOOLS[id], REVIEWER_PROVIDERS[id]] as const),
+)
+
 function rulebookReviewerView(ctx: Context, preferences: unknown) {
   const unavailable = () => buildReviewerSettingsView(preferences, undefined)
   try {
     const tools = ctx.get('tools') as ToolRegistryLike | undefined
     if (tools === undefined) return unavailable()
+    let registeredTool: (tool: string) => boolean
     if (typeof tools.get === 'function') {
       const get = tools.get.bind(tools)
-      return buildReviewerSettingsView(preferences, (tool) => get(tool) !== undefined)
-    }
-    if (typeof tools.getAll === 'function') {
+      registeredTool = (tool) => get(tool) !== undefined
+    } else if (typeof tools.getAll === 'function') {
       const getAll = tools.getAll.bind(tools)
-      return buildReviewerSettingsView(preferences, (tool) =>
-        getAll().some((entry) => entry.name === tool),
-      )
+      registeredTool = (tool) => getAll().some((entry) => entry.name === tool)
+    } else {
+      return unavailable()
     }
-    return unavailable()
+    let subagents: SubagentRegistryLike | undefined
+    try {
+      subagents = ctx.get('subagents') as SubagentRegistryLike | undefined
+    } catch {
+      subagents = undefined
+    }
+    const isRegistered = (tool: string): boolean => {
+      if (registeredTool(tool)) return true
+      const provider = REVIEWER_PROVIDER_BY_TOOL.get(tool)
+      if (provider === undefined || typeof subagents?.getProvider !== 'function') return false
+      return subagents.getProvider(provider) !== undefined
+    }
+    return buildReviewerSettingsView(preferences, isRegistered)
   } catch {
     return unavailable()
   }

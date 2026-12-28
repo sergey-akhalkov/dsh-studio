@@ -32,9 +32,12 @@ const configSchema = z.object({
   alwaysOn: z.boolean().description('Show the always-on OpenSpec change-delegation section'),
   reviewers: z
     .object({
-      spec: reviewer.default('codex').description('Reviewer for spec and plan review'),
-      lane: reviewer.default('codex').description('Reviewer for lane reviews'),
-      integration: reviewer.default('codex').description('Reviewer for integration review'),
+      spec: reviewer.default('codex').volatile().description('Reviewer for spec and plan review'),
+      lane: reviewer.default('codex').volatile().description('Reviewer for lane reviews'),
+      integration: reviewer
+        .default('codex')
+        .volatile()
+        .description('Reviewer for integration review'),
     })
     .default({ spec: 'codex', lane: 'codex', integration: 'codex' })
     .description('Reviewer tool preferences; models stay with each provider'),

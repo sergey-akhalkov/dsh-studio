@@ -1509,6 +1509,7 @@ window.__ModuleLoader__.load({
       "rulebook.error": "The OpenSpec rules could not be loaded.",
       "reviewers.title": "Reviewer preferences",
       "reviewers.note": "Choose the reviewer tool for each review kind. Availability reflects tools registered in this profile, not the current session preset. Changes apply when the skill is loaded next.",
+      "reviewers.limits": "Reviewer routing is guidance to the agent, not technical enforcement: the Host does not intercept a wrong reviewer tool call or enforce a read-only reviewer boundary.",
       "reviewers.spec": "Spec review",
       "reviewers.lane": "Lane review",
       "reviewers.integration": "Integration review",
@@ -1760,6 +1761,7 @@ window.__ModuleLoader__.load({
       }) : null;
       return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "dsh-openspec-rule-card dsh-openspec-reviewers", children: [
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h4", { children: t("reviewers.title") }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-openspec-rule-text", children: t("reviewers.limits") }),
         readyReviewers === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-openspec-reviewers-unavailable", children: [
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-openspec-rule-text", role: "alert", children: t("reviewers.unavailable") }),
           props.onRetry === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_dsh_client_ui_primitives.Button, { type: "button", variant: "outline", size: "sm", onClick: props.onRetry, children: t("state.retry") })
