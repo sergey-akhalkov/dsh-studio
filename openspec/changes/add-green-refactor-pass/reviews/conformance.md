@@ -1,12 +1,11 @@
 # Conformance
 
 - **Change**: `add-green-refactor-pass`
-- **Reviewed tree**: `377d90caf` (base `914b4a005a6ad66f9e101bd7e48a409cfc407108`)
+- **Reviewed code tree**: `80a45489e` (base `914b4a005a6ad66f9e101bd7e48a409cfc407108`)
 - **Seam simplification pass**: run before conformance over the merged diff from
-  `914b4a005` to `377d90caf` (guidance, rulebook summaries, tests and generated outputs). No
+  `914b4a005` to `80a45489e` (guidance, rulebook summaries, tests and generated outputs). No
   duplicate mechanisms, state/rules or unnecessary adapters introduced by the change were found;
-  no safe simplification remained. No code changed after lane PASS at `788446ecc` except
-  generated outputs derived from that reviewed source.
+  no safe simplification remained. No code changed after the final lane PASS at `80a45489e`.
 
 ## Delta requirements and scenarios
 
@@ -34,12 +33,13 @@
 | --- | --- | --- |
 | Task-scoped post-GREEN simplification before lane review, behavior-preserving, no extra artifact | met | `delivery-guidance.md:89-96`; `skill-provider.test.ts:515-524`; tasks 1.1-1.2; `reviews/lane-1.md` |
 | Seam pass over merged diff before conformance/full gate, lane refresh on change | met | `delivery-guidance.md:112-119`; `skill-provider.test.ts:526-531`; task 2.2 result |
-| Update delta spec, guidance, rulebook summaries, tests and generated outputs | met | delta spec committed at `3fcd39d83`; guidance/rulebook/tests at `788446ecc`; generated outputs at `377d90caf`; `gen:check` 811 files match |
+| Update delta spec, guidance, rulebook summaries, tests and generated outputs | met | delta spec shortened at `0294ca63c`; guidance/rulebook/tests at `788446ecc`; integration repair at `81d4e4bfd`; vendor sync at `80a45489e`; `gen:check` 811 files match |
 | No new skill, reviewer, artifact, user gate or dependency; style stays non-blocking; no line-count target | met | `delivery-guidance.md:63-65` (style comments don't), `:93-94`, `:118-119`; no manifest or dependency changes; `skill-provider.test.ts:524-525`; design decision 3 |
 | D1 task pass inside behavior task | met | `delivery-guidance.md:89-96`; tasks 1.1-1.2; `reviews/lane-1.md` |
 | D2 seam pass before conformance; refresh lane reviews and checks if code changes | met | `delivery-guidance.md:112-119`; task 2.2 result; serial order in `tasks.md` 2.2-2.4 |
 | D3 bounded objective cleanup, no taste blocker, large architectural changes separate | met | `delivery-guidance.md:63-65`, `:92-94`, `:118-119`; `skill-provider.test.ts:515-531` |
-| D4 replacement wording within budget, rulebook match, test guards, clean generation | met | guidance is 10,207 of 10,240 UTF-8 bytes; `skill-provider.test.ts:494-513`; `rulebook.ts:82,97`; `rulebook.test.ts:52-53,75-76`; `gen:check` and `validate:repo` passed |
+| D4 replacement wording within budget, rulebook match, test guards, clean generation | met | guidance is 10,225 of 10,240 UTF-8 bytes; `skill-provider.test.ts:513-515,519-535`; `rulebook.ts:82,97`; `rulebook.test.ts:52-53,75-76`; `gen:check` 811 files match |
+| Surrounding guidance contracts preserved after compression | met | guidance `:81` keeps `disjoint paths, state and environment`; guidance `:106` keeps Git-diff reviewed-commit currentness and forbids external services/JSON/portable approvals; `skill-provider.test.ts:513-515` guards both; integration findings closed |
 
 ## Verification evidence
 
@@ -48,7 +48,8 @@
   packages/plugin-openspec/test/skill-provider.test.ts
   packages/plugin-openspec/test/rulebook.test.ts` passed 25/25.
 - `node scripts/build.ts` and `node scripts/generate.ts` wrote only the expected
-  `plugin-openspec/lib/rulebook.js` and setup-vendored copies.
+  `plugin-openspec/lib/rulebook.js` and setup-vendored copies; the integration-repair
+  regeneration updated only the vendored guidance copy.
 - `node scripts/generate.ts --check` reported 811 generated files match; `node
   scripts/validate-repo.ts` scanned 1823 files with no problems; Biome checks on the touched
-  TypeScript files passed.
+  TypeScript files passed. The full gate is recorded in `reviews/full-gate.md`.
