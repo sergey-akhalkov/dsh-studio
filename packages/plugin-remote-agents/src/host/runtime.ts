@@ -41,6 +41,7 @@ import {
   RemoteAgentsCluster,
 } from './cluster.js'
 import { BridgeError, PendingInteractionBridge } from './interaction-bridge.js'
+import { RemoteJoinCoordinator } from './join.js'
 import {
   applyLeadReplicatedCommand,
   initialLeadReplicatedState,
@@ -57,8 +58,13 @@ import {
 import {
   createDeferredMeshRaftTransport,
   createHostDiscovery,
+  createHostJoinTargetDiscovery,
   createHostMeshTransport,
+  createManagedMeshTransport,
+  DEFAULT_JOIN_DISCOVERY_PORT,
   type HostNetworkConfig,
+  type HostNetworkDiscoveryConfig,
+  parseDiscovery,
   parseHostNetworkConfig,
   REMOTE_AGENTS_RPC_METHODS,
 } from './network.js'
@@ -128,6 +134,8 @@ export interface RemoteAgentsHostConfig {
   readonly labels?: readonly string[]
   /** Machine-local listener/discovery/peer configuration. Omitted uses a loopback-only listener. */
   readonly network?: HostNetworkConfig
+  /** Optional LAN discovery override for the plugin-managed network/join flow. */
+  readonly discovery?: HostNetworkDiscoveryConfig
   readonly voters?: readonly string[]
   readonly initialWorkers?: readonly string[]
   readonly ownerTrustStalenessMs?: number
@@ -158,6 +166,7 @@ export interface ResolvedRemoteAgentsHostConfig {
   readonly resourceSlots?: readonly AdapterResourceSlot[]
   readonly labels: readonly string[]
   readonly network?: HostNetworkConfig
+  readonly discovery?: HostNetworkDiscoveryConfig
   readonly voters?: readonly string[]
   readonly workers?: readonly string[]
   readonly ownerTrustStalenessMs: number
@@ -284,6 +293,7 @@ export function resolveRemoteAgentsConfig(raw: unknown = {}): ResolvedRemoteAgen
   const clusterId = optionalId(raw.clusterId, 'clusterId')
   const resourceSlots = parseResourceSlots(raw.resourceSlots)
   const network = parseHostNetworkConfig(raw.network)
+  const discovery = parseDiscovery(raw.discovery)
   const voters = raw.voters === undefined ? undefined : stringArray(raw.voters, 'voters')
   const workers = raw.workers === undefined ? undefined : stringArray(raw.workers, 'workers')
   const maxTimeBudgetMs =
@@ -328,6 +338,7 @@ export function resolveRemoteAgentsConfig(raw: unknown = {}): ResolvedRemoteAgen
     ...(resourceSlots === undefined ? {} : { resourceSlots }),
     labels: stringArray(raw.labels, 'labels'),
     ...(network === undefined ? {} : { network }),
+    ...(discovery === undefined ? {} : { discovery }),
     ...(voters === undefined ? {} : { voters }),
     ...(workers === undefined ? {} : { workers }),
     ownerTrustStalenessMs: positiveNumber(
@@ -385,6 +396,7 @@ export interface RemoteAgentsHostOptions {
   readonly runtime?: ClusterRuntimeFactory
   readonly raft?: Omit<ClusterRaftOptions, 'stateMachine'>
   readonly network?: HostNetworkConfig
+  readonly discovery?: HostNetworkDiscoveryConfig
   readonly voters?: readonly string[]
   readonly initialWorkers?: readonly string[]
   readonly ownerTrustStalenessMs?: number
@@ -448,9 +460,11 @@ function meshRpcFailure(error: unknown): MeshRpcError {
  */
 export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
   readonly cluster: RemoteAgentsCluster
+  readonly onboarding: RemoteJoinCoordinator
   readonly workers: OrchestrationWorkers
   readonly interactions: PendingInteractionBridge
   private readonly options: RemoteAgentsHostOptions
+  private readonly managedNetworkEnabled: boolean
   private readonly replication: LeadReplicationHost
   private leadCached: RemoteAgentsLeadService | undefined
   private leadKey: string | undefined
@@ -482,6 +496,8 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
 
   constructor(options: RemoteAgentsHostOptions) {
     this.options = options
+    const managedNetworkEnabled = options.network === undefined
+    this.managedNetworkEnabled = managedNetworkEnabled
     this.interactions = new PendingInteractionBridge(
       options.wallClock === undefined ? {} : { now: options.wallClock },
     )
@@ -540,9 +556,10 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
     const raftEndpoints =
       options.raft?.endpoints ??
       (Object.keys(networkEndpoints).length === 0 ? undefined : networkEndpoints)
+    const discoveryConfig = options.discovery ?? options.network?.discovery
     const runtimeFactory: ClusterRuntimeFactory = options.runtime ?? {
       createListener: (context) => this.createNetworkListener(context),
-      ...(options.network?.discovery === undefined
+      ...(!managedNetworkEnabled && discoveryConfig === undefined
         ? {}
         : { createDiscovery: (context) => this.createNetworkDiscovery(context) }),
     }
@@ -569,6 +586,8 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
         ? {}
         : { invitationTtlMs: options.invitationTtlMs }),
       runtime: runtimeFactory,
+      managedNetwork: managedNetworkEnabled,
+      managedDiscoveryPort: discoveryConfig?.port ?? DEFAULT_JOIN_DISCOVERY_PORT,
       raft: {
         ...(options.raft ?? {}),
         ...(options.voters === undefined ? {} : { voters: options.voters }),
@@ -578,17 +597,34 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
         stateMachine,
       },
     })
+    this.onboarding = new RemoteJoinCoordinator({
+      cluster: this.cluster,
+      stateDir: options.stateDir,
+      ...(discoveryConfig === undefined ? {} : { discovery: discoveryConfig }),
+      ...(options.now === undefined ? {} : { now: options.now }),
+      ...(options.network?.requestTimeoutMs === undefined
+        ? {}
+        : { timeoutMs: options.network.requestTimeoutMs }),
+      onAdmittedPeer: (peer) => {
+        this.mesh?.upsertPeer({ id: peer.id, host: peer.host, port: peer.port })
+      },
+    })
     this.workers = options.workers ?? this.createWorkerDirectory()
   }
 
   async start(): Promise<ClusterLifecycleStatus> {
     const status = await this.cluster.start()
+    if (status.configured) {
+      await this.onboarding.reconcileAdmissions().catch(() => undefined)
+    }
     this.startTrustWatch()
     return status
   }
 
   async stop(): Promise<void> {
     this.disposeTools()
+    await this.onboarding.stopScan().catch(() => undefined)
+    await this.onboarding.stopServer().catch(() => undefined)
     if (this.trustTimer !== undefined) {
       clearInterval(this.trustTimer)
       this.trustTimer = undefined
@@ -909,17 +945,42 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
   private createNetworkListener(context: ClusterRuntimeContext): ClusterServiceHandle {
     return {
       start: async () => {
-        const mesh = createHostMeshTransport(this.options.network, context.nodeId)
+        const view = this.managedNetworkEnabled ? this.cluster.managedNetworkView() : undefined
+        const mesh =
+          view === undefined
+            ? createHostMeshTransport(this.options.network, context.nodeId)
+            : createManagedMeshTransport(
+                {
+                  host: view.host,
+                  port: view.port,
+                  pskKey: view.pskKey,
+                  peers: view.peers,
+                  ...(this.options.network?.requestTimeoutMs === undefined
+                    ? {}
+                    : { requestTimeoutMs: this.options.network.requestTimeoutMs }),
+                  ...(this.options.network?.maxBodyBytes === undefined
+                    ? {}
+                    : { maxBodyBytes: this.options.network.maxBodyBytes }),
+                },
+                context.nodeId,
+              )
         this.mesh = mesh
         this.registerRpcHandlers(mesh)
         try {
           await mesh.start()
+          if (this.managedNetworkEnabled) {
+            await this.onboarding.startServer()
+            this.cluster.updateManagedNetworkPorts(mesh.port, this.onboarding.serverPort() ?? 0)
+          }
         } catch (error) {
+          await this.onboarding.stopServer().catch(() => undefined)
+          await mesh.stop().catch(() => undefined)
           this.mesh = undefined
           throw error
         }
       },
       stop: async () => {
+        await this.onboarding.stopServer().catch(() => undefined)
         const mesh = this.mesh
         this.mesh = undefined
         if (mesh !== undefined) await mesh.stop()
@@ -932,7 +993,24 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
       start: async () => {
         const mesh = this.mesh
         if (mesh === undefined) throw new Error('mesh listener is not started')
-        const discovery = createHostDiscovery(this.options.network, context, mesh.port)
+        let discovery: MeshDiscovery | undefined
+        if (this.managedNetworkEnabled) {
+          const view = this.cluster.managedNetworkView()
+          if (view === undefined) return
+          discovery = createHostJoinTargetDiscovery(
+            this.options.discovery ?? { port: view.discoveryPort },
+            {
+              nodeId: context.nodeId,
+              label: context.label,
+              publicKey: context.publicKey,
+              onCandidate: context.onCandidate,
+            },
+            mesh.port,
+            view.joinPort,
+          )
+        } else {
+          discovery = createHostDiscovery(this.options.network, context, mesh.port)
+        }
         if (discovery === undefined) return
         this.discovery = discovery
         try {

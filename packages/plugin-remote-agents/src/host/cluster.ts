@@ -15,7 +15,7 @@
  * registration fields, `userVerified`, rpId/origin and can additionally call an
  * injected `OwnerRegistrationVerifier`.
  */
-import { createPrivateKey, createPublicKey, randomBytes } from 'node:crypto'
+import { createPrivateKey, createPublicKey, randomBytes, sign } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
@@ -260,6 +260,9 @@ export interface RemoteAgentsClusterOptions {
   readonly invitationTtlMs?: number
   readonly runtime?: ClusterRuntimeFactory
   readonly raft?: ClusterRaftOptions
+  /** Derive and persist network material automatically when no explicit network config exists. */
+  readonly managedNetwork?: boolean
+  readonly managedDiscoveryPort?: number
 }
 
 export interface ConfigureClusterInput {
@@ -270,6 +273,34 @@ export interface ConfigureClusterInput {
     readonly registration: OwnerDeviceRegistration
     readonly localConfirmation: boolean
   }
+}
+
+export interface ManagedJoinProvisioning {
+  readonly clusterId: string
+  readonly role: NodeRole
+  readonly invitationId: string
+  readonly credential: NodeCredential
+  readonly psk: string
+  readonly meshPort: number
+  readonly peers: readonly ManagedNetworkPeer[]
+  readonly voters: readonly string[]
+  readonly workers: readonly string[]
+  readonly endpoints: Readonly<Record<string, RaftPeerEndpoint>>
+}
+
+export interface ManagedNetworkPeer {
+  readonly id: string
+  readonly host: string
+  readonly port: number
+}
+
+export interface ManagedNetworkView {
+  readonly host: string
+  readonly port: number
+  readonly joinPort: number
+  readonly discoveryPort: number
+  readonly pskKey: Buffer
+  readonly peers: readonly ManagedNetworkPeer[]
 }
 
 export interface ClusterLifecycleStatus {
@@ -369,6 +400,36 @@ function isValidNodeId(value: unknown): value is string {
   return typeof value === 'string' && ID_PATTERN.test(value)
 }
 
+function isNetworkPort(value: unknown, allowZero: boolean): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value <= 65535 &&
+    (allowZero ? value >= 0 : value >= 1)
+  )
+}
+
+function isValidPsk(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 2048) return false
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(value)) return false
+  const bytes = Buffer.from(value, 'base64')
+  return bytes.length >= 16 && bytes.length <= 1024
+}
+
+function uniqueIds(value: readonly unknown[], label: string): string[] {
+  const result: string[] = []
+  for (const item of value) {
+    if (!isValidNodeId(item)) {
+      throw new ClusterError('invalid-config', `joined ${label} id is invalid`)
+    }
+    if (result.includes(item)) {
+      throw new ClusterError('invalid-config', `joined ${label} id is duplicated`)
+    }
+    result.push(item)
+  }
+  return result
+}
+
 function toClusterError(error: unknown, fallback: string): ClusterError {
   if (error instanceof ClusterError) return error
   if (error instanceof PairingError) {
@@ -385,6 +446,44 @@ function toClusterError(error: unknown, fallback: string): ClusterError {
     error instanceof Error ? error.message : 'cluster operation failed',
     { cause: error },
   )
+}
+
+function isDefiniteAdmissionFailure(error: unknown): boolean {
+  const code =
+    error instanceof ClusterError
+      ? error.code
+      : isRecord(error) && typeof error.code === 'string'
+        ? error.code
+        : undefined
+  if (code === undefined) return false
+  return new Set([
+    'confirmation-required',
+    'confirmation-mismatch',
+    'confirmation-invalid',
+    'invitation-expired',
+    'invitation-used',
+    'invalid-invitation',
+    'already-trusted',
+    'owner-proof-required',
+    'invalid-proof',
+    'binding-mismatch',
+    'unknown-owner-device',
+    'proof-expired',
+    'proof-not-yet-valid',
+    'proof-replayed',
+    'not-leader',
+    'not-configured',
+    'admin-forbidden',
+    'admin-unavailable',
+    'invalid-request',
+    'invalid-config',
+    'not-trusted',
+    'already-configured',
+    'owner-ui-required',
+    'local-confirmation-required',
+    'cluster-mismatch',
+    'membership-failed',
+  ]).has(code)
 }
 
 function isOwnerProof(value: unknown): value is OwnerProof {
@@ -698,6 +797,20 @@ interface ClusterConfigFile {
   readonly label?: string
 }
 
+interface ManagedNetworkFile {
+  readonly schema: 1
+  readonly clusterId: string
+  readonly psk: string
+  readonly host: string
+  readonly port: number
+  readonly joinPort: number
+  readonly discoveryPort: number
+  readonly peers: readonly ManagedNetworkPeer[]
+  readonly voters: readonly string[]
+  readonly workers: readonly string[]
+  readonly endpoints: Readonly<Record<string, RaftPeerEndpoint>>
+}
+
 interface IdentityFile {
   readonly schema: 1
   readonly nodeId: string
@@ -752,9 +865,12 @@ export class RemoteAgentsCluster {
   private readonly invitationTtlMs: number
   private readonly runtime: ClusterRuntimeFactory | undefined
   private readonly raftOptions: ClusterRaftOptions
+  private readonly managedNetwork: boolean
+  private readonly managedDiscoveryPort: number
   private clusterConfig: ClusterConfigFile | undefined
   private identity: NodeIdentity | undefined
   private localTrust: LocalTrustFile | undefined
+  private networkFile: ManagedNetworkFile | undefined
   private raft: RaftNode<ClusterReplicatedState> | undefined
   private handles: ClusterServiceHandle[] = []
   private readonly invitations = new Map<string, InvitationRecord>()
@@ -834,6 +950,14 @@ export class RemoteAgentsCluster {
     this.invitationTtlMs = invitationTtlMs
     this.runtime = options.runtime
     this.raftOptions = options.raft ?? {}
+    this.managedNetwork = options.managedNetwork === true
+    this.managedDiscoveryPort =
+      typeof options.managedDiscoveryPort === 'number' &&
+      Number.isSafeInteger(options.managedDiscoveryPort) &&
+      options.managedDiscoveryPort > 0 &&
+      options.managedDiscoveryPort <= 65535
+        ? options.managedDiscoveryPort
+        : 47824
   }
 
   get activationState(): ActivationState {
@@ -856,8 +980,119 @@ export class RemoteAgentsCluster {
     return join(this.stateDir, 'trust.json')
   }
 
+  private get networkPath(): string {
+    return join(this.stateDir, 'network.json')
+  }
+
   private get raftStatePath(): string {
     return join(this.stateDir, 'raft-state.json')
+  }
+
+  private readManagedNetworkFile(): ManagedNetworkFile | undefined {
+    if (!existsSync(this.networkPath)) return undefined
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(readFileSync(this.networkPath, 'utf8'))
+    } catch {
+      throw new ClusterError('invalid-state', 'managed network state is corrupt')
+    }
+    if (
+      !isRecord(parsed) ||
+      parsed.schema !== SCHEMA ||
+      typeof parsed.clusterId !== 'string' ||
+      !CLUSTER_ID_PATTERN.test(parsed.clusterId) ||
+      typeof parsed.psk !== 'string' ||
+      !isValidPsk(parsed.psk) ||
+      typeof parsed.host !== 'string' ||
+      parsed.host.trim() === '' ||
+      !isNetworkPort(parsed.port, true) ||
+      !isNetworkPort(parsed.joinPort, true) ||
+      !isNetworkPort(parsed.discoveryPort, false) ||
+      !Array.isArray(parsed.peers) ||
+      !Array.isArray(parsed.voters) ||
+      !Array.isArray(parsed.workers) ||
+      !isRecord(parsed.endpoints)
+    ) {
+      throw new ClusterError('invalid-state', 'managed network state is invalid')
+    }
+    const peers: ManagedNetworkPeer[] = []
+    for (const raw of parsed.peers) {
+      if (
+        !isRecord(raw) ||
+        !isValidNodeId(raw.id) ||
+        typeof raw.host !== 'string' ||
+        raw.host.trim() === '' ||
+        !isNetworkPort(raw.port, false)
+      ) {
+        throw new ClusterError('invalid-state', 'managed network peer is invalid')
+      }
+      peers.push({ id: raw.id, host: raw.host, port: raw.port })
+    }
+    const voters: string[] = []
+    for (const raw of parsed.voters) {
+      if (!isValidNodeId(raw)) throw new ClusterError('invalid-state', 'managed voter is invalid')
+      voters.push(raw)
+    }
+    const workers: string[] = []
+    for (const raw of parsed.workers) {
+      if (!isValidNodeId(raw)) throw new ClusterError('invalid-state', 'managed worker is invalid')
+      workers.push(raw)
+    }
+    const endpoints: Record<string, RaftPeerEndpoint> = {}
+    for (const [id, raw] of Object.entries(parsed.endpoints)) {
+      if (
+        !isValidNodeId(id) ||
+        !isRecord(raw) ||
+        typeof raw.host !== 'string' ||
+        raw.host.trim() === '' ||
+        !isNetworkPort(raw.port, false)
+      ) {
+        throw new ClusterError('invalid-state', 'managed network endpoint is invalid')
+      }
+      endpoints[id] = { host: raw.host, port: raw.port }
+    }
+    return {
+      schema: 1,
+      clusterId: parsed.clusterId,
+      psk: parsed.psk,
+      host: parsed.host,
+      port: parsed.port,
+      joinPort: parsed.joinPort,
+      discoveryPort: parsed.discoveryPort,
+      peers,
+      voters,
+      workers,
+      endpoints,
+    }
+  }
+
+  private persistManagedNetwork(): void {
+    if (this.networkFile === undefined) return
+    this.writePrivateJson(this.networkPath, this.networkFile)
+  }
+
+  private createManagedNetworkFile(
+    clusterId: string,
+    identity: NodeIdentity,
+    role: NodeRole,
+  ): ManagedNetworkFile {
+    const psk = randomBytes(32).toString('base64')
+    const voters = this.raftOptions.voters ?? (role === 'worker' ? [] : [identity.nodeId])
+    const workers =
+      this.raftOptions.workers ?? (role === 'worker' || role === 'both' ? [identity.nodeId] : [])
+    return {
+      schema: 1,
+      clusterId,
+      psk,
+      host: '0.0.0.0',
+      port: 0,
+      joinPort: 0,
+      discoveryPort: this.managedDiscoveryPort,
+      peers: [],
+      voters: [...voters],
+      workers: [...workers],
+      endpoints: { ...(this.raftOptions.endpoints ?? {}) },
+    }
   }
 
   /** Public lifecycle and leader status; owner/trust administration is admin-only. */
@@ -1022,11 +1257,14 @@ export class RemoteAgentsCluster {
     }
   }
 
-  private assertPairingAvailable(): void {
+  private assertPairingAvailable(allowUnconfigured = false): void {
     if (this.phase === 'disabled') {
       throw new ClusterError('pairing-unavailable', 'pairing is unavailable while disabled')
     }
-    if (this.phase !== 'configured' || this.identity === undefined) {
+    if (
+      this.identity === undefined ||
+      (this.phase !== 'configured' && !(allowUnconfigured && this.phase === 'enabled-unconfigured'))
+    ) {
       throw new ClusterError('not-configured', 'cluster setup is not configured')
     }
   }
@@ -1403,6 +1641,25 @@ export class RemoteAgentsCluster {
     }
     this.clusterConfig = storedConfig
     this.identity = storedIdentity
+    if (this.managedNetwork) {
+      this.networkFile = this.readManagedNetworkFile()
+      if (storedConfig !== undefined && storedIdentity !== undefined) {
+        if (
+          this.networkFile !== undefined &&
+          this.networkFile.clusterId !== storedConfig.clusterId
+        ) {
+          throw new ClusterError('cluster-mismatch', 'managed network belongs to another cluster')
+        }
+        if (this.networkFile === undefined) {
+          this.networkFile = this.createManagedNetworkFile(
+            storedConfig.clusterId,
+            storedIdentity,
+            storedConfig.role,
+          )
+          this.persistManagedNetwork()
+        }
+      }
+    }
     if (storedConfig?.setupEnabled === true && storedIdentity !== undefined) {
       const trust = this.readTrustFile(storedConfig.clusterId) ?? {
         schema: 1,
@@ -1433,6 +1690,7 @@ export class RemoteAgentsCluster {
     this.identity = undefined
     this.localTrust = undefined
     this.clusterConfig = undefined
+    this.networkFile = undefined
     this.invitations.clear()
     this.pendingJoins.clear()
     this.usedInvitations.clear()
@@ -1460,7 +1718,13 @@ export class RemoteAgentsCluster {
     this.assertAdminCaller(caller, { localOnly: true })
     await this.stopServices()
     const stamp = `${this.now()}-${randomBytes(4).toString('hex')}`
-    for (const file of ['identity.json', 'cluster.json', 'trust.json', 'raft-state.json']) {
+    for (const file of [
+      'identity.json',
+      'cluster.json',
+      'trust.json',
+      'network.json',
+      'raft-state.json',
+    ]) {
       const path = join(this.stateDir, file)
       if (!existsSync(path)) continue
       let backup = `${path}.bak-${stamp}`
@@ -1474,6 +1738,7 @@ export class RemoteAgentsCluster {
     this.identity = undefined
     this.localTrust = undefined
     this.clusterConfig = undefined
+    this.networkFile = undefined
     this.raft = undefined
     this.invitations.clear()
     this.pendingJoins.clear()
@@ -1634,18 +1899,523 @@ export class RemoteAgentsCluster {
       revoked: [],
       trustedAfterRevocations: {},
     }
+    let networkFile = this.networkFile
+    if (this.managedNetwork) {
+      if (networkFile === undefined) {
+        networkFile = this.createManagedNetworkFile(clusterId, identity, role)
+      } else if (networkFile.clusterId !== clusterId) {
+        throw new ClusterError('cluster-mismatch', 'managed network belongs to another cluster')
+      }
+    }
     this.ensurePrivateDir()
     if (existingIdentity === undefined) this.writeIdentityFile(identity)
     this.writePrivateJson(this.trustPath, trustFile)
+    if (networkFile !== undefined) this.writePrivateJson(this.networkPath, networkFile)
     this.writePrivateJson(this.configPath, configFile)
     this.identity = identity
     this.localTrust = trustFile
     this.clusterConfig = configFile
+    this.networkFile = networkFile
     try {
       await this.startConfiguredServices()
     } catch (error) {
       await this.stopServices()
       this.phase = 'enabled-unconfigured'
+      throw toClusterError(error, 'runtime-failed')
+    }
+    this.phase = 'configured'
+    this.syncLocalTrustFromReplicated()
+    return this.buildAdminStatus()
+  }
+
+  clockNow(): number {
+    return this.now()
+  }
+
+  /** Create the persistent node identity for an explicit unconfigured LAN join flow. */
+  ensureLocalIdentity(caller: AdminCaller): {
+    readonly nodeId: string
+    readonly publicKey: string
+    readonly fingerprint: string
+  } {
+    this.assertAdminCaller(caller, { localOnly: true })
+    const stored = this.identity ?? this.readIdentityFile()
+    let identity = stored
+    if (identity === undefined) {
+      try {
+        identity = generateNodeIdentity(this.options.nodeId)
+      } catch (error) {
+        throw toClusterError(error, 'invalid-identity')
+      }
+      this.writeIdentityFile(identity)
+    }
+    this.identity = identity
+    return {
+      nodeId: identity.nodeId,
+      publicKey: identity.publicKey,
+      fingerprint: deriveNodeFingerprint(identity.publicKey),
+    }
+  }
+
+  nodeSigningInfo(): {
+    readonly nodeId: string
+    readonly publicKey: string
+    readonly fingerprint: string
+    readonly label: string
+  } {
+    const identity = this.identity
+    if (identity === undefined) {
+      throw new ClusterError('not-configured', 'node identity is not available')
+    }
+    return {
+      nodeId: identity.nodeId,
+      publicKey: identity.publicKey,
+      fingerprint: deriveNodeFingerprint(identity.publicKey),
+      label: this.clusterConfig?.label ?? this.options.label ?? identity.nodeId,
+    }
+  }
+
+  signNodeMessage(text: string): string {
+    if (typeof text !== 'string') {
+      throw new ClusterError('invalid-config', 'node signature input is invalid')
+    }
+    const identity = this.identity
+    if (identity === undefined) {
+      throw new ClusterError('not-configured', 'node identity is not available')
+    }
+    return sign(null, Buffer.from(text, 'utf8'), identity.privateKey).toString('base64')
+  }
+
+  /** Managed network material for the runtime only; never exposed in status/admin JSON. */
+  managedNetworkView(): ManagedNetworkView | undefined {
+    if (!this.managedNetwork || this.networkFile === undefined) return undefined
+    return {
+      host: this.networkFile.host,
+      port: this.networkFile.port,
+      joinPort: this.networkFile.joinPort,
+      discoveryPort: this.networkFile.discoveryPort,
+      pskKey: Buffer.from(this.networkFile.psk, 'base64'),
+      peers: this.networkFile.peers.map((peer) => ({ ...peer })),
+    }
+  }
+
+  updateManagedNetworkPorts(port: number, joinPort: number): void {
+    if (!this.managedNetwork || this.networkFile === undefined) return
+    if (!isNetworkPort(port, true) || !isNetworkPort(joinPort, true)) {
+      throw new ClusterError('invalid-config', 'managed network port is invalid')
+    }
+    if (this.networkFile.port === port && this.networkFile.joinPort === joinPort) return
+    this.networkFile = { ...this.networkFile, port, joinPort }
+    this.persistManagedNetwork()
+  }
+
+  upsertManagedPeer(peer: ManagedNetworkPeer): void {
+    if (!this.managedNetwork || this.networkFile === undefined) return
+    if (
+      !isRecord(peer) ||
+      !isValidNodeId(peer.id) ||
+      typeof peer.host !== 'string' ||
+      peer.host.trim() === '' ||
+      !isNetworkPort(peer.port, false)
+    ) {
+      throw new ClusterError('invalid-config', 'managed network peer is invalid')
+    }
+    const peers = this.networkFile.peers.filter((item) => item.id !== peer.id)
+    const changed =
+      peers.length !== this.networkFile.peers.length ||
+      !this.networkFile.peers.some(
+        (item) => item.id === peer.id && item.host === peer.host && item.port === peer.port,
+      )
+    if (!changed) return
+    this.networkFile = {
+      ...this.networkFile,
+      peers: [...peers, { id: peer.id, host: peer.host, port: peer.port }],
+    }
+    this.persistManagedNetwork()
+  }
+
+  managedProvisioningSnapshot():
+    | {
+        readonly clusterId: string
+        readonly psk: string
+        readonly peers: readonly ManagedNetworkPeer[]
+        readonly voters: readonly string[]
+        readonly workers: readonly string[]
+        readonly endpoints: Readonly<Record<string, RaftPeerEndpoint>>
+      }
+    | undefined {
+    if (!this.managedNetwork || this.networkFile === undefined) return undefined
+    const raft = this.raft
+    const voters = [...this.networkFile.voters]
+    const workers = [...this.networkFile.workers]
+    const endpoints = { ...this.networkFile.endpoints }
+    const peerMap = new Map<string, ManagedNetworkPeer>()
+    for (const peer of this.networkFile.peers) peerMap.set(peer.id, { ...peer })
+    for (const [id, endpoint] of Object.entries(raft?.clusterEndpoints ?? {})) {
+      peerMap.set(id, { id, host: endpoint.host, port: endpoint.port })
+    }
+    return {
+      clusterId: this.clusterConfig?.clusterId ?? this.networkFile.clusterId,
+      psk: this.networkFile.psk,
+      peers: [...peerMap.values()],
+      voters: [...voters],
+      workers: [...workers],
+      endpoints: { ...endpoints },
+    }
+  }
+
+  /**
+   * Preflight and atomically admit a paired joiner as a worker with the owner's
+   * proof-carrying membership command. Pairing trust is rolled back if admission fails.
+   */
+  async approveJoinAdmission(
+    caller: AdminCaller,
+    input: {
+      readonly invitationId: string
+      readonly code: string
+      readonly endpoint: RaftPeerEndpoint
+      readonly proof?: OwnerProof
+    },
+    hooks?: {
+      readonly afterPairing?: (result: PairingResult) => void | Promise<void>
+    },
+  ): Promise<PairingResult> {
+    this.assertMutationCaller(caller)
+    this.assertConfigured()
+    if (!isRecord(input) || typeof input.invitationId !== 'string') {
+      throw new ClusterError('invalid-request', 'join approval input is invalid')
+    }
+    if (
+      !isRecord(input.endpoint) ||
+      typeof input.endpoint.host !== 'string' ||
+      input.endpoint.host.trim() === '' ||
+      !isNetworkPort(input.endpoint.port, false)
+    ) {
+      throw new ClusterError('invalid-config', 'join endpoint is invalid')
+    }
+    const pending = this.collectPendingPairings().find(
+      (item) => item.invitationId === input.invitationId,
+    )
+    if (pending === undefined) {
+      throw new ClusterError('unknown-pairing', 'pairing session not found')
+    }
+    if (!pending.joinerConfirmed) {
+      throw new ClusterError(
+        'confirmation-required',
+        'the joining PC must confirm the matching code first',
+      )
+    }
+    this.confirmPairingOnTrusted(caller, input.invitationId, input.code)
+    const joinerNodeId = pending.joinerNodeId
+    const endpoint = { host: input.endpoint.host, port: input.endpoint.port }
+    const raft = this.requireRaft()
+    const alreadyWorker = raft.workers.includes(joinerNodeId)
+    if (!alreadyWorker) {
+      this.assertProofPresent(input.proof)
+      const change: MembershipChange = {
+        kind: 'worker.add',
+        nodeId: joinerNodeId,
+        endpoint,
+        authorization: input.proof,
+      }
+      const policy = createRemoteAgentsMembershipPolicy(this.ownerConfig(), this.verifier)
+      const ingress = await policy.authorizeIngress(change, raft.state, this.wallClock())
+      if (!ingress.ok) throw new ClusterError(ingress.code, ingress.message)
+    }
+    const trustBefore =
+      this.localTrust === undefined
+        ? undefined
+        : {
+            ...this.localTrust,
+            trusted: this.localTrust.trusted.map((item) => ({ ...item })),
+            revoked: this.localTrust.revoked.map((item) => ({ ...item })),
+            trustedAfterRevocations: {
+              ...(this.localTrust.trustedAfterRevocations ?? {}),
+            },
+            ...(this.localTrust.ownCredential === undefined
+              ? {}
+              : { ownCredential: { ...this.localTrust.ownCredential } }),
+          }
+    this.upsertManagedPeer({
+      id: joinerNodeId,
+      host: endpoint.host,
+      port: endpoint.port,
+    })
+    let result: PairingResult | undefined
+    try {
+      result = this.completePairingInvitation(caller, input.invitationId)
+      await hooks?.afterPairing?.(result)
+      if (!alreadyWorker) {
+        await this.addNodeWorker(caller, joinerNodeId, endpoint, input.proof)
+      }
+      return result
+    } catch (error) {
+      if (result !== undefined) {
+        if (this.raft?.workers.includes(joinerNodeId) === true) {
+          this.upsertManagedPeer({
+            id: joinerNodeId,
+            host: endpoint.host,
+            port: endpoint.port,
+          })
+          return result
+        }
+        // Uncertain admission outcomes keep pairing trust and the completed
+        // pairing result until reconciliation proves non-commit.
+        if (isDefiniteAdmissionFailure(error)) {
+          if (trustBefore !== undefined) {
+            this.localTrust = trustBefore
+            this.persistTrust()
+          }
+          this.completedPairings.delete(input.invitationId)
+          throw error
+        }
+        throw error
+      }
+      if (trustBefore !== undefined) {
+        this.localTrust = trustBefore
+        this.persistTrust()
+      }
+      this.completedPairings.delete(input.invitationId)
+      throw error
+    }
+  }
+
+  hasCommittedMembership(nodeId: string): boolean {
+    if (!isValidNodeId(nodeId)) return false
+    this.syncLocalTrustFromReplicated()
+    return (
+      this.raft?.workers.includes(nodeId) === true || this.raft?.voters.includes(nodeId) === true
+    )
+  }
+
+  /** Remove an uncommitted pairing trust entry after an uncertain admission is reconciled. */
+  discardJoinTrust(nodeId: string, publicKey: string): void {
+    if (this.localTrust === undefined) return
+    if (this.hasCommittedMembership(nodeId)) return
+    const trusted = this.localTrust.trusted
+    const next = trusted.filter((item) => !(item.nodeId === nodeId && item.publicKey === publicKey))
+    if (next.length === trusted.length) return
+    this.updateLocalTrust({ ...this.localTrust, trusted: next })
+  }
+
+  restorePendingJoin(invitation: PairingInvitation, request: JoinRequest): void {
+    if (
+      !isRecord(invitation) ||
+      !isRecord(request) ||
+      typeof invitation.id !== 'string' ||
+      invitation.id === '' ||
+      typeof invitation.inviterNodeId !== 'string' ||
+      !isValidNodeId(invitation.inviterNodeId) ||
+      typeof invitation.inviterPublicKey !== 'string' ||
+      typeof invitation.createdAt !== 'number' ||
+      typeof invitation.expiresAt !== 'number' ||
+      typeof request.invitationId !== 'string' ||
+      request.invitationId !== invitation.id ||
+      typeof request.joinerNodeId !== 'string' ||
+      request.joinerNodeId !== this.identity?.nodeId ||
+      typeof request.joinerPublicKey !== 'string' ||
+      request.joinerPublicKey !== this.identity.publicKey ||
+      typeof request.proof !== 'string'
+    ) {
+      throw new ClusterError('invalid-invitation', 'pending join session is invalid')
+    }
+    if (this.pendingJoins.has(invitation.id)) return
+    this.pendingJoins.set(invitation.id, {
+      invitation: {
+        id: invitation.id,
+        inviterNodeId: invitation.inviterNodeId,
+        inviterPublicKey: invitation.inviterPublicKey,
+        createdAt: invitation.createdAt,
+        expiresAt: invitation.expiresAt,
+      },
+      request: { ...request },
+    })
+  }
+
+  /** Atomically adopt encrypted join provisioning on a fresh PC. */
+  async adoptManagedJoin(
+    caller: AdminCaller,
+    input: ManagedJoinProvisioning,
+  ): Promise<AdminStatus> {
+    this.assertAdminCaller(caller, { localOnly: true })
+    if (this.phase === 'configured') {
+      if (
+        this.clusterConfig?.clusterId === input.clusterId &&
+        this.identity?.nodeId === input.credential?.nodeId
+      ) {
+        return this.buildAdminStatus()
+      }
+      throw new ClusterError('already-configured', 'cluster setup is already configured')
+    }
+    if (this.phase !== 'enabled-unconfigured') {
+      throw new ClusterError('not-configured', 'cluster service is not started')
+    }
+    if (
+      !isRecord(input) ||
+      typeof input.clusterId !== 'string' ||
+      !CLUSTER_ID_PATTERN.test(input.clusterId) ||
+      (input.role !== 'voter' && input.role !== 'worker' && input.role !== 'both') ||
+      typeof input.invitationId !== 'string' ||
+      !isValidPsk(input.psk) ||
+      !isNetworkPort(input.meshPort, false) ||
+      !Array.isArray(input.peers) ||
+      !Array.isArray(input.voters) ||
+      !Array.isArray(input.workers) ||
+      !isRecord(input.endpoints) ||
+      !isRecord(input.credential)
+    ) {
+      throw new ClusterError('invalid-config', 'join provisioning is invalid')
+    }
+    const identity = this.identity ?? this.readIdentityFile()
+    if (identity === undefined) {
+      throw new ClusterError('invalid-identity', 'joining PC identity is required')
+    }
+    const pending = this.pendingJoins.get(input.invitationId)
+    if (pending === undefined) {
+      throw new ClusterError('invalid-invitation', 'joining pairing session is not known')
+    }
+    const credential = input.credential
+    if (
+      credential.nodeId !== identity.nodeId ||
+      credential.publicKey !== identity.publicKey ||
+      credential.invitationId !== input.invitationId ||
+      credential.issuerNodeId !== pending.invitation.inviterNodeId ||
+      credential.issuerPublicKey !== pending.invitation.inviterPublicKey ||
+      !verifyNodeCredential(credential, pending.invitation.inviterPublicKey)
+    ) {
+      throw new ClusterError('invalid-credential', 'node credential is invalid')
+    }
+    const voters = uniqueIds(input.voters, 'voter')
+    if (voters.length === 0) {
+      throw new ClusterError('invalid-config', 'joined cluster requires a voter')
+    }
+    const workers = uniqueIds(input.workers, 'worker')
+    const endpoints: Record<string, RaftPeerEndpoint> = {}
+    for (const [id, raw] of Object.entries(input.endpoints)) {
+      if (
+        !isValidNodeId(id) ||
+        !isRecord(raw) ||
+        typeof raw.host !== 'string' ||
+        raw.host.trim() === '' ||
+        !isNetworkPort(raw.port, false)
+      ) {
+        throw new ClusterError('invalid-config', 'join roster endpoint is invalid')
+      }
+      endpoints[id] = { host: raw.host, port: raw.port }
+    }
+    const peers: ManagedNetworkPeer[] = input.peers.map((raw) => {
+      if (
+        !isRecord(raw) ||
+        !isValidNodeId(raw.id) ||
+        typeof raw.host !== 'string' ||
+        raw.host.trim() === '' ||
+        !isNetworkPort(raw.port, false)
+      ) {
+        throw new ClusterError('invalid-config', 'join peer endpoint is invalid')
+      }
+      return { id: raw.id, host: raw.host, port: raw.port }
+    })
+    const existingConfig = this.readClusterConfig()
+    if (
+      existingConfig !== undefined &&
+      (existingConfig.clusterId !== input.clusterId || existingConfig.nodeId !== identity.nodeId)
+    ) {
+      throw new ClusterError(
+        'cluster-mismatch',
+        'existing configuration belongs to another cluster',
+      )
+    }
+    if (
+      existingConfig !== undefined &&
+      (existingConfig.rpId !== this.rpId || existingConfig.origin !== this.origin)
+    ) {
+      throw new ClusterError('origin-mismatch', 'cluster configuration is bound to another origin')
+    }
+    const inviterNodeId = pending.invitation.inviterNodeId
+    const inviterPublicKey = pending.invitation.inviterPublicKey
+    const existingTrust = this.readTrustFile(input.clusterId)
+    const trust: LocalTrustFile = existingTrust ?? {
+      schema: 1,
+      clusterId: input.clusterId,
+      trusted: [],
+      revoked: [],
+      trustedAfterRevocations: {},
+    }
+    const trustedInviter = trust.trusted.find(
+      (item) => item.nodeId === inviterNodeId && item.publicKey === inviterPublicKey,
+    ) ?? {
+      nodeId: inviterNodeId,
+      publicKey: inviterPublicKey,
+      fingerprint: deriveNodeFingerprint(inviterPublicKey),
+      credentialId: randomBytes(16).toString('hex'),
+      invitationId: input.invitationId,
+      pairedAt: this.now(),
+    }
+    const nextTrust: LocalTrustFile = {
+      ...trust,
+      trusted: sortTrusted([
+        ...trust.trusted.filter((item) => item.nodeId !== inviterNodeId),
+        trustedInviter,
+      ]),
+      revoked: trust.revoked.filter((item) => item.nodeId !== inviterNodeId),
+      ownCredential: { ...credential },
+      trustedAfterRevocations: { ...(trust.trustedAfterRevocations ?? {}) },
+    }
+    const label = existingConfig?.label ?? this.options.label
+    const configFile: ClusterConfigFile = {
+      schema: 1,
+      setupEnabled: true,
+      clusterId: input.clusterId,
+      nodeId: identity.nodeId,
+      rpId: this.rpId,
+      origin: this.origin,
+      role: input.role,
+      ...(label === undefined ? {} : { label }),
+    }
+    const networkFile: ManagedNetworkFile = {
+      schema: 1,
+      clusterId: input.clusterId,
+      psk: input.psk,
+      host: '0.0.0.0',
+      port: input.meshPort,
+      joinPort: this.networkFile?.joinPort ?? 0,
+      discoveryPort: this.networkFile?.discoveryPort ?? this.managedDiscoveryPort,
+      peers,
+      voters,
+      workers,
+      endpoints,
+    }
+    const previous = this.managedNetwork ? this.readManagedNetworkFile() : undefined
+    const previousConfig = existingConfig
+    this.ensurePrivateDir()
+    this.writePrivateJson(this.trustPath, nextTrust)
+    if (this.managedNetwork) this.writePrivateJson(this.networkPath, networkFile)
+    this.writePrivateJson(this.configPath, configFile)
+    this.identity = identity
+    this.localTrust = nextTrust
+    this.clusterConfig = configFile
+    if (this.managedNetwork) this.networkFile = networkFile
+    this.pendingJoins.delete(input.invitationId)
+    try {
+      await this.startConfiguredServices()
+    } catch (error) {
+      await this.stopServices()
+      this.phase = 'enabled-unconfigured'
+      try {
+        if (existingTrust === undefined) unlinkSync(this.trustPath)
+        else this.writePrivateJson(this.trustPath, existingTrust)
+        if (this.managedNetwork) {
+          if (previous === undefined) unlinkSync(this.networkPath)
+          else this.writePrivateJson(this.networkPath, previous)
+        }
+        if (previousConfig === undefined) unlinkSync(this.configPath)
+        else this.writePrivateJson(this.configPath, previousConfig)
+      } catch {
+        // Best-effort rollback of files written before startup failed.
+      }
+      this.localTrust = existingTrust
+      this.clusterConfig = previousConfig
+      if (this.managedNetwork) this.networkFile = previous
       throw toClusterError(error, 'runtime-failed')
     }
     this.phase = 'configured'
@@ -1665,9 +2435,12 @@ export class RemoteAgentsCluster {
     configFile: ClusterConfigFile,
   ): RaftNode<ClusterReplicatedState> {
     const options = this.raftOptions
-    const voters = options.voters ?? (configFile.role === 'worker' ? [] : [identity.nodeId])
+    const managed = this.managedNetwork ? this.networkFile : undefined
+    const voters =
+      options.voters ?? managed?.voters ?? (configFile.role === 'worker' ? [] : [identity.nodeId])
     const workers =
       options.workers ??
+      managed?.workers ??
       (configFile.role === 'worker' || configFile.role === 'both' ? [identity.nodeId] : [])
     if (voters.length === 0) {
       throw new ClusterError('invalid-config', 'a worker-only node requires the cluster voter list')
@@ -1677,11 +2450,12 @@ export class RemoteAgentsCluster {
       options.storage ?? new FileRaftStorage<ClusterReplicatedState>({ path: this.raftStatePath })
     const ownerConfig = this.ownerConfig(configFile.clusterId)
     const stateMachine = options.stateMachine
+    const endpoints = options.endpoints ?? managed?.endpoints
     return new RaftNode<ClusterReplicatedState>({
       id: identity.nodeId,
       voters,
       workers,
-      ...(options.endpoints === undefined ? {} : { initialEndpoints: options.endpoints }),
+      ...(endpoints === undefined ? {} : { initialEndpoints: endpoints }),
       learner,
       transport: options.transport ?? this.createTransport(),
       storage,
@@ -2041,7 +2815,7 @@ export class RemoteAgentsCluster {
   }
 
   beginJoin(caller: AdminCaller, invitation: PairingInvitation): JoinRequest {
-    this.assertPairingAvailable()
+    this.assertPairingAvailable(true)
     this.assertAdminCaller(caller)
     const identity = this.identity
     if (identity === undefined) {
@@ -2089,7 +2863,7 @@ export class RemoteAgentsCluster {
   }
 
   confirmJoin(caller: AdminCaller, invitationId: string, enteredCode: string): JoinerConfirmation {
-    this.assertPairingAvailable()
+    this.assertPairingAvailable(true)
     this.assertAdminCaller(caller)
     const identity = this.identity
     const pending = this.pendingJoins.get(invitationId)

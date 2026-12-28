@@ -220,6 +220,7 @@ export async function apply(rawCtx, rawConfig) {
         ...(config.clusterId === undefined ? {} : { clusterId: config.clusterId }),
         ...(config.invitationTtlMs === undefined ? {} : { invitationTtlMs: config.invitationTtlMs }),
         ...(config.network === undefined ? {} : { network: config.network }),
+        ...(config.discovery === undefined ? {} : { discovery: config.discovery }),
         ...(config.voters === undefined ? {} : { voters: config.voters }),
         ...(config.workers === undefined ? {} : { initialWorkers: config.workers }),
         ownerTrustStalenessMs: config.ownerTrustStalenessMs,

@@ -11,6 +11,15 @@ export interface DiscoveredCandidate {
     readonly publicKey: string;
     readonly seenAt: number;
 }
+export interface DiscoveredJoinTarget {
+    readonly nodeId: string;
+    readonly label: string;
+    readonly host: string;
+    readonly port: number;
+    readonly joinPort: number;
+    readonly publicKey: string;
+    readonly seenAt: number;
+}
 export interface DiscoveredMember {
     readonly nodeId: string;
     readonly label: string;
@@ -34,7 +43,7 @@ export interface DiscoveryMemberAuthenticator {
     verify(input: string, proof: string): boolean;
 }
 export interface MeshDiscoveryOptions {
-    readonly role: 'member' | 'available';
+    readonly role: 'member' | 'available' | 'join-target' | 'scan';
     readonly protocol: string;
     readonly nodeId: string;
     readonly label?: string;
@@ -49,6 +58,7 @@ export interface MeshDiscoveryOptions {
     readonly staleAfterMs?: number;
     readonly now?: () => number;
     readonly onCandidate?: (candidate: DiscoveredCandidate) => void;
+    readonly onJoinTarget?: (target: DiscoveredJoinTarget) => void;
     readonly onMember?: (member: DiscoveredMember) => void;
 }
 export declare class MeshDiscovery {

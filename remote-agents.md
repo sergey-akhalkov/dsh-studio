@@ -32,10 +32,12 @@ The setup ships the row disabled by default:
   sections. The bundle is off.
 - **enabled/unconfigured** — the bundle is enabled but cluster setup has not been started. The
   **Settings → Remote agents** administration page is reachable; no cluster listener, discovery,
-  Workspaces override or relation sections run.
+  Workspaces override or relation sections run. Choosing **Find clusters on this LAN** is an
+  explicit opt-in that opens only a scan-only discovery socket and grants no trust.
 - **configured** — the PC has an identity and cluster setup is enabled. The cluster service starts
-  and the plugin may show its Workspaces override (behind the explicit experimental flag) and the
-  two Session panel activity sources.
+  (including its authenticated mesh listener, LAN join target and plugin-owned join listener) and
+  the plugin may show its Workspaces override (behind the explicit experimental flag) and the two
+  Session panel activity sources.
 
 Enable the row in **Plugins → dsh-studio → Components → Remote agents**, or in a profile patch:
 
@@ -44,52 +46,67 @@ Enable the row in **Plugins → dsh-studio → Components → Remote agents**, o
   disabled: false
 ```
 
-Open **Settings → Remote agents** and configure the PC (with a first owner device) to create the PC
-identity and start the configured service. Disabling cluster setup stops the service, releases the
-Workspaces override and removes the relation sections. Enable **Workspaces integration
-(experimental)** in the same settings page only after local Workspaces parity is acceptable; turning
-it off returns the native Workspaces region immediately.
+Open **Settings → Remote agents**. On the first PC choose **Create cluster with this owner device**
+to create the identity and start the configured service. On another LAN PC open the same page,
+choose **Find clusters on this LAN**, request to join the discovered trusted PC and confirm the
+matching code shown on both PCs; after the trusted owner approves the PC with owner verification,
+the joiner receives the cluster id, generated network PSK, peer endpoints and roster over the
+encrypted pairing channel and syncs replicated membership and owner trust automatically. No console,
+script, pasted JSON, manual IP, PSK entry or config edit is needed. Disabling cluster setup stops
+the service, releases the Workspaces override and removes the relation sections. Enable
+**Workspaces integration (experimental)** in the same settings page only after local Workspaces
+parity is acceptable; turning it off returns the native Workspaces region immediately.
 
 ### Host configuration
 
 The rendered `dsh-studio-remote-agents` row accepts these optional fields in a profile patch; all
 defaults are inert or conservative:
 
-| Field                                      | Default                               | Meaning                                                                                                                                                                                                            |
-| ------------------------------------------ | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `stateDir`                                 | `$DSH_HOME/remote-agents`             | Owner-protected identity, roster and Raft/board state directory                                                                                                                                                    |
-| `rpId`, `origin`                           | `localhost`, `http://localhost:47823` | Fixed loopback WebAuthn RP ID and origin served by the plugin; configurable only before enrollment; changing it after enrollment requires fresh enrollment                                                         |
-| `hasOwnerUi`                               | `true`                                | Whether this PC has a local owner UI; headless, unattended or helper-only PCs set `false`                                                                                                                          |
-| `profileId`, `instanceId`                  | `default`                             | Composite remote-session identity fields for this DSH profile/instance; displayed with node, workspace and session ids                                                                                             |
-| `role`                                     | `voter`                               | Initial cluster role: `voter`, `worker` or `both`; the saved setup wins after configuration                                                                                                                        |
-| `nodeId`, `label`, `clusterId`             | derived                               | Initial identity overrides; identity and cluster id are persisted after setup                                                                                                                                      |
-| `allowedWorkspaceRoots`, `workspaces`      | empty                                 | Workspace allowlist for worker tasks and the remotely reachable read model; configured workspace ids and paths                                                                                                     |
-| `maxConcurrentRuns`                        | `4`                                   | Worker local concurrency limit                                                                                                                                                                                     |
-| `defaultTimeBudgetMs`, `defaultCostBudget` | `900000`, `1000000`                   | Worker-enforced per-task budgets                                                                                                                                                                                   |
-| `maxTimeBudgetMs`, `maxCostBudget`         | none                                  | Optional worker budget ceilings                                                                                                                                                                                    |
-| `resourceSlots`, `labels`                  | none, empty                           | Advertised exclusive resource slots and placement labels                                                                                                                                                           |
-| `network`                                  | loopback-only listener                | Authenticated peer listener and discovery: `host`, `port`, exactly one of `tls` (CA/cert/key paths) or `psk` (key path), explicit `peers` (`id`, `host`, `port`), optional `discovery` (`port`, targets, interval) |
-| `voters`, `workers`                        | node itself                           | Initial static voter and worker roster for multi-PC bootstrap; membership changes then replicate through Raft                                                                                                      |
-| `ownerTrustStalenessMs`                    | `30000`                               | Maximum age of the quorum confirmation a worker accepts for a relayed owner decision                                                                                                                               |
-| `peerCheckIntervalMs`                      | `1000`                                | How often a follower confirms continued trust with the leader; a terminal revocation stops its worker                                                                                                              |
-| `budgetSweepIntervalMs`                    | `1000`                                | Worker-side timer that enforces time and cost budgets without the lead                                                                                                                                             |
-| `costPerToken`                             | `1`                                   | Multiplier converting recorded DSH assistant usage tokens into worker cost-budget units                                                                                                                            |
+| Field                                      | Default                               | Meaning                                                                                                                                                                                                                                                                                            |
+| ------------------------------------------ | ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `stateDir`                                 | `$DSH_HOME/remote-agents`             | Owner-protected identity, roster and Raft/board state directory                                                                                                                                                                                                                                    |
+| `rpId`, `origin`                           | `localhost`, `http://localhost:47823` | Fixed loopback WebAuthn RP ID and origin served by the plugin; configurable only before enrollment; changing it after enrollment requires fresh enrollment                                                                                                                                         |
+| `hasOwnerUi`                               | `true`                                | Whether this PC has a local owner UI; headless, unattended or helper-only PCs set `false`                                                                                                                                                                                                          |
+| `profileId`, `instanceId`                  | `default`                             | Composite remote-session identity fields for this DSH profile/instance; displayed with node, workspace and session ids                                                                                                                                                                             |
+| `role`                                     | `voter`                               | Initial cluster role: `voter`, `worker` or `both`; the saved setup wins after configuration                                                                                                                                                                                                        |
+| `nodeId`, `label`, `clusterId`             | derived                               | Initial identity overrides; identity and cluster id are persisted after setup                                                                                                                                                                                                                      |
+| `allowedWorkspaceRoots`, `workspaces`      | empty                                 | Workspace allowlist for worker tasks and the remotely reachable read model; configured workspace ids and paths                                                                                                                                                                                     |
+| `maxConcurrentRuns`                        | `4`                                   | Worker local concurrency limit                                                                                                                                                                                                                                                                     |
+| `defaultTimeBudgetMs`, `defaultCostBudget` | `900000`, `1000000`                   | Worker-enforced per-task budgets                                                                                                                                                                                                                                                                   |
+| `maxTimeBudgetMs`, `maxCostBudget`         | none                                  | Optional worker budget ceilings                                                                                                                                                                                                                                                                    |
+| `resourceSlots`, `labels`                  | none, empty                           | Advertised exclusive resource slots and placement labels                                                                                                                                                                                                                                           |
+| `network`                                  | plugin-managed LAN onboarding         | Optional explicit static transport override: `host`, `port`, exactly one of `tls` (CA/cert/key paths) or `psk` (key path), explicit `peers` (`id`, `host`, `port`), optional `discovery` (`port`, targets, interval). Omitted enables plugin-generated network material, join target and discovery |
+| `discovery`                                | LAN broadcast on UDP `47824`          | Optional discovery port/targets/interval override for the plugin-managed network and join flow                                                                                                                                                                                                     |
+| `voters`, `workers`                        | node itself                           | Initial static voter and worker roster for multi-PC bootstrap; membership changes then replicate through Raft                                                                                                                                                                                      |
+| `ownerTrustStalenessMs`                    | `30000`                               | Maximum age of the quorum confirmation a worker accepts for a relayed owner decision                                                                                                                                                                                                               |
+| `peerCheckIntervalMs`                      | `1000`                                | How often a follower confirms continued trust with the leader; a terminal revocation stops its worker                                                                                                                                                                                              |
+| `budgetSweepIntervalMs`                    | `1000`                                | Worker-side timer that enforces time and cost budgets without the lead                                                                                                                                                                                                                             |
+| `costPerToken`                             | `1`                                   | Multiplier converting recorded DSH assistant usage tokens into worker cost-budget units                                                                                                                                                                                                            |
 
-With `network` omitted, the Host binds a loopback-only listener with an ephemeral in-memory PSK and
-no peers, so a single PC starts the cluster without exposing a LAN port. For a multi-PC cluster,
-give every PC the same `clusterId`, a fixed listener port, the same TLS or PSK
-transport material, explicit `peers`, and the initial `voters`/`workers` roster. The Host tests
-cover real loopback listener start/stop, discovery, two-node election and replication, network
-pairing and confirmation, remote lead `open`/`stream`/`prompt`, remote worker dispatch and
-revocation over the authenticated peer transport.
+With `network` omitted, the plugin generates owner-protected network material under the Harness home,
+binds the authenticated mesh listener and join listener, and publishes a public LAN join target
+(node id, label, mesh port, join port, public key and timestamp only). A generated random network PSK
+stays in `network.json` and is delivered to a joiner only inside the authenticated, X25519-encrypted
+provisioning payload after both code confirmations and owner-approved membership admission. Explicit
+`network` configurations keep the static TLS/PSK/peer bootstrap path for existing deployments and
+advanced tests. The Host tests cover real loopback listener start/stop, discovery, two-peer
+election and replication, network pairing and confirmation, remote lead `open`/`stream`/`prompt`,
+remote worker dispatch and revocation over the authenticated peer transport, plus console-free
+two-PC LAN onboarding with deny, expiry, mismatch, retry, restart and reconciliation cases.
 
 ## Pairing, roles and administration
 
-Every PC creates its own persistent node identity. Pairing uses an expiring single-use invitation
-and a short fingerprint/code shown on both PCs; a person confirms the matching code locally on the
-joining PC and on an already-trusted PC. Discovery only offers a candidate in the admin surface and
-never grants trust or membership. Failed, mismatched, expired or reused invitations write no
-credential or roster change.
+Every PC creates its own persistent node identity. In the primary LAN flow the trusted configured PC
+publishes a join target and accepts a signed join request on its plugin-owned join listener; a fresh
+PC explicitly opts in to scan-only discovery, requests to join and sees the same short code as the
+trusted PC. Both sides confirm the code; the trusted owner approves membership with owner
+verification. Discovery and join requests alone never grant trust or membership. Pending denial,
+expiry or a mismatched code commits no credential, trust or roster change. An approved admission is
+persisted and resumable across lost responses, invitation expiry and trusted restart without
+duplicate enrollment; the joiner reports success only after provisioning and replicated membership
+and owner trust are observed. Pending authentication explicitly rejects unresolved admissions until
+the correlated membership operation conclusively commits or cannot commit. Manual invitation JSON
+remains only as an advanced fallback for explicit static-network deployments.
 
 Each trusted node has a replicated role:
 

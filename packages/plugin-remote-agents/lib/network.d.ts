@@ -1,4 +1,5 @@
-import { MeshDiscovery, MeshTransport, type RaftTransport } from '@dsh-studio/mesh-core';
+import { type DiscoveredJoinTarget, MeshDiscovery, MeshTransport, type RaftTransport } from '@dsh-studio/mesh-core';
+export declare const DEFAULT_JOIN_DISCOVERY_PORT = 47824;
 export declare const REMOTE_AGENTS_RPC_METHODS: {
     readonly leadOpen: "remote-agents.lead.open";
     readonly leadStream: "remote-agents.lead.stream";
@@ -51,10 +52,21 @@ export interface HostNetworkConfig {
     readonly requestTimeoutMs?: number;
     readonly maxBodyBytes?: number;
 }
+export declare function parseDiscovery(value: unknown): HostNetworkDiscoveryConfig | undefined;
+export interface ManagedHostNetwork {
+    readonly host: string;
+    readonly port: number;
+    readonly pskKey: Buffer;
+    readonly peers: readonly HostNetworkPeerConfig[];
+    readonly requestTimeoutMs?: number;
+    readonly maxBodyBytes?: number;
+}
 /** Parse the optional machine-local network block; rejecting partial/mixed auth configs. */
 export declare function parseHostNetworkConfig(value: unknown): HostNetworkConfig | undefined;
 /** Create the authenticated mesh listener for one node; caller starts and stops it. */
 export declare function createHostMeshTransport(config: HostNetworkConfig | undefined, nodeId: string): MeshTransport;
+/** Authenticated mesh transport backed by plugin-generated managed network material. */
+export declare function createManagedMeshTransport(network: ManagedHostNetwork, nodeId: string): MeshTransport;
 /** Optional UDP discovery, advertising this node only as a join candidate. */
 export declare function createHostDiscovery(config: HostNetworkConfig | undefined, context: {
     readonly nodeId: string;
@@ -70,5 +82,22 @@ export declare function createHostDiscovery(config: HostNetworkConfig | undefine
         readonly seenAt: number;
     }) => void;
 }, meshPort: number): MeshDiscovery | undefined;
+/** Configured trusted PC discovery: a public join target only, never cluster secrets. */
+export declare function createHostJoinTargetDiscovery(discoveryConfig: HostNetworkDiscoveryConfig | undefined, context: {
+    readonly nodeId: string;
+    readonly label: string;
+    readonly publicKey: string;
+    readonly onCandidate?: (candidate: {
+        readonly nodeId: string;
+        readonly label: string;
+        readonly host: string;
+        readonly port: number;
+        readonly joinPort: number;
+        readonly publicKey: string;
+        readonly seenAt: number;
+    }) => void;
+}, meshPort: number, joinPort: number): MeshDiscovery | undefined;
+/** Fresh PC opt-in scan: listens for trusted join targets and never announces or trusts. */
+export declare function createHostJoinScanDiscovery(discoveryConfig: HostNetworkDiscoveryConfig | undefined, nodeId: string, onJoinTarget: (target: DiscoveredJoinTarget) => void): MeshDiscovery;
 /** Raft transport backed by the mesh listener, resolved lazily when the listener starts. */
 export declare function createDeferredMeshRaftTransport(getMesh: () => MeshTransport | undefined, timeoutMs?: number): RaftTransport;

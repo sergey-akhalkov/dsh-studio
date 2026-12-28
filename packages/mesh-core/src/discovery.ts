@@ -40,6 +40,16 @@ export interface DiscoveredCandidate {
   readonly seenAt: number
 }
 
+export interface DiscoveredJoinTarget {
+  readonly nodeId: string
+  readonly label: string
+  readonly host: string
+  readonly port: number
+  readonly joinPort: number
+  readonly publicKey: string
+  readonly seenAt: number
+}
+
 export interface DiscoveredMember {
   readonly nodeId: string
   readonly label: string
@@ -78,7 +88,7 @@ export interface DiscoveryMemberAuthenticator {
 }
 
 export interface MeshDiscoveryOptions {
-  readonly role: 'member' | 'available'
+  readonly role: 'member' | 'available' | 'join-target' | 'scan'
   readonly protocol: string
   readonly nodeId: string
   readonly label?: string
@@ -93,6 +103,7 @@ export interface MeshDiscoveryOptions {
   readonly staleAfterMs?: number
   readonly now?: () => number
   readonly onCandidate?: (candidate: DiscoveredCandidate) => void
+  readonly onJoinTarget?: (target: DiscoveredJoinTarget) => void
   readonly onMember?: (member: DiscoveredMember) => void
 }
 
@@ -130,7 +141,12 @@ export class MeshDiscovery {
   private readonly options: MeshDiscoveryOptions
 
   constructor(options: MeshDiscoveryOptions) {
-    if (options.role !== 'member' && options.role !== 'available') {
+    if (
+      options.role !== 'member' &&
+      options.role !== 'available' &&
+      options.role !== 'join-target' &&
+      options.role !== 'scan'
+    ) {
       throw new Error('discovery role is invalid')
     }
     if (typeof options.protocol !== 'string' || !PROTOCOL_PATTERN.test(options.protocol)) {
@@ -139,9 +155,11 @@ export class MeshDiscovery {
     if (typeof options.nodeId !== 'string' || !ID_PATTERN.test(options.nodeId)) {
       throw new Error('discovery nodeId is invalid')
     }
-    if (!isPort(options.port)) throw new Error('discovery port is invalid')
+    if (options.role !== 'scan' && !isPort(options.port)) {
+      throw new Error('discovery port is invalid')
+    }
     if (!isPort(options.discoveryPort)) throw new Error('discovery discoveryPort is invalid')
-    if (options.role === 'available') {
+    if (options.role === 'available' || options.role === 'join-target') {
       if (!isPort(options.joinPort)) throw new Error('discovery joinPort is invalid')
       if (!isValidPublicKey(options.publicKey)) throw new Error('discovery publicKey is invalid')
     }
@@ -226,9 +244,11 @@ export class MeshDiscovery {
       }
       this.socket = socket
       socket.setBroadcast(true)
-      this.announce()
-      this.timer = setInterval(() => this.announce(), this.intervalMs)
-      this.timer.unref?.()
+      if (this.options.role !== 'scan') {
+        this.announce()
+        this.timer = setInterval(() => this.announce(), this.intervalMs)
+        this.timer.unref?.()
+      }
     })()
     this.startPromise = promise
     try {
@@ -264,6 +284,7 @@ export class MeshDiscovery {
   announce(): void {
     const socket = this.socket
     if (socket === undefined) return
+    if (this.options.role === 'scan') return
     const ts = this.now()
     let packet: string
     if (this.options.role === 'member') {
@@ -295,6 +316,18 @@ export class MeshDiscovery {
         port: this.options.port,
         ts,
         proof,
+      })
+    } else if (this.options.role === 'join-target') {
+      packet = JSON.stringify({
+        t: this.protocol,
+        v: DISCOVERY_PROTOCOL_VERSION,
+        kind: 'join-target',
+        nodeId: this.nodeId,
+        label: this.label,
+        port: this.options.port,
+        joinPort: this.options.joinPort,
+        publicKey: this.options.publicKey,
+        ts,
       })
     } else {
       packet = JSON.stringify({
@@ -333,7 +366,8 @@ export class MeshDiscovery {
     }
     if (!isRecord(parsed)) return
     if (parsed.t !== this.protocol || parsed.v !== DISCOVERY_PROTOCOL_VERSION) return
-    if (parsed.kind !== 'member' && parsed.kind !== 'available') return
+    if (parsed.kind !== 'member' && parsed.kind !== 'available' && parsed.kind !== 'join-target')
+      return
     if (typeof parsed.nodeId !== 'string' || !ID_PATTERN.test(parsed.nodeId)) return
     if (parsed.nodeId === this.nodeId) return
     if (!isPort(parsed.port)) return
@@ -384,6 +418,22 @@ export class MeshDiscovery {
       return
     }
     if (!isPort(parsed.joinPort) || !isValidPublicKey(parsed.publicKey)) return
+    if (parsed.kind === 'join-target') {
+      try {
+        this.options.onJoinTarget?.({
+          nodeId: parsed.nodeId,
+          label,
+          host: rinfo.address,
+          port: parsed.port,
+          joinPort: parsed.joinPort,
+          publicKey: parsed.publicKey,
+          seenAt: this.now(),
+        })
+      } catch {
+        // Listener failures must not break discovery.
+      }
+      return
+    }
     try {
       this.options.onCandidate?.({
         nodeId: parsed.nodeId,

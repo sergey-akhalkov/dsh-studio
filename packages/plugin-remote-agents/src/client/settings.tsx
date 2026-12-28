@@ -1,4 +1,4 @@
-import { type ReactNode, useState, useSyncExternalStore } from 'react'
+import { type ReactNode, useEffect, useState, useSyncExternalStore } from 'react'
 import {
   adminAction,
   beginAdminAssertion,
@@ -8,8 +8,8 @@ import {
 } from './api.js'
 import { openOwnerPage } from './browser.js'
 import { captureFocusRestorer } from './focus.js'
-import { memberConfigurePayload } from './interaction.js'
 import type { Translate } from './locale.js'
+import { joinPresentation, LanJoinClient } from './onboarding.js'
 import { type NodeRole, roleChangeKinds, roleLabel, roleOfNode } from './roles.js'
 import {
   type HostRuntime,
@@ -43,18 +43,36 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
   const [ownerLabel, setOwnerLabel] = useState('')
   const [invitationText, setInvitationText] = useState<string>('')
   const [pairingCode, setPairingCode] = useState<Record<string, string>>({})
-  const [joinInvitation, setJoinInvitation] = useState('')
-  const [joinNode, setJoinNode] = useState('')
-  const [joinId, setJoinId] = useState('')
-  const [joinCode, setJoinCode] = useState('')
   const [roleTargets, setRoleTargets] = useState<Record<string, NodeRole>>({})
 
   const admin = state.admin as AdminStatus | undefined
+  const join = state.join
+  const joinView = joinPresentation(join)
+  const joinClient = new LanJoinClient((body) => adminAction(body))
   const owners = admin?.owners ?? []
   const signingCredential =
     owners.find((owner) => owner.credentialId === preferred)?.credentialId ??
     owners[0]?.credentialId
   const configured = admin?.configured === true || state.configured
+
+  useEffect(() => {
+    if (!joinView.polling) return
+    let active = true
+    const timer = setInterval(() => {
+      void (async () => {
+        try {
+          await joinClient.poll()
+          if (active) await props.host.refresh()
+        } catch {
+          // The next refresh surfaces a transport or admission error state.
+        }
+      })()
+    }, 1200)
+    return () => {
+      active = false
+      clearInterval(timer)
+    }
+  }, [joinView.polling, join?.stage, props.host])
 
   const run = async (action: () => Promise<void>): Promise<void> => {
     const restoreFocus = captureFocusRestorer()
@@ -77,6 +95,7 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
     readonly registration?: unknown
     readonly targetCredentialId?: string
     readonly nodeId?: string
+    readonly invitationId?: string
   }): Promise<unknown> => {
     if (signingCredential === undefined) {
       throw new Error(t('No trusted owner device is available to prove this action'))
@@ -134,13 +153,52 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
     setOwnerLabel('')
   }
 
-  const configureAsMember = async (): Promise<void> => {
-    await adminAction(memberConfigurePayload(role))
+  const startLanScan = async (): Promise<void> => {
+    await joinClient.scan()
     setNotice(
       t(
-        'This PC joined the cluster as an additional member. Owner trust comes from the replicated cluster.',
+        'Looking for clusters on this LAN. Only discovered join targets are listed; discovery grants no trust.',
       ),
     )
+  }
+
+  const requestToJoin = async (targetNodeId: string): Promise<void> => {
+    const next = await joinClient.requestToJoin(targetNodeId)
+    if (next.code !== undefined) {
+      setNotice(t('Join request sent. Compare and confirm the matching code on this PC.'))
+    }
+  }
+
+  const confirmLanJoin = async (): Promise<void> => {
+    const current = props.host.state.getSnapshot().join
+    await joinClient.confirmCode(current?.code)
+    setNotice(t('Code confirmed. Waiting for approval on the trusted PC.'))
+  }
+
+  const retryLanJoin = async (): Promise<void> => {
+    await joinClient.cancel()
+    await joinClient.scan()
+    setNotice(t('Discovery restarted. Choose the trusted PC and request to join again.'))
+  }
+
+  const cancelLanJoin = async (): Promise<void> => {
+    await joinClient.cancel()
+    setNotice(t('Join request canceled.'))
+  }
+
+  const approveLanJoin = async (pending: {
+    readonly invitationId: string
+    readonly joinerNodeId: string
+    readonly code?: string
+  }): Promise<void> => {
+    const code = pending.code ?? ''
+    if (code === '') throw new Error(t('The matching code is not available yet'))
+    const proof = await assertWithOwner({
+      action: 'join.approve',
+      invitationId: pending.invitationId,
+    })
+    await joinClient.approve(pending.invitationId, code, proof)
+    setNotice(t('PC {node} approved and added as a worker.', { node: pending.joinerNodeId }))
   }
 
   const removeOwner = async (owner: OwnerDevice): Promise<void> => {
@@ -184,35 +242,6 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
     }
     await adminAction({ action: 'pair.deny', invitationId })
     setNotice(t('Pairing request from {node} denied.', { node: joinerNodeId }))
-  }
-
-  const joinPairing = async (): Promise<void> => {
-    const invitation = JSON.parse(joinInvitation)
-    if (joinCode.trim() === '') {
-      const result = await adminAction<{ code: string }>({
-        action: 'pair.join.begin',
-        invitation,
-        inviterNodeId: joinNode.trim(),
-        invitationId: joinId.trim(),
-      })
-      setJoinCode(result.code)
-      setNotice(
-        t(
-          'Matching code: {code}. Enter it on the trusted PC, confirm it there, then click Join PC again.',
-          { code: result.code },
-        ),
-      )
-      return
-    }
-    await adminAction({
-      action: 'pair.join',
-      invitation,
-      inviterNodeId: joinNode.trim(),
-      invitationId: joinId.trim(),
-      code: joinCode.trim(),
-    })
-    setJoinCode('')
-    setNotice(t('Joined the trusted PC.'))
   }
 
   const revokeNode = async (nodeId: string): Promise<void> => {
@@ -271,6 +300,11 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
           {error}
         </div>
       )}
+      {configured && join?.stage === 'joined' ? (
+        <div className="ra-settings-notice ok" role="status">
+          {t('This PC joined the cluster.')}
+        </div>
+      ) : null}
       {busy ? (
         <div className="ra-settings-notice" role="status">
           {t('Working…')}
@@ -316,6 +350,199 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
           })}
         </div>
       )}
+      {!configured ? (
+        <>
+          <h3>{t('Create a cluster on this PC')}</h3>
+          <p>
+            {t(
+              'Create the first cluster with this PC’s owner device. Other PCs on this LAN can then find this PC and request to join from their own Settings page.',
+            )}
+          </p>
+          <div className="ra-settings-row">
+            <input
+              type="text"
+              placeholder={t('Owner device label (optional)')}
+              aria-label={t('Owner device label')}
+              value={ownerLabel}
+              onChange={(event) => setOwnerLabel(event.target.value)}
+            />
+            <select
+              aria-label={t('This PC role')}
+              value={role}
+              onChange={(event) => setRole(event.target.value)}
+            >
+              <option value="voter">{t('Voter')}</option>
+              <option value="worker">{t('Worker')}</option>
+              <option value="both">{t('Voter and worker')}</option>
+            </select>
+            <button
+              type="button"
+              className="ra-btn ra-primary"
+              disabled={busy || state.owner?.state !== 'running'}
+              onClick={() => void run(enrollOwner)}
+            >
+              {t('Create cluster with this owner device')}
+            </button>
+          </div>
+
+          <h3>{t('Join a cluster on this LAN')}</h3>
+          <p>
+            {t(
+              'Find a trusted PC on this LAN. Discovery only lists join targets and never enrolls this PC or grants trust.',
+            )}
+          </p>
+          <div className="ra-settings-row">
+            <button
+              type="button"
+              className="ra-btn ra-primary"
+              disabled={busy}
+              onClick={() => void run(startLanScan)}
+            >
+              {join?.scanning ? t('Searching…') : t('Find clusters on this LAN')}
+            </button>
+            {join?.scanning ? (
+              <button
+                type="button"
+                className="ra-btn"
+                disabled={busy}
+                onClick={() =>
+                  void run(async () => {
+                    await joinClient.stopScan()
+                  })
+                }
+              >
+                {t('Stop searching')}
+              </button>
+            ) : null}
+          </div>
+          {join?.scanning ? (
+            <div className="ra-settings-notice" role="status">
+              {t('Looking for clusters on this LAN…')}
+            </div>
+          ) : null}
+          {(state.joinTargets ?? []).length === 0 ? (
+            join?.scanning ? null : (
+              <div className="ra-settings-notice">
+                {t('No joinable cluster found on this LAN yet.')}
+              </div>
+            )
+          ) : (
+            (state.joinTargets ?? []).map((target) => (
+              <div key={target.nodeId} className="ra-pairing-item">
+                <span>
+                  <code>{target.label}</code> <span className="ra-muted">{target.nodeId}</span>
+                </span>
+                <button
+                  type="button"
+                  className="ra-btn ra-primary"
+                  disabled={busy}
+                  aria-label={t('Request to join {pc}', { pc: target.label })}
+                  onClick={() => void run(() => requestToJoin(target.nodeId))}
+                >
+                  {t('Request to join')}
+                </button>
+              </div>
+            ))
+          )}
+          {join !== undefined &&
+          join.stage !== 'idle' &&
+          join.stage !== 'scanning' &&
+          join.stage !== 'joined' ? (
+            <div
+              className={`ra-settings-notice${joinView.state === 'denied' || joinView.state === 'expired' || joinView.state === 'error' ? ' error' : ''}`}
+              role={
+                joinView.state === 'denied' ||
+                joinView.state === 'expired' ||
+                joinView.state === 'error'
+                  ? 'alert'
+                  : 'status'
+              }
+              aria-live="polite"
+            >
+              {join.target === undefined ? null : (
+                <p>{t('Joining PC {pc}', { pc: join.target.label })}</p>
+              )}
+              {joinView.state === 'confirm-code' && join.code !== undefined ? (
+                <>
+                  <p>
+                    {t('Matching code on this PC:')} <code>{join.code}</code>
+                  </p>
+                  <p>{t('Compare this code with the trusted PC, then confirm it on both PCs.')}</p>
+                  <button
+                    type="button"
+                    className="ra-btn ra-primary"
+                    disabled={busy}
+                    onClick={() => void run(confirmLanJoin)}
+                  >
+                    {t('Confirm this code')}
+                  </button>
+                </>
+              ) : null}
+              {joinView.state === 'waiting-approval' ? (
+                <p>{t('Waiting for approval on the trusted PC…')}</p>
+              ) : null}
+              {joinView.state === 'syncing' ? (
+                <p>{t('Cluster parameters received. Syncing membership and owner trust…')}</p>
+              ) : null}
+              {joinView.state === 'denied' ? (
+                <>
+                  <p>{t('The trusted PC denied this join request.')}</p>
+                  <button
+                    type="button"
+                    className="ra-btn"
+                    disabled={busy}
+                    onClick={() => void run(retryLanJoin)}
+                  >
+                    {t('Find clusters and retry')}
+                  </button>
+                </>
+              ) : null}
+              {joinView.state === 'expired' ? (
+                <>
+                  <p>{t('The join request expired. Start a new request.')}</p>
+                  <button
+                    type="button"
+                    className="ra-btn"
+                    disabled={busy}
+                    onClick={() => void run(retryLanJoin)}
+                  >
+                    {t('Find clusters and retry')}
+                  </button>
+                </>
+              ) : null}
+              {joinView.state === 'error' ? (
+                <>
+                  <p>
+                    {t('Join failed: {message}', {
+                      message: join.error?.message ?? t('unknown error'),
+                    })}
+                  </p>
+                  <button
+                    type="button"
+                    className="ra-btn"
+                    disabled={busy}
+                    onClick={() => void run(retryLanJoin)}
+                  >
+                    {t('Find clusters and retry')}
+                  </button>
+                </>
+              ) : null}
+              {joinView.state === 'confirm-code' ||
+              joinView.state === 'waiting-approval' ||
+              joinView.state === 'syncing' ? (
+                <button
+                  type="button"
+                  className="ra-btn"
+                  disabled={busy}
+                  onClick={() => void run(cancelLanJoin)}
+                >
+                  {t('Cancel')}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+        </>
+      ) : null}
       {admin?.configured === true ? (
         <div className="ra-settings-row">
           <button
@@ -425,53 +652,110 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
           </div>
         ))
       )}
-      <div className="ra-settings-row">
-        <input
-          type="text"
-          placeholder={t('Owner device label (optional)')}
-          aria-label={t('Owner device label')}
-          value={ownerLabel}
-          onChange={(event) => setOwnerLabel(event.target.value)}
-        />
-        {configured ? null : (
-          <select
-            aria-label={t('This PC role')}
-            value={role}
-            onChange={(event) => setRole(event.target.value)}
-          >
-            <option value="voter">{t('Voter')}</option>
-            <option value="worker">{t('Worker')}</option>
-            <option value="both">{t('Voter and worker')}</option>
-          </select>
-        )}
-        <button
-          type="button"
-          className="ra-btn ra-primary"
-          disabled={busy || state.owner?.state !== 'running'}
-          onClick={() => void run(enrollOwner)}
-        >
-          {configured ? t('Enroll owner device') : t('Configure cluster with this owner device')}
-        </button>
-        {configured ? null : (
+      {configured ? (
+        <div className="ra-settings-row">
+          <input
+            type="text"
+            placeholder={t('Owner device label (optional)')}
+            aria-label={t('Owner device label')}
+            value={ownerLabel}
+            onChange={(event) => setOwnerLabel(event.target.value)}
+          />
           <button
             type="button"
-            className="ra-btn"
-            disabled={busy}
-            onClick={() => void run(configureAsMember)}
+            className="ra-btn ra-primary"
+            disabled={busy || state.owner?.state !== 'running'}
+            onClick={() => void run(enrollOwner)}
           >
-            {t('Configure as an additional member')}
+            {t('Enroll owner device')}
           </button>
-        )}
-      </div>
+        </div>
+      ) : (
+        <div className="ra-settings-notice">
+          {t('Creating the cluster above enrolls this PC as the first owner device.')}
+        </div>
+      )}
       {configured && signingCredential === undefined ? (
         <div className="ra-settings-notice error">
           {t('Owner trust is configured but no trusted owner device is available on this PC.')}
         </div>
       ) : null}
 
-      <h3>{t('Pairing')}</h3>
       {configured ? (
         <>
+          <h3>{t('Join requests')}</h3>
+          <p>
+            {t(
+              'Other PCs on this LAN can find this PC under Settings → Remote agents → Join a cluster. Approve a pending request after checking the matching code shown on both PCs.',
+            )}
+          </p>
+          {(admin?.pendingPairings ?? []).length === 0 ? (
+            <div className="ra-settings-notice">
+              {t('No PCs are waiting to join this cluster.')}
+            </div>
+          ) : (
+            (admin?.pendingPairings ?? []).map((pending) => (
+              <div key={pending.invitationId} className="ra-pairing-item">
+                <span>
+                  {t('Joining PC {node}', { node: pending.joinerNodeId })}
+                  {pending.code === undefined ? null : (
+                    <>
+                      {' '}
+                      · {t('Matching code')}: <code>{pending.code}</code>
+                    </>
+                  )}
+                  <span className="ra-muted">
+                    {' '}
+                    ·{' '}
+                    {pending.joinerConfirmed === true
+                      ? t('Code confirmed on the joining PC')
+                      : t('Waiting for the joining PC to confirm the code')}
+                  </span>
+                </span>
+                <span className="ra-settings-row" style={{ margin: 0 }}>
+                  <button
+                    type="button"
+                    className="ra-btn ra-primary"
+                    disabled={
+                      busy ||
+                      pending.joinerConfirmed !== true ||
+                      pending.code === undefined ||
+                      signingCredential === undefined
+                    }
+                    onClick={() => void run(() => approveLanJoin(pending))}
+                  >
+                    {t('Approve PC')}
+                  </button>
+                  <button
+                    type="button"
+                    className="ra-btn ra-danger"
+                    disabled={busy}
+                    onClick={() =>
+                      void run(() => denyPairing(pending.invitationId, pending.joinerNodeId))
+                    }
+                  >
+                    {t('Deny')}
+                  </button>
+                </span>
+              </div>
+            ))
+          )}
+          {(state.joinAdmissions ?? [])
+            .filter((record) => record.state !== 'approved')
+            .map((record) => (
+              <div key={record.invitationId} className="ra-settings-notice error" role="status">
+                {t('PC {node} admission is awaiting cluster quorum confirmation.', {
+                  node: record.joinerLabel || record.joinerNodeId,
+                })}
+              </div>
+            ))}
+        </>
+      ) : null}
+
+      {configured ? (
+        <details className="ra-advanced">
+          <summary>{t('Advanced: manual pairing invitation')}</summary>
+          <h4>{t('Pairing')}</h4>
           <div className="ra-settings-row">
             <button
               type="button"
@@ -563,53 +847,8 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
               </div>
             ))
           )}
-        </>
-      ) : (
-        <div className="ra-settings-notice">
-          {t('Configure this PC before creating a pairing invitation.')}
-        </div>
-      )}
-      <h3>{t('Join another PC')}</h3>
-      <p>{t('Paste an invitation from a trusted PC and enter the matching code.')}</p>
-      <textarea
-        aria-label={t('Invitation JSON to join')}
-        placeholder={t('Invitation JSON')}
-        value={joinInvitation}
-        onChange={(event) => setJoinInvitation(event.target.value)}
-      />
-      <div className="ra-settings-row">
-        <input
-          type="text"
-          aria-label={t('Inviting PC node id')}
-          placeholder={t('Inviting PC node id')}
-          value={joinNode}
-          onChange={(event) => setJoinNode(event.target.value)}
-        />
-        <input
-          type="text"
-          aria-label={t('Invitation id')}
-          placeholder={t('Invitation id')}
-          value={joinId}
-          onChange={(event) => setJoinId(event.target.value)}
-        />
-        <input
-          type="text"
-          aria-label={t('Joining code')}
-          placeholder={t('Matching code')}
-          value={joinCode}
-          onChange={(event) => setJoinCode(event.target.value)}
-        />
-        <button
-          type="button"
-          className="ra-btn"
-          disabled={
-            busy || joinInvitation.trim() === '' || joinNode.trim() === '' || joinId.trim() === ''
-          }
-          onClick={() => void run(joinPairing)}
-        >
-          {t('Join PC')}
-        </button>
-      </div>
+        </details>
+      ) : null}
 
       <h3>{t('Trusted PCs')}</h3>
       {(admin?.trustedNodes ?? []).length === 0 ? (

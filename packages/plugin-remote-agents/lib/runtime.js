@@ -11,8 +11,9 @@ import { join } from 'node:path';
 import { MeshRpcError, RAFT_APPEND_ENTRIES_METHOD, RAFT_REQUEST_VOTE_METHOD, } from '@dsh-studio/mesh-core';
 import { ClusterError, LOCAL_OWNER_UI, RemoteAgentsCluster, } from './cluster.js';
 import { BridgeError, PendingInteractionBridge } from './interaction-bridge.js';
+import { RemoteJoinCoordinator } from './join.js';
 import { applyLeadReplicatedCommand, initialLeadReplicatedState, RemoteAgentsLeadService, } from './lead.js';
-import { createDeferredMeshRaftTransport, createHostDiscovery, createHostMeshTransport, parseHostNetworkConfig, REMOTE_AGENTS_RPC_METHODS, } from './network.js';
+import { createDeferredMeshRaftTransport, createHostDiscovery, createHostJoinTargetDiscovery, createHostMeshTransport, createManagedMeshTransport, DEFAULT_JOIN_DISCOVERY_PORT, parseDiscovery, parseHostNetworkConfig, REMOTE_AGENTS_RPC_METHODS, } from './network.js';
 import { resolveOwnerOrigin } from './owner-verification.js';
 import { assertHostAddress, RemoteSessionReadModel, } from './read-model.js';
 import { applyRemoteDecision, RemoteDecisionError } from './remote-decision.js';
@@ -138,6 +139,7 @@ export function resolveRemoteAgentsConfig(raw = {}) {
     const clusterId = optionalId(raw.clusterId, 'clusterId');
     const resourceSlots = parseResourceSlots(raw.resourceSlots);
     const network = parseHostNetworkConfig(raw.network);
+    const discovery = parseDiscovery(raw.discovery);
     const voters = raw.voters === undefined ? undefined : stringArray(raw.voters, 'voters');
     const workers = raw.workers === undefined ? undefined : stringArray(raw.workers, 'workers');
     const maxTimeBudgetMs = raw.maxTimeBudgetMs === undefined
@@ -170,6 +172,7 @@ export function resolveRemoteAgentsConfig(raw = {}) {
         ...(resourceSlots === undefined ? {} : { resourceSlots }),
         labels: stringArray(raw.labels, 'labels'),
         ...(network === undefined ? {} : { network }),
+        ...(discovery === undefined ? {} : { discovery }),
         ...(voters === undefined ? {} : { voters }),
         ...(workers === undefined ? {} : { workers }),
         ownerTrustStalenessMs: positiveNumber(raw.ownerTrustStalenessMs, 'ownerTrustStalenessMs', 30_000),
@@ -210,9 +213,11 @@ function meshRpcFailure(error) {
  */
 export class RemoteAgentsHostRuntime {
     cluster;
+    onboarding;
     workers;
     interactions;
     options;
+    managedNetworkEnabled;
     replication;
     leadCached;
     leadKey;
@@ -241,6 +246,8 @@ export class RemoteAgentsHostRuntime {
     }
     constructor(options) {
         this.options = options;
+        const managedNetworkEnabled = options.network === undefined;
+        this.managedNetworkEnabled = managedNetworkEnabled;
         this.interactions = new PendingInteractionBridge(options.wallClock === undefined ? {} : { now: options.wallClock });
         const runtime = this;
         const stateMachine = {
@@ -294,9 +301,10 @@ export class RemoteAgentsHostRuntime {
         }
         const raftEndpoints = options.raft?.endpoints ??
             (Object.keys(networkEndpoints).length === 0 ? undefined : networkEndpoints);
+        const discoveryConfig = options.discovery ?? options.network?.discovery;
         const runtimeFactory = options.runtime ?? {
             createListener: (context) => this.createNetworkListener(context),
-            ...(options.network?.discovery === undefined
+            ...(!managedNetworkEnabled && discoveryConfig === undefined
                 ? {}
                 : { createDiscovery: (context) => this.createNetworkDiscovery(context) }),
         };
@@ -320,6 +328,8 @@ export class RemoteAgentsHostRuntime {
                 ? {}
                 : { invitationTtlMs: options.invitationTtlMs }),
             runtime: runtimeFactory,
+            managedNetwork: managedNetworkEnabled,
+            managedDiscoveryPort: discoveryConfig?.port ?? DEFAULT_JOIN_DISCOVERY_PORT,
             raft: {
                 ...(options.raft ?? {}),
                 ...(options.voters === undefined ? {} : { voters: options.voters }),
@@ -329,15 +339,32 @@ export class RemoteAgentsHostRuntime {
                 stateMachine,
             },
         });
+        this.onboarding = new RemoteJoinCoordinator({
+            cluster: this.cluster,
+            stateDir: options.stateDir,
+            ...(discoveryConfig === undefined ? {} : { discovery: discoveryConfig }),
+            ...(options.now === undefined ? {} : { now: options.now }),
+            ...(options.network?.requestTimeoutMs === undefined
+                ? {}
+                : { timeoutMs: options.network.requestTimeoutMs }),
+            onAdmittedPeer: (peer) => {
+                this.mesh?.upsertPeer({ id: peer.id, host: peer.host, port: peer.port });
+            },
+        });
         this.workers = options.workers ?? this.createWorkerDirectory();
     }
     async start() {
         const status = await this.cluster.start();
+        if (status.configured) {
+            await this.onboarding.reconcileAdmissions().catch(() => undefined);
+        }
         this.startTrustWatch();
         return status;
     }
     async stop() {
         this.disposeTools();
+        await this.onboarding.stopScan().catch(() => undefined);
+        await this.onboarding.stopServer().catch(() => undefined);
         if (this.trustTimer !== undefined) {
             clearInterval(this.trustTimer);
             this.trustTimer = undefined;
@@ -631,18 +658,39 @@ export class RemoteAgentsHostRuntime {
     createNetworkListener(context) {
         return {
             start: async () => {
-                const mesh = createHostMeshTransport(this.options.network, context.nodeId);
+                const view = this.managedNetworkEnabled ? this.cluster.managedNetworkView() : undefined;
+                const mesh = view === undefined
+                    ? createHostMeshTransport(this.options.network, context.nodeId)
+                    : createManagedMeshTransport({
+                        host: view.host,
+                        port: view.port,
+                        pskKey: view.pskKey,
+                        peers: view.peers,
+                        ...(this.options.network?.requestTimeoutMs === undefined
+                            ? {}
+                            : { requestTimeoutMs: this.options.network.requestTimeoutMs }),
+                        ...(this.options.network?.maxBodyBytes === undefined
+                            ? {}
+                            : { maxBodyBytes: this.options.network.maxBodyBytes }),
+                    }, context.nodeId);
                 this.mesh = mesh;
                 this.registerRpcHandlers(mesh);
                 try {
                     await mesh.start();
+                    if (this.managedNetworkEnabled) {
+                        await this.onboarding.startServer();
+                        this.cluster.updateManagedNetworkPorts(mesh.port, this.onboarding.serverPort() ?? 0);
+                    }
                 }
                 catch (error) {
+                    await this.onboarding.stopServer().catch(() => undefined);
+                    await mesh.stop().catch(() => undefined);
                     this.mesh = undefined;
                     throw error;
                 }
             },
             stop: async () => {
+                await this.onboarding.stopServer().catch(() => undefined);
                 const mesh = this.mesh;
                 this.mesh = undefined;
                 if (mesh !== undefined)
@@ -656,7 +704,21 @@ export class RemoteAgentsHostRuntime {
                 const mesh = this.mesh;
                 if (mesh === undefined)
                     throw new Error('mesh listener is not started');
-                const discovery = createHostDiscovery(this.options.network, context, mesh.port);
+                let discovery;
+                if (this.managedNetworkEnabled) {
+                    const view = this.cluster.managedNetworkView();
+                    if (view === undefined)
+                        return;
+                    discovery = createHostJoinTargetDiscovery(this.options.discovery ?? { port: view.discoveryPort }, {
+                        nodeId: context.nodeId,
+                        label: context.label,
+                        publicKey: context.publicKey,
+                        onCandidate: context.onCandidate,
+                    }, mesh.port, view.joinPort);
+                }
+                else {
+                    discovery = createHostDiscovery(this.options.network, context, mesh.port);
+                }
                 if (discovery === undefined)
                     return;
                 this.discovery = discovery;

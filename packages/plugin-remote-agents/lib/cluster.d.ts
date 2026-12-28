@@ -105,6 +105,9 @@ export interface RemoteAgentsClusterOptions {
     readonly invitationTtlMs?: number;
     readonly runtime?: ClusterRuntimeFactory;
     readonly raft?: ClusterRaftOptions;
+    /** Derive and persist network material automatically when no explicit network config exists. */
+    readonly managedNetwork?: boolean;
+    readonly managedDiscoveryPort?: number;
 }
 export interface ConfigureClusterInput {
     readonly role?: NodeRole;
@@ -114,6 +117,31 @@ export interface ConfigureClusterInput {
         readonly registration: OwnerDeviceRegistration;
         readonly localConfirmation: boolean;
     };
+}
+export interface ManagedJoinProvisioning {
+    readonly clusterId: string;
+    readonly role: NodeRole;
+    readonly invitationId: string;
+    readonly credential: NodeCredential;
+    readonly psk: string;
+    readonly meshPort: number;
+    readonly peers: readonly ManagedNetworkPeer[];
+    readonly voters: readonly string[];
+    readonly workers: readonly string[];
+    readonly endpoints: Readonly<Record<string, RaftPeerEndpoint>>;
+}
+export interface ManagedNetworkPeer {
+    readonly id: string;
+    readonly host: string;
+    readonly port: number;
+}
+export interface ManagedNetworkView {
+    readonly host: string;
+    readonly port: number;
+    readonly joinPort: number;
+    readonly discoveryPort: number;
+    readonly pskKey: Buffer;
+    readonly peers: readonly ManagedNetworkPeer[];
 }
 export interface ClusterLifecycleStatus {
     readonly state: ActivationState;
@@ -213,9 +241,12 @@ export declare class RemoteAgentsCluster {
     private readonly invitationTtlMs;
     private readonly runtime;
     private readonly raftOptions;
+    private readonly managedNetwork;
+    private readonly managedDiscoveryPort;
     private clusterConfig;
     private identity;
     private localTrust;
+    private networkFile;
     private raft;
     private handles;
     private readonly invitations;
@@ -234,7 +265,11 @@ export declare class RemoteAgentsCluster {
     private get identityPath();
     private get configPath();
     private get trustPath();
+    private get networkPath();
     private get raftStatePath();
+    private readManagedNetworkFile;
+    private persistManagedNetwork;
+    private createManagedNetworkFile;
     /** Public lifecycle and leader status; owner/trust administration is admin-only. */
     status(): ClusterLifecycleStatus;
     /** True when the node is paired locally or present in replicated membership and not revoked. */
@@ -292,6 +327,50 @@ export declare class RemoteAgentsCluster {
     /** Local-only trust reset used to re-bootstrap after all owner devices are lost. */
     resetLocalCluster(caller: AdminCaller): Promise<void>;
     configureCluster(caller: AdminCaller, input?: ConfigureClusterInput): Promise<AdminStatus>;
+    clockNow(): number;
+    /** Create the persistent node identity for an explicit unconfigured LAN join flow. */
+    ensureLocalIdentity(caller: AdminCaller): {
+        readonly nodeId: string;
+        readonly publicKey: string;
+        readonly fingerprint: string;
+    };
+    nodeSigningInfo(): {
+        readonly nodeId: string;
+        readonly publicKey: string;
+        readonly fingerprint: string;
+        readonly label: string;
+    };
+    signNodeMessage(text: string): string;
+    /** Managed network material for the runtime only; never exposed in status/admin JSON. */
+    managedNetworkView(): ManagedNetworkView | undefined;
+    updateManagedNetworkPorts(port: number, joinPort: number): void;
+    upsertManagedPeer(peer: ManagedNetworkPeer): void;
+    managedProvisioningSnapshot(): {
+        readonly clusterId: string;
+        readonly psk: string;
+        readonly peers: readonly ManagedNetworkPeer[];
+        readonly voters: readonly string[];
+        readonly workers: readonly string[];
+        readonly endpoints: Readonly<Record<string, RaftPeerEndpoint>>;
+    } | undefined;
+    /**
+     * Preflight and atomically admit a paired joiner as a worker with the owner's
+     * proof-carrying membership command. Pairing trust is rolled back if admission fails.
+     */
+    approveJoinAdmission(caller: AdminCaller, input: {
+        readonly invitationId: string;
+        readonly code: string;
+        readonly endpoint: RaftPeerEndpoint;
+        readonly proof?: OwnerProof;
+    }, hooks?: {
+        readonly afterPairing?: (result: PairingResult) => void | Promise<void>;
+    }): Promise<PairingResult>;
+    hasCommittedMembership(nodeId: string): boolean;
+    /** Remove an uncommitted pairing trust entry after an uncertain admission is reconciled. */
+    discardJoinTrust(nodeId: string, publicKey: string): void;
+    restorePendingJoin(invitation: PairingInvitation, request: JoinRequest): void;
+    /** Atomically adopt encrypted join provisioning on a fresh PC. */
+    adoptManagedJoin(caller: AdminCaller, input: ManagedJoinProvisioning): Promise<AdminStatus>;
     private createTransport;
     private createRaft;
     private startConfiguredServices;

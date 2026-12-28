@@ -261,7 +261,49 @@ window.__ModuleLoader__.load({
       "Disable cluster setup on this PC?": "\u041E\u0442\u043A\u043B\u044E\u0447\u0438\u0442\u044C \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0443 \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0430 \u043D\u0430 \u044D\u0442\u043E\u043C \u041F\u041A?",
       "Cluster setup disabled.": "\u041D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0430 \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0430 \u043E\u0442\u043A\u043B\u044E\u0447\u0435\u043D\u0430.",
       "Reset local cluster trust? This backs up local cluster files and requires fresh bootstrap.": "\u0421\u0431\u0440\u043E\u0441\u0438\u0442\u044C \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0435 \u0434\u043E\u0432\u0435\u0440\u0438\u0435 \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0430? \u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0444\u0430\u0439\u043B\u044B \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0430 \u0431\u0443\u0434\u0443\u0442 \u0441\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u044B \u0432 \u0440\u0435\u0437\u0435\u0440\u0432\u043D\u0443\u044E \u043A\u043E\u043F\u0438\u044E, \u0430 \u0434\u043B\u044F \u043F\u0440\u043E\u0434\u043E\u043B\u0436\u0435\u043D\u0438\u044F \u043F\u043E\u0442\u0440\u0435\u0431\u0443\u0435\u0442\u0441\u044F \u043D\u043E\u0432\u0430\u044F \u043D\u0430\u0447\u0430\u043B\u044C\u043D\u0430\u044F \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0430.",
-      "Local cluster state reset. Configure again with a fresh owner device.": "\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0435 \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0435 \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0430 \u0441\u0431\u0440\u043E\u0448\u0435\u043D\u043E. \u041D\u0430\u0441\u0442\u0440\u043E\u0439\u0442\u0435 \u043A\u043B\u0430\u0441\u0442\u0435\u0440 \u0437\u0430\u043D\u043E\u0432\u043E \u0441 \u043D\u043E\u0432\u044B\u043C \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u043E\u043C \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430."
+      "Local cluster state reset. Configure again with a fresh owner device.": "\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0435 \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0435 \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0430 \u0441\u0431\u0440\u043E\u0448\u0435\u043D\u043E. \u041D\u0430\u0441\u0442\u0440\u043E\u0439\u0442\u0435 \u043A\u043B\u0430\u0441\u0442\u0435\u0440 \u0437\u0430\u043D\u043E\u0432\u043E \u0441 \u043D\u043E\u0432\u044B\u043C \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u043E\u043C \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430.",
+      "Create a cluster on this PC": "\u0421\u043E\u0437\u0434\u0430\u0442\u044C \u043A\u043B\u0430\u0441\u0442\u0435\u0440 \u043D\u0430 \u044D\u0442\u043E\u043C \u041F\u041A",
+      "Create the first cluster with this PC\u2019s owner device. Other PCs on this LAN can then find this PC and request to join from their own Settings page.": "\u0421\u043E\u0437\u0434\u0430\u0439\u0442\u0435 \u043F\u0435\u0440\u0432\u044B\u0439 \u043A\u043B\u0430\u0441\u0442\u0435\u0440 \u0441 \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u043E\u043C \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430 \u044D\u0442\u043E\u0433\u043E \u041F\u041A. \u041F\u043E\u0441\u043B\u0435 \u044D\u0442\u043E\u0433\u043E \u0434\u0440\u0443\u0433\u0438\u0435 \u041F\u041A \u0432 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0439 \u0441\u0435\u0442\u0438 \u0441\u043C\u043E\u0433\u0443\u0442 \u043D\u0430\u0439\u0442\u0438 \u044D\u0442\u043E\u0442 \u041F\u041A \u0438 \u0437\u0430\u043F\u0440\u043E\u0441\u0438\u0442\u044C \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u0435 \u043D\u0430 \u0441\u0432\u043E\u0435\u0439 \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u0435 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043A.",
+      "Create cluster with this owner device": "\u0421\u043E\u0437\u0434\u0430\u0442\u044C \u043A\u043B\u0430\u0441\u0442\u0435\u0440 \u0441 \u044D\u0442\u0438\u043C \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u043E\u043C \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430",
+      "Join a cluster on this LAN": "\u041F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u0442\u044C\u0441\u044F \u043A \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0443 \u0432 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0439 \u0441\u0435\u0442\u0438",
+      "Find a trusted PC on this LAN. Discovery only lists join targets and never enrolls this PC or grants trust.": "\u041D\u0430\u0439\u0434\u0438\u0442\u0435 \u0434\u043E\u0432\u0435\u0440\u0435\u043D\u043D\u044B\u0439 \u041F\u041A \u0432 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0439 \u0441\u0435\u0442\u0438. \u041E\u0431\u043D\u0430\u0440\u0443\u0436\u0435\u043D\u0438\u0435 \u0442\u043E\u043B\u044C\u043A\u043E \u043F\u043E\u043A\u0430\u0437\u044B\u0432\u0430\u0435\u0442 \u0446\u0435\u043B\u0438 \u0434\u043B\u044F \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u044F \u0438 \u043D\u0438\u043A\u043E\u0433\u0434\u0430 \u043D\u0435 \u0434\u043E\u0431\u0430\u0432\u043B\u044F\u0435\u0442 \u044D\u0442\u043E\u0442 \u041F\u041A \u0438 \u043D\u0435 \u0432\u044B\u0434\u0430\u0451\u0442 \u0434\u043E\u0432\u0435\u0440\u0438\u0435.",
+      "Searching\u2026": "\u041F\u043E\u0438\u0441\u043A\u2026",
+      "Find clusters on this LAN": "\u041D\u0430\u0439\u0442\u0438 \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u044B \u0432 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0439 \u0441\u0435\u0442\u0438",
+      "Stop searching": "\u041E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C \u043F\u043E\u0438\u0441\u043A",
+      "Looking for clusters on this LAN\u2026": "\u041F\u043E\u0438\u0441\u043A \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u043E\u0432 \u0432 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0439 \u0441\u0435\u0442\u0438\u2026",
+      "No joinable cluster found on this LAN yet.": "\u0412 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0439 \u0441\u0435\u0442\u0438 \u043F\u043E\u043A\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D \u043A\u043B\u0430\u0441\u0442\u0435\u0440 \u0434\u043B\u044F \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u044F.",
+      "Request to join {pc}": "\u0417\u0430\u043F\u0440\u043E\u0441\u0438\u0442\u044C \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u0435 \u043A {pc}",
+      "Request to join": "\u0417\u0430\u043F\u0440\u043E\u0441\u0438\u0442\u044C \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u0435",
+      "Joining PC {pc}": "\u041F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u0435 \u043A \u041F\u041A {pc}",
+      "Matching code on this PC:": "\u0421\u043E\u0432\u043F\u0430\u0434\u0430\u044E\u0449\u0438\u0439 \u043A\u043E\u0434 \u043D\u0430 \u044D\u0442\u043E\u043C \u041F\u041A:",
+      "Compare this code with the trusted PC, then confirm it on both PCs.": "\u0421\u0440\u0430\u0432\u043D\u0438\u0442\u0435 \u044D\u0442\u043E\u0442 \u043A\u043E\u0434 \u0441 \u043A\u043E\u0434\u043E\u043C \u043D\u0430 \u0434\u043E\u0432\u0435\u0440\u0435\u043D\u043D\u043E\u043C \u041F\u041A \u0438 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u0435 \u0435\u0433\u043E \u043D\u0430 \u043E\u0431\u043E\u0438\u0445 \u041F\u041A.",
+      "Confirm this code": "\u041F\u043E\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u044C \u044D\u0442\u043E\u0442 \u043A\u043E\u0434",
+      "Waiting for approval on the trusted PC\u2026": "\u041E\u0436\u0438\u0434\u0430\u043D\u0438\u0435 \u043E\u0434\u043E\u0431\u0440\u0435\u043D\u0438\u044F \u043D\u0430 \u0434\u043E\u0432\u0435\u0440\u0435\u043D\u043D\u043E\u043C \u041F\u041A\u2026",
+      "Cluster parameters received. Syncing membership and owner trust\u2026": "\u041F\u0430\u0440\u0430\u043C\u0435\u0442\u0440\u044B \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0430 \u043F\u043E\u043B\u0443\u0447\u0435\u043D\u044B. \u0421\u0438\u043D\u0445\u0440\u043E\u043D\u0438\u0437\u0430\u0446\u0438\u044F \u0441\u043E\u0441\u0442\u0430\u0432\u0430 \u0438 \u0434\u043E\u0432\u0435\u0440\u0438\u044F \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0435\u0432\u2026",
+      "The trusted PC denied this join request.": "\u0414\u043E\u0432\u0435\u0440\u0435\u043D\u043D\u044B\u0439 \u041F\u041A \u043E\u0442\u043A\u043B\u043E\u043D\u0438\u043B \u044D\u0442\u043E\u0442 \u0437\u0430\u043F\u0440\u043E\u0441 \u043D\u0430 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u0435.",
+      "Find clusters and retry": "\u041D\u0430\u0439\u0442\u0438 \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u044B \u0438 \u043F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u044C",
+      "The join request expired. Start a new request.": "\u0417\u0430\u043F\u0440\u043E\u0441 \u043D\u0430 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u0435 \u0438\u0441\u0442\u0451\u043A. \u041D\u0430\u0447\u043D\u0438\u0442\u0435 \u043D\u043E\u0432\u044B\u0439 \u0437\u0430\u043F\u0440\u043E\u0441.",
+      "Join failed: {message}": "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u0442\u044C\u0441\u044F: {message}",
+      "unknown error": "\u043D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u0430\u044F \u043E\u0448\u0438\u0431\u043A\u0430",
+      "Looking for clusters on this LAN. Only discovered join targets are listed; discovery grants no trust.": "\u041F\u043E\u0438\u0441\u043A \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u043E\u0432 \u0432 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0439 \u0441\u0435\u0442\u0438. \u041F\u043E\u043A\u0430\u0437\u0430\u043D\u044B \u0442\u043E\u043B\u044C\u043A\u043E \u043D\u0430\u0439\u0434\u0435\u043D\u043D\u044B\u0435 \u0446\u0435\u043B\u0438 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u044F; \u043E\u0431\u043D\u0430\u0440\u0443\u0436\u0435\u043D\u0438\u0435 \u043D\u0435 \u0432\u044B\u0434\u0430\u0451\u0442 \u0434\u043E\u0432\u0435\u0440\u0438\u0435.",
+      "Join request sent. Compare and confirm the matching code on this PC.": "\u0417\u0430\u043F\u0440\u043E\u0441 \u043D\u0430 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u0435 \u043E\u0442\u043F\u0440\u0430\u0432\u043B\u0435\u043D. \u0421\u0440\u0430\u0432\u043D\u0438\u0442\u0435 \u0438 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u0435 \u0441\u043E\u0432\u043F\u0430\u0434\u0430\u044E\u0449\u0438\u0439 \u043A\u043E\u0434 \u043D\u0430 \u044D\u0442\u043E\u043C \u041F\u041A.",
+      "Code confirmed. Waiting for approval on the trusted PC.": "\u041A\u043E\u0434 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0451\u043D. \u041E\u0436\u0438\u0434\u0430\u043D\u0438\u0435 \u043E\u0434\u043E\u0431\u0440\u0435\u043D\u0438\u044F \u043D\u0430 \u0434\u043E\u0432\u0435\u0440\u0435\u043D\u043D\u043E\u043C \u041F\u041A.",
+      "Discovery restarted. Choose the trusted PC and request to join again.": "\u041F\u043E\u0438\u0441\u043A \u043F\u0435\u0440\u0435\u0437\u0430\u043F\u0443\u0449\u0435\u043D. \u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u0434\u043E\u0432\u0435\u0440\u0435\u043D\u043D\u044B\u0439 \u041F\u041A \u0438 \u0441\u043D\u043E\u0432\u0430 \u0437\u0430\u043F\u0440\u043E\u0441\u0438\u0442\u0435 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u0435.",
+      "Join request canceled.": "\u0417\u0430\u043F\u0440\u043E\u0441 \u043D\u0430 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u0435 \u043E\u0442\u043C\u0435\u043D\u0451\u043D.",
+      "The matching code is not available yet": "\u0421\u043E\u0432\u043F\u0430\u0434\u0430\u044E\u0449\u0438\u0439 \u043A\u043E\u0434 \u043F\u043E\u043A\u0430 \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D",
+      "PC {node} approved and added as a worker.": "\u041F\u041A {node} \u043E\u0434\u043E\u0431\u0440\u0435\u043D \u0438 \u0434\u043E\u0431\u0430\u0432\u043B\u0435\u043D \u043A\u0430\u043A \u0438\u0441\u043F\u043E\u043B\u043D\u0438\u0442\u0435\u043B\u044C.",
+      "Creating the cluster above enrolls this PC as the first owner device.": "\u0421\u043E\u0437\u0434\u0430\u043D\u0438\u0435 \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0430 \u0432\u044B\u0448\u0435 \u0440\u0435\u0433\u0438\u0441\u0442\u0440\u0438\u0440\u0443\u0435\u0442 \u044D\u0442\u043E\u0442 \u041F\u041A \u043A\u0430\u043A \u043F\u0435\u0440\u0432\u043E\u0435 \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u043E \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430.",
+      "Join requests": "\u0417\u0430\u043F\u0440\u043E\u0441\u044B \u043D\u0430 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u0435",
+      "Other PCs on this LAN can find this PC under Settings \u2192 Remote agents \u2192 Join a cluster. Approve a pending request after checking the matching code shown on both PCs.": "\u0414\u0440\u0443\u0433\u0438\u0435 \u041F\u041A \u0432 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0439 \u0441\u0435\u0442\u0438 \u043C\u043E\u0433\u0443\u0442 \u043D\u0430\u0439\u0442\u0438 \u044D\u0442\u043E\u0442 \u041F\u041A \u0432 \u0440\u0430\u0437\u0434\u0435\u043B\u0435 \xAB\u041D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438 \u2192 \u0423\u0434\u0430\u043B\u0451\u043D\u043D\u044B\u0435 \u0430\u0433\u0435\u043D\u0442\u044B \u2192 \u041F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u0442\u044C\u0441\u044F \u043A \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0443\xBB. \u041E\u0434\u043E\u0431\u0440\u044F\u0439\u0442\u0435 \u043E\u0436\u0438\u0434\u0430\u044E\u0449\u0438\u0439 \u0437\u0430\u043F\u0440\u043E\u0441 \u043F\u043E\u0441\u043B\u0435 \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0438 \u0441\u043E\u0432\u043F\u0430\u0434\u0430\u044E\u0449\u0435\u0433\u043E \u043A\u043E\u0434\u0430, \u043F\u043E\u043A\u0430\u0437\u0430\u043D\u043D\u043E\u0433\u043E \u043D\u0430 \u043E\u0431\u043E\u0438\u0445 \u041F\u041A.",
+      "No PCs are waiting to join this cluster.": "\u041D\u0435\u0442 \u041F\u041A, \u043E\u0436\u0438\u0434\u0430\u044E\u0449\u0438\u0445 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u044F \u043A \u044D\u0442\u043E\u043C\u0443 \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0443.",
+      "Joining PC {node}": "\u041F\u043E\u0434\u043A\u043B\u044E\u0447\u0430\u0435\u043C\u044B\u0439 \u041F\u041A {node}",
+      "Code confirmed on the joining PC": "\u041A\u043E\u0434 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0451\u043D \u043D\u0430 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0430\u0435\u043C\u043E\u043C \u041F\u041A",
+      "Waiting for the joining PC to confirm the code": "\u041E\u0436\u0438\u0434\u0430\u043D\u0438\u0435 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u044F \u043A\u043E\u0434\u0430 \u043D\u0430 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0430\u0435\u043C\u043E\u043C \u041F\u041A",
+      "Approve PC": "\u041E\u0434\u043E\u0431\u0440\u0438\u0442\u044C \u041F\u041A",
+      "PC {node} admission is awaiting cluster quorum confirmation.": "\u041F\u0440\u0438\u043D\u044F\u0442\u0438\u0435 \u041F\u041A {node} \u043E\u0436\u0438\u0434\u0430\u0435\u0442 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u044F \u043A\u0432\u043E\u0440\u0443\u043C\u0430 \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0430.",
+      "Advanced: manual pairing invitation": "\u0414\u043E\u043F\u043E\u043B\u043D\u0438\u0442\u0435\u043B\u044C\u043D\u043E: \u0440\u0443\u0447\u043D\u043E\u0435 \u043F\u0440\u0438\u0433\u043B\u0430\u0448\u0435\u043D\u0438\u0435 \u0434\u043B\u044F \u0441\u043E\u043F\u0440\u044F\u0436\u0435\u043D\u0438\u044F",
+      "Fallback only: configure as an additional member without using LAN discovery.": "\u0422\u043E\u043B\u044C\u043A\u043E \u0437\u0430\u043F\u0430\u0441\u043D\u043E\u0439 \u0432\u0430\u0440\u0438\u0430\u043D\u0442: \u043D\u0430\u0441\u0442\u0440\u043E\u0438\u0442\u044C \u043A\u0430\u043A \u0434\u043E\u043F\u043E\u043B\u043D\u0438\u0442\u0435\u043B\u044C\u043D\u043E\u0433\u043E \u0443\u0447\u0430\u0441\u0442\u043D\u0438\u043A\u0430 \u0431\u0435\u0437 \u043E\u0431\u043D\u0430\u0440\u0443\u0436\u0435\u043D\u0438\u044F \u0432 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0439 \u0441\u0435\u0442\u0438.",
+      "This PC joined the cluster.": "\u042D\u0442\u043E\u0442 \u041F\u041A \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u043B\u0441\u044F \u043A \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0443."
     };
     var EN = Object.fromEntries(
       Object.keys(RU).map((key) => [key, key])
@@ -349,7 +391,10 @@ window.__ModuleLoader__.load({
         ...typeof data.localNodeId === "string" ? { localNodeId: data.localNodeId } : {},
         ...data.cluster === void 0 ? {} : { cluster: data.cluster },
         ...data.admin === void 0 ? {} : { admin: data.admin },
-        ...data.owner === void 0 ? {} : { owner: data.owner }
+        ...data.owner === void 0 ? {} : { owner: data.owner },
+        ...data.join === void 0 ? {} : { join: data.join },
+        ...data.joinTargets === void 0 ? {} : { joinTargets: data.joinTargets },
+        ...data.joinAdmissions === void 0 ? {} : { joinAdmissions: data.joinAdmissions }
       };
     }
     async function fetchCatalog() {
@@ -794,9 +839,6 @@ window.__ModuleLoader__.load({
     function openLocalSession(services, sessionId) {
       localSelection.set(sessionId);
       services.uiWorkspace?.openSession(sessionId);
-    }
-    function memberConfigurePayload(role) {
-      return { action: "configure", role };
     }
 
     // packages/plugin-remote-agents/src/client/sections.ts
@@ -1713,6 +1755,93 @@ window.__ModuleLoader__.load({
     // packages/plugin-remote-agents/src/client/settings.tsx
     var import_react2 = require("react");
 
+    // packages/plugin-remote-agents/src/client/onboarding.ts
+    function joinScanPayload() {
+      return { action: "join.scan" };
+    }
+    function joinScanStopPayload() {
+      return { action: "join.scan.stop" };
+    }
+    function joinRequestPayload(targetNodeId) {
+      return { action: "join.request", targetNodeId };
+    }
+    function joinConfirmPayload(code) {
+      return { action: "join.confirm", ...code === void 0 ? {} : { code } };
+    }
+    function joinPollPayload() {
+      return { action: "join.poll" };
+    }
+    function joinCancelPayload() {
+      return { action: "join.cancel" };
+    }
+    function joinApprovePayload(invitationId, code, proof) {
+      return { action: "pair.approve", invitationId, code, proof };
+    }
+    function joinDenyPayload(invitationId) {
+      return { action: "pair.deny", invitationId };
+    }
+    function joinPresentation(join) {
+      switch (join?.stage) {
+        case "scanning":
+          return { state: "scanning", retry: false, polling: false };
+        case "requested":
+          return { state: "confirm-code", retry: false, polling: false };
+        case "awaiting-approval":
+        case "confirmed":
+          return { state: "waiting-approval", retry: false, polling: true };
+        case "syncing":
+          return { state: "syncing", retry: false, polling: true };
+        case "joined":
+          return { state: "success", retry: false, polling: false };
+        case "denied":
+          return { state: "denied", retry: true, polling: false };
+        case "expired":
+          return { state: "expired", retry: true, polling: false };
+        case "error":
+          return { state: "error", retry: true, polling: false };
+        default:
+          return { state: "idle", retry: false, polling: false };
+      }
+    }
+    var LanJoinClient = class {
+      constructor(call) {
+        this.call = call;
+      }
+      call;
+      async state(payload) {
+        const result = await this.call(payload);
+        const join = result.join;
+        if (typeof join !== "object" || join === null) {
+          throw new Error("Host returned no join state");
+        }
+        return join;
+      }
+      scan() {
+        return this.state(joinScanPayload());
+      }
+      stopScan() {
+        return this.state(joinScanStopPayload());
+      }
+      requestToJoin(targetNodeId) {
+        return this.state(joinRequestPayload(targetNodeId));
+      }
+      confirmCode(code) {
+        return this.state(joinConfirmPayload(code));
+      }
+      poll() {
+        return this.state(joinPollPayload());
+      }
+      approve(invitationId, code, proof) {
+        return this.state(joinApprovePayload(invitationId, code, proof));
+      }
+      async deny(invitationId) {
+        await this.call(joinDenyPayload(invitationId));
+      }
+      cancel() {
+        return this.state(joinCancelPayload());
+      }
+    };
+
     // packages/plugin-remote-agents/src/client/roles.ts
     function roleOfNode(voters, workers, nodeId) {
       const voter = voters?.includes(nodeId) === true;
@@ -1761,15 +1890,31 @@ window.__ModuleLoader__.load({
       const [ownerLabel, setOwnerLabel] = (0, import_react2.useState)("");
       const [invitationText, setInvitationText] = (0, import_react2.useState)("");
       const [pairingCode, setPairingCode] = (0, import_react2.useState)({});
-      const [joinInvitation, setJoinInvitation] = (0, import_react2.useState)("");
-      const [joinNode, setJoinNode] = (0, import_react2.useState)("");
-      const [joinId, setJoinId] = (0, import_react2.useState)("");
-      const [joinCode, setJoinCode] = (0, import_react2.useState)("");
       const [roleTargets, setRoleTargets] = (0, import_react2.useState)({});
       const admin = state.admin;
+      const join = state.join;
+      const joinView = joinPresentation(join);
+      const joinClient = new LanJoinClient((body) => adminAction(body));
       const owners = admin?.owners ?? [];
       const signingCredential = owners.find((owner) => owner.credentialId === preferred)?.credentialId ?? owners[0]?.credentialId;
       const configured = admin?.configured === true || state.configured;
+      (0, import_react2.useEffect)(() => {
+        if (!joinView.polling) return;
+        let active = true;
+        const timer = setInterval(() => {
+          void (async () => {
+            try {
+              await joinClient.poll();
+              if (active) await props.host.refresh();
+            } catch {
+            }
+          })();
+        }, 1200);
+        return () => {
+          active = false;
+          clearInterval(timer);
+        };
+      }, [joinView.polling, join?.stage, props.host]);
       const run = async (action) => {
         const restoreFocus = captureFocusRestorer();
         setBusy(true);
@@ -1840,13 +1985,43 @@ window.__ModuleLoader__.load({
         setNotice(t("Owner device {id} added.", { id: registration.credentialId.slice(0, 8) }));
         setOwnerLabel("");
       };
-      const configureAsMember = async () => {
-        await adminAction(memberConfigurePayload(role));
+      const startLanScan = async () => {
+        await joinClient.scan();
         setNotice(
           t(
-            "This PC joined the cluster as an additional member. Owner trust comes from the replicated cluster."
+            "Looking for clusters on this LAN. Only discovered join targets are listed; discovery grants no trust."
           )
         );
+      };
+      const requestToJoin = async (targetNodeId) => {
+        const next = await joinClient.requestToJoin(targetNodeId);
+        if (next.code !== void 0) {
+          setNotice(t("Join request sent. Compare and confirm the matching code on this PC."));
+        }
+      };
+      const confirmLanJoin = async () => {
+        const current = props.host.state.getSnapshot().join;
+        await joinClient.confirmCode(current?.code);
+        setNotice(t("Code confirmed. Waiting for approval on the trusted PC."));
+      };
+      const retryLanJoin = async () => {
+        await joinClient.cancel();
+        await joinClient.scan();
+        setNotice(t("Discovery restarted. Choose the trusted PC and request to join again."));
+      };
+      const cancelLanJoin = async () => {
+        await joinClient.cancel();
+        setNotice(t("Join request canceled."));
+      };
+      const approveLanJoin = async (pending) => {
+        const code = pending.code ?? "";
+        if (code === "") throw new Error(t("The matching code is not available yet"));
+        const proof = await assertWithOwner({
+          action: "join.approve",
+          invitationId: pending.invitationId
+        });
+        await joinClient.approve(pending.invitationId, code, proof);
+        setNotice(t("PC {node} approved and added as a worker.", { node: pending.joinerNodeId }));
       };
       const removeOwner = async (owner) => {
         if (typeof window !== "undefined" && !window.confirm(
@@ -1880,34 +2055,6 @@ window.__ModuleLoader__.load({
         }
         await adminAction({ action: "pair.deny", invitationId });
         setNotice(t("Pairing request from {node} denied.", { node: joinerNodeId }));
-      };
-      const joinPairing = async () => {
-        const invitation = JSON.parse(joinInvitation);
-        if (joinCode.trim() === "") {
-          const result = await adminAction({
-            action: "pair.join.begin",
-            invitation,
-            inviterNodeId: joinNode.trim(),
-            invitationId: joinId.trim()
-          });
-          setJoinCode(result.code);
-          setNotice(
-            t(
-              "Matching code: {code}. Enter it on the trusted PC, confirm it there, then click Join PC again.",
-              { code: result.code }
-            )
-          );
-          return;
-        }
-        await adminAction({
-          action: "pair.join",
-          invitation,
-          inviterNodeId: joinNode.trim(),
-          invitationId: joinId.trim(),
-          code: joinCode.trim()
-        });
-        setJoinCode("");
-        setNotice(t("Joined the trusted PC."));
       };
       const revokeNode = async (nodeId) => {
         if (typeof window !== "undefined" && !window.confirm(t("Revoke paired PC {node}?", { node: nodeId })))
@@ -1946,6 +2093,7 @@ window.__ModuleLoader__.load({
         ) }),
         notice === null ? null : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-settings-notice ok", role: "status", children: notice }),
         error === null ? null : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-settings-notice error", role: "alert", children: error }),
+        configured && join?.stage === "joined" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-settings-notice ok", role: "status", children: t("This PC joined the cluster.") }) : null,
         busy ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-settings-notice", role: "status", children: t("Working\u2026") }) : null,
         /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h3", { children: t("This PC") }),
         /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "ra-settings-row", children: [
@@ -1994,6 +2142,176 @@ window.__ModuleLoader__.load({
           code: state.owner.error.code,
           message: state.owner.error.message
         }) }),
+        !configured ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h3", { children: t("Create a cluster on this PC") }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t(
+            "Create the first cluster with this PC\u2019s owner device. Other PCs on this LAN can then find this PC and request to join from their own Settings page."
+          ) }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "ra-settings-row", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+              "input",
+              {
+                type: "text",
+                placeholder: t("Owner device label (optional)"),
+                "aria-label": t("Owner device label"),
+                value: ownerLabel,
+                onChange: (event) => setOwnerLabel(event.target.value)
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
+              "select",
+              {
+                "aria-label": t("This PC role"),
+                value: role,
+                onChange: (event) => setRole(event.target.value),
+                children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: "voter", children: t("Voter") }),
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: "worker", children: t("Worker") }),
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: "both", children: t("Voter and worker") })
+                ]
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+              "button",
+              {
+                type: "button",
+                className: "ra-btn ra-primary",
+                disabled: busy || state.owner?.state !== "running",
+                onClick: () => void run(enrollOwner),
+                children: t("Create cluster with this owner device")
+              }
+            )
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h3", { children: t("Join a cluster on this LAN") }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t(
+            "Find a trusted PC on this LAN. Discovery only lists join targets and never enrolls this PC or grants trust."
+          ) }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "ra-settings-row", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+              "button",
+              {
+                type: "button",
+                className: "ra-btn ra-primary",
+                disabled: busy,
+                onClick: () => void run(startLanScan),
+                children: join?.scanning ? t("Searching\u2026") : t("Find clusters on this LAN")
+              }
+            ),
+            join?.scanning ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+              "button",
+              {
+                type: "button",
+                className: "ra-btn",
+                disabled: busy,
+                onClick: () => void run(async () => {
+                  await joinClient.stopScan();
+                }),
+                children: t("Stop searching")
+              }
+            ) : null
+          ] }),
+          join?.scanning ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-settings-notice", role: "status", children: t("Looking for clusters on this LAN\u2026") }) : null,
+          (state.joinTargets ?? []).length === 0 ? join?.scanning ? null : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-settings-notice", children: t("No joinable cluster found on this LAN yet.") }) : (state.joinTargets ?? []).map((target) => /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "ra-pairing-item", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("code", { children: target.label }),
+              " ",
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "ra-muted", children: target.nodeId })
+            ] }),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+              "button",
+              {
+                type: "button",
+                className: "ra-btn ra-primary",
+                disabled: busy,
+                "aria-label": t("Request to join {pc}", { pc: target.label }),
+                onClick: () => void run(() => requestToJoin(target.nodeId)),
+                children: t("Request to join")
+              }
+            )
+          ] }, target.nodeId)),
+          join !== void 0 && join.stage !== "idle" && join.stage !== "scanning" && join.stage !== "joined" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
+            "div",
+            {
+              className: `ra-settings-notice${joinView.state === "denied" || joinView.state === "expired" || joinView.state === "error" ? " error" : ""}`,
+              role: joinView.state === "denied" || joinView.state === "expired" || joinView.state === "error" ? "alert" : "status",
+              "aria-live": "polite",
+              children: [
+                join.target === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t("Joining PC {pc}", { pc: join.target.label }) }),
+                joinView.state === "confirm-code" && join.code !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("p", { children: [
+                    t("Matching code on this PC:"),
+                    " ",
+                    /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("code", { children: join.code })
+                  ] }),
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t("Compare this code with the trusted PC, then confirm it on both PCs.") }),
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                    "button",
+                    {
+                      type: "button",
+                      className: "ra-btn ra-primary",
+                      disabled: busy,
+                      onClick: () => void run(confirmLanJoin),
+                      children: t("Confirm this code")
+                    }
+                  )
+                ] }) : null,
+                joinView.state === "waiting-approval" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t("Waiting for approval on the trusted PC\u2026") }) : null,
+                joinView.state === "syncing" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t("Cluster parameters received. Syncing membership and owner trust\u2026") }) : null,
+                joinView.state === "denied" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t("The trusted PC denied this join request.") }),
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                    "button",
+                    {
+                      type: "button",
+                      className: "ra-btn",
+                      disabled: busy,
+                      onClick: () => void run(retryLanJoin),
+                      children: t("Find clusters and retry")
+                    }
+                  )
+                ] }) : null,
+                joinView.state === "expired" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t("The join request expired. Start a new request.") }),
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                    "button",
+                    {
+                      type: "button",
+                      className: "ra-btn",
+                      disabled: busy,
+                      onClick: () => void run(retryLanJoin),
+                      children: t("Find clusters and retry")
+                    }
+                  )
+                ] }) : null,
+                joinView.state === "error" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t("Join failed: {message}", {
+                    message: join.error?.message ?? t("unknown error")
+                  }) }),
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                    "button",
+                    {
+                      type: "button",
+                      className: "ra-btn",
+                      disabled: busy,
+                      onClick: () => void run(retryLanJoin),
+                      children: t("Find clusters and retry")
+                    }
+                  )
+                ] }) : null,
+                joinView.state === "confirm-code" || joinView.state === "waiting-approval" || joinView.state === "syncing" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                  "button",
+                  {
+                    type: "button",
+                    className: "ra-btn",
+                    disabled: busy,
+                    onClick: () => void run(cancelLanJoin),
+                    children: t("Cancel")
+                  }
+                ) : null
+              ]
+            }
+          ) : null
+        ] }) : null,
         admin?.configured === true ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "ra-settings-row", children: [
           /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
             "button",
@@ -2089,7 +2407,7 @@ window.__ModuleLoader__.load({
             )
           ] })
         ] }, owner.credentialId)),
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "ra-settings-row", children: [
+        configured ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "ra-settings-row", children: [
           /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
             "input",
             {
@@ -2100,19 +2418,6 @@ window.__ModuleLoader__.load({
               onChange: (event) => setOwnerLabel(event.target.value)
             }
           ),
-          configured ? null : /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
-            "select",
-            {
-              "aria-label": t("This PC role"),
-              value: role,
-              onChange: (event) => setRole(event.target.value),
-              children: [
-                /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: "voter", children: t("Voter") }),
-                /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: "worker", children: t("Worker") }),
-                /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: "both", children: t("Voter and worker") })
-              ]
-            }
-          ),
           /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
             "button",
             {
@@ -2120,23 +2425,63 @@ window.__ModuleLoader__.load({
               className: "ra-btn ra-primary",
               disabled: busy || state.owner?.state !== "running",
               onClick: () => void run(enrollOwner),
-              children: configured ? t("Enroll owner device") : t("Configure cluster with this owner device")
-            }
-          ),
-          configured ? null : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-            "button",
-            {
-              type: "button",
-              className: "ra-btn",
-              disabled: busy,
-              onClick: () => void run(configureAsMember),
-              children: t("Configure as an additional member")
+              children: t("Enroll owner device")
             }
           )
-        ] }),
+        ] }) : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-settings-notice", children: t("Creating the cluster above enrolls this PC as the first owner device.") }),
         configured && signingCredential === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-settings-notice error", children: t("Owner trust is configured but no trusted owner device is available on this PC.") }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h3", { children: t("Pairing") }),
         configured ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h3", { children: t("Join requests") }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t(
+            "Other PCs on this LAN can find this PC under Settings \u2192 Remote agents \u2192 Join a cluster. Approve a pending request after checking the matching code shown on both PCs."
+          ) }),
+          (admin?.pendingPairings ?? []).length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-settings-notice", children: t("No PCs are waiting to join this cluster.") }) : (admin?.pendingPairings ?? []).map((pending) => /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "ra-pairing-item", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { children: [
+              t("Joining PC {node}", { node: pending.joinerNodeId }),
+              pending.code === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
+                " ",
+                "\xB7 ",
+                t("Matching code"),
+                ": ",
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("code", { children: pending.code })
+              ] }),
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "ra-muted", children: [
+                " ",
+                "\xB7",
+                " ",
+                pending.joinerConfirmed === true ? t("Code confirmed on the joining PC") : t("Waiting for the joining PC to confirm the code")
+              ] })
+            ] }),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "ra-settings-row", style: { margin: 0 }, children: [
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                "button",
+                {
+                  type: "button",
+                  className: "ra-btn ra-primary",
+                  disabled: busy || pending.joinerConfirmed !== true || pending.code === void 0 || signingCredential === void 0,
+                  onClick: () => void run(() => approveLanJoin(pending)),
+                  children: t("Approve PC")
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                "button",
+                {
+                  type: "button",
+                  className: "ra-btn ra-danger",
+                  disabled: busy,
+                  onClick: () => void run(() => denyPairing(pending.invitationId, pending.joinerNodeId)),
+                  children: t("Deny")
+                }
+              )
+            ] })
+          ] }, pending.invitationId)),
+          (state.joinAdmissions ?? []).filter((record) => record.state !== "approved").map((record) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-settings-notice error", role: "status", children: t("PC {node} admission is awaiting cluster quorum confirmation.", {
+            node: record.joinerLabel || record.joinerNodeId
+          }) }, record.invitationId))
+        ] }) : null,
+        configured ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("details", { className: "ra-advanced", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("summary", { children: t("Advanced: manual pairing invitation") }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h4", { children: t("Pairing") }),
           /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "ra-settings-row", children: [
             /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
               "button",
@@ -2220,60 +2565,7 @@ window.__ModuleLoader__.load({
               candidate.seenAt === void 0 ? "" : ` \xB7 ${t("last seen {time}", { time: new Date(candidate.seenAt).toLocaleString() })}`
             ] })
           ] }) }, candidate.nodeId))
-        ] }) : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-settings-notice", children: t("Configure this PC before creating a pairing invitation.") }),
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h3", { children: t("Join another PC") }),
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t("Paste an invitation from a trusted PC and enter the matching code.") }),
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-          "textarea",
-          {
-            "aria-label": t("Invitation JSON to join"),
-            placeholder: t("Invitation JSON"),
-            value: joinInvitation,
-            onChange: (event) => setJoinInvitation(event.target.value)
-          }
-        ),
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "ra-settings-row", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-            "input",
-            {
-              type: "text",
-              "aria-label": t("Inviting PC node id"),
-              placeholder: t("Inviting PC node id"),
-              value: joinNode,
-              onChange: (event) => setJoinNode(event.target.value)
-            }
-          ),
-          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-            "input",
-            {
-              type: "text",
-              "aria-label": t("Invitation id"),
-              placeholder: t("Invitation id"),
-              value: joinId,
-              onChange: (event) => setJoinId(event.target.value)
-            }
-          ),
-          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-            "input",
-            {
-              type: "text",
-              "aria-label": t("Joining code"),
-              placeholder: t("Matching code"),
-              value: joinCode,
-              onChange: (event) => setJoinCode(event.target.value)
-            }
-          ),
-          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-            "button",
-            {
-              type: "button",
-              className: "ra-btn",
-              disabled: busy || joinInvitation.trim() === "" || joinNode.trim() === "" || joinId.trim() === "",
-              onClick: () => void run(joinPairing),
-              children: t("Join PC")
-            }
-          )
-        ] }),
+        ] }) : null,
         /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h3", { children: t("Trusted PCs") }),
         (admin?.trustedNodes ?? []).length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-settings-notice", children: t("No paired PCs yet.") }) : (admin?.trustedNodes ?? []).map((node) => /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "ra-pairing-item", children: [
           /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { children: [

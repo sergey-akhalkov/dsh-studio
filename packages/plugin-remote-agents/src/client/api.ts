@@ -69,6 +69,9 @@ export async function fetchHostState(): Promise<HostState> {
     cluster?: HostState['cluster']
     admin?: HostState['admin']
     owner?: HostState['owner']
+    join?: HostState['join']
+    joinTargets?: HostState['joinTargets']
+    joinAdmissions?: HostState['joinAdmissions']
   }>('/state')
   return {
     loaded: true,
@@ -78,6 +81,9 @@ export async function fetchHostState(): Promise<HostState> {
     ...(data.cluster === undefined ? {} : { cluster: data.cluster }),
     ...(data.admin === undefined ? {} : { admin: data.admin }),
     ...(data.owner === undefined ? {} : { owner: data.owner }),
+    ...(data.join === undefined ? {} : { join: data.join }),
+    ...(data.joinTargets === undefined ? {} : { joinTargets: data.joinTargets }),
+    ...(data.joinAdmissions === undefined ? {} : { joinAdmissions: data.joinAdmissions }),
   }
 }
 
@@ -232,6 +238,7 @@ export async function beginAdminAssertion(input: {
   readonly registration?: unknown
   readonly targetCredentialId?: string
   readonly nodeId?: string
+  readonly invitationId?: string
 }): Promise<OwnerVerificationHandle> {
   const data = await post<{ handle: OwnerVerificationHandle }>('/admin/begin', input)
   return data.handle

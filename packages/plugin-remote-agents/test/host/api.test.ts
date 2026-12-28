@@ -864,3 +864,139 @@ describe('remote agents Host HTTP routes', () => {
     )
   })
 })
+
+describe('remote agents console-free onboarding routes', () => {
+  it('dispatches discovery, join, approval and denial actions to the onboarding coordinator', async () => {
+    const h = harness()
+    const unavailable = {
+      active: false,
+      stage: 'idle',
+      scanning: false,
+    }
+    const onboarding = {
+      joinStatus: vi.fn(() => ({ active: false, stage: 'idle', scanning: false })),
+      joinTargetsView: vi.fn(() => [
+        {
+          nodeId: 'pc-a',
+          label: 'Studio PC',
+          host: '127.0.0.1',
+          port: 5000,
+          joinPort: 5001,
+          publicKey: 'pk',
+          seenAt: 1,
+        },
+      ]),
+      admissionViews: vi.fn(() => []),
+      startScan: vi.fn(async () => ({ ...unavailable, stage: 'scanning', scanning: true })),
+      stopScan: vi.fn(async () => unavailable),
+      requestJoin: vi.fn(async () => ({
+        active: true,
+        stage: 'requested',
+        scanning: false,
+        invitationId: 'inv-1',
+        code: 'ABCD-1234',
+      })),
+      confirmJoin: vi.fn(async () => ({
+        active: true,
+        stage: 'awaiting-approval',
+        scanning: false,
+        invitationId: 'inv-1',
+      })),
+      pollJoin: vi.fn(async () => ({
+        active: true,
+        stage: 'syncing',
+        scanning: false,
+        invitationId: 'inv-1',
+      })),
+      cancelJoin: vi.fn(() => unavailable),
+      approveJoin: vi.fn(async () => ({
+        active: false,
+        stage: 'joined',
+        scanning: false,
+        invitationId: 'inv-1',
+      })),
+      denyJoin: vi.fn(async () => undefined),
+      approvalTarget: vi.fn((invitationId: string) =>
+        invitationId === 'inv-1'
+          ? { nodeId: 'pc-b', endpoint: { host: '127.0.0.1', port: 5555 } }
+          : undefined,
+      ),
+    }
+    ;(h.runtime as unknown as { onboarding: typeof onboarding }).onboarding = onboarding
+
+    const stateResponse = await call(h.routes, ROUTES.state)
+    await expect(stateResponse.json()).resolves.toMatchObject({
+      ok: true,
+      join: { stage: 'idle', active: false, scanning: false },
+      joinTargets: [{ nodeId: 'pc-a', joinPort: 5001 }],
+      joinAdmissions: [],
+    })
+
+    const post = async (body: Record<string, unknown>) =>
+      await call(h.routes, ROUTES.admin, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+
+    await expect(
+      (
+        await call(h.routes, ROUTES.admin, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ action: 'join.scan' }),
+        })
+      ).json(),
+    ).resolves.toMatchObject({ ok: true, join: { stage: 'scanning' } })
+    expect(onboarding.startScan).toHaveBeenCalledTimes(1)
+
+    await expect(
+      post({ action: 'join.request', targetNodeId: 'pc-a' }).then((r) => r.json()),
+    ).resolves.toMatchObject({ ok: true, join: { code: 'ABCD-1234' } })
+    expect(onboarding.requestJoin).toHaveBeenCalledWith('pc-a')
+
+    await expect(
+      post({ action: 'join.confirm', code: 'ABCD-1234' }).then((r) => r.json()),
+    ).resolves.toMatchObject({ ok: true, join: { stage: 'awaiting-approval' } })
+    expect(onboarding.confirmJoin).toHaveBeenCalledWith('ABCD-1234')
+
+    await expect(post({ action: 'join.poll' }).then((r) => r.json())).resolves.toMatchObject({
+      ok: true,
+      join: { stage: 'syncing' },
+    })
+    expect(onboarding.pollJoin).toHaveBeenCalledTimes(1)
+
+    await expect(post({ action: 'join.cancel' }).then((r) => r.json())).resolves.toMatchObject({
+      ok: true,
+      join: { stage: 'idle' },
+    })
+    expect(onboarding.cancelJoin).toHaveBeenCalledTimes(1)
+
+    await expect(
+      post({
+        action: 'pair.approve',
+        invitationId: 'inv-1',
+        code: 'ABCD-1234',
+        proof: { proofId: 'p1' },
+      }).then((r) => r.json()),
+    ).resolves.toMatchObject({ ok: true, join: { stage: 'joined' } })
+    expect(onboarding.approveJoin).toHaveBeenCalledWith('inv-1', 'ABCD-1234', { proofId: 'p1' })
+
+    await expect(
+      post({ action: 'pair.deny', invitationId: 'inv-1' }).then((r) => r.json()),
+    ).resolves.toMatchObject({ ok: true })
+    expect(onboarding.denyJoin).toHaveBeenCalledWith('inv-1')
+
+    const begin = await call(h.routes, ROUTES.adminBegin, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        action: 'join.approve',
+        credentialId: 'cred-1',
+        invitationId: 'inv-1',
+      }),
+    })
+    expect(begin.status).toBe(200)
+    expect(onboarding.approvalTarget).toHaveBeenCalledWith('inv-1')
+  })
+})

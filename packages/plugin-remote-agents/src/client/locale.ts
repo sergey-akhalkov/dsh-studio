@@ -270,6 +270,63 @@ export const RU: Readonly<Record<string, string>> = {
     'Сбросить локальное доверие кластера? Локальные файлы кластера будут сохранены в резервную копию, а для продолжения потребуется новая начальная настройка.',
   'Local cluster state reset. Configure again with a fresh owner device.':
     'Локальное состояние кластера сброшено. Настройте кластер заново с новым устройством владельца.',
+  'Create a cluster on this PC': 'Создать кластер на этом ПК',
+  'Create the first cluster with this PC’s owner device. Other PCs on this LAN can then find this PC and request to join from their own Settings page.':
+    'Создайте первый кластер с устройством владельца этого ПК. После этого другие ПК в локальной сети смогут найти этот ПК и запросить подключение на своей странице настроек.',
+  'Create cluster with this owner device': 'Создать кластер с этим устройством владельца',
+  'Join a cluster on this LAN': 'Подключиться к кластеру в локальной сети',
+  'Find a trusted PC on this LAN. Discovery only lists join targets and never enrolls this PC or grants trust.':
+    'Найдите доверенный ПК в локальной сети. Обнаружение только показывает цели для подключения и никогда не добавляет этот ПК и не выдаёт доверие.',
+  'Searching…': 'Поиск…',
+  'Find clusters on this LAN': 'Найти кластеры в локальной сети',
+  'Stop searching': 'Остановить поиск',
+  'Looking for clusters on this LAN…': 'Поиск кластеров в локальной сети…',
+  'No joinable cluster found on this LAN yet.':
+    'В локальной сети пока не найден кластер для подключения.',
+  'Request to join {pc}': 'Запросить подключение к {pc}',
+  'Request to join': 'Запросить подключение',
+  'Joining PC {pc}': 'Подключение к ПК {pc}',
+  'Matching code on this PC:': 'Совпадающий код на этом ПК:',
+  'Compare this code with the trusted PC, then confirm it on both PCs.':
+    'Сравните этот код с кодом на доверенном ПК и подтвердите его на обоих ПК.',
+  'Confirm this code': 'Подтвердить этот код',
+  'Waiting for approval on the trusted PC…': 'Ожидание одобрения на доверенном ПК…',
+  'Cluster parameters received. Syncing membership and owner trust…':
+    'Параметры кластера получены. Синхронизация состава и доверия владельцев…',
+  'The trusted PC denied this join request.': 'Доверенный ПК отклонил этот запрос на подключение.',
+  'Find clusters and retry': 'Найти кластеры и повторить',
+  'The join request expired. Start a new request.':
+    'Запрос на подключение истёк. Начните новый запрос.',
+  'Join failed: {message}': 'Не удалось подключиться: {message}',
+  'unknown error': 'неизвестная ошибка',
+  'Looking for clusters on this LAN. Only discovered join targets are listed; discovery grants no trust.':
+    'Поиск кластеров в локальной сети. Показаны только найденные цели подключения; обнаружение не выдаёт доверие.',
+  'Join request sent. Compare and confirm the matching code on this PC.':
+    'Запрос на подключение отправлен. Сравните и подтвердите совпадающий код на этом ПК.',
+  'Code confirmed. Waiting for approval on the trusted PC.':
+    'Код подтверждён. Ожидание одобрения на доверенном ПК.',
+  'Discovery restarted. Choose the trusted PC and request to join again.':
+    'Поиск перезапущен. Выберите доверенный ПК и снова запросите подключение.',
+  'Join request canceled.': 'Запрос на подключение отменён.',
+  'The matching code is not available yet': 'Совпадающий код пока недоступен',
+  'PC {node} approved and added as a worker.': 'ПК {node} одобрен и добавлен как исполнитель.',
+  'Creating the cluster above enrolls this PC as the first owner device.':
+    'Создание кластера выше регистрирует этот ПК как первое устройство владельца.',
+  'Join requests': 'Запросы на подключение',
+  'Other PCs on this LAN can find this PC under Settings → Remote agents → Join a cluster. Approve a pending request after checking the matching code shown on both PCs.':
+    'Другие ПК в локальной сети могут найти этот ПК в разделе «Настройки → Удалённые агенты → Подключиться к кластеру». Одобряйте ожидающий запрос после проверки совпадающего кода, показанного на обоих ПК.',
+  'No PCs are waiting to join this cluster.': 'Нет ПК, ожидающих подключения к этому кластеру.',
+  'Joining PC {node}': 'Подключаемый ПК {node}',
+  'Code confirmed on the joining PC': 'Код подтверждён на подключаемом ПК',
+  'Waiting for the joining PC to confirm the code':
+    'Ожидание подтверждения кода на подключаемом ПК',
+  'Approve PC': 'Одобрить ПК',
+  'PC {node} admission is awaiting cluster quorum confirmation.':
+    'Принятие ПК {node} ожидает подтверждения кворума кластера.',
+  'Advanced: manual pairing invitation': 'Дополнительно: ручное приглашение для сопряжения',
+  'Fallback only: configure as an additional member without using LAN discovery.':
+    'Только запасной вариант: настроить как дополнительного участника без обнаружения в локальной сети.',
+  'This PC joined the cluster.': 'Этот ПК подключился к кластеру.',
 }
 
 export const EN: Readonly<Record<string, string>> = Object.fromEntries(

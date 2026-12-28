@@ -2,8 +2,9 @@ import { type AdapterResourceSlot, type NodeRole, type OwnerProofVerifier, type 
 import type { BoardCommand, BoardCommandResult, BoardState } from './board.js';
 import { type AdminCaller, type ClusterLifecycleStatus, type ClusterRaftOptions, type ClusterRuntimeFactory, type OwnerRegistrationVerifier, RemoteAgentsCluster } from './cluster.js';
 import { PendingInteractionBridge } from './interaction-bridge.js';
+import { RemoteJoinCoordinator } from './join.js';
 import { type LeadSessionHost, RemoteAgentsLeadService } from './lead.js';
-import { type HostNetworkConfig } from './network.js';
+import { type HostNetworkConfig, type HostNetworkDiscoveryConfig } from './network.js';
 import { type RemoteReadModelOptions, RemoteSessionReadModel } from './read-model.js';
 import { type LeadCaller, type LeaderLeaseStatus, type OrchestrationLeadService, type OrchestrationWorkers, type RemoteAgentToolRegistry } from './tools.js';
 import type { WorkerOwnerTrustProvider, WorkerSupervisor } from './worker.js';
@@ -38,6 +39,8 @@ export interface RemoteAgentsHostConfig {
     readonly labels?: readonly string[];
     /** Machine-local listener/discovery/peer configuration. Omitted uses a loopback-only listener. */
     readonly network?: HostNetworkConfig;
+    /** Optional LAN discovery override for the plugin-managed network/join flow. */
+    readonly discovery?: HostNetworkDiscoveryConfig;
     readonly voters?: readonly string[];
     readonly initialWorkers?: readonly string[];
     readonly ownerTrustStalenessMs?: number;
@@ -67,6 +70,7 @@ export interface ResolvedRemoteAgentsHostConfig {
     readonly resourceSlots?: readonly AdapterResourceSlot[];
     readonly labels: readonly string[];
     readonly network?: HostNetworkConfig;
+    readonly discovery?: HostNetworkDiscoveryConfig;
     readonly voters?: readonly string[];
     readonly workers?: readonly string[];
     readonly ownerTrustStalenessMs: number;
@@ -114,6 +118,7 @@ export interface RemoteAgentsHostOptions {
     readonly runtime?: ClusterRuntimeFactory;
     readonly raft?: Omit<ClusterRaftOptions, 'stateMachine'>;
     readonly network?: HostNetworkConfig;
+    readonly discovery?: HostNetworkDiscoveryConfig;
     readonly voters?: readonly string[];
     readonly initialWorkers?: readonly string[];
     readonly ownerTrustStalenessMs?: number;
@@ -142,9 +147,11 @@ export interface RemoteAgentsHostOptions {
  */
 export declare class RemoteAgentsHostRuntime implements OrchestrationLeadService {
     readonly cluster: RemoteAgentsCluster;
+    readonly onboarding: RemoteJoinCoordinator;
     readonly workers: OrchestrationWorkers;
     readonly interactions: PendingInteractionBridge;
     private readonly options;
+    private readonly managedNetworkEnabled;
     private readonly replication;
     private leadCached;
     private leadKey;

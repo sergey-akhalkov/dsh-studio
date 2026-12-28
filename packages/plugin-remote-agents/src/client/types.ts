@@ -121,6 +121,10 @@ export interface AdminStatus {
     readonly invitationId: string
     readonly joinerNodeId: string
     readonly code?: string
+    readonly joinerConfirmed?: boolean
+    readonly joinerFingerprint?: string
+    readonly inviterFingerprint?: string
+    readonly expiresAt?: number
   }[]
   readonly candidates?: readonly {
     readonly nodeId: string
@@ -155,7 +159,51 @@ export interface HostState {
   }
   readonly admin?: AdminStatus
   readonly owner?: OwnerStatus
+  readonly join?: JoinState
+  readonly joinTargets?: readonly JoinTarget[]
+  readonly joinAdmissions?: readonly JoinAdmission[]
   readonly error?: string
+}
+
+export interface JoinTarget {
+  readonly nodeId: string
+  readonly label: string
+  readonly host: string
+  readonly port: number
+  readonly joinPort: number
+  readonly publicKey: string
+  readonly seenAt: number
+}
+
+export type JoinStage =
+  | 'idle'
+  | 'scanning'
+  | 'requested'
+  | 'awaiting-approval'
+  | 'confirmed'
+  | 'syncing'
+  | 'joined'
+  | 'denied'
+  | 'expired'
+  | 'error'
+
+export interface JoinState {
+  readonly active: boolean
+  readonly stage: JoinStage
+  readonly scanning: boolean
+  readonly target?: JoinTarget
+  readonly invitationId?: string
+  readonly code?: string
+  readonly expiresAt?: number
+  readonly error?: { readonly code: string; readonly message: string }
+}
+
+export interface JoinAdmission {
+  readonly invitationId: string
+  readonly joinerNodeId: string
+  readonly joinerLabel: string
+  readonly state: 'approving' | 'pairing-committed' | 'unresolved' | 'approved'
+  readonly endpoint?: { readonly host: string; readonly port: number }
 }
 
 export interface CatalogSnapshot {

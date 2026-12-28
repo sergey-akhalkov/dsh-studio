@@ -297,4 +297,62 @@ describe('MeshDiscovery', () => {
       await member.stop()
     }
   })
+
+  it('publishes and scans a public join target over loopback without cluster secrets', async () => {
+    const targetPort = await freeUdpPort()
+    const scanPort = await freeUdpPort()
+    const targets: import('../src/discovery.js').DiscoveredJoinTarget[] = []
+    const scan = new MeshDiscovery({
+      role: 'scan',
+      protocol: PROTOCOL,
+      nodeId: 'fresh',
+      label: 'Fresh',
+      port: 0,
+      discoveryPort: scanPort,
+      targets: ['127.0.0.1'],
+      targetPorts: [scanPort],
+      now: () => NOW,
+      onJoinTarget: (target) => targets.push(target),
+    })
+    const trusted = new MeshDiscovery({
+      role: 'join-target',
+      protocol: PROTOCOL,
+      nodeId: 'trusted',
+      label: 'Trusted',
+      port: 43170,
+      discoveryPort: targetPort,
+      joinPort: 43172,
+      publicKey: CANDIDATE_KEY,
+      targets: ['127.0.0.1'],
+      targetPorts: [scanPort],
+      announceIntervalMs: 50,
+      now: () => NOW,
+    })
+    try {
+      await scan.start()
+      await trusted.start()
+      await waitFor(() => targets.length > 0)
+      expect(Object.keys(targets[0] ?? {}).sort()).toEqual([
+        'host',
+        'joinPort',
+        'label',
+        'nodeId',
+        'port',
+        'publicKey',
+        'seenAt',
+      ])
+      expect(targets[0]).toMatchObject({
+        nodeId: 'trusted',
+        label: 'Trusted',
+        host: '127.0.0.1',
+        port: 43170,
+        joinPort: 43172,
+        publicKey: CANDIDATE_KEY,
+      })
+      expect(JSON.stringify(targets[0])).not.toMatch(/psk|clusterId|owner|secret/i)
+    } finally {
+      await trusted.stop()
+      await scan.stop()
+    }
+  })
 })

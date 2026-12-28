@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createMeshRaftTransport, MeshDiscovery, MeshTransport, } from '@dsh-studio/mesh-core';
+export const DEFAULT_JOIN_DISCOVERY_PORT = 47824;
 export const REMOTE_AGENTS_RPC_METHODS = {
     leadOpen: 'remote-agents.lead.open',
     leadStream: 'remote-agents.lead.stream',
@@ -89,7 +90,7 @@ function parsePeers(value) {
         };
     });
 }
-function parseDiscovery(value) {
+export function parseDiscovery(value) {
     if (value === undefined)
         return undefined;
     if (!isRecord(value))
@@ -206,6 +207,20 @@ export function createHostMeshTransport(config, nodeId) {
         ...(config?.maxBodyBytes === undefined ? {} : { maxBodyBytes: config.maxBodyBytes }),
     });
 }
+/** Authenticated mesh transport backed by plugin-generated managed network material. */
+export function createManagedMeshTransport(network, nodeId) {
+    return new MeshTransport({
+        nodeId,
+        host: network.host,
+        port: network.port,
+        psk: { key: network.pskKey, identity: nodeId },
+        peers: network.peers.map((peer) => ({ id: peer.id, host: peer.host, port: peer.port })),
+        ...(network.requestTimeoutMs === undefined
+            ? {}
+            : { requestTimeoutMs: network.requestTimeoutMs }),
+        ...(network.maxBodyBytes === undefined ? {} : { maxBodyBytes: network.maxBodyBytes }),
+    });
+}
 /** Optional UDP discovery, advertising this node only as a join candidate. */
 export function createHostDiscovery(config, context, meshPort) {
     const discovery = config?.discovery;
@@ -226,6 +241,47 @@ export function createHostDiscovery(config, context, meshPort) {
             ? {}
             : { announceIntervalMs: discovery.announceIntervalMs }),
         onCandidate: context.onCandidate,
+    });
+}
+/** Configured trusted PC discovery: a public join target only, never cluster secrets. */
+export function createHostJoinTargetDiscovery(discoveryConfig, context, meshPort, joinPort) {
+    if (discoveryConfig === undefined)
+        return undefined;
+    return new MeshDiscovery({
+        role: 'join-target',
+        protocol: 'remote-agents',
+        nodeId: context.nodeId,
+        label: context.label,
+        port: meshPort,
+        discoveryPort: discoveryConfig.port,
+        joinPort,
+        publicKey: context.publicKey,
+        ...(discoveryConfig.targets === undefined ? {} : { targets: discoveryConfig.targets }),
+        ...(discoveryConfig.targetPorts === undefined
+            ? {}
+            : { targetPorts: discoveryConfig.targetPorts }),
+        ...(discoveryConfig.announceIntervalMs === undefined
+            ? {}
+            : { announceIntervalMs: discoveryConfig.announceIntervalMs }),
+        ...(context.onCandidate === undefined ? {} : { onCandidate: context.onCandidate }),
+    });
+}
+/** Fresh PC opt-in scan: listens for trusted join targets and never announces or trusts. */
+export function createHostJoinScanDiscovery(discoveryConfig, nodeId, onJoinTarget) {
+    const config = discoveryConfig ?? { port: DEFAULT_JOIN_DISCOVERY_PORT };
+    return new MeshDiscovery({
+        role: 'scan',
+        protocol: 'remote-agents',
+        nodeId,
+        label: nodeId,
+        port: 0,
+        discoveryPort: config.port,
+        ...(config.targets === undefined ? {} : { targets: config.targets }),
+        ...(config.targetPorts === undefined ? {} : { targetPorts: config.targetPorts }),
+        ...(config.announceIntervalMs === undefined
+            ? {}
+            : { announceIntervalMs: config.announceIntervalMs }),
+        onJoinTarget,
     });
 }
 /** Raft transport backed by the mesh listener, resolved lazily when the listener starts. */

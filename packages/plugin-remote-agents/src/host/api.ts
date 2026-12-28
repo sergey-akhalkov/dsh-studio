@@ -266,6 +266,15 @@ export function registerRemoteAgentsRoutes(
         admin,
         owner: owner.currentStatus(),
         localNodeId: status.nodeId ?? null,
+        ...(typeof runtime.onboarding?.joinStatus === 'function'
+          ? { join: runtime.onboarding.joinStatus() }
+          : {}),
+        ...(typeof runtime.onboarding?.joinTargetsView === 'function'
+          ? { joinTargets: runtime.onboarding.joinTargetsView() }
+          : {}),
+        ...(typeof runtime.onboarding?.admissionViews === 'function'
+          ? { joinAdmissions: runtime.onboarding.admissionViews() }
+          : {}),
       })
     },
   }
@@ -940,8 +949,81 @@ export function registerRemoteAgentsRoutes(
           }
           case 'pair.deny': {
             const invitationId = stringField(body, 'invitationId')
-            runtime.cluster.denyPairingInvitation(LOCAL_OWNER_UI, invitationId)
+            if (typeof runtime.onboarding?.denyJoin === 'function') {
+              await runtime.onboarding.denyJoin(invitationId)
+            } else {
+              runtime.cluster.denyPairingInvitation(LOCAL_OWNER_UI, invitationId)
+            }
             return json(200, { ok: true, status: runtime.cluster.adminStatus(LOCAL_OWNER_UI) })
+          }
+          case 'join.scan': {
+            if (typeof runtime.onboarding?.startScan !== 'function') {
+              throw Object.assign(new Error('LAN discovery is unavailable'), {
+                code: 'admin-unavailable',
+              })
+            }
+            return json(200, { ok: true, join: await runtime.onboarding.startScan(LOCAL_OWNER_UI) })
+          }
+          case 'join.scan.stop': {
+            if (typeof runtime.onboarding?.stopScan !== 'function') {
+              throw Object.assign(new Error('LAN discovery is unavailable'), {
+                code: 'admin-unavailable',
+              })
+            }
+            return json(200, { ok: true, join: await runtime.onboarding.stopScan() })
+          }
+          case 'join.request': {
+            if (typeof runtime.onboarding?.requestJoin !== 'function') {
+              throw Object.assign(new Error('LAN join is unavailable'), {
+                code: 'admin-unavailable',
+              })
+            }
+            const targetNodeId = stringField(body, 'targetNodeId')
+            return json(200, {
+              ok: true,
+              join: await runtime.onboarding.requestJoin(targetNodeId),
+            })
+          }
+          case 'join.confirm': {
+            if (typeof runtime.onboarding?.confirmJoin !== 'function') {
+              throw Object.assign(new Error('LAN join is unavailable'), {
+                code: 'admin-unavailable',
+              })
+            }
+            const code =
+              typeof body.code === 'string' && body.code.trim() !== '' ? body.code : undefined
+            return json(200, { ok: true, join: await runtime.onboarding.confirmJoin(code) })
+          }
+          case 'join.poll': {
+            if (typeof runtime.onboarding?.pollJoin !== 'function') {
+              throw Object.assign(new Error('LAN join is unavailable'), {
+                code: 'admin-unavailable',
+              })
+            }
+            return json(200, { ok: true, join: await runtime.onboarding.pollJoin() })
+          }
+          case 'join.cancel': {
+            if (typeof runtime.onboarding?.cancelJoin !== 'function') {
+              throw Object.assign(new Error('LAN join is unavailable'), {
+                code: 'admin-unavailable',
+              })
+            }
+            return json(200, { ok: true, join: runtime.onboarding.cancelJoin() })
+          }
+          case 'pair.approve': {
+            if (typeof runtime.onboarding?.approveJoin !== 'function') {
+              throw Object.assign(new Error('LAN join is unavailable'), {
+                code: 'admin-unavailable',
+              })
+            }
+            const invitationId = stringField(body, 'invitationId')
+            const code = stringField(body, 'code')
+            const join = await runtime.onboarding.approveJoin(invitationId, code, proof as never)
+            return json(200, {
+              ok: true,
+              join,
+              status: runtime.cluster.adminStatus(LOCAL_OWNER_UI),
+            })
           }
           case 'pair.join': {
             const invitation = body.invitation as Parameters<
@@ -1085,6 +1167,23 @@ export function registerRemoteAgentsRoutes(
               ? { endpoint }
               : {}),
           })
+        } else if (action === 'join.approve') {
+          if (typeof runtime.onboarding?.approvalTarget !== 'function') {
+            throw Object.assign(new Error('LAN join is unavailable'), {
+              code: 'admin-unavailable',
+            })
+          }
+          const target = runtime.onboarding.approvalTarget(stringField(body, 'invitationId'))
+          if (target === undefined) {
+            throw Object.assign(new Error('pairing session is not waiting for approval'), {
+              code: 'unknown-pairing',
+            })
+          }
+          binding = membershipProofBinding(status.clusterId, {
+            kind: 'worker.add',
+            nodeId: target.nodeId,
+            endpoint: target.endpoint,
+          })
         } else {
           throw Object.assign(new Error(`unsupported admin verification action: ${action}`), {
             code: 'invalid-request',
@@ -1104,7 +1203,10 @@ export function registerRemoteAgentsRoutes(
               ? stringField(body, 'nodeId')
               : roleStepActions.has(action)
                 ? stringField(body, 'nodeId')
-                : registrationCredentialId || status.clusterId
+                : action === 'join.approve'
+                  ? (runtime.onboarding?.approvalTarget?.(stringField(body, 'invitationId'))
+                      ?.nodeId ?? 'join-approval')
+                  : registrationCredentialId || status.clusterId
         const handle = owner.beginAssertion({
           device,
           binding,
