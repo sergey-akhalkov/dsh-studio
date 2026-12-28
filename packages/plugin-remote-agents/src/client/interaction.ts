@@ -34,3 +34,10 @@ export function createRefreshGate(): RefreshGate {
     },
   }
 }
+
+export function shouldClearDraftAfterSend(
+  currentDraft: string | undefined,
+  sentText: string,
+): boolean {
+  return currentDraft === sentText
+}

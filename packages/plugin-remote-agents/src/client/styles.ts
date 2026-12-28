@@ -41,6 +41,7 @@ export const CLIENT_CSS = `
 .ra-pill.checking{background:rgba(201,162,39,.14);color:var(--dsw-alias-state-warn-label,#c9a227)}
 .ra-row-actions{display:inline-flex;gap:1px;opacity:0}
 .ra-session-row:hover .ra-row-actions,.ra-session-row:focus-within .ra-row-actions{opacity:1}
+.ra-folder-row:hover .ra-row-actions,.ra-folder-row:focus-within .ra-row-actions{opacity:1}
 .ra-row-actions .ra-icon-btn{min-width:20px;height:20px;font-size:11px}
 .ra-empty{padding:5px 12px;color:var(--dsw-alias-label-tertiary,#7f8797);font-size:11px}
 .ra-error{padding:5px 12px;color:var(--dsw-alias-state-error-primary,#f0a8a8);font-size:11px}

@@ -4,6 +4,7 @@ import {
   decisionRequestId,
   decisionValueKey,
   isComposerReadOnly,
+  shouldClearDraftAfterSend,
 } from '../../src/client/interaction.js'
 import { draftKey, drafts } from '../../src/client/state.js'
 
@@ -45,5 +46,11 @@ describe('remote interaction state', () => {
     expect(gate.tryBegin(true, false)).toBe(false)
     expect(gate.tryBegin(true, true)).toBe(true)
     gate.finish()
+  })
+
+  it('clears a sent draft only when the stored draft still matches the sent text', () => {
+    expect(shouldClearDraftAfterSend('hello', 'hello')).toBe(true)
+    expect(shouldClearDraftAfterSend('newer draft', 'hello')).toBe(false)
+    expect(shouldClearDraftAfterSend(undefined, 'hello')).toBe(false)
   })
 })

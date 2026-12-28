@@ -19,7 +19,12 @@ import {
 } from './api.js'
 import { openOwnerPage } from './browser.js'
 import { captureFocusRestorer } from './focus.js'
-import { createRefreshGate, decisionRequestId, isComposerReadOnly } from './interaction.js'
+import {
+  createRefreshGate,
+  decisionRequestId,
+  isComposerReadOnly,
+  shouldClearDraftAfterSend,
+} from './interaction.js'
 import type { Translate } from './locale.js'
 import { resultMatchesTarget, targetFromSession } from './selection.js'
 import {
@@ -551,9 +556,13 @@ function SessionView(props: {
       const outcome = await promptSession(target.nodeId, target.sessionId, text, requestId, target)
       settlePromptCommand(key, requestId, outcome.outcome)
       if (outcome.outcome === 'accepted') {
-        drafts.delete(key)
-        setDraft('')
-        draftRef.current = ''
+        if (shouldClearDraftAfterSend(drafts.get(key), text)) {
+          drafts.delete(key)
+          if (mountedRef.current) {
+            setDraft('')
+            draftRef.current = ''
+          }
+        }
         await refresh()
       } else {
         const detail = outcome.message === undefined ? '' : `: ${outcome.message}`

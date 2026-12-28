@@ -524,6 +524,9 @@ window.__ModuleLoader__.load({
         }
       };
     }
+    function shouldClearDraftAfterSend(currentDraft, sentText) {
+      return currentDraft === sentText;
+    }
 
     // packages/plugin-remote-agents/src/client/state.ts
     var Store = class {
@@ -1170,9 +1173,13 @@ window.__ModuleLoader__.load({
           const outcome = await promptSession(target.nodeId, target.sessionId, text, requestId, target);
           settlePromptCommand(key, requestId, outcome.outcome);
           if (outcome.outcome === "accepted") {
-            drafts.delete(key);
-            setDraft("");
-            draftRef.current = "";
+            if (shouldClearDraftAfterSend(drafts.get(key), text)) {
+              drafts.delete(key);
+              if (mountedRef.current) {
+                setDraft("");
+                draftRef.current = "";
+              }
+            }
             await refresh();
           } else {
             const detail = outcome.message === void 0 ? "" : `: ${outcome.message}`;
@@ -2182,6 +2189,7 @@ window.__ModuleLoader__.load({
     .ra-pill.checking{background:rgba(201,162,39,.14);color:var(--dsw-alias-state-warn-label,#c9a227)}
     .ra-row-actions{display:inline-flex;gap:1px;opacity:0}
     .ra-session-row:hover .ra-row-actions,.ra-session-row:focus-within .ra-row-actions{opacity:1}
+    .ra-folder-row:hover .ra-row-actions,.ra-folder-row:focus-within .ra-row-actions{opacity:1}
     .ra-row-actions .ra-icon-btn{min-width:20px;height:20px;font-size:11px}
     .ra-empty{padding:5px 12px;color:var(--dsw-alias-label-tertiary,#7f8797);font-size:11px}
     .ra-error{padding:5px 12px;color:var(--dsw-alias-state-error-primary,#f0a8a8);font-size:11px}
@@ -2819,11 +2827,20 @@ window.__ModuleLoader__.load({
         setRenameDraft(next.currentTitle);
       };
       const cancelRename = () => {
+        const finishing = renaming;
         const trigger = renameTriggerRef.current;
         renameTriggerRef.current = null;
         setRenaming(null);
         setRenameDraft("");
-        if (trigger?.isConnected === true) requestAnimationFrame(() => trigger.focus());
+        requestAnimationFrame(() => {
+          if (trigger?.isConnected === true) {
+            trigger.focus();
+            return;
+          }
+          if (finishing === null) return;
+          const selector = finishing.kind === "workspace" ? `[data-ra-workspace-focus="${finishing.id}"]` : `[data-ra-session-focus="${finishing.id}"]`;
+          document.querySelector(selector)?.focus();
+        });
       };
       const saveRename = async () => {
         const active = renaming;
@@ -3153,6 +3170,7 @@ window.__ModuleLoader__.load({
                             type: "button",
                             className: "ra-icon-btn",
                             "data-ra-nav": true,
+                            "data-ra-workspace-focus": workspace.id,
                             "aria-label": t("Toggle workspace {title}", { title: workspace.title }),
                             "aria-expanded": !workspaceCollapsed,
                             onClick: () => toggle(setCollapsedWorkspaces, key),
@@ -3266,6 +3284,7 @@ window.__ModuleLoader__.load({
                                     type: "button",
                                     className: "ra-session-open",
                                     "data-ra-nav": true,
+                                    "data-ra-session-focus": row.sessionId,
                                     "aria-current": selectedLocal ? "true" : void 0,
                                     onClick: () => openLocalSession(row.sessionId),
                                     onKeyDown: (event) => {

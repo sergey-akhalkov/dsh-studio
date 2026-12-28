@@ -359,11 +359,23 @@ export function WorkspacesPanel(props: {
   }
 
   const cancelRename = (): void => {
+    const finishing = renaming
     const trigger = renameTriggerRef.current
     renameTriggerRef.current = null
     setRenaming(null)
     setRenameDraft('')
-    if (trigger?.isConnected === true) requestAnimationFrame(() => trigger.focus())
+    requestAnimationFrame(() => {
+      if (trigger?.isConnected === true) {
+        trigger.focus()
+        return
+      }
+      if (finishing === null) return
+      const selector =
+        finishing.kind === 'workspace'
+          ? `[data-ra-workspace-focus="${finishing.id}"]`
+          : `[data-ra-session-focus="${finishing.id}"]`
+      document.querySelector<HTMLElement>(selector)?.focus()
+    })
   }
 
   const saveRename = async (): Promise<void> => {
@@ -761,6 +773,7 @@ export function WorkspacesPanel(props: {
                           type="button"
                           className="ra-icon-btn"
                           data-ra-nav
+                          data-ra-workspace-focus={workspace.id}
                           aria-label={t('Toggle workspace {title}', { title: workspace.title })}
                           aria-expanded={!workspaceCollapsed}
                           onClick={() => toggle(setCollapsedWorkspaces, key)}
@@ -885,6 +898,7 @@ export function WorkspacesPanel(props: {
                                   type="button"
                                   className="ra-session-open"
                                   data-ra-nav
+                                  data-ra-session-focus={row.sessionId}
                                   aria-current={selectedLocal ? 'true' : undefined}
                                   onClick={() => openLocalSession(row.sessionId)}
                                   onKeyDown={(event) => {
