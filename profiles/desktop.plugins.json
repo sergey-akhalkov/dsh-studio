@@ -46,7 +46,7 @@
     "dsh-studio-selection-sync": true,
     "dsh-studio-session-retro": false,
     "dsh-studio-telegram": true,
-    "dsh-studio-weekly-git-cleanup": true,
+    "dsh-studio-weekly-git-cleanup": false,
     "dsh-studio-weekly-git-cleanup-lifecycle": true,
     "dsh-studio-working-principles": true,
     "preset-goal-validator": true
