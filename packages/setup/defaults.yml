@@ -217,6 +217,10 @@
 # task that reuses one Session, and removing the bundle deletes that task.
 - id: dsh-studio-weekly-git-cleanup
   disabled: true
+# Remote agents ships disabled by default: enabling the bundle exposes only the
+# admin setup page until the owner enables cluster setup and creates identity.
+- id: dsh-studio-remote-agents
+  disabled: true
 
 # The workspace coordinator: one pinned root Session per workspace generation
 # decides escalated coordination questions from a durable board. A
