@@ -57,5 +57,16 @@ Change `add-openspec-reviewers` at implementation commit `23ba6fcaf`.
 | Non-goal: live rewrite of loaded skill or always-on prompt section | met | `OpenSpecSkills.get` builds on load; no prompt section added in `skills.ts`; next-load test and docs. |
 | Non-goal: automatic provider installation or new review engine | met | No Codex/Claude dependency or install logic added; no new Host service; config only chooses existing reviewer tools. |
 
-No gaps found in the delta scenarios, proposal goals or design decisions. Implementation and lane
-checks are complete; serial build/gate evidence follows in task 3.2 and 3.3.
+## Serial gate evidence
+
+- `pnpm build` and `pnpm gen` produced the committed `lib/config.*`, `lib/reviewers.*`, client bundle,
+  setup patch and vendored plugin files; both built and vendored `lib/index.js` imported successfully
+  with `apply`, `Config` and `registerRulebookRoute` exports.
+- `pnpm gen:check`: 805 generated files match (25 plugins).
+- `pnpm check`: exit 0; Vitest 225 files passed, 3238 tests passed, 3 skipped.
+- `pnpm validate:repo`: 1825 files scanned, 25 plugin packages, no problems.
+- `pnpm validate:composition`: setup bundle composes on DSH 0.4.0-rc.1, all composition checks ok.
+- `pnpm validate:installer`: DSH 0.4.0-rc.1 installer checks ok, setup enabled, exit 0.
+
+No gaps found in the delta scenarios, proposal goals or design decisions. Implementation, lane
+checks and the full gate are complete; integration review follows in task 3.4.
