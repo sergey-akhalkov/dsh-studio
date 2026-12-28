@@ -19,6 +19,15 @@ export class ReadModelError extends Error {
         this.code = code;
     }
 }
+export function assertHostAddress(target, expected) {
+    const mismatch = (value, actual) => value !== undefined && value !== actual;
+    if (mismatch(expected.nodeId, target.nodeId) ||
+        mismatch(expected.clusterId, target.clusterId) ||
+        mismatch(expected.profileId, target.profileId) ||
+        mismatch(expected.instanceId, target.instanceId)) {
+        throw new ReadModelError('address-mismatch', 'session address no longer matches the selected PC, profile or instance');
+    }
+}
 function isNonEmptyString(value) {
     return typeof value === 'string' && value.trim() !== '';
 }

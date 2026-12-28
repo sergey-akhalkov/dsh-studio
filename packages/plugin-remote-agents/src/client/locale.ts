@@ -139,6 +139,8 @@ export const RU: Readonly<Record<string, string>> = {
     'системный браузер не смог открыть страницу подтверждения владельца',
   'owner verification returned no proof': 'подтверждение владельца не вернуло proof',
   'decision failed': 'не удалось принять решение',
+  'session address no longer matches the selected PC, profile or instance':
+    'адрес сессии больше не соответствует выбранному ПК, профилю или экземпляру',
   'read failed': 'не удалось прочитать',
   'send failed': 'не удалось отправить',
   'stop failed': 'не удалось остановить',

@@ -21,7 +21,7 @@ import { openOwnerPage } from './browser.js'
 import { captureFocusRestorer } from './focus.js'
 import { decisionRequestId, isComposerReadOnly } from './interaction.js'
 import type { Translate } from './locale.js'
-import { targetFromSession } from './selection.js'
+import { resultMatchesTarget, targetFromSession } from './selection.js'
 import {
   clearRemoteReturn,
   clearSessionOffline,
@@ -345,8 +345,15 @@ function SessionView(props: {
           target.nodeId,
           target.sessionId,
           current === null ? undefined : current.cursor,
+          target,
         )
         if (!requestGuardRef.current.isCurrent(requestSeq)) return
+        if (!resultMatchesTarget(target, next)) {
+          throw new ApiError(
+            'address-mismatch',
+            t('session address no longer matches the selected PC, profile or instance'),
+          )
+        }
         applyResult(next, current !== null)
       } catch (cause) {
         if (!requestGuardRef.current.isCurrent(requestSeq)) return
@@ -454,7 +461,7 @@ function SessionView(props: {
     setNotice(null)
     const requestId = promptCommandId(key, text)
     try {
-      const outcome = await promptSession(target.nodeId, target.sessionId, text, requestId)
+      const outcome = await promptSession(target.nodeId, target.sessionId, text, requestId, target)
       settlePromptCommand(key, requestId, outcome.outcome)
       if (outcome.outcome === 'accepted') {
         drafts.delete(key)
@@ -483,12 +490,12 @@ function SessionView(props: {
   }
 
   const stop = async (): Promise<void> => {
-    if (busy || offline) return
+    if (busy || offline || !initialized) return
     setBusy(true)
     setNotice(null)
     const requestId = stopCommandId(key)
     try {
-      const outcome = await stopSession(target.nodeId, target.sessionId, requestId)
+      const outcome = await stopSession(target.nodeId, target.sessionId, requestId, target)
       settleStopCommand(key, requestId, outcome.outcome)
       setNotice(
         outcome.outcome === 'accepted'
@@ -514,7 +521,7 @@ function SessionView(props: {
   }
 
   const decide = async (interaction: BridgeInteraction, value: unknown): Promise<void> => {
-    if (offline || busy) return
+    if (offline || busy || !initialized) return
     const restoreFocus = captureFocusRestorer()
     setBusy(true)
     setNotice(null)
@@ -623,11 +630,11 @@ function SessionView(props: {
             <span>{target.nodeId}</span>
             {role === undefined ? null : <span className="ra-badge">{t(role)}</span>}
           </span>
-          {session?.running === true && offline === false ? (
+          {initialized && session?.running === true && offline === false ? (
             <button
               type="button"
               className="ra-btn"
-              disabled={busy || capability?.stop !== true}
+              disabled={busy || capability?.stop !== true || !initialized}
               onClick={() => void stop()}
             >
               {t('Stop')}
@@ -794,7 +801,7 @@ function SessionView(props: {
                         <button
                           type="button"
                           className="ra-btn ra-primary"
-                          disabled={busy || offline || verification !== null}
+                          disabled={busy || offline || verification !== null || !initialized}
                           onClick={() => void decide(interaction, 'allowed-once')}
                         >
                           {t('Allow')}
@@ -802,7 +809,7 @@ function SessionView(props: {
                         <button
                           type="button"
                           className="ra-btn ra-danger"
-                          disabled={busy || offline || verification !== null}
+                          disabled={busy || offline || verification !== null || !initialized}
                           onClick={() => void decide(interaction, 'rejected')}
                         >
                           {t('Deny')}
@@ -818,7 +825,7 @@ function SessionView(props: {
                     <QuestionCard
                       key={interaction.id}
                       interaction={interaction}
-                      disabled={busy || offline || verification !== null}
+                      disabled={busy || offline || verification !== null || !initialized}
                       onSubmit={(value) => void decide(interaction, value)}
                       t={t}
                     />

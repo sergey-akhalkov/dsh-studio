@@ -4,6 +4,7 @@ import {
   REMOTE_PANEL_ID,
   type RemoteCatalog,
   type RemoteTarget,
+  type SessionOpenResult,
 } from './types.js'
 
 export function targetFromSession(
@@ -46,4 +47,16 @@ export function isLocalRowSelected(
   sessionId: string,
 ): boolean {
   return activePanel === null && localSelected === sessionId
+}
+
+export function resultMatchesTarget(
+  target: Pick<RemoteTarget, 'nodeId' | 'clusterId' | 'profileId' | 'instanceId'>,
+  result: Pick<SessionOpenResult, 'nodeId' | 'clusterId' | 'profileId' | 'instanceId'>,
+): boolean {
+  return (
+    result.nodeId === target.nodeId &&
+    (target.clusterId === undefined || result.clusterId === target.clusterId) &&
+    (target.profileId === undefined || result.profileId === target.profileId) &&
+    (target.instanceId === undefined || result.instanceId === target.instanceId)
+  )
 }

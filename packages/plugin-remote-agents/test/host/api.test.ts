@@ -57,6 +57,10 @@ function harness() {
     })),
   }
   const readModel = {
+    nodeId: 'pc-a',
+    clusterId: 'cluster-1',
+    profileId: 'default',
+    instanceId: 'default',
     catalog: vi.fn(async () => ({
       nodeId: 'pc-a',
       profileId: 'default',
@@ -258,7 +262,7 @@ describe('remote agents Host HTTP routes', () => {
     expect(h.requestPeer).toHaveBeenCalledWith(
       'pc-b',
       REMOTE_AGENTS_RPC_METHODS.remoteSessionOpen,
-      { sessionId: 's2' },
+      { sessionId: 's2', nodeId: 'pc-b' },
       4000,
     )
 
@@ -271,7 +275,7 @@ describe('remote agents Host HTTP routes', () => {
     expect(h.requestPeer).toHaveBeenLastCalledWith(
       'pc-b',
       REMOTE_AGENTS_RPC_METHODS.remotePrompt,
-      { sessionId: 's2', text: 'hi', requestId: 'r1' },
+      { sessionId: 's2', text: 'hi', requestId: 'r1', nodeId: 'pc-b' },
       10_000,
     )
 
@@ -284,12 +288,18 @@ describe('remote agents Host HTTP routes', () => {
     expect(h.requestPeer).toHaveBeenLastCalledWith(
       'pc-b',
       REMOTE_AGENTS_RPC_METHODS.remoteStop,
-      { sessionId: 's2', requestId: 'r2' },
+      { sessionId: 's2', requestId: 'r2', nodeId: 'pc-b' },
       5000,
     )
 
+    h.requestPeer.mockRejectedValueOnce(
+      Object.assign(new Error('pc-b offline'), { code: 'node-offline' }),
+    )
     const offline = await call(h.routes, `${ROUTES.session}?node=pc-b&sessionId=s2`)
-    expect(offline.status).toBe(200)
+    expect(offline.status).toBe(503)
+    await expect(offline.json()).resolves.toMatchObject({
+      error: { code: 'node-offline', nodeId: 'pc-b' },
+    })
   })
 
   it('uses local owner authority for local decisions and requires proof for remote ones', async () => {
@@ -809,5 +819,48 @@ describe('remote agents Host HTTP routes', () => {
         }),
       ],
     })
+  })
+
+  it('rejects a session read when the selected Host profile changed', async () => {
+    const h = harness()
+    const localMismatch = await call(
+      h.routes,
+      `${ROUTES.session}?node=local&sessionId=s1&profileId=other`,
+    )
+    expect(localMismatch.status).toBe(409)
+    await expect(localMismatch.json()).resolves.toMatchObject({
+      error: { code: 'address-mismatch' },
+    })
+
+    h.requestPeer.mockResolvedValueOnce({
+      nodeId: 'pc-b',
+      clusterId: 'cluster-1',
+      profileId: 'new-profile',
+      instanceId: 'default',
+      sessionId: 's2',
+      title: 'Wrong profile',
+      history: [],
+      cursor: 0,
+      truncated: false,
+      reset: false,
+      capabilities: {},
+      pendingInteractions: [],
+      subagents: [],
+      session: null,
+    })
+    const remoteMismatch = await call(
+      h.routes,
+      `${ROUTES.session}?node=pc-b&sessionId=s2&profileId=old-profile`,
+    )
+    expect(remoteMismatch.status).toBe(409)
+    await expect(remoteMismatch.json()).resolves.toMatchObject({
+      error: { code: 'address-mismatch' },
+    })
+    expect(h.requestPeer).toHaveBeenLastCalledWith(
+      'pc-b',
+      REMOTE_AGENTS_RPC_METHODS.remoteSessionOpen,
+      { sessionId: 's2', nodeId: 'pc-b', profileId: 'old-profile' },
+      4000,
+    )
   })
 })

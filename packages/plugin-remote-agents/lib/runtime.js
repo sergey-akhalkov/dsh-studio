@@ -14,7 +14,7 @@ import { BridgeError, PendingInteractionBridge } from './interaction-bridge.js';
 import { applyLeadReplicatedCommand, initialLeadReplicatedState, RemoteAgentsLeadService, } from './lead.js';
 import { createDeferredMeshRaftTransport, createHostDiscovery, createHostMeshTransport, parseHostNetworkConfig, REMOTE_AGENTS_RPC_METHODS, } from './network.js';
 import { resolveOwnerOrigin } from './owner-verification.js';
-import { RemoteSessionReadModel, } from './read-model.js';
+import { assertHostAddress, RemoteSessionReadModel, } from './read-model.js';
 import { applyRemoteDecision, RemoteDecisionError } from './remote-decision.js';
 import { createOrchestrationTools, } from './tools.js';
 const DEFAULT_MAX_CONCURRENT_RUNS = 4;
@@ -850,6 +850,12 @@ export class RemoteAgentsHostRuntime {
             if (!isRecord(params) || typeof params.sessionId !== 'string') {
                 throw new ClusterError('invalid-request', 'session id is required');
             }
+            assertHostAddress(this.readModel, {
+                ...(typeof params.nodeId === 'string' ? { nodeId: params.nodeId } : {}),
+                ...(typeof params.clusterId === 'string' ? { clusterId: params.clusterId } : {}),
+                ...(typeof params.profileId === 'string' ? { profileId: params.profileId } : {}),
+                ...(typeof params.instanceId === 'string' ? { instanceId: params.instanceId } : {}),
+            });
             await this.touchRemoteWatch(from, params.sessionId);
             return this.readModel.openSession(params.sessionId, {
                 ...(typeof params.afterSeq === 'number' ? { afterSeq: params.afterSeq } : {}),
@@ -861,6 +867,12 @@ export class RemoteAgentsHostRuntime {
             if (!isRecord(params) || typeof params.sessionId !== 'string') {
                 throw new ClusterError('invalid-request', 'session id is required');
             }
+            assertHostAddress(this.readModel, {
+                ...(typeof params.nodeId === 'string' ? { nodeId: params.nodeId } : {}),
+                ...(typeof params.clusterId === 'string' ? { clusterId: params.clusterId } : {}),
+                ...(typeof params.profileId === 'string' ? { profileId: params.profileId } : {}),
+                ...(typeof params.instanceId === 'string' ? { instanceId: params.instanceId } : {}),
+            });
             await this.touchRemoteWatch(from, params.sessionId);
             return this.readModel.stream(params.sessionId, typeof params.cursor === 'number' ? params.cursor : undefined, {
                 ...(typeof params.limit === 'number' ? { limit: params.limit } : {}),
@@ -880,6 +892,12 @@ export class RemoteAgentsHostRuntime {
                 typeof params.requestId !== 'string') {
                 throw new ClusterError('invalid-request', 'session id, text and request id are required');
             }
+            assertHostAddress(this.readModel, {
+                ...(typeof params.nodeId === 'string' ? { nodeId: params.nodeId } : {}),
+                ...(typeof params.clusterId === 'string' ? { clusterId: params.clusterId } : {}),
+                ...(typeof params.profileId === 'string' ? { profileId: params.profileId } : {}),
+                ...(typeof params.instanceId === 'string' ? { instanceId: params.instanceId } : {}),
+            });
             await this.touchRemoteWatch(from, params.sessionId);
             return this.readModel.prompt(params.sessionId, params.text, params.requestId);
         }));
@@ -890,6 +908,12 @@ export class RemoteAgentsHostRuntime {
                 typeof params.requestId !== 'string') {
                 throw new ClusterError('invalid-request', 'session id and request id are required');
             }
+            assertHostAddress(this.readModel, {
+                ...(typeof params.nodeId === 'string' ? { nodeId: params.nodeId } : {}),
+                ...(typeof params.clusterId === 'string' ? { clusterId: params.clusterId } : {}),
+                ...(typeof params.profileId === 'string' ? { profileId: params.profileId } : {}),
+                ...(typeof params.instanceId === 'string' ? { instanceId: params.instanceId } : {}),
+            });
             return this.readModel.stop(params.sessionId, params.requestId);
         }));
         mesh.register(REMOTE_AGENTS_RPC_METHODS.remoteDecision, guarded(async (params, from) => {

@@ -1,6 +1,6 @@
 import { fetchRelations } from './api.js'
 import { type Translate, translateEn } from './locale.js'
-import { clearRemoteReturn, type HostRuntime, remoteSelection } from './state.js'
+import { clearRemoteReturn, type HostRuntime, remoteAddressKey, remoteSelection } from './state.js'
 import { type LayoutService, REMOTE_PANEL_ID, type UiWorkspaceLike } from './types.js'
 
 interface ActivityRow {
@@ -113,7 +113,7 @@ function buildSource(
             services.layout?.selectPanel(REMOTE_PANEL_ID)
           }
           return {
-            id: `${row.nodeId}:${row.sessionId}`,
+            id: remoteAddressKey(row),
             status: itemStatus(row),
             text: `${row.title} · ${row.nodeId}`,
             ...(row.updatedAt === undefined ? {} : { time: row.updatedAt }),
@@ -127,9 +127,21 @@ function buildSource(
             },
           }
         })
-        const nextSignature = JSON.stringify(
-          next.map((item) => [item.id, item.status, item.text, item.time]),
-        )
+        const nextSignature = JSON.stringify([
+          next.map((item) => [
+            item.id,
+            item.status,
+            item.text,
+            item.time,
+            item.details.description,
+          ]),
+          rows.map((row) => [
+            row.role ?? '',
+            row.leadSessionId ?? '',
+            row.taskId ?? '',
+            row.workspaceId ?? '',
+          ]),
+        ])
         if (nextSignature !== signature) {
           signature = nextSignature
           snapshot = next

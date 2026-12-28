@@ -96,9 +96,17 @@ export async function fetchSession(
   nodeId: string,
   sessionId: string,
   afterSeq?: number,
+  address?: {
+    readonly clusterId?: string
+    readonly profileId?: string
+    readonly instanceId?: string
+  },
 ): Promise<SessionOpenResult> {
   const query = new URLSearchParams({ node: nodeId, sessionId })
   if (afterSeq !== undefined) query.set('afterSeq', String(afterSeq))
+  if (address?.clusterId !== undefined) query.set('clusterId', address.clusterId)
+  if (address?.profileId !== undefined) query.set('profileId', address.profileId)
+  if (address?.instanceId !== undefined) query.set('instanceId', address.instanceId)
   const data = await get<{ result: SessionOpenResult }>(`/session?${query.toString()}`)
   return data.result
 }
@@ -108,6 +116,11 @@ export async function promptSession(
   sessionId: string,
   text: string,
   requestId: string,
+  address?: {
+    readonly clusterId?: string
+    readonly profileId?: string
+    readonly instanceId?: string
+  },
 ): Promise<{ requestId: string; outcome: string; code?: string; message?: string }> {
   const data = await post<{
     outcome: { requestId: string; outcome: string; code?: string; message?: string }
@@ -116,6 +129,9 @@ export async function promptSession(
     sessionId,
     text,
     requestId,
+    ...(address?.clusterId === undefined ? {} : { clusterId: address.clusterId }),
+    ...(address?.profileId === undefined ? {} : { profileId: address.profileId }),
+    ...(address?.instanceId === undefined ? {} : { instanceId: address.instanceId }),
   })
   return data.outcome
 }
@@ -124,6 +140,11 @@ export async function stopSession(
   nodeId: string,
   sessionId: string,
   requestId: string,
+  address?: {
+    readonly clusterId?: string
+    readonly profileId?: string
+    readonly instanceId?: string
+  },
 ): Promise<{ requestId: string; outcome: string; code?: string; message?: string }> {
   const data = await post<{
     outcome: { requestId: string; outcome: string; code?: string; message?: string }
@@ -131,6 +152,9 @@ export async function stopSession(
     node: nodeId,
     sessionId,
     requestId,
+    ...(address?.clusterId === undefined ? {} : { clusterId: address.clusterId }),
+    ...(address?.profileId === undefined ? {} : { profileId: address.profileId }),
+    ...(address?.instanceId === undefined ? {} : { instanceId: address.instanceId }),
   })
   return data.outcome
 }

@@ -191,4 +191,46 @@ describe('remote-agents Client Host API', () => {
       '/api/plugins/dsh-studio-remote-agents/relations?sessionId=s+1&node=pc-b&profileId=desktop&instanceId=instance-b',
     )
   })
+
+  it('forwards the composite address with session reads, prompts and stops', async () => {
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes('/session?')) return jsonResponse({ ok: true, result: { sessionId: 's1' } })
+      if (url.endsWith('/prompt') || url.endsWith('/stop')) {
+        const body = JSON.parse(String(init?.body)) as { requestId: string }
+        return jsonResponse({
+          ok: true,
+          outcome: { requestId: body.requestId, outcome: 'accepted' },
+        })
+      }
+      return jsonResponse({ ok: true })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const address = {
+      clusterId: 'cluster-1',
+      profileId: 'desktop',
+      instanceId: 'instance-b',
+    }
+    await fetchSession('pc-b', 's 1', 4, address)
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      '/api/plugins/dsh-studio-remote-agents/session?node=pc-b&sessionId=s+1&afterSeq=4&clusterId=cluster-1&profileId=desktop&instanceId=instance-b',
+    )
+    await promptSession('pc-b', 's1', 'hi', 'request-1', address)
+    await stopSession('pc-b', 's1', 'request-2', address)
+    const bodyAt = (index: number): Record<string, unknown> =>
+      JSON.parse(
+        String((fetchMock.mock.calls[index]?.[1] as RequestInit | undefined)?.body),
+      ) as Record<string, unknown>
+    expect(bodyAt(1)).toMatchObject({
+      node: 'pc-b',
+      sessionId: 's1',
+      requestId: 'request-1',
+      ...address,
+    })
+    expect(bodyAt(2)).toMatchObject({
+      node: 'pc-b',
+      sessionId: 's1',
+      requestId: 'request-2',
+      ...address,
+    })
+  })
 })

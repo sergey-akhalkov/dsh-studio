@@ -215,6 +215,37 @@ export class ReadModelError extends Error {
   }
 }
 
+export interface HostAddressExpectation {
+  readonly nodeId?: string
+  readonly clusterId?: string
+  readonly profileId?: string
+  readonly instanceId?: string
+}
+
+export function assertHostAddress(
+  target: {
+    readonly nodeId: string
+    readonly clusterId?: string
+    readonly profileId: string
+    readonly instanceId: string
+  },
+  expected: HostAddressExpectation,
+): void {
+  const mismatch = (value: string | undefined, actual: string | undefined): boolean =>
+    value !== undefined && value !== actual
+  if (
+    mismatch(expected.nodeId, target.nodeId) ||
+    mismatch(expected.clusterId, target.clusterId) ||
+    mismatch(expected.profileId, target.profileId) ||
+    mismatch(expected.instanceId, target.instanceId)
+  ) {
+    throw new ReadModelError(
+      'address-mismatch',
+      'session address no longer matches the selected PC, profile or instance',
+    )
+  }
+}
+
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim() !== ''
 }

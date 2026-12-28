@@ -171,6 +171,18 @@ export declare class ReadModelError extends Error {
     readonly name = "ReadModelError";
     constructor(code: string, message: string);
 }
+export interface HostAddressExpectation {
+    readonly nodeId?: string;
+    readonly clusterId?: string;
+    readonly profileId?: string;
+    readonly instanceId?: string;
+}
+export declare function assertHostAddress(target: {
+    readonly nodeId: string;
+    readonly clusterId?: string;
+    readonly profileId: string;
+    readonly instanceId: string;
+}, expected: HostAddressExpectation): void;
 /** Local Host read model and addressed command surface. */
 export declare class RemoteSessionReadModel {
     readonly nodeId: string;

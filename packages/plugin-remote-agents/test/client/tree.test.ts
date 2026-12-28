@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   isLocalRowSelected,
   isRemoteRowSelected,
+  resultMatchesTarget,
   targetFromSession,
 } from '../../src/client/selection.js'
 import { sameRemoteTarget } from '../../src/client/state.js'
@@ -116,5 +117,25 @@ describe('remote selection identity', () => {
     expect(isLocalRowSelected(null, 's-1', 's-1')).toBe(true)
     expect(isLocalRowSelected('remote-agents-session', 's-1', 's-1')).toBe(false)
     expect(isLocalRowSelected(null, 's-1', 's-2')).toBe(false)
+  })
+
+  it('rejects a session read whose returned profile or instance no longer matches the open target', () => {
+    const target = {
+      clusterId: 'cluster-1',
+      nodeId: 'pc-a',
+      profileId: 'desktop',
+      instanceId: 'instance-a',
+      sessionId: 's-1',
+    }
+    const result = {
+      clusterId: 'cluster-1',
+      nodeId: 'pc-a',
+      profileId: 'desktop',
+      instanceId: 'instance-a',
+    }
+    expect(resultMatchesTarget(target, result)).toBe(true)
+    expect(resultMatchesTarget(target, { ...result, profileId: 'other' })).toBe(false)
+    expect(resultMatchesTarget(target, { ...result, instanceId: 'instance-b' })).toBe(false)
+    expect(resultMatchesTarget(target, { ...result, nodeId: 'pc-b' })).toBe(false)
   })
 })

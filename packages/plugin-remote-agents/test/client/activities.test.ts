@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createActivityDefinitions } from '../../src/client/activities.js'
-import { type HostRuntime, remoteSelection } from '../../src/client/state.js'
+import { type HostRuntime, remoteAddressKey, remoteSelection } from '../../src/client/state.js'
 
 function host(localNodeId: string): HostRuntime {
   const snapshot = {
@@ -82,7 +82,7 @@ describe('remote-agents Session panel activities', () => {
     await vi.waitFor(() => expect(source.getSnapshot()).toHaveLength(1))
     const item = source.getSnapshot()[0]
     expect(item).toMatchObject({
-      id: 'pc-b:helper-1',
+      id: remoteAddressKey({ nodeId: 'pc-b', sessionId: 'helper-1' }),
       status: 'attention',
       text: 'Run full suite · pc-b',
     })
@@ -129,7 +129,10 @@ describe('remote-agents Session panel activities', () => {
     const dispose = source.subscribe(() => undefined)
     await vi.waitFor(() => expect(source.getSnapshot()).toHaveLength(1))
     const item = source.getSnapshot()[0]
-    expect(item).toMatchObject({ id: 'pc-a:lead-1', status: 'running' })
+    expect(item).toMatchObject({
+      id: remoteAddressKey({ nodeId: 'pc-a', sessionId: 'lead-1' }),
+      status: 'running',
+    })
     item?.action.onClick()
     expect(selectPanel).toHaveBeenCalledWith(null)
     expect(openSession).toHaveBeenCalledWith('lead-1')
@@ -191,6 +194,48 @@ describe('remote-agents Session panel activities', () => {
     expect(source.getSnapshot()).toHaveLength(1)
     await vi.advanceTimersByTimeAsync(5000)
     expect(source.getSnapshot()).toEqual([])
+    dispose()
+    vi.useRealTimers()
+  })
+
+  it('refreshes the row navigation target when the source instance changes', async () => {
+    vi.useFakeTimers()
+    const relations = (instanceId: string) =>
+      relationsResponse('lead', [
+        {
+          nodeId: 'pc-b',
+          clusterId: 'cluster-1',
+          profileId: 'default',
+          instanceId,
+          sessionId: 'helper-1',
+          title: 'Run full suite',
+          role: 'helper',
+          status: 'active',
+          running: false,
+          attention: false,
+          attentionCount: 0,
+        },
+      ])
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(relations('instance-old'))
+      .mockResolvedValueOnce(relations('instance-new'))
+    vi.stubGlobal('fetch', fetchMock)
+    const selectPanel = vi.fn()
+    const definitions = createActivityDefinitions({ layout: { selectPanel } }, host('pc-a'))
+    const source = definitions[0].observe('lead-1')
+    const dispose = source.subscribe(() => undefined)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(source.getSnapshot()).toHaveLength(1)
+    source.getSnapshot()[0]?.action.onClick()
+    expect(remoteSelection.getSnapshot()).toMatchObject({ instanceId: 'instance-old' })
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(source.getSnapshot()).toHaveLength(1)
+    source.getSnapshot()[0]?.action.onClick()
+    expect(remoteSelection.getSnapshot()).toMatchObject({
+      instanceId: 'instance-new',
+      sessionId: 'helper-1',
+    })
     dispose()
     vi.useRealTimers()
   })

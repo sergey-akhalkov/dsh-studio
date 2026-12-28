@@ -152,6 +152,7 @@ window.__ModuleLoader__.load({
       "the system browser could not open the owner verification page": "\u0441\u0438\u0441\u0442\u0435\u043C\u043D\u044B\u0439 \u0431\u0440\u0430\u0443\u0437\u0435\u0440 \u043D\u0435 \u0441\u043C\u043E\u0433 \u043E\u0442\u043A\u0440\u044B\u0442\u044C \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u0443 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u044F \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430",
       "owner verification returned no proof": "\u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u0435 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430 \u043D\u0435 \u0432\u0435\u0440\u043D\u0443\u043B\u043E proof",
       "decision failed": "\u043D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u0440\u0438\u043D\u044F\u0442\u044C \u0440\u0435\u0448\u0435\u043D\u0438\u0435",
+      "session address no longer matches the selected PC, profile or instance": "\u0430\u0434\u0440\u0435\u0441 \u0441\u0435\u0441\u0441\u0438\u0438 \u0431\u043E\u043B\u044C\u0448\u0435 \u043D\u0435 \u0441\u043E\u043E\u0442\u0432\u0435\u0442\u0441\u0442\u0432\u0443\u0435\u0442 \u0432\u044B\u0431\u0440\u0430\u043D\u043D\u043E\u043C\u0443 \u041F\u041A, \u043F\u0440\u043E\u0444\u0438\u043B\u044E \u0438\u043B\u0438 \u044D\u043A\u0437\u0435\u043C\u043F\u043B\u044F\u0440\u0443",
       "read failed": "\u043D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u0440\u043E\u0447\u0438\u0442\u0430\u0442\u044C",
       "send failed": "\u043D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0442\u043F\u0440\u0430\u0432\u0438\u0442\u044C",
       "stop failed": "\u043D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C",
@@ -338,26 +339,35 @@ window.__ModuleLoader__.load({
         peers: data.peers ?? []
       };
     }
-    async function fetchSession(nodeId, sessionId, afterSeq) {
+    async function fetchSession(nodeId, sessionId, afterSeq, address) {
       const query = new URLSearchParams({ node: nodeId, sessionId });
       if (afterSeq !== void 0) query.set("afterSeq", String(afterSeq));
+      if (address?.clusterId !== void 0) query.set("clusterId", address.clusterId);
+      if (address?.profileId !== void 0) query.set("profileId", address.profileId);
+      if (address?.instanceId !== void 0) query.set("instanceId", address.instanceId);
       const data = await get(`/session?${query.toString()}`);
       return data.result;
     }
-    async function promptSession(nodeId, sessionId, text, requestId) {
+    async function promptSession(nodeId, sessionId, text, requestId, address) {
       const data = await post("/prompt", {
         node: nodeId,
         sessionId,
         text,
-        requestId
+        requestId,
+        ...address?.clusterId === void 0 ? {} : { clusterId: address.clusterId },
+        ...address?.profileId === void 0 ? {} : { profileId: address.profileId },
+        ...address?.instanceId === void 0 ? {} : { instanceId: address.instanceId }
       });
       return data.outcome;
     }
-    async function stopSession(nodeId, sessionId, requestId) {
+    async function stopSession(nodeId, sessionId, requestId, address) {
       const data = await post("/stop", {
         node: nodeId,
         sessionId,
-        requestId
+        requestId,
+        ...address?.clusterId === void 0 ? {} : { clusterId: address.clusterId },
+        ...address?.profileId === void 0 ? {} : { profileId: address.profileId },
+        ...address?.instanceId === void 0 ? {} : { instanceId: address.instanceId }
       });
       return data.outcome;
     }
@@ -713,6 +723,9 @@ window.__ModuleLoader__.load({
     function isLocalRowSelected(activePanel, localSelected, sessionId) {
       return activePanel === null && localSelected === sessionId;
     }
+    function resultMatchesTarget(target, result) {
+      return result.nodeId === target.nodeId && (target.clusterId === void 0 || result.clusterId === target.clusterId) && (target.profileId === void 0 || result.profileId === target.profileId) && (target.instanceId === void 0 || result.instanceId === target.instanceId);
+    }
 
     // packages/plugin-remote-agents/src/client/session.tsx
     var import_jsx_runtime = require("react/jsx-runtime");
@@ -919,9 +932,16 @@ window.__ModuleLoader__.load({
             const next = await fetchSession(
               target.nodeId,
               target.sessionId,
-              current === null ? void 0 : current.cursor
+              current === null ? void 0 : current.cursor,
+              target
             );
             if (!requestGuardRef.current.isCurrent(requestSeq)) return;
+            if (!resultMatchesTarget(target, next)) {
+              throw new ApiError(
+                "address-mismatch",
+                t("session address no longer matches the selected PC, profile or instance")
+              );
+            }
             applyResult(next, current !== null);
           } catch (cause) {
             if (!requestGuardRef.current.isCurrent(requestSeq)) return;
@@ -1020,7 +1040,7 @@ window.__ModuleLoader__.load({
         setNotice(null);
         const requestId = promptCommandId(key, text);
         try {
-          const outcome = await promptSession(target.nodeId, target.sessionId, text, requestId);
+          const outcome = await promptSession(target.nodeId, target.sessionId, text, requestId, target);
           settlePromptCommand(key, requestId, outcome.outcome);
           if (outcome.outcome === "accepted") {
             drafts.delete(key);
@@ -1044,12 +1064,12 @@ window.__ModuleLoader__.load({
         }
       };
       const stop = async () => {
-        if (busy || offline) return;
+        if (busy || offline || !initialized) return;
         setBusy(true);
         setNotice(null);
         const requestId = stopCommandId(key);
         try {
-          const outcome = await stopSession(target.nodeId, target.sessionId, requestId);
+          const outcome = await stopSession(target.nodeId, target.sessionId, requestId, target);
           settleStopCommand(key, requestId, outcome.outcome);
           setNotice(
             outcome.outcome === "accepted" ? t("Stop accepted.") : outcome.outcome === "refused" ? t("Stop refused{detail}", {
@@ -1070,7 +1090,7 @@ window.__ModuleLoader__.load({
         }
       };
       const decide = async (interaction, value) => {
-        if (offline || busy) return;
+        if (offline || busy || !initialized) return;
         const restoreFocus = captureFocusRestorer();
         setBusy(true);
         setNotice(null);
@@ -1169,12 +1189,12 @@ window.__ModuleLoader__.load({
                 /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: target.nodeId }),
                 role === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-badge", children: t(role) })
               ] }),
-              session?.running === true && offline === false ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              initialized && session?.running === true && offline === false ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
                 "button",
                 {
                   type: "button",
                   className: "ra-btn",
-                  disabled: busy || capability?.stop !== true,
+                  disabled: busy || capability?.stop !== true || !initialized,
                   onClick: () => void stop(),
                   children: t("Stop")
                 }
@@ -1308,7 +1328,7 @@ window.__ModuleLoader__.load({
                           {
                             type: "button",
                             className: "ra-btn ra-primary",
-                            disabled: busy || offline || verification !== null,
+                            disabled: busy || offline || verification !== null || !initialized,
                             onClick: () => void decide(interaction, "allowed-once"),
                             children: t("Allow")
                           }
@@ -1318,7 +1338,7 @@ window.__ModuleLoader__.load({
                           {
                             type: "button",
                             className: "ra-btn ra-danger",
-                            disabled: busy || offline || verification !== null,
+                            disabled: busy || offline || verification !== null || !initialized,
                             onClick: () => void decide(interaction, "rejected"),
                             children: t("Deny")
                           }
@@ -1329,7 +1349,7 @@ window.__ModuleLoader__.load({
                       QuestionCard,
                       {
                         interaction,
-                        disabled: busy || offline || verification !== null,
+                        disabled: busy || offline || verification !== null || !initialized,
                         onSubmit: (value) => void decide(interaction, value),
                         t
                       },
@@ -2032,7 +2052,7 @@ window.__ModuleLoader__.load({
     .ra-remote-head{display:flex;align-items:center;gap:8px;padding:10px 16px;border-bottom:1px solid var(--dsw-alias-border-l2,#2b2e36);min-height:44px;box-sizing:border-box}
     .ra-remote-head-title{font-weight:600;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     .ra-remote-head-meta{font-size:11px;color:var(--dsw-alias-label-tertiary,#8f96a6);display:flex;gap:6px;align-items:center}
-    .ra-banner{padding:7px 16px;font-size:12px;background:rgba(245,166,35,.10);color:#e8c27e;border-bottom:1px solid rgba(245,166,35,.18)}
+    .ra-banner{padding:7px 16px;font-size:12px;background:var(--dsw-alias-state-warn-tertiary,rgba(245,166,35,.10));color:var(--dsw-alias-state-warn-label,#e8c27e);border-bottom:1px solid var(--dsw-alias-state-warn-secondary,rgba(245,166,35,.18))}
     .ra-banner.error{background:rgba(240,100,100,.1);color:var(--dsw-alias-state-error-primary,#f0a8a8)}
     .ra-remote-body{display:flex;flex:1;min-height:0;min-width:0}
     .ra-thread-wrap{display:flex;flex-direction:column;flex:1;min-width:0;min-height:0}
@@ -2051,8 +2071,8 @@ window.__ModuleLoader__.load({
     .ra-btn{border:1px solid var(--dsw-alias-border-l2,#343844);background:var(--dsw-alias-bg-layer-2,#22242a);color:inherit;border-radius:7px;padding:6px 10px;font:inherit;cursor:pointer}
     .ra-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.08))}
     .ra-btn:disabled{opacity:.45;cursor:default}
-    .ra-primary{background:#3d6df2;border-color:#3d6df2;color:#fff}
-    .ra-primary:hover{background:#4d7cff}
+    .ra-primary{background:var(--dsw-alias-button-primary-fill,#3d6df2);border-color:var(--dsw-alias-button-primary-fill,#3d6df2);color:var(--dsw-alias-label-on-color,#fff)}
+    .ra-primary:hover{background:var(--dsw-alias-button-primary-hover,#4d7cff);border-color:var(--dsw-alias-button-primary-hover,#4d7cff)}
     .ra-danger{color:var(--dsw-alias-state-error-primary,#f0a8a8);border-color:rgba(240,100,100,.3)}
     .ra-panel-side{width:280px;flex:none;border-left:1px solid var(--dsw-alias-border-l2,#2b2e36);overflow:auto;padding:10px 0}
     .ra-panel-section{margin:0 0 10px}
@@ -2079,7 +2099,7 @@ window.__ModuleLoader__.load({
     .ra-settings code{font:11px/1.4 ui-monospace,Consolas,monospace;color:var(--dsw-alias-link,#b6c6ea)}
     .ra-settings-notice{padding:7px 9px;border-radius:6px;background:var(--dsw-alias-bg-layer-2,#202227);border:1px solid var(--dsw-alias-border-l2,#30333c);font-size:12px;margin:8px 0;overflow-wrap:anywhere}
     .ra-settings-notice.error{border-color:rgba(240,100,100,.35);color:var(--dsw-alias-state-error-primary,#f0a8a8)}
-    .ra-settings-notice.ok{border-color:rgba(53,199,119,.3);color:#8fe0ae}
+    .ra-settings-notice.ok{border-color:var(--dsw-alias-state-success-tertiary,rgba(53,199,119,.3));color:var(--dsw-alias-state-success-primary,#8fe0ae)}
     .ra-pairing-item{padding:7px 9px;border:1px solid var(--dsw-alias-border-l2,#30333c);border-radius:7px;margin:5px 0;display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}
     .ra-muted{color:var(--dsw-alias-label-tertiary,#8f96a6);font-size:11px}
     .ra-ws button:focus-visible,.ra-ws input:focus-visible,.ra-remote-panel button:focus-visible,.ra-remote-panel textarea:focus-visible,.ra-remote-panel a:focus-visible,.ra-remote-panel summary:focus-visible,.ra-settings button:focus-visible,.ra-settings input:focus-visible,.ra-settings select:focus-visible,.ra-settings textarea:focus-visible{outline:2px solid var(--dsw-alias-border-focus,#4d7cff);outline-offset:1px}
@@ -2146,7 +2166,7 @@ window.__ModuleLoader__.load({
                 services.layout?.selectPanel(REMOTE_PANEL_ID);
               };
               return {
-                id: `${row.nodeId}:${row.sessionId}`,
+                id: remoteAddressKey(row),
                 status: itemStatus(row),
                 text: `${row.title} \xB7 ${row.nodeId}`,
                 ...row.updatedAt === void 0 ? {} : { time: row.updatedAt },
@@ -2160,9 +2180,21 @@ window.__ModuleLoader__.load({
                 }
               };
             });
-            const nextSignature = JSON.stringify(
-              next.map((item) => [item.id, item.status, item.text, item.time])
-            );
+            const nextSignature = JSON.stringify([
+              next.map((item) => [
+                item.id,
+                item.status,
+                item.text,
+                item.time,
+                item.details.description
+              ]),
+              rows.map((row) => [
+                row.role ?? "",
+                row.leadSessionId ?? "",
+                row.taskId ?? "",
+                row.workspaceId ?? ""
+              ])
+            ]);
             if (nextSignature !== signature) {
               signature = nextSignature;
               snapshot = next;

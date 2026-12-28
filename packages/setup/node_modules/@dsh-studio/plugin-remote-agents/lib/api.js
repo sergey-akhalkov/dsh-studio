@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { ownerTrustCommandBinding } from '@dsh-studio/mesh-core';
 import { LOCAL_OWNER_UI, membershipProofBinding, nodeRevokeProofBinding } from './cluster.js';
 import { REMOTE_AGENTS_RPC_METHODS } from './network.js';
-import { remoteInteractionProofBinding, } from './read-model.js';
+import { assertHostAddress, remoteInteractionProofBinding, } from './read-model.js';
 export const API_BASE = '/api/plugins/dsh-studio-remote-agents';
 export const ROUTES = {
     state: `${API_BASE}/state`,
@@ -42,7 +42,9 @@ function errorResponse(error, nodeId) {
             ? 403
             : code === 'session-not-found' || code === 'interaction-not-found'
                 ? 404
-                : code === 'interaction-closed' || code === 'request-id-conflict'
+                : code === 'interaction-closed' ||
+                    code === 'request-id-conflict' ||
+                    code === 'address-mismatch'
                     ? 409
                     : 503;
     return json(status, {
@@ -65,6 +67,7 @@ const DEFINITE_COMMAND_REFUSALS = new Set([
     'node-offline',
     'unknown-owner-device',
     'origin-mismatch',
+    'address-mismatch',
 ]);
 function transportOutcome(error, requestId, sessionId) {
     const code = typeof error === 'object' && error !== null && 'code' in error
@@ -131,6 +134,44 @@ export function registerRemoteAgentsRoutes(ctx, runtime, owner) {
     const now = () => Date.now();
     const localNodeId = () => runtime.cluster.status().nodeId;
     const roleEndpoint = (nodeId, value) => parseEndpoint(value) ?? runtime.cluster.peerEndpoint(nodeId);
+    const expectedAddress = (values) => ({
+        ...(typeof values.nodeId === 'string' && values.nodeId !== '' ? { nodeId: values.nodeId } : {}),
+        ...(typeof values.clusterId === 'string' && values.clusterId !== ''
+            ? { clusterId: values.clusterId }
+            : {}),
+        ...(typeof values.profileId === 'string' && values.profileId !== ''
+            ? { profileId: values.profileId }
+            : {}),
+        ...(typeof values.instanceId === 'string' && values.instanceId !== ''
+            ? { instanceId: values.instanceId }
+            : {}),
+    });
+    const queryAddress = (url, nodeId) => expectedAddress({
+        nodeId,
+        clusterId: url.searchParams.get('clusterId') ?? undefined,
+        profileId: url.searchParams.get('profileId') ?? undefined,
+        instanceId: url.searchParams.get('instanceId') ?? undefined,
+    });
+    const bodyAddress = (body, nodeId) => expectedAddress({
+        nodeId,
+        clusterId: body.clusterId,
+        profileId: body.profileId,
+        instanceId: body.instanceId,
+    });
+    const verifySessionResult = (result, expected) => {
+        if (typeof result !== 'object' || result === null) {
+            throw Object.assign(new Error('session address could not be verified'), {
+                code: 'address-mismatch',
+            });
+        }
+        const mismatch = (value, actual) => value !== undefined && value !== actual;
+        if (mismatch(expected.nodeId, result.nodeId) ||
+            mismatch(expected.clusterId, result.clusterId) ||
+            mismatch(expected.profileId, result.profileId) ||
+            mismatch(expected.instanceId, result.instanceId)) {
+            throw Object.assign(new Error('session address no longer matches the selected PC, profile or instance'), { code: 'address-mismatch' });
+        }
+    };
     const stateRoute = {
         path: ROUTES.state,
         methods: ['GET'],
@@ -359,16 +400,24 @@ export function registerRemoteAgentsRoutes(ctx, runtime, owner) {
                 const afterSeq = url.searchParams.get('afterSeq');
                 const limit = url.searchParams.get('limit');
                 const self = localNodeId();
-                const result = nodeId === self
-                    ? await runtime.readModel.openSession(sessionId, {
+                const expected = queryAddress(url, nodeId);
+                let result;
+                if (nodeId === self) {
+                    assertHostAddress(runtime.readModel, expected);
+                    result = await runtime.readModel.openSession(sessionId, {
                         ...(afterSeq !== null ? { afterSeq: Number(afterSeq) } : {}),
                         ...(limit !== null ? { limit: Number(limit) } : {}),
-                    })
-                    : await runtime.requestPeer(nodeId, REMOTE_AGENTS_RPC_METHODS.remoteSessionOpen, {
+                    });
+                }
+                else {
+                    result = await runtime.requestPeer(nodeId, REMOTE_AGENTS_RPC_METHODS.remoteSessionOpen, {
                         sessionId,
+                        ...expected,
                         ...(afterSeq !== null ? { afterSeq: Number(afterSeq) } : {}),
                         ...(limit !== null ? { limit: Number(limit) } : {}),
                     }, 4000);
+                }
+                verifySessionResult(result, expected);
                 return json(200, { ok: true, nodeId, result });
             }
             catch (error) {
@@ -393,16 +442,22 @@ export function registerRemoteAgentsRoutes(ctx, runtime, owner) {
                 const interactionCursor = url.searchParams.get('interactionCursor');
                 const interactionIncarnation = url.searchParams.get('interactionIncarnation');
                 const self = localNodeId();
-                const result = nodeId === self
-                    ? await runtime.readModel.stream(sessionId, cursor === null ? undefined : Number(cursor), {
+                const expected = queryAddress(url, nodeId);
+                let result;
+                if (nodeId === self) {
+                    assertHostAddress(runtime.readModel, expected);
+                    result = await runtime.readModel.stream(sessionId, cursor === null ? undefined : Number(cursor), {
                         ...(limit === null ? {} : { limit: Number(limit) }),
                         ...(interactionCursor === null
                             ? {}
                             : { interactionCursor: Number(interactionCursor) }),
                         ...(interactionIncarnation === null ? {} : { interactionIncarnation }),
-                    })
-                    : await runtime.requestPeer(nodeId, REMOTE_AGENTS_RPC_METHODS.remoteSessionStream, {
+                    });
+                }
+                else {
+                    result = await runtime.requestPeer(nodeId, REMOTE_AGENTS_RPC_METHODS.remoteSessionStream, {
                         sessionId,
+                        ...expected,
                         ...(cursor === null ? {} : { cursor: Number(cursor) }),
                         ...(limit === null ? {} : { limit: Number(limit) }),
                         ...(interactionCursor === null
@@ -410,6 +465,7 @@ export function registerRemoteAgentsRoutes(ctx, runtime, owner) {
                             : { interactionCursor: Number(interactionCursor) }),
                         ...(interactionIncarnation === null ? {} : { interactionIncarnation }),
                     }, 4000);
+                }
                 return json(200, { ok: true, nodeId, result });
             }
             catch (error) {
@@ -429,13 +485,15 @@ export function registerRemoteAgentsRoutes(ctx, runtime, owner) {
                 const text = stringField(body, 'text');
                 const requestId = stringField(body, 'requestId');
                 const self = localNodeId();
+                const expected = bodyAddress(body, nodeId);
                 let outcome;
                 if (nodeId === self) {
+                    assertHostAddress(runtime.readModel, expected);
                     outcome = await runtime.readModel.prompt(sessionId, text, requestId);
                 }
                 else {
                     try {
-                        outcome = await runtime.requestPeer(nodeId, REMOTE_AGENTS_RPC_METHODS.remotePrompt, { sessionId, text, requestId }, 10_000);
+                        outcome = await runtime.requestPeer(nodeId, REMOTE_AGENTS_RPC_METHODS.remotePrompt, { sessionId, text, requestId, ...expected }, 10_000);
                     }
                     catch (error) {
                         outcome = transportOutcome(error, requestId, sessionId);
@@ -459,13 +517,15 @@ export function registerRemoteAgentsRoutes(ctx, runtime, owner) {
                 const sessionId = stringField(body, 'sessionId');
                 const requestId = stringField(body, 'requestId');
                 const self = localNodeId();
+                const expected = bodyAddress(body, nodeId);
                 let outcome;
                 if (nodeId === self) {
+                    assertHostAddress(runtime.readModel, expected);
                     outcome = await runtime.readModel.stop(sessionId, requestId);
                 }
                 else {
                     try {
-                        outcome = await runtime.requestPeer(nodeId, REMOTE_AGENTS_RPC_METHODS.remoteStop, { sessionId, requestId }, 5000);
+                        outcome = await runtime.requestPeer(nodeId, REMOTE_AGENTS_RPC_METHODS.remoteStop, { sessionId, requestId, ...expected }, 5000);
                     }
                     catch (error) {
                         outcome = transportOutcome(error, requestId, sessionId);
