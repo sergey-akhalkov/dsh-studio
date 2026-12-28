@@ -572,6 +572,7 @@ export interface ReviewerSettingsSectionProps {
   readonly reviewers?: ReviewerSettingsView
   readonly t: Translate
   readonly onRetry?: () => void
+  readonly onSaved?: () => void
 }
 
 function reviewerRouteLabel(route: ReviewerRoute, t: Translate): string {
@@ -668,6 +669,7 @@ export function ReviewerSettingsSection(props: ReviewerSettingsSectionProps): Re
         ...(latestRevision.current === undefined ? {} : { revision: latestRevision.current }),
       }))
       setSaved(true)
+      props.onSaved?.()
     } catch {
       setFailed(true)
     } finally {
@@ -676,11 +678,18 @@ export function ReviewerSettingsSection(props: ReviewerSettingsSectionProps): Re
   }
 
   const routeFacts = readyReviewers
-    ? REVIEW_KINDS.map((kind) => (
-        <li key={kind}>
-          {`${t(`reviewers.${kind}`)}: ${REVIEWER_LABELS[formState.draft[kind]]} · ${reviewerRouteLabel(readyReviewers.routes[kind], t)}`}
-        </li>
-      ))
+    ? REVIEW_KINDS.map((kind) => {
+        const route = readyReviewers.routes[kind]
+        const saved = formReady ? formState.draft[kind] : route.preferred
+        const unavailable = !readyReviewers.available.includes(saved)
+        return (
+          <li key={kind}>
+            {`${t(`reviewers.${kind}`)}: ${REVIEWER_LABELS[saved]}${
+              unavailable ? ` (${t('reviewers.savedUnavailable')})` : ''
+            } · ${reviewerRouteLabel(route, t)}`}
+          </li>
+        )
+      })
     : null
 
   return (
@@ -805,7 +814,7 @@ export function RulebookSettings(props: {
   useEffect(() => {
     if (props.view !== 'page') return
     let cancelled = false
-    setState({ phase: 'loading' })
+    setState((previous) => (previous.rulebook === undefined ? { phase: 'loading' } : previous))
     void fetch(RULES_PATH, {
       headers: { accept: 'application/json' },
       credentials: 'same-origin',
@@ -861,6 +870,7 @@ export function RulebookSettings(props: {
           reviewers={state.rulebook.reviewers}
           t={t}
           onRetry={() => setAttempt((value) => value + 1)}
+          onSaved={() => setAttempt((value) => value + 1)}
         />
       }
     />

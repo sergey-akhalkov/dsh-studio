@@ -2532,6 +2532,64 @@ describe('OpenSpec root view', () => {
     body.destroy()
   })
 
+  it('refreshes the Host-effective reviewer after a save and a new config revision', async () => {
+    const mutate = vi.fn(async (_ops: readonly unknown[], _revision?: number) => true)
+    const firstReviewers = reviewerView()
+    const secondReviewers = reviewerView(['codex', 'subagent'], {
+      lane: reviewerRoute('lane', 'subagent', 'subagent'),
+    })
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(response({ runtime: null, workflows: [], reviewers: firstReviewers }))
+      .mockResolvedValueOnce(response({ runtime: null, workflows: [], reviewers: secondReviewers }))
+    vi.stubGlobal('fetch', fetchMock)
+    const formOne = reviewerForm(
+      { reviewers: { spec: 'codex', lane: 'codex', integration: 'codex' } },
+      mutate,
+      { revision: 1 },
+    )
+    const settings = mount(RulebookSettings as never, { view: 'page', t, form: formOne })
+    settings.render()
+    await settle()
+    settings.render()
+    const firstView = nodes(settings.tree).find((node) => node.type === RulebookView)
+    const firstSection = firstView?.props.reviewerSection as { props: Record<string, unknown> }
+    const section = mount(ReviewerSettingsSection as never, firstSection.props)
+    section.render()
+    ;(
+      reviewerSelect(section.tree, 'Lane review').props.onChange as (event: {
+        target: { value: string }
+      }) => void
+    )({ target: { value: 'subagent' } })
+    section.render()
+    clickButton(section.tree, 'Save')
+    await settle()
+    section.render()
+    expect(mutate).toHaveBeenCalledWith(
+      [{ op: 'set', path: ['reviewers', 'lane'], value: 'subagent' }],
+      1,
+    )
+    const formTwo = reviewerForm(
+      { reviewers: { spec: 'codex', lane: 'subagent', integration: 'codex' } },
+      mutate,
+      { revision: 2 },
+    )
+    settings.render({ view: 'page', t, form: formTwo })
+    await settle()
+    settings.render()
+    const secondView = nodes(settings.tree).find((node) => node.type === RulebookView)
+    const secondSection = secondView?.props.reviewerSection as { props: Record<string, unknown> }
+    const refreshed = mount(ReviewerSettingsSection as never, secondSection.props)
+    refreshed.render()
+    const text = textOf(refreshed.tree)
+    expect(text).toContain('Host-effective in this profile: Subagent (subagent)')
+    expect(reviewerSelect(refreshed.tree, 'Lane review').props.value).toBe('subagent')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    refreshed.destroy()
+    section.destroy()
+    settings.destroy()
+  })
+
   it('keeps the draft and reports a rejected save, then Discard restores saved values', async () => {
     const mutate = vi.fn(async () => false)
     const body = mount(ReviewerSettingsSection as never, {
@@ -2631,9 +2689,25 @@ describe('OpenSpec root view', () => {
     const noForm = noFormBody.tree
     const text = textOf(noForm)
     expect(text).toContain('Host configuration form is unavailable')
-    expect(text).toContain('Host-effective in this profile: Codex (subagent_codex)')
+    expect(text).toContain(
+      'Spec review: Codex · Host-effective in this profile: Codex (subagent_codex)',
+    )
     expect(reviewerSelects(noForm)).toHaveLength(0)
     noFormBody.destroy()
+
+    const savedUnavailableBody = mount(ReviewerSettingsSection as never, {
+      reviewers: reviewerView(['codex', 'subagent'], {
+        spec: reviewerRoute('spec', 'claude', 'codex', true),
+      }),
+      t,
+    })
+    savedUnavailableBody.render()
+    const savedUnavailableText = textOf(savedUnavailableBody.tree)
+    expect(savedUnavailableText).toContain(
+      'Spec review: Claude (saved, unavailable) · Host-effective in this profile: Codex (subagent_codex) · fallback from Claude',
+    )
+    expect(savedUnavailableText).not.toContain('Spec review: Codex')
+    savedUnavailableBody.destroy()
   })
 
   it('shows a retryable reviewer error without hiding the read-only rulebook', async () => {

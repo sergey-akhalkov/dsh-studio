@@ -240,6 +240,63 @@ describe('OpenSpec rulebook', () => {
     expect(body.reviewers.status).toBe('unavailable')
   })
 
+  it('keeps the rulebook response when reading registered tools throws', async () => {
+    for (const tools of [
+      {
+        get() {
+          throw new Error('registry read failed')
+        },
+      },
+      {
+        getAll() {
+          throw new Error('registry read failed')
+        },
+      },
+    ]) {
+      const routes = new Map<string, { fetch(request: Request): Promise<Response> }>()
+      const runtime = {
+        acquire: vi.fn(),
+        refresh: vi.fn(),
+        status: () => status,
+        onChange: () => () => {},
+      }
+      const ctx = {
+        get(name: string) {
+          if (name === 'tools') return tools
+          if (name === 'connection') {
+            return {
+              fetch: {
+                register(route: { path: string }) {
+                  routes.set(route.path, route as never)
+                  return () => routes.delete(route.path)
+                },
+              },
+            }
+          }
+          return undefined
+        },
+        effect(callback: () => () => void) {
+          return callback()
+        },
+      }
+      registerRulebookRoute(ctx as never, runtime as never, '## Policy\nManaged guidance.')
+      const route = routes.get(RULES_ROUTE)
+      if (route === undefined) throw new Error('rulebook route was not registered')
+      const response = await route.fetch(new Request(`http://localhost${RULES_ROUTE}`))
+      expect(response.status).toBe(200)
+      const body = (await response.json()) as {
+        runtime: unknown
+        workflows: unknown[]
+        reviewers: { status: string; available: string[] }
+      }
+      expect(body.runtime).not.toBeNull()
+      expect(body.workflows).toHaveLength(4)
+      expect(body.reviewers).toMatchObject({ status: 'unavailable', available: [] })
+      expect(runtime.acquire).not.toHaveBeenCalled()
+      expect(runtime.refresh).not.toHaveBeenCalled()
+    }
+  })
+
   it('does not throw when the connection service is unavailable', () => {
     expect(() =>
       registerRulebookRoute(

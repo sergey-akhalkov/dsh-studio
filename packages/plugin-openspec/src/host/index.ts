@@ -1244,23 +1244,25 @@ interface ToolRegistryLike {
   getAll?(): readonly { readonly name: string }[]
 }
 
-function reviewerTools(ctx: Context): ((tool: string) => boolean) | undefined {
-  let tools: ToolRegistryLike | undefined
+function rulebookReviewerView(ctx: Context, preferences: unknown) {
+  const unavailable = () => buildReviewerSettingsView(preferences, undefined)
   try {
-    tools = ctx.get('tools') as ToolRegistryLike | undefined
+    const tools = ctx.get('tools') as ToolRegistryLike | undefined
+    if (tools === undefined) return unavailable()
+    if (typeof tools.get === 'function') {
+      const get = tools.get.bind(tools)
+      return buildReviewerSettingsView(preferences, (tool) => get(tool) !== undefined)
+    }
+    if (typeof tools.getAll === 'function') {
+      const getAll = tools.getAll.bind(tools)
+      return buildReviewerSettingsView(preferences, (tool) =>
+        getAll().some((entry) => entry.name === tool),
+      )
+    }
+    return unavailable()
   } catch {
-    return undefined
+    return unavailable()
   }
-  if (tools === undefined) return undefined
-  if (typeof tools.get === 'function') {
-    const get = tools.get.bind(tools)
-    return (tool) => get(tool) !== undefined
-  }
-  if (typeof tools.getAll === 'function') {
-    const getAll = tools.getAll.bind(tools)
-    return (tool) => getAll().some((entry) => entry.name === tool)
-  }
-  return undefined
 }
 
 export function registerRulebookRoute(
@@ -1285,7 +1287,7 @@ export function registerRulebookRoute(
     methods: ['GET'],
     requestBody: 'buffered',
     async fetch() {
-      const reviewerView = buildReviewerSettingsView(reviewers(), reviewerTools(ctx))
+      const reviewerView = rulebookReviewerView(ctx, reviewers())
       return jsonResponse(200, buildOpenSpecRulebook(guidance, runtime.status(), reviewerView))
     },
   }
