@@ -26,7 +26,7 @@
 
 - [x] 2.2 Full gate — run `pnpm build`, verify `git diff --exit-code -- packages/plugin-onedev-cli/lib packages/setup/node_modules/@dsh-studio/plugin-onedev-cli`, run `pnpm gen:check`, `pnpm verify:changed`, and `pnpm validate:composition` on the integrated tree; record commands and outcomes for the integration reviewer. Fix failures in lane 1 and rerun the affected checks.
 
-- [x] 2.3 Integration review — an independent read-only reviewer checks the combined tree after lane review and full gate and returns `met` or `gap` evidence for every requirement and scenario with the verdict; the lead records the reviewer and session, reviewed commit, verdict, blocking findings, and closure in `reviews/integration-review.md`. Check this only after PASS; new code, conflicts, or base updates invalidate it.
+- [ ] 2.3 Integration review — an independent read-only reviewer checks the combined tree after lane review and full gate and returns `met` or `gap` evidence for every requirement and scenario with the verdict; the lead records the reviewer and session, reviewed commit, verdict, blocking findings, and closure in `reviews/integration-review.md`. Check this only after PASS; new code, conflicts, or base updates invalidate it.
 
 - [ ] 2.4 GIF evidence — record a sanitized GIF of the real DSH Change requests card and Session row for a live OneDev pull request with at least running checks, review state, conflict state, and merged or closed state where available; inspect it for expected behavior and secrets; attach it to the pull request. A local path alone does not complete this task.
 

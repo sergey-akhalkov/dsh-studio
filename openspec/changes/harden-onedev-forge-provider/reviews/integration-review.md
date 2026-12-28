@@ -10,7 +10,7 @@
 | Paginate head lookup with offset/count 100, raw-page progress, dedupe, short/repeated/malformed handling, 10-page cap, filters | `forge.ts:42-43`, `:617-675`; tests `forge.test.ts:395-512` |
 | Document retries, over-cap zero lines, and lookup bounds | `docs/plugins.md:386-391`, `:558-560` |
 | Regenerate and commit `lib/` and setup-vendored output | Commits `380ba7c11`, `a33efda27`; equal SHA-256 for both `lib/forge.js` copies; `pnpm gen:check` |
-| Deliver through UI acceptance, full gate, independent integration review, sanitized GIF, and PR from current `origin/main` | Merged-tree full gate passed (2.2); integration review re-run pending after merge (2.3); tasks 2.4-2.5 pending |
+| Deliver through UI acceptance, full gate, independent integration review, sanitized GIF, and PR from current `origin/main` | Full gate passed on the `rc65`-merged tree (2.2); integration review re-run pending after the base update (2.3); tasks 2.4-2.5 pending |
 | Explicit non-goals unchanged | `proposal.md:23-25`, `design.md:52-57`; no changes to DSH contract, optional forge capabilities, multi-server/fork/subpath |
 
 ### Modified Requirement: OneDev pull-request status and checks
@@ -51,19 +51,22 @@
 
 ## Full Gate
 
-Base merge `5d5a8e2ac` merged `origin/main` (`f30dc83e3`, `v11.0.0-rc64`) into the branch. The
-merge resolved only `version` conflicts in the two OneDev `package.json` files (kept `rc64` and the
-branch's description). The merged tree was reverified:
+The branch was updated from `origin/main` twice. Merge `5d5a8e2ac` merged `f30dc83e3`
+(`v11.0.0-rc64`); after `main` advanced to `4ccf41a8b` (`v11.0.0-rc65`, including `07cf27d12`
+"stop syncing Explore guidance into project config"), merge `5ddf4a4f2` merged that base. Both
+merges had only `version` conflicts in the two OneDev `package.json` files, resolved to the current
+base version (`rc65` at the second merge) with the branch description retained. The `rc65`-merged
+tree was reverified:
 
 - `pnpm build` — passed; fresh rebuild left no diff under `packages/plugin-onedev-cli/lib` or the
   setup-vendored plugin directory.
 - `git diff --exit-code -- packages/plugin-onedev-cli/lib packages/setup/node_modules/@dsh-studio/plugin-onedev-cli`
   — passed.
-- `pnpm gen:check` — passed: 805 generated files match for 25 plugins.
-- `pnpm verify:changed` — passed: 226 test files, 3,249 tests passed, 3 skipped; `validate-repo`
-  scanned 1,825 files with no problems.
+- `pnpm gen:check` — passed: 801 generated files match for 25 plugins.
+- `pnpm verify:changed` — passed: 224 test files, 3,211 tests passed, 3 skipped; `validate-repo`
+  scanned 1,813 files with no problems.
 - `pnpm validate:composition` — passed for DSH `0.4.0-rc.1`.
-- `pnpm validate:repo` — passed: 1,825 files scanned, 25 plugin packages, no problems.
+- `pnpm validate:repo` — passed: 1,813 files scanned, 25 plugin packages, no problems.
 
 Note: the merge brought `origin/main`'s removal of `packages/plugin-backlog` and its move of the
 Explore guidance from `openspec/config.yaml` to the plugin asset. The branch worktree had stale
@@ -73,6 +76,9 @@ and the config was restored to `origin/main` (local backup retained at
 `.tmp/openspec-config-local-before-merge.yaml`), leaving a clean tracked tree.
 
 ## Independent Integration Review
+
+**Superseded:** the PASS on `0adc9e9bd` below was invalidated by the second base update to
+`5ddf4a4f2` (`rc65`); a fresh independent read-only review of the `rc65`-merged tree is pending.
 
 - **Reviewer / session:** `integration-reviewer-merged`, fresh independent read-only subagent of
   lead session `session-d716ebcc-7784-477d-bd50-24b746455399` (tree `tree-ee0ef0a8dfc21ab7`)
