@@ -798,7 +798,7 @@ describe('console-free LAN onboarding over real loopback', () => {
     const saved = JSON.parse(readFileSync(join(pair.freshDir, 'join-session.json'), 'utf8')) as {
       readonly meshPort: number
     }
-    const blocker = createServer()
+    const blocker = createServer((socket) => socket.destroy())
     await new Promise<void>((resolve, reject) => {
       blocker.once('error', reject)
       blocker.listen(saved.meshPort, '0.0.0.0', () => resolve())

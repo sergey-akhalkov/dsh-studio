@@ -49,3 +49,12 @@ These did not block PASS and are recorded as implementation follow-ups; the revi
 - Reviewer: `spec-reviewer` (independent, read-only)
 - Verdict: **PASS** — the prior spec-review PASS remains valid.
 - Change: `design.md` line 36 now distinguishes npm `bundleDependencies`, used only as tarball-packing metadata so the setup tarball contains the already-vendored `@dsh-studio/mesh-core` files, from a DSH bundle row, profile bundle selection or Cordis service. No requirement changed; tasks 5.1, 5.3 and 5.6 remain consistent with this clarification.
+
+## Console-free LAN onboarding criteria review
+
+- Added criteria for U.1–U.6 in commits `baf45bce4` (initial), `e21e72168`, `af0586921` and `63e937fe6` (final).
+- Reviewer route: preferred Codex, fresh read-only subagent sessions; no credentials were included.
+- `spec-reviewer-lan` at `baf45bce4`: **BLOCKED** — (1) pending expiry/retry semantics conflicted between approval and provisioning; (2) the unconfigured listener contract conflicted with scan-only discovery; (3) provisioning completion did not require replicated trust/roles before success. Repaired in `e21e72168`.
+- `spec-reviewer-lan-2` at `e21e72168`: **BLOCKED** — uncertain admission commits needed durable correlation and reconciliation, and an existing lost-request scenario contradicted approved-admission recovery. Repaired in `af0586921`.
+- `spec-reviewer-lan-3` at `af0586921`: **BLOCKED** — absence from committed membership did not prove an outstanding proposal could not commit later; unresolved admissions needed durable operation correlation and deferred rollback/re-enrollment. Repaired in `63e937fe6`.
+- `spec-reviewer-lan-4` at `63e937fe6`: **PASS** — no blocking findings; durable admission correlation, pending/unresolved handling, delayed-commit/unavailable-quorum tests, scan-only/outbound boundary and success-after-replication criteria are coherent, plugin-only and testable.

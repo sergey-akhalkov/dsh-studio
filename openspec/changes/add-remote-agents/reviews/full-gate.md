@@ -53,3 +53,15 @@ Run directly with the bundled Node runtime on origin/main rc80 (branch erify-rc
 - Full repository tests: 270 files passed, 1 skipped; 3599 tests passed, 5 skipped (3604 total), 89.47s; exit 0.
 - Typecheck exit 0; Biome check exit 0 (125 warnings, 33 infos); generate --check exit 0 (888 files match); validate-repo exit 0 (2074 files, 26 plugin packages); validate-composition exit 0; validate-installer exit 0; openspec validate add-remote-agents --strict valid.
 - This is the published rc80 tree; 4.8 real two-PC/hardware-key acceptance, 4.10 lane PASS, 6.1 conformance, 6.3 integration review, 6.4 GIF and 6.5 PR closure remain open.
+
+## Console-free onboarding affected check (5e05bd533 / d9b867e3c / 2a34c3d2a) — not the final 6.2 gate
+
+Run with the bundled Node runtime on the worktree branch; pnpm pre-hooks were not invoked.
+
+- `node node_modules/typescript/bin/tsc -p tsconfig.check.json --noEmit` — exit 0.
+- `node node_modules/@biomejs/biome/bin/biome check .` — exit 0 (125 warnings, 33 infos, no errors).
+- `node scripts/build.ts` — exit 0 (26 packages, 10 client bundles); `node scripts/generate.ts` — exit 0 (890 files); `node scripts/generate.ts --check` — exit 0 (890 generated files match).
+- `node node_modules/vitest/vitest.mjs run packages/plugin-remote-agents/test packages/mesh-core/test` — 40 files passed, 313 tests passed (on the `2a34c3d2a` tree).
+- `node scripts/validate-repo.ts` — exit 0 (2082 files, 26 plugin packages); `node scripts/validate-composition.ts` — exit 0; `node scripts/validate-installer.ts` — exit 0; `openspec validate "add-remote-agents" --strict` — valid.
+- Mounted Web check: installed DSH Web `0.4.0-rc.1` on two isolated throwaway hosts with a virtual authenticator completed cluster creation, LAN discovery, request, matching-code confirmation on both hosts, owner-approved admission, encrypted provisioning and replication of owner trust/worker role; recorded in `reviews/owner-acceptance.md` with screenshots in `reviews/ui/`. This is automated loopback evidence only.
+- These are affected checks for the onboarding change, not the final integration/full gate; 6.1/6.3–6.5 and the remaining 4.8/4.10 acceptance gaps stay open.
