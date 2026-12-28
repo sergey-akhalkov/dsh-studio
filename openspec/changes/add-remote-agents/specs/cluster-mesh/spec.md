@@ -51,8 +51,8 @@ Pairing SHALL establish a distinct per-PC identity independent of any Telegram b
 
 #### Scenario: Uncertain admission outcome is reconciled
 
-- **WHEN** the trusted process restarts or loses the response after proposing the membership admission but before finalizing the approved join record
-- **THEN** it reconciles against committed replicated membership and local pairing trust, finalizes a recoverable admission if the joiner committed, or discards uncommitted pairing trust and requires a fresh request if it did not, without duplicate membership
+- **WHEN** the trusted process restarts or loses the response after proposing the membership admission but before finalizing the approved join record, including while quorum is unavailable or the commit is delayed
+- **THEN** it preserves an unresolved admission correlated to that operation, defers pairing-trust rollback and re-enrollment for that node until Raft confirms the operation committed or conclusively cannot commit, finalizes a recoverable admission when it commits, and never creates duplicate membership
 
 #### Scenario: A node is revoked and tries to rejoin
 
