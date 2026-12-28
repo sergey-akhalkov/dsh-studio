@@ -202,6 +202,15 @@
     writePolicy: allow
     timeoutMs: 120000
     maxOutputBytes: 32768
+# OpenSpec task workflows review specs, lanes and integration through Codex by
+# default. Only the reviewer preferences live here; the plugin keeps its own
+# runtime defaults. A profile override restates the whole config object.
+- id: dsh-studio-openspec
+  config:
+    reviewers:
+      spec: codex
+      lane: codex
+      integration: codex
 # The Telegram plugin is enabled so a fresh PC can be found on the LAN by an
 # already configured cluster. Without Telegram credentials it only advertises
 # itself and waits; the owner adds it from the configured Hub in Telegram.

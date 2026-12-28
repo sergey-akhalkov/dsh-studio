@@ -27,6 +27,12 @@ The plugin appends `assets/guidance/delivery-guidance.md` to the loaded bodies o
 `openspec-propose`, `openspec-update-change`, and `openspec-apply-change`. The guidance covers scope
 and consent, author/reviewer independence, model spec review before human handoff, executable tasks
 and lane reviews, conformance and the full gate, integration review, GIF evidence, and the PR task.
+Each of those loads also appends a generated reviewer-routing block after the static guidance and
+before the adapter note. Built from the current `reviewers` preferences, it names the concrete tool
+for spec, lane and integration review, the preferred-first fallback order, and the redaction,
+independence and no-PASS rules; it is limited to 2,048 UTF-8 bytes measured on the block alone,
+while the static guidance keeps its 10,240-byte limit. `openspec-explore`, `openspec-archive-change`,
+the catalog descriptions and the idle prompt carry no routing block.
 That PR task requires fetching the current target branch (`origin/main` or the repository default),
 merging or rebasing it into the working branch, resolving every conflict, rerunning the gate and
 integration review when code or the base changed, and confirming the GitHub PR is mergeable with no
@@ -92,13 +98,16 @@ asynchronously when `autoInstall` is enabled and no explicit executable is confi
 The `dsh-studio-openspec` row accepts these options. A profile patch replaces the whole `config` object,
 so restate every value the row needs.
 
-| Option                | Default | Meaning                                                                                                                                                                                          |
-| --------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `autoInstall`         | `true`  | Download and update the managed runtime. `false` disables managed downloads and updates; an already-validated cached selection remains usable.                                                   |
-| `cacheDir`            | OS root | Absolute directory for the managed runtime, metadata, and backups. A non-absolute value is a configuration error.                                                                                |
-| `executable`          | omitted | Absolute path to a native regular executable, not a symlink or shell shim (`.cmd`, `.bat`, `.ps1`), that reports a valid `--version`. Invalid values are a configuration error with no fallback. |
-| `updateIntervalHours` | `6`     | Period between managed update checks; a finite number from 1 to 168.                                                                                                                             |
-| `alwaysOn`            | `true`  | When `false`, hides the always-on `dsh-studio:change-delegation` prompt section while keeping the delivered skills.                                                                              |
+| Option                  | Default | Meaning                                                                                                                                                                                          |
+| ----------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `autoInstall`           | `true`  | Download and update the managed runtime. `false` disables managed downloads and updates; an already-validated cached selection remains usable.                                                   |
+| `cacheDir`              | OS root | Absolute directory for the managed runtime, metadata, and backups. A non-absolute value is a configuration error.                                                                                |
+| `executable`            | omitted | Absolute path to a native regular executable, not a symlink or shell shim (`.cmd`, `.bat`, `.ps1`), that reports a valid `--version`. Invalid values are a configuration error with no fallback. |
+| `updateIntervalHours`   | `6`     | Period between managed update checks; a finite number from 1 to 168.                                                                                                                             |
+| `alwaysOn`              | `true`  | When `false`, hides the always-on `dsh-studio:change-delegation` prompt section while keeping the delivered skills.                                                                              |
+| `reviewers.spec`        | `codex` | Reviewer for the spec review: `codex`, `claude`, or `subagent`.                                                                                                                                  |
+| `reviewers.lane`        | `codex` | Reviewer for the lane review: `codex`, `claude`, or `subagent`.                                                                                                                                  |
+| `reviewers.integration` | `codex` | Reviewer for the integration review: `codex`, `claude`, or `subagent`.                                                                                                                           |
 
 ```yaml
 - id: dsh-studio-openspec
@@ -106,6 +115,10 @@ so restate every value the row needs.
     autoInstall: true
     cacheDir: <absolute-cache-directory>
     updateIntervalHours: 6
+    reviewers:
+      spec: codex
+      lane: codex
+      integration: codex
 ```
 
 Add `executable` to use a native executable you manage yourself. The plugin then validates and uses
@@ -117,6 +130,56 @@ falls back to the managed runtime or to a global `openspec` command. An invalid 
 To opt out of managed downloads while keeping the plugin, set `autoInstall: false`; to stop the plugin
 entirely, disable its row or uninstall its bundle. `alwaysOn: false` hides only the
 change-delegation prompt section.
+
+## Reviewer preferences and routing
+
+Spec, lane and integration reviews each have one preference under `reviewers` in the
+`dsh-studio-openspec` row configuration. Each accepts `codex`, `claude` or `subagent`; a missing
+`reviewers` object or field defaults every kind to `codex`, and any other value fails configuration
+validation instead of silently selecting another reviewer. The setup bundle's owner defaults
+explicitly select `codex` for all three kinds. A preference selects a reviewer execution tool, not
+an LLM model:
+
+| Reviewer ID | DSH tool               | Settings owned by that provider           |
+| ----------- | ---------------------- | ----------------------------------------- |
+| `codex`     | `subagent_codex`       | Codex model, login, approval mode         |
+| `claude`    | `subagent_claude_code` | Claude model, login, permission mode      |
+| `subagent`  | `subagent`             | Subagent model route and reasoning effort |
+
+The fallback order for every review kind is the saved preference first, then `codex`, `claude` and
+`subagent`, without duplicates. The Host-effective reviewer is the first candidate whose tool is
+registered in the Host; a missing preferred tool never changes the saved preference. The delivered
+guidance uses the same order and directs the agent to move to the next available tool only on
+unavailability or a technical failure before a verdict, and to keep the same reviewer after a valid
+verdict, including blocking findings. A fallback is disclosed with the preferred reviewer, the
+actual reviewer and the reason; the work is not attributed to the reviewer that was not used. If no
+reviewer tool is callable or the review cannot complete, the review stays incomplete with no PASS,
+and the lead never reviews its own work as a substitute.
+
+Before every reviewer call — Codex, Claude or Subagent, a fallback, and a repeated review round — the
+agent replaces credentials, tokens, keys and secret values in the outgoing request with synthetic
+markers and names the redacted categories without exposing their values. Redaction is applied again
+to changed inputs and prior findings.
+
+**Availability and saved preferences.** Availability means the reviewer tool is registered in the
+Host at read time. It does not probe login, quota or an Agent preset's tool allowlist: a registered
+tool with incomplete authentication remains available in the profile and a technical failure at
+review time is handled by the fallback rule, while a tool registered but hidden by the current
+session preset can still appear Host-effective and is not guaranteed callable. The settings view
+never claims per-session callability. If the Host cannot read its tool registry, the reviewer view
+reports an explicit unavailable state with an error rather than an empty list. A saved preference
+whose tool is unavailable stays visible as unavailable together with the effective fallback and is
+never overwritten by a fallback or by saving another reviewer field.
+
+**Application and limits.** Changed reviewer preferences take effect on the next skill load or new
+session; a skill body already loaded in a conversation is not rewritten. The generated routing is
+prompt-level guidance, not an enforcement service, scheduler or approval gate: the Host does not
+intercept a wrong reviewer tool call or technically enforce a reviewer's read-only boundary, and
+provider permission modes are unchanged. There is no always-on reviewer section. `subagent` selects
+the generic Subagent tool, not a fixed DeepSeek model: its model route and reasoning effort belong
+to the Subagent provider settings and can change, so no DeepSeek route is promised. The plugin does
+not install or enable Codex or Claude provider bundles; those optional providers supply the
+reviewer tools.
 
 ## How the CLI resolves
 
@@ -231,14 +294,30 @@ All CLI operations use the selected absolute
 executable; a runtime selection change invalidates CLI-derived reads, and responses from the previous
 generation cannot populate the new one.
 
-## Plugins-page rulebook
+## Plugins-page reviewer settings and rulebook
 
-The OpenSpec plugin row on the DSH Plugins page provides a read-only settings and rulebook view. It is
-registered for both the setup-owned row (`@dsh-studio/setup#dsh-studio-openspec`) and the standalone
-package row (`@dsh-studio/plugin-openspec#dsh-studio-openspec`) and reads
+The OpenSpec plugin row on the DSH Plugins page provides editable reviewer settings and a read-only
+rulebook view. It is registered for both the setup-owned row
+(`@dsh-studio/setup#dsh-studio-openspec`) and the standalone package row
+(`@dsh-studio/plugin-openspec#dsh-studio-openspec`) and reads
 `GET /api/plugins/dsh-studio-openspec/rules`. The route needs no live session or usable runtime, so
 the page still explains the managed rules while installation is pending or the runtime is
-unavailable.
+unavailable. Its additive reviewer view reports available reviewer IDs and preferred, candidate and
+Host-effective routing read from the Host tool registry; when the registry cannot be read it
+reports an explicit unavailable state with an error instead of an empty availability claim. Reads
+have no side effects: they write no project or profile file, acquire or refresh no runtime, and
+change no reviewer preference.
+
+Three labeled controls — `Spec review`, `Lane review` and `Integration review` — edit the `reviewers`
+preferences. Selectable options include only reviewer tools currently registered in the Host.
+Availability is Host registration in this profile, not per-session callability, login state or
+quota. A saved but currently unavailable preference remains visible as unavailable with its
+effective fallback shown separately, and loading the page or saving another reviewer field does not
+replace it. Saving uses the Host configuration form to write only the changed reviewer fields after
+an explicit Save, preserving unrelated runtime options and the other reviewer preferences, and
+reports success only after the Host accepts the write. A revision conflict or rejected write leaves
+newer configuration untouched and lets the user discard or retry; a read-only profile or a Host
+without a configuration form makes the reviewer section read-only with the reason.
 
 The row summary and page show:
 
@@ -255,10 +334,13 @@ The row summary and page show:
   composer draft, and keeps the panel `Archive` action's completion and user-click authorization
   safeguards.
 
-The view is read-only: it offers no editing controls, writes no configuration, installs or refreshes
-no runtime, and installs no skills. Loading it, or Retry after a read error, only fetches the
-rulebook description again. Runtime options remain profile configuration, not settings editable on
-this page.
+The rulebook and runtime summary remain available independently of reviewer availability, and Retry
+after a read error re-fetches them; a missing or failed reviewer read shows its own retryable error
+without hiding the rulebook. The rulebook itself is read-only: it offers no editing of workflow
+rules or runtime options, writes no runtime configuration, installs or refreshes no runtime, and
+installs no skills. Runtime options other than the reviewer preferences remain profile
+configuration, not settings editable on this page. Disabling or removing the plugin does not install
+or enable a Codex or Claude provider.
 
 ## Dependencies dashboard
 
@@ -311,10 +393,11 @@ added, and all package versions still share the repository version.
 
 ## Troubleshooting
 
-| Symptom                                                           | What to check                                                                                                                                                                                              |
-| ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Runtime unavailable, configuration error, or unsupported platform | Fix `autoInstall`, absolute `cacheDir`, native `executable`, or `updateIntervalHours`; on an unsupported platform configure a native override. The panel only observes and rechecks.                       |
-| Official workflow skill is missing or overridden                  | Check whether the selected runtime is ready and review local user/project copies (a local copy wins); the plugin materializes skills from the selected CLI automatically and never overwrites local files. |
-| Explore guidance is missing after loading `openspec-explore`      | Check whether a local user/project `openspec-explore` skill overrides the plugin-delivered skill; the panel reports the override. The plugin never writes guidance into `openspec/config.yaml`.            |
-| `alwaysOn: false` hides the change-delegation pointer             | Set `alwaysOn: true` or remove it to restore the always-on section; skills remain available either way.                                                                                                    |
-| A shell still resolves a different `openspec`                     | Old shells keep their inherited environment; external terminals, aliases, functions, startup config, caches, or explicit environment overrides can also win. Open a new DSH terminal.                      |
+| Symptom                                                                   | What to check                                                                                                                                                                                                                 |
+| ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Runtime unavailable, configuration error, or unsupported platform         | Fix `autoInstall`, absolute `cacheDir`, native `executable`, or `updateIntervalHours`; on an unsupported platform configure a native override. The panel only observes and rechecks.                                          |
+| Official workflow skill is missing or overridden                          | Check whether the selected runtime is ready and review local user/project copies (a local copy wins); the plugin materializes skills from the selected CLI automatically and never overwrites local files.                    |
+| Explore guidance is missing after loading `openspec-explore`              | Check whether a local user/project `openspec-explore` skill overrides the plugin-delivered skill; the panel reports the override. The plugin never writes guidance into `openspec/config.yaml`.                               |
+| `alwaysOn: false` hides the change-delegation pointer                     | Set `alwaysOn: true` or remove it to restore the always-on section; skills remain available either way.                                                                                                                       |
+| Reviewer preference shows unavailable while another reviewer is effective | Availability is Host tool registration; a registered tool can still fail at review time and fall back. The saved preference stays visible and is not overwritten; check the effective fallback on the OpenSpec settings page. |
+| A shell still resolves a different `openspec`                             | Old shells keep their inherited environment; external terminals, aliases, functions, startup config, caches, or explicit environment overrides can also win. Open a new DSH terminal.                                         |

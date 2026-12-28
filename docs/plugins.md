@@ -1094,7 +1094,12 @@ installation and its shims are untouched. The row options are `autoInstall` (def
 absolute `cacheDir`, an absolute native `executable` override (not a shell shim), and
 `updateIntervalHours` (1–168, default 6). `alwaysOn: false` hides the change-delegation prompt
 section while keeping the delivered skills. An invalid executable override is a configuration
-error and never falls back.
+error and never falls back. The row also accepts `reviewers.spec`, `reviewers.lane` and
+`reviewers.integration`, each `codex`, `claude` or `subagent` and defaulting to `codex`; the setup
+defaults explicitly select `codex` for all three kinds and an unknown value is a configuration
+error. Reviewer preferences select execution tools (`codex` → `subagent_codex`, `claude` →
+`subagent_claude_code`, `subagent` → `subagent`), not LLM model IDs; see
+[Reviewer preferences and fallback](#openspec-reviewer-preferences-and-fallback).
 
 Host and panel operations call the selected absolute executable. For a managed selection the plugin
 prepends the current managed directory to the Host process `PATH`, so newly launched DSH commands,
@@ -1120,6 +1125,50 @@ user-level skill files. The plugin appends its delivery guidance to `openspec-pr
 precedence applies; local copies win, and the panel reports missing skills and local overrides
 without overwriting them. See [openspec.md](openspec.md) for the runtime contract, skill delivery,
 Explore collaboration, optional report policy, and removal behavior.
+
+## OpenSpec reviewer preferences and fallback
+
+Each task skill load on `openspec-propose`, `openspec-update-change` and `openspec-apply-change`
+appends a generated reviewer-routing block after the static delivery guidance and before the adapter
+note. Built from the current `reviewers` preferences, it names the concrete tool for spec, lane and
+integration review, states the fallback order and redaction rules, and is bounded to 2,048 UTF-8
+bytes measured on the block alone; `openspec-explore`, `openspec-archive-change`, the skill catalog
+descriptions and the idle prompt carry no routing block.
+
+| Reviewer ID | DSH tool               | Settings owned by that provider           |
+| ----------- | ---------------------- | ----------------------------------------- |
+| `codex`     | `subagent_codex`       | Codex model, login, approval mode         |
+| `claude`    | `subagent_claude_code` | Claude model, login, permission mode      |
+| `subagent`  | `subagent`             | Subagent model route and reasoning effort |
+
+The fallback order for every kind is the saved preference first, then `codex`, `claude` and
+`subagent`, without duplicates; the Host-effective reviewer is the first candidate whose tool is
+registered in the Host. A saved preference is never overwritten by a fallback. The agent moves to
+the next tool only on unavailability or a technical failure before a verdict, keeps the same
+reviewer after a valid verdict including blocking findings, and discloses any fallback with the
+preferred reviewer, the actual reviewer and the reason. If no reviewer tool is callable or the
+review cannot complete, the review stays incomplete with no PASS, and the lead never reviews its
+own work.
+
+Before every reviewer call — including Claude, Subagent, fallback calls and repeated review rounds
+— credentials, tokens, keys and secret values are replaced with synthetic markers, and the redacted
+categories are named without exposing their values. Redaction is applied again to changed inputs
+and prior findings. `subagent` is the generic Subagent tool, not a fixed DeepSeek model: its model
+route and reasoning effort belong to the Subagent provider settings and can change; no DeepSeek
+route is promised. The plugin does not install or enable Codex or Claude provider bundles.
+
+Availability means the tool is registered in the Host at read time. It does not probe login, quota
+or an Agent preset's tool allowlist, and the settings view never claims per-session callability. A
+registered tool with incomplete authentication remains available and falls back at review time if
+it fails; a registered tool hidden by the current session preset still appears Host-effective. If
+the Host cannot read its tool registry, the reviewer view reports an explicit unavailable state
+with an error instead of an empty list. A saved but unavailable preference stays visible as
+unavailable with its effective fallback shown and is not replaced by loading the page, a fallback
+or saving another reviewer field. Changed preferences apply on the next skill load or new session;
+an already loaded skill body is not rewritten. The routing is prompt-level guidance, not an
+enforcement service, scheduler or approval gate: the Host does not intercept a wrong reviewer tool
+call or technically enforce a reviewer's read-only boundary, and provider permission modes stay
+unchanged.
 
 ## OpenSpec panel
 
@@ -1362,15 +1411,31 @@ recorded as missed, not a claimed pass.
 
 ## OpenSpec rulebook on the Plugins page
 
-The OpenSpec plugin row registers a read-only settings and rulebook view in the `plugins.row.config`
-slot under both `@dsh-studio/setup#dsh-studio-openspec` and
+The OpenSpec plugin row registers editable reviewer settings and a read-only rulebook view in the
+`plugins.row.config` slot under both `@dsh-studio/setup#dsh-studio-openspec` and
 `@dsh-studio/plugin-openspec#dsh-studio-openspec`. It reads
 `GET /api/plugins/dsh-studio-openspec/rules`; the route needs no live session or usable runtime, so
 the page still describes the managed rules while installation is pending or the runtime is
-unavailable. The row summary and page show the complete plugin-owned Explore guidance appended to
-the delivered `openspec-explore` skill and the current runtime summary (phase, selected
-executable/version/source, private cache path, `autoInstall`, `updateIntervalHours`, PATH exposure,
-and `lastError`).
+unavailable. Its additive reviewer view reports available reviewer IDs and preferred, candidate and
+Host-effective routing from the Host tool registry; an unreadable tool registry reports an explicit
+unavailable state with an error, never an empty availability claim. Reading or retrying the page
+has no side effects: it writes no project or profile file, acquires or refreshes no runtime, and
+changes no reviewer preference.
+
+Three labeled controls — `Spec review`, `Lane review` and `Integration review` — edit the reviewer
+preferences. Only reviewer tools currently registered in the Host are selectable. Availability is
+Host registration in this profile, not per-session callability or login state. A saved but
+currently unavailable preference remains visible as unavailable with its effective fallback shown
+separately, and saving another reviewer field does not replace it. Saving uses the Host
+configuration form to write only changed reviewer fields after an explicit Save, preserving
+unrelated runtime options and the other preferences, and reports success only after the Host
+accepts the write; a revision conflict or rejection leaves newer configuration untouched with
+discard or retry. A read-only profile or a Host without a configuration form makes the reviewer
+section read-only with the reason, while the rulebook stays available.
+
+The row summary and page show the complete plugin-owned Explore guidance appended to the delivered
+`openspec-explore` skill and the current runtime summary (phase, selected executable/version/source,
+private cache path, `autoInstall`, `updateIntervalHours`, PATH exposure, and `lastError`).
 
 It also lists all four workflow rules: Explore uses the delivered `openspec-explore` skill with the
 Explore guidance and `/openspec-explore `; Propose uses the delivered `openspec-propose` skill with
@@ -1381,9 +1446,11 @@ no draft, and keeps the panel `Archive` action's completion and user-click safeg
 Apply include the PR branch-freshness rule that syncs the working branch with the current target
 branch and verifies the PR has no merge conflicts.
 
-The view is read-only: it cannot edit anything, write configuration, install or refresh the runtime,
-or install skills. Retry after a read error only fetches the rulebook again. Runtime settings remain
-profile configuration and are not editable on this page.
+The rulebook and runtime summary remain read-only and available independently of reviewer
+availability; a failed reviewer read shows its own retryable error. The rulebook cannot edit
+workflow rules or runtime options, install or refresh the runtime, or install skills. Runtime
+settings other than the reviewer preferences remain profile configuration and are not editable on
+this page.
 
 ## OpenSpec Explore guidance
 
