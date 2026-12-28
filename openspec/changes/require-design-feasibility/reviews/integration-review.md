@@ -87,3 +87,22 @@ rerun merged-tree gate is green (503 tests, tsc, biome, gen:check, validate:repo
 remains 10,222/10,240 bytes, and no out-of-scope edits, secrets or absolute machine paths were
 introduced. Explicit owner authorization satisfies the merge-ownership condition; task 2.6 remains
 pending until PR creation and mergeability verification.
+
+## CI-unblocking runtime fix
+
+- **Reviewed commit**: `08b1db4d8c11d9a5ec02f95629bfb359cf708813`
+- **Diff**: `9d1beab79a61..08b1db4d8c11` (`runtime.ts`, `runtime.test.ts`, compiled
+  `lib/runtime.js`, setup-vendored copy)
+- **Reviewer**: fresh read-only `subagent_codex` session `runtime-fix-reviewer`
+- **Verdict**: PASS
+
+PR #84 CI failed twice on the existing runtime test `emits one selection-change notification per
+managed generation` (expected `[1,2]`, received `[1,1,2]`). The cause was confirmed locally with a
+Windows junction/POSIX symlink: `syncFromRecord()` adopted a record using the `realpath`-resolved
+executable while the first install kept the alias path, and `adopt()` treated that path-only
+difference as a selection change. The fix notifies only on a real selection change
+(undefined previous or differing generation/version/source); the test now exercises a real
+junction/symlink alias. It failed before the fix with `[1,1,2]` and passed after; the full affected
+suite passed 503 tests with tsc, biome, gen:check and validate-repo green. The reviewer confirmed
+minimality, preserved external/last-good/refresh semantics, generated/vendored identity, and no
+additional OpenSpec delta required because existing selection semantics are restored.
