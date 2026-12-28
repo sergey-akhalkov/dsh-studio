@@ -67,7 +67,7 @@ function buildSource(
         const rows =
           (result.kind === 'lead' && kind === 'lead') ||
           (result.kind === 'helper' && kind === 'helper')
-            ? (result.rows.filter((row) => row.role === kind) as readonly ActivityRow[])
+            ? (result.rows as readonly ActivityRow[])
             : []
         const next = rows.map((row): ActivityItem => {
           let onClick = (): void => undefined

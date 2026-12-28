@@ -15,6 +15,12 @@ export declare const REMOTE_AGENTS_RPC_METHODS: {
     readonly pairingJoinRequest: "remote-agents.pairing.joinRequest";
     readonly pairingJoinConfirm: "remote-agents.pairing.joinConfirm";
     readonly pairingJoinComplete: "remote-agents.pairing.joinComplete";
+    readonly remoteCatalog: "remote-agents.remote.catalog";
+    readonly remoteSessionOpen: "remote-agents.remote.sessionOpen";
+    readonly remoteSessionStream: "remote-agents.remote.sessionStream";
+    readonly remotePrompt: "remote-agents.remote.prompt";
+    readonly remoteStop: "remote-agents.remote.stop";
+    readonly remoteDecision: "remote-agents.remote.decision";
 };
 export interface HostNetworkTlsConfig {
     readonly caPath: string;

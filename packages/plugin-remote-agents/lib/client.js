@@ -334,7 +334,7 @@ window.__ModuleLoader__.load({
           inFlight = true;
           try {
             const result = await fetchRelations(sessionId);
-            const rows = result.kind === "lead" && kind === "lead" || result.kind === "helper" && kind === "helper" ? result.rows.filter((row) => row.role === kind) : [];
+            const rows = result.kind === "lead" && kind === "lead" || result.kind === "helper" && kind === "helper" ? result.rows : [];
             const next = rows.map((row) => {
               let onClick = () => void 0;
               onClick = () => {

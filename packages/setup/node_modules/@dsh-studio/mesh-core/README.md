@@ -12,5 +12,4 @@ The package is imported directly by `@dsh-studio/plugin-telegram` and
 service, and it has no Telegram dependency. The compiled `dsh-mesh-restore` entry point verifies and
 atomically restores a pre-compaction legacy Raft backup without a source checkout.
 
-See [`docs/remote-agents.md`](../../docs/remote-agents.md) for cluster and restore documentation and
-[`docs/telegram.md`](../../docs/telegram.md) for the Telegram migration behavior.
+See [`remote-agents.md`](../../remote-agents.md) for cluster and restore documentation.

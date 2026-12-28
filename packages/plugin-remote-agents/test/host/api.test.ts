@@ -47,6 +47,13 @@ function harness() {
       url: 'http://localhost:47823/?request=assert-1',
       expiresAt: 456,
     })),
+    failRequest: vi.fn((requestId: string, code: string, message?: string) => ({
+      requestId,
+      kind: 'registration',
+      state: 'failed',
+      expiresAt: 123,
+      error: { code, message: message ?? 'failed' },
+    })),
   }
   const readModel = {
     openSession: vi.fn(async (sessionId: string) => ({
@@ -367,5 +374,63 @@ describe('remote agents Host HTTP routes', () => {
     await expect(remote.json()).resolves.toMatchObject({
       error: { code: 'node-offline', nodeId: 'pc-b' },
     })
+  })
+
+  it('returns addressed unknown/refused outcomes on uncertain delivery instead of false success', async () => {
+    const h = harness()
+    h.requestPeer.mockRejectedValueOnce(Object.assign(new Error('timeout'), { code: 'timeout' }))
+    const prompt = await call(h.routes, ROUTES.prompt, {
+      method: 'POST',
+      body: JSON.stringify({ node: 'pc-b', sessionId: 's2', text: 'hi', requestId: 'r9' }),
+    })
+    expect(prompt.status).toBe(200)
+    await expect(prompt.json()).resolves.toMatchObject({
+      ok: true,
+      outcome: {
+        requestId: 'r9',
+        sessionId: 's2',
+        outcome: 'unknown',
+        code: 'delivery-unknown',
+      },
+    })
+
+    h.requestPeer.mockRejectedValueOnce(
+      Object.assign(new Error('pc-b offline'), { code: 'node-offline' }),
+    )
+    const stop = await call(h.routes, ROUTES.stop, {
+      method: 'POST',
+      body: JSON.stringify({ node: 'pc-b', sessionId: 's1', requestId: 'r10' }),
+    })
+    expect(stop.status).toBe(200)
+    await expect(stop.json()).resolves.toMatchObject({
+      outcome: { requestId: 'r10', outcome: 'refused', code: 'node-offline' },
+    })
+
+    h.requestPeer.mockRejectedValueOnce(Object.assign(new Error('lost'), { code: 'timeout' }))
+    const decision = await call(h.routes, ROUTES.decision, {
+      method: 'POST',
+      body: JSON.stringify({
+        node: 'pc-b',
+        interactionId: 'i9',
+        value: 'allowed-once',
+        proof: { version: 1 },
+        requestId: 'd9',
+      }),
+    })
+    expect(decision.status).toBe(200)
+    await expect(decision.json()).resolves.toMatchObject({
+      outcome: { requestId: 'd9', interactionId: 'i9', outcome: 'unknown' },
+    })
+
+    const failed = await call(h.routes, ROUTES.ownerFail, {
+      method: 'POST',
+      body: JSON.stringify({ requestId: 'verify-1', code: 'cancelled', message: 'cancelled' }),
+    })
+    expect(failed.status).toBe(200)
+    expect(h.owner.failRequest).toHaveBeenCalledWith(
+      'verify-1',
+      'cancelled',
+      'cancelled',
+    )
   })
 })

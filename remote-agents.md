@@ -12,16 +12,15 @@ decides placement and integration explicitly; the lead never edits worker files 
 
 ## Prerequisites and supported hosts
 
-- A DeepSeek Harness release that provides the four platform seams planned for this feature: a
-  sidebar section seat beside Workspaces, a sessionless target-aware remote New Session draft,
-  plugin-owned remote-session navigation, and one stable profile-level WebAuthn relying-party ID and
-  origin shared by Desktop, web development and installed hosts. Without these seams the main-shell
-  UI and owner-device flows stay inactive; no local proxy session or DOM patching is used.
+- DeepSeek Harness `0.4.0-rc.1` or newer. No DSH source change or rebuild is required: the plugin
+  shadows only the single `sidebar.workspaces` slot at lower priority, registers one keyed `main`
+  panel and registers two `sessionPanelActivities` sources through existing plugin APIs.
 - A paired LAN or VPN path between PCs. There is no internet relay, NAT traversal or hosted control
   plane.
-- For owner authority, an interactive owner UI host with a compatible platform authenticator or
-  hardware security key supporting user verification. Unsupported or headless hosts show the
-  unsupported state and cannot enroll owner authority.
+- For owner authority, an interactive owner UI host with a system browser and a compatible platform
+  authenticator or hardware security key supporting user verification. The plugin serves its own
+  loopback owner page (default `http://localhost:47823`, RP ID `localhost`); no DSH page origin is
+  used. Unsupported or headless hosts show the unsupported state and cannot enroll owner authority.
 - Telegram credentials are not required. Discovery and pairing are independent of Telegram, and a
   credential derived from a Telegram bot token never authenticates a remote-agents node.
 
@@ -29,13 +28,14 @@ decides placement and integration explicitly; the lead never edits worker files 
 
 The setup ships the row disabled by default:
 
-- **disabled** — no network listener, discovery, pairing, main-shell selector, Cluster block or
-  Remote agents section. The bundle is off.
+- **disabled** — no network listener, discovery, pairing, Workspaces override or session relation
+  sections. The bundle is off.
 - **enabled/unconfigured** — the bundle is enabled but cluster setup has not been started. The
-  Remote agents admin/setup page is reachable; no cluster listener, discovery or main-shell cluster
-  UI runs.
+  **Settings → Remote agents** administration page is reachable; no cluster listener, discovery,
+  Workspaces override or relation sections run.
 - **configured** — the PC has an identity and cluster setup is enabled. The cluster service starts
-  and the three main-shell components appear with loading, empty, offline and error states.
+  and the plugin may show its Workspaces override (behind the explicit experimental flag) and the
+  two Session panel activity sources.
 
 Enable the row in **Plugins → dsh-studio → Components → Remote agents**, or in a profile patch:
 
@@ -44,44 +44,40 @@ Enable the row in **Plugins → dsh-studio → Components → Remote agents**, o
   disabled: false
 ```
 
-Open the Remote agents settings page and enable cluster setup to create the PC identity and start
-the configured service. Disabling cluster setup stops the service and removes the three main-shell
-components.
+Open **Settings → Remote agents** and configure the PC (with a first owner device) to create the PC
+identity and start the configured service. Disabling cluster setup stops the service, releases the
+Workspaces override and removes the relation sections. Enable **Workspaces integration
+(experimental)** in the same settings page only after local Workspaces parity is acceptable; turning
+it off returns the native Workspaces region immediately.
 
 ### Host configuration
 
 The rendered `dsh-studio-remote-agents` row accepts these optional fields in a profile patch; all
 defaults are inert or conservative:
 
-| Field                                      | Default                   | Meaning                                                                                                                                                                                                            |
-| ------------------------------------------ | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `stateDir`                                 | `$DSH_HOME/remote-agents` | Owner-protected identity, roster and Raft/board state directory                                                                                                                                                    |
-| `rpId`, `origin`                           | none                      | Stable profile WebAuthn relying-party ID and origin; the Host stays inert until both are configured                                                                                                                |
-| `hasOwnerUi`                               | `true`                    | Whether this PC has a local owner UI; headless, unattended or helper-only PCs set `false`                                                                                                                          |
-| `role`                                     | `voter`                   | Initial cluster role: `voter`, `worker` or `both`; the saved setup wins after configuration                                                                                                                        |
-| `nodeId`, `label`, `clusterId`             | derived                   | Initial identity overrides; identity and cluster id are persisted after setup                                                                                                                                      |
-| `allowedWorkspaceRoots`, `workspaces`      | empty                     | Worker workspace allowlist and configured workspace ids/paths                                                                                                                                                      |
-| `maxConcurrentRuns`                        | `4`                       | Worker local concurrency limit                                                                                                                                                                                     |
-| `defaultTimeBudgetMs`, `defaultCostBudget` | `900000`, `1000000`       | Worker-enforced per-task budgets                                                                                                                                                                                   |
-| `maxTimeBudgetMs`, `maxCostBudget`         | none                      | Optional worker budget ceilings                                                                                                                                                                                    |
-| `resourceSlots`, `labels`                  | none, empty               | Advertised exclusive resource slots and placement labels                                                                                                                                                           |
-| `network`                                  | loopback-only listener    | Authenticated peer listener and discovery: `host`, `port`, exactly one of `tls` (CA/cert/key paths) or `psk` (key path), explicit `peers` (`id`, `host`, `port`), optional `discovery` (`port`, targets, interval) |
-| `voters`, `workers`                        | node itself               | Initial static voter and worker roster for multi-PC bootstrap; membership changes then replicate through Raft                                                                                                      |
-| `ownerTrustStalenessMs`                    | `30000`                   | Maximum age of the quorum confirmation a worker accepts for a relayed owner decision                                                                                                                               |
-| `peerCheckIntervalMs`                      | `1000`                    | How often a follower confirms continued trust with the leader; a terminal revocation stops its worker                                                                                                              |
-| `budgetSweepIntervalMs`                    | `1000`                    | Worker-side timer that enforces time and cost budgets without the lead                                                                                                                                             |
-| `costPerToken`                             | `1`                       | Multiplier converting recorded DSH assistant usage tokens into worker cost-budget units                                                                                                                            |
-
-Until the profile-level owner-authority origin seam is available in a released DSH version, supply
-`rpId` and `origin` explicitly in the profile patch; a mismatch with the installed origin still
-fails closed. Owner-device proof verification is also fail-closed unless the Host has a compatible
-enrolled-device verifier, so owner-authorized bindings and administration remain unavailable until
-the authenticator acceptance work lands. Local status, pairing and the cluster service still start
-with a configured origin.
+| Field                                      | Default                               | Meaning                                                                                                                                                                                                            |
+| ------------------------------------------ | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `stateDir`                                 | `$DSH_HOME/remote-agents`             | Owner-protected identity, roster and Raft/board state directory                                                                                                                                                    |
+| `rpId`, `origin`                           | `localhost`, `http://localhost:47823` | Fixed loopback WebAuthn RP ID and origin served by the plugin; configurable only before enrollment; changing it after enrollment requires fresh enrollment                                                         |
+| `hasOwnerUi`                               | `true`                                | Whether this PC has a local owner UI; headless, unattended or helper-only PCs set `false`                                                                                                                          |
+| `profileId`, `instanceId`                  | `default`                             | Composite remote-session identity fields for this DSH profile/instance; displayed with node, workspace and session ids                                                                                             |
+| `role`                                     | `voter`                               | Initial cluster role: `voter`, `worker` or `both`; the saved setup wins after configuration                                                                                                                        |
+| `nodeId`, `label`, `clusterId`             | derived                               | Initial identity overrides; identity and cluster id are persisted after setup                                                                                                                                      |
+| `allowedWorkspaceRoots`, `workspaces`      | empty                                 | Workspace allowlist for worker tasks and the remotely reachable read model; configured workspace ids and paths                                                                                                     |
+| `maxConcurrentRuns`                        | `4`                                   | Worker local concurrency limit                                                                                                                                                                                     |
+| `defaultTimeBudgetMs`, `defaultCostBudget` | `900000`, `1000000`                   | Worker-enforced per-task budgets                                                                                                                                                                                   |
+| `maxTimeBudgetMs`, `maxCostBudget`         | none                                  | Optional worker budget ceilings                                                                                                                                                                                    |
+| `resourceSlots`, `labels`                  | none, empty                           | Advertised exclusive resource slots and placement labels                                                                                                                                                           |
+| `network`                                  | loopback-only listener                | Authenticated peer listener and discovery: `host`, `port`, exactly one of `tls` (CA/cert/key paths) or `psk` (key path), explicit `peers` (`id`, `host`, `port`), optional `discovery` (`port`, targets, interval) |
+| `voters`, `workers`                        | node itself                           | Initial static voter and worker roster for multi-PC bootstrap; membership changes then replicate through Raft                                                                                                      |
+| `ownerTrustStalenessMs`                    | `30000`                               | Maximum age of the quorum confirmation a worker accepts for a relayed owner decision                                                                                                                               |
+| `peerCheckIntervalMs`                      | `1000`                                | How often a follower confirms continued trust with the leader; a terminal revocation stops its worker                                                                                                              |
+| `budgetSweepIntervalMs`                    | `1000`                                | Worker-side timer that enforces time and cost budgets without the lead                                                                                                                                             |
+| `costPerToken`                             | `1`                                   | Multiplier converting recorded DSH assistant usage tokens into worker cost-budget units                                                                                                                            |
 
 With `network` omitted, the Host binds a loopback-only listener with an ephemeral in-memory PSK and
 no peers, so a single PC starts the cluster without exposing a LAN port. For a multi-PC cluster,
-give every PC the same `rpId`/`origin`/`clusterId`, a fixed listener port, the same TLS or PSK
+give every PC the same `clusterId`, a fixed listener port, the same TLS or PSK
 transport material, explicit `peers`, and the initial `voters`/`workers` roster. The Host tests
 cover real loopback listener start/stop, discovery, two-node election and replication, network
 pairing and confirmation, remote lead `open`/`stream`/`prompt`, remote worker dispatch and
@@ -107,10 +103,12 @@ the voter set or quorum. A revoked node is removed from trust, receives no furth
 work, and gets only a terminal rejection on its next contact. Rejoining requires fresh
 human-confirmed pairing.
 
-The admin surface shows this PC's node id and fingerprint, discovered candidates, pending
-confirmations, trusted nodes and their roles, trusted owner devices, cluster enable/disable,
-revocation with confirmation, and expired, failed and unreachable states. It refuses
-non-owner peers, model sessions and helpers.
+The administration surface lives in **Settings → Remote agents** and shows this PC's node id and
+fingerprint, loopback owner service status and fixed origin, discovered candidates, pending
+confirmations, trusted nodes and their roles, trusted owner devices, cluster setup enable/disable,
+revocation with confirmation, and expired, failed, unreachable, busy-port, missing-browser and
+authenticator-unavailable/unsupported/cancelled/timed-out states. It refuses non-owner peers, model
+sessions and helpers.
 
 ## Owner-device authority
 
@@ -124,9 +122,13 @@ model-accessible filesystem. The Host stores and replicates only the owner publi
 metadata. There is no owner private key or silently callable signer in the DSH home or Host, and a
 lead model, helper or relay node cannot produce a valid proof.
 
-Enrollment is bound to the profile's stable WebAuthn relying-party ID and origin. An assertion or
-registration from another origin or host spelling is refused rather than registering a second
-credential.
+Enrollment is bound to the PC's fixed plugin loopback origin (default `http://localhost:47823`, RP ID
+`localhost`). The Host verifies the WebAuthn challenge, origin, RP ID hash, user-presence and
+user-verification flags, COSE public key and signature itself. An assertion or registration from
+another origin or host spelling is refused rather than registering a second credential; changing the
+origin after enrollment requires fresh enrollment. The owner page shows the target action and PC
+before verification. Browser cancellation, unsupported authenticators, a missing browser, a busy
+port or a timeout produce an explicit failed/unavailable state with no trust or action change.
 
 ### Bootstrap and later changes
 
@@ -182,35 +184,56 @@ At most one lead session is bound to the active leader lease per term and epoch.
 session may mutate the board or dispatch work; other local sessions and all helper sessions are
 refused. Leadership does not start a model conversation.
 
-Any paired PC with an owner UI can see the current leader, open its lead session, and send to it.
-With an enrolled owner device, an owner can create or bind a lead session on the current leader.
-Replacing an existing binding requires explicit confirmation naming the current leader and session.
-The signed binding command is replicated and verified by voters; an old term's binding stops
-authorizing orchestration.
+Any paired PC can see each paired PC's real workspaces and sessions in Workspaces, open the current
+leader's session in the plugin-owned remote view, and send to it. With an enrolled owner device, an
+owner can bind an existing session on the current leader as the lead session. Remote session
+creation is not offered. Replacing an existing binding requires explicit confirmation naming the
+current leader and session. The signed binding command is replicated and verified by voters; an old
+term's binding stops authorizing orchestration.
 
 After a leader change, the new lead session is seeded from the replicated board with a board summary
 and unresolved attention items, not the previous lead's transcript. A viewer on a former leader
 keeps its typed draft while disconnected and follows the new leader after reconnect.
 
-## Main-shell UI components
+## Workspaces-first UI
 
-1. **Target-PC selector** after Creator mode in the New Session row. It lists the local and paired
-   PCs with availability, leader role and free capacity. Selecting another PC uses target-aware
-   workspace, branch and worktree controls and routes creation and the first prompt to a new
-   ordinary session there. Offline PCs are unavailable, and the new session never gains lead
-   authority. Errors preserve the draft.
-2. **Cluster block** beside Workspaces in the left sidebar. It shows the leader PC with its pinned
-   lead session, other PCs with active and recent sessions and status, and lets the owner collapse
-   groups, open sessions or preselect a PC for New Session. Local Workspaces remain usable.
-3. **Remote agents** section in the lead session's Session panel on the leader PC and in the
-   plugin-owned remote lead-session view. It lists helpers with PC, task, status, time and pending
-   attention. A row opens the helper's full durable remote session like a subagent drill-in: live
-   history, composer, inline approvals, and breadcrumbs back to the lead. The same helper opens from
-   Cluster as the same session, not a copy.
+- **Workspaces override.** The plugin shadows only `sidebar.workspaces` at lower priority than
+  native `ui-workspace` while configured and while **Workspaces integration (experimental)** is
+  enabled. Native `ui-workspace` stays loaded; disabling the integration, unloading the plugin or a
+  render failure releases the registration and the native Workspaces region returns. Network
+  offline never unloads the tree. Local workspace opening, New Session, search, pin/unpin,
+  archive/unarchive, workspace edit/delete and add-folder remain available through the native
+  Workspaces services; full drag-and-drop and complete native menu parity are still being verified,
+  which is why the override stays off by default.
+- **Remote PC tree.** Each paired PC is a top-level presentation group with green online or gray
+  offline reachability and last contact. Under it are its real remote workspaces as folder rows and
+  their active and completed real sessions, not only remote-agents board tasks. Offline PCs remain
+  visible with their last known tree and a read-only snapshot of loaded history. Local workspaces
+  remain in the same region under `Local`; a remote PC root has no create-session action.
+- **Remote session view.** A remote session opens the real session on its PC in one plugin-owned
+  keyed `main` panel that mirrors Conversation: history, composer, pending approval/question cards,
+  Environment, Subagents and the relation section. It reads through the owning Host over the
+  authenticated mesh; it never creates a local proxy session and remote ids never enter the local
+  session store. Drafts, cursors and scroll positions are kept per composite address; reconnect
+  requires an explicit retry and never auto-sends. Offline history is read-only and stale running
+  state is not shown as current.
+- **Session panel relation sections.** After `Subagents`, a lead session shows **Remote subordinary
+  agents** (default order 210) and a helper session shows **Lead agent** (default order 211). Rows
+  carry PC, task or session, status, time and attention; activating one opens the related real
+  session. Native local lead/helper sessions get the sections through two `sessionPanelActivities`
+  sources; the remote view renders the same kinds of data from the owning Host. Empty sections hide,
+  ordinary sessions show neither, and the user can reorder sections. A remote helper is never
+  inserted into the local Subagents catalog.
+- **Approvals and owner verification.** A shown approval card is bound to the owning PC, session and
+  original waiting request; the first valid answer wins and the waiting Host must confirm the
+  decision before the UI reports success. Denial rejects only that request and does not stop the
+  helper session. A local owner-UI decision on the worker keeps local OS/user authority. A remote
+  decision opens the current PC's loopback owner page in the system browser as an additional
+  verification step while the Workspaces/session layout stays unchanged; unavailable verification
+  fails closed.
 
-Remote lead and helper views are plugin-owned remote-session views, not local DSH sessions and not
-entries in the local Subagents catalog. They show loading, missing-target, offline and no-quorum
-states and preserve typed drafts across reconnects.
+Remote session creation, attachments, fork/archive, search across all PCs, drag-and-drop and
+auxiliary remote side panels are follow-up scope.
 
 ## Orchestration, placement and worker limits
 
@@ -283,6 +306,10 @@ atomically.
 - Explicit placement only; no hidden automatic load-based placement and no automatic workspace
   creation.
 - Remote helpers are not local subagents and never enter the local Subagents catalog.
+- Remote session creation, attachments, fork/archive, cross-PC search, drag-and-drop and auxiliary
+  remote panels are not part of this change.
+- Remote approvals add a loopback owner-page step in the system browser; real Windows Hello and
+  hardware-key acceptance remains an explicit test gate.
 - `@dsh-studio/mesh-core` is a direct-import library, not a DSH bundle row, profile bundle selection
   or Cordis service.
 - Losing all trusted owner devices requires local trust reset and re-bootstrap on every voter.

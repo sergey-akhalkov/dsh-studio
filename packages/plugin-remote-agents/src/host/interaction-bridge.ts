@@ -106,6 +106,7 @@ interface BridgeRecord {
   reject(error: Error): void
   readonly signal?: AbortSignal
   onAbort?: () => void
+  timer?: ReturnType<typeof setTimeout>
 }
 
 function isNonEmptyString(value: unknown): value is string {
@@ -517,6 +518,15 @@ export class PendingInteractionBridge {
       record.onAbort = onAbort
       signal.addEventListener('abort', onAbort, { once: true })
     }
+    if (view.expiresAt !== undefined) {
+      const delay = Math.max(0, view.expiresAt - this.now())
+      const timer = setTimeout(() => {
+        const current = this.records.get(view.id)
+        if (current?.view.status === 'pending') this.close(view.id, 'timed-out')
+      }, delay)
+      timer.unref?.()
+      record.timer = timer
+    }
     this.records.set(view.id, record)
     this.emit('opened', view)
     if (this.records.size > 256) {
@@ -528,6 +538,10 @@ export class PendingInteractionBridge {
   private detachAbort(record: BridgeRecord): void {
     if (record.signal !== undefined && record.onAbort !== undefined) {
       record.signal.removeEventListener('abort', record.onAbort)
+    }
+    if (record.timer !== undefined) {
+      clearTimeout(record.timer)
+      record.timer = undefined
     }
   }
 

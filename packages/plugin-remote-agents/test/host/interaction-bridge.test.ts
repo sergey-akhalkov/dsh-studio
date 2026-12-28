@@ -182,6 +182,34 @@ describe('pending interaction bridge', () => {
     })
   })
 
+  it('closes a timed question at its deadline without an external abort', async () => {
+    const bridge = new PendingInteractionBridge()
+    bridge.watch('session-1')
+    const settled = bridge
+      .handleQuestion(
+        {
+          agent: { id: 'session-1' },
+          questions: [{ id: 'q1', question: 'Continue?', options: [{ label: 'yes' }] }],
+          timeout: { id: 'deadline-2', remainingMs: 15 },
+        },
+        async () => ({ answers: [] }),
+      )
+      .then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error }),
+      )
+    const interaction = firstPending(bridge, 'session-1')
+    expect(interaction.expiresAt).toBeTypeOf('number')
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(bridge.get(interaction.id)).toMatchObject({
+      status: 'closed',
+      closedReason: 'timed-out',
+    })
+    const result = await settled
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(String(result.error)).toMatch(/timed out/)
+  })
+
   it('keeps an idempotent receipt for a retried decision request id', async () => {
     const bridge = new PendingInteractionBridge()
     bridge.watch('session-1')
