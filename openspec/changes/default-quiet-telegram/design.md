@@ -156,5 +156,8 @@ new replicated command sent by title refresh, pin updates, and verbosity changes
 Hub voter before any new node becomes leader or emits a patch — update followers first and the old
 leader last, or stop all nodes for a stop-the-world upgrade. Until then an old leader retains its
 pre-change streaming and command routing and may overwrite fields with a stale `topic.bind`; do not
-use `/verbose` or `/quiet` in a mixed cluster. Rolling back the change leaves the extra `verbose`
-field harmless and restores streaming default when the previous code is deployed.
+use `/verbose` or `/quiet` in a mixed cluster. Rolling back to pre-change code is unsafe after any
+`topic.patch` has entered the Raft log: the old state machine has no handler for it and yields no
+state, invalidating the replica. A safe rollback requires a stop-the-world restore of pre-change
+state/log or a compatibility handler; the extra `verbose` field is harmless only before any
+`topic.patch` is committed and the previous code simply restores streaming default then.
