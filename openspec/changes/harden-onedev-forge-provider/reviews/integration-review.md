@@ -17,27 +17,27 @@
 
 | Requirement / scenario | Evidence |
 | --- | --- |
-| Provider maps snapshots and briefs; briefs skip statistics | `forge.ts:862-1008`, `:1047-1071`; tests `forge.test.ts:157-226` |
+| Provider maps snapshots and briefs; briefs skip statistics | `forge.ts:862-1027`, `:1047-1071`; tests `forge.test.ts:157-245` |
 | Statistics counted from hunks, cached per head and target; only success/over-cap persist | `forge.ts:1074-1138`; `countPatchLines` and target helpers at end of file; tests `forge.test.ts:247-393` |
-| Status snapshot carries state, branches, reviewers, conflicts, checks, lines, merge method/readiness | `forge.ts:862-1008`; test `forge.test.ts:157-226` |
-| Brief poll returns brief fields without patch request | `forge.ts:1047-1071`; test `forge.test.ts:226-246` |
+| Status snapshot carries state, branches, reviewers, conflicts, checks, lines, merge method/readiness | `forge.ts:862-1027`; test `forge.test.ts:157-224` |
+| Brief poll returns brief fields without patch request | `forge.ts:1047-1071`; test `forge.test.ts:226-245` |
 | Patch fallback uses patch-info and authenticated patch download with token | `forge.ts:784-840`; test `forge.test.ts:368-393` asserts `download?.token === 'secret-token'` |
-| Oversized diff returns zero lines and later polls reuse over-cap result | `forge.ts:1105-1127`; test `forge.test.ts:247-263` (two polls, one patch request) |
-| Transient patch failure is not cached and later poll reports counted lines | `forge.ts:1105-1127`; test `forge.test.ts:264-289` |
-| Target branch, base commit, or target head change invalidates statistics | `forge.ts:1317-1324`, `:1074-1138`; test `forge.test.ts:290-324` covers each component |
-| Pending target change does not join or overwrite statistics | `forge.ts:1083-1138` generation guard and tuple-keyed in-flight reads; test `forge.test.ts:325-367` |
+| Oversized diff returns zero lines and later polls reuse over-cap result | `forge.ts:1105-1127`; test `forge.test.ts:247-262` (two polls, one patch request) |
+| Transient patch failure is not cached and later poll reports counted lines | `forge.ts:1105-1127`; test `forge.test.ts:264-288` |
+| Target branch, base commit, or target head change invalidates statistics | `forge.ts:1317-1324`, `:1074-1138`; test `forge.test.ts:290-323` covers each component |
+| Pending target change does not join or overwrite statistics | `forge.ts:1083-1138` generation guard and tuple-keyed in-flight reads; test `forge.test.ts:325-366` |
 
 ### Added Requirement: OneDev head-branch lookup pagination
 
 | Requirement / scenario | Evidence |
 | --- | --- |
 | Offsets 0..900, count 100, dedupe, stop on short/repeated/no-new/ten pages, 1,000 safety cap | `forge.ts:42-43`, `:617-675` |
-| Multiple pages and short final page | Test `forge.test.ts:429-448` |
-| Repeated raw page without duplicates | Test `forge.test.ts:449-463` |
-| Filtered-only full page continues to later match | Test `forge.test.ts:464-482` |
-| Malformed later page fails whole lookup without partial refs | `forge.ts:641-642`; test `forge.test.ts:483-499` |
+| Multiple pages and short final page | Test `forge.test.ts:429-447` |
+| Repeated raw page without duplicates | Test `forge.test.ts:449-462` |
+| Filtered-only full page continues to later match | Test `forge.test.ts:464-481` |
+| Malformed later page fails whole lookup without partial refs | `forge.ts:641-642`; test `forge.test.ts:483-498` |
 | Ten full pages stop without an eleventh request | `forge.ts:635-668`; test `forge.test.ts:500-512` |
-| Source branch, same source/target project, open state, default-branch and fork exclusions remain on every page | `forge.ts:627-660`; tests `forge.test.ts:395-428` and `:464-482` |
+| Source branch, same source/target project, open state, default-branch and fork exclusions remain on every page | `forge.ts:627-660`; tests `forge.test.ts:395-427` and `:464-481` (sourceProject/non-open verified by code inspection) |
 
 ### Design decisions and boundaries
 
@@ -77,61 +77,66 @@ and the config was restored to `origin/main` (local backup retained at
 
 ## Independent Integration Review
 
-**Superseded:** the PASS on `0adc9e9bd` below was invalidated by the second base update to
-`5ddf4a4f2` (`rc65`); a fresh independent read-only review of the `rc65`-merged tree is pending.
-
-- **Reviewer / session:** `integration-reviewer-merged`, fresh independent read-only subagent of
-  lead session `session-d716ebcc-7784-477d-bd50-24b746455399` (tree `tree-ee0ef0a8dfc21ab7`)
-- **Reviewed commit:** `0adc9e9bd` (merged base `5d5a8e2ac`; merge parents `6344e5072` and
-  `f30dc83e3` = `v11.0.0-rc64`; change base `b2727230c`)
+- **Reviewer / session:** `integration-reviewer-rc65`, fresh independent read-only subagent of lead
+  session `session-d716ebcc-7784-477d-bd50-24b746455399` (tree `tree-ee0ef0a8dfc21ab7`)
+- **Reviewed commit:** `a245d1fe4` (merged base `5ddf4a4f2`; merge parents `e16b37bae` and
+  `4ccf41a8b` = `v11.0.0-rc65`; change base `b2727230c`)
 - **Verdict:** **PASS**
 - **Blocking findings:** None.
-- **Earlier pass:** integration review on `212ffc3af` also returned PASS, but was invalidated by
-  the base merge to `5d5a8e2ac` and superseded by this review.
+- **Earlier passes:** PASS on `212ffc3af` and `0adc9e9bd` were invalidated by later base merges
+  and are superseded by this review.
 
 ### Scenario matrix
 
 Every scenario of the modified requirement `OneDev pull-request status and checks` and the added
-requirement `OneDev head-branch lookup pagination` returned **met**:
+requirement `OneDev head-branch lookup pagination` returned **met**. The reviewer's per-scenario
+matrix:
 
-- **Status/checks requirements and scenarios:** `forge.ts:862-1138`, `:1287-1324`; tests
-  `forge.test.ts:157-393`. Status snapshot, brief poll, authenticated patch fallback, over-cap
-  reuse, transient retry, each target identity component, and the pending target-change generation
-  guard were each verified with concrete assertions.
-- **Pagination requirement and scenarios:** `forge.ts:42-43`, `:617-675`; tests
-  `forge.test.ts:395-512`. Multiple pages, short final page, repeated raw page, filtered-only
-  continuation, malformed later page, ten-page/1,000-ref cap, and per-page filters were each
-  verified. Non-blocking note: `sourceProject` and non-open exclusions are verified by code
-  inspection without a dedicated test assertion.
+| Scenario | Status | Evidence |
+| --- | --- | --- |
+| Status snapshot | met | `forge.ts:862-1027`; `forge.test.ts:157-224` |
+| Brief poll | met | `forge.ts:1047-1071`; `forge.test.ts:226-245` |
+| Patch fallback | met | `forge.ts:784-837`; `forge.test.ts:368-393` (token at `:392`) |
+| Oversized diff | met | `forge.ts:41,1105-1127`; `forge.test.ts:247-262` |
+| Transient patch failure retried | met | `forge.ts:1117-1126`; `forge.test.ts:264-288` |
+| Target identity changes | met | `forge.ts:1074-1090,1129-1138,1317-1324`; `forge.test.ts:290-323` |
+| Pending target change | met | `forge.ts:1081-1138`; `forge.test.ts:325-366` |
+| Multiple pages / short final page | met | `forge.ts:42-43,617-675`; `forge.test.ts:429-447` |
+| Repeated page | met | `forge.ts:643-651,668`; `forge.test.ts:449-462` |
+| Filtered-only page continues | met | `forge.ts:650-668`; `forge.test.ts:464-481` |
+| Malformed later page | met | `forge.ts:641-642,671-674`; `forge.test.ts:483-498` |
+| Safety cap | met | `forge.ts:42-43,635-668`; `forge.test.ts:500-512` |
+| Matching filters remain | met | `forge.ts:630,656-660,664`; `forge.test.ts:395-427`, `:464-481`; `sourceProject` and non-open filters verified by code inspection (non-blocking coverage note) |
 
 ### Merge and integrity verification
 
-- `git merge-tree` showed conflicts only in the two OneDev manifests; resolution kept version
-  `11.0.0-rc64` and the branch description.
-- Every file changed only by the branch matches the branch, and every file changed only by
-  `origin/main` matches main. The overlap (`docs/plugins.md`, the two OneDev manifests,
-  `pnpm-lock.yaml`) was resolved correctly: `docs/plugins.md` adds only the branch's OneDev
-  additions over main (+27/−1), and the lockfile adds only the forge devDependencies (+64/−0).
-- `forge.ts` and `forge.test.ts` are unchanged since lane commit `a33efda27`.
+- The `rc65` merge changed 32 branch-only and 93 main-only files, all matching their respective
+  parent; overlap was only `docs/plugins.md` and the two OneDev manifests. Both conflicts were
+  resolved to `11.0.0-rc65` with the branch description and forge devDependencies preserved.
+  `docs/plugins.md` keeps main's `07cf27d12` edits; the branch addition is only the OneDev block
+  (+27/−1).
+- `forge.ts`, `forge.test.ts`, and `lib/forge.js` are byte-identical to `380ba7c11` / lane commit
+  `a33efda27`; `HEAD` has no Explore block in `openspec/config.yaml`.
 
 ### Verification performed by reviewer
 
 - `pnpm exec vitest run packages/plugin-onedev-cli/test/forge.test.ts --retry=0` — 22/22 passed.
 - Full OneDev plugin suite — 17 files, 164 tests passed.
+- Full `pnpm exec vitest run --retry=0` — 224 files, 3,211 passed, 3 skipped.
 - `openspec validate harden-onedev-forge-provider --strict` — valid.
-- `pnpm gen:check` — 805 generated files match for 25 plugins.
+- `pnpm gen:check` — 801 generated files match for 25 plugins.
 - `pnpm validate:composition` — passed for DSH `0.4.0-rc.1`.
-- `pnpm typecheck`, `pnpm lint`, and `biome check` on the three touched files — exit 0 (existing
-  lint warnings only).
+- `pnpm validate:repo` — 1,813 files, 25 plugin packages, no problems.
+- `pnpm exec tsc -p tsconfig.check.json --incremental false` — exit 0; `pnpm exec biome check .` —
+  no errors (126 existing warnings, 31 infos).
 - In-memory TypeScript emit matches all 44 committed host files under `lib/`; the setup-vendored
   copy's 45 files match the canonical `lib/`. Both `forge.js` copies hash
   `09A8D037E4134CE26F1157114F36AFC54248ACAFA12E00A56504906EF7994FE2`.
 - Scoped `git diff --exit-code -- packages/plugin-onedev-cli/lib packages/setup/node_modules/@dsh-studio/plugin-onedev-cli`
   — exit 0.
-- Recorded clean-tree `pnpm verify:changed` log shows 226 files, 3,249 tests passed, 3 skipped:
-  the reviewer independently reproduced 225 files/3,238 passed/3 skipped without the policy test
-  file, which only failed against the post-commit working-tree `openspec/config.yaml` drift
-  described below; `validate:repo` passed on the clean commit (`1,825` files, no problems).
+- The reviewer did not rerun `pnpm build`/`pnpm verify:changed` (pre-hooks would touch tracked
+  files); the gate values were confirmed through in-memory emit, copy comparison, and the
+  read-only checks above.
 
 ### Review and gate validity
 
@@ -149,12 +154,13 @@ requirement `OneDev head-branch lookup pagination` returned **met**:
 - Security/compatibility: no new dependencies, endpoints, or config keys; bearer token handling is
   unchanged; pagination is bounded to 10 requests of 100 rows; cache stores only successful or
   over-cap counts under the ref/head/target tuple with a generation guard.
-- Non-blocking note: design's historical `rc61`/`rc63` delivery context predates the merged
-  `rc64` base; the combined PR's forge devDependencies come from the branch's original provider
-  commit, not the hardening diff.
-- Working-tree drift: the live OpenSpec plugin rewrote `openspec/config.yaml` after the commit,
-  adding the plugin-owned Explore block. The committed blob and recorded gate are clean; the file
-  must be restored to `HEAD` before rerunning any local validator and must never be committed.
+- Non-blocking notes: design's historical `rc63` delivery context predates the `rc65` base; the
+  combined PR's forge devDependencies come from the branch's original provider commit, not the
+  hardening diff. The reviewer observed one unreproducible ordering failure in baseline
+  `change-detail.test.ts:2444`; isolated repeats and a full rerun passed (224/3,211/3). Also the
+  live old OpenSpec plugin may rewrite an uncommitted Explore block into `openspec/config.yaml`;
+  the committed blob and recorded gate are clean and the file must be restored before local
+  validation and never committed.
 
 New code, merges, conflicts, or base updates invalidate this PASS and require rerunning the full
 gate and integration review.
