@@ -112,6 +112,30 @@ describe('mesh Hub Telegram routing', () => {
     })
   })
 
+  it('classifies /verbose and /quiet only in a session topic and never as prompts', () => {
+    expect(classifyHubMessage(message('/verbose', 55), context(withTopic))).toEqual({
+      kind: 'verbosity',
+      nodeId: 'desk',
+      sessionId: 's-1',
+      threadId: 55,
+      verbose: true,
+    })
+    expect(classifyHubMessage(message('/quiet@dsh_mesh_bot', 55), context(withTopic))).toEqual({
+      kind: 'verbosity',
+      nodeId: 'desk',
+      sessionId: 's-1',
+      threadId: 55,
+      verbose: false,
+    })
+    expect(classifyHubMessage(message('/verbose'), context(withTopic))).toEqual({ kind: 'ignore' })
+    expect(classifyHubMessage(message('/quiet', 56), context(withTopic))).toEqual({
+      kind: 'ignore',
+    })
+    expect(classifyHubMessage(message('/verbose@other_bot', 55), context(withTopic))).toEqual({
+      kind: 'ignore',
+    })
+  })
+
   it('recognizes a quoted card only when it comes from this bot in the same chat and thread', () => {
     const quoted: TelegramMessage = {
       message_id: 10,

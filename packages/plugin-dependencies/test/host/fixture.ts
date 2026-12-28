@@ -17,7 +17,7 @@ export function row(
           : 'bundled',
     pinned: null,
     source: { kind: 'npm', package: overrides.id },
-    owner: { document: `docs/${overrides.id}.md` },
+    owner: { document: `src/${overrides.id}.md` },
     update: { class: 'edit', command: `Edit ${overrides.id} to {target}`, followUp: [] },
     risk: 'fixture risk',
     ...overrides,
@@ -28,7 +28,6 @@ export function row(
 export function inventory(rows: readonly InventoryRow[]): Inventory {
   return {
     version: 1,
-    prerequisiteCoverage: [],
     exclusions: { build: [], host: [] },
     rows,
   }

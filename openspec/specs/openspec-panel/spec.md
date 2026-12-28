@@ -192,54 +192,55 @@ keyboard behaviour.
 
 ### Requirement: Read-only with one composer handoff
 
-The panel SHALL read only, with one exception: the `Archive` action on a completed change is an authorized write after the Host verifies the user-clicked authorization, completion, the change's artifacts, and current whole-spec PASS. The click SHALL be the final authorization, and the agent's archive command MUST retain its archive gate.
-
-Workflow actions SHALL place literal command drafts in the composer without submitting: `/openspec-explore ` for Explore, `/openspec-propose ` for Propose, and `/openspec-apply-change <name>` for Apply on a change that is not complete. Browsing, status observation, and draft insertion MUST NOT trigger context writes, synchronization, validation, task ticking, file edits, project initialization, skill installation, or non-authorized CLI writes. The panel MUST NOT archive a change that is not complete.
+The panel SHALL read only, with one exception: the `Archive` action on a completed change is an
+authorized write that archives that change after the Host verifies the user-clicked authorization
+and that the change's tasks are complete. The click is the final authorization. Every other
+outward action SHALL place a command draft in the composer without submitting:
+`/openspec-apply-change <name>` for a change that is not complete, `/openspec-explore ` for
+exploration, and `/openspec-propose ` for a new proposal. The panel MUST NOT sync, validate, tick
+a task, edit any file, or archive a change that is not complete.
 
 #### Scenario: Apply fills the draft
 
-- **WHEN** the user activates Apply on an incomplete change named `add-auth`
-- **THEN** the composer draft becomes `/openspec-apply-change add-auth`
-- **AND** no message is sent and no file is changed
+- **WHEN** the user activates the apply action on a change that is not complete, named `add-auth`
+- **THEN** the composer draft becomes `/openspec-apply-change add-auth` and no message is sent
 
 #### Scenario: Explore fills the draft
 
 - **WHEN** the user activates Explore
-- **THEN** the composer draft becomes `/openspec-explore `, including its trailing space
-- **AND** no message is sent and no context synchronization is triggered
+- **THEN** the composer draft becomes `/openspec-explore ` and no message is sent
 
 #### Scenario: Propose fills the draft
 
 - **WHEN** the user activates Propose, including from the empty change list
-- **THEN** the composer draft becomes `/openspec-propose `, including its trailing space
-- **AND** no message is sent and no project setup is performed
+- **THEN** the composer draft becomes `/openspec-propose ` and no message is sent
 
 #### Scenario: Empty state offers the next step
 
-- **WHEN** a successful workspace read reports no changes
-- **THEN** the empty state offers Explore and Propose
-- **AND** both actions fill their literal drafts without submitting
+- **WHEN** the workspace reports no changes
+- **THEN** the empty state offers the Explore and Propose actions, both of which fill their composer draft without submitting
 
 #### Scenario: Browsing has no write side effects
 
 - **WHEN** the user browses changes, archives, capabilities, artifacts, and history or closes the panel
 - **THEN** no workspace file changes and no CLI command that writes project data is run
-- **AND** observing context status does not invoke context validation or synchronization
+- **AND** no Explore context state is written or synchronized into the workspace
 
 #### Scenario: Nothing else mutates
 
 - **WHEN** the user browses changes, archived changes, capabilities, and history, and closes the panel
-- **THEN** no workspace file changes and no OpenSpec command that writes project data is run
+- **THEN** no workspace file changes and no OpenSpec command that writes is run
 
 #### Scenario: Authorized completed-change Archive
 
-- **WHEN** the user clicks Archive for a completed change and the Host confirms authorization, current artifacts, whole-spec PASS, and the retained safety conditions
+- **WHEN** the user clicks Archive for a completed change and the Host confirms authorization,
+  current artifacts, and the retained safety conditions
 - **THEN** the guarded archive operation may execute once
 - **AND** the panel invalidates affected workspace data after success
 
 #### Scenario: Archive is ineligible
 
-- **WHEN** a change is incomplete or its required authorization, artifacts, current whole-spec PASS, or safety conditions are missing
+- **WHEN** a change is incomplete or its required authorization, artifacts, or safety conditions are missing
 - **THEN** the Host rejects the archive request before the write command runs
 
 ### Requirement: Workspace-scoped reads
@@ -749,13 +750,13 @@ The visible Changes segment SHALL use shipped Host observation to update affecte
 A change card for an active change SHALL render both actions the panel can perform — `Apply` and
 `Archive` — and SHALL enable only the one matching the change's task completion: `Apply` while the
 change is not complete, `Archive` once every task is done. The disabled action MUST be inert:
-activating it sends no request and opens nothing. The disabled control SHALL state the reason for its
-own state: `Archive` on an incomplete change states that every task must be complete before archiving,
-and `Apply` on a complete change states that the change is complete. `Apply` SHALL only fill the
-`/openspec-apply-change <name>` draft. `Archive` SHALL be the user's authorization: one archive
-request, a busy state cleared after success or refusal, and the Host-reported archived address opened
-only when one exists. Neither action MUST open the card. The change detail header keeps its single
-state-dependent action.
+activating it sends no request and opens nothing. The disabled control SHALL state the reason for
+its own state: `Archive` on an incomplete change states that every task must be complete before
+archiving, and `Apply` on a complete change states that the change is complete. `Apply` SHALL only
+fill the `/openspec-apply-change <name>` draft. `Archive` SHALL be the user's authorization: one
+archive request, a busy state cleared after success or refusal, and the Host-reported archived
+address opened only when one exists. Neither action MUST open the card. The change detail header
+keeps its single state-dependent action.
 
 #### Scenario: Apply on a non-complete change fills the draft
 
@@ -784,18 +785,18 @@ state-dependent action.
 
 #### Scenario: A refusal keeps the change active
 
-- **WHEN** the archive request is refused because the change artifacts or the current whole-spec `PASS` record are missing or stale
+- **WHEN** the Host refuses archive because the change is no longer complete or the OpenSpec CLI fails
 - **THEN** the bounded reason is shown inline, the change stays active, and the list is not told that it was archived
-
-#### Scenario: An open run or missing approvals does not refuse the click
-
-- **WHEN** a related run has an open required step, or a checked task has no portable task-review PASS, and the whole-spec `PASS` is current
-- **THEN** the click is authorized, the Host records it, and the archive proceeds
 
 #### Scenario: The click is the authorization
 
 - **WHEN** the user activates an enabled `Archive`
 - **THEN** no separate question, dialog, or chat command is required, and the Host records the click as the authorization for that archive
+
+#### Scenario: An open run or missing approvals does not refuse the click
+
+- **WHEN** no Workflows review run or portable task approval exists for the change
+- **THEN** archive depends only on completed tasks and the ordinary Host checks, and the click is authorized
 
 #### Scenario: Archived change appears in Archive
 
@@ -812,207 +813,17 @@ state-dependent action.
 - **WHEN** the user archives one complete card and then a second complete card
 - **THEN** both requests are sent, and the first success does not leave the second action busy or blocked
 
-### Requirement: Review state on a change row
-
-An active change row SHALL carry the review state beside its completion facts as status dots with
-short neutral labels. The label MUST NOT carry colour; the colour MUST live in the dot, and each
-colour MUST name one disposition: the success token for a passed or complete state, the warning
-token for a state that waits on the reader, the error token for a failed state, and the neutral token
-for a running or waiting state. The state MUST be derived from the workflows review records and the
-evidence each record binds: the current change-artifact digest for a whole-spec record; for an
-integration record, a standard `PASS` MUST use the same shared integration coverage decision as the
-archive gate (reviewer binding, the scoped worktree digest when the record carries one or the whole
-reviewed-input tree digest otherwise, a verified clean automatic base update, and any outstanding
-`review-required` conflict resolution check) and, after a verified clean automatic base update, MUST
-also require the current change-artifact digest and reviewed worktree to match the resulting branch
-head; this extra card check makes it outdated after an uncommitted self edit that the commit-bound
-archive check accepts. `FINDINGS` and `ERROR` MUST use the digest the
-record binds (scoped when present, otherwise the whole reviewed-input tree digest). A confirmed missing
-local record MUST read as not run, never as a failed review; an existing unreadable or oversized
-record is a read failure and MUST omit the integration unit without hiding the row.
-
-The whole-spec record SHALL read as `AI spec review passed`, `AI spec review not run`,
-`AI spec review outdated`, `AI spec review failed`, or `AI spec review: N findings`. The integration
-record SHALL read as `AI integration review passed`, `AI integration review not run`,
-`AI integration review outdated`, `AI integration review failed`, or
-`AI integration review: N findings`, and SHALL appear only while the change's task list is non-empty
-and fully checked and the workspace's `integration-review` definition is installed and owned; a
-reopened plan or a disabled definition SHALL omit it, and the unit SHALL follow the whole-spec unit.
-When that record carries a `reviewedHead`, its state SHALL also honor the archive gate's
-committed-revision restriction: the recorded revision MUST be contained in the current branch and no
-owned implementation path may have changed after it except through a verified clean automatic base
-update whose current change-artifact digest and reviewed worktree match the resulting branch head, so
-a matching worktree alone SHALL NOT make it current. An outstanding `review-required` merge conflict SHALL keep an
-earlier `PASS` outdated until a resolution commit contains the attempted branch and base revisions
-and the record covers that conflict resolution.
-A live review SHALL read as `AI spec review running · N`, `AI task review · <unit>`, or
-`AI code review · N`, and the waiting form SHALL read `Waiting for the AI reviewer`. A live unit MUST
-replace only its own unit and MUST NOT be rendered as settled. Every whole-spec or integration state
-whose dot is the warning or error token — not run, outdated, N findings, failed — SHALL be a button:
-its click SHALL fill the composer with a request that matches its state and names `spec-review` or
-`integration-review` respectively (start the review, refresh it, fix the findings and re-run it, or
-retry it), without submitting it, and its tooltip SHALL name that action; not run and outdated also
-SHALL state that the agent archive needs the review. A passed review MUST NOT be a button.
-
-#### Scenario: Current whole-spec PASS
-
-- **WHEN** the whole-spec record is a PASS whose digest matches the current change artifacts
-- **THEN** the row shows `AI spec review passed` with a success dot, and its tooltip names the reviewer, the model, and when the review ran
-
-#### Scenario: Plan edited after the PASS
-
-- **WHEN** the whole-spec record is a PASS whose digest differs from the current change artifacts
-- **THEN** the row shows `AI spec review outdated` with a warning dot, does not present the change as reviewed, and clicking it fills the composer with the refresh request
-
-#### Scenario: Missing task approvals
-
-- **WHEN** a change has 16 checked tasks and 14 carry a portable task-review PASS
-- **THEN** the row reports 14 of 16 reviewed tasks and names the two missing task numbers
-
-#### Scenario: Uncommitted approval
-
-- **WHEN** a checked task carries a valid portable PASS that is present in the working tree but not committed
-- **THEN** the row counts it exactly as the archive gate does
-
-#### Scenario: Findings or error
-
-- **WHEN** the last whole-spec record is findings or an engine error at the current digest
-- **THEN** the row shows `AI spec review: N findings` or `AI spec review failed` with an error dot while the label itself stays neutral, and clicking it fills the composer with the fix-the-findings or retry request
-
-#### Scenario: No local record
-
-- **WHEN** the change has no local whole-spec record, for example in a fresh clone
-- **THEN** the row shows `AI spec review not run` with a warning dot, a tooltip naming the click action and that archive needs the review, and a click fills the composer with the start-the-review request; it claims no failure
-
-#### Scenario: Current integration PASS
-
-- **WHEN** the change's task list is non-empty and fully checked, its `integration-review` definition is installed and owned, and the integration record is a PASS whose scoped worktree digest matches the current worktree
-- **THEN** the row shows `AI integration review passed` with a success dot after the whole-spec unit, its tooltip names the reviewer, the model, and when the review ran, and it is not a button
-
-#### Scenario: Clean base update after the integration PASS
-
-- **WHEN** the base branch advances and a managed base update cleanly merges it into the change branch while changing a reviewed implementation path
-- **THEN** the row keeps `AI integration review passed` with a success dot, while a later self edit to an owned implementation path or to the change plan shows `AI integration review outdated` whether or not that edit is committed
-
-#### Scenario: Integration not run after the plan completes
-
-- **WHEN** the change's task list is non-empty and fully checked, the `integration-review` definition is installed and owned, and no local integration record exists
-- **THEN** the row shows `AI integration review not run` with a warning dot, its tooltip names the start action and that the agent archive needs the review, and a click fills the composer with the start-the-review request that names `integration-review`
-
-#### Scenario: Worktree changed after the integration PASS
-
-- **WHEN** the integration record is a PASS whose scoped worktree digest differs from the current worktree
-- **THEN** the row shows `AI integration review outdated` with a warning dot, does not present the change as reviewed, and clicking it fills the composer with the refresh request that names `integration-review`
-
-#### Scenario: Committed implementation changed after the integration PASS
-
-- **WHEN** the integration record is a PASS with a `reviewedHead` and a later commit changes a reviewed implementation path while the worktree is restored to the reviewed content
-- **THEN** the row shows `AI integration review outdated` with a warning dot, does not present the change as reviewed, and clicking it fills the composer with the refresh request that names `integration-review`
-
-#### Scenario: New merge conflict after the integration PASS
-
-- **WHEN** a managed merge records a `review-required` conflict while the integration PASS still matches the unchanged head and digest
-- **THEN** the row shows `AI integration review outdated` with a warning dot, does not present the change as reviewed, and clicking it fills the composer with the refresh request that names `integration-review`
-
-#### Scenario: Integration findings or error
-
-- **WHEN** the last integration record is findings or an engine error at the current digest
-- **THEN** the row shows `AI integration review: N findings` or `AI integration review failed` with an error dot, and clicking it fills the composer with the fix-the-findings or retry request that names `integration-review`
-
-#### Scenario: Plan incomplete or review disabled
-
-- **WHEN** the change's task list has an unchecked task, is empty, or the `integration-review` definition is not installed or not owned
-- **THEN** the row shows no integration unit and keeps its current facts
-
-#### Scenario: Unreadable integration record
-
-- **WHEN** an existing local integration record is unreadable, malformed, or exceeds the record size bound
-- **THEN** the row omits the integration unit, keeps its current facts, and does not claim the review was not run
-
-#### Scenario: Plan reopens
-
-- **WHEN** a checked task is unchecked after the row showed a settled integration unit
-- **THEN** the next list read omits the integration unit
-
-### Requirement: Live review on a change row
-
-When a review of the row's change is running, starting, or waiting on a live covering review,
-including one owned by another session in the same workspace, the row SHALL show that review unit
-as live or waiting and MUST NOT render it as settled. The state MUST end when the verdict record
-lands. An open review run with no executor MUST NOT be shown as running.
-
-#### Scenario: Spec review running
-
-- **WHEN** a spec review of the change is starting or running
-- **THEN** the row shows the spec unit as a live review with its attempt count and a spinner
-
-#### Scenario: Task review running
-
-- **WHEN** a task review of the change is starting or running
-- **THEN** the row shows the task unit as a live review naming the section or task being reviewed
-
-#### Scenario: Waiting for a covering review
-
-- **WHEN** the change's run waits on a live covering review of another unit
-- **THEN** the row shows the review as waiting and keeps the spinner off
-
-#### Scenario: Orphaned run
-
-- **WHEN** the change has an open review run with no executor
-- **THEN** the row shows no live indicator and keeps the settled or unreviewed state
-
-#### Scenario: Verdict settles
-
-- **WHEN** the running review writes its verdict record and no change artifact changed
-- **THEN** the live state ends with one debounced change-list re-read and the row shows the settled state without a manual refresh
-
-#### Scenario: Review owned by another session
-
-- **WHEN** the panel's session is idle and another session in the same workspace runs the change's review
-- **THEN** the row still shows the live state and does not require the review to belong to the panel's session
-
-### Requirement: Review state is additive to the row
-
-Without the workflows engine, or for a row that carries no review state, the change row SHALL
-render exactly as before. An archived row MUST NOT show review state. A client that does not
-understand the review field MUST keep rendering the row.
-
-#### Scenario: Engine absent
-
-- **WHEN** the workflows plugin is not installed
-- **THEN** the change list omits the review field and the row renders with its current facts only
-
-#### Scenario: Archived row
-
-- **WHEN** a row in the Archive segment renders
-- **THEN** no review state is requested or shown for it
-
-#### Scenario: Older client
-
-- **WHEN** a client that predates the review field reads the change list
-- **THEN** it renders the row unchanged and ignores the field
-
 ### Requirement: Change card gutter
 
-A change card for an active change in the `Changes` list SHALL render a fixed-width readiness
-gutter, separated from the card body by a hairline. With task-review state available the gutter
-SHALL state a readiness percent centred in the free space above the two counts that produce it:
-`N/T implemented` and `N/T reviewed by AI`, each with its own status dot and label. The
-`implemented` line SHALL sit on the body's facts row and the `reviewed by AI` line on its navigation
-row. A line whose count equals the total SHALL
-carry the success dot; a line that is still behind SHALL carry the informational dot the phase
-already uses, never a warning one, because unfinished work is not a problem to fix. Every task MUST
-count twice in that percent, once for being checked in `tasks.md` and once for carrying a
-task-review `PASS`, so only a change that is fully implemented and fully reviewed reads `100%`.
-While either count is below the total the percent MUST read at most `99`, so rounding can never
-report completion. The percent states task completion, not archive eligibility: a `100%` change
-whose whole-spec `PASS` is missing or stale still cannot be archived. Without task-review state the
-gutter SHALL state the completed and total task counts over a `tasks` label, or a dash when no tasks
-are written. The gutter MUST NOT draw a tracking bar.
+A change card for an active change in the `Changes` list SHALL render a fixed-width task-count
+gutter, separated from the card body by a hairline. The gutter SHALL state the completed and total
+task counts over a `tasks` label, or a dash when no tasks are written. It MUST NOT render a
+readiness percentage, a reviewed-by-AI count, a review badge or a tracking bar. The gutter states
+task completion, not archive eligibility.
 
 #### Scenario: Counts lead the row
 
-- **WHEN** an active change reports 3 of 12 tasks done and the engine reports no task-review state
+- **WHEN** an active change reports 3 of 12 tasks done
 - **THEN** its gutter states `3/12` above `tasks`, and the body states the name, purpose, facts and navigation
 
 #### Scenario: No tasks written
@@ -1022,33 +833,43 @@ are written. The gutter MUST NOT draw a tracking bar.
 
 #### Scenario: Readiness from two counts
 
-- **WHEN** an active change has 9 tasks, 6 of them checked, and 4 of the checked tasks carry a task-review PASS
-- **THEN** the gutter reads `56%` over `6/9 implemented` and `4/9 reviewed by AI`, each with the informational dot
+- **WHEN** an active change has 9 tasks and 6 are checked
+- **THEN** the gutter reads `6/9` over `tasks` and shows no review count or percentage
 
 #### Scenario: Fully implemented and reviewed
 
-- **WHEN** every task is checked and every checked task carries a PASS
-- **THEN** the gutter reads `100%` over `9/9 implemented` and `9/9 reviewed by AI` with success dots
+- **WHEN** every task in a 9-task change is checked
+- **THEN** the gutter reads `9/9` over `tasks` with the success dot for completed tasks and no reviewed-by-AI line
 
 #### Scenario: Rounding never reports completion
 
-- **WHEN** a change has 100 tasks, every one checked, and 99 carrying a portable PASS
-- **THEN** the gutter reads `99%`, never `100%`
+- **WHEN** a 100-task change has every task checked
+- **THEN** the gutter shows `100/100` over `tasks`, not a percentage or review-derived readiness
 
 #### Scenario: Readiness is not archive eligibility
 
-- **WHEN** every task is checked and every checked task carries a PASS but the whole-spec PASS is missing or stale
-- **THEN** the gutter reads `100%` and an archive attempt is still refused for the missing whole-spec record
+- **WHEN** every task is checked
+- **THEN** the gutter shows full task completion, while archive still requires the ordinary completed-task and Host checks
 
 #### Scenario: No task-review state
 
-- **WHEN** the workflows engine reports no task-review state for the change
-- **THEN** the gutter states the plain completed and total counts over `tasks` and renders no percent
+- **WHEN** no Workflows review state exists for the change
+- **THEN** the gutter always shows plain completed and total counts over `tasks`
 
 #### Scenario: Uniform facts spacing
 
 - **WHEN** two cards render phases of different label length
 - **THEN** the gap between any two facts is the same, because no item reserves a fixed column
+
+#### Scenario: Counts track task changes
+
+- **WHEN** a task checkbox changes in `tasks.md`
+- **THEN** the gutter shows the new completed and total counts without a review percentage
+
+#### Scenario: No review state
+
+- **WHEN** a change has committed review records under `openspec/changes/<name>/reviews/`
+- **THEN** the gutter still shows only task counts and no review status
 
 ### Requirement: Change card body
 

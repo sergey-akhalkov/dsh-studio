@@ -111,7 +111,7 @@
       name: "@dsh-studio/plugin-weekly-git-cleanup"
       disabled: true
     - id: dsh-studio-weekly-git-cleanup-lifecycle
-      name: "@dsh-studio/plugin-weekly-git-cleanup"
+      name: "@dsh-studio/plugin-weekly-git-cleanup/lifecycle"
       group: true
       config: []
     - id: dsh-studio-working-principles
@@ -276,6 +276,12 @@
     writePolicy: allow
     timeoutMs: 120000
     maxOutputBytes: 32768
+- id: dsh-studio-openspec
+  config:
+    reviewers:
+      spec: codex
+      lane: codex
+      integration: codex
 - id: dsh-studio-coordinator
   config:
     quietPressurePercent: 60

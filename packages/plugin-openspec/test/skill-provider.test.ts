@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
+import { formatReviewerRouting, REVIEWER_IDS } from '../src/host/reviewers.ts'
 import { OPENSPEC_SKILL_NAMES, OpenSpecSkills, registerOpenSpecSkills } from '../src/host/skills.ts'
 
 const packageDir = fileURLToPath(new URL('..', import.meta.url))
@@ -276,6 +277,102 @@ describe('openspec plugin skills', () => {
     }
   })
 
+  it('loads generated reviewer routing after static guidance and before the adapter note', async () => {
+    const skills = new OpenSpecSkills({
+      cacheDir: tempCache(),
+      log: () => {},
+      runner: makeRunner([]),
+    })
+    await skills.sync(selection('2.4.2'))
+    const provider = skills.provider()
+    const candidates = (await provider.list({} as never)) as unknown as CandidateShape[]
+    const propose = (await provider.get(
+      candidates.find((candidate) => candidate.name === 'openspec-propose') as never,
+      {},
+    )) as DefinitionShape
+    const heading = '## OpenSpec delivery guidance (dsh-studio)'
+    const routing = '### Reviewer routing (dsh-studio)'
+    expect(propose.content.indexOf(heading)).toBeGreaterThan(-1)
+    expect(propose.content.indexOf(routing)).toBeGreaterThan(propose.content.indexOf(heading))
+    expect(propose.content.indexOf('DeepSeek Harness adapter:')).toBeGreaterThan(
+      propose.content.indexOf(routing),
+    )
+    expect(propose.content).toContain(
+      '- **Spec review**: preferred Codex (`subagent_codex`); fallback order: Codex (`subagent_codex`), Claude (`subagent_claude_code`), Subagent (`subagent`).',
+    )
+    expect(propose.content).toContain(
+      '- **Lane review**: preferred Codex (`subagent_codex`); fallback order: Codex (`subagent_codex`), Claude (`subagent_claude_code`), Subagent (`subagent`).',
+    )
+    expect(propose.content).toContain(
+      '- **Integration review**: preferred Codex (`subagent_codex`); fallback order: Codex (`subagent_codex`), Claude (`subagent_claude_code`), Subagent (`subagent`).',
+    )
+    expect(propose.content).toContain(
+      'Host registration alone does not prove a tool is callable in this session.',
+    )
+    expect(propose.content).toContain(
+      'If no reviewer tool is callable, report the review as not completed',
+    )
+    expect(propose.content).toContain('never self-review or write PASS for an incomplete review')
+    expect(propose.content).toContain('including findings, keeps the same reviewer')
+    expect(propose.content).toContain(
+      'preferred reviewer, the actual reviewer and the reason in the result and review record',
+    )
+    expect(propose.content).toContain(
+      'including Claude, Subagent, a fallback and a repeated round, replace credentials, tokens, keys and secret values',
+    )
+    expect(propose.content.replace(/\s+/gu, ' ')).toContain(
+      'Before any Codex call and before every reviewer call, including Claude, Subagent, a fallback and a repeated round, replace credentials, tokens, keys and secret values with synthetic markers and name the redacted categories without exposing values.',
+    )
+    for (const excluded of ['openspec-explore', 'openspec-archive-change']) {
+      const definition = (await provider.get(
+        candidates.find((candidate) => candidate.name === excluded) as never,
+        {},
+      )) as DefinitionShape
+      expect(definition.content).not.toContain(routing)
+    }
+  })
+
+  it('uses a changed reviewer preference on the next load without rewriting the old body', async () => {
+    let preferences: unknown = { spec: 'codex', lane: 'codex', integration: 'codex' }
+    const skills = new OpenSpecSkills({
+      cacheDir: tempCache(),
+      log: () => {},
+      runner: makeRunner([]),
+      reviewers: () => preferences,
+    })
+    await skills.sync(selection('2.4.2'))
+    const provider = skills.provider()
+    const candidate = ((await provider.list({} as never)) as unknown as CandidateShape[]).find(
+      (entry) => entry.name === 'openspec-apply-change',
+    )
+    const first = (await provider.get(candidate as never, {})) as DefinitionShape
+    expect(first.content).toContain('preferred Codex (`subagent_codex`)')
+    expect(first.content).not.toContain('preferred Claude (`subagent_claude_code`)')
+
+    preferences = { spec: 'codex', lane: 'codex', integration: 'claude' }
+    const second = (await provider.get(candidate as never, {})) as DefinitionShape
+    expect(second.content).toContain(
+      '**Integration review**: preferred Claude (`subagent_claude_code`)',
+    )
+    expect(second.content).toContain(
+      'Claude (`subagent_claude_code`), Codex (`subagent_codex`), Subagent (`subagent`)',
+    )
+    expect(second.content).toContain('**Spec review**: preferred Codex (`subagent_codex`)')
+    expect(first.content).toContain('**Integration review**: preferred Codex (`subagent_codex`)')
+  })
+
+  it('keeps every generated routing block within 2,048 UTF-8 bytes', () => {
+    for (const spec of REVIEWER_IDS) {
+      for (const lane of REVIEWER_IDS) {
+        for (const integration of REVIEWER_IDS) {
+          expect(
+            Buffer.byteLength(formatReviewerRouting({ spec, lane, integration }), 'utf8'),
+          ).toBeLessThanOrEqual(2048)
+        }
+      }
+    }
+  })
+
   it('reuses the cached skills and refreshes them when the runtime version changes', async () => {
     const cacheDir = tempCache()
     const calls: Array<{ args: readonly string[]; cwd?: string; env?: NodeJS.ProcessEnv }> = []
@@ -408,10 +505,46 @@ describe('openspec plugin skills', () => {
     expect(text).toContain('Before any code work')
     expect(text).toContain('fetch the latest `main` from `origin`')
     expect(text).toContain('never from a stale `main`')
+    expect(text).toContain('The code is the only source of truth')
     expect(text).toContain("merging is the human owner's task")
     expect(text).toContain('Agents MUST NOT merge the PR')
     expect(text).toContain('enable auto-merge')
     expect(text).toContain('report the PR link to the user')
+  })
+
+  it('requires feasible design options and independent feasibility review', () => {
+    const text = guidance.replace(/\s+/gu, ' ')
+    expect(text).toContain(
+      "Before offering options or prototypes (including direct Propose/Update), verify each essential mechanism in the pinned target's source/contracts and allowed repositories.",
+    )
+    expect(text).toContain('Only implementable options are selectable')
+    expect(text).toContain(
+      "ask one question with the recommended option first and each option's cost",
+    )
+    expect(text).toContain(
+      'missing capability, assumed/future API, unavailable source, critical assumption or unapproved external change (e.g. upstream DSH) blocks',
+    )
+    expect(text).toContain(
+      'Approval grants no out-of-scope work; in-scope tasks need verified feasibility.',
+    )
+    expect(text).toContain(
+      'Prototypes show only verified mechanisms, never impossible flows behind a label',
+    )
+    expect(text).toContain(
+      '`design.md` records base, boundaries, mechanisms, evidence, dependencies, unresolved prerequisites and assumptions; reassess on base, scope or UX changes.',
+    )
+    expect(text).toContain(
+      "platform feasibility in the pinned target's source/contracts within allowed scope",
+    )
+    expect(text).toContain(
+      'It does not require runtime reproduction of not-yet-built behavior, but inspects existing contracts',
+    )
+    expect(text).toContain(
+      'blocks on missing capability, unresolved mandatory prerequisite or unapproved/unavailable external change even when recorded upstream',
+    )
+    expect(text).toContain(
+      'A changed pinned/installed platform base, allowed scope or approved prototype/UX invalidates feasibility review.',
+    )
   })
 
   it('keeps guidance assets in the package and returns nothing for unknown names', async () => {

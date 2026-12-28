@@ -4,7 +4,7 @@ import { parse } from 'yaml'
 export interface FragmentRow {
   /** Globally unique row id, namespaced with the repository prefix. */
   id: string
-  /** Module specifier mounted by the row: the owning package or an approved adapter target. */
+  /** Module specifier mounted by the row: the owning package, its subpath, or an approved adapter target. */
   name: string
   /** Optional loader configuration; a group row holds its nested entry list instead. */
   config?: Record<string, unknown> | unknown[]
@@ -94,9 +94,13 @@ export function parseCompositionFragment(text: string, packageName: string): Com
     let rowName = packageName
     if (row.name !== undefined) {
       if (typeof row.name !== 'string') throw new FragmentError(`${at}.name must be a string`)
-      if (!isHarnessRowName(row.name)) {
+      if (
+        row.name !== packageName &&
+        !row.name.startsWith(`${packageName}/`) &&
+        !isHarnessRowName(row.name)
+      ) {
         throw new FragmentError(
-          `${at}.name "${row.name}" is not an approved adapter target or Harness preset declaration (${[...ADAPTER_ROW_NAMES, PRESET_ROW_NAME].join(', ')})`,
+          `${at}.name "${row.name}" is not an approved adapter target, Harness preset declaration, or subpath of "${packageName}" (${[...ADAPTER_ROW_NAMES, PRESET_ROW_NAME].join(', ')})`,
         )
       }
       rowName = row.name

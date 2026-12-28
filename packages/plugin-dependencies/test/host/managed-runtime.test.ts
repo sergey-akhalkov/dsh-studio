@@ -10,7 +10,7 @@ const runtimeRow = row({
   id: 'openspec-runtime',
   shape: 'presence',
   source: { kind: 'github', repository: 'Fission-AI/OpenSpec' },
-  owner: { document: 'docs/openspec.md' },
+  owner: { document: 'src/openspec.md' },
   presence: { command: 'openspec', locations: ['managed-runtime'] },
 })
 

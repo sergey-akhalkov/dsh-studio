@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { resolveConfig, type Config as TelegramConfig, unwrapConfig } from './config.js'
 import { createTelegramFileTool, type ToolRegistryLike } from './file-share-tool.js'
+import { registerTelegramPromptGuidance } from './guidance.js'
 import {
   type AutoClusterState,
   autoClusterStatePath,
@@ -67,6 +68,40 @@ function listen<A extends unknown[], R>(
   host.on(name, listener, options)
 }
 
+/** Wire one mesh runtime into its Host context: artifact guidance and session listeners. */
+export function wireMeshRuntimeContext(
+  ctx: Context,
+  setRuntime: (runtime: MeshRuntime | undefined) => void,
+  runtime: MeshRuntime,
+): void {
+  setRuntime(runtime)
+  const wirePromptGuidance = (owner: Context): void => registerTelegramPromptGuidance(owner)
+  if (typeof ctx.inject === 'function') ctx.inject(['systemPrompt'], wirePromptGuidance)
+  else wirePromptGuidance(ctx)
+  const connector = runtime.connector
+  listen(ctx, 'session/event', (session: SessionLike, event: SessionEventLike) =>
+    connector.observeEvent(session, event),
+  )
+  listen(ctx, 'session/created', (session: SessionLike) => connector.sessionStarted(session))
+  listen(ctx, 'workspace/session-archived', ({ sessionId }: { sessionId: string }) =>
+    connector.sessionArchived(sessionId),
+  )
+  listen(
+    ctx,
+    'user-questions/request',
+    (request: AskUserQuestionRequestLike, next: () => Promise<AskUserQuestionAnswerLike>) =>
+      connector.onQuestion(request, next),
+    { prepend: true },
+  )
+  listen(
+    ctx,
+    'approval/request',
+    (request: ApprovalRequestLike, next: () => Promise<ApprovalOutcomeLike>) =>
+      connector.onApproval(request, next),
+    { prepend: true },
+  )
+}
+
 /** Wire the bridge into one Harness host. */
 export { Config } from './config.js'
 
@@ -122,28 +157,12 @@ function applyRuntime(ctx: Context, config: TelegramConfig): void {
   if (typeof ctx.inject === 'function') ctx.inject(['tools'], registerTool)
   else registerTool(ctx)
   const wireMeshRuntime = (runtime: MeshRuntime): void => {
-    activeRuntime = runtime
-    const connector = runtime.connector
-    listen(ctx, 'session/event', (session: SessionLike, event: SessionEventLike) =>
-      connector.observeEvent(session, event),
-    )
-    listen(ctx, 'session/created', (session: SessionLike) => connector.sessionStarted(session))
-    listen(ctx, 'workspace/session-archived', ({ sessionId }: { sessionId: string }) =>
-      connector.sessionArchived(sessionId),
-    )
-    listen(
+    wireMeshRuntimeContext(
       ctx,
-      'user-questions/request',
-      (request: AskUserQuestionRequestLike, next: () => Promise<AskUserQuestionAnswerLike>) =>
-        connector.onQuestion(request, next),
-      { prepend: true },
-    )
-    listen(
-      ctx,
-      'approval/request',
-      (request: ApprovalRequestLike, next: () => Promise<ApprovalOutcomeLike>) =>
-        connector.onApproval(request, next),
-      { prepend: true },
+      (value) => {
+        activeRuntime = value
+      },
+      runtime,
     )
   }
   if (explicitMesh) {

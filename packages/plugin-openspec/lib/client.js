@@ -48,6 +48,7 @@ window.__ModuleLoader__.load({
       PANEL_CSS: () => PANEL_CSS,
       ProgressBar: () => ProgressBar,
       RequirementList: () => RequirementList,
+      ReviewerSettingsSection: () => ReviewerSettingsSection,
       RootBody: () => RootBody,
       RootView: () => RootView,
       RulebookSettings: () => RulebookSettings,
@@ -63,6 +64,28 @@ window.__ModuleLoader__.load({
     var primitives2 = __toESM(require("@deepseek-ai/dsh-client-ui-primitives"), 1);
     var import_dsh_client_ui_primitives = require("@deepseek-ai/dsh-client-ui-primitives");
     var import_react = require("react");
+
+    // packages/plugin-openspec/src/host/reviewers.ts
+    var REVIEWER_IDS = ["codex", "claude", "subagent"];
+    var REVIEW_KINDS = ["spec", "lane", "integration"];
+    var DEFAULT_REVIEWER_PREFERENCES = Object.freeze({
+      spec: "codex",
+      lane: "codex",
+      integration: "codex"
+    });
+    var REVIEWER_TOOLS = {
+      codex: "subagent_codex",
+      claude: "subagent_claude_code",
+      subagent: "subagent"
+    };
+    var REVIEWER_LABELS = {
+      codex: "Codex",
+      claude: "Claude",
+      subagent: "Subagent"
+    };
+    function isReviewerId(value) {
+      return typeof value === "string" && REVIEWER_IDS.includes(value);
+    }
 
     // packages/plugin-openspec/src/client/panel.ts
     var primitives = __toESM(require("@deepseek-ai/dsh-client-ui-primitives"), 1);
@@ -1392,6 +1415,30 @@ window.__ModuleLoader__.load({
       return version === void 0 ? { name: body.name } : { name: body.name, version };
     }
 
+    // packages/plugin-openspec/src/client/reviewer-settings.ts
+    function isRecord2(value) {
+      return typeof value === "object" && value !== null && !Array.isArray(value);
+    }
+    function reviewerDraftFromValues(value) {
+      const record = isRecord2(value) ? value : {};
+      const reviewers = isRecord2(record.reviewers) ? record.reviewers : {};
+      const read = (kind) => {
+        const saved = reviewers[kind];
+        return isReviewerId(saved) ? saved : DEFAULT_REVIEWER_PREFERENCES[kind];
+      };
+      return { spec: read("spec"), lane: read("lane"), integration: read("integration") };
+    }
+    function sameReviewerDraft(left, right) {
+      return REVIEW_KINDS.every((kind) => left[kind] === right[kind]);
+    }
+    function buildReviewerSettingsOps(draft, base) {
+      return REVIEW_KINDS.filter((kind) => draft[kind] !== base[kind]).map((kind) => ({
+        op: "set",
+        path: ["reviewers", kind],
+        value: draft[kind]
+      }));
+    }
+
     // packages/plugin-openspec/src/client/index.tsx
     var import_jsx_runtime = require("react/jsx-runtime");
     var inject = ["sessions", "conversation"];
@@ -1460,6 +1507,26 @@ window.__ModuleLoader__.load({
       "rulebook.behavior": "Behavior and safeguards",
       "rulebook.loading": "Loading OpenSpec rules\u2026",
       "rulebook.error": "The OpenSpec rules could not be loaded.",
+      "reviewers.title": "Reviewer preferences",
+      "reviewers.note": "Choose the reviewer tool for each review kind. Availability reflects tools registered in this profile, not the current session preset. Subagent selects the native Subagent tool route, not a fixed model. Changes apply when the skill is loaded next.",
+      "reviewers.limits": "Reviewer routing is guidance to the agent, not technical enforcement: the Host does not intercept a wrong reviewer tool call or enforce a read-only reviewer boundary.",
+      "reviewers.spec": "Spec review",
+      "reviewers.lane": "Lane review",
+      "reviewers.integration": "Integration review",
+      "reviewers.effective": "Host-effective in this profile",
+      "reviewers.fallbackFrom": "fallback from",
+      "reviewers.none": "No registered reviewer",
+      "reviewers.savedUnavailable": "saved, unavailable",
+      "reviewers.save": "Save",
+      "reviewers.saving": "Saving\u2026",
+      "reviewers.discard": "Discard",
+      "reviewers.saved": "Reviewer preferences saved.",
+      "reviewers.saveFailed": "Reviewer preferences were not saved. The configuration may have changed; discard and try again.",
+      "reviewers.loading": "Loading reviewer preferences\u2026",
+      "reviewers.unavailable": "Reviewer availability could not be loaded.",
+      "reviewers.readOnlyForm": "Reviewer settings are read-only because the Host configuration form is unavailable.",
+      "reviewers.readOnlyProfile": "Reviewer settings are read-only in this profile.",
+      "reviewers.noTools": "No reviewer tools are registered in this profile.",
       "specs.emptyTitle": "No accepted specs yet",
       "specs.emptyBody": "Archive a completed change to add one.",
       "specs.archive": "Open archive",
@@ -1571,8 +1638,8 @@ window.__ModuleLoader__.load({
       ctx.effect(
         () => slots.inject("plugins.row.config", () => {
           const component = (props) => {
-            const view = props.view;
-            return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(RulebookSettings, { view: view ?? "page", t });
+            const page = props;
+            return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(RulebookSettings, { view: page.view ?? "page", t, form: page.form });
           };
           const disposeSetup = slots.register(
             {
@@ -1603,6 +1670,165 @@ window.__ModuleLoader__.load({
       if (!Array.isArray(record.workflows)) return void 0;
       return value;
     }
+    function reviewerRouteLabel(route, t) {
+      const effective = route.effective === null ? t("reviewers.none") : `${REVIEWER_LABELS[route.effective]} (${REVIEWER_TOOLS[route.effective]})`;
+      const fallback = route.fallback && route.effective !== null ? ` \xB7 ${t("reviewers.fallbackFrom")} ${REVIEWER_LABELS[route.preferred]}` : "";
+      return `${t("reviewers.effective")}: ${effective}${fallback}`;
+    }
+    function ReviewerSettingsSection(props) {
+      const { form, reviewers, t } = props;
+      const stableState = form?.state;
+      const stableRevision = stableState?.revision;
+      const stableStatus = stableState?.status;
+      const initialBase = reviewerDraftFromValues(stableState?.value);
+      const [formState, setFormState] = (0, import_react.useState)({
+        draft: initialBase,
+        base: initialBase,
+        ...stableRevision === void 0 ? {} : { revision: stableRevision }
+      });
+      const [saving, setSaving] = (0, import_react.useState)(false);
+      const [saved, setSaved] = (0, import_react.useState)(false);
+      const [failed, setFailed] = (0, import_react.useState)(false);
+      const latestRevision = (0, import_react.useRef)(stableRevision);
+      latestRevision.current = stableRevision;
+      (0, import_react.useEffect)(() => {
+        const nextBase = reviewerDraftFromValues(stableState?.value);
+        setFormState((previous) => {
+          if (sameReviewerDraft(previous.draft, previous.base)) {
+            return {
+              draft: nextBase,
+              base: nextBase,
+              ...stableRevision === void 0 ? {} : { revision: stableRevision }
+            };
+          }
+          return { ...previous, base: nextBase };
+        });
+      }, [stableRevision, stableStatus]);
+      const readyReviewers = reviewers?.status === "ready" ? reviewers : void 0;
+      const formReady = form !== void 0 && form.mutate !== void 0 && stableState !== void 0 && stableStatus !== "loading" && stableStatus !== "unavailable";
+      const writable = formReady && stableState.writable !== false;
+      const ops = buildReviewerSettingsOps(formState.draft, formState.base);
+      const dirty = ops.length > 0;
+      const disabled = saving || !writable;
+      const updateDraft = (kind, value) => {
+        if (!isReviewerId(value)) return;
+        setFormState((previous) => ({
+          ...previous,
+          draft: { ...previous.draft, [kind]: value }
+        }));
+        setSaved(false);
+        setFailed(false);
+      };
+      const discard = () => {
+        const base = reviewerDraftFromValues(stableState?.value);
+        setFormState({
+          draft: base,
+          base,
+          ...stableRevision === void 0 ? {} : { revision: stableRevision }
+        });
+        setSaved(false);
+        setFailed(false);
+      };
+      const save = async () => {
+        if (!formReady || form?.mutate === void 0 || ops.length === 0) return;
+        setSaving(true);
+        setSaved(false);
+        setFailed(false);
+        try {
+          const accepted = await form.mutate(ops, formState.revision);
+          if (accepted !== true) {
+            setFailed(true);
+            return;
+          }
+          setFormState((previous) => ({
+            ...previous,
+            base: previous.draft,
+            ...latestRevision.current === void 0 ? {} : { revision: latestRevision.current }
+          }));
+          setSaved(true);
+          props.onSaved?.();
+        } catch {
+          setFailed(true);
+        } finally {
+          setSaving(false);
+        }
+      };
+      const routeFacts = readyReviewers ? REVIEW_KINDS.map((kind) => {
+        const route = readyReviewers.routes[kind];
+        const saved2 = formReady ? formState.draft[kind] : route.preferred;
+        const unavailable = !readyReviewers.available.includes(saved2);
+        return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("li", { children: `${t(`reviewers.${kind}`)}: ${REVIEWER_LABELS[saved2]}${unavailable ? ` (${t("reviewers.savedUnavailable")})` : ""} \xB7 ${reviewerRouteLabel(route, t)}` }, kind);
+      }) : null;
+      return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "dsh-openspec-rule-card dsh-openspec-reviewers", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h4", { children: t("reviewers.title") }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-openspec-rule-text", children: t("reviewers.limits") }),
+        readyReviewers === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-openspec-reviewers-unavailable", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-openspec-rule-text", role: "alert", children: t("reviewers.unavailable") }),
+          props.onRetry === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_dsh_client_ui_primitives.Button, { type: "button", variant: "outline", size: "sm", onClick: props.onRetry, children: t("state.retry") })
+        ] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-openspec-rule-text", children: t("reviewers.note") }),
+          stableStatus === "loading" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-openspec-rule-text", role: "status", children: t("reviewers.loading") }) : null,
+          stableStatus !== "loading" && !formReady ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-openspec-rule-text", role: "status", children: t("reviewers.readOnlyForm") }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("ul", { className: "dsh-openspec-reviewers-facts", children: routeFacts })
+          ] }) : null,
+          formReady ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+            !writable ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-openspec-rule-text", role: "status", children: t("reviewers.readOnlyProfile") }) : null,
+            readyReviewers.available.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-openspec-rule-text", children: t("reviewers.noTools") }) : null,
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "dsh-openspec-reviewers-grid", children: REVIEW_KINDS.map((kind) => {
+              const current = formState.draft[kind];
+              const label = t(`reviewers.${kind}`);
+              const savedUnavailable = !readyReviewers.available.includes(current);
+              return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "dsh-openspec-reviewers-field", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: label }),
+                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+                  "select",
+                  {
+                    "aria-label": label,
+                    value: current,
+                    disabled,
+                    onChange: (event) => updateDraft(kind, event.target.value),
+                    children: [
+                      savedUnavailable ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", { value: current, disabled: true, children: `${REVIEWER_LABELS[current]} (${t("reviewers.savedUnavailable")})` }) : null,
+                      readyReviewers.available.map((id) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", { value: id, children: REVIEWER_LABELS[id] }, id))
+                    ]
+                  }
+                ),
+                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("small", { children: reviewerRouteLabel(readyReviewers.routes[kind], t) })
+              ] }, kind);
+            }) }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-openspec-reviewers-actions", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                import_dsh_client_ui_primitives.Button,
+                {
+                  type: "button",
+                  variant: "outline",
+                  size: "sm",
+                  disabled: disabled || !dirty,
+                  onClick: () => {
+                    void save();
+                  },
+                  children: saving ? t("reviewers.saving") : t("reviewers.save")
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                import_dsh_client_ui_primitives.Button,
+                {
+                  type: "button",
+                  variant: "ghost",
+                  size: "sm",
+                  disabled: disabled || !dirty,
+                  onClick: discard,
+                  children: t("reviewers.discard")
+                }
+              )
+            ] }),
+            saved ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-openspec-rule-text", role: "status", children: t("reviewers.saved") }) : null,
+            failed ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-openspec-rule-text", role: "alert", children: t("reviewers.saveFailed") }) : null
+          ] }) : null
+        ] })
+      ] });
+    }
     function RulebookSettings(props) {
       const { t } = props;
       const [state, setState] = (0, import_react.useState)({ phase: "loading" });
@@ -1610,7 +1836,7 @@ window.__ModuleLoader__.load({
       (0, import_react.useEffect)(() => {
         if (props.view !== "page") return;
         let cancelled = false;
-        setState({ phase: "loading" });
+        setState((previous) => previous.rulebook === void 0 ? { phase: "loading" } : previous);
         void fetch(RULES_PATH, {
           headers: { accept: "application/json" },
           credentials: "same-origin"
@@ -1652,7 +1878,17 @@ window.__ModuleLoader__.load({
         {
           rulebook: state.rulebook,
           t,
-          onRetry: () => setAttempt((value) => value + 1)
+          onRetry: () => setAttempt((value) => value + 1),
+          reviewerSection: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            ReviewerSettingsSection,
+            {
+              form: props.form,
+              reviewers: state.rulebook.reviewers,
+              t,
+              onRetry: () => setAttempt((value) => value + 1),
+              onSaved: () => setAttempt((value) => value + 1)
+            }
+          )
         }
       );
     }
@@ -1698,6 +1934,7 @@ window.__ModuleLoader__.load({
       const { rulebook, t } = props;
       return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-openspec-rulebook", children: [
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("style", { children: PANEL_CSS }),
+        props.reviewerSection,
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("header", { className: "dsh-openspec-rulebook-header", children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", { children: t("rulebook.title") }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { children: t("rulebook.readOnly") })
@@ -5187,6 +5424,60 @@ window.__ModuleLoader__.load({
       min-width: 84px;
       font: var(--dsw-font-xxs-12);
       color: var(--dsw-alias-label-tertiary);
+    }
+    .dsh-openspec-reviewers-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px;
+    }
+    .dsh-openspec-reviewers-field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      min-width: 0;
+      font: var(--dsw-font-xs-13);
+    }
+    .dsh-openspec-reviewers-field > span {
+      color: var(--dsw-alias-label-primary);
+      font: var(--dsw-font-xxs-strong-12);
+    }
+    .dsh-openspec-reviewers-field select {
+      box-sizing: border-box;
+      width: 100%;
+      min-height: 32px;
+      padding: 5px 8px;
+      border: 1px solid var(--dsw-alias-border-l2);
+      border-radius: var(--dsw-radius-sm);
+      background: var(--dsw-alias-bg-base);
+      color: var(--dsw-alias-label-primary);
+      font: inherit;
+    }
+    .dsh-openspec-reviewers-field select:disabled {
+      opacity: .6;
+    }
+    .dsh-openspec-reviewers-field small {
+      color: var(--dsw-alias-label-tertiary);
+      font: var(--dsw-font-xxs-12);
+    }
+    .dsh-openspec-reviewers-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .dsh-openspec-reviewers-facts {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      margin: 0;
+      padding-left: 18px;
+      color: var(--dsw-alias-label-secondary);
+      font: var(--dsw-font-xs-13);
+    }
+    .dsh-openspec-reviewers-unavailable {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      flex-wrap: wrap;
     }
     .dsh-openspec-rulebook {
       display: flex;

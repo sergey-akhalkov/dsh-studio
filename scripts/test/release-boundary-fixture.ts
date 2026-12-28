@@ -94,9 +94,9 @@ export async function createReleaseBoundaryFixture(): Promise<ReleaseBoundaryFix
     const head = git(root, ['rev-parse', 'HEAD'])
     await writeManifest(root, 'package.json', BOUNDARY_RELEASE_VERSION)
     await writeManifest(root, 'packages/setup/package.json', BOUNDARY_RELEASE_VERSION)
-    await mkdir(join(root, 'docs', 'release-notes'), { recursive: true })
+    await mkdir(join(root, 'release-notes'), { recursive: true })
     await writeFile(
-      join(root, 'docs', 'release-notes', `v${BOUNDARY_RELEASE_VERSION}.md`),
+      join(root, 'release-notes', `v${BOUNDARY_RELEASE_VERSION}.md`),
       '# fixture 6.2.0\n\nA minor release.\n',
       'utf8',
     )

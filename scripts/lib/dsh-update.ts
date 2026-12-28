@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { maxSatisfying, minVersion, valid } from 'semver'
 import { readPublishedDshVersions, resolveLatestDshVersion } from './dsh-releases.ts'
 
-/** Versions and ranges one DSH refresh writes into every owning document. */
+/** Versions and ranges one DSH refresh writes into every owning file. */
 export interface DshUpdateTarget {
   readonly dshVersion: string
   /** Open compatibility floor: newer DSH releases are accepted without a setup release. */

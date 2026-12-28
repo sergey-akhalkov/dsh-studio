@@ -1,3 +1,4 @@
+import type { ReviewerSettingsView } from './reviewers.js'
 import type { RuntimeStatus } from './runtime.js'
 
 export type RulebookWorkflowId = 'explore' | 'propose' | 'apply' | 'archive'
@@ -23,6 +24,7 @@ export interface OpenSpecRulebook {
     readonly lastError: string | null
   } | null
   readonly workflows: readonly RulebookWorkflow[]
+  readonly reviewers?: ReviewerSettingsView
 }
 
 /**
@@ -34,8 +36,10 @@ export interface OpenSpecRulebook {
 export function buildOpenSpecRulebook(
   guidance: string,
   runtime: RuntimeStatus | undefined,
+  reviewers?: ReviewerSettingsView,
 ): OpenSpecRulebook {
   return {
+    ...(reviewers === undefined ? {} : { reviewers }),
     runtime:
       runtime === undefined
         ? null
@@ -64,6 +68,7 @@ export function buildOpenSpecRulebook(
           'Appended to the delivered openspec-explore skill body at load time; the cached upstream SKILL.md and workspace files are never modified.',
           'Local user/project skills keep normal precedence; the plugin never overwrites local skill files.',
           'For substantive Explore work, the lead and Codex independently investigate and draft from the user request; the lead merges the best ideas with Codex attribution.',
+          'Options and prototypes are verified against actual contracts of the pinned/installed target version and allowed repositories before they are offered.',
         ],
       },
       {
@@ -73,9 +78,10 @@ export function buildOpenSpecRulebook(
         draft: '/openspec-propose ',
         custom: true,
         instructions:
-          'The official openspec-propose skill is loaded with the plugin-owned delivery guidance: fresh main before any code work, scope and consent, model spec review before human handoff, executable tasks and lane reviews, conformance and the full gate, integration review, GIF evidence, and the PR task including updating the branch from the current target branch and verifying no merge conflicts. The PR is opened for the human owner and is never merged by an agent.',
+          'The official openspec-propose skill is loaded with the plugin-owned delivery guidance: fresh main before any code work, scope and consent, verified feasibility of options and prototypes before user handoff, model spec review before human handoff with independent feasibility checks against real contracts and allowed scope, executable tasks and lane reviews, conformance and the full gate, integration review, GIF evidence, and the PR task including updating the branch from the current target branch and verifying no merge conflicts. The PR is opened for the human owner and is never merged by an agent.',
         notes: [
           'Official skills are materialized from the selected managed OpenSpec CLI into the plugin cache and refreshed automatically when the runtime selection changes.',
+          'Spec, lane and integration reviewers follow the configured reviewer tools and fallback order in the generated routing block.',
           'Local user/project skills keep normal precedence; missing or overridden skills are reported, and local files are never overwritten.',
           'The panel draft keeps its literal trailing space and is never submitted.',
         ],
@@ -90,8 +96,10 @@ export function buildOpenSpecRulebook(
           'The official openspec-apply-change skill is loaded with the plugin-owned delivery guidance: fresh main before any code work, scope and consent, executable tasks, lane review, conformance, full gate, integration review, GIF evidence, and the PR task including updating the branch from the current target branch and verifying no merge conflicts. The PR is opened for the human owner and is never merged by an agent.',
         notes: [
           'Official skills are materialized from the selected managed OpenSpec CLI and refreshed automatically with the runtime; local user/project skills keep precedence.',
+          'Spec, lane and integration reviewers follow the configured reviewer tools and fallback order in the generated routing block.',
           'The panel fills /openspec-apply-change <name> only for an incomplete change and never submits it.',
           'The panel Archive action keeps its completion and user-click authorization checks; it does not consult review records or a whole-spec PASS.',
+          'If the platform base, allowed scope or approved UX changes, update the plan and its review instead of applying stale feasibility assumptions.',
         ],
       },
       {

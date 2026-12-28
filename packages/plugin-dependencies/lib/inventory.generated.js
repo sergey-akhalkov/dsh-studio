@@ -1,32 +1,5 @@
 export const INVENTORY = {
     "version": 1,
-    "prerequisiteCoverage": [
-        {
-            "id": "uv",
-            "document": "docs/install.md",
-            "command": "`uv` on `PATH`"
-        },
-        {
-            "id": "rtk",
-            "document": "docs/rtk.md",
-            "command": "rtk --version"
-        },
-        {
-            "id": "python",
-            "document": "docs/install.md",
-            "command": "python -m playwright install chromium"
-        },
-        {
-            "id": "playwright",
-            "document": "docs/install.md",
-            "command": "pip install playwright"
-        },
-        {
-            "id": "ffmpeg",
-            "document": "docs/install.md",
-            "command": "ffmpeg"
-        }
-    ],
     "exclusions": {
         "build": [
             {
@@ -102,8 +75,8 @@ export const INVENTORY = {
                 "repository": "Fission-AI/OpenSpec"
             },
             "owner": {
-                "document": "docs/openspec.md",
-                "field": "Runtime configuration"
+                "document": "packages/plugin-openspec/src/host/index.ts",
+                "field": "BundleConfig"
             },
             "update": {
                 "class": "machine",
@@ -487,8 +460,8 @@ export const INVENTORY = {
                 "repository": "astral-sh/uv"
             },
             "owner": {
-                "document": "docs/install.md",
-                "field": "Prerequisites"
+                "document": "install.ps1",
+                "field": "Hindsight phase"
             },
             "update": {
                 "class": "machine",
@@ -518,12 +491,12 @@ export const INVENTORY = {
                 "repository": "rtk-ai/rtk"
             },
             "owner": {
-                "document": "docs/rtk.md",
-                "field": "Install rtk first"
+                "document": "packages/plugin-rtk/src/host/index.ts",
+                "field": "managed runtime"
             },
             "update": {
                 "class": "machine",
-                "command": "Install rtk from the project installation guide (winget or Homebrew)",
+                "command": "Install rtk with winget or Homebrew from https://github.com/rtk-ai/rtk#installation",
                 "followUp": [
                     "Run `rtk --version` and `rtk gain`."
                 ]
@@ -548,8 +521,8 @@ export const INVENTORY = {
                 "repository": "python/cpython"
             },
             "owner": {
-                "document": "docs/install.md",
-                "field": "huashu-design"
+                "document": "dsh.json",
+                "field": "installBundles.git"
             },
             "update": {
                 "class": "machine",
@@ -578,8 +551,8 @@ export const INVENTORY = {
                 "repository": "microsoft/playwright"
             },
             "owner": {
-                "document": "docs/install.md",
-                "field": "huashu-design"
+                "document": "dsh.json",
+                "field": "installBundles.git"
             },
             "update": {
                 "class": "machine",
@@ -608,8 +581,8 @@ export const INVENTORY = {
                 "repository": "FFmpeg/FFmpeg"
             },
             "owner": {
-                "document": "docs/install.md",
-                "field": "huashu-design"
+                "document": "dsh.json",
+                "field": "installBundles.git"
             },
             "update": {
                 "class": "machine",

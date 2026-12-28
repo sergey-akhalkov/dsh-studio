@@ -9,12 +9,12 @@ mutating the machine or the repository itself.
 
 ### Requirement: Single dependency inventory
 
-The system SHALL maintain one committed inventory listing every third-party upstream the setup relies on, with the value the repository pins or a statement that nothing is pinned, the document that owns that value, the plugin or feature that uses it (`usedBy`), the upstream source, an optional compatibility range, an update class, and the command or edit that refreshes it. A row SHALL declare one of the shapes: release, commit, fork, range, or presence. `usedBy` SHALL be a non-empty display label and MUST NOT replace the owning document in the pin-agreement check. OpenSpec SHALL have one unpinned managed-runtime presence row rather than a vendored-skill pin or global npm prerequisite row.
+The system SHALL maintain one committed inventory listing every third-party upstream the setup relies on, with the value the repository pins or a statement that nothing is pinned, the file that owns that value, the plugin or feature that uses it (`usedBy`), the upstream source, an optional compatibility range, an update class, and the command or edit that refreshes it. A row SHALL declare one of the shapes: release, commit, fork, range, or presence. `usedBy` SHALL be a non-empty display label and MUST NOT replace the owning file in the pin-agreement check. OpenSpec SHALL have one unpinned managed-runtime presence row rather than a vendored-skill pin or global npm prerequisite row.
 
 #### Scenario: Unpinned prerequisite
 
-- **WHEN** a prerequisite is documented but carries no version
-- **THEN** its row records that nothing is pinned and names the document that documents the command
+- **WHEN** a prerequisite carries no version
+- **THEN** its row records that nothing is pinned and names the owning source file
 - **AND** it names the plugin or feature that uses the command through `usedBy`
 
 #### Scenario: One row per upstream
@@ -31,12 +31,12 @@ The system SHALL maintain one committed inventory listing every third-party upst
 #### Scenario: UsedBy is not the owner
 
 - **WHEN** a row is displayed in the table and the prompt
-- **THEN** the used-by label comes from the row and the pin owner remains the owning document
+- **THEN** the used-by label comes from the row and the pin owner remains the owning file
 
 #### Scenario: OpenSpec runtime ownership
 
 - **WHEN** the inventory describes OpenSpec
-- **THEN** it records no repository-pinned CLI version and names the runtime-management documentation as owner
+- **THEN** it records no repository-pinned CLI version and names the runtime configuration source as owner
 - **AND** it identifies the OpenSpec plugin as consumer and the official standalone distribution as runtime source
 
 ### Requirement: Derived inventory completeness
@@ -51,22 +51,15 @@ coverage by another row.
 - **WHEN** validation runs offline
 - **THEN** each derived upstream either has its own row or is listed in another row's coverage, and a derived upstream with neither fails the run
 
-### Requirement: Prerequisite coverage and exclusions
+### Requirement: Exclusions and owning files
 
-The inventory SHALL declare a prerequisite coverage list, and validation SHALL fail when a covered
-prerequisite has no row, when a covered prerequisite's document no longer names its command, or when an
-excluded package is not build-time only. A package a shipped package depends on SHALL keep its production
-row.
+Every inventory row SHALL name an existing owning source file. Validation SHALL fail when an excluded
+package is not build-time only. A package a shipped package depends on SHALL keep its production row.
 
-#### Scenario: Covered prerequisite removed
+#### Scenario: Missing owning file
 
-- **WHEN** a row listed in the inventory's prerequisite coverage is deleted
-- **THEN** validation fails and names the missing prerequisite
-
-#### Scenario: Documented prerequisite drift
-
-- **WHEN** a covered prerequisite's declared document no longer names its command
-- **THEN** validation fails and names that prerequisite
+- **WHEN** a row's owning source file is missing
+- **THEN** validation fails and names the row and the missing file
 
 #### Scenario: Excluded packages are build-time only
 
@@ -79,28 +72,23 @@ row.
 - **THEN** the repository's build-time dependencies and host shell requirements are absent from the rows and each is named in the exclusion list with its reason
 - **AND** Windows PowerShell 5.1+ is present as a named host exclusion, and validation fails when it is missing
 
-#### Scenario: Prerequisite command tokens
-
-- **WHEN** a covered prerequisite's document contains its command only inside a longer token
-- **THEN** validation fails and names the document and the missing complete command
-
 ### Requirement: Pin agreement validation
 
-Repository validation SHALL read every owning document and fail when a row's value disagrees with its
-owning document or when a fork row disagrees with its NOTICE. It MUST run without network access and
+Repository validation SHALL read every owning source file and fail when a row's value disagrees with its
+owning source file or when a fork row disagrees with its NOTICE. It MUST run without network access and
 MUST name the disagreeing row. The OpenSpec runtime row MUST be unpinned and MUST NOT be checked
 against removed vendored skill assets or the machine's global npm installation. All unrelated pin,
-registry, fork, and owning-document checks MUST remain in effect.
+registry, fork, and owning-file checks MUST remain in effect.
 
 #### Scenario: Agreement
 
-- **WHEN** validation runs offline and every row matches its owning document
+- **WHEN** validation runs offline and every row matches its owning source file
 - **THEN** validation passes without contacting any upstream
 
 #### Scenario: Disagreement
 
-- **WHEN** a row's value differs from the document that owns it, including an installer-owned or package-owned pin
-- **THEN** validation fails and names the row, the owning document, and both values
+- **WHEN** a row's value differs from the source file that owns it, including an installer-owned or package-owned pin
+- **THEN** validation fails and names the row, the owning file, and both values
 
 #### Scenario: Fork drift
 
@@ -117,15 +105,10 @@ registry, fork, and owning-document checks MUST remain in effect.
 - **WHEN** a row matched to a production dependency, an `@` defaults pin, a `==` or installer PyPI pin, or the installer's tool install claims another registry
 - **THEN** validation fails and names the row, its registry, and the expected one
 
-#### Scenario: Documented command drift
-
-- **WHEN** a documented prerequisite install command names a version other than the value its inventory row owns
-- **THEN** validation fails and names the command and the disagreeing row
-
 #### Scenario: OpenSpec ownership drift
 
-- **WHEN** the OpenSpec row claims a repository-pinned CLI version or global npm prerequisite although its owning document defines private managed-runtime behavior
-- **THEN** validation fails and names the row and owning document
+- **WHEN** the OpenSpec row claims a repository-pinned CLI version or global npm prerequisite although its owning source file defines private managed-runtime behavior
+- **THEN** validation fails and names the row and owning file
 - **AND** validation does not compare the row against removed asset versions or a machine-installed npm version
 
 ### Requirement: Row shapes define their own comparison
@@ -407,7 +390,7 @@ A table row and an Environment item SHALL expand to show the dependency's name a
 #### Scenario: Expanded detail
 
 - **WHEN** the user expands a table row
-- **THEN** it shows the check result, used by, owning document, package or repository, refresh command, follow-up steps including the inventory pin edit, the release link, and the risk note
+- **THEN** it shows the check result, used by, owning file, package or repository, refresh command, follow-up steps including the inventory pin edit, the release link, and the risk note
 
 #### Scenario: Environment detail
 

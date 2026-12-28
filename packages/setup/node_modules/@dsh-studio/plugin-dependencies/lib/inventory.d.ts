@@ -2,7 +2,7 @@
  * The committed dependency inventory's shape and structural validation. The
  * inventory is the single authoritative list; `pnpm gen` embeds the validated
  * value into the Host module, and `validate:repo` proves agreement with every
- * owning document. This module has no runtime imports so the scripts and the
+ * owning source file. This module has no runtime imports so the scripts and the
  * Host share exactly one schema.
  */
 /** One of the five comparison shapes. */
@@ -40,7 +40,7 @@ export interface ForkSpec {
         readonly version: string;
     }>;
 }
-/** The document that owns a row's value, and the readable field inside it. */
+/** The file that owns a row's value, and the readable field inside it. */
 export interface Owner {
     readonly document: string;
     readonly field?: string;
@@ -79,12 +79,6 @@ export interface InventoryRow {
     /** Package names a row stands for when another row's pin moves with it. */
     readonly covers?: Readonly<Record<string, string>>;
 }
-/** One prerequisite the inventory promises to cover. */
-export interface PrerequisiteCoverage {
-    readonly id: string;
-    readonly document: string;
-    readonly command: string;
-}
 /** Packages and host requirements deliberately left out, each with its reason. */
 export interface Exclusions {
     readonly build: ReadonlyArray<{
@@ -99,7 +93,6 @@ export interface Exclusions {
 /** The whole document. */
 export interface Inventory {
     readonly version: 1;
-    readonly prerequisiteCoverage: readonly PrerequisiteCoverage[];
     readonly exclusions: Exclusions;
     readonly rows: readonly InventoryRow[];
 }

@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import { type Config } from './config.js';
 /** Cordis plugin name, equal to the package name. */
 export declare const name = "@dsh-studio/plugin-weekly-git-cleanup";
+export { Config } from './config.js';
 /** Schedule owns the task; sessionController supplies the first Session's creation provider. */
 export declare const inject: string[];
 /**

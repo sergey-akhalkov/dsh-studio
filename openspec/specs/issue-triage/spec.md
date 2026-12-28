@@ -71,27 +71,27 @@ breakage, then flake. An issue beyond the cap MUST receive a deferral comment an
 
 ### Requirement: A proposal is a draft
 
-A triage run SHALL write one change draft per cluster under `.dsh/workflows/drafts/<name>/` and MUST
-NOT create `openspec/changes/<name>/` itself.
+A triage run SHALL write one change draft per cluster under `.dsh/issue-triage/drafts/<name>/` and
+MUST NOT create `openspec/changes/<name>/` itself.
 
 #### Scenario: A drafted cluster
 
 - **WHEN** a cluster is promoted to a proposal
 - **THEN** its requirements, architecture, and interface drafts exist under
-  `.dsh/workflows/drafts/<name>/` and no change directory exists yet
+  `.dsh/issue-triage/drafts/<name>/` and no change directory exists yet
 
 ### Requirement: Promotion enters the normal intake
 
-After the owner's promotion decision, the agent MUST invoke `openspec new change <name>` through the
-Harness shell tool, which is the call the intake gate matches. A direct CLI invocation outside the
-Harness session does not start the intake and MUST NOT be the documented promotion path. The
-intake's approval decides the spec before implementation.
+After the owner promotes a draft, the lead SHALL invoke the normal OpenSpec propose workflow and
+carry the draft into its artifacts. The propose workflow's independent spec review decides
+readiness before implementation. A direct `openspec new change` call MUST NOT be the documented
+promotion path.
 
 #### Scenario: Promotion starts the intake
 
 - **WHEN** the owner decides to promote a draft
-- **THEN** the agent invokes `openspec new change <name>` through the Harness shell tool and the
-  intake's approval decides the spec before implementation
+- **THEN** the lead invokes the packaged OpenSpec propose workflow and its independent spec review
+  decides readiness before implementation
 
 ### Requirement: GitHub writes are lead-only and idempotent
 

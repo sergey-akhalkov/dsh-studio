@@ -116,7 +116,7 @@ describe.skipIf(process.platform !== 'win32')('dogfood legacy refusal', () => {
       expect(result.status).toBe(1)
       expect(output).toContain('@dsh-setup/setup')
       expect(output).toContain('@dsh-setup/plugin-ponytail')
-      expect(output).toContain('Rehearse the copy-only migration in docs/install.md')
+      expect(output).toContain('Rehearse the copy-only migration on a throwaway copy')
       expect(output).toContain('left unchanged')
       expect(existsSync(marker)).toBe(false)
       expect(profileSnapshot(profile)).toEqual(before)
@@ -511,7 +511,7 @@ describe('retiredOwnerRowsNotice', () => {
     expect(notice.rows).toEqual(['dsh-setup-nuphus-mcp', 'dsh-setup-goal-continuity'])
     expect(notice.warning).toContain('not migrated')
     expect(notice.warning).toContain('dsh-studio-goal-continuity')
-    expect(notice.warning).toContain('docs/install.md#retarget-profile-patch-overrides')
+    expect(notice.warning).toContain('Retarget the override by hand')
   })
 
   it('reports nothing when no retired rows are present', () => {

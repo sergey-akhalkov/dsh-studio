@@ -143,6 +143,7 @@ async function makeHarness(
     encoder?: Encoder
     spawn?: (args: string[]) => SpawnedProcess
     run?: ProcessRunner['run']
+    runtime?: RuntimeProvider
   } = {},
 ) {
   const workspace = await mkdtemp(join(tmpdir(), 'recorder-test-'))
@@ -182,7 +183,7 @@ async function makeHarness(
         return { code: 0, signal: null, stderr: '', stdout: '', timedOut: false }
       }),
   }
-  const runtime: RuntimeProvider = {
+  const runtime: RuntimeProvider = options.runtime ?? {
     platform: 'win32',
     async resolve() {
       return { ffmpeg: 'ffmpeg.exe', gifski: 'gifski.exe' }
@@ -922,6 +923,34 @@ describe('RecordingManager lifecycle', () => {
     ).rejects.toThrow()
   })
 
+  it('fails an active recording when the renderer switches away from the owning session', async () => {
+    const harness = await makeHarness()
+    const started = await harness.manager.execute(
+      { operation: 'start', requestId: 'session-switch' },
+      { agent: harness.agent },
+    )
+    harness.report.sessionId = 'session-other'
+    await new Promise((resolve) => setTimeout(resolve, 350))
+    const status = await harness.manager.execute(
+      { operation: 'status', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    expect(status.state).toBe('failed')
+    expect(status.error?.code).toBe('preview_unavailable')
+    await expect(
+      readFile(
+        join(
+          harness.workspace,
+          '.dsh',
+          'design',
+          'recordings',
+          started.recordingId!,
+          'recording.gif',
+        ),
+      ),
+    ).rejects.toThrow()
+  })
+
   it('prevents a pending encoder from publishing after cancel', async () => {
     let releaseEncoder: (() => void) | undefined
     let encoderStarted = false
@@ -1263,6 +1292,57 @@ describe('RecordingManager lifecycle', () => {
     ).rejects.toThrow(/window_mapping_unavailable|No capturable/)
   })
 
+  it('refuses a minimized DSH window and reports unsupported platforms without spawning', async () => {
+    const minimized = await makeHarness({
+      windows: [
+        {
+          hwnd: '4242',
+          title: 'DeepSeek Harness',
+          className: 'Chrome_WidgetWin_1',
+          processId: 1,
+          executablePath: process.execPath,
+          clientX: 0,
+          clientY: 0,
+          clientWidth: 1400,
+          clientHeight: 900,
+          visible: true,
+          minimized: true,
+        },
+      ],
+    })
+    await expect(
+      minimized.manager.execute(
+        { operation: 'start', requestId: 'minimized' },
+        { agent: minimized.agent },
+      ),
+    ).rejects.toThrow(/window_mapping_unavailable|No capturable/)
+    expect(minimized.spawnCalls).toHaveLength(0)
+
+    for (const platform of ['darwin', 'linux'] as const) {
+      const unsupported = await makeHarness({
+        runtime: {
+          platform,
+          async resolve() {
+            throw new Error('Computer Use recording is available only on Windows Desktop.')
+          },
+        },
+      })
+      await expect(
+        unsupported.manager.execute(
+          { operation: 'start', requestId: `unsupported-${platform}` },
+          { agent: unsupported.agent },
+        ),
+      ).rejects.toThrow(/only on Windows Desktop/)
+      expect(unsupported.spawnCalls).toHaveLength(0)
+      const status = await unsupported.manager.execute(
+        { operation: 'status' },
+        { agent: unsupported.agent },
+      )
+      expect(status.availability?.available).toBe(false)
+      expect(status.availability?.platform).toBe(platform)
+    }
+  })
+
   it('maps two DSH windows by screen position and isolates concurrent session recordings', async () => {
     const workspace = await mkdtemp(join(tmpdir(), 'recorder-multi-'))
     const base = report(10_000) as never as ClientReport
@@ -1390,6 +1470,11 @@ describe('RecordingManager lifecycle', () => {
     expect(one.recordingId).not.toBe(two.recordingId)
     expect(spawnCalls[0]!.join(' ')).toContain('hwnd=1111')
     expect(spawnCalls[1]!.join(' ')).toContain('hwnd=2222')
+    const foreignStatus = await manager.execute(
+      { operation: 'status', recordingId: one.recordingId },
+      { agent: secondAgent },
+    )
+    expect(foreignStatus.error?.code).toBe('access_denied')
     const stoppedOne = await manager.execute(
       { operation: 'stop', recordingId: one.recordingId },
       { agent: firstAgent },

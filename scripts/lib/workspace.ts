@@ -8,7 +8,7 @@ export const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..', '.
 /**
  * Documented cap for the workspace instruction file (`AGENTS.md`): 16,000
  * bytes, about 4,000 estimated tokens at the repository's bytes / 4 metric.
- * The file is injected on every request, so detail belongs in `docs/`.
+ * The file is injected on every request, so keep only what agents need.
  */
 export const INSTRUCTION_FILE_BUDGET_BYTES = 16_000
 
@@ -33,7 +33,7 @@ export function checkInstructionBudget(text: string, file = 'AGENTS.md'): Instru
     file,
     bytes,
     budget,
-    problem: `${file} is ${bytes} bytes, over the ${budget}-byte workspace instruction budget; move detail into docs/`,
+    problem: `${file} is ${bytes} bytes, over the ${budget}-byte workspace instruction budget; delete stale detail or keep it in code and tests`,
   }
 }
 

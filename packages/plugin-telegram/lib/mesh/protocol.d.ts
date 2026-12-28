@@ -34,6 +34,11 @@ export interface ConnectorEvent {
     readonly text?: string;
     readonly turn?: number;
     readonly notify?: boolean;
+    /** Final assistant text of a turn whose earlier messages were streamed or suppressed. */
+    readonly final?: {
+        readonly seq: number;
+        readonly text: string;
+    };
     readonly createdAt: number;
 }
 /** One option of a relayed user question. */
@@ -255,6 +260,8 @@ export interface HubTopic {
     readonly title: string;
     readonly createdAt: number;
     readonly pinnedMessageId?: number;
+    /** Stream every assistant message and GUI prompt echo; absent or false is completion-only. */
+    readonly verbose?: boolean;
 }
 /** Complete replicated Hub state; every mutation is a deterministic command. */
 export interface HubState {
@@ -313,6 +320,13 @@ export type HubCommand = {
 } | {
     readonly type: 'topic.bind';
     readonly topic: HubTopic;
+} | {
+    readonly type: 'topic.patch';
+    readonly nodeId: string;
+    readonly sessionId: string;
+    readonly title?: string;
+    readonly verbose?: boolean;
+    readonly pinnedMessageId?: number;
 } | {
     readonly type: 'actions.register';
     readonly actions: Readonly<Record<string, HubAction>>;

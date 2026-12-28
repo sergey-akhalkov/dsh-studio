@@ -4,6 +4,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import { runProcess } from './process.js';
+import { formatReviewerRouting } from './reviewers.js';
 import { compareVersions } from './runtime.js';
 const PROVIDER_NAME = 'dsh-studio-openspec';
 const SECTION_NAME = 'dsh-studio:change-delegation';
@@ -208,11 +209,13 @@ export class OpenSpecSkills {
     cacheDir;
     guidance;
     exploreGuidance;
+    reviewers;
     log;
     runner;
     constructor(options) {
         this.cacheDir = options.cacheDir;
         this.log = options.log;
+        this.reviewers = options.reviewers ?? (() => ({}));
         this.runner = options.runner ?? runProcess;
         this.guidance = readGuidance({ key: 'delivery', label: 'delivery-guidance.md' });
         this.exploreGuidance = readGuidance({ key: 'explore', label: 'explore-context.md' });
@@ -292,7 +295,9 @@ export class OpenSpecSkills {
                         kind: 'directory',
                         path: dirname(skill.file).replaceAll('\\', '/'),
                     },
-                    content: `${stripFrontmatter(raw)}${GUIDANCE_SKILLS.has(skill.name) ? `\n\n${this.guidance}` : ''}${skill.name === EXPLORE_SKILL ? `\n\n${this.exploreGuidance}` : ''}${adapterNote(catalog.version)}`,
+                    content: `${stripFrontmatter(raw)}${GUIDANCE_SKILLS.has(skill.name)
+                        ? `\n\n${this.guidance}\n${formatReviewerRouting(this.reviewers())}`
+                        : ''}${skill.name === EXPLORE_SKILL ? `\n\n${this.exploreGuidance}` : ''}${adapterNote(catalog.version)}`,
                 };
             },
         };
@@ -332,12 +337,14 @@ export function registerOpenSpecSkills(ctx, runtime, log, options = {}) {
     const cacheDir = runtime.status().cacheDir ?? runtime.config?.cacheDir;
     if (registry !== undefined && cacheDir !== undefined) {
         try {
-            skills = new OpenSpecSkills({
+            const instance = new OpenSpecSkills({
                 cacheDir,
                 log,
                 ...(options.runner === undefined ? {} : { runner: options.runner }),
+                ...(options.reviewers === undefined ? {} : { reviewers: options.reviewers }),
             });
-            registry.registerProvider(() => skills.provider());
+            skills = instance;
+            registry.registerProvider(() => instance.provider());
         }
         catch (error) {
             log(`OpenSpec skills were not registered: ${error instanceof Error ? error.message : String(error)}`);

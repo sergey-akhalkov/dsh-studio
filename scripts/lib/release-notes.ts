@@ -11,7 +11,7 @@ import { markdownProseLines } from './release-markdown.ts'
  */
 
 /** The directory and file the release commit carries. */
-export const RELEASE_NOTES_DIRECTORY = 'docs/release-notes'
+export const RELEASE_NOTES_DIRECTORY = 'release-notes'
 
 /** A runaway or hostile draft cannot bloat the tracked file. */
 const MAX_SUMMARY_LINES = 200

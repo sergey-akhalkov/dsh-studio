@@ -21,11 +21,20 @@ describe('weekly-git-cleanup published package', () => {
     }
     expect(manifest.files).toContain('lib/*.js')
     expect(manifest.files).toContain('assets/weekly-cleanup.md')
-    for (const file of ['index.js', 'config.js', 'prompt.js', 'schedule.js', 'state.js']) {
+    for (const file of [
+      'index.js',
+      'config.js',
+      'lifecycle.js',
+      'prompt.js',
+      'schedule.js',
+      'state.js',
+    ]) {
       expect(existsSync(join(packageDir, 'lib', file))).toBe(true)
       expect(existsSync(join(vendored, 'lib', file))).toBe(true)
     }
     expect(existsSync(join(vendored, 'assets', 'weekly-cleanup.md'))).toBe(true)
+    expect(existsSync(join(packageDir, 'lib', 'client.js'))).toBe(true)
+    expect(existsSync(join(vendored, 'lib', 'client.js'))).toBe(true)
   })
 
   it('imports the vendored setup copy without missing modules', async () => {
@@ -34,10 +43,26 @@ describe('weekly-git-cleanup published package', () => {
       name: string
       inject: string[]
       apply: unknown
+      Config?: { type?: string }
     }
     expect(plugin.name).toBe('@dsh-studio/plugin-weekly-git-cleanup')
     expect(plugin.inject).toEqual(['schedule', 'sessionController'])
     expect(typeof plugin.apply).toBe('function')
+    expect(plugin.Config?.type).toBe('object')
+  })
+
+  it('exports the lifecycle companion without the worker Config schema', async () => {
+    const url = `${pathToFileURL(join(vendored, 'lib', 'lifecycle.js')).href}?t=${String(Date.now())}`
+    const lifecycle = (await import(url)) as {
+      name: string
+      inject: string[]
+      apply: unknown
+      Config?: unknown
+    }
+    expect(lifecycle.name).toBe('@dsh-studio/plugin-weekly-git-cleanup/lifecycle')
+    expect(lifecycle.inject).toEqual(['schedule'])
+    expect(typeof lifecycle.apply).toBe('function')
+    expect(lifecycle.Config).toBeUndefined()
   })
 
   it('ships the lifecycle companion as a hidden group row', () => {
@@ -52,7 +77,7 @@ describe('weekly-git-cleanup published package', () => {
         },
         {
           id: 'dsh-studio-weekly-git-cleanup-lifecycle',
-          name: '@dsh-studio/plugin-weekly-git-cleanup',
+          name: '@dsh-studio/plugin-weekly-git-cleanup/lifecycle',
           group: true,
           config: [],
         },

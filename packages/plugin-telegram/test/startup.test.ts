@@ -12,16 +12,24 @@ interface FakeHost {
   readonly info: string[]
   readonly warn: string[]
   readonly disposers: (() => void)[]
+  readonly sections: { readonly name: string; readonly text: string }[]
 }
 
 function fakeHost(): FakeHost {
   const info: string[] = []
   const warn: string[] = []
   const disposers: (() => void)[] = []
+  const sections: { readonly name: string; readonly text: string }[] = []
   const services: Record<string, unknown> = {
     sessions: { get: () => undefined },
     sessionController: {},
     sessionTitle: { get: () => undefined },
+    systemPrompt: {
+      section: (section: { readonly name: string; readonly text: string }) => {
+        sections.push(section)
+        return () => undefined
+      },
+    },
   }
   const ctx = {
     logger: (name: string) => {
@@ -52,7 +60,7 @@ function fakeHost(): FakeHost {
       if (typeof disposer === 'function') disposers.push(disposer)
     },
   } as unknown as Context
-  return { ctx, info, warn, disposers }
+  return { ctx, info, warn, disposers, sections }
 }
 
 function freeTcpPort(): Promise<number> {
@@ -130,6 +138,7 @@ describe('telegram plugin entry point', () => {
         await new Promise<void>((resolve) => setTimeout(resolve, 25))
       }
       expect(host.warn).toEqual([])
+      expect(host.sections).toEqual([])
     } finally {
       for (const disposer of host.disposers) disposer()
       names.forEach((name, index) => {

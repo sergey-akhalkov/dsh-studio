@@ -6,12 +6,6 @@ export interface PolicyProblem {
   readonly message: string
 }
 
-const HISTORICAL_FILES = new Set([
-  'docs/openspec-status.md',
-  'docs/exploratory-testing-acceptance.md',
-  'docs/issue-triage-acceptance.md',
-])
-
 const REMOVED_WORKFLOWS_PATTERNS: ReadonlyArray<{ label: string; pattern: RegExp }> = [
   { label: 'call', pattern: /\bworkflows\s*\(/u },
   { label: 'run path', pattern: /\.dsh\/workflows\b/u },
@@ -62,8 +56,7 @@ function normalized(path: string): string {
 export function isPolicyRecordOrFixture(path: string): boolean {
   const value = normalized(path)
   if (value.startsWith('openspec/')) return true
-  if (value.startsWith('docs/release-notes/')) return true
-  if (HISTORICAL_FILES.has(value)) return true
+  if (value.startsWith('release-notes/')) return true
   return /(?:^|\/)test\/fixtures\/negative\//u.test(value)
 }
 

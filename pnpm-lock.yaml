@@ -297,6 +297,9 @@ importers:
 
   packages/plugin-openspec:
     dependencies:
+      '@deepseek-ai/schemastery':
+        specifier: ~3.18.5
+        version: 3.18.5
       fflate:
         specifier: 0.8.3
         version: 0.8.3
@@ -430,6 +433,10 @@ importers:
         version: 4.3.0
 
   packages/plugin-weekly-git-cleanup:
+    dependencies:
+      '@deepseek-ai/schemastery':
+        specifier: ~3.18.5
+        version: 3.18.5
     devDependencies:
       '@deepseek-ai/cordis':
         specifier: 4.3.0

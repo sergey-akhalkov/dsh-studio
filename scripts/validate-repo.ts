@@ -54,7 +54,7 @@ function checkInstructionFile(problems: string[]): InstructionBudget {
   return budget
 }
 
-/** The inventory is derived from every owning document, never trusted as a list. */
+/** The inventory is derived from every owning source file, never trusted as a list. */
 function checkDependencyInventory(problems: string[]): void {
   try {
     const inventory = loadInventory(readFileSync(join(rootDir, INVENTORY_PATH), 'utf8'))

@@ -5,33 +5,6 @@ Safely maintain Explore-conditional project context for the official OpenSpec Ex
 
 ## Requirements
 
-### Requirement: Official Explore through supported project context
-
-The plugin SHALL customize official `openspec-explore` only through the string `context` field of an existing project configuration, scoped to official Explore or explicit Explore requests. It MUST NOT add a skill, provider, alias, always-on section, root prompt loader, or modify skill files.
-
-#### Scenario: Official Explore reads project context
-
-- **WHEN** official Explore reads the effective project's configuration
-- **THEN** its context includes the safely maintained managed guidance alongside the preserved user context
-- **AND** the guidance supplements the official workflow without changing its invocation
-
-#### Scenario: Another workflow reads the same context
-
-- **WHEN** Propose, Apply, Archive, or another non-Explore workflow receives project context
-- **THEN** the managed Explore condition does not activate collaboration or report instructions for that workflow
-
-#### Scenario: User-owned workflow override
-
-- **WHEN** a higher-precedence local skill overrides an official workflow
-- **THEN** the plugin preserves its precedence and contents
-- **AND** it does not claim that maintaining project context makes the override follow official Explore behavior
-
-#### Scenario: No independent prompt contribution
-
-- **WHEN** the plugin mounts or a session begins
-- **THEN** it registers no workflow skill, alias, always-on delegation section, or root-guidance prompt loader
-- **AND** the former bundled skills and workflow addenda are not loaded
-
 ### Requirement: Existing project configuration only
 
 Context management SHALL use an existing OpenSpec root's `config.yaml`, or `config.yml` only when absent. It MUST NOT create roots, configs, or projects, or fall back from an unsupported preferred file. A missing `context` field MAY be added; an existing one MUST decode as a string.
@@ -515,3 +488,40 @@ Disabling or uninstalling the plugin SHALL stop synchronization and prevent late
 
 - **WHEN** the plugin is removed while synchronization is pending
 - **THEN** pending work cannot later publish a configuration change
+
+### Requirement: Official Explore through delivered skill guidance
+
+The plugin SHALL append its Explore-conditional collaboration guidance to the loaded body of the
+delivered `openspec-explore` skill, before the adapter note, scoped to official Explore or explicit
+Explore requests. It MUST NOT modify cached upstream skill files or any workspace file, including
+`openspec/config.yaml`, and MUST NOT register a pre-step context synchronization hook.
+
+#### Scenario: Official Explore loads the delivered guidance
+
+- **WHEN** the model loads the plugin-delivered `openspec-explore` skill
+- **THEN** its body includes `## DSH Explore collaboration` before the adapter note
+- **AND** the cached upstream `SKILL.md` remains unchanged
+
+#### Scenario: Another workflow loads no Explore guidance
+
+- **WHEN** the model loads Propose, Update, Apply, Sync, or Archive
+- **THEN** the delivered body contains no Explore collaboration guidance
+
+#### Scenario: Workspace files stay untouched
+
+- **WHEN** the plugin mounts, serves skills, or an agent step runs
+- **THEN** no workspace file, including `openspec/config.yaml`, is created or modified
+
+#### Scenario: User-owned workflow override
+
+- **WHEN** a higher-precedence local skill overrides an official workflow
+- **THEN** the plugin preserves its precedence and contents
+- **AND** the override receives no plugin-owned Explore guidance
+
+#### Scenario: No independent prompt contribution
+
+- **WHEN** the plugin mounts or a session begins
+- **THEN** Explore customization registers no Explore-specific alias, always-on delegation section,
+  or root-guidance prompt loader
+- **AND** the plugin's general workflow skill delivery and change-delegation pointer remain governed
+  by `openspec-skills`

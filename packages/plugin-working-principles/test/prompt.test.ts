@@ -28,4 +28,15 @@ describe('working-principles fallback prompt', () => {
     expect(contract).toContain('fetch the latest main from origin')
     expect(contract).toContain('never from a stale main')
   })
+
+  it('states the code-first rule', () => {
+    expect(contract).toContain('The code is the only source of truth')
+    expect(contract).toContain('comment only the why')
+  })
+
+  it('tells agents to send finished artifacts to Telegram when the tool is available', () => {
+    expect(contract).toContain('`telegram_send_file`')
+    expect(contract).toContain('HTML reports, GIFs, screenshots')
+    expect(contract).toContain('to Telegram before ending the turn')
+  })
 })

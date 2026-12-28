@@ -66,7 +66,7 @@ describe('scanSecrets', () => {
 
   it('reports private key material', () => {
     const marker = ['-----BEGIN', 'OPENSSH', 'PRIVATE KEY-----'].join(' ')
-    expect(scanSecrets([file('docs/key.md', marker)])).toHaveLength(1)
+    expect(scanSecrets([file('notes/key.md', marker)])).toHaveLength(1)
   })
 
   it('accepts ordinary documentation', () => {
@@ -82,14 +82,14 @@ describe('readRepositoryFiles', () => {
       '.gitignore',
       '.huashu-design/\n.agents/\n.cache-state/\nignored-by-gitignore.md\n',
     )
-    writeFixture(root, 'docs/tracked.md', `root: ${WINDOWS_PATH}\n`)
+    writeFixture(root, 'notes/tracked.md', `root: ${WINDOWS_PATH}\n`)
     writeFixture(
       root,
       'packages/setup/node_modules/@dsh-studio/plugin-x/lib/index.js',
       `${PRIVATE_KEY_MARKER}\n`,
     )
-    writeFixture(root, 'docs/untracked.md', 'ordinary untracked note\n')
-    writeFixture(root, 'docs/отчёт с пробелом.md', 'unicode name\n')
+    writeFixture(root, 'notes/untracked.md', 'ordinary untracked note\n')
+    writeFixture(root, 'notes/отчёт с пробелом.md', 'unicode name\n')
     writeFixture(root, '.huashu-design/out.md', 'ignored output\n')
     writeFixture(root, '.agents/worktrees/old/x.md', 'ignored worktree\n')
     writeFixture(root, '.cache-state/state.md', 'ignored cache state\n')
@@ -102,7 +102,7 @@ describe('readRepositoryFiles', () => {
         'add',
         '--',
         '.gitignore',
-        'docs/tracked.md',
+        'notes/tracked.md',
         'packages/setup/node_modules/@dsh-studio/plugin-x/lib/index.js',
       ],
       { cwd: root },
@@ -110,12 +110,12 @@ describe('readRepositoryFiles', () => {
 
     const files = readRepositoryFiles(root)
     expect(files.map((entry) => entry.path).sort()).toEqual([
-      'docs/tracked.md',
-      'docs/untracked.md',
-      'docs/отчёт с пробелом.md',
+      'notes/tracked.md',
+      'notes/untracked.md',
+      'notes/отчёт с пробелом.md',
       'packages/setup/node_modules/@dsh-studio/plugin-x/lib/index.js',
     ])
-    expect(scanMachinePaths(files).map((problem) => problem.path)).toEqual(['docs/tracked.md'])
+    expect(scanMachinePaths(files).map((problem) => problem.path)).toEqual(['notes/tracked.md'])
     expect(scanSecrets(files).map((problem) => problem.path)).toEqual([
       'packages/setup/node_modules/@dsh-studio/plugin-x/lib/index.js',
     ])

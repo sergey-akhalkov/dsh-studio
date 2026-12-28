@@ -8,5 +8,6 @@
 rows:
   - id: dsh-studio-weekly-git-cleanup
   - id: dsh-studio-weekly-git-cleanup-lifecycle
+    name: "@dsh-studio/plugin-weekly-git-cleanup/lifecycle"
     group: true
     config: []

@@ -826,7 +826,6 @@ export class OpenSpecRuntimeManager {
         this.selection = next;
         this.phase = 'ready';
         if (previous === undefined ||
-            previous.executable !== next.executable ||
             previous.version !== next.version ||
             previous.source !== next.source ||
             previous.generation !== next.generation)

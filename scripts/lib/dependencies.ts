@@ -1,7 +1,7 @@
 /**
  * Dependency-inventory validation: derives the required upstream set from the
- * owning documents, proves every derived upstream has exactly one row, and
- * fails when a row's pin disagrees with the document that owns it. Runs fully
+ * repository, proves every derived upstream has exactly one row, and
+ * fails when a row's pin disagrees with the file that owns it. Runs fully
  * offline. The inventory schema itself lives in the plugin package so the Host
  * and this validator share one definition.
  */
@@ -161,21 +161,6 @@ function workspaceManifests(repo: RepoSource): WorkspaceManifest[] {
 }
 
 /** A row keyed by the third-party package it describes. */
-/** True when the command appears as complete tokens, not inside a longer token. */
-function containsCommand(document: string, command: string): boolean {
-  const token = /[A-Za-z0-9_@./=~-]/u
-  let index = document.indexOf(command)
-  while (index !== -1) {
-    const before = index === 0 ? '' : (document[index - 1] ?? '')
-    const after = document[index + command.length] ?? ''
-    if ((before === '' || !token.test(before)) && (after === '' || !token.test(after))) {
-      return true
-    }
-    index = document.indexOf(command, index + 1)
-  }
-  return false
-}
-
 function rowForPackage(rows: readonly InventoryRow[], name: string): InventoryRow[] {
   return rows.filter((row) => {
     if (row.source.kind === 'npm' || row.source.kind === 'pypi') return row.source.package === name
@@ -205,13 +190,12 @@ export function checkDependencies(inventory: Inventory, repo: RepoSource): strin
   }
 
   const rows = inventory.rows
-  const rowById = new Map(rows.map((row) => [row.id, row]))
 
   // Row-level shape and display checks.
   for (const row of rows) {
     const where = `row "${row.id}"`
     if (repo.read(row.owner.document) === undefined) {
-      fail(`${where}: owning document "${row.owner.document}" is missing`)
+      fail(`${where}: owning file "${row.owner.document}" is missing`)
     }
     if (row.shape === 'release') {
       if (row.pinned !== null && !validVersionText(row.pinned)) {
@@ -673,39 +657,12 @@ export function checkDependencies(inventory: Inventory, repo: RepoSource): strin
     }
   }
 
-  // 7. Declared prerequisite coverage: every entry has a row and the row's document still names the command.
-  const coverageIds = new Set<string>()
-  for (const entry of inventory.prerequisiteCoverage) {
-    coverageIds.add(entry.id)
-    const row = rowById.get(entry.id)
-    if (row === undefined) {
-      fail(`prerequisite coverage "${entry.id}" has no inventory row`)
-      continue
-    }
-    if (row.owner.document !== entry.document) {
-      fail(
-        `prerequisite coverage "${entry.id}" names ${entry.document}, row owner is ${row.owner.document}`,
-      )
-    }
-    const document = repo.read(entry.document)
-    if (document === undefined) {
-      fail(`prerequisite coverage "${entry.id}": ${entry.document} is missing`)
-    } else if (!containsCommand(document, entry.command)) {
-      fail(
-        `prerequisite coverage "${entry.id}": ${entry.document} no longer contains its command "${entry.command}" as complete tokens`,
-      )
-    }
-  }
   for (const row of rows.filter((candidate) => candidate.shape === 'presence')) {
     if (row.presence?.locations.includes('managed-runtime') === true) {
       if (row.id !== 'openspec-runtime') {
         fail(`row "${row.id}" uses managed-runtime presence but is not the OpenSpec runtime row`)
       }
       if (row.pinned !== null) fail('OpenSpec runtime row must be unpinned')
-      continue
-    }
-    if (!coverageIds.has(row.id)) {
-      fail(`row "${row.id}" is a documented prerequisite but is missing from prerequisite coverage`)
     }
   }
 
@@ -732,9 +689,9 @@ export function checkDependencies(inventory: Inventory, repo: RepoSource): strin
         'openspec-runtime: the row must observe the managed-runtime presence, not ambient commands',
       )
     }
-    if (openspec.owner.document !== 'docs/openspec.md') {
+    if (openspec.owner.document !== 'packages/plugin-openspec/src/host/index.ts') {
       fail(
-        `openspec-runtime: the row owner must be docs/openspec.md, not ${openspec.owner.document}`,
+        `openspec-runtime: the row owner must be packages/plugin-openspec/src/host/index.ts, not ${openspec.owner.document}`,
       )
     }
     if (openspec.source.kind !== 'github' || openspec.source.repository !== 'Fission-AI/OpenSpec') {

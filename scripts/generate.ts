@@ -85,7 +85,7 @@ function main(): number {
   )
   const inventoryProblems = checkDependencies(inventory, proposedRepo(expected))
   if (inventoryProblems.length > 0 && !CHECK) {
-    console.error('generated inventory disagrees with its owning documents:')
+    console.error('generated inventory disagrees with its owning source files:')
     for (const problem of inventoryProblems) console.error(`  ${problem}`)
     return 1
   }

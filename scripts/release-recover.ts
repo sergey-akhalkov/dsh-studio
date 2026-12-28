@@ -257,7 +257,7 @@ export function recoverRelease(options: RecoverOptions): RecoverResult {
           `the completed issues of Release-Base..Release-Head could not be read: ${completed.reason}`,
         )
       }
-      const notes = command('git', ['show', `${sha}:docs/release-notes/v${version}.md`])
+      const notes = command('git', ['show', `${sha}:release-notes/v${version}.md`])
       const problems = validateAutomatedReleaseCommit({
         trailers,
         message: message.stdout,

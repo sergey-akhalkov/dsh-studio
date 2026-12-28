@@ -1,3 +1,4 @@
+import z from '@deepseek-ai/schemastery';
 /** Row configuration accepted by the weekly cleanup plugin. */
 export interface Config {
     /** ISO weekday 1-7 of the weekly rule; defaults to Monday. */
@@ -12,6 +13,8 @@ export interface Config {
     agentPreset?: string;
     /** Absolute path of the effective DSH JSON Workspace registry. */
     workspaceRegistryFile?: string;
+    /** Force-remove linked worktrees idle for at least this many days; defaults to 28 (4 weeks). */
+    forceWorktreeDays?: number;
 }
 /** Resolved configuration used to create the task and render its prompt. */
 export interface Options {
@@ -21,13 +24,18 @@ export interface Options {
     readonly cwd?: string;
     readonly agentPreset?: string;
     readonly workspaceRegistryFile: string;
+    readonly forceWorktreeDays: number;
 }
 export declare const DEFAULT_WEEKDAY = 1;
 export declare const DEFAULT_TIME = "04:00:00";
 export declare const DEFAULT_TIME_ZONE = "Europe/Moscow";
+export declare const DEFAULT_FORCE_WORKTREE_DAYS = 28;
+export declare const MIN_FORCE_WORKTREE_DAYS = 1;
+export declare const MAX_FORCE_WORKTREE_DAYS = 365;
 /**
  * Resolve config with explicit defaults and reject malformed values before
  * any task is created. Machine-local paths come from the config or environment,
  * never from tracked defaults.
  */
 export declare function resolveConfig(raw?: unknown, env?: NodeJS.ProcessEnv, home?: string): Options;
+export declare const Config: ReturnType<typeof z.object>;
