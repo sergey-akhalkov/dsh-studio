@@ -49,10 +49,10 @@
 - [x] 2.3 Full gate — run the integrated affected checks (`pnpm exec vitest run
   packages/plugin-openspec/test`, `pnpm exec tsc -p tsconfig.check.json`, `pnpm exec biome check .`,
   `node scripts/generate.ts --check`, `pnpm validate:repo`) and record results.
-- [ ] 2.4 Integration review — an independent read-only reviewer checks the combined tree and
+- [x] 2.4 Integration review — an independent read-only reviewer checks the combined tree and
   verifies the conformance matrix; record PASS or blockers in
   `openspec/changes/bake-approved-design/reviews/integration-review.md`.
-- [ ] 2.5 GIF — this change has no visible runtime behavior; record that a GIF is not applicable.
+- [x] 2.5 GIF — this change has no visible runtime behavior; record that a GIF is not applicable.
 - [ ] 2.6 PR — fetch the target branch, merge or rebase it into the working branch, rerun required
   checks if the base changed, push and open the PR with the change link, review records and gate
   results only after the owner authorizes publication; resolve every conflict, rerun the full gate
