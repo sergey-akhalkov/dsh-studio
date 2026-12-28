@@ -622,25 +622,28 @@ window.__ModuleLoader__.load({
         },
         [key]
       );
-      const refresh = (0, import_react.useCallback)(async (force = false) => {
-        if (offlineRef.current && !force) return;
-        try {
-          const current = resultRef.current;
-          const next = await fetchSession(
-            target.nodeId,
-            target.sessionId,
-            current === null ? void 0 : current.cursor
-          );
-          applyResult(next, current !== null);
-        } catch (cause) {
-          const code = cause instanceof ApiError ? cause.code : "network";
-          const message = cause instanceof Error ? cause.message : "read failed";
-          setOffline(true);
-          offlineRef.current = true;
-          setError(`${target.nodeId}: ${message}`);
-          if (code === "session-not-found") setResult(null);
-        }
-      }, [applyResult, target.nodeId, target.sessionId]);
+      const refresh = (0, import_react.useCallback)(
+        async (force = false) => {
+          if (offlineRef.current && !force) return;
+          try {
+            const current = resultRef.current;
+            const next = await fetchSession(
+              target.nodeId,
+              target.sessionId,
+              current === null ? void 0 : current.cursor
+            );
+            applyResult(next, current !== null);
+          } catch (cause) {
+            const code = cause instanceof ApiError ? cause.code : "network";
+            const message = cause instanceof Error ? cause.message : "read failed";
+            setOffline(true);
+            offlineRef.current = true;
+            setError(`${target.nodeId}: ${message}`);
+            if (code === "session-not-found") setResult(null);
+          }
+        },
+        [applyResult, target.nodeId, target.sessionId]
+      );
       (0, import_react.useEffect)(() => {
         draftRef.current = drafts.get(key) ?? "";
         setDraft(draftRef.current);

@@ -746,9 +746,15 @@ describe('dependency inventory agreement', { timeout: 180_000 }, () => {
           const parts = relative(rootDir, source).split(sep)
           if (parts[0] === '') return true
           if (skip.has(parts[0] ?? '')) return false
-          // Vendored package manifests are all the validator reads from the
-          // vendored tree; copying their code would only slow the fixture.
+          // Vendored plugin manifests are all the validator reads from those
+          // trees; the mesh-core library declares code files the validator checks.
           if (parts.slice(0, 3).join('/') !== 'packages/setup/node_modules') return true
+          if (
+            parts.slice(0, 5).join('/') ===
+            'packages/setup/node_modules/@dsh-studio/mesh-core'
+          ) {
+            return true
+          }
           return statSync(source).isDirectory() || basename(source) === 'package.json'
         },
       })

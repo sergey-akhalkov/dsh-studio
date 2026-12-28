@@ -303,25 +303,28 @@ function SessionView(props: {
     [key],
   )
 
-  const refresh = useCallback(async (force = false): Promise<void> => {
-    if (offlineRef.current && !force) return
-    try {
-      const current = resultRef.current
-      const next = await fetchSession(
-        target.nodeId,
-        target.sessionId,
-        current === null ? undefined : current.cursor,
-      )
-      applyResult(next, current !== null)
-    } catch (cause) {
-      const code = cause instanceof ApiError ? cause.code : 'network'
-      const message = cause instanceof Error ? cause.message : 'read failed'
-      setOffline(true)
-      offlineRef.current = true
-      setError(`${target.nodeId}: ${message}`)
-      if (code === 'session-not-found') setResult(null)
-    }
-  }, [applyResult, target.nodeId, target.sessionId])
+  const refresh = useCallback(
+    async (force = false): Promise<void> => {
+      if (offlineRef.current && !force) return
+      try {
+        const current = resultRef.current
+        const next = await fetchSession(
+          target.nodeId,
+          target.sessionId,
+          current === null ? undefined : current.cursor,
+        )
+        applyResult(next, current !== null)
+      } catch (cause) {
+        const code = cause instanceof ApiError ? cause.code : 'network'
+        const message = cause instanceof Error ? cause.message : 'read failed'
+        setOffline(true)
+        offlineRef.current = true
+        setError(`${target.nodeId}: ${message}`)
+        if (code === 'session-not-found') setResult(null)
+      }
+    },
+    [applyResult, target.nodeId, target.sessionId],
+  )
 
   useEffect(() => {
     draftRef.current = drafts.get(key) ?? ''

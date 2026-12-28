@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
-  adminAction,
   ApiError,
+  adminAction,
   beginAdminAssertion,
   beginOwnerAssertion,
   decideInteraction,
@@ -61,7 +61,12 @@ describe('remote-agents Client Host API', () => {
         return jsonResponse({
           ok: true,
           nodeId: 'pc-b',
-          outcome: { requestId: 'r1', sessionId: 's1', outcome: 'unknown', code: 'delivery-unknown' },
+          outcome: {
+            requestId: 'r1',
+            sessionId: 's1',
+            outcome: 'unknown',
+            code: 'delivery-unknown',
+          },
         })
       }
       if (url.endsWith('/stop')) {
@@ -113,11 +118,18 @@ describe('remote-agents Client Host API', () => {
       if (url.endsWith('/owner/begin')) {
         return jsonResponse({
           ok: true,
-          handle: { requestId: 'verify-1', url: 'http://localhost:47823/?request=verify-1', expiresAt: 10 },
+          handle: {
+            requestId: 'verify-1',
+            url: 'http://localhost:47823/?request=verify-1',
+            expiresAt: 10,
+          },
         })
       }
       if (url.endsWith('/admin/begin') || url.endsWith('/admin')) {
-        return jsonResponse({ ok: true, handle: { requestId: 'verify-2', url: 'x', expiresAt: 10 } })
+        return jsonResponse({
+          ok: true,
+          handle: { requestId: 'verify-2', url: 'x', expiresAt: 10 },
+        })
       }
       return jsonResponse({ ok: true })
     })

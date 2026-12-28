@@ -46,6 +46,12 @@ describe('repository single-source policy guards', () => {
           return source === join(rootDir, 'openspec') || rel === join('openspec', 'config.yaml')
         }
         if (parts.slice(0, 3).join('/') !== 'packages/setup/node_modules') return true
+        if (
+          parts.slice(0, 5).join('/') ===
+          'packages/setup/node_modules/@dsh-studio/mesh-core'
+        ) {
+          return true
+        }
         return statSync(source).isDirectory() || basename(source) === 'package.json'
       },
     })

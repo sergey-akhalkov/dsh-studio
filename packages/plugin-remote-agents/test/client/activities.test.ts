@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createActivityDefinitions } from '../../src/client/activities.js'
-import { remoteSelection, type HostRuntime } from '../../src/client/state.js'
+import { type HostRuntime, remoteSelection } from '../../src/client/state.js'
 
 function host(localNodeId: string): HostRuntime {
   const snapshot = {
@@ -41,7 +41,9 @@ afterEach(() => {
 describe('remote-agents Session panel activities', () => {
   it('registers lead and helper sections after Subagents at orders 210 and 211', () => {
     const definitions = createActivityDefinitions({}, host('pc-a'))
-    expect(definitions.map((definition) => [definition.id, definition.order, definition.title()])).toEqual([
+    expect(
+      definitions.map((definition) => [definition.id, definition.order, definition.title()]),
+    ).toEqual([
       ['remote-agents', 210, 'Remote subordinary agents'],
       ['remote-agents-lead', 211, 'Lead agent'],
     ])
