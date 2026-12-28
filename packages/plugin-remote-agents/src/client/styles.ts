@@ -101,5 +101,11 @@ export const CLIENT_CSS = `
 .ra-settings-notice.ok{border-color:var(--dsw-alias-state-success-tertiary,rgba(53,199,119,.3));color:var(--dsw-alias-state-success-primary,#8fe0ae)}
 .ra-pairing-item{padding:7px 9px;border:1px solid var(--dsw-alias-border-l2,#30333c);border-radius:7px;margin:5px 0;display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}
 .ra-muted{color:var(--dsw-alias-label-tertiary,#8f96a6);font-size:11px}
-.ra-ws button:focus-visible,.ra-ws input:focus-visible,.ra-remote-panel button:focus-visible,.ra-remote-panel textarea:focus-visible,.ra-remote-panel a:focus-visible,.ra-remote-panel summary:focus-visible,.ra-settings button:focus-visible,.ra-settings input:focus-visible,.ra-settings select:focus-visible,.ra-settings textarea:focus-visible{outline:2px solid var(--dsw-alias-border-focus,#4d7cff);outline-offset:1px}
+.ra-ws button:focus-visible,.ra-ws input:focus-visible,.ra-menu button:focus-visible,.ra-remote-panel button:focus-visible,.ra-remote-panel textarea:focus-visible,.ra-remote-panel a:focus-visible,.ra-remote-panel summary:focus-visible,.ra-settings button:focus-visible,.ra-settings input:focus-visible,.ra-settings select:focus-visible,.ra-settings textarea:focus-visible{outline:2px solid var(--dsw-alias-border-focus,#4d7cff);outline-offset:1px}
+.ra-menu{position:fixed;z-index:1000;min-width:180px;padding:4px;border:1px solid var(--dsw-alias-border-l2,#333640);border-radius:8px;background:var(--dsw-alias-bg-layer-2,#202227);box-shadow:0 8px 24px rgba(0,0,0,.35);display:flex;flex-direction:column}
+.ra-menu button{border:0;background:transparent;color:inherit;text-align:left;padding:6px 10px;border-radius:5px;font:inherit;cursor:pointer}
+.ra-menu button:hover,.ra-menu button:focus-visible{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.08))}
+.ra-rename-form{display:flex;gap:2px;align-items:center;flex:1;min-width:0}
+.ra-rename-input{flex:1;min-width:0;background:var(--dsw-alias-bg-layer-1,#18191c);border:1px solid var(--dsw-alias-border-focus,#4d7cff);border-radius:5px;color:inherit;font:inherit;padding:2px 5px}
+.ra-local-ws[draggable=true],.ra-session-row.local[draggable=true]{cursor:grab}
 `

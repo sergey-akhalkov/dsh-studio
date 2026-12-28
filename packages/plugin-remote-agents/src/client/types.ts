@@ -264,10 +264,35 @@ export interface LocalWorkspacesService {
   create?(input: { readonly path: string }): Promise<unknown>
   rename?(workspaceId: string, title: string): Promise<unknown>
   delete?(workspaceId: string): Promise<void>
+  insertBefore?(workspaceId: string, beforeWorkspaceId?: string): Promise<void>
+  insertSessionBefore?(
+    workspaceId: string,
+    sessionId: string,
+    beforeSessionId?: string,
+  ): Promise<unknown>
   archiveSession?(sessionId: string): Promise<void>
   unarchiveSession?(sessionId: string): Promise<void>
   pinSession?(sessionId: string): Promise<void>
   unpinSession?(sessionId: string): Promise<void>
+}
+
+export interface SessionRenameOutcome {
+  readonly ok: boolean
+  readonly error?: { readonly message?: string }
+}
+
+export interface SessionsService {
+  using<T>(
+    target: string,
+    options: { readonly source: string },
+    operation: (reference: {
+      readonly binding: {
+        readonly session: {
+          rename(title: string): Promise<SessionRenameOutcome>
+        }
+      }
+    }) => T | Promise<T>,
+  ): Promise<T>
 }
 
 export interface SlotsService {

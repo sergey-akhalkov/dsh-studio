@@ -1,8 +1,17 @@
-import { type ReactNode, useEffect, useState, useSyncExternalStore } from 'react'
+import {
+  type DragEvent as ReactDragEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react'
 import type { Translate } from './locale.js'
 import { isLocalRowSelected, isRemoteRowSelected, targetFromSession } from './selection.js'
 import { clearRemoteReturn, type HostRuntime, localSelection, remoteSelection } from './state.js'
-import { buildCatalogTree, byActivity } from './tree.js'
+import { buildCatalogTree } from './tree.js'
 import {
   type CatalogSession,
   type CatalogWorkspace,
@@ -11,19 +20,47 @@ import {
   type LocalWorkspacesService,
   REMOTE_PANEL_ID,
   type RemoteCatalog,
+  type SessionsService,
   type UiWorkspaceLike,
 } from './types.js'
+import {
+  type LocalDragSource,
+  type LocalDropTarget,
+  localDropAction,
+  nextRenameValue,
+  nextTreeFocusIndex,
+} from './workspace-actions.js'
 
 export interface ClientServices {
   readonly layout?: LayoutService
   readonly uiWorkspace?: UiWorkspaceLike
   readonly workspaces?: LocalWorkspacesService
+  readonly sessions?: SessionsService
 }
 
 const EMPTY_LOCAL: LocalWorkspaceSnapshot = {
   items: [],
   pinnedSessionIds: [],
   archivedSessionIds: [],
+}
+
+interface RenameState {
+  readonly kind: 'workspace' | 'session'
+  readonly id: string
+  readonly workspaceId?: string
+  readonly currentTitle: string
+}
+
+interface ContextMenuState {
+  readonly x: number
+  readonly y: number
+  readonly kind: 'workspace' | 'session'
+  readonly id: string
+  readonly workspaceId?: string
+  readonly title: string
+  readonly pinned: boolean
+  readonly archived: boolean
+  readonly trigger: HTMLElement | null
 }
 
 function formatContact(lastContact: number | null, t: Translate): string {
@@ -100,6 +137,7 @@ function RemotePcGroup(props: {
       <button
         type="button"
         className="ra-pc-head"
+        data-ra-nav
         aria-expanded={!collapsed}
         onClick={() => props.togglePc(peer.nodeId)}
         title={t('{status} · last contact {time}', {
@@ -141,6 +179,7 @@ function RemotePcGroup(props: {
                   <button
                     type="button"
                     className="ra-folder-row"
+                    data-ra-nav
                     aria-expanded={!workspaceCollapsed}
                     onClick={() => props.toggleWorkspace(key)}
                     title={workspace.path}
@@ -166,6 +205,7 @@ function RemotePcGroup(props: {
                         <button
                           key={row.sessionId}
                           type="button"
+                          data-ra-nav
                           className={`ra-session-row${selected ? ' selected' : ''}${
                             peer.reachable ? '' : ' offline'
                           }`}
@@ -222,6 +262,34 @@ export function WorkspacesPanel(props: {
   const [collapsedPcs, setCollapsedPcs] = useState<ReadonlySet<string>>(new Set())
   const [collapsedWorkspaces, setCollapsedWorkspaces] = useState<ReadonlySet<string>>(new Set())
   const [notice, setNotice] = useState<string | null>(null)
+  const [renaming, setRenaming] = useState<RenameState | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
+  const [menu, setMenu] = useState<ContextMenuState | null>(null)
+  const [dragging, setDragging] = useState<LocalDragSource | null>(null)
+  const scrollRef = useRef<HTMLDivElement | null>(null)
+  const menuRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (menu === null) return
+    const close = (event: MouseEvent): void => {
+      if (menuRef.current?.contains(event.target as Node) === true) return
+      const trigger = menu.trigger
+      setMenu(null)
+      if (trigger?.isConnected === true) trigger.focus()
+    }
+    const key = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      const trigger = menu.trigger
+      setMenu(null)
+      if (trigger?.isConnected === true) trigger.focus()
+    }
+    document.addEventListener('mousedown', close)
+    document.addEventListener('keydown', key)
+    return () => {
+      document.removeEventListener('mousedown', close)
+      document.removeEventListener('keydown', key)
+    }
+  }, [menu])
 
   if (props.collapsed) {
     return (
@@ -261,6 +329,7 @@ export function WorkspacesPanel(props: {
     try {
       setNotice(null)
       await action()
+      await host.refresh()
     } catch (error) {
       setNotice(error instanceof Error ? error.message : t('local Workspaces action failed'))
     }
@@ -274,6 +343,244 @@ export function WorkspacesPanel(props: {
     if (path === null || path === '') return
     await create.call(services.workspaces, { path })
   }
+
+  const openLocalSession = (sessionId: string): void => {
+    localSelection.set(sessionId)
+    services.uiWorkspace?.openSession(sessionId)
+  }
+
+  const beginRename = (next: RenameState): void => {
+    setMenu(null)
+    setRenaming(next)
+    setRenameDraft(next.currentTitle)
+  }
+
+  const cancelRename = (): void => {
+    setRenaming(null)
+    setRenameDraft('')
+  }
+
+  const saveRename = async (): Promise<void> => {
+    const active = renaming
+    if (active === null) return
+    const title = nextRenameValue(active.currentTitle, renameDraft)
+    if (title === null) {
+      cancelRename()
+      return
+    }
+    await run(async () => {
+      if (active.kind === 'workspace') {
+        if (services.workspaces?.rename === undefined) {
+          throw new Error(t('Unsupported local Workspaces action'))
+        }
+        await services.workspaces.rename(active.id, title)
+      } else {
+        const sessions = services.sessions
+        if (sessions === undefined) {
+          throw new Error(t('Unsupported local Workspaces action'))
+        }
+        const result = await sessions.using(
+          active.id,
+          { source: 'workspaceOperation' },
+          (reference) => reference.binding.session.rename(title),
+        )
+        if (!result?.ok) throw new Error(result?.error?.message ?? t('Rename failed'))
+      }
+      cancelRename()
+    })
+  }
+
+  const deleteLocalWorkspace = (workspaceId: string, title: string): void => {
+    if (
+      typeof window !== 'undefined' &&
+      !window.confirm(t('Delete workspace "{title}"?', { title }))
+    ) {
+      return
+    }
+    void run(() => services.workspaces?.delete?.(workspaceId))
+  }
+
+  const togglePin = (sessionId: string, pinnedNow: boolean): Promise<void> =>
+    run(() =>
+      pinnedNow
+        ? services.uiWorkspace?.unpinSession?.(sessionId)
+        : services.uiWorkspace?.pinSession?.(sessionId),
+    )
+
+  const toggleArchive = (sessionId: string, archivedNow: boolean): Promise<void> =>
+    run(() =>
+      archivedNow
+        ? services.uiWorkspace?.unarchiveSession?.(sessionId)
+        : services.uiWorkspace?.archiveSession?.(sessionId),
+    )
+
+  const openMenuAt = (
+    x: number,
+    y: number,
+    data: Omit<ContextMenuState, 'x' | 'y' | 'trigger'>,
+    trigger: HTMLElement,
+  ): void => {
+    const maxX = typeof window === 'undefined' ? x : Math.max(8, window.innerWidth - 220)
+    const maxY = typeof window === 'undefined' ? y : Math.max(8, window.innerHeight - 240)
+    setMenu({ ...data, x: Math.min(x, maxX), y: Math.min(y, maxY), trigger })
+  }
+
+  const openContextMenu = (
+    event: ReactMouseEvent,
+    data: Omit<ContextMenuState, 'x' | 'y' | 'trigger'>,
+  ): void => {
+    event.preventDefault()
+    event.stopPropagation()
+    openMenuAt(event.clientX, event.clientY, data, event.currentTarget as HTMLElement)
+  }
+
+  const openKeyboardMenu = (
+    event: ReactKeyboardEvent<HTMLElement>,
+    data: Omit<ContextMenuState, 'x' | 'y' | 'trigger'>,
+  ): void => {
+    if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return
+    event.preventDefault()
+    event.stopPropagation()
+    const rect = event.currentTarget.getBoundingClientRect()
+    openMenuAt(rect.left, rect.bottom, data, event.currentTarget)
+  }
+
+  const dismissMenu = (restoreFocus = false): void => {
+    const trigger = menu?.trigger
+    setMenu(null)
+    if (restoreFocus && trigger?.isConnected === true) {
+      requestAnimationFrame(() => trigger.focus())
+    }
+  }
+
+  const menuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>): void => {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      dismissMenu(true)
+      return
+    }
+    const buttons = Array.from(
+      menuRef.current?.querySelectorAll<HTMLElement>('button[role="menuitem"]') ?? [],
+    )
+    const current = buttons.indexOf(event.target as HTMLElement)
+    if (current < 0) return
+    const next = nextTreeFocusIndex(current, buttons.length, event.key)
+    if (next === null || next === current) return
+    event.preventDefault()
+    buttons[next]?.focus()
+  }
+
+  const startDrag = (
+    event: ReactDragEvent<HTMLDivElement>,
+    source: LocalDragSource,
+    blockedSelector: string,
+  ): void => {
+    if ((event.target as HTMLElement).closest(blockedSelector) !== null) {
+      event.preventDefault()
+      return
+    }
+    setDragging(source)
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('text/plain', source.id)
+  }
+
+  const dropLocal = (event: ReactDragEvent, target: LocalDropTarget): void => {
+    event.preventDefault()
+    event.stopPropagation()
+    const action = localDropAction(dragging, target)
+    setDragging(null)
+    if (action === null) return
+    void run(async () => {
+      if (action.kind === 'workspace') {
+        if (services.workspaces?.insertBefore === undefined) {
+          throw new Error(t('Unsupported local Workspaces action'))
+        }
+        await services.workspaces.insertBefore(action.workspaceId, action.beforeWorkspaceId)
+      } else {
+        if (services.workspaces?.insertSessionBefore === undefined) {
+          throw new Error(t('Unsupported local Workspaces action'))
+        }
+        await services.workspaces.insertSessionBefore(
+          action.workspaceId,
+          action.sessionId,
+          action.beforeSessionId,
+        )
+      }
+    })
+  }
+
+  const treeKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>): void => {
+    const target = event.target as HTMLElement | null
+    if (target === null || !target.matches('[data-ra-nav]')) return
+    if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+      const expanded = target.getAttribute('aria-expanded')
+      if (
+        (event.key === 'ArrowRight' && expanded === 'false') ||
+        (event.key === 'ArrowLeft' && expanded === 'true')
+      ) {
+        event.preventDefault()
+        target.click()
+      }
+      return
+    }
+    if (scrollRef.current === null) return
+    const nodes = Array.from(
+      scrollRef.current.querySelectorAll<HTMLElement>('[data-ra-nav]'),
+    ).filter((node) => node.getClientRects().length > 0)
+    const current = nodes.indexOf(target)
+    if (current < 0) return
+    const next = nextTreeFocusIndex(current, nodes.length, event.key)
+    if (next === null || next === current) return
+    event.preventDefault()
+    nodes[next]?.focus()
+  }
+
+  const renameForm = (label: string): ReactNode => (
+    <form
+      className="ra-rename-form"
+      onSubmit={(event) => {
+        event.preventDefault()
+        void saveRename()
+      }}
+    >
+      <input
+        className="ra-rename-input"
+        ref={(node) => {
+          if (node === null || node.dataset.raFocused === 'true') return
+          node.dataset.raFocused = 'true'
+          node.focus()
+          node.select()
+        }}
+        aria-label={label}
+        value={renameDraft}
+        onChange={(event) => setRenameDraft(event.target.value)}
+        onFocus={(event) => event.currentTarget.select()}
+        onKeyDown={(event) => {
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            cancelRename()
+          }
+        }}
+      />
+      <button
+        type="submit"
+        className="ra-icon-btn"
+        title={t('Save name')}
+        aria-label={t('Save name')}
+      >
+        ✓
+      </button>
+      <button
+        type="button"
+        className="ra-icon-btn"
+        title={t('Cancel')}
+        aria-label={t('Cancel')}
+        onClick={cancelRename}
+      >
+        ×
+      </button>
+    </form>
+  )
 
   return (
     <div className="ra-ws">
@@ -321,7 +628,8 @@ export function WorkspacesPanel(props: {
           {t('Catalog refresh failed: {error}', { error: catalog.error })}
         </div>
       )}
-      <div className="ra-ws-scroll">
+      {/* biome-ignore lint/a11y/noStaticElementInteractions: roving keyboard focus moves among the nested tree row buttons */}
+      <div className="ra-ws-scroll" ref={scrollRef} onKeyDown={treeKeyDown}>
         <div className="ra-section">
           {catalog.loaded && state.configured ? (
             catalog.peers.length === 0 ? (
@@ -373,10 +681,8 @@ export function WorkspacesPanel(props: {
                         key={sessionId}
                         type="button"
                         className="ra-session-row local"
-                        onClick={() => {
-                          localSelection.set(sessionId)
-                          services.uiWorkspace?.openSession(sessionId)
-                        }}
+                        data-ra-nav
+                        onClick={() => openLocalSession(sessionId)}
                       >
                         {sessionId}
                       </button>
@@ -394,17 +700,55 @@ export function WorkspacesPanel(props: {
                 .map((workspace) => {
                   const key = `local:${workspace.id}`
                   const workspaceCollapsed = collapsedWorkspaces.has(key)
+                  const membership = new Map(
+                    workspace.sessionIds.map((sessionId, index) => [sessionId, index]),
+                  )
                   const rows = localSessions
                     .filter(
                       (session) => session.workspaceId === workspace.id && matches(session.title),
                     )
-                    .sort(byActivity)
+                    .sort(
+                      (left, right) =>
+                        (membership.get(left.sessionId) ?? Number.MAX_SAFE_INTEGER) -
+                        (membership.get(right.sessionId) ?? Number.MAX_SAFE_INTEGER),
+                    )
                   return (
-                    <div key={workspace.id} className="ra-local-ws">
+                    // biome-ignore lint/a11y/noStaticElementInteractions: the row container carries drag, drop and context-menu handling for its nested controls
+                    <div
+                      key={workspace.id}
+                      className="ra-local-ws"
+                      draggable
+                      onDragStart={(event) =>
+                        startDrag(event, { kind: 'workspace', id: workspace.id }, 'button')
+                      }
+                      onDragOver={(event) => {
+                        if (dragging === null) return
+                        event.preventDefault()
+                        event.dataTransfer.dropEffect = 'move'
+                      }}
+                      onDrop={(event) =>
+                        dropLocal(event, {
+                          kind: 'workspace',
+                          id: workspace.id,
+                          workspaceId: workspace.id,
+                        })
+                      }
+                      onDragEnd={() => setDragging(null)}
+                      onContextMenu={(event) =>
+                        openContextMenu(event, {
+                          kind: 'workspace',
+                          id: workspace.id,
+                          title: workspace.title,
+                          pinned: false,
+                          archived: false,
+                        })
+                      }
+                    >
                       <div className="ra-folder-row" title={workspace.path}>
                         <button
                           type="button"
                           className="ra-icon-btn"
+                          data-ra-nav
                           aria-label={t('Toggle workspace {title}', { title: workspace.title })}
                           aria-expanded={!workspaceCollapsed}
                           onClick={() => toggle(setCollapsedWorkspaces, key)}
@@ -414,7 +758,11 @@ export function WorkspacesPanel(props: {
                         <span className="ra-folder-icon" aria-hidden="true">
                           ▭
                         </span>
-                        <span className="ra-folder-title">{workspace.title}</span>
+                        {renaming?.kind === 'workspace' && renaming.id === workspace.id ? (
+                          renameForm(t('Workspace name'))
+                        ) : (
+                          <span className="ra-folder-title">{workspace.title}</span>
+                        )}
                         <span className="ra-row-actions">
                           <button
                             type="button"
@@ -439,16 +787,7 @@ export function WorkspacesPanel(props: {
                             className="ra-icon-btn"
                             title={t('Delete workspace')}
                             aria-label={t('Delete workspace')}
-                            onClick={() => {
-                              if (
-                                typeof window !== 'undefined' &&
-                                !window.confirm(
-                                  t('Delete workspace "{title}"?', { title: workspace.title }),
-                                )
-                              )
-                                return
-                              void run(() => services.workspaces?.delete?.(workspace.id))
-                            }}
+                            onClick={() => deleteLocalWorkspace(workspace.id, workspace.title)}
                           >
                             ×
                           </button>
@@ -467,27 +806,83 @@ export function WorkspacesPanel(props: {
                           )
                           const pill = sessionPill(row, t)
                           return (
+                            // biome-ignore lint/a11y/noStaticElementInteractions: the row container carries drag, drop and context-menu handling for its nested controls
                             <div
                               key={row.sessionId}
                               className={`ra-session-row local${selectedLocal ? ' selected' : ''}`}
+                              draggable={!isArchived}
+                              onDragStart={(event) =>
+                                startDrag(
+                                  event,
+                                  { kind: 'session', id: row.sessionId },
+                                  '.ra-row-actions',
+                                )
+                              }
+                              onDragOver={(event) => {
+                                if (dragging?.kind !== 'session') return
+                                event.preventDefault()
+                                event.dataTransfer.dropEffect = 'move'
+                              }}
+                              onDrop={(event) =>
+                                dropLocal(event, {
+                                  kind: 'session',
+                                  id: row.sessionId,
+                                  workspaceId: workspace.id,
+                                })
+                              }
+                              onDragEnd={() => setDragging(null)}
+                              onContextMenu={(event) =>
+                                openContextMenu(event, {
+                                  kind: 'session',
+                                  id: row.sessionId,
+                                  workspaceId: workspace.id,
+                                  title: row.title,
+                                  pinned: isPinned,
+                                  archived: isArchived,
+                                })
+                              }
                             >
-                              <button
-                                type="button"
-                                className="ra-session-open"
-                                aria-current={selectedLocal ? 'true' : undefined}
-                                onClick={() => {
-                                  localSelection.set(row.sessionId)
-                                  services.uiWorkspace?.openSession(row.sessionId)
-                                }}
-                              >
-                                <span className="ra-session-main">
-                                  <span className="ra-session-title">{row.title}</span>
-                                  <span className="ra-session-meta">
-                                    <span className={`ra-pill ${pill.tone}`}>{pill.label}</span>
-                                    <span>{t('Local')}</span>
+                              {renaming?.kind === 'session' && renaming.id === row.sessionId ? (
+                                <div className="ra-session-open">
+                                  {renameForm(t('Session name'))}
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="ra-session-open"
+                                  data-ra-nav
+                                  aria-current={selectedLocal ? 'true' : undefined}
+                                  onClick={() => openLocalSession(row.sessionId)}
+                                  onKeyDown={(event) => {
+                                    if (event.key === 'F2') {
+                                      event.preventDefault()
+                                      beginRename({
+                                        kind: 'session',
+                                        id: row.sessionId,
+                                        workspaceId: workspace.id,
+                                        currentTitle: row.title,
+                                      })
+                                      return
+                                    }
+                                    openKeyboardMenu(event, {
+                                      kind: 'session',
+                                      id: row.sessionId,
+                                      workspaceId: workspace.id,
+                                      title: row.title,
+                                      pinned: isPinned,
+                                      archived: isArchived,
+                                    })
+                                  }}
+                                >
+                                  <span className="ra-session-main">
+                                    <span className="ra-session-title">{row.title}</span>
+                                    <span className="ra-session-meta">
+                                      <span className={`ra-pill $pill.tone`}>{pill.label}</span>
+                                      <span>{t('Local')}</span>
+                                    </span>
                                   </span>
-                                </span>
-                              </button>
+                                </button>
+                              )}
                               <span className="ra-row-actions">
                                 {isArchived ? (
                                   <button
@@ -497,9 +892,7 @@ export function WorkspacesPanel(props: {
                                     aria-label={t('Unarchive {title}', { title: row.title })}
                                     onClick={(event) => {
                                       event.stopPropagation()
-                                      void run(() =>
-                                        services.uiWorkspace?.unarchiveSession?.(row.sessionId),
-                                      )
+                                      void toggleArchive(row.sessionId, true)
                                     }}
                                   >
                                     ↥
@@ -517,11 +910,7 @@ export function WorkspacesPanel(props: {
                                       }
                                       onClick={(event) => {
                                         event.stopPropagation()
-                                        void run(() =>
-                                          isPinned
-                                            ? services.uiWorkspace?.unpinSession?.(row.sessionId)
-                                            : services.uiWorkspace?.pinSession?.(row.sessionId),
-                                        )
+                                        void togglePin(row.sessionId, isPinned)
                                       }}
                                     >
                                       {isPinned ? '★' : '☆'}
@@ -533,9 +922,7 @@ export function WorkspacesPanel(props: {
                                       aria-label={t('Archive {title}', { title: row.title })}
                                       onClick={(event) => {
                                         event.stopPropagation()
-                                        void run(() =>
-                                          services.uiWorkspace?.archiveSession?.(row.sessionId),
-                                        )
+                                        void toggleArchive(row.sessionId, false)
                                       }}
                                     >
                                       ▣
@@ -552,6 +939,135 @@ export function WorkspacesPanel(props: {
                 })}
         </div>
       </div>
+      {menu === null ? null : (
+        <div
+          ref={menuRef}
+          className="ra-menu"
+          role="menu"
+          aria-label={t('Action menu')}
+          style={{ left: menu.x, top: menu.y }}
+          onKeyDown={menuKeyDown}
+        >
+          {menu.kind === 'workspace' ? (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const workspaceId = menu.id
+                  dismissMenu(true)
+                  services.uiWorkspace?.startSession?.(workspaceId)
+                }}
+              >
+                {t('New Session')}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() =>
+                  beginRename({
+                    kind: 'workspace',
+                    id: menu.id,
+                    currentTitle: menu.title,
+                  })
+                }
+              >
+                {t('Rename')}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const workspaceId = menu.id
+                  dismissMenu(true)
+                  services.uiWorkspace?.editProject?.(workspaceId)
+                }}
+              >
+                {t('Edit workspace')}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const workspaceId = menu.id
+                  const title = menu.title
+                  dismissMenu()
+                  deleteLocalWorkspace(workspaceId, title)
+                }}
+              >
+                {t('Delete')}
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const sessionId = menu.id
+                  dismissMenu(true)
+                  openLocalSession(sessionId)
+                }}
+              >
+                {t('Open')}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() =>
+                  beginRename({
+                    kind: 'session',
+                    id: menu.id,
+                    ...(menu.workspaceId === undefined ? {} : { workspaceId: menu.workspaceId }),
+                    currentTitle: menu.title,
+                  })
+                }
+              >
+                {t('Rename')}
+              </button>
+              {menu.archived ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const sessionId = menu.id
+                    dismissMenu(true)
+                    void toggleArchive(sessionId, true)
+                  }}
+                >
+                  {t('Unarchive session')}
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      const sessionId = menu.id
+                      const pinnedNow = menu.pinned
+                      dismissMenu(true)
+                      void togglePin(sessionId, pinnedNow)
+                    }}
+                  >
+                    {menu.pinned ? t('Unpin session') : t('Pin session')}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      const sessionId = menu.id
+                      dismissMenu(true)
+                      void toggleArchive(sessionId, false)
+                    }}
+                  >
+                    {t('Archive session')}
+                  </button>
+                </>
+              )}
+            </>
+          )}
+        </div>
+      )}
     </div>
   )
 }

@@ -10,6 +10,7 @@ import {
   type LocalWorkspacesService,
   REMOTE_PANEL_ID,
   type SessionPanelActivitiesService,
+  type SessionsService,
   type SlotsService,
   type UiWorkspaceLike,
 } from './types.js'
@@ -26,6 +27,7 @@ export interface WorkspaceServices {
   readonly layout?: LayoutService
   readonly uiWorkspace?: UiWorkspaceLike
   readonly workspaces?: LocalWorkspacesService
+  readonly sessions?: SessionsService
 }
 
 export interface PanelServices {
@@ -58,7 +60,7 @@ export function registerClientSurfaces(
   components: SurfaceComponents,
 ): void {
   // Workspaces override: feature-flagged, configured-only, with native fallback on release.
-  ctx.inject(['slots', 'layout', 'uiWorkspace', 'workspaces'], (scope) => {
+  ctx.inject(['slots', 'layout', 'uiWorkspace', 'workspaces', 'sessions'], (scope) => {
     const slots = service<SlotsService>(scope, 'slots')
     const layout = service<LayoutService>(scope, 'layout')
     if (slots === undefined || layout === undefined) return
@@ -66,6 +68,7 @@ export function registerClientSurfaces(
       layout,
       uiWorkspace: service<UiWorkspaceLike>(scope, 'uiWorkspace'),
       workspaces: service<LocalWorkspacesService>(scope, 'workspaces'),
+      sessions: service<SessionsService>(scope, 'sessions'),
     }
     let failOverride = (): void => undefined
     const WorkspacesComponent = (props: WorkspaceComponentProps) =>
