@@ -21,12 +21,14 @@ export declare class OpenSpecSkills {
     private readonly cacheDir;
     private readonly guidance;
     private readonly exploreGuidance;
+    private readonly reviewers;
     private readonly log;
     private readonly runner;
     constructor(options: {
         cacheDir: string;
         log: (message: string) => void;
         runner?: ProcessRunner;
+        reviewers?: () => unknown;
     });
     sync(selection: RuntimeSelection): Promise<void>;
     dispose(): void;
@@ -43,5 +45,6 @@ export interface OpenSpecSkillsHandle {
 export declare function registerOpenSpecSkills(ctx: Context, runtime: OpenSpecRuntimeManager, log: (message: string) => void, options?: {
     alwaysOn?: boolean;
     runner?: ProcessRunner;
+    reviewers?: () => unknown;
 }): OpenSpecSkillsHandle;
 export {};

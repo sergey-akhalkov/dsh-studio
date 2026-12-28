@@ -1,3 +1,4 @@
+import type { ReviewerSettingsView } from './reviewers.js';
 import type { RuntimeStatus } from './runtime.js';
 export type RulebookWorkflowId = 'explore' | 'propose' | 'apply' | 'archive';
 export interface RulebookWorkflow {
@@ -20,6 +21,7 @@ export interface OpenSpecRulebook {
         readonly lastError: string | null;
     } | null;
     readonly workflows: readonly RulebookWorkflow[];
+    readonly reviewers?: ReviewerSettingsView;
 }
 /**
  * The single read-only description of every business rule the plugin applies
@@ -27,4 +29,4 @@ export interface OpenSpecRulebook {
  * skills with plugin-owned guidance appended at load time; archive uses the
  * official skill unchanged.
  */
-export declare function buildOpenSpecRulebook(guidance: string, runtime: RuntimeStatus | undefined): OpenSpecRulebook;
+export declare function buildOpenSpecRulebook(guidance: string, runtime: RuntimeStatus | undefined, reviewers?: ReviewerSettingsView): OpenSpecRulebook;

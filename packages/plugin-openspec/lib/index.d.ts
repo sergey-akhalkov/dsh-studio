@@ -1,4 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
+import type { OpenSpecPluginConfig } from './config.js';
 import { OpenSpecRuntimeManager } from './runtime.js';
 /**
  * OpenSpec plugin: manages a verified standalone OpenSpec CLI in a private
@@ -12,16 +13,10 @@ import { OpenSpecRuntimeManager } from './runtime.js';
  */
 /** Cordis plugin name, equal to the package name. */
 export declare const name = "@dsh-studio/plugin-openspec";
-/** Row configuration; `alwaysOn: false` hides the change-delegation section. */
-interface BundleConfig {
-    autoInstall?: boolean;
-    cacheDir?: string;
-    executable?: string;
-    updateIntervalHours?: number;
-    alwaysOn?: boolean;
-}
+/** Re-export the Cordis config schema consumed by the Plugins page form. */
+export { Config } from './config.js';
 /** Register the private runtime and retained panel routes. */
-export declare function apply(ctx: Context, config?: BundleConfig): void;
+export declare function apply(ctx: Context, config?: OpenSpecPluginConfig): void;
 /**
  * Read-only fetch routes the Client panel asks for the session
  * workspace's OpenSpec data. They live under `/api` so the carrier-neutral
@@ -50,12 +45,7 @@ export declare function canonicalWorkspace(workspace: string): string;
  * without either supplying a path.
  */
 export declare function workspaceIdentity(workspace: string): string;
-/**
- * Register the read-only rulebook route without requiring an OpenSpec runtime
- * or a live session. The settings page must still explain the managed rules
- * while installation is pending or unavailable.
- */
-export declare function registerRulebookRoute(ctx: Context, runtime: OpenSpecRuntimeManager, guidance: string): void;
+export declare function registerRulebookRoute(ctx: Context, runtime: OpenSpecRuntimeManager, guidance: string, reviewers?: () => unknown): void;
 /**
  * Register the OpenSpec routes when the Host services exist.
  *
@@ -66,4 +56,3 @@ export declare function registerRulebookRoute(ctx: Context, runtime: OpenSpecRun
  * `connection.fetch`) keeps the runtime manager and registers no routes.
  */
 export declare function registerChangeRoute(ctx: Context, runtime: OpenSpecRuntimeManager): void;
-export {};
