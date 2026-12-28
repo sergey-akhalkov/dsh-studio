@@ -20,12 +20,9 @@ describe('remote session section order', () => {
   it('moves the relation section across visible sections only', () => {
     const visible = visibleSectionIds(DEFAULT_REMOTE_SECTIONS, { waiting: false, relation: true })
     expect(visible).toEqual(['environment', 'subagents', 'relation'])
-    expect(moveSectionAmong(DEFAULT_REMOTE_SECTIONS, 'relation', -1, visible)).toEqual([
-      'environment',
-      'relation',
-      'waiting',
-      'subagents',
-    ])
+    const moved = moveSectionAmong(DEFAULT_REMOTE_SECTIONS, 'relation', -1, visible)
+    expect(moved).toEqual(['environment', 'relation', 'waiting', 'subagents'])
+    expect(visibleSectionIds(moved, { waiting: false, relation: true }).indexOf('relation')).toBe(1)
     expect(moveSectionAmong(DEFAULT_REMOTE_SECTIONS, 'relation', 1, visible)).toEqual([
       ...DEFAULT_REMOTE_SECTIONS,
     ])

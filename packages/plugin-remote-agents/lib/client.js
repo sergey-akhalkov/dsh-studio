@@ -1263,9 +1263,7 @@ window.__ModuleLoader__.load({
         waiting: pending.length > 0,
         relation: relationVisible
       });
-      const sectionOrderStyle = (id) => ({
-        order: visibleSections.indexOf(id)
-      });
+      const relationRank = visibleSections.indexOf("relation");
       const moveRelation = (direction) => {
         const next = moveSectionAmong(sectionOrder, "relation", direction, visibleSections);
         if (next.join("|") === sectionOrder.join("|")) return;
@@ -1410,6 +1408,56 @@ window.__ModuleLoader__.load({
           restoreFocus();
         }
       };
+      const relationSection = relationVisible ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-section", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-head", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            "button",
+            {
+              type: "button",
+              className: "ra-icon-btn",
+              title: t("Move section up"),
+              "aria-label": t("Move section up"),
+              disabled: visibleSections[0] === "relation",
+              onClick: () => moveRelation(-1),
+              children: "\u2191"
+            }
+          ),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            "button",
+            {
+              type: "button",
+              className: "ra-icon-btn",
+              title: t("Move section down"),
+              "aria-label": t("Move section down"),
+              disabled: visibleSections[visibleSections.length - 1] === "relation",
+              onClick: () => moveRelation(1),
+              children: "\u2193"
+            }
+          ),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: relations.kind === "lead" ? t("Remote subordinary agents") : t("Lead agent") }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-panel-count", children: relations.rows.length })
+        ] }),
+        relations.rows.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-empty", children: t("None") }) : relations.rows.map((row) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+          "button",
+          {
+            type: "button",
+            className: "ra-panel-row",
+            onClick: () => openRelated(row),
+            children: [
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-panel-row-title", children: row.title }),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "ra-panel-row-sub", children: [
+                row.nodeId,
+                " \xB7",
+                " ",
+                offline || relationsStale ? t("Last known") : row.attention ? t("Needs approval") : row.running ? t("Running") : t("Done"),
+                row.taskId === void 0 ? "" : ` \xB7 ${row.taskId}`,
+                row.updatedAt === void 0 ? "" : ` \xB7 ${new Date(row.updatedAt).toLocaleTimeString()}`
+              ] })
+            ]
+          },
+          remoteAddressKey(row)
+        ))
+      ] }) : null;
       return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
         "section",
         {
@@ -1543,7 +1591,8 @@ window.__ModuleLoader__.load({
                 ] })
               ] }),
               /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("aside", { className: "ra-panel-side", "aria-label": t("Session panel"), children: [
-                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-section", style: sectionOrderStyle("environment"), children: [
+                relationRank === 0 ? relationSection : null,
+                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-section", children: [
                   /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-panel-head", children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: t("Environment") }) }),
                   /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-value", children: [
                     t("PC: {node}", { node: target.nodeId }),
@@ -1557,7 +1606,8 @@ window.__ModuleLoader__.load({
                     ] })
                   ] })
                 ] }),
-                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-section", style: sectionOrderStyle("subagents"), children: [
+                relationRank === 1 ? relationSection : null,
+                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-section", children: [
                   /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-head", children: [
                     /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: t("Subagents") }),
                     /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-panel-count", children: result?.subagents.length ?? 0 })
@@ -1576,7 +1626,8 @@ window.__ModuleLoader__.load({
                     row.sessionId
                   ))
                 ] }),
-                pending.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-section", style: sectionOrderStyle("waiting"), children: [
+                relationRank === 2 ? relationSection : null,
+                pending.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-section", children: [
                   /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-head", children: [
                     /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: t("Waiting for you") }),
                     /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-panel-count", children: pending.length })
@@ -1622,56 +1673,7 @@ window.__ModuleLoader__.load({
                     )
                   )
                 ] }),
-                relationVisible ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-section", style: sectionOrderStyle("relation"), children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-head", children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-                      "button",
-                      {
-                        type: "button",
-                        className: "ra-icon-btn",
-                        title: t("Move section up"),
-                        "aria-label": t("Move section up"),
-                        disabled: visibleSections[0] === "relation",
-                        onClick: () => moveRelation(-1),
-                        children: "\u2191"
-                      }
-                    ),
-                    /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-                      "button",
-                      {
-                        type: "button",
-                        className: "ra-icon-btn",
-                        title: t("Move section down"),
-                        "aria-label": t("Move section down"),
-                        disabled: visibleSections[visibleSections.length - 1] === "relation",
-                        onClick: () => moveRelation(1),
-                        children: "\u2193"
-                      }
-                    ),
-                    /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: relations.kind === "lead" ? t("Remote subordinary agents") : t("Lead agent") }),
-                    /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-panel-count", children: relations.rows.length })
-                  ] }),
-                  relations.rows.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-empty", children: t("None") }) : relations.rows.map((row) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
-                    "button",
-                    {
-                      type: "button",
-                      className: "ra-panel-row",
-                      onClick: () => openRelated(row),
-                      children: [
-                        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-panel-row-title", children: row.title }),
-                        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "ra-panel-row-sub", children: [
-                          row.nodeId,
-                          " \xB7",
-                          " ",
-                          offline || relationsStale ? t("Last known") : row.attention ? t("Needs approval") : row.running ? t("Running") : t("Done"),
-                          row.taskId === void 0 ? "" : ` \xB7 ${row.taskId}`,
-                          row.updatedAt === void 0 ? "" : ` \xB7 ${new Date(row.updatedAt).toLocaleTimeString()}`
-                        ] })
-                      ]
-                    },
-                    remoteAddressKey(row)
-                  ))
-                ] }) : null
+                relationRank === 3 ? relationSection : null
               ] })
             ] })
           ] })

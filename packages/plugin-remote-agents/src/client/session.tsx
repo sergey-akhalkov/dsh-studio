@@ -542,9 +542,7 @@ function SessionView(props: {
     waiting: pending.length > 0,
     relation: relationVisible,
   })
-  const sectionOrderStyle = (id: (typeof visibleSections)[number]): { order: number } => ({
-    order: visibleSections.indexOf(id),
-  })
+  const relationRank = visibleSections.indexOf('relation')
   const moveRelation = (direction: -1 | 1): void => {
     const next = moveSectionAmong(sectionOrder, 'relation', direction, visibleSections)
     if (next.join('|') === sectionOrder.join('|')) return
@@ -709,6 +707,63 @@ function SessionView(props: {
     }
   }
 
+  const relationSection = relationVisible ? (
+    <div className="ra-panel-section">
+      <div className="ra-panel-head">
+        <button
+          type="button"
+          className="ra-icon-btn"
+          title={t('Move section up')}
+          aria-label={t('Move section up')}
+          disabled={visibleSections[0] === 'relation'}
+          onClick={() => moveRelation(-1)}
+        >
+          ↑
+        </button>
+        <button
+          type="button"
+          className="ra-icon-btn"
+          title={t('Move section down')}
+          aria-label={t('Move section down')}
+          disabled={visibleSections[visibleSections.length - 1] === 'relation'}
+          onClick={() => moveRelation(1)}
+        >
+          ↓
+        </button>
+        <span>{relations.kind === 'lead' ? t('Remote subordinary agents') : t('Lead agent')}</span>
+        <span className="ra-panel-count">{relations.rows.length}</span>
+      </div>
+      {relations.rows.length === 0 ? (
+        <div className="ra-empty">{t('None')}</div>
+      ) : (
+        relations.rows.map((row) => (
+          <button
+            key={remoteAddressKey(row)}
+            type="button"
+            className="ra-panel-row"
+            onClick={() => openRelated(row)}
+          >
+            <span className="ra-panel-row-title">{row.title}</span>
+            <span className="ra-panel-row-sub">
+              {row.nodeId} ·{' '}
+              {offline || relationsStale
+                ? t('Last known')
+                : row.attention
+                  ? t('Needs approval')
+                  : row.running
+                    ? t('Running')
+                    : t('Done')}
+              {row.taskId === undefined ? '' : ` · ${row.taskId}`}
+              {row.updatedAt === undefined
+                ? ''
+                : ` · ${new Date(row.updatedAt).toLocaleTimeString()}`}
+            </span>
+          </button>
+        ))
+      )}
+    </div>
+  ) : null
+
   return (
     <section
       ref={panelRef}
@@ -868,7 +923,8 @@ function SessionView(props: {
             </div>
           </div>
           <aside className="ra-panel-side" aria-label={t('Session panel')}>
-            <div className="ra-panel-section" style={sectionOrderStyle('environment')}>
+            {relationRank === 0 ? relationSection : null}
+            <div className="ra-panel-section">
               <div className="ra-panel-head">
                 <span>{t('Environment')}</span>
               </div>
@@ -886,7 +942,8 @@ function SessionView(props: {
                 )}
               </div>
             </div>
-            <div className="ra-panel-section" style={sectionOrderStyle('subagents')}>
+            {relationRank === 1 ? relationSection : null}
+            <div className="ra-panel-section">
               <div className="ra-panel-head">
                 <span>{t('Subagents')}</span>
                 <span className="ra-panel-count">{result?.subagents.length ?? 0}</span>
@@ -915,8 +972,9 @@ function SessionView(props: {
                 ))
               )}
             </div>
+            {relationRank === 2 ? relationSection : null}
             {pending.length === 0 ? null : (
-              <div className="ra-panel-section" style={sectionOrderStyle('waiting')}>
+              <div className="ra-panel-section">
                 <div className="ra-panel-head">
                   <span>{t('Waiting for you')}</span>
                   <span className="ra-panel-count">{pending.length}</span>
@@ -968,64 +1026,7 @@ function SessionView(props: {
                 )}
               </div>
             )}
-            {relationVisible ? (
-              <div className="ra-panel-section" style={sectionOrderStyle('relation')}>
-                <div className="ra-panel-head">
-                  <button
-                    type="button"
-                    className="ra-icon-btn"
-                    title={t('Move section up')}
-                    aria-label={t('Move section up')}
-                    disabled={visibleSections[0] === 'relation'}
-                    onClick={() => moveRelation(-1)}
-                  >
-                    ↑
-                  </button>
-                  <button
-                    type="button"
-                    className="ra-icon-btn"
-                    title={t('Move section down')}
-                    aria-label={t('Move section down')}
-                    disabled={visibleSections[visibleSections.length - 1] === 'relation'}
-                    onClick={() => moveRelation(1)}
-                  >
-                    ↓
-                  </button>
-                  <span>
-                    {relations.kind === 'lead' ? t('Remote subordinary agents') : t('Lead agent')}
-                  </span>
-                  <span className="ra-panel-count">{relations.rows.length}</span>
-                </div>
-                {relations.rows.length === 0 ? (
-                  <div className="ra-empty">{t('None')}</div>
-                ) : (
-                  relations.rows.map((row) => (
-                    <button
-                      key={remoteAddressKey(row)}
-                      type="button"
-                      className="ra-panel-row"
-                      onClick={() => openRelated(row)}
-                    >
-                      <span className="ra-panel-row-title">{row.title}</span>
-                      <span className="ra-panel-row-sub">
-                        {row.nodeId} ·{' '}
-                        {offline || relationsStale
-                          ? t('Last known')
-                          : row.attention
-                            ? t('Needs approval')
-                            : row.running
-                              ? t('Running')
-                              : t('Done')}
-                        {row.taskId === undefined ? '' : ` · ${row.taskId}`}
-                        {row.updatedAt === undefined
-                          ? ''
-                          : ` · ${new Date(row.updatedAt).toLocaleTimeString()}`}
-                      </span>
-                    </button>
-                  ))
-                )}
-              </div>
-            ) : null}
+            {relationRank === 3 ? relationSection : null}
           </aside>
         </div>
       </div>
