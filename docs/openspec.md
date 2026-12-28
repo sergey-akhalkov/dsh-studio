@@ -147,8 +147,10 @@ an LLM model:
 | `subagent`  | `subagent`             | Subagent model route and reasoning effort |
 
 The fallback order for every review kind is the saved preference first, then `codex`, `claude` and
-`subagent`, without duplicates. The Host-effective reviewer is the first candidate whose tool is
-registered in the Host; a missing preferred tool never changes the saved preference. The delivered
+`subagent`, without duplicates. The Host-effective reviewer is the first candidate whose reviewer
+tool is registered in the Host; for the native `subagent` backend, a registered `spawn` provider
+counts as registered because its tool is normally preset-scoped. A missing preferred tool never
+changes the saved preference. The delivered
 guidance uses the same order and directs the agent to move to the next available tool only on
 unavailability or a technical failure before a verdict, and to keep the same reviewer after a valid
 verdict, including blocking findings. A fallback is disclosed with the preferred reviewer, the
@@ -161,8 +163,10 @@ agent replaces credentials, tokens, keys and secret values in the outgoing reque
 markers and names the redacted categories without exposing their values. Redaction is applied again
 to changed inputs and prior findings.
 
-**Availability and saved preferences.** Availability means the reviewer tool is registered in the
-Host at read time. It does not probe login, quota or an Agent preset's tool allowlist: a registered
+**Availability and saved preferences.** Availability means the reviewer backend is registered in the
+Host at read time: the reviewer tool is registered directly, or for the native `subagent` backend,
+its `spawn` provider is registered even when the preset-scoped `subagent` tool is not visible from
+the root registry. It does not probe login, quota or an Agent preset's tool allowlist: a registered
 tool with incomplete authentication remains available in the profile and a technical failure at
 review time is handled by the fallback rule, while a tool registered but hidden by the current
 session preset can still appear Host-effective and is not guaranteed callable. The settings view
@@ -309,9 +313,9 @@ have no side effects: they write no project or profile file, acquire or refresh 
 change no reviewer preference.
 
 Three labeled controls — `Spec review`, `Lane review` and `Integration review` — edit the `reviewers`
-preferences. Selectable options include only reviewer tools currently registered in the Host.
-Availability is Host registration in this profile, not per-session callability, login state or
-quota. A saved but currently unavailable preference remains visible as unavailable with its
+preferences. Selectable options include only reviewer backends currently available in the Host.
+Availability is Host backend registration in this profile, not per-session callability, login state
+or quota. A saved but currently unavailable preference remains visible as unavailable with its
 effective fallback shown separately, and loading the page or saving another reviewer field does not
 replace it. Saving uses the Host configuration form to write only the changed reviewer fields after
 an explicit Save, preserving unrelated runtime options and the other reviewer preferences, and
@@ -393,11 +397,11 @@ added, and all package versions still share the repository version.
 
 ## Troubleshooting
 
-| Symptom                                                                   | What to check                                                                                                                                                                                                                 |
-| ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Runtime unavailable, configuration error, or unsupported platform         | Fix `autoInstall`, absolute `cacheDir`, native `executable`, or `updateIntervalHours`; on an unsupported platform configure a native override. The panel only observes and rechecks.                                          |
-| Official workflow skill is missing or overridden                          | Check whether the selected runtime is ready and review local user/project copies (a local copy wins); the plugin materializes skills from the selected CLI automatically and never overwrites local files.                    |
-| Explore guidance is missing after loading `openspec-explore`              | Check whether a local user/project `openspec-explore` skill overrides the plugin-delivered skill; the panel reports the override. The plugin never writes guidance into `openspec/config.yaml`.                               |
-| `alwaysOn: false` hides the change-delegation pointer                     | Set `alwaysOn: true` or remove it to restore the always-on section; skills remain available either way.                                                                                                                       |
-| Reviewer preference shows unavailable while another reviewer is effective | Availability is Host tool registration; a registered tool can still fail at review time and fall back. The saved preference stays visible and is not overwritten; check the effective fallback on the OpenSpec settings page. |
-| A shell still resolves a different `openspec`                             | Old shells keep their inherited environment; external terminals, aliases, functions, startup config, caches, or explicit environment overrides can also win. Open a new DSH terminal.                                         |
+| Symptom                                                                   | What to check                                                                                                                                                                                                                                                                                    |
+| ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Runtime unavailable, configuration error, or unsupported platform         | Fix `autoInstall`, absolute `cacheDir`, native `executable`, or `updateIntervalHours`; on an unsupported platform configure a native override. The panel only observes and rechecks.                                                                                                             |
+| Official workflow skill is missing or overridden                          | Check whether the selected runtime is ready and review local user/project copies (a local copy wins); the plugin materializes skills from the selected CLI automatically and never overwrites local files.                                                                                       |
+| Explore guidance is missing after loading `openspec-explore`              | Check whether a local user/project `openspec-explore` skill overrides the plugin-delivered skill; the panel reports the override. The plugin never writes guidance into `openspec/config.yaml`.                                                                                                  |
+| `alwaysOn: false` hides the change-delegation pointer                     | Set `alwaysOn: true` or remove it to restore the always-on section; skills remain available either way.                                                                                                                                                                                          |
+| Reviewer preference shows unavailable while another reviewer is effective | Availability is Host backend registration (the reviewer tool, or the native Subagent `spawn` provider); a registered backend can still fail at review time and fall back. The saved preference stays visible and is not overwritten; check the effective fallback on the OpenSpec settings page. |
+| A shell still resolves a different `openspec`                             | Old shells keep their inherited environment; external terminals, aliases, functions, startup config, caches, or explicit environment overrides can also win. Open a new DSH terminal.                                                                                                            |

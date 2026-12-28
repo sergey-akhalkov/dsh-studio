@@ -1142,8 +1142,10 @@ descriptions and the idle prompt carry no routing block.
 | `subagent`  | `subagent`             | Subagent model route and reasoning effort |
 
 The fallback order for every kind is the saved preference first, then `codex`, `claude` and
-`subagent`, without duplicates; the Host-effective reviewer is the first candidate whose tool is
-registered in the Host. A saved preference is never overwritten by a fallback. The agent moves to
+`subagent`, without duplicates; the Host-effective reviewer is the first candidate whose reviewer
+tool is registered in the Host, or for the native `subagent` backend whose `spawn` provider is
+registered because its tool is normally preset-scoped. A saved preference is never overwritten by
+a fallback. The agent moves to
 the next tool only on unavailability or a technical failure before a verdict, keeps the same
 reviewer after a valid verdict including blocking findings, and discloses any fallback with the
 preferred reviewer, the actual reviewer and the reason. If no reviewer tool is callable or the
@@ -1157,10 +1159,12 @@ and prior findings. `subagent` is the generic Subagent tool, not a fixed DeepSee
 route and reasoning effort belong to the Subagent provider settings and can change; no DeepSeek
 route is promised. The plugin does not install or enable Codex or Claude provider bundles.
 
-Availability means the tool is registered in the Host at read time. It does not probe login, quota
-or an Agent preset's tool allowlist, and the settings view never claims per-session callability. A
-registered tool with incomplete authentication remains available and falls back at review time if
-it fails; a registered tool hidden by the current session preset still appears Host-effective. If
+Availability means the reviewer backend is registered in the Host at read time: the tool itself, or
+the native `subagent` backend's `spawn` provider when its preset-scoped tool is not visible from
+the root registry. It does not probe login, quota or an Agent preset's tool allowlist, and the
+settings view never claims per-session callability. A registered backend with incomplete
+authentication remains available and falls back at review time if it fails; a registered tool
+hidden by the current session preset still appears Host-effective. If
 the Host cannot read its tool registry, the reviewer view reports an explicit unavailable state
 with an error instead of an empty list. A saved but unavailable preference stays visible as
 unavailable with its effective fallback shown and is not replaced by loading the page, a fallback
@@ -1423,8 +1427,8 @@ has no side effects: it writes no project or profile file, acquires or refreshes
 changes no reviewer preference.
 
 Three labeled controls — `Spec review`, `Lane review` and `Integration review` — edit the reviewer
-preferences. Only reviewer tools currently registered in the Host are selectable. Availability is
-Host registration in this profile, not per-session callability or login state. A saved but
+preferences. Only reviewer backends currently available in the Host are selectable. Availability is
+Host backend registration in this profile, not per-session callability or login state. A saved but
 currently unavailable preference remains visible as unavailable with its effective fallback shown
 separately, and saving another reviewer field does not replace it. Saving uses the Host
 configuration form to write only changed reviewer fields after an explicit Save, preserving
