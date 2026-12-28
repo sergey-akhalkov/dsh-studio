@@ -11,14 +11,20 @@
   first: update `packages/plugin-telegram/test/mesh-connector.test.ts` to expect the `final`
   payload (`seq` and text of the last assistant message) on the silent turn-end event, and update
   `packages/plugin-telegram/test/mesh-hub.test.ts` so a default topic sends no intermediate
-  assistant text or prompt echo but sends the final text once on turn-end, while a verbose topic
-  streams immediately and its turn-end does not repeat the streamed text; run `pnpm exec vitest run
+  assistant text or prompt echo but sends the final text once on turn-end, a verbose topic streams
+  immediately and its turn-end does not repeat the streamed text, a quiet turn-end whose final
+  message was already streamed (verbose then `/quiet` mid-turn) does not resend that identity, a
+  legacy silent turn-end without `final` sends the generic fallback completion, and an already
+  refused or uncertain streamed identity is not resent; migrate the existing streaming tests in
+  `mesh-hub.test.ts` (Markdown rendering, plain fallback, prompt quote, title refresh, unknown
+  outcome) to verbose topics or turn-end completions as appropriate; run `pnpm exec vitest run
   packages/plugin-telegram/test/mesh-connector.test.ts packages/plugin-telegram/test/mesh-hub.test.ts`
   and expect RED on the old behaviour. Then add `final` to `ConnectorEvent` and set it in
   `Connector.observeEvent`; make `Hub.deliverEvent` suppress `assistant`/`prompt` events in quiet
-  topics without creating a topic, and send the final assistant text from a quiet turn-end through
-  the same outbox item ids as streaming so an already-streamed identity is deduplicated; rerun the
-  two suites until PASS.
+  topics without creating a topic while preserving quiet title updates on an existing topic; send
+  the final assistant text from a quiet turn-end through the same outbox item ids as streaming so
+  an already-streamed identity is deduplicated; send the generic fallback when `final` is absent;
+  rerun the two suites until PASS.
 - [ ] 1.2 Add per-topic `/verbose` and `/quiet` control. Test first: add router cases in
   `packages/plugin-telegram/test/mesh-router.test.ts` and Hub cases in
   `packages/plugin-telegram/test/mesh-hub.test.ts` for `/verbose` and `/quiet` in a session topic
@@ -30,12 +36,15 @@
 - [ ] 1.3 Advertise artifact delivery to agents from the Telegram plugin. Test first: extend
   `packages/plugin-telegram/test/file-share-tool.test.ts` to require the tool description to name
   HTML reports/pages, GIFs, screenshots, images, and PDFs and the `present` caveat, and add a
-  startup or unit assertion that the plugin exports and registers the Telegram prompt section
-  (`dsh-studio:telegram-bridge`, order 150) only when a mesh runtime is wired; run `pnpm exec
-  vitest run packages/plugin-telegram/test/file-share-tool.test.ts packages/plugin-telegram/test/startup.test.ts`
+  startup or unit assertion that the plugin registers the Telegram prompt section
+  (`dsh-studio:telegram-bridge`, order 150, two sentences naming the artifacts and the `present`
+  caveat, at most 600 UTF-8 bytes) only when a mesh runtime is wired, while an enabled joinable
+  node without credentials registers no section; run `pnpm exec vitest run
+  packages/plugin-telegram/test/file-share-tool.test.ts packages/plugin-telegram/test/startup.test.ts`
   and expect RED. Then add the guidance constants and `systemPrompt` section registration in
-  `src/host/index.ts` via a structural service type, and strengthen the tool description; rerun
-  both suites until PASS.
+  `src/host/index.ts` via a structural service type (leave tool registration as is, present
+  whenever the tools service exists), and strengthen the tool description; rerun both suites until
+  PASS.
 - [ ] 1.4 Update the Telegram package documentation and metadata for quiet default, `/verbose`,
   `/quiet`, and artifact guidance: `packages/plugin-telegram/README.md`, `locale/en.json`, and the
   package description if needed; run `pnpm exec biome check --write packages/plugin-telegram/README.md`
@@ -59,11 +68,13 @@
 
 ## 3. Shared documentation and generated output
 
-**Owns:** `docs/telegram.md`, `docs/plugins.md`, `docs/principles.md`, generated `packages/*/lib/**`, `packages/setup/**`
+**Owns:** `README.md`, `docs/telegram.md`, `docs/plugins.md`, `docs/principles.md`, generated `packages/*/lib/**`, `packages/setup/**`. Lanes 1–2 do not edit generated output or run `pnpm build`/`pnpm gen`; this serial lane is the only generated-output writer.
 
 - [ ] 3.1 Document quiet default, per-topic `/verbose` and `/quiet`, and the artifact guidance in
-  `docs/telegram.md`, `docs/plugins.md`, and `docs/principles.md`; run `pnpm exec biome check --write
-  docs/telegram.md docs/plugins.md docs/principles.md` until clean.
+  `docs/telegram.md`, `docs/plugins.md`, `docs/principles.md`, and the root `README.md`; document
+  the rolling-upgrade order (upgrade every Hub candidate before using `/verbose` or `/quiet`, and
+  the old leader keeps pre-change behaviour until then); run `pnpm exec biome check --write
+  docs/telegram.md docs/plugins.md docs/principles.md README.md` until clean.
 - [ ] 3.2 Rebuild and regenerate the packaged artifacts with `pnpm build` and `pnpm gen`, then run
   `pnpm gen:check` and inspect the committed diff to confirm only the expected `lib/**` and setup
   bundle outputs changed.
@@ -76,8 +87,9 @@
   decision to code, tests, or check evidence; record results in `reviews/conformance.md` and fix
   every gap before the gate.
 - [ ] 4.2 Full gate on the integrated tree: run `pnpm verify:changed`, `pnpm build`, `pnpm gen:check`,
-  `pnpm validate:repo`, `openspec validate default-quiet-telegram --strict`, and record exact
-  results and any environment-only limits.
+  `git diff --exit-code` after the build to confirm committed generated output is current,
+  `pnpm validate:repo`, `pnpm validate:composition`, `pnpm validate:installer`, `openspec validate
+  default-quiet-telegram --strict`, and record exact results and any environment-only limits.
 - [ ] 4.3 Integration review: fresh read-only reviewer checks the combined tree after lane reviews
   and the gate; record verdict and evidence in `reviews/integration-review.md`; any gap blocks PASS.
 - [ ] 4.4 GIF evidence: visible behaviour is Telegram chat delivery; record in

@@ -13,19 +13,22 @@ Telegram.
 
 - Make completion-only delivery the default for every session topic. Intermediate assistant text and
   direct GUI prompt echoes are not sent; at turn end the topic receives one formatted completion
-  carrying the turn's final assistant text (or the existing fallback notice for a turn without text).
-  Question and approval cards, session errors, command replies, and lifecycle notices stay immediate.
+  carrying the turn's final assistant text (or the existing fallback completion for a turn without
+  text or a legacy silent turn-end). Question and approval cards, session errors, command replies,
+  and session lifecycle notices stay immediate.
 - Add `/verbose` and `/quiet` inside a session topic. `/verbose` restores the current streaming
   behaviour (every assistant message plus the quoted GUI prompt echo); `/quiet` returns to the
   default. The choice is stored per topic in replicated Hub state, is never admitted as a session
-  prompt, and survives a leader change or restart.
+  prompt, and survives a leader change, restart, or title refresh.
 - Carry the turn's final assistant message on the connector's turn-end event so the Hub can deliver
-  exactly one quiet completion and never repeat a message that was already streamed in verbose mode.
-- Advertise artifact delivery to agents while the bridge runtime is active: a short Telegram prompt
-  section plus a stronger `telegram_send_file` description, and one line in the always-on
-  working-principles fallback contract, all instructing the agent to send finished HTML reports,
-  GIFs, screenshots and other user-facing files to the session's Telegram topic before ending the
-  turn.
+  exactly one quiet completion and never repeat an assistant identity that was already streamed in
+  verbose mode.
+- Advertise artifact delivery to agents: while the bridge runtime is active, register a short
+  Telegram prompt section telling the agent to send finished HTML reports or pages, GIFs,
+  screenshots, images, and PDFs with `telegram_send_file` before ending the turn because `present`
+  alone does not deliver files to Telegram. Strengthen the `telegram_send_file` tool description
+  (present whenever the tool is registered) with the same artifact list and caveat, and add one
+  conditionally phrased equivalent rule to the always-on working-principles fallback contract.
 
 ## Capabilities
 
@@ -47,8 +50,14 @@ Telegram.
 - Tests: Telegram mesh router, Hub, connector, artifact tool and plugin startup coverage; working
   principles prompt and budget assertions.
 - Docs and generated output: Telegram guide, plugin README and locale, `docs/principles.md`,
-  `docs/plugins.md`, rebuilt `lib/**` and regenerated setup bundle outputs.
-- Limitations: flight-mode and error notices are not reclassified; only root sessions receive topics.
-  A turn whose final assistant message was already streamed in verbose mode is not repeated if the
-  topic is switched to `/quiet` before the turn ends because the completion reuses the assistant
-  outbox identity.
+  `docs/plugins.md`, root `README.md`, rebuilt `lib/**` and regenerated setup bundle outputs.
+- Rolling-upgrade limitation: all Hub candidates should be upgraded before `/verbose` or `/quiet`
+  is used. An old Hub leader keeps streaming by default and, before it is upgraded, admits an
+  unrecognized `/verbose` or `/quiet` in a session topic as a prompt; only the new Hub router
+  classifies those commands safely. A legacy connector's silent turn-end without final text falls
+  back to the generic completion notice.
+- Other limitations: quiet mode does not reclassify or drop errors or lifecycle notices; only root
+  sessions receive topics. A turn whose final assistant message was already streamed in verbose mode
+  is not repeated if the topic is switched to `/quiet` before the turn ends because the completion
+  reuses the assistant outbox identity. The final assistant text is duplicated in the durable
+  connector event and Raft log for that turn, which accepts the existing unbounded-log limitation.

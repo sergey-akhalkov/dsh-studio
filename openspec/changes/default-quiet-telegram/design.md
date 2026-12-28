@@ -8,7 +8,9 @@ them into replicated state, consumes them, and appends `HubOutboxItem`s. `HubTop
 per `(nodeId, sessionId)` and already carries title and pin metadata. Telegram commands are
 classified by `classifyHubMessage` in `hub-router.ts`; unknown text in a session topic becomes a
 prompt. `telegram_send_file` is registered by the plugin entry whenever `tools` is available, while
-a system-prompt section can be registered through the `systemPrompt` service.
+a system-prompt section can be registered through the `systemPrompt` service. The Hub outbox
+deduplicates pending and completed item ids (`model.ts` `outbox.enqueue`/`outbox.settle`), and
+failed or unknown sends are recorded in `completedOutboxIds`.
 
 ## Goals / Non-Goals
 
@@ -18,7 +20,8 @@ a system-prompt section can be registered through the `systemPrompt` service.
   turn end, without losing the final message when the turn ends on another leader.
 - Make `/verbose` and `/quiet` per-topic, replicated, idempotent, and invisible to the session.
 - Ensure the agent learns that Telegram receives finished files and that `present` does not send
-  them; keep the guidance small and conditional where possible.
+  them; keep the prompt section small and runtime-gated, while the tool description and fallback
+  contract carry the same rule conditionally.
 
 **Non-Goals:**
 
@@ -27,7 +30,8 @@ a system-prompt section can be registered through the `systemPrompt` service.
 - No config option or settings UI for verbosity; the topic command is the only switch.
 - No auto-upload of every file, no conversion of HTML to images, no change to upload limits or
   source-code refusal.
-- No change to how questions, approvals, errors, or command replies are delivered.
+- No change to how questions, approvals, errors, or command replies are delivered, and no change to
+  lifecycle notices such as the archive notice.
 
 ## Decisions
 
@@ -38,21 +42,27 @@ text (`notify: false`), it adds `final: { seq, text }` copied from the last assi
 of that turn (`assistantTextMessageOfTurn`), while keeping `id`, `turn`, `seq`, and `notify`.
 `Hub.deliverEvent` then applies the topic mode:
 
-- `assistant` and `prompt` events: send only when `topic.verbose === true`; otherwise return before
-  `ensureTopic`, so quiet intermediate steps create no topic.
+- `assistant` and `prompt` events: send only when `topic.verbose === true`. In a quiet topic return
+  without sending a message and without `ensureTopic`, so quiet intermediate steps create no new
+  topic; if a topic already exists and the event carries a changed real title, still run the
+  existing quiet title update (`updateTopicTitle`) so title adoption keeps working.
 - `turn-end` with `notify: false` (turn had assistant text): in a quiet topic, send `final.text` as
   HTML-split parts through the same item ids as streaming (`message:${nodeId}:${sessionId}:seq:
   ${final.seq}:assistant:${index}`). `outbox.enqueue` already skips an id that is pending or in
-  `completedOutboxIds`, so a final message already streamed in verbose mode is never repeated, even
-  when the owner runs `/quiet` mid-turn or a new leader handles the turn end. In a verbose topic the
-  turn-end only settles the prompt reaction. A missing `final` (older connector event) sends
-  nothing.
+  `completedOutboxIds`, so a final message already queued, streamed, failed, refused, or left
+  uncertain in verbose mode is never repeated, even when the owner runs `/quiet` mid-turn or a new
+  leader handles the turn end. In a verbose topic the turn-end only settles the prompt reaction. A
+  legacy silent turn-end (`notify: false`) without `final` falls back to the established generic
+  completion notice instead of silence.
 - `turn-end` without `notify: false` keeps the existing fallback notice and its anti-flood window.
+- `error` events, interaction cards, command replies, `session-archived`, and `session-created`
+  topic creation stay immediate and unchanged. Question and approval cards are enqueued by the
+  replicated `interaction.report` command independently of topic mode.
 
 Alternatives considered: moving quiet buffering into the Connector would require replicating
 per-topic mode to every node and a second delivery path; deciding only at turn-end without the
-outbox identity would duplicate a message after a mid-turn mode switch. Storing final text in a
-separate buffer in Hub memory would not survive leader change.
+outbox identity would duplicate a message after a mid-turn mode switch. Storing final text in Hub
+memory would not survive leader change.
 
 ### D2. Replicated per-topic mode and commands
 
@@ -69,25 +79,23 @@ No new `HubCommand` type is needed.
 ### D3. Artifact guidance
 
 - New constant section `dsh-studio:telegram-bridge`, order `150` (after answer-page `140`),
-  `interpolate: false`. Text: root-session replies mirror to the user's Telegram topic; finished
-  user-facing files (HTML report or page, GIF, screenshot, image, PDF) must be sent with
-  `telegram_send_file` before ending the turn, and `present` alone does not send files to Telegram.
+  `interpolate: false`, at most 600 UTF-8 bytes. Text: root-session replies mirror to the user's
+  Telegram topic; finished user-facing files (HTML report or page, GIF, screenshot, image, PDF)
+  must be sent with `telegram_send_file` before ending the turn, and `present` alone does not send
+  files to Telegram.
 - Registered from `wireMeshRuntime` through the existing `ctx.inject(['systemPrompt'], ...)`
   pattern and a structural service interface in `surfaces.ts`, so an enabled but unconnected
-  joinable node adds no prompt section and the package gains no dependency.
+  joinable node adds no prompt section and the package gains no dependency. The tool registration
+  path is unchanged: `telegram_send_file` and its strengthened description exist whenever the tools
+  service is available, and the tool still rejects execution without an active runtime. The
+  working-principles fallback line is always assembled and explicitly conditional on
+  `telegram_send_file` availability.
 - The `telegram_send_file` tool description is expanded to name the same artifacts and the
   `present` caveat, keeping the existing refusals, limits, and receipt wording.
 - The working-principles `contract.md` gains one conditional line: when `telegram_send_file` is
   available, send finished HTML reports, GIFs, screenshots, and other user-facing files to the
   user's Telegram topic before ending the turn. The contract stays under its 1200-byte asset cap
-  (906 bytes now) and the prompt/budget tests assert the line.
-
-### D4. Unchanged delivery paths
-
-Question and approval cards (priority 0) are enqueued by `interaction.report` regardless of mode;
-`error`, command outcomes (`/sessions`, `/stop`, `/new`, panels), `session-archived`, and
-`session-created` topic creation remain unchanged. The Connector's typing indicator still runs
-while the turn is active.
+  (906 bytes now, 1076 bytes planned) and the prompt/budget tests assert the line.
 
 ## Risks / Trade-offs
 
@@ -97,13 +105,24 @@ while the turn is active.
   pending in the outbox.
 - [Owner switches to `/quiet` mid-turn after some streamed text] -> Already streamed messages stay,
   the final text is still delivered once unless it was already streamed, and no intermediate text
-  is replayed.
-- [Older connector events from a mixed-version cluster have no `final`] -> Quiet turns from that node
-  send no final completion until the connector is upgraded; no duplicate or malformed message is
-  produced.
-- [Prompt cost of the new section] -> The section is two sentences, registered only while a bridge
-  runtime exists; the working-principles contract remains under its existing 1200-byte asset cap
-  and 1600-byte registered cap.
+  is replayed. This dedup path needs an explicit test, not only the verbose turn-end case.
+- [Legacy connector events from a mixed-version cluster have no `final`] -> A quiet turn-end without
+  `final` sends one generic fallback completion, never silence; no duplicate or malformed message
+  is produced.
+- [Mixed-version Hub leadership] -> An old Hub leader ignores `verbose` and streams by default; it
+  also classifies `/verbose` and `/quiet` in a topic as a prompt because that router predates these
+  commands. Mitigation: document that all Hub candidates should be upgraded before using the new
+  commands, and that the old leader keeps pre-change behavior until upgraded. A version gate is not
+  added because the existing mesh protocol has no capability negotiation for Telegram commands.
+- [Replicated state growth] -> `final.text` duplicates the final assistant message in the Connector
+  event queue and the currently unbounded Raft log for that turn; the existing docs already note the
+  unbounded log, and the duplicated text is bounded by the assistant output size.
+- [Prompt cost of the new section] -> The section is two sentences, at most 600 UTF-8 bytes,
+  registered only while a bridge runtime exists; the working-principles contract remains under its
+  existing 1200-byte asset cap and 1600-byte registered cap.
+- [Joinable node sees the tool description and fallback line but no prompt section] -> The wording
+  is conditional on `telegram_send_file` availability and the tool still rejects execution without a
+  runtime; only the Telegram-specific prompt section is runtime-gated.
 - [Users expecting prompt echoes in quiet mode] -> `/verbose` restores the complete previous
   streaming and echo behaviour per topic, and the confirmation notice tells the owner both
   commands.
@@ -111,5 +130,7 @@ while the turn is active.
 ## Migration Plan
 
 Existing topics have no `verbose` field and become quiet automatically. No state or profile
-migration is required; owners opt in per topic with `/verbose`. Rolling back the change leaves the
-extra `verbose` field harmless and restores streaming default when the previous code is deployed.
+migration is required; owners opt in per topic with `/verbose`. Rolling upgrade: upgrade all Hub
+candidates before using `/verbose` or `/quiet`; until then an old leader retains its pre-change
+streaming and command routing. Rolling back the change leaves the extra `verbose` field harmless
+and restores streaming default when the previous code is deployed.

@@ -19,8 +19,9 @@ affect another topic or another session.
 #### Scenario: Quiet is the default
 
 - **WHEN** a session topic has no stored mode
-- **THEN** it is quiet: only turn completions, question and approval cards, session errors, and
-  command replies are sent while a turn runs
+- **THEN** it is quiet: intermediate assistant text and GUI prompt echoes are not sent, while turn
+  completions, question and approval cards, session errors, command replies, and lifecycle notices
+  such as an archive notice remain immediate
 
 #### Scenario: Quiet restores completion-only delivery
 
@@ -44,14 +45,53 @@ affect another topic or another session.
 - **WHEN** the topic title is refreshed after `/verbose`
 - **THEN** the verbose mode is kept
 
+### Requirement: Agent artifact prompt guidance
+
+While its runtime is active, the bridge SHALL register an always-on prompt section of at most 600
+UTF-8 bytes telling agents that root-session replies mirror to Telegram and that finished HTML
+reports or pages, GIFs, screenshots, images, and PDFs SHALL be sent with `telegram_send_file`
+before ending the turn because `present` alone does not send them. The tool description SHALL name
+those artifacts and the same caveat.
+
+#### Scenario: Agent is told to share finished artifacts
+
+- **WHEN** the bridge runtime is active
+- **THEN** the assembled system prompt tells the agent that replies mirror to Telegram and to send
+  finished HTML reports or pages, GIFs, screenshots, images, and PDFs with `telegram_send_file`
+  before ending the turn, and the tool description carries the same artifact list and the
+  `present` caveat
+
+#### Scenario: No bridge runtime adds no prompt section
+
+- **WHEN** the plugin is enabled only as a joinable LAN node and no bridge runtime is wired
+- **THEN** the plugin registers no Telegram prompt section; only that section is runtime-gated
+
+#### Scenario: Prompt section stays within its budget
+
+- **WHEN** the Telegram prompt section is assembled for an active bridge runtime
+- **THEN** its text is at most 600 UTF-8 bytes
+
+### Requirement: Fallback contract artifact rule
+
+The always-on working-principles fallback contract SHALL include one rule telling agents to send
+finished HTML reports, GIFs, screenshots, and other user-facing files to the user's Telegram topic
+when `telegram_send_file` is available.
+
+#### Scenario: Fallback contract carries the artifact rule
+
+- **WHEN** the working-principles fallback contract is assembled
+- **THEN** it tells the agent to send finished HTML reports, GIFs, screenshots, and other
+  user-facing files to the user's Telegram topic when `telegram_send_file` is available
+
 ## MODIFIED Requirements
 
 ### Requirement: Completion and error notifications
 
-Each completed root-session turn SHALL send exactly one completion in its topic. In a quiet topic
-(the default) it SHALL carry the turn's final assistant text, split into cap-bounded ordered parts;
-in a verbose topic it MUST NOT repeat streamed text. It MUST NOT resend an already queued or
-delivered assistant identity. A turn without text keeps the fallback; an error sends one message.
+Each completed root-session turn with an eligible final assistant message SHALL send one completion
+in its topic: its final text (cap-bounded ordered parts if oversized) when quiet (the default),
+never repeating streamed text when verbose. A queued, delivered, refused, or uncertain identity
+MUST NOT be resent. A turn without text or a legacy silent turn-end without final text uses the
+fallback. One error message names the session; paired `agent/error` and turn-end errors produce one.
 
 #### Scenario: Completion notifies once
 
@@ -78,6 +118,18 @@ delivered assistant identity. A turn without text keeps the fallback; an error s
 
 - **WHEN** a root session streams its final assistant text and then completes the turn
 - **THEN** no additional completion message repeats that message
+
+#### Scenario: Streamed final text is not repeated after switching to quiet
+
+- **WHEN** a verbose topic streams the final assistant message, the owner sends `/quiet` before the
+  turn ends, and then the turn ends
+- **THEN** the completion sends no second copy of that assistant identity
+
+#### Scenario: Legacy silent turn-end without final text still completes
+
+- **WHEN** a turn-end reports `notify: false` but carries no final assistant text (an older
+  connector)
+- **THEN** the topic receives one generic fallback completion and no assistant text is invented
 
 #### Scenario: Refused final text is not replayed
 
@@ -109,8 +161,9 @@ delivered assistant identity. A turn without text keeps the fallback; an error s
 Before prompt routing, the bridge SHALL classify a reply by its actionable marker: an open question
 reply is an answer; a settled or expired reply is consumed with a notice and never becomes a
 prompt. `/verbose` and `/quiet` in a session topic change its mode and are never prompts; other
-topic text is a queued prompt. The General topic offers the panel and admits no bare text or
-command; selecting a topicless session creates its topic.
+topic text is a queued prompt. The General topic offers the panel, admits no bare text as a prompt,
+ignores `/verbose` and `/quiet`, and serves existing commands; a topicless selection creates its
+topic.
 
 #### Scenario: Topic text reaches its session
 
@@ -131,6 +184,11 @@ command; selecting a topicless session creates its topic.
 
 - **WHEN** the owner sends `/verbose` or `/quiet` in the General topic
 - **THEN** no prompt is admitted and no topic mode changes
+
+#### Scenario: General-topic commands still work
+
+- **WHEN** the owner sends `/sessions`, `/new`, or a `/new` idea in the General topic
+- **THEN** the existing command is served as before
 
 #### Scenario: Reply to a settled question is consumed
 
@@ -294,52 +352,3 @@ and archived topics; skipped echoes are never replayed.
 - **WHEN** Telegram rejects the quoted message's entities
 - **THEN** one plain `You: <text>` message is retried through the normal group queue without the
   quote tags
-
-### Requirement: Agent artifact sharing to Telegram
-
-The bridge SHALL register `telegram_send_file` to share a local file into the root session's
-Telegram topic (GIFs as animations, other files as documents), refusing source code, credentials,
-oversized files, and non-root sessions. While the runtime is active, an always-on prompt section
-and the tool description SHALL tell agents to send finished HTML reports or pages, GIFs,
-screenshots, images, and PDFs before ending the turn, noting that `present` does not send files;
-the fallback contract carries the rule.
-
-#### Scenario: Agent shares a GIF
-
-- **WHEN** a root session calls `telegram_send_file` with a local GIF path
-- **THEN** the active Hub receives the chunks, sends one `sendAnimation` message in the session's
-  topic, and the tool returns its message id
-
-#### Scenario: HTML artifact is shared
-
-- **WHEN** a root session calls `telegram_send_file` with an HTML file
-- **THEN** the file is uploaded as a document and the source-code filter does not block it
-
-#### Scenario: Agent is told to share finished artifacts
-
-- **WHEN** the bridge runtime is active
-- **THEN** the assembled system prompt tells the agent that replies mirror to Telegram and to send
-  finished HTML reports or pages, GIFs, screenshots, images, and PDFs with `telegram_send_file`
-  before ending the turn, and the tool description carries the same artifact list and the
-  `present` caveat
-
-#### Scenario: Fallback contract carries the artifact rule
-
-- **WHEN** the working-principles fallback contract is assembled
-- **THEN** it tells the agent to send finished HTML reports, GIFs, screenshots, and other
-  user-facing files to the user's Telegram topic when `telegram_send_file` is available
-
-#### Scenario: No bridge runtime adds no prompt guidance
-
-- **WHEN** the plugin is enabled only as a joinable LAN node and no bridge runtime is wired
-- **THEN** the plugin registers no Telegram prompt section
-
-#### Scenario: Source code is refused
-
-- **WHEN** the tool is called with a `.ts`, `.js`, `.py`, or similar source-code path
-- **THEN** the tool rejects it before any upload RPC and no Telegram message is sent
-
-#### Scenario: Leader changes during a transfer
-
-- **WHEN** the Hub loses its lease after receiving only part of the chunks
-- **THEN** the transfer does not complete, no partial file is sent, and the tool reports failure
