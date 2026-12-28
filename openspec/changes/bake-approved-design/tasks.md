@@ -20,7 +20,9 @@
   approved states/flows or approved UX (no material qualifier),
   `reviews/ui/` final evidence with commit/viewport/theme/scenario, integration comparison and
   approved-deviation exception, evidence currentness (contradictory added or changed evidence
-  reopens; consistent supplementary evidence leaving reviewed inputs unchanged preserves);
+  reopens; consistent supplementary evidence leaving reviewed inputs unchanged preserves), and the
+  modified `Spec review precedes the human handoff` scenario: checkbox/review-record/GIF-delivery
+  exemptions do not cover contradictory added or changed comparison evidence;
   extend `packages/plugin-openspec/test/explore-guidance.test.ts` for the approved-prototype handoff
   and Explore writing no OpenSpec artifact; extend
   `packages/plugin-openspec/test/rulebook.test.ts` for the new Explore/Propose/Apply obligations.

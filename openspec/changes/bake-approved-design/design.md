@@ -23,8 +23,8 @@ appended only to `openspec-explore`.
 
 - Make every user-approved prototype or UX direction for a change available as a tracked,
   self-contained reference inside `openspec/changes/<name>/`.
-- Make user approval coverage explicit and require renewed approval plus spec review for material
-  reference or UX changes.
+- Make user approval coverage explicit and require renewed approval plus spec review for any change
+  to the approved reference, states/flows or UX.
 - Require conformance and integration review to compare final rendered and interaction evidence
   with the tracked reference and block on missing or unexplained differences.
 - Keep Explore research-only and preserve its scratch confinement.
