@@ -48,6 +48,26 @@ function mapEvent(event) {
 function pendingCount(interactions, sessionId) {
     return interactions?.pending(sessionId).length ?? 0;
 }
+function openTurnOf(events) {
+    const open = new Set();
+    for (const event of events) {
+        if (typeof event.data !== 'object' || event.data === null)
+            continue;
+        const turn = event.data.turn;
+        if (typeof turn !== 'number')
+            continue;
+        if (event.type === 'turn/start')
+            open.add(turn);
+        else if (event.type === 'turn/end')
+            open.delete(turn);
+    }
+    let highest = null;
+    for (const turn of open) {
+        if (highest === null || turn > highest)
+            highest = turn;
+    }
+    return highest;
+}
 /** Local Host read model and addressed command surface. */
 export class RemoteSessionReadModel {
     nodeId;
@@ -57,6 +77,7 @@ export class RemoteSessionReadModel {
     interactions;
     options;
     commandResults = new Map();
+    stopTurns = new Map();
     allowedRoots;
     allowedWorkspaceIds;
     unrestricted;
@@ -562,6 +583,23 @@ export class RemoteSessionReadModel {
         }
         const fingerprint = `stop\u0000${sessionId}\u0000${requestId}`;
         return await this.runCommand(requestId, fingerprint, async () => {
+            const live = this.options.sessions?.get(sessionId);
+            const currentTurn = live === undefined ? null : openTurnOf(live.snapshotEvents());
+            const previousStop = this.stopTurns.get(requestId);
+            if (previousStop !== undefined &&
+                previousStop.fingerprint === fingerprint &&
+                previousStop.turn !== currentTurn) {
+                return {
+                    requestId,
+                    sessionId,
+                    outcome: 'unknown',
+                    code: 'stop-reconciled-unknown',
+                    message: 'The original turn is no longer current; the later run was not cancelled and the original stop outcome is unconfirmed.',
+                };
+            }
+            if (previousStop === undefined || previousStop.fingerprint !== fingerprint) {
+                this.stopTurns.set(requestId, { fingerprint, turn: currentTurn });
+            }
             if (this.options.controller === undefined) {
                 return {
                     requestId,

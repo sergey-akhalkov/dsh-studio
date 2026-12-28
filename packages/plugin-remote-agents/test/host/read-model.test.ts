@@ -60,8 +60,7 @@ function harness() {
       },
     ],
     environments: {
-      mainDirectory: (id: string) =>
-        id === 'env-alpha' ? '/work/project' : '/work/office',
+      mainDirectory: (id: string) => (id === 'env-alpha' ? '/work/project' : '/work/office'),
     },
     archivedSessionIds: ['session-archived'],
   }
@@ -498,5 +497,47 @@ describe('RemoteSessionReadModel', () => {
       { outcome: 'accepted' },
     ])
     expect(h.prompt).toHaveBeenCalledTimes(1)
+  })
+
+  it('never cancels a later run when retrying an uncertain stop', async () => {
+    let liveEvents: AdapterSessionEvent[] = [
+      { type: 'turn/start', seq: 1, time: 1, data: { turn: 1 } },
+    ]
+    const cancel = vi.fn(() => {
+      throw Object.assign(new Error('stop timed out'), { name: 'TimeoutError' })
+    })
+    const model = new RemoteSessionReadModel({
+      nodeId: 'pc-a',
+      controller: {
+        list: vi.fn(async () => ({ items: [] })),
+        prompt: vi.fn(async () => ({ accepted: true as const })),
+        cancel,
+      },
+      sessions: {
+        get: (id: string) =>
+          id === 's1'
+            ? {
+                id,
+                header: {},
+                snapshotEvents: () => liveEvents,
+              }
+            : undefined,
+        flush: async () => true,
+      },
+    })
+    await expect(model.stop('s1', 'stop-1')).resolves.toMatchObject({
+      outcome: 'unknown',
+      code: 'delivery-unknown',
+    })
+    expect(cancel).toHaveBeenCalledTimes(1)
+    liveEvents = [
+      { type: 'turn/end', seq: 2, time: 2, data: { turn: 1 } },
+      { type: 'turn/start', seq: 3, time: 3, data: { turn: 2 } },
+    ]
+    await expect(model.stop('s1', 'stop-1')).resolves.toMatchObject({
+      outcome: 'unknown',
+      code: 'stop-reconciled-unknown',
+    })
+    expect(cancel).toHaveBeenCalledTimes(1)
   })
 })

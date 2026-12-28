@@ -180,6 +180,7 @@ export declare class RemoteSessionReadModel {
     readonly interactions: PendingInteractionBridge;
     private readonly options;
     private readonly commandResults;
+    private readonly stopTurns;
     private readonly allowedRoots;
     private readonly allowedWorkspaceIds;
     private readonly unrestricted;

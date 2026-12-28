@@ -10,7 +10,7 @@ import { ownerTrustCommandBinding } from '@dsh-studio/mesh-core'
 import { LOCAL_OWNER_UI, nodeRevokeProofBinding } from './cluster.js'
 import type { BridgeInteraction } from './interaction-bridge.js'
 import { REMOTE_AGENTS_RPC_METHODS } from './network.js'
-import type { OwnerVerificationService } from './owner-verification.js'
+import type { OwnerVerificationContext, OwnerVerificationService } from './owner-verification.js'
 import {
   type RemoteCatalog,
   type RemoteCommandOutcome,
@@ -665,9 +665,7 @@ export function registerRemoteAgentsRoutes(
             })
           }
           let binding: unknown
-          let context:
-            | { title: string; detail?: string; action?: string; targetNode?: string }
-            | undefined
+          let context: OwnerVerificationContext | undefined
           if (body.interaction !== undefined && typeof body.node === 'string') {
             const interaction = body.interaction as BridgeInteraction
             const action =
@@ -678,24 +676,31 @@ export function registerRemoteAgentsRoutes(
                     ? 'Deny'
                     : 'Decide'
                 : 'Answer question'
-            let detail: string
             if (interaction.kind === 'approval') {
-              detail = `Session ${interaction.sessionId} · ${interaction.toolName ?? 'tool'} · ${
-                body.value === 'allowed-once'
-                  ? 'Allow once'
-                  : body.value === 'rejected'
-                    ? 'Deny'
-                    : String(body.value)
-              }${interaction.reason === undefined ? '' : ` — ${interaction.reason}`}`
+              context = {
+                title: `${action} remote action from ${body.node}`,
+                action,
+                targetNode: body.node,
+                sessionId: interaction.sessionId,
+                interactionId: interaction.id,
+                requestId: interaction.requestId,
+                question: `${interaction.toolName ?? 'tool'}${interaction.reason === undefined ? '' : ` — ${interaction.reason}`}`,
+                answer:
+                  body.value === 'allowed-once'
+                    ? 'Allow once'
+                    : body.value === 'rejected'
+                      ? 'Deny'
+                      : String(body.value),
+              }
             } else {
               const questions = (interaction.questions ?? [])
                 .map((item) =>
                   typeof item === 'object' && item !== null && 'question' in item
-                    ? String((item as { question?: unknown }).question ?? '')
+                    ? `- ${String((item as { question?: unknown }).question ?? '')}`
                     : '',
                 )
                 .filter((item) => item !== '')
-                .join('; ')
+                .join('\n')
               const answers =
                 typeof body.value === 'object' &&
                 body.value !== null &&
@@ -712,31 +717,25 @@ export function registerRemoteAgentsRoutes(
                             : ''
                         return `${String(entry.id ?? '')}: ${selected}${custom}`
                       })
-                      .join('; ')
+                      .join('\n')
                   : JSON.stringify(body.value)
-              detail =
-                `Session ${interaction.sessionId} · Question: ${questions || 'unstructured'} · Answer: ${answers}`.slice(
-                  0,
-                  500,
-                )
-            }
-            context = {
-              title: `${action} remote action from ${body.node}`,
-              detail,
-              action,
-              targetNode: body.node,
+              context = {
+                title: `${action} remote action from ${body.node}`,
+                action,
+                targetNode: body.node,
+                sessionId: interaction.sessionId,
+                interactionId: interaction.id,
+                requestId: interaction.requestId,
+                question: questions || 'Unstructured question',
+                answer: answers,
+              }
             }
             binding = remoteInteractionProofBinding(interaction, body.value, body.node)
           } else {
             binding = body.binding
             context =
               typeof body.context === 'object' && body.context !== null
-                ? (body.context as {
-                    title: string
-                    detail?: string
-                    action?: string
-                    targetNode?: string
-                  })
+                ? (body.context as OwnerVerificationContext)
                 : undefined
           }
           if (typeof binding !== 'object' || binding === null) {

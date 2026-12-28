@@ -560,15 +560,28 @@ describe('remote agents Host HTTP routes', () => {
     })
     expect(response.status).toBe(200)
     const ownerCall = h.owner.beginAssertion.mock.calls[0] as unknown as [
-      { context: { title: string; detail: string; action: string; targetNode: string } },
+      {
+        context: {
+          readonly title: string
+          readonly action: string
+          readonly targetNode: string
+          readonly sessionId?: string
+          readonly interactionId?: string
+          readonly requestId?: string
+          readonly question?: string
+          readonly answer?: string
+        }
+      },
     ]
     expect(ownerCall[0].context).toMatchObject({
       action: 'Answer question',
       targetNode: 'pc-b',
+      sessionId: 'session-9',
+      interactionId: 'q-1',
+      requestId: 'q-1',
     })
-    expect(ownerCall[0].context.detail).toContain('Session session-9')
-    expect(ownerCall[0].context.detail).toContain('Which branch?')
-    expect(ownerCall[0].context.detail).toContain('q: main')
+    expect(ownerCall[0].context.question).toContain('Which branch?')
+    expect(ownerCall[0].context.answer).toContain('q: main')
 
     const revoked = await call(h.routes, ROUTES.adminBegin, {
       method: 'POST',
@@ -583,5 +596,59 @@ describe('remote agents Host HTTP routes', () => {
       targetNode: 'pc-b',
     })
     expect(adminCall[0].context.title).toContain('pc-a')
+  })
+
+  it('keeps long/multiple questions and opposite answers distinguishable with interaction ids', async () => {
+    const h = harness()
+    const longQuestion = `Choose the deployment target carefully: ${'details '.repeat(80)}`
+    const ask = async (interactionId: string, answer: string) => {
+      const interaction = {
+        id: interactionId,
+        kind: 'question',
+        sessionId: 'session-9',
+        requestId: `request-${interactionId}`,
+        questions: [
+          { id: 'q1', question: longQuestion, options: [{ label: answer }] },
+          { id: 'q2', question: 'Confirm the rollout order?', options: [{ label: 'serial' }] },
+        ],
+        createdAt: 100,
+        status: 'pending',
+      }
+      const response = await call(h.routes, ROUTES.ownerBegin, {
+        method: 'POST',
+        body: JSON.stringify({
+          kind: 'assertion',
+          credentialId: 'cred-1',
+          node: 'pc-b',
+          interactionId,
+          interaction,
+          value: {
+            answers: [
+              { id: 'q1', selected: [answer] },
+              { id: 'q2', selected: ['serial'] },
+            ],
+          },
+        }),
+      })
+      expect(response.status).toBe(200)
+    }
+    await ask('interaction-yes', 'yes')
+    await ask('interaction-no', 'no')
+    const contexts = h.owner.beginAssertion.mock.calls.map(
+      (entry) =>
+        (
+          entry as unknown as [
+            { context: { interactionId: string; question: string; answer: string } },
+          ]
+        )[0].context,
+    )
+    expect(contexts).toHaveLength(2)
+    expect(contexts[0]).toMatchObject({ interactionId: 'interaction-yes' })
+    expect(contexts[1]).toMatchObject({ interactionId: 'interaction-no' })
+    expect(contexts[0]?.question).toBe(`- ${longQuestion}\n- Confirm the rollout order?`)
+    expect(contexts[0]?.question.length).toBeGreaterThan(500)
+    expect(contexts[0]?.answer).toContain('q1: yes')
+    expect(contexts[1]?.answer).toContain('q1: no')
+    expect(contexts[0]).not.toEqual(contexts[1])
   })
 })

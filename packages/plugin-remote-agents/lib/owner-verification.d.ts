@@ -22,16 +22,22 @@ export interface OwnerVerificationHandle {
     readonly url: string;
     readonly expiresAt: number;
 }
+export interface OwnerVerificationContext {
+    readonly title: string;
+    readonly detail?: string;
+    readonly action?: string;
+    readonly targetNode?: string;
+    readonly sessionId?: string;
+    readonly interactionId?: string;
+    readonly requestId?: string;
+    readonly question?: string;
+    readonly answer?: string;
+}
 export interface OwnerAssertionRequest {
     readonly device: Pick<OwnerDeviceRecord, 'credentialId' | 'publicKey' | 'rpId' | 'origin'>;
     readonly binding: OwnerProofBinding;
     readonly ttlMs?: number;
-    readonly context?: {
-        readonly title: string;
-        readonly detail?: string;
-        readonly action?: string;
-        readonly targetNode?: string;
-    };
+    readonly context?: OwnerVerificationContext;
 }
 export type OwnerVerificationRequestState = 'pending' | 'completed' | 'failed';
 export interface OwnerVerificationRequestView {

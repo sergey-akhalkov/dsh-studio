@@ -554,21 +554,29 @@ export function registerRemoteAgentsRoutes(ctx, runtime, owner) {
                                     ? 'Deny'
                                     : 'Decide'
                             : 'Answer question';
-                        let detail;
                         if (interaction.kind === 'approval') {
-                            detail = `Session ${interaction.sessionId} · ${interaction.toolName ?? 'tool'} · ${body.value === 'allowed-once'
-                                ? 'Allow once'
-                                : body.value === 'rejected'
-                                    ? 'Deny'
-                                    : String(body.value)}${interaction.reason === undefined ? '' : ` — ${interaction.reason}`}`;
+                            context = {
+                                title: `${action} remote action from ${body.node}`,
+                                action,
+                                targetNode: body.node,
+                                sessionId: interaction.sessionId,
+                                interactionId: interaction.id,
+                                requestId: interaction.requestId,
+                                question: `${interaction.toolName ?? 'tool'}${interaction.reason === undefined ? '' : ` — ${interaction.reason}`}`,
+                                answer: body.value === 'allowed-once'
+                                    ? 'Allow once'
+                                    : body.value === 'rejected'
+                                        ? 'Deny'
+                                        : String(body.value),
+                            };
                         }
                         else {
                             const questions = (interaction.questions ?? [])
                                 .map((item) => typeof item === 'object' && item !== null && 'question' in item
-                                ? String(item.question ?? '')
+                                ? `- ${String(item.question ?? '')}`
                                 : '')
                                 .filter((item) => item !== '')
-                                .join('; ');
+                                .join('\n');
                             const answers = typeof body.value === 'object' &&
                                 body.value !== null &&
                                 'answers' in body.value &&
@@ -583,17 +591,19 @@ export function registerRemoteAgentsRoutes(ctx, runtime, owner) {
                                         : '';
                                     return `${String(entry.id ?? '')}: ${selected}${custom}`;
                                 })
-                                    .join('; ')
+                                    .join('\n')
                                 : JSON.stringify(body.value);
-                            detail =
-                                `Session ${interaction.sessionId} · Question: ${questions || 'unstructured'} · Answer: ${answers}`.slice(0, 500);
+                            context = {
+                                title: `${action} remote action from ${body.node}`,
+                                action,
+                                targetNode: body.node,
+                                sessionId: interaction.sessionId,
+                                interactionId: interaction.id,
+                                requestId: interaction.requestId,
+                                question: questions || 'Unstructured question',
+                                answer: answers,
+                            };
                         }
-                        context = {
-                            title: `${action} remote action from ${body.node}`,
-                            detail,
-                            action,
-                            targetNode: body.node,
-                        };
                         binding = remoteInteractionProofBinding(interaction, body.value, body.node);
                     }
                     else {

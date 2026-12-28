@@ -380,13 +380,14 @@ body{margin:0;background:#151517;color:#e7e9ee;font:14px/1.5 ui-sans-serif,syste
 main{width:min(520px,calc(100vw - 48px));background:#1d1e22;border:1px solid #333640;border-radius:12px;padding:24px}
 h1{font-size:17px;margin:0 0 8px}p{color:#a9afbd;margin:0 0 16px}button{background:#3d6df2;color:#fff;border:0;border-radius:8px;padding:9px 14px;font:inherit;cursor:pointer}
 button:disabled{opacity:.5;cursor:default}code{color:#a9c1ff}.status{margin-top:14px;color:#cfd4e0}
+.context{margin:0 0 14px;padding:10px;border:1px solid #333640;border-radius:8px;background:#17181b;color:#d7dbe5;font:12px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:220px;overflow:auto}
 </style></head><body><main><h1>Remote agents owner verification</h1>
-<p id="copy">Checking this verification request…</p><button id="run" type="button" disabled>Verify with this device</button>
+<p id="copy">Checking this verification request…</p><pre id="context" class="context"></pre><button id="run" type="button" disabled>Verify with this device</button>
 <p class="status" id="status" role="status" aria-live="polite"></p></main>
 <script>
 (function(){
   const p=new URLSearchParams(location.search);const id=p.get('request');
-  const copy=document.getElementById('copy');const run=document.getElementById('run');const status=document.getElementById('status');
+  const copy=document.getElementById('copy');const run=document.getElementById('run');const status=document.getElementById('status');const contextEl=document.getElementById('context');
   const b64u=b=>{const bytes=new Uint8Array(b);let s='';for(const x of bytes)s+=String.fromCharCode(x);return btoa(s).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/g,'')};
   let options=null;
   async function load(){
@@ -396,6 +397,7 @@ button:disabled{opacity:.5;cursor:default}code{color:#a9c1ff}.status{margin-top:
     options=data.options;run.disabled=false;
     const context=options.context||{title:data.kind==='registration'?'Enroll this device as an owner authenticator':'Confirm this owner action'};
     copy.textContent=context.title+(context.detail?' — '+context.detail:'')+(context.action?' ['+context.action+(context.targetNode?' on '+context.targetNode:'')+']':'');
+    if(contextEl){const lines=[];if(context.sessionId)lines.push('Session: '+context.sessionId);if(context.interactionId)lines.push('Interaction: '+context.interactionId);if(context.requestId&&context.requestId!==context.interactionId)lines.push('Request: '+context.requestId);if(context.question)lines.push('Question: '+context.question);if(context.answer)lines.push('Answer: '+context.answer);if(context.detail&&!context.question)lines.push(context.detail);contextEl.textContent=lines.join('\\n');}
   }
   run.onclick=async()=>{
     run.disabled=true;status.textContent='Waiting for your authenticator…';

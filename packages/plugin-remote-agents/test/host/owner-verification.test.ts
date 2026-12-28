@@ -536,7 +536,16 @@ describe('plugin-owned loopback owner verification', () => {
     const assertion = service.beginAssertion({
       device: registration,
       binding,
-      context: { title: 'Approve shell approval from pc-b', action: 'Approve', targetNode: 'pc-b' },
+      context: {
+        title: 'Approve shell approval from pc-b',
+        action: 'Approve',
+        targetNode: 'pc-b',
+        sessionId: 'session-9',
+        interactionId: 'interaction-42',
+        requestId: 'request-42',
+        question: `Which rollout branch? ${'detail '.repeat(100)}`,
+        answer: 'feature-branch',
+      },
     })
 
     const page = await fetch(`${origin}/`)
@@ -546,6 +555,7 @@ describe('plugin-owned loopback owner verification', () => {
     const script = match[1]
     const elements: Record<string, Record<string, unknown>> = {
       copy: { textContent: '' },
+      context: { textContent: '' },
       run: { disabled: true, hidden: false, onclick: undefined },
       status: { textContent: '' },
     }
@@ -600,6 +610,12 @@ describe('plugin-owned loopback owner verification', () => {
     expect(elements.run?.disabled).toBe(false)
     expect(String(elements.copy?.textContent)).toContain('Approve shell approval from pc-b')
     expect(String(elements.copy?.textContent)).toContain('Approve on pc-b')
+    const contextText = String(elements.context?.textContent)
+    expect(contextText).toContain('Session: session-9')
+    expect(contextText).toContain('Interaction: interaction-42')
+    expect(contextText).toContain('Request: request-42')
+    expect(contextText).toContain('detail '.repeat(100))
+    expect(contextText).toContain('Answer: feature-branch')
     const run = elements.run
     if (run === undefined) throw new Error('owner page run button is missing')
     await (run.onclick as () => Promise<void>)()
@@ -631,6 +647,7 @@ describe('plugin-owned loopback owner verification', () => {
     ): Promise<Record<string, Record<string, unknown>>> => {
       const elements: Record<string, Record<string, unknown>> = {
         copy: { textContent: '' },
+        context: { textContent: '' },
         run: { disabled: true, hidden: false, onclick: undefined },
         status: { textContent: '' },
       }
