@@ -92,6 +92,9 @@
         timeout: 300
     - id: dsh-studio-refactoring
       name: "@dsh-studio/plugin-refactoring"
+    - id: dsh-studio-remote-agents
+      name: "@dsh-studio/plugin-remote-agents"
+      disabled: true
     - id: dsh-studio-rtk
       name: "@dsh-studio/plugin-rtk"
     - id: dsh-studio-rust

@@ -1,0 +1,50 @@
+{
+  "name": "@dsh-studio/plugin-remote-agents",
+  "version": "11.0.0-rc67",
+  "description": "Remote DSH agents cluster: paired PCs, one leader, durable helper sessions on workers, and cluster administration",
+  "license": "MIT",
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./client": "./lib/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./cordis.fragment.yml": "./cordis.fragment.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/index.js",
+    "lib/index.d.ts",
+    "lib/*.js",
+    "lib/*.d.ts",
+    "cordis.patch.yml",
+    "cordis.fragment.yml"
+  ],
+  "engines": {
+    "dsh": ">=0.4.0-rc.1"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.3.0"
+  },
+  "dependencies": {
+    "@dsh-studio/mesh-core": "11.0.0-rc67"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "4.3.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [],
+      "external": []
+    }
+  }
+}

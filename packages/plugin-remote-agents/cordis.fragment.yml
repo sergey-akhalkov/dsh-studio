@@ -1,0 +1,6 @@
+# Composition fragment for @dsh-studio/plugin-remote-agents.
+# Remote agents ships inactive by default so no listener, discovery or UI starts
+# until the owner enables the bundle and configures the cluster.
+rows:
+  - id: dsh-studio-remote-agents
+    disabled: true
