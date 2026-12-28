@@ -804,14 +804,33 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
       RAFT_REQUEST_VOTE_METHOD,
       guarded((params, from) => {
         this.cluster.assertPeerAuthorized(from)
-        return this.cluster.handleRequestVote(params as RequestVoteRequest)
+        if (
+          from === this.cluster.status().nodeId ||
+          !this.cluster.isClusterVoter(from) ||
+          !isRecord(params) ||
+          params.candidateId !== from
+        ) {
+          throw new ClusterError(
+            'forbidden',
+            'Raft vote candidate does not match the authenticated voter',
+          )
+        }
+        return this.cluster.handleRequestVote(params as unknown as RequestVoteRequest)
       }),
     )
     mesh.register(
       RAFT_APPEND_ENTRIES_METHOD,
       guarded((params, from) => {
         this.cluster.assertPeerAuthorized(from)
-        return this.cluster.handleAppendEntries(params as AppendEntriesRequest)
+        if (
+          from === this.cluster.status().nodeId ||
+          !this.cluster.isClusterVoter(from) ||
+          !isRecord(params) ||
+          params.leaderId !== from
+        ) {
+          throw new ClusterError('forbidden', 'Raft leader does not match the authenticated voter')
+        }
+        return this.cluster.handleAppendEntries(params as unknown as AppendEntriesRequest)
       }),
     )
     mesh.register(

@@ -306,6 +306,27 @@ describe('Raft core', () => {
     await expect(leader?.propose('blocked')).rejects.toMatchObject({ code: 'lease-expired' })
   })
 
+  it('rejects AppendEntries from a non-voting worker on a learner', async () => {
+    const cluster = new TestCluster(['n1', 'n2'])
+    cluster.storages.set('w1', new MemoryStorage())
+    const learner = cluster.spawn('w1', {
+      voters: ['n1', 'n2'],
+      workers: ['w1', 'w2'],
+      learner: true,
+    })
+    await learner.start()
+    const response = await learner.handleAppendEntries({
+      term: 1,
+      leaderId: 'w2',
+      prevLogIndex: 0,
+      prevLogTerm: 0,
+      entries: [],
+      leaderCommit: 0,
+    })
+    expect(response.success).toBe(false)
+    await learner.stop()
+  })
+
   it('confirms replicated owner-trust currency only under an active quorum lease', async () => {
     const cluster = new TestCluster(['n1', 'n2'])
     await cluster.startAll()

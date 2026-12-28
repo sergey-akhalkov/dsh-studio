@@ -526,6 +526,14 @@ export class RemoteAgentsCluster {
             return true;
         return this.raft?.state.revokedNodes.some((item) => item.nodeId === nodeId) === true;
     }
+    /** True when the node is currently in the replicated voter or joint-voter set. */
+    isClusterVoter(nodeId) {
+        if (typeof nodeId !== 'string' || !ID_PATTERN.test(nodeId))
+            return false;
+        const status = this.raft?.status();
+        return (status !== undefined &&
+            (status.voters.includes(nodeId) || (status.jointWith?.includes(nodeId) ?? false)));
+    }
     /**
      * Gate an authenticated peer RPC on the replicated/local roster. Transport
      * authentication identifies the peer; this check rejects unpaired and

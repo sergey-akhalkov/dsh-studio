@@ -22,7 +22,9 @@ import {
   ownerTrustCommandBinding,
   type RaftClock,
   type RaftPeerEndpoint,
+  type RaftPersistedState,
   type RaftPersistedStateV2,
+  type RaftStorage,
   type RaftTransport,
   type RequestVoteRequest,
   type TrustedNode,
@@ -171,10 +173,16 @@ async function settle(): Promise<void> {
   await new Promise<void>((resolve) => setImmediate(resolve))
 }
 
-async function waitFor(predicate: () => boolean, attempts = 500): Promise<void> {
+async function waitFor(predicate: () => boolean, attempts = 800): Promise<void> {
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     if (predicate()) return
-    await settle()
+    // File-backed Raft storage and election persistence cross real I/O; give
+    // queued writes a real-time turn instead of only microtask turns.
+    if (attempt % 25 === 24) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 2))
+    } else {
+      await settle()
+    }
   }
   throw new Error('condition was not reached')
 }
@@ -1639,6 +1647,21 @@ interface ServiceClusterOptions {
   readonly snapshotThreshold?: number
 }
 
+/** Deterministic synchronous storage: no real file I/O interleaves with ManualClock steps. */
+class MemoryClusterStorage implements RaftStorage<ClusterReplicatedState> {
+  private value: RaftPersistedState<ClusterReplicatedState> | null = null
+
+  load(): RaftPersistedState<ClusterReplicatedState> | null {
+    return this.value === null
+      ? null
+      : (structuredClone(this.value) as RaftPersistedState<ClusterReplicatedState>)
+  }
+
+  save(state: RaftPersistedState<ClusterReplicatedState>): void {
+    this.value = structuredClone(state) as RaftPersistedState<ClusterReplicatedState>
+  }
+}
+
 class ServiceCluster {
   readonly clock = new ManualClock()
   readonly network = new InProcessNetwork()
@@ -1648,6 +1671,7 @@ class ServiceCluster {
   readonly dirs = new Map<string, string>()
   readonly roles = new Map<string, NodeRole>()
   readonly raftConfigs = new Map<string, ClusterRaftOptions>()
+  private readonly raftStorages = new Map<string, MemoryClusterStorage>()
   private readonly wallClocks: Readonly<Record<string, () => number>>
   private readonly randoms: Readonly<Record<string, number>>
   private readonly now: () => number
@@ -1686,6 +1710,11 @@ class ServiceCluster {
   ): RemoteAgentsClusterOptions {
     const dir = this.dirs.get(id)
     if (dir === undefined) throw new Error(`missing state dir for ${id}`)
+    let storage = this.raftStorages.get(id)
+    if (storage === undefined) {
+      storage = new MemoryClusterStorage()
+      this.raftStorages.set(id, storage)
+    }
     return {
       stateDir: dir,
       verifier,
@@ -1703,6 +1732,7 @@ class ServiceCluster {
         transport: this.network.transportFor(id),
         random: () => this.randoms[id] ?? 0.9,
         ...CLUSTER_TIMING,
+        ...(raft.storage === undefined ? { storage } : {}),
         ...(this.snapshotThreshold === undefined
           ? {}
           : { snapshotThreshold: this.snapshotThreshold }),
@@ -1797,7 +1827,11 @@ class ServiceCluster {
     await this.waitFor(() => this.service('n1').status().activeLeader)
     expect(this.service('n1').status().activeLeader).toBe(true)
     for (const id of ['n2', 'n3']) {
-      const service = await this.configureNode(id, 'voter', { voters: [id], learner: true })
+      const existingVoters = id === 'n2' ? ['n1'] : ['n1', 'n2']
+      const service = await this.configureNode(id, 'voter', {
+        voters: existingVoters,
+        learner: true,
+      })
       pair(this.service('n1'), service)
       const endpoint = ENDPOINTS[id]
       if (endpoint === undefined) throw new Error(`missing endpoint ${id}`)
@@ -2348,12 +2382,13 @@ describe('cluster membership and roles', () => {
 
     await n1.stop()
     await cluster.advance(1500)
-    await cluster.waitFor(() => n2.status().activeLeader)
-    expect(n2.status().leaderId).toBe('n2')
-    expect(await rejectionCode(n2.addOwnerDevice(LOCAL_OWNER_UI, device2, add2Proof))).toBe(
+    await cluster.waitFor(() => n2.status().activeLeader || n3.status().activeLeader)
+    const leader = n2.status().activeLeader ? n2 : n3
+    expect(leader.status().leaderId).toBe(leader === n2 ? 'n2' : 'n3')
+    expect(await rejectionCode(leader.addOwnerDevice(LOCAL_OWNER_UI, device2, add2Proof))).toBe(
       'proof-replayed',
     )
-    expect(n2.adminStatus(LOCAL_OWNER_UI).owners.map((item) => item.credentialId)).toEqual([
+    expect(leader.adminStatus(LOCAL_OWNER_UI).owners.map((item) => item.credentialId)).toEqual([
       'owner-1',
       'owner-2',
     ])
@@ -2367,11 +2402,17 @@ describe('cluster membership and roles', () => {
       issuedAt: 999_000,
       expiresAt: 2_000_000,
     })
-    await n2.changeNodeRole(LOCAL_OWNER_UI, 'n3', 'both', { 'worker.add': roleProof }, ENDPOINTS.n3)
+    await leader.changeNodeRole(
+      LOCAL_OWNER_UI,
+      'n3',
+      'both',
+      { 'worker.add': roleProof },
+      ENDPOINTS.n3,
+    )
     await cluster.waitFor(() => n3.status().activeRole === 'both')
-    expect(n2.status().quorum).toBe(2)
+    expect(leader.status().quorum).toBe(2)
     expect(
-      await rejectionCode(n2.addNodeWorker(LOCAL_OWNER_UI, 'n3', ENDPOINTS.n3, roleProof)),
+      await rejectionCode(leader.addNodeWorker(LOCAL_OWNER_UI, 'n3', ENDPOINTS.n3, roleProof)),
     ).toBe('proof-replayed')
 
     const remove1Command = ownerRemoveCommand(config, 'owner-1')
@@ -2382,7 +2423,7 @@ describe('cluster membership and roles', () => {
       'remove-owner-1',
       { issuedAt: 999_000, expiresAt: 2_000_000 },
     )
-    await n2.removeOwnerDevice(LOCAL_OWNER_UI, 'owner-1', remove1Proof)
+    await leader.removeOwnerDevice(LOCAL_OWNER_UI, 'owner-1', remove1Proof)
     await cluster.waitFor(
       () =>
         n3
@@ -2390,7 +2431,7 @@ describe('cluster membership and roles', () => {
           .owners.map((item) => item.credentialId)
           .join(',') === 'owner-2',
     )
-    expect(n2.adminStatus(LOCAL_OWNER_UI).owners.map((item) => item.credentialId)).toEqual([
+    expect(leader.adminStatus(LOCAL_OWNER_UI).owners.map((item) => item.credentialId)).toEqual([
       'owner-2',
     ])
 
@@ -2403,12 +2444,12 @@ describe('cluster membership and roles', () => {
       'removed-owner-key',
       { issuedAt: 999_000, expiresAt: 2_000_000 },
     )
-    expect(await rejectionCode(n2.addOwnerDevice(LOCAL_OWNER_UI, device3, removedOwnerProof))).toBe(
-      'unknown-owner-device',
-    )
-    expect(await rejectionCode(n2.removeOwnerDevice(LOCAL_OWNER_UI, 'owner-1', remove1Proof))).toBe(
-      'proof-replayed',
-    )
+    expect(
+      await rejectionCode(leader.addOwnerDevice(LOCAL_OWNER_UI, device3, removedOwnerProof)),
+    ).toBe('unknown-owner-device')
+    expect(
+      await rejectionCode(leader.removeOwnerDevice(LOCAL_OWNER_UI, 'owner-1', remove1Proof)),
+    ).toBe('proof-replayed')
 
     await cluster.restart('n2')
     await cluster.advance(1200)
@@ -2416,17 +2457,24 @@ describe('cluster membership and roles', () => {
       () => cluster.service('n2').status().activeLeader || n3.status().activeLeader,
     )
     const restartedN2 = cluster.service('n2')
+    const afterRestartLeader = restartedN2.status().activeLeader ? restartedN2 : n3
     expect(restartedN2.adminStatus(LOCAL_OWNER_UI).owners.map((item) => item.credentialId)).toEqual(
       ['owner-2'],
     )
     expect(
-      await rejectionCode(restartedN2.addOwnerDevice(LOCAL_OWNER_UI, device3, removedOwnerProof)),
+      await rejectionCode(
+        afterRestartLeader.addOwnerDevice(LOCAL_OWNER_UI, device3, removedOwnerProof),
+      ),
     ).toBe('unknown-owner-device')
     expect(
-      await rejectionCode(restartedN2.removeOwnerDevice(LOCAL_OWNER_UI, 'owner-1', remove1Proof)),
+      await rejectionCode(
+        afterRestartLeader.removeOwnerDevice(LOCAL_OWNER_UI, 'owner-1', remove1Proof),
+      ),
     ).toBe('proof-replayed')
     expect(
-      await rejectionCode(restartedN2.addNodeWorker(LOCAL_OWNER_UI, 'n3', ENDPOINTS.n3, roleProof)),
+      await rejectionCode(
+        afterRestartLeader.addNodeWorker(LOCAL_OWNER_UI, 'n3', ENDPOINTS.n3, roleProof),
+      ),
     ).toBe('proof-replayed')
     await cluster.stopAll()
   })

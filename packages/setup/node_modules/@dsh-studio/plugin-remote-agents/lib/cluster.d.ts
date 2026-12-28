@@ -241,6 +241,8 @@ export declare class RemoteAgentsCluster {
     isNodeTrusted(nodeId: string): boolean;
     /** True when replicated revocation or this node's trust roster marks the node revoked. */
     isNodeRevoked(nodeId: string): boolean;
+    /** True when the node is currently in the replicated voter or joint-voter set. */
+    isClusterVoter(nodeId: string): boolean;
     /**
      * Gate an authenticated peer RPC on the replicated/local roster. Transport
      * authentication identifies the peer; this check rejects unpaired and

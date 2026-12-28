@@ -1050,7 +1050,16 @@ export class RaftNode<TState> {
     this.retiring.clear()
     this.rejectAllPending(new RaftError('stopped', `Raft node ${this.id} stopped`))
     this.rejectMatchWaiters(new RaftError('stopped', `Raft node ${this.id} stopped`))
-    this.stopPromise = Promise.resolve()
+    this.stopPromise = (async () => {
+      // Let in-flight storage writes settle before callers rename/replace
+      // state files after stop(). A hung reducer is not awaited: stop() must
+      // remain able to abort pending proposals.
+      for (;;) {
+        const pending = this.persistChain
+        await pending.catch(() => undefined)
+        if (pending === this.persistChain) break
+      }
+    })()
     return this.stopPromise
   }
 
@@ -1145,6 +1154,7 @@ export class RaftNode<TState> {
       const contact = this.quorumContactAt(monoNow)
       const age = monoNow - contact
       if (!Number.isFinite(age) || age < 0 || age > maxStalenessMs) return null
+      if (this.lastAppliedValue !== this.commitIndexValue) return null
       return wallNow - age
     }
     if (this.roleValue !== 'follower' || this.leaderIdValue === null) return null
@@ -1664,7 +1674,13 @@ export class RaftNode<TState> {
     const leaderIsMember =
       this.clusterConfig.voters.includes(request.leaderId) ||
       (this.clusterConfig.jointWith?.includes(request.leaderId) ?? false)
-    if (request.leaderId === this.id || (!this.learnerValue && !leaderIsMember)) {
+    const bootstrapLearner =
+      this.learnerValue &&
+      this.initialLearner &&
+      clusterConfigsEqual(this.appliedConfigValue, this.initialConfig) &&
+      this.initialConfig.voters.every((voter) => voter === this.id) &&
+      workersOf(this.initialConfig).every((worker) => worker === this.id)
+    if (request.leaderId === this.id || (!leaderIsMember && !bootstrapLearner)) {
       return { term: this.currentTerm, success: false }
     }
     if (request.term < this.currentTerm) return { term: this.currentTerm, success: false }

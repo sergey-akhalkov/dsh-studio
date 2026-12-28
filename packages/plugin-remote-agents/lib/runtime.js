@@ -570,10 +570,22 @@ export class RemoteAgentsHostRuntime {
         };
         mesh.register(RAFT_REQUEST_VOTE_METHOD, guarded((params, from) => {
             this.cluster.assertPeerAuthorized(from);
+            if (from === this.cluster.status().nodeId ||
+                !this.cluster.isClusterVoter(from) ||
+                !isRecord(params) ||
+                params.candidateId !== from) {
+                throw new ClusterError('forbidden', 'Raft vote candidate does not match the authenticated voter');
+            }
             return this.cluster.handleRequestVote(params);
         }));
         mesh.register(RAFT_APPEND_ENTRIES_METHOD, guarded((params, from) => {
             this.cluster.assertPeerAuthorized(from);
+            if (from === this.cluster.status().nodeId ||
+                !this.cluster.isClusterVoter(from) ||
+                !isRecord(params) ||
+                params.leaderId !== from) {
+                throw new ClusterError('forbidden', 'Raft leader does not match the authenticated voter');
+            }
             return this.cluster.handleAppendEntries(params);
         }));
         mesh.register(REMOTE_AGENTS_RPC_METHODS.leadOpen, guarded((_params, from) => {

@@ -1,18 +1,21 @@
 import { generateKeyPairSync, randomBytes, sign, verify } from 'node:crypto'
 import { createSocket } from 'node:dgram'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   canonicalOwnerProofMessage,
   InteractionAuthority,
+  MeshTransport,
   NodeEventQueue,
   type OwnerAuthorityConfig,
   type OwnerDeviceRegistration,
   type OwnerProof,
   type OwnerProofBinding,
   type OwnerProofVerifier,
+  RAFT_APPEND_ENTRIES_METHOD,
+  RAFT_REQUEST_VOTE_METHOD,
 } from '@dsh-studio/mesh-core'
 import { afterEach, describe, expect, it } from 'vitest'
 import { LOCAL_OWNER_UI, nodeRevokeProofBinding } from '../../src/host/cluster.js'
@@ -78,6 +81,30 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 12_000): Promise<
   while (!predicate()) {
     if (Date.now() - started > timeoutMs) throw new Error('condition was not reached')
     await new Promise<void>((resolve) => setTimeout(resolve, 40))
+  }
+}
+
+async function requestFromPeer<T>(options: {
+  readonly nodeId: string
+  readonly pskPath: string
+  readonly targetId: string
+  readonly targetPort: number
+  readonly method: string
+  readonly params: unknown
+}): Promise<T> {
+  const mesh = new MeshTransport({
+    nodeId: options.nodeId,
+    host: '127.0.0.1',
+    port: 0,
+    psk: { key: readFileSync(options.pskPath), identity: options.nodeId },
+    peers: [{ id: options.targetId, host: '127.0.0.1', port: options.targetPort }],
+    requestTimeoutMs: 2000,
+  })
+  await mesh.start()
+  try {
+    return await mesh.request<T>(options.targetId, options.method, options.params)
+  } finally {
+    await mesh.stop()
   }
 }
 
@@ -382,6 +409,33 @@ describe('remote-agents Host network composition', () => {
     expect(paired.nodeId).toBe('n1')
     expect(n2.cluster.trustedNodes(LOCAL_OWNER_UI).some((node) => node.nodeId === 'n1')).toBe(true)
     expect(n1.cluster.trustedNodes(LOCAL_OWNER_UI).some((node) => node.nodeId === 'n2')).toBe(true)
+    await expect(
+      requestFromPeer({
+        nodeId: 'n2',
+        pskPath,
+        targetId: 'n1',
+        targetPort: port1,
+        method: RAFT_REQUEST_VOTE_METHOD,
+        params: { term: 99, candidateId: 'n1', lastLogIndex: 0, lastLogTerm: 0 },
+      }),
+    ).rejects.toMatchObject({ code: 'forbidden' })
+    await expect(
+      requestFromPeer({
+        nodeId: 'n2',
+        pskPath,
+        targetId: 'n1',
+        targetPort: port1,
+        method: RAFT_APPEND_ENTRIES_METHOD,
+        params: {
+          term: 99,
+          leaderId: 'n1',
+          prevLogIndex: 0,
+          prevLogTerm: 0,
+          entries: [],
+          leaderCommit: 0,
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'forbidden' })
     const leaderLease = n1.lead.leaseStatus()
     expect(leaderLease.active).toBe(true)
     const intent: LeadBindingIntent = {
@@ -566,6 +620,23 @@ describe('remote-agents Host network composition', () => {
       online: true,
     })
     expect(worker?.status().online).toBe(true)
+    await expect(
+      requestFromPeer({
+        nodeId: 'n2',
+        pskPath,
+        targetId: 'n1',
+        targetPort: port1,
+        method: RAFT_APPEND_ENTRIES_METHOD,
+        params: {
+          term: 1,
+          leaderId: 'n2',
+          prevLogIndex: 0,
+          prevLogTerm: 0,
+          entries: [],
+          leaderCommit: 0,
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'forbidden' })
     const revokeProof = makeProof(
       owner,
       'owner-1',
