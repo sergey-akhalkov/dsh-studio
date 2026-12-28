@@ -27,10 +27,12 @@ import {
   type OwnerTrustState,
   ownerTrustCommandBinding,
 } from '@dsh-studio/mesh-core'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   type WorkerAttentionRequest,
   type WorkerBudgetMeterInfo,
+  type WorkerOwnerTrustProvider,
+  type WorkerOwnerTrustSnapshot,
   type WorkerResultReference,
   WorkerSupervisor,
   type WorkerSupervisorOptions,
@@ -242,6 +244,38 @@ function freshConfirmation(trust: OwnerTrustState, now: number) {
   return { revision: trust.revision, confirmedAt: now - 100 }
 }
 
+async function revokeOwnerCredential(
+  owner: TestOwner,
+  trust: OwnerTrustState,
+  now: number,
+  proofId: string,
+): Promise<OwnerTrustState> {
+  const proof = makeProof(
+    owner,
+    'cred-1',
+    ownerTrustCommandBinding({
+      clusterId: ownerConfig.clusterId,
+      kind: 'owner.remove',
+      targetNode: 'worker-a',
+      credentialId: 'cred-1',
+    }),
+    proofId,
+    { issuedAt: now - 100, expiresAt: now + 1000 },
+  )
+  return await applyOwnerTrustCommand(
+    trust,
+    {
+      clusterId: ownerConfig.clusterId,
+      kind: 'owner.remove',
+      targetNode: 'worker-a',
+      credentialId: 'cred-1',
+      proof,
+    },
+    ownerConfig,
+    ownerVerifier,
+  )
+}
+
 function approvalProof(
   owner: TestOwner,
   record: InteractionRecord,
@@ -269,6 +303,8 @@ interface HarnessOptions {
   readonly workspaces?: readonly WorkerWorkspace[]
   readonly allowedWorkspaceRoots?: readonly string[]
   readonly resourceSlots?: readonly AdapterResourceSlot[]
+  readonly budgetSweepIntervalMs?: number
+  readonly ownerTrustProvider?: WorkerOwnerTrustProvider
   readonly withGit?: boolean
 }
 
@@ -388,6 +424,12 @@ class Harness {
       ...(this.options.resourceSlots === undefined
         ? {}
         : { resourceSlots: this.options.resourceSlots }),
+      ...(this.options.budgetSweepIntervalMs === undefined
+        ? {}
+        : { budgetSweepIntervalMs: this.options.budgetSweepIntervalMs }),
+      ...(this.options.ownerTrustProvider === undefined
+        ? {}
+        : { ownerTrustProvider: this.options.ownerTrustProvider }),
       ...(this.git === undefined ? {} : { workspaceGit: this.git }),
     }
     return new WorkerSupervisor(options)
@@ -1639,6 +1681,352 @@ describe('remote worker supervisor', () => {
       now: h.now,
     })
     expect(freshDecision.decision).toMatchObject({ value: 'allow', source: 'remote-owner' })
+  })
+
+  it('resolves owner trust only from the provider and ignores caller-supplied trust', async () => {
+    const owner = makeOwner()
+    const trust = trustFor(owner)
+    let snapshot: WorkerOwnerTrustSnapshot | null = null
+    const h = new Harness({ ownerTrustProvider: () => snapshot })
+    accepted(await h.supervisor.admit(taskRequest()))
+    snapshot = { trustState: trust, trustConfirmation: freshConfirmation(trust, h.now) }
+
+    const omittedRecord = openApproval(h, 'provider-omitted-trust')
+    const omittedProof = approvalProof(
+      owner,
+      omittedRecord,
+      'allow',
+      'provider-omitted-trust-proof',
+      h.now,
+    )
+    const decidedWithoutTrust = await h.supervisor.decideRemote({
+      interactionId: omittedRecord.id,
+      value: 'allow',
+      proof: omittedProof,
+      now: h.now,
+    })
+    expect(decidedWithoutTrust.decision).toMatchObject({ value: 'allow', source: 'remote-owner' })
+    expect(h.supervisor.attempt('task-1')?.status).toBe('running')
+    h.supervisor.acknowledgeEvent('attention:provider-omitted-trust')
+
+    const tamperedRecord = openApproval(h, 'provider-ignores-caller')
+    const tamperedProof = approvalProof(
+      owner,
+      tamperedRecord,
+      'allow',
+      'provider-ignores-caller-proof',
+      h.now,
+    )
+    const decidedDespiteCaller = await h.supervisor.decideRemote({
+      interactionId: tamperedRecord.id,
+      value: 'allow',
+      proof: tamperedProof,
+      trustState: { ...trust, revision: trust.revision + 9 },
+      trustConfirmation: { revision: trust.revision + 9, confirmedAt: h.now - 5000 },
+      now: h.now,
+    })
+    expect(decidedDespiteCaller.decision).toMatchObject({
+      value: 'allow',
+      source: 'remote-owner',
+    })
+    h.supervisor.acknowledgeEvent('attention:provider-ignores-caller')
+  })
+
+  it('fails closed when the owner trust provider is missing, unconfirmed or throws while local decisions work', async () => {
+    const owner = makeOwner()
+    const trust = trustFor(owner)
+    const bare = new Harness()
+    accepted(await bare.supervisor.admit(taskRequest()))
+    const bareRecord = openApproval(bare, 'no-provider')
+    const bareProof = approvalProof(owner, bareRecord, 'allow', 'no-provider-proof', bare.now)
+    await expect(
+      bare.supervisor.decideRemote({
+        interactionId: bareRecord.id,
+        value: 'allow',
+        proof: bareProof,
+        now: bare.now,
+      }),
+    ).rejects.toMatchObject({ code: 'trust-unconfigured' })
+    expect(bare.supervisor.interactions.get(bareRecord.id)?.status).toBe('pending')
+
+    let snapshot: WorkerOwnerTrustSnapshot | null = null
+    let providerError: Error | null = null
+    const h = new Harness({
+      ownerTrustProvider: () => {
+        if (providerError !== null) throw providerError
+        return snapshot
+      },
+    })
+    accepted(await h.supervisor.admit(taskRequest()))
+    const record = openApproval(h, 'provider-fail')
+    const proof = approvalProof(owner, record, 'allow', 'provider-fail-proof', h.now)
+
+    await expect(
+      h.supervisor.decideRemote({
+        interactionId: record.id,
+        value: 'allow',
+        proof,
+        now: h.now,
+      }),
+    ).rejects.toMatchObject({ code: 'trust-unconfirmed' })
+
+    providerError = new Error('replica unavailable: secret-token')
+    let caught: unknown
+    try {
+      await h.supervisor.decideRemote({
+        interactionId: record.id,
+        value: 'allow',
+        proof,
+        now: h.now,
+      })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toMatchObject({ code: 'trust-unconfirmed' })
+    expect((caught as Error).message).not.toContain('secret-token')
+    expect(h.supervisor.interactions.get(record.id)?.status).toBe('pending')
+
+    providerError = null
+    snapshot = { trustState: trust, trustConfirmation: freshConfirmation(trust, h.now) }
+    expect(h.supervisor.attempt('task-1')?.status).toBe('waiting-human')
+    const local = h.supervisor.decideLocally({
+      interactionId: record.id,
+      value: 'deny',
+      now: h.now,
+    })
+    expect(local.decision).toMatchObject({ value: 'deny', source: 'local-owner-ui' })
+    expect(h.supervisor.attempt('task-1')?.status).toBe('running')
+  })
+
+  it('uses provider trust over caller trust and rejects stale, revoked or mismatched confirmations', async () => {
+    const owner = makeOwner()
+    const trust = trustFor(owner)
+    const revokedTrust = await revokeOwnerCredential(owner, trust, 10_000, 'remove-provider')
+    let snapshot: WorkerOwnerTrustSnapshot | null = null
+    const h = new Harness({ ownerTrustProvider: () => snapshot })
+    accepted(await h.supervisor.admit(taskRequest()))
+
+    snapshot = {
+      trustState: revokedTrust,
+      trustConfirmation: { revision: revokedTrust.revision, confirmedAt: h.now - 100 },
+    }
+    const revokedRecord = openApproval(h, 'provider-revoked')
+    const revokedProof = approvalProof(
+      owner,
+      revokedRecord,
+      'allow',
+      'provider-revoked-proof',
+      h.now,
+    )
+    await expect(
+      h.supervisor.decideRemote({
+        interactionId: revokedRecord.id,
+        value: 'allow',
+        proof: revokedProof,
+        trustState: trust,
+        trustConfirmation: freshConfirmation(trust, h.now),
+        now: h.now,
+      }),
+    ).rejects.toMatchObject({ code: 'unknown-owner-device' })
+    h.supervisor.decideLocally({ interactionId: revokedRecord.id, value: 'deny', now: h.now })
+    h.supervisor.acknowledgeEvent('attention:provider-revoked')
+
+    snapshot = {
+      trustState: trust,
+      trustConfirmation: { revision: trust.revision, confirmedAt: h.now - 5000 },
+    }
+    const staleRecord = openApproval(h, 'provider-stale')
+    const staleProof = approvalProof(owner, staleRecord, 'allow', 'provider-stale-proof', h.now)
+    await expect(
+      h.supervisor.decideRemote({
+        interactionId: staleRecord.id,
+        value: 'allow',
+        proof: staleProof,
+        trustState: trust,
+        trustConfirmation: freshConfirmation(trust, h.now),
+        now: h.now,
+      }),
+    ).rejects.toMatchObject({ code: 'trust-stale' })
+    h.supervisor.decideLocally({ interactionId: staleRecord.id, value: 'deny', now: h.now })
+    h.supervisor.acknowledgeEvent('attention:provider-stale')
+
+    snapshot = {
+      trustState: trust,
+      trustConfirmation: { revision: trust.revision + 1, confirmedAt: h.now - 100 },
+    }
+    const mismatchRecord = openApproval(h, 'provider-mismatch')
+    const mismatchProof = approvalProof(
+      owner,
+      mismatchRecord,
+      'allow',
+      'provider-mismatch-proof',
+      h.now,
+    )
+    await expect(
+      h.supervisor.decideRemote({
+        interactionId: mismatchRecord.id,
+        value: 'allow',
+        proof: mismatchProof,
+        trustState: trust,
+        trustConfirmation: freshConfirmation(trust, h.now),
+        now: h.now,
+      }),
+    ).rejects.toMatchObject({ code: 'trust-stale' })
+    h.supervisor.decideLocally({ interactionId: mismatchRecord.id, value: 'deny', now: h.now })
+    h.supervisor.acknowledgeEvent('attention:provider-mismatch')
+
+    snapshot = { trustState: trust, trustConfirmation: null }
+    const unconfirmedRecord = openApproval(h, 'provider-unconfirmed')
+    const unconfirmedProof = approvalProof(
+      owner,
+      unconfirmedRecord,
+      'allow',
+      'provider-unconfirmed-proof',
+      h.now,
+    )
+    await expect(
+      h.supervisor.decideRemote({
+        interactionId: unconfirmedRecord.id,
+        value: 'allow',
+        proof: unconfirmedProof,
+        trustState: trust,
+        trustConfirmation: freshConfirmation(trust, h.now),
+        now: h.now,
+      }),
+    ).rejects.toMatchObject({ code: 'trust-unconfirmed' })
+    h.supervisor.decideLocally({ interactionId: unconfirmedRecord.id, value: 'deny', now: h.now })
+    h.supervisor.acknowledgeEvent('attention:provider-unconfirmed')
+
+    snapshot = { trustState: trust, trustConfirmation: freshConfirmation(trust, h.now) }
+    const validRecord = openApproval(h, 'provider-valid')
+    const validProof = approvalProof(owner, validRecord, 'allow', 'provider-valid-proof', h.now)
+    const decided = await h.supervisor.decideRemote({
+      interactionId: validRecord.id,
+      value: 'allow',
+      proof: validProof,
+      trustState: revokedTrust,
+      trustConfirmation: { revision: revokedTrust.revision + 7, confirmedAt: h.now - 5000 },
+      now: h.now,
+    })
+    expect(decided.decision).toMatchObject({ value: 'allow', source: 'remote-owner' })
+    expect(h.supervisor.attempt('task-1')?.status).toBe('running')
+    h.supervisor.acknowledgeEvent('attention:provider-valid')
+
+    const replayRecord = openApproval(h, 'provider-replay')
+    await expect(
+      h.supervisor.decideRemote({
+        interactionId: replayRecord.id,
+        value: 'allow',
+        proof: validProof,
+        now: h.now,
+      }),
+    ).rejects.toMatchObject({ code: 'proof-replayed' })
+    h.supervisor.decideLocally({ interactionId: replayRecord.id, value: 'deny', now: h.now })
+    h.supervisor.acknowledgeEvent('attention:provider-replay')
+
+    h.restart()
+    expect(h.supervisor.attempt('task-1')?.status).toBe('running')
+    const durableReplay = openApproval(h, 'provider-replay-restart')
+    await expect(
+      h.supervisor.decideRemote({
+        interactionId: durableReplay.id,
+        value: 'allow',
+        proof: validProof,
+        now: h.now,
+      }),
+    ).rejects.toMatchObject({ code: 'proof-replayed' })
+    h.supervisor.decideLocally({ interactionId: durableReplay.id, value: 'deny', now: h.now })
+  })
+
+  it('enforces time budgets autonomously on the background sweep timer', async () => {
+    const h = new Harness({ budgetSweepIntervalMs: 100 })
+    const admitted = accepted(
+      await h.supervisor.admit(
+        taskRequest({ taskId: 'task-time', timeBudgetMs: 1000, costBudget: 10_000 }),
+      ),
+    )
+    try {
+      vi.useFakeTimers()
+      h.supervisor.start()
+      h.supervisor.start()
+      h.now = admitted.deadlineAt
+      await vi.advanceTimersByTimeAsync(100)
+      expect(h.supervisor.attempt('task-time')).toMatchObject({
+        status: 'stopped',
+        result: { outcome: 'stopped', reason: 'time-budget' },
+      })
+      expect(h.controller.cancels).toEqual([admitted.sessionId])
+      const terminal = h.supervisor
+        .pendingEventsForTask('task-time')
+        .find((event) => event.kind === 'terminal')
+      expect(terminal?.payload).toMatchObject({
+        taskId: 'task-time',
+        attemptId: 'attempt-1',
+        outcome: 'stopped',
+        reason: 'time-budget',
+      })
+    } finally {
+      h.supervisor.stop()
+      vi.useRealTimers()
+    }
+  })
+
+  it('enforces cost budgets autonomously from the injected meter', async () => {
+    const h = new Harness({ budgetSweepIntervalMs: 50 })
+    const admitted = accepted(
+      await h.supervisor.admit(taskRequest({ taskId: 'task-cost', costBudget: 5 })),
+    )
+    try {
+      vi.useFakeTimers()
+      h.supervisor.start()
+      h.cost = 5
+      await vi.advanceTimersByTimeAsync(50)
+      expect(h.supervisor.attempt('task-cost')).toMatchObject({
+        status: 'stopped',
+        result: { outcome: 'stopped', reason: 'cost-budget' },
+      })
+      expect(h.meterCalls.at(-1)).toMatchObject({
+        taskId: 'task-cost',
+        attemptId: 'attempt-1',
+        sessionId: admitted.sessionId,
+      })
+      expect(h.controller.cancels).toEqual([admitted.sessionId])
+      const terminal = h.supervisor
+        .pendingEventsForTask('task-cost')
+        .find((event) => event.kind === 'terminal')
+      expect(terminal?.payload).toMatchObject({
+        taskId: 'task-cost',
+        attemptId: 'attempt-1',
+        outcome: 'stopped',
+        reason: 'cost-budget',
+      })
+    } finally {
+      h.supervisor.stop()
+      vi.useRealTimers()
+    }
+  })
+
+  it('stops the background budget timer idempotently and prevents further sweeps', async () => {
+    const h = new Harness({ budgetSweepIntervalMs: 100 })
+    accepted(await h.supervisor.admit(taskRequest({ taskId: 'task-stop', costBudget: 5 })))
+    try {
+      vi.useFakeTimers()
+      h.supervisor.start()
+      h.supervisor.start()
+      await vi.advanceTimersByTimeAsync(100)
+      expect(h.meterCalls).toHaveLength(1)
+      h.supervisor.stop()
+      h.supervisor.stop()
+      h.cost = 5
+      h.now += 120_000
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(h.meterCalls).toHaveLength(1)
+      expect(h.supervisor.attempt('task-stop')?.status).toBe('running')
+      expect(h.supervisor.pendingEventsForTask('task-stop')).toEqual([])
+    } finally {
+      h.supervisor.stop()
+      vi.useRealTimers()
+    }
   })
 
   it('never reports a helper result as done without a worker-observed terminal outcome', async () => {

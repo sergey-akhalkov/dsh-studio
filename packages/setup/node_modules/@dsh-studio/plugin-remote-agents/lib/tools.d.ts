@@ -1,5 +1,5 @@
 import { type NodeEventRecord } from '@dsh-studio/mesh-core';
-import { type BoardCommand, type BoardCommandResult, type BoardState, type TaskAssignment, type TaskAttempt, type TaskAttention, type TaskResult, type TaskStatus } from './board.js';
+import { type BoardCommand, type BoardCommandResult, type BoardState, type TaskAssignment, type TaskAttempt, type TaskAttention, type TaskDispatch, type TaskReservation, type TaskResult, type TaskStatus } from './board.js';
 import type { WorkerAdmissionResult, WorkerCancelRequest, WorkerCancelResult, WorkerFollowUpRequest, WorkerFollowUpResult, WorkerReconcileRequest, WorkerReconcileResult, WorkerSupervisorStatus, WorkerTaskRequest } from './worker.js';
 /** The four fields that identify the authenticated bound lead session. */
 export interface LeadCaller {
@@ -163,6 +163,8 @@ export interface TaskStatusView {
     readonly unsatisfiedPrerequisites: readonly string[];
     readonly blockedReasons: readonly BlockedDependencyReason[];
     readonly assignment?: TaskAssignment;
+    readonly dispatch?: TaskDispatch;
+    readonly reservation?: TaskReservation;
     readonly attempts: readonly TaskAttempt[];
     readonly attention?: TaskAttention;
     readonly result?: TaskResult;

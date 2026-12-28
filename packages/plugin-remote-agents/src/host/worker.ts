@@ -209,10 +209,21 @@ export interface WorkerRemoteDecisionRequest {
   readonly interactionId: string
   readonly value: unknown
   readonly proof?: OwnerProof
-  readonly trustState: OwnerTrustState
+  readonly trustState?: OwnerTrustState
   readonly trustConfirmation?: TrustConfirmation | null
   readonly now?: number
 }
+
+export interface WorkerOwnerTrustSnapshot {
+  readonly trustState: OwnerTrustState
+  readonly trustConfirmation?: TrustConfirmation | null
+}
+
+export type WorkerOwnerTrustProvider = () =>
+  | WorkerOwnerTrustSnapshot
+  | null
+  | undefined
+  | Promise<WorkerOwnerTrustSnapshot | null | undefined>
 
 export interface WorkerAttemptResult {
   readonly taskId: string
@@ -350,6 +361,8 @@ export interface WorkerSupervisorOptions {
   readonly maxCostBudget?: number
   readonly clock?: () => number
   readonly costMeter?: (info: WorkerBudgetMeterInfo) => number | Promise<number>
+  readonly budgetSweepIntervalMs?: number
+  readonly ownerTrustProvider?: WorkerOwnerTrustProvider
   readonly logger?: AdapterLogger
 }
 
@@ -601,6 +614,9 @@ export class WorkerSupervisor {
   private state: SupervisorState
   private online = true
   private lockTail: Promise<void> = Promise.resolve()
+  private readonly budgetSweepIntervalMs: number
+  private budgetTimer: ReturnType<typeof setInterval> | undefined
+  private budgetSweepInFlight = false
 
   constructor(options: WorkerSupervisorOptions) {
     if (typeof options.nodeId !== 'string' || options.nodeId.trim() === '') {
@@ -630,10 +646,17 @@ export class WorkerSupervisor {
     ) {
       throw new Error('WorkerSupervisor maxCostBudget must be positive')
     }
+    if (
+      options.budgetSweepIntervalMs !== undefined &&
+      (!isFiniteNumber(options.budgetSweepIntervalMs) || options.budgetSweepIntervalMs <= 0)
+    ) {
+      throw new Error('WorkerSupervisor budgetSweepIntervalMs must be positive')
+    }
     this.options = options
     this.nodeId = options.nodeId
     this.events = options.events
     this.interactions = options.interactions
+    this.budgetSweepIntervalMs = options.budgetSweepIntervalMs ?? 1000
     this.state = loadState(options.statePath)
   }
 
@@ -1763,16 +1786,72 @@ export class WorkerSupervisor {
       throw new InteractionError('worker-offline', 'worker is offline; relayed decision refused')
     }
     const now = input.now ?? this.clock()
+    const trust = await this.resolveOwnerTrust(input)
     const record = await this.interactions.decideRemote({
       interactionId: input.interactionId,
       value: input.value,
       ...(input.proof === undefined ? {} : { proof: input.proof }),
-      trustState: input.trustState,
-      trustConfirmation: input.trustConfirmation ?? null,
+      trustState: trust.trustState,
+      trustConfirmation: trust.trustConfirmation ?? null,
       now,
     })
     this.afterDecision(record, now)
     return record
+  }
+
+  private async resolveOwnerTrust(
+    input: WorkerRemoteDecisionRequest,
+  ): Promise<WorkerOwnerTrustSnapshot> {
+    const provider = this.options.ownerTrustProvider
+    if (provider !== undefined) {
+      let snapshot: WorkerOwnerTrustSnapshot | null | undefined
+      try {
+        snapshot = await provider()
+      } catch {
+        this.options.logger?.warn('worker owner trust provider failed')
+        throw new InteractionError('trust-unconfirmed', 'owner trust could not be resolved current')
+      }
+      if (snapshot === null || snapshot === undefined || !isRecord(snapshot.trustState)) {
+        throw new InteractionError('trust-unconfirmed', 'owner trust was not confirmed current')
+      }
+      return snapshot
+    }
+    if (input.trustState === undefined) {
+      throw new InteractionError(
+        'trust-unconfigured',
+        'worker has no owner trust provider and caller supplied no trust state',
+      )
+    }
+    return {
+      trustState: input.trustState,
+      ...(input.trustConfirmation === undefined
+        ? {}
+        : { trustConfirmation: input.trustConfirmation }),
+    }
+  }
+
+  /** Start periodic worker-side budget enforcement; idempotent and does not pin the process. */
+  start(): void {
+    if (this.budgetTimer !== undefined) return
+    this.budgetTimer = setInterval(() => {
+      if (this.budgetSweepInFlight) return
+      this.budgetSweepInFlight = true
+      void this.sweep()
+        .catch((error: unknown) => {
+          this.options.logger?.warn(`worker budget sweep failed: ${messageOf(error)}`)
+        })
+        .finally(() => {
+          this.budgetSweepInFlight = false
+        })
+    }, this.budgetSweepIntervalMs)
+    this.budgetTimer.unref()
+  }
+
+  /** Stop periodic worker-side budget enforcement; idempotent. */
+  stop(): void {
+    if (this.budgetTimer === undefined) return
+    clearInterval(this.budgetTimer)
+    this.budgetTimer = undefined
   }
 
   /**

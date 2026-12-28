@@ -1946,4 +1946,205 @@ describe('remote-agents orchestration tools', () => {
     expect(h.workerA.supervisor.interactions.get('beta-approval')).toBeUndefined()
     expect(h.workerB.supervisor.interactions.get('alpha-approval')).toBeUndefined()
   })
+
+  it('replicates assignment dispatch and reservations and recovers saved dispatch after failover', async () => {
+    const h = makeHarness()
+    await createTask(h.runtime, 'saved')
+    const dispatch = {
+      workspaceId: 'project',
+      repo: { commit: 'abc123', branch: 'feature/saved' },
+      agentPreset: 'standard',
+      resources: ['build'],
+      timeBudgetMs: 5000,
+      costBudget: 250_000,
+    }
+    const reservation = {
+      taskId: 'saved',
+      workerId: 'worker-a',
+      attemptId: 'attempt-saved',
+      resources: ['build'],
+      reservedAt: 1000,
+    }
+    const assigned = await callTool(h.runtime, 'remote_agents_assign_task', {
+      commandId: 'assign-saved',
+      taskId: 'saved',
+      workerId: 'worker-a',
+      attemptId: 'attempt-saved',
+      ...dispatch,
+    })
+    expect(assigned).toMatchObject({
+      started: false,
+      taskId: 'saved',
+      workerId: 'worker-a',
+      attemptId: 'attempt-saved',
+    })
+    expect(h.lead.commands.find((item) => item.id === 'assign-saved')).toMatchObject({
+      kind: 'task.assign',
+      taskId: 'saved',
+      workerId: 'worker-a',
+      attemptId: 'attempt-saved',
+      dispatch,
+    })
+    expect(h.lead.state.tasks.saved).toMatchObject({
+      status: 'assigned',
+      dispatch,
+      reservation,
+    })
+    const status = await callTool(h.runtime, 'remote_agents_status', { taskId: 'saved' })
+    expect(taskFrom(status, 'saved')).toMatchObject({
+      status: 'assigned',
+      dispatch,
+      reservation,
+    })
+    const placed = await callTool(h.runtime, 'remote_agents_placement', { taskId: 'saved' })
+    expect(placed.task).toMatchObject({
+      id: 'saved',
+      status: 'assigned',
+      assignable: false,
+      dispatch,
+      reservation,
+    })
+
+    await createTask(h.runtime, 'conflict')
+    await expectRefusal(
+      callTool(h.runtime, 'remote_agents_assign_task', {
+        commandId: 'assign-conflict',
+        taskId: 'conflict',
+        workerId: 'worker-a',
+        workspaceId: 'project',
+        resources: ['build'],
+      }),
+      'resource-busy',
+    )
+    expect(h.lead.state.tasks.conflict?.status).toBe('accepted')
+    expect(h.lead.state.tasks.conflict?.reservation).toBeUndefined()
+
+    const restoredLead = new TestLead()
+    restoredLead.state = JSON.parse(JSON.stringify(h.lead.state)) as BoardState
+    restoredLead.registerSession(h.leader1)
+    restoredLead.registerSession(h.leader2)
+    const restoredRuntime = createOrchestrationTools({
+      lead: restoredLead,
+      workers: h.directory,
+      now: () => h.clock.value,
+      newId: () => 'restored-id',
+    })
+    let admitRequest: WorkerTaskRequest | undefined
+    const base = h.workerA.supervisor
+    h.directory.overrideEndpoint('worker-a', {
+      admit: async (request) => {
+        admitRequest = request
+        return {
+          accepted: true,
+          attempt: {
+            taskId: request.taskId,
+            attemptId: request.attemptId,
+            nodeId: 'worker-a',
+            leaderNodeId: request.leaderNodeId,
+            term: request.term,
+            epoch: request.epoch,
+            status: 'running',
+            ...(request.workspaceId === undefined ? {} : { workspaceId: request.workspaceId }),
+            workspacePath: h.workerA.workspacePath,
+            cwd: h.workerA.workspacePath,
+            ...(request.repo === undefined ? {} : { repo: request.repo }),
+            resources: [...(request.resources ?? [])],
+            sessionId: 'helper-restored',
+            ...(request.agentPreset === undefined ? {} : { agentPreset: request.agentPreset }),
+            timeBudgetMs: request.timeBudgetMs ?? 60_000,
+            costBudget: request.costBudget ?? 1_000_000,
+            startedAt: 1,
+            deadlineAt: 2,
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        }
+      },
+      followUp: (request) => base.followUp(request),
+      cancel: (request) => base.cancel(request),
+      reconcile: (request) => base.reconcile(request),
+    })
+    const started = await callTool(restoredRuntime, 'remote_agents_prompt', {
+      taskId: 'saved',
+      commandId: 'prompt-saved',
+      prompt: 'resume from replicated dispatch',
+    })
+    expect(started).toMatchObject({
+      started: true,
+      duplicate: false,
+      workerId: 'worker-a',
+      attemptId: 'attempt-saved',
+      helperSessionId: 'helper-restored',
+    })
+    expect(admitRequest).toMatchObject({
+      taskId: 'saved',
+      attemptId: 'attempt-saved',
+      leaderNodeId: 'leader-a',
+      term: 1,
+      epoch: 1,
+      workspaceId: 'project',
+      repo: dispatch.repo,
+      agentPreset: 'standard',
+      resources: ['build'],
+      timeBudgetMs: 5000,
+      costBudget: 250_000,
+      prompt: 'resume from replicated dispatch',
+    })
+    expect(restoredLead.state.tasks.saved).toMatchObject({
+      status: 'running',
+      dispatch,
+      reservation,
+    })
+    h.directory.overrideEndpoint('worker-a', undefined)
+  })
+
+  it('returns a recorded prompt command result instead of repeating a worker follow-up', async () => {
+    const h = makeHarness()
+    const base = h.workerA.supervisor
+    let followUps = 0
+    h.directory.overrideEndpoint('worker-a', {
+      admit: (request) => base.admit(request),
+      followUp: (request) => {
+        followUps += 1
+        return base.followUp(request)
+      },
+      cancel: (request) => base.cancel(request),
+      reconcile: (request) => base.reconcile(request),
+    })
+    await createTask(h.runtime, 'prompt-once')
+    await callTool(h.runtime, 'remote_agents_assign_task', {
+      commandId: 'assign-prompt-once',
+      taskId: 'prompt-once',
+      workerId: 'worker-a',
+      attemptId: 'attempt-prompt-once',
+      workspaceId: 'project',
+    })
+    const first = await callTool(h.runtime, 'remote_agents_prompt', {
+      taskId: 'prompt-once',
+      commandId: 'prompt-cmd-1',
+      prompt: 'start once',
+    })
+    expect(first).toMatchObject({ ok: true, started: true, duplicate: false })
+    expect(h.workerA.adapter.promptCalls).toBe(1)
+    expect(followUps).toBe(0)
+    const retried = await callTool(h.runtime, 'remote_agents_prompt', {
+      taskId: 'prompt-once',
+      commandId: 'prompt-cmd-1',
+      requestId: 'other-request-id',
+      prompt: 'start once',
+    })
+    expect(retried).toMatchObject({
+      ok: true,
+      duplicate: true,
+      started: true,
+      taskId: 'prompt-once',
+      workerId: 'worker-a',
+      attemptId: 'attempt-prompt-once',
+    })
+    expect(retried.command).toMatchObject({ ok: true, code: 'ok' })
+    expect(followUps).toBe(0)
+    expect(h.workerA.adapter.promptCalls).toBe(1)
+    expect(taskFrom(retried, 'prompt-once').status).toBe('running')
+    h.directory.overrideEndpoint('worker-a', undefined)
+  })
 })

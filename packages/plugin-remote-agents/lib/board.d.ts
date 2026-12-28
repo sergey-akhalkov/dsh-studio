@@ -11,6 +11,29 @@ export interface TaskAssignment {
     readonly attemptId: string;
     readonly assignedAt: number;
 }
+/** Pinned repository checkout requested for an assignment. */
+export interface TaskRepo {
+    readonly commit: string;
+    readonly branch?: string;
+}
+/** Replicated dispatch parameters needed to start an assigned attempt after failover. */
+export interface TaskDispatch {
+    readonly workspaceId?: string;
+    readonly workspacePath?: string;
+    readonly repo?: TaskRepo;
+    readonly agentPreset?: string;
+    readonly resources?: readonly string[];
+    readonly timeBudgetMs?: number;
+    readonly costBudget?: number;
+}
+/** Replicated reservation held by an active assignment until its outcome settles. */
+export interface TaskReservation {
+    readonly taskId: string;
+    readonly workerId: string;
+    readonly attemptId: string;
+    readonly resources: readonly string[];
+    readonly reservedAt: number;
+}
 export interface TaskAttempt {
     readonly attemptId: string;
     readonly workerId: string;
@@ -36,6 +59,8 @@ export interface TaskRecord {
     readonly status: TaskStatus;
     readonly dependencies: readonly string[];
     readonly assignment?: TaskAssignment;
+    readonly dispatch?: TaskDispatch;
+    readonly reservation?: TaskReservation;
     readonly attempts: readonly TaskAttempt[];
     readonly attention?: TaskAttention;
     readonly result?: TaskResult;
@@ -83,6 +108,7 @@ export type BoardCommand = (CommandBase & {
     readonly taskId: string;
     readonly workerId: string;
     readonly attemptId: string;
+    readonly dispatch?: TaskDispatch;
 }) | (CommandBase & {
     readonly kind: 'task.start';
     readonly taskId: string;

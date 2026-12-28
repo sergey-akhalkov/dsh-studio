@@ -53,18 +53,24 @@ components.
 The rendered `dsh-studio-remote-agents` row accepts these optional fields in a profile patch; all
 defaults are inert or conservative:
 
-| Field                                      | Default                   | Meaning                                                                                             |
-| ------------------------------------------ | ------------------------- | --------------------------------------------------------------------------------------------------- |
-| `stateDir`                                 | `$DSH_HOME/remote-agents` | Owner-protected identity, roster and Raft/board state directory                                     |
-| `rpId`, `origin`                           | none                      | Stable profile WebAuthn relying-party ID and origin; the Host stays inert until both are configured |
-| `hasOwnerUi`                               | `true`                    | Whether this PC has a local owner UI; headless, unattended or helper-only PCs set `false`           |
-| `role`                                     | `voter`                   | Initial cluster role: `voter`, `worker` or `both`; the saved setup wins after configuration         |
-| `nodeId`, `label`, `clusterId`             | derived                   | Initial identity overrides; identity and cluster id are persisted after setup                       |
-| `allowedWorkspaceRoots`, `workspaces`      | empty                     | Worker workspace allowlist and configured workspace ids/paths                                       |
-| `maxConcurrentRuns`                        | `4`                       | Worker local concurrency limit                                                                      |
-| `defaultTimeBudgetMs`, `defaultCostBudget` | `900000`, `1000000`       | Worker-enforced per-task budgets                                                                    |
-| `maxTimeBudgetMs`, `maxCostBudget`         | none                      | Optional worker budget ceilings                                                                     |
-| `resourceSlots`, `labels`                  | none, empty               | Advertised exclusive resource slots and placement labels                                            |
+| Field                                      | Default                   | Meaning                                                                                                                                                                                                            |
+| ------------------------------------------ | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `stateDir`                                 | `$DSH_HOME/remote-agents` | Owner-protected identity, roster and Raft/board state directory                                                                                                                                                    |
+| `rpId`, `origin`                           | none                      | Stable profile WebAuthn relying-party ID and origin; the Host stays inert until both are configured                                                                                                                |
+| `hasOwnerUi`                               | `true`                    | Whether this PC has a local owner UI; headless, unattended or helper-only PCs set `false`                                                                                                                          |
+| `role`                                     | `voter`                   | Initial cluster role: `voter`, `worker` or `both`; the saved setup wins after configuration                                                                                                                        |
+| `nodeId`, `label`, `clusterId`             | derived                   | Initial identity overrides; identity and cluster id are persisted after setup                                                                                                                                      |
+| `allowedWorkspaceRoots`, `workspaces`      | empty                     | Worker workspace allowlist and configured workspace ids/paths                                                                                                                                                      |
+| `maxConcurrentRuns`                        | `4`                       | Worker local concurrency limit                                                                                                                                                                                     |
+| `defaultTimeBudgetMs`, `defaultCostBudget` | `900000`, `1000000`       | Worker-enforced per-task budgets                                                                                                                                                                                   |
+| `maxTimeBudgetMs`, `maxCostBudget`         | none                      | Optional worker budget ceilings                                                                                                                                                                                    |
+| `resourceSlots`, `labels`                  | none, empty               | Advertised exclusive resource slots and placement labels                                                                                                                                                           |
+| `network`                                  | loopback-only listener    | Authenticated peer listener and discovery: `host`, `port`, exactly one of `tls` (CA/cert/key paths) or `psk` (key path), explicit `peers` (`id`, `host`, `port`), optional `discovery` (`port`, targets, interval) |
+| `voters`, `workers`                        | node itself               | Initial static voter and worker roster for multi-PC bootstrap; membership changes then replicate through Raft                                                                                                      |
+| `ownerTrustStalenessMs`                    | `30000`                   | Maximum age of the quorum confirmation a worker accepts for a relayed owner decision                                                                                                                               |
+| `peerCheckIntervalMs`                      | `1000`                    | How often a follower confirms continued trust with the leader; a terminal revocation stops its worker                                                                                                              |
+| `budgetSweepIntervalMs`                    | `1000`                    | Worker-side timer that enforces time and cost budgets without the lead                                                                                                                                             |
+| `costPerToken`                             | `1`                       | Multiplier converting recorded DSH assistant usage tokens into worker cost-budget units                                                                                                                            |
 
 Until the profile-level owner-authority origin seam is available in a released DSH version, supply
 `rpId` and `origin` explicitly in the profile patch; a mismatch with the installed origin still
@@ -72,6 +78,14 @@ fails closed. Owner-device proof verification is also fail-closed unless the Hos
 enrolled-device verifier, so owner-authorized bindings and administration remain unavailable until
 the authenticator acceptance work lands. Local status, pairing and the cluster service still start
 with a configured origin.
+
+With `network` omitted, the Host binds a loopback-only listener with an ephemeral in-memory PSK and
+no peers, so a single PC starts the cluster without exposing a LAN port. For a multi-PC cluster,
+give every PC the same `rpId`/`origin`/`clusterId`, a fixed listener port, the same TLS or PSK
+transport material, explicit `peers`, and the initial `voters`/`workers` roster. The Host tests
+cover real loopback listener start/stop, discovery, two-node election and replication, network
+pairing and confirmation, remote lead `open`/`stream`/`prompt`, remote worker dispatch and
+revocation over the authenticated peer transport.
 
 ## Pairing, roles and administration
 

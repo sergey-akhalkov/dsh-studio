@@ -1,0 +1,241 @@
+/** Real Host networking: authenticated mesh listener, LAN discovery and RPC names. */
+import { randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { createMeshRaftTransport, MeshDiscovery, MeshTransport, } from '@dsh-studio/mesh-core';
+export const REMOTE_AGENTS_RPC_METHODS = {
+    leadOpen: 'remote-agents.lead.open',
+    leadStream: 'remote-agents.lead.stream',
+    leadPrompt: 'remote-agents.lead.prompt',
+    workerAdmit: 'remote-agents.worker.admit',
+    workerFollowUp: 'remote-agents.worker.followUp',
+    workerCancel: 'remote-agents.worker.cancel',
+    workerReconcile: 'remote-agents.worker.reconcile',
+    workerStatus: 'remote-agents.worker.status',
+    workerPlacement: 'remote-agents.worker.placement',
+    workerPendingEvents: 'remote-agents.worker.pendingEvents',
+    workerAcknowledgeEvent: 'remote-agents.worker.acknowledgeEvent',
+    clusterAuthorize: 'remote-agents.cluster.authorize',
+    pairingJoinRequest: 'remote-agents.pairing.joinRequest',
+    pairingJoinConfirm: 'remote-agents.pairing.joinConfirm',
+    pairingJoinComplete: 'remote-agents.pairing.joinComplete',
+};
+const ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+function isRecord(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+function portOf(value, label, allowZero = false) {
+    if (typeof value !== 'number' ||
+        !Number.isSafeInteger(value) ||
+        value < (allowZero ? 0 : 1) ||
+        value > 65535) {
+        throw new Error(`remote-agents ${label} must be a valid port`);
+    }
+    return value;
+}
+function nonEmpty(value, label) {
+    if (typeof value !== 'string' || value.trim() === '') {
+        throw new Error(`remote-agents ${label} must be a non-empty string`);
+    }
+    return value;
+}
+function positiveInt(value, label) {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+        throw new Error(`remote-agents ${label} must be a positive integer`);
+    }
+    return value;
+}
+function parseTls(value) {
+    if (!isRecord(value))
+        throw new Error('remote-agents network.tls must be an object');
+    return {
+        caPath: resolve(nonEmpty(value.caPath, 'network.tls.caPath')),
+        certPath: resolve(nonEmpty(value.certPath, 'network.tls.certPath')),
+        keyPath: resolve(nonEmpty(value.keyPath, 'network.tls.keyPath')),
+    };
+}
+function parsePsk(value) {
+    if (!isRecord(value))
+        throw new Error('remote-agents network.psk must be an object');
+    return {
+        keyPath: resolve(nonEmpty(value.keyPath, 'network.psk.keyPath')),
+    };
+}
+function parsePeers(value) {
+    if (value === undefined)
+        return [];
+    if (!Array.isArray(value))
+        throw new Error('remote-agents network.peers must be an array');
+    const seen = new Set();
+    return value.map((raw, index) => {
+        if (!isRecord(raw))
+            throw new Error(`remote-agents network.peers[${index}] is invalid`);
+        const id = nonEmpty(raw.id, `network.peers[${index}].id`);
+        if (!ID_PATTERN.test(id))
+            throw new Error(`remote-agents network.peers[${index}].id is invalid`);
+        if (seen.has(id))
+            throw new Error(`remote-agents network.peers[${index}].id is duplicated`);
+        seen.add(id);
+        return {
+            id,
+            host: nonEmpty(raw.host, `network.peers[${index}].host`),
+            port: portOf(raw.port, `network.peers[${index}].port`),
+        };
+    });
+}
+function parseDiscovery(value) {
+    if (value === undefined)
+        return undefined;
+    if (!isRecord(value))
+        throw new Error('remote-agents network.discovery must be an object');
+    const targets = value.targets === undefined
+        ? undefined
+        : Array.isArray(value.targets) &&
+            value.targets.every((item) => typeof item === 'string' && item.trim() !== '')
+            ? [...value.targets]
+            : (() => {
+                throw new Error('remote-agents network.discovery.targets must be strings');
+            })();
+    const targetPorts = value.targetPorts === undefined
+        ? undefined
+        : Array.isArray(value.targetPorts)
+            ? value.targetPorts.map((item, index) => portOf(item, `network.discovery.targetPorts[${index}]`))
+            : (() => {
+                throw new Error('remote-agents network.discovery.targetPorts must be an array');
+            })();
+    const announceIntervalMs = value.announceIntervalMs === undefined
+        ? undefined
+        : positiveInt(value.announceIntervalMs, 'network.discovery.announceIntervalMs');
+    return {
+        port: portOf(value.port, 'network.discovery.port'),
+        ...(targets === undefined ? {} : { targets }),
+        ...(targetPorts === undefined ? {} : { targetPorts }),
+        ...(announceIntervalMs === undefined ? {} : { announceIntervalMs }),
+    };
+}
+/** Parse the optional machine-local network block; rejecting partial/mixed auth configs. */
+export function parseHostNetworkConfig(value) {
+    if (value === undefined)
+        return undefined;
+    if (!isRecord(value))
+        throw new Error('remote-agents network must be an object');
+    const host = nonEmpty(value.host, 'network.host');
+    const port = portOf(value.port, 'network.port');
+    const tls = value.tls === undefined ? undefined : parseTls(value.tls);
+    const psk = value.psk === undefined ? undefined : parsePsk(value.psk);
+    if ((tls === undefined) === (psk === undefined)) {
+        throw new Error('remote-agents network requires exactly one of tls or psk');
+    }
+    const peers = parsePeers(value.peers);
+    const discovery = parseDiscovery(value.discovery);
+    const requestTimeoutMs = value.requestTimeoutMs === undefined
+        ? undefined
+        : positiveInt(value.requestTimeoutMs, 'network.requestTimeoutMs');
+    const maxBodyBytes = value.maxBodyBytes === undefined
+        ? undefined
+        : positiveInt(value.maxBodyBytes, 'network.maxBodyBytes');
+    return {
+        host,
+        port,
+        ...(peers.length === 0 ? {} : { peers }),
+        ...(tls === undefined ? {} : { tls }),
+        ...(psk === undefined ? {} : { psk }),
+        ...(discovery === undefined ? {} : { discovery }),
+        ...(requestTimeoutMs === undefined ? {} : { requestTimeoutMs }),
+        ...(maxBodyBytes === undefined ? {} : { maxBodyBytes }),
+    };
+}
+function loadAuth(config, nodeId) {
+    if (config === undefined) {
+        // Single-node loopback default: ephemeral random PSK with no configured
+        // peers. It never leaves memory and cannot authenticate a remote node.
+        return { psk: { key: randomBytes(32), identity: nodeId } };
+    }
+    if (config.tls !== undefined) {
+        let ca;
+        let cert;
+        let key;
+        try {
+            ca = readFileSync(config.tls.caPath);
+            cert = readFileSync(config.tls.certPath);
+            key = readFileSync(config.tls.keyPath);
+        }
+        catch {
+            throw new Error('remote-agents network TLS material could not be read');
+        }
+        return { tls: { ca, cert, key } };
+    }
+    if (config.psk !== undefined) {
+        let key;
+        try {
+            key = readFileSync(config.psk.keyPath);
+        }
+        catch {
+            throw new Error('remote-agents network PSK could not be read');
+        }
+        if (key.length < 16)
+            throw new Error('remote-agents network PSK must be at least 16 bytes');
+        return { psk: { key, identity: nodeId } };
+    }
+    throw new Error('remote-agents network has no authentication material');
+}
+/** Create the authenticated mesh listener for one node; caller starts and stops it. */
+export function createHostMeshTransport(config, nodeId) {
+    const auth = loadAuth(config, nodeId);
+    const peers = (config?.peers ?? []).map((peer) => ({
+        id: peer.id,
+        host: peer.host,
+        port: peer.port,
+    }));
+    return new MeshTransport({
+        nodeId,
+        host: config?.host ?? '127.0.0.1',
+        port: config?.port ?? 0,
+        ...(auth.tls === undefined ? {} : { tls: auth.tls }),
+        ...(auth.psk === undefined ? {} : { psk: auth.psk }),
+        peers,
+        ...(config?.requestTimeoutMs === undefined
+            ? {}
+            : { requestTimeoutMs: config.requestTimeoutMs }),
+        ...(config?.maxBodyBytes === undefined ? {} : { maxBodyBytes: config.maxBodyBytes }),
+    });
+}
+/** Optional UDP discovery, advertising this node only as a join candidate. */
+export function createHostDiscovery(config, context, meshPort) {
+    const discovery = config?.discovery;
+    if (discovery === undefined)
+        return undefined;
+    return new MeshDiscovery({
+        role: 'available',
+        protocol: 'remote-agents',
+        nodeId: context.nodeId,
+        label: context.label,
+        port: meshPort,
+        discoveryPort: discovery.port,
+        joinPort: meshPort,
+        publicKey: context.publicKey,
+        ...(discovery.targets === undefined ? {} : { targets: discovery.targets }),
+        ...(discovery.targetPorts === undefined ? {} : { targetPorts: discovery.targetPorts }),
+        ...(discovery.announceIntervalMs === undefined
+            ? {}
+            : { announceIntervalMs: discovery.announceIntervalMs }),
+        onCandidate: context.onCandidate,
+    });
+}
+/** Raft transport backed by the mesh listener, resolved lazily when the listener starts. */
+export function createDeferredMeshRaftTransport(getMesh, timeoutMs) {
+    return {
+        requestVote: (peer, request, signal) => {
+            const mesh = getMesh();
+            if (mesh === undefined)
+                return Promise.reject(new Error('peer transport is not configured'));
+            return createMeshRaftTransport(mesh, timeoutMs === undefined ? {} : { timeoutMs }).requestVote(peer, request, signal);
+        },
+        appendEntries: (peer, request, signal) => {
+            const mesh = getMesh();
+            if (mesh === undefined)
+                return Promise.reject(new Error('peer transport is not configured'));
+            return createMeshRaftTransport(mesh, timeoutMs === undefined ? {} : { timeoutMs }).appendEntries(peer, request, signal);
+        },
+    };
+}

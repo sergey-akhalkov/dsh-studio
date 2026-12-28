@@ -306,6 +306,26 @@ describe('Raft core', () => {
     await expect(leader?.propose('blocked')).rejects.toMatchObject({ code: 'lease-expired' })
   })
 
+  it('confirms replicated owner-trust currency only under an active quorum lease', async () => {
+    const cluster = new TestCluster(['n1', 'n2'])
+    await cluster.startAll()
+    await cluster.advanceTracked(1000)
+    const leader = [...cluster.nodes.values()].find((node) => node.isActiveLeader())
+    expect(leader).toBeDefined()
+    const follower = [...cluster.nodes.values()].find((node) => node.id !== leader?.id)
+    expect(follower).toBeDefined()
+    expect(leader?.quorumConfirmedAt(5_000)).toEqual(expect.any(Number))
+    await waitFor(() => follower?.quorumConfirmedAt(5_000) !== null)
+    expect(typeof follower?.quorumConfirmedAt(5_000)).toBe('number')
+
+    cluster.network.isolate(leader?.id ?? '')
+    await cluster.advanceTracked(1_000)
+    expect(leader?.isActiveLeader()).toBe(false)
+    expect(leader?.quorumConfirmedAt(5_000)).toBeNull()
+    expect(follower?.quorumConfirmedAt(5_000)).toBeNull()
+    await cluster.stopAll()
+  })
+
   it('fences an old leader after failover and catches it up', async () => {
     const cluster = new TestCluster(['n1', 'n2', 'n3'])
     await cluster.startAll()

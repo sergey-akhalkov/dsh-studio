@@ -283,6 +283,13 @@ export interface RemoteAgentsLeadServiceOptions {
     readonly isTrustedNode?: (nodeId: string) => boolean;
     /** Optional local trust-file revocation hook combined with replicated revocations. */
     readonly isRevokedNode?: (nodeId: string) => boolean;
+    /** Forward remote session access to the current leader when this node is not it. */
+    readonly remoteRelay?: LeadRemoteSessionRelay;
+}
+export interface LeadRemoteSessionRelay {
+    open(): Promise<RemoteLeadSessionView>;
+    stream(cursor?: number): Promise<RemoteLeadStream>;
+    prompt(text: string, requestId?: string): Promise<RemoteLeadPromptResult>;
 }
 export declare class RemoteAgentsLeadService {
     private readonly replication;
@@ -297,7 +304,9 @@ export declare class RemoteAgentsLeadService {
     private readonly sessionHost;
     private readonly isTrustedNodeHook;
     private readonly isRevokedNodeHook;
+    private readonly remoteRelay;
     constructor(options: RemoteAgentsLeadServiceOptions);
+    private shouldRelaySessionCall;
     private get state();
     private ownerConfig;
     private isRevoked;

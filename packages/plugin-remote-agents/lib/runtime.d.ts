@@ -1,9 +1,10 @@
-import type { AdapterResourceSlot, NodeRole, OwnerProofVerifier } from '@dsh-studio/mesh-core';
+import { type AdapterResourceSlot, type NodeRole, type OwnerProofVerifier, type PairingInvitation, type TrustedNode } from '@dsh-studio/mesh-core';
 import type { BoardCommand, BoardCommandResult, BoardState } from './board.js';
-import { type ClusterLifecycleStatus, type ClusterRaftOptions, type ClusterRuntimeFactory, type OwnerRegistrationVerifier, RemoteAgentsCluster } from './cluster.js';
+import { type AdminCaller, type ClusterLifecycleStatus, type ClusterRaftOptions, type ClusterRuntimeFactory, type OwnerRegistrationVerifier, RemoteAgentsCluster } from './cluster.js';
 import { type LeadSessionHost, RemoteAgentsLeadService } from './lead.js';
+import { type HostNetworkConfig } from './network.js';
 import { type LeadCaller, type LeaderLeaseStatus, type OrchestrationLeadService, type OrchestrationWorkers, type RemoteAgentToolRegistry } from './tools.js';
-import type { WorkerSupervisor } from './worker.js';
+import type { WorkerOwnerTrustProvider, WorkerSupervisor } from './worker.js';
 export interface RemoteAgentsWorkspaceConfig {
     readonly id: string;
     readonly title?: string;
@@ -31,6 +32,14 @@ export interface RemoteAgentsHostConfig {
     readonly maxCostBudget?: number;
     readonly resourceSlots?: readonly AdapterResourceSlot[];
     readonly labels?: readonly string[];
+    /** Machine-local listener/discovery/peer configuration. Omitted uses a loopback-only listener. */
+    readonly network?: HostNetworkConfig;
+    readonly voters?: readonly string[];
+    readonly initialWorkers?: readonly string[];
+    readonly ownerTrustStalenessMs?: number;
+    readonly budgetSweepIntervalMs?: number;
+    readonly costPerToken?: number;
+    readonly peerCheckIntervalMs?: number;
 }
 export interface ResolvedRemoteAgentsHostConfig {
     readonly stateDir: string;
@@ -51,6 +60,13 @@ export interface ResolvedRemoteAgentsHostConfig {
     readonly maxCostBudget?: number;
     readonly resourceSlots?: readonly AdapterResourceSlot[];
     readonly labels: readonly string[];
+    readonly network?: HostNetworkConfig;
+    readonly voters?: readonly string[];
+    readonly workers?: readonly string[];
+    readonly ownerTrustStalenessMs: number;
+    readonly budgetSweepIntervalMs: number;
+    readonly costPerToken: number;
+    readonly peerCheckIntervalMs: number;
 }
 /** Resolve the rendered Host row config, rejecting invalid values instead of falling back. */
 export declare function resolveRemoteAgentsConfig(raw?: unknown): ResolvedRemoteAgentsHostConfig;
@@ -59,6 +75,7 @@ export interface RemoteAgentsWorkerFactoryContext {
     readonly clusterId: string;
     readonly stateDir: string;
     readonly role: NodeRole;
+    readonly ownerTrustProvider: WorkerOwnerTrustProvider;
 }
 export interface RemoteAgentsLocalWorkerInfo {
     readonly os?: string;
@@ -88,6 +105,11 @@ export interface RemoteAgentsHostOptions {
     readonly invitationTtlMs?: number;
     readonly runtime?: ClusterRuntimeFactory;
     readonly raft?: Omit<ClusterRaftOptions, 'stateMachine'>;
+    readonly network?: HostNetworkConfig;
+    readonly voters?: readonly string[];
+    readonly initialWorkers?: readonly string[];
+    readonly ownerTrustStalenessMs?: number;
+    readonly peerCheckIntervalMs?: number;
     readonly leadSessionHost?: LeadSessionHost;
     /** Explicit worker directory, used by tests or a future cross-node transport. */
     readonly workers?: OrchestrationWorkers;
@@ -113,8 +135,17 @@ export declare class RemoteAgentsHostRuntime implements OrchestrationLeadService
     private workerSupervisor;
     private workerKey;
     private workerFailureKey;
+    private workerActive;
+    private mesh;
+    private discovery;
+    private trustTimer;
+    private trustCheckInFlight;
     private toolsRuntime;
     private toolsDisposer;
+    /** Actual loopback/LAN listener port while configured and running. */
+    get networkPort(): number | undefined;
+    /** True while the configured UDP discovery socket is running. */
+    get discoveryListening(): boolean;
     constructor(options: RemoteAgentsHostOptions);
     start(): Promise<ClusterLifecycleStatus>;
     stop(): Promise<void>;
@@ -131,6 +162,29 @@ export declare class RemoteAgentsHostRuntime implements OrchestrationLeadService
     /** Register the model-facing orchestration tools; repeated calls return the active disposer. */
     registerTools(registry: RemoteAgentToolRegistry): () => void;
     private disposeTools;
+    private ownerTrustProvider;
+    private startTrustWatch;
+    private revokeLocalWorker;
+    private checkClusterTrust;
+    private createNetworkListener;
+    private createNetworkDiscovery;
+    private localLeaderService;
+    private assertWorkerLeaderPeer;
+    private requireLocalWorker;
+    private assertRequestLeader;
+    private registerRpcHandlers;
+    private createLeadRelay;
+    private requestLeader;
+    private requestPairingPeer;
+    /** Start joining a trusted PC over the configured authenticated peer link. */
+    joinPairingInvitation(invitation: PairingInvitation, caller: AdminCaller): Promise<void>;
+    /** Confirm the matching pairing code locally and deliver the signed confirmation to the inviter. */
+    confirmPairingJoin(invitationId: string, enteredCode: string, inviterNodeId: string, caller: AdminCaller): Promise<void>;
+    /** Fetch the completed node credential from the inviter and adopt the pairing. */
+    finishPairingJoin(inviterNodeId: string, invitationId: string): Promise<TrustedNode>;
+    private requestWorker;
+    private remoteWorkerProxy;
+    private createWorkerDirectory;
     private ensureWorker;
     private placementInfo;
     private workerProxy;

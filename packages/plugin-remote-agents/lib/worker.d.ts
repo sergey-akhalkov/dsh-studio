@@ -119,10 +119,15 @@ export interface WorkerRemoteDecisionRequest {
     readonly interactionId: string;
     readonly value: unknown;
     readonly proof?: OwnerProof;
-    readonly trustState: OwnerTrustState;
+    readonly trustState?: OwnerTrustState;
     readonly trustConfirmation?: TrustConfirmation | null;
     readonly now?: number;
 }
+export interface WorkerOwnerTrustSnapshot {
+    readonly trustState: OwnerTrustState;
+    readonly trustConfirmation?: TrustConfirmation | null;
+}
+export type WorkerOwnerTrustProvider = () => WorkerOwnerTrustSnapshot | null | undefined | Promise<WorkerOwnerTrustSnapshot | null | undefined>;
 export interface WorkerAttemptResult {
     readonly taskId: string;
     readonly attemptId: string;
@@ -257,6 +262,8 @@ export interface WorkerSupervisorOptions {
     readonly maxCostBudget?: number;
     readonly clock?: () => number;
     readonly costMeter?: (info: WorkerBudgetMeterInfo) => number | Promise<number>;
+    readonly budgetSweepIntervalMs?: number;
+    readonly ownerTrustProvider?: WorkerOwnerTrustProvider;
     readonly logger?: AdapterLogger;
 }
 /**
@@ -272,6 +279,9 @@ export declare class WorkerSupervisor {
     private state;
     private online;
     private lockTail;
+    private readonly budgetSweepIntervalMs;
+    private budgetTimer;
+    private budgetSweepInFlight;
     constructor(options: WorkerSupervisorOptions);
     private clock;
     private persist;
@@ -315,6 +325,11 @@ export declare class WorkerSupervisor {
     decideLocally(input: WorkerLocalDecisionRequest): InteractionRecord;
     /** Decide a relayed approval with owner-device proof and quorum-confirmed fresh trust. */
     decideRemote(input: WorkerRemoteDecisionRequest): Promise<InteractionRecord>;
+    private resolveOwnerTrust;
+    /** Start periodic worker-side budget enforcement; idempotent and does not pin the process. */
+    start(): void;
+    /** Stop periodic worker-side budget enforcement; idempotent. */
+    stop(): void;
     /**
      * Enforce worker-side time and cost budgets without contacting the lead. Terminal
      * outcomes stay queued for the next leader to reconcile; attempts are never retried.

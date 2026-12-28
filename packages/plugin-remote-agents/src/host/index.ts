@@ -53,6 +53,52 @@ const WORKER_QUEUE_OPTIONS = {
 
 const failClosedOwnerVerifier: OwnerProofVerifier = { verify: () => false }
 
+function usageNumber(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
+}
+
+/** Real DSH session usage meter: sums recorded assistant usage into budget units. */
+export function createSessionUsageCostMeter(
+  services: Pick<NodeAdapterOptions, 'sessions' | 'sessionQuery'>,
+  costPerToken = 1,
+): (info: {
+  readonly taskId: string
+  readonly attemptId: string
+  readonly sessionId: string
+}) => Promise<number> {
+  return async (info) => {
+    let events: readonly { readonly type?: unknown; readonly data?: unknown }[] = []
+    const live = services.sessions?.get(info.sessionId)
+    if (live !== undefined) {
+      events = live.snapshotEvents()
+    } else if (services.sessionQuery !== undefined) {
+      try {
+        events = (await services.sessionQuery.readSession(info.sessionId)).events
+      } catch {
+        events = []
+      }
+    }
+    let tokens = 0
+    for (const event of events) {
+      if (event.type !== 'assistant/message') continue
+      if (typeof event.data !== 'object' || event.data === null) continue
+      const data = event.data as { readonly usage?: unknown }
+      if (typeof data.usage !== 'object' || data.usage === null) continue
+      const usage = data.usage as Record<string, unknown>
+      const recorded = usageNumber(usage.totalTokens)
+      const sum =
+        recorded > 0
+          ? recorded
+          : usageNumber(usage.inputTokens) +
+            usageNumber(usage.outputTokens) +
+            usageNumber(usage.cacheReadTokens) +
+            usageNumber(usage.cacheWriteTokens)
+      tokens += sum
+    }
+    return tokens * costPerToken
+  }
+}
+
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
@@ -147,6 +193,18 @@ function makeWorkerFactory(
       },
       ownerVerifier: failClosedOwnerVerifier,
     })
+    const costMeter =
+      services.sessions === undefined && services.sessionQuery === undefined
+        ? undefined
+        : createSessionUsageCostMeter(
+            {
+              ...(services.sessions === undefined ? {} : { sessions: services.sessions }),
+              ...(services.sessionQuery === undefined
+                ? {}
+                : { sessionQuery: services.sessionQuery }),
+            },
+            config.costPerToken,
+          )
     return new WorkerSupervisor({
       nodeId: context.nodeId,
       statePath: join(workerDir, 'supervisor.json'),
@@ -154,6 +212,9 @@ function makeWorkerFactory(
       events,
       interactions,
       workspaceGit: new GitWorkspaceCheckout(),
+      ownerTrustProvider: context.ownerTrustProvider,
+      budgetSweepIntervalMs: config.budgetSweepIntervalMs,
+      ...(costMeter === undefined ? {} : { costMeter }),
       workspaces,
       allowedWorkspaceRoots,
       ...(config.resourceSlots === undefined ? {} : { resourceSlots: config.resourceSlots }),
@@ -214,6 +275,11 @@ export async function apply(rawCtx: Context, rawConfig?: unknown): Promise<void>
     ...(config.label === undefined ? {} : { label: config.label }),
     ...(config.clusterId === undefined ? {} : { clusterId: config.clusterId }),
     ...(config.invitationTtlMs === undefined ? {} : { invitationTtlMs: config.invitationTtlMs }),
+    ...(config.network === undefined ? {} : { network: config.network }),
+    ...(config.voters === undefined ? {} : { voters: config.voters }),
+    ...(config.workers === undefined ? {} : { initialWorkers: config.workers }),
+    ownerTrustStalenessMs: config.ownerTrustStalenessMs,
+    peerCheckIntervalMs: config.peerCheckIntervalMs,
     ...(hasSessionAccess ? { leadSessionHost: createLeadSessionHost(sessionSurfaces) } : {}),
     ...(workerFactory === undefined ? {} : { workerFactory }),
     localWorkerInfo: {

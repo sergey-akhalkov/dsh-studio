@@ -14,7 +14,7 @@
  * board commands, never bind/replace/seed/administer.
  */
 import { randomBytes } from 'node:crypto';
-import { consumeOwnerProof, isRecord, OwnerAuthorityError, OwnerAuthorityPolicy, ownerPayloadHash, RaftError, RaftNode, } from '@dsh-studio/mesh-core';
+import { consumeOwnerProof, isRecord, MeshRpcError, OwnerAuthorityError, OwnerAuthorityPolicy, ownerPayloadHash, RaftError, RaftNode, } from '@dsh-studio/mesh-core';
 import { applyBoardCommand, emptyBoardState, unsatisfiedTaskDependencies, } from './board.js';
 import { applyClusterCommand, ClusterError, createRemoteAgentsMembershipPolicy, initialClusterState, } from './cluster.js';
 const ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
@@ -370,6 +370,9 @@ export function summarizeBoard(board) {
 function toLeadError(error, fallback) {
     if (error instanceof ClusterError)
         return error;
+    if (error instanceof MeshRpcError) {
+        return new ClusterError(error.code, error.message, { cause: error });
+    }
     if (error instanceof OwnerAuthorityError) {
         return new ClusterError(error.code, error.message, { cause: error });
     }
@@ -391,6 +394,7 @@ export class RemoteAgentsLeadService {
     sessionHost;
     isTrustedNodeHook;
     isRevokedNodeHook;
+    remoteRelay;
     constructor(options) {
         if (!isRecord(options)) {
             throw new ClusterError('invalid-config', 'lead service options are required');
@@ -423,6 +427,14 @@ export class RemoteAgentsLeadService {
                 typeof options.sessionHost.prompt !== 'function')) {
             throw new ClusterError('invalid-config', 'lead session host is invalid');
         }
+        if (options.remoteRelay !== undefined &&
+            (typeof options.remoteRelay !== 'object' ||
+                options.remoteRelay === null ||
+                typeof options.remoteRelay.open !== 'function' ||
+                typeof options.remoteRelay.stream !== 'function' ||
+                typeof options.remoteRelay.prompt !== 'function')) {
+            throw new ClusterError('invalid-config', 'lead remote relay is invalid');
+        }
         this.replication = options.replication;
         this.nodeId = options.nodeId;
         this.clusterId = options.clusterId;
@@ -435,6 +447,16 @@ export class RemoteAgentsLeadService {
         this.sessionHost = options.sessionHost;
         this.isTrustedNodeHook = options.isTrustedNode;
         this.isRevokedNodeHook = options.isRevokedNode;
+        this.remoteRelay = options.remoteRelay;
+    }
+    shouldRelaySessionCall() {
+        const relay = this.remoteRelay;
+        if (relay === undefined)
+            return false;
+        const status = this.replication.status();
+        if (status.stopped || status.role === 'leader')
+            return false;
+        return status.leaderId !== null;
     }
     get state() {
         return this.replication.state;
@@ -744,6 +766,14 @@ export class RemoteAgentsLeadService {
     }
     async open(caller) {
         this.assertAdminCaller(caller, { requireOwnerUi: true });
+        if (this.shouldRelaySessionCall() && this.remoteRelay !== undefined) {
+            try {
+                return await this.remoteRelay.open();
+            }
+            catch (error) {
+                throw toLeadError(error, 'leader-unavailable');
+            }
+        }
         const { binding } = this.requireActiveBinding();
         const host = this.requireSessionHost();
         let opened;
@@ -774,6 +804,14 @@ export class RemoteAgentsLeadService {
         if (cursor !== undefined && (!Number.isFinite(cursor) || cursor < 0)) {
             throw new ClusterError('invalid-request', 'stream cursor is invalid');
         }
+        if (this.shouldRelaySessionCall() && this.remoteRelay !== undefined) {
+            try {
+                return await this.remoteRelay.stream(cursor);
+            }
+            catch (error) {
+                throw toLeadError(error, 'leader-unavailable');
+            }
+        }
         const { binding } = this.requireActiveBinding();
         const host = this.requireSessionHost();
         let streamed;
@@ -797,6 +835,15 @@ export class RemoteAgentsLeadService {
         this.assertAdminCaller(caller, { requireOwnerUi: true });
         if (!isNonEmptyString(text)) {
             throw new ClusterError('invalid-request', 'prompt text is required');
+        }
+        if (this.shouldRelaySessionCall() && this.remoteRelay !== undefined) {
+            const id = requestId ?? randomId();
+            try {
+                return await this.remoteRelay.prompt(text, id);
+            }
+            catch (error) {
+                throw toLeadError(error, 'leader-unavailable');
+            }
         }
         const { binding } = this.requireActiveBinding();
         const host = this.requireSessionHost();

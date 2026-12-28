@@ -158,6 +158,12 @@ export interface AppendEntriesRequest {
   readonly entries: readonly LogEntry[]
   readonly leaderCommit: number
   readonly snapshot?: RaftSnapshot
+  /**
+   * True only while the sending leader holds an active quorum lease. Followers
+   * use this with leader contact to confirm replicated owner-trust currency;
+   * it is advisory and never replaces Raft's own term/log checks.
+   */
+  readonly leaderActive?: boolean
 }
 
 export interface AppendEntriesResponse {
@@ -717,6 +723,7 @@ function validateAppendEntriesRequest(value: unknown): AppendEntriesRequest {
     entries: parsed,
     leaderCommit,
     ...(snapshot === undefined ? {} : { snapshot }),
+    ...(value.leaderActive === undefined ? {} : { leaderActive: value.leaderActive === true }),
   }
 }
 
@@ -804,6 +811,14 @@ export class RaftNode<TState> {
 
   private readonly peerState = new Map<string, PeerReplicationState>()
   private readonly contacts = new Map<string, number>()
+  private lastActiveLeaderContact:
+    | {
+        readonly term: number
+        readonly monoAt: number
+        readonly wallAt: number
+        readonly commit: number
+      }
+    | undefined
   private readonly pending = new Map<number, PendingProposal>()
   private readonly rpcCancels = new Set<() => void>()
 
@@ -1116,6 +1131,36 @@ export class RaftNode<TState> {
     return this.activeLease() !== null
   }
 
+  /**
+   * Wall-clock time at which this node last confirmed that the replicated
+   * owner-trust state is current under an active quorum lease, or null when
+   * confirmation is missing, stale or not yet applied locally.
+   */
+  quorumConfirmedAt(maxStalenessMs: number): number | null {
+    if (this.stopped || !Number.isFinite(maxStalenessMs) || maxStalenessMs < 0) return null
+    const monoNow = this.clock.now()
+    const wallNow = this.wallClock()
+    if (this.roleValue === 'leader') {
+      if (this.activeLease() === null) return null
+      const contact = this.quorumContactAt(monoNow)
+      const age = monoNow - contact
+      if (!Number.isFinite(age) || age < 0 || age > maxStalenessMs) return null
+      return wallNow - age
+    }
+    if (this.roleValue !== 'follower' || this.leaderIdValue === null) return null
+    const contact = this.lastActiveLeaderContact
+    if (contact === undefined || contact.term !== this.currentTerm) return null
+    const monoAge = monoNow - contact.monoAt
+    const wallAge = wallNow - contact.wallAt
+    if (monoAge < 0 || monoAge > maxStalenessMs || wallAge < 0 || wallAge > maxStalenessMs) {
+      return null
+    }
+    if (this.commitIndexValue < contact.commit || this.lastAppliedValue !== this.commitIndexValue) {
+      return null
+    }
+    return contact.wallAt
+  }
+
   /** Current fencing lease, or null when this node is not the active leader. */
   activeLease(): LeaderLease | null {
     if (this.stopped) return null
@@ -1327,7 +1372,7 @@ export class RaftNode<TState> {
     const options = parseMembershipOptions(timeoutOrOptions)
     if (this.stopped) throw new RaftError('stopped', `Raft node ${this.id} is stopped`)
     this.assertActiveLeader()
-    if (typeof workerId !== 'string' || workerId.length === 0 || workerId === this.id) {
+    if (typeof workerId !== 'string' || workerId.length === 0) {
       throw new RaftError('invalid-config', 'Raft worker id is invalid')
     }
     const targetEndpoint =
@@ -1727,6 +1772,14 @@ export class RaftNode<TState> {
       throw this.fatalError ?? new RaftError('stopped', `Raft node ${this.id} stopped`)
     if (request.term !== this.currentTerm || this.roleValue !== 'follower') {
       return { term: this.currentTerm, success: false }
+    }
+    if (request.leaderActive === true) {
+      this.lastActiveLeaderContact = {
+        term: this.currentTerm,
+        monoAt: this.clock.now(),
+        wallAt: this.wallClock(),
+        commit: request.leaderCommit,
+      }
     }
     if (logChanged) this.resetElectionTimer()
     return { term: this.currentTerm, success: true, matchIndex: lastNewIndex }
@@ -2602,6 +2655,7 @@ export class RaftNode<TState> {
     this.membershipBusy = false
     this.contacts.clear()
     this.electionVotes.clear()
+    this.lastActiveLeaderContact = undefined
     this.resetElectionTimer()
     if (termChanged) {
       try {
@@ -2693,6 +2747,7 @@ export class RaftNode<TState> {
         prevLogTerm: this.termAt(prevLogIndex),
         entries,
         leaderCommit: this.commitIndexValue,
+        leaderActive: this.active,
         ...(snapshot === undefined ? {} : { snapshot }),
       }
       let response: AppendEntriesResponse

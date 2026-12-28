@@ -8,26 +8,58 @@
  */
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import type { AdapterResourceSlot, NodeRole, OwnerProofVerifier } from '@dsh-studio/mesh-core'
+import {
+  type AdapterResourceSlot,
+  type AppendEntriesRequest,
+  type JoinerConfirmation,
+  type JoinRequest,
+  type MeshDiscovery,
+  MeshRpcError,
+  type MeshTransport,
+  type NodeRole,
+  type OwnerProofVerifier,
+  type PairingInvitation,
+  type PairingResult,
+  RAFT_APPEND_ENTRIES_METHOD,
+  RAFT_REQUEST_VOTE_METHOD,
+  type RaftPeerEndpoint,
+  type RequestVoteRequest,
+  type TrustedNode,
+} from '@dsh-studio/mesh-core'
 import type { BoardCommand, BoardCommandResult, BoardState } from './board.js'
 import {
+  type AdminCaller,
   ClusterError,
   type ClusterLifecycleStatus,
   type ClusterRaftOptions,
   type ClusterRaftStateMachine,
+  type ClusterRuntimeContext,
   type ClusterRuntimeFactory,
+  type ClusterServiceHandle,
   type OwnerRegistrationVerifier,
   RemoteAgentsCluster,
 } from './cluster.js'
 import {
   applyLeadReplicatedCommand,
   initialLeadReplicatedState,
+  type LeadRemoteSessionRelay,
   type LeadReplicatedState,
   type LeadReplicationHost,
   type LeadReplicationStatus,
   type LeadSessionHost,
   RemoteAgentsLeadService,
+  type RemoteLeadPromptResult,
+  type RemoteLeadSessionView,
+  type RemoteLeadStream,
 } from './lead.js'
+import {
+  createDeferredMeshRaftTransport,
+  createHostDiscovery,
+  createHostMeshTransport,
+  type HostNetworkConfig,
+  parseHostNetworkConfig,
+  REMOTE_AGENTS_RPC_METHODS,
+} from './network.js'
 import {
   createOrchestrationTools,
   type LeadCaller,
@@ -39,7 +71,15 @@ import {
   type RemoteAgentToolRegistry,
   type WorkerPlacementInfo,
 } from './tools.js'
-import type { WorkerSupervisor } from './worker.js'
+import type {
+  WorkerCancelRequest,
+  WorkerFollowUpRequest,
+  WorkerOwnerTrustProvider,
+  WorkerReconcileRequest,
+  WorkerSupervisor,
+  WorkerSupervisorStatus,
+  WorkerTaskRequest,
+} from './worker.js'
 
 const DEFAULT_MAX_CONCURRENT_RUNS = 4
 const DEFAULT_TIME_BUDGET_MS = 15 * 60_000
@@ -74,6 +114,14 @@ export interface RemoteAgentsHostConfig {
   readonly maxCostBudget?: number
   readonly resourceSlots?: readonly AdapterResourceSlot[]
   readonly labels?: readonly string[]
+  /** Machine-local listener/discovery/peer configuration. Omitted uses a loopback-only listener. */
+  readonly network?: HostNetworkConfig
+  readonly voters?: readonly string[]
+  readonly initialWorkers?: readonly string[]
+  readonly ownerTrustStalenessMs?: number
+  readonly budgetSweepIntervalMs?: number
+  readonly costPerToken?: number
+  readonly peerCheckIntervalMs?: number
 }
 
 export interface ResolvedRemoteAgentsHostConfig {
@@ -95,6 +143,13 @@ export interface ResolvedRemoteAgentsHostConfig {
   readonly maxCostBudget?: number
   readonly resourceSlots?: readonly AdapterResourceSlot[]
   readonly labels: readonly string[]
+  readonly network?: HostNetworkConfig
+  readonly voters?: readonly string[]
+  readonly workers?: readonly string[]
+  readonly ownerTrustStalenessMs: number
+  readonly budgetSweepIntervalMs: number
+  readonly costPerToken: number
+  readonly peerCheckIntervalMs: number
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -209,6 +264,9 @@ export function resolveRemoteAgentsConfig(raw: unknown = {}): ResolvedRemoteAgen
   const label = optionalString(raw.label, 'label')
   const clusterId = optionalId(raw.clusterId, 'clusterId')
   const resourceSlots = parseResourceSlots(raw.resourceSlots)
+  const network = parseHostNetworkConfig(raw.network)
+  const voters = raw.voters === undefined ? undefined : stringArray(raw.voters, 'voters')
+  const workers = raw.workers === undefined ? undefined : stringArray(raw.workers, 'workers')
   const maxTimeBudgetMs =
     raw.maxTimeBudgetMs === undefined
       ? undefined
@@ -248,6 +306,21 @@ export function resolveRemoteAgentsConfig(raw: unknown = {}): ResolvedRemoteAgen
     ...(maxCostBudget === undefined ? {} : { maxCostBudget }),
     ...(resourceSlots === undefined ? {} : { resourceSlots }),
     labels: stringArray(raw.labels, 'labels'),
+    ...(network === undefined ? {} : { network }),
+    ...(voters === undefined ? {} : { voters }),
+    ...(workers === undefined ? {} : { workers }),
+    ownerTrustStalenessMs: positiveNumber(
+      raw.ownerTrustStalenessMs,
+      'ownerTrustStalenessMs',
+      30_000,
+    ),
+    budgetSweepIntervalMs: positiveNumber(
+      raw.budgetSweepIntervalMs,
+      'budgetSweepIntervalMs',
+      1_000,
+    ),
+    costPerToken: nonNegativeNumber(raw.costPerToken, 'costPerToken', 1),
+    peerCheckIntervalMs: positiveNumber(raw.peerCheckIntervalMs, 'peerCheckIntervalMs', 1_000),
   }
 }
 
@@ -256,6 +329,7 @@ export interface RemoteAgentsWorkerFactoryContext {
   readonly clusterId: string
   readonly stateDir: string
   readonly role: NodeRole
+  readonly ownerTrustProvider: WorkerOwnerTrustProvider
 }
 
 export interface RemoteAgentsLocalWorkerInfo {
@@ -287,6 +361,11 @@ export interface RemoteAgentsHostOptions {
   readonly invitationTtlMs?: number
   readonly runtime?: ClusterRuntimeFactory
   readonly raft?: Omit<ClusterRaftOptions, 'stateMachine'>
+  readonly network?: HostNetworkConfig
+  readonly voters?: readonly string[]
+  readonly initialWorkers?: readonly string[]
+  readonly ownerTrustStalenessMs?: number
+  readonly peerCheckIntervalMs?: number
   readonly leadSessionHost?: LeadSessionHost
   /** Explicit worker directory, used by tests or a future cross-node transport. */
   readonly workers?: OrchestrationWorkers
@@ -313,6 +392,12 @@ function stoppedStatus(nodeId: string | undefined): LeadReplicationStatus {
   }
 }
 
+function meshRpcFailure(error: unknown): MeshRpcError {
+  if (error instanceof MeshRpcError) return error
+  if (error instanceof ClusterError) return new MeshRpcError(error.code, error.message)
+  return new MeshRpcError('internal', 'remote-agents RPC failed')
+}
+
 /**
  * One composed remote-agents Host runtime. Tests and the Cordis entry build the
  * same runtime; the Cordis entry supplies the profile/Session dependencies.
@@ -327,8 +412,24 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
   private workerSupervisor: WorkerSupervisor | undefined
   private workerKey: string | undefined
   private workerFailureKey: string | undefined
+  private workerActive = false
+  private mesh: MeshTransport | undefined
+  private discovery: MeshDiscovery | undefined
+  private trustTimer: ReturnType<typeof setInterval> | undefined
+  private trustCheckInFlight = false
   private toolsRuntime: OrchestrationTools | undefined
   private toolsDisposer: (() => void) | undefined
+
+  /** Actual loopback/LAN listener port while configured and running. */
+  get networkPort(): number | undefined {
+    const mesh = this.mesh
+    return mesh !== undefined && mesh.isListening ? mesh.port : undefined
+  }
+
+  /** True while the configured UDP discovery socket is running. */
+  get discoveryListening(): boolean {
+    return this.discovery?.isListening === true
+  }
 
   constructor(options: RemoteAgentsHostOptions) {
     this.options = options
@@ -372,6 +473,31 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
       },
     }
     this.replication = replication
+    const networkEndpoints: Record<string, RaftPeerEndpoint> = {}
+    if (options.network !== undefined) {
+      for (const peer of options.network.peers ?? []) {
+        networkEndpoints[peer.id] = { host: peer.host, port: peer.port }
+      }
+      if (options.nodeId !== undefined) {
+        networkEndpoints[options.nodeId] = {
+          host: options.network.host === '0.0.0.0' ? '127.0.0.1' : options.network.host,
+          port: options.network.port,
+        }
+      }
+    }
+    const raftEndpoints =
+      options.raft?.endpoints ??
+      (Object.keys(networkEndpoints).length === 0 ? undefined : networkEndpoints)
+    const runtimeFactory: ClusterRuntimeFactory = options.runtime ?? {
+      createListener: (context) => this.createNetworkListener(context),
+      ...(options.network?.discovery === undefined
+        ? {}
+        : { createDiscovery: (context) => this.createNetworkDiscovery(context) }),
+    }
+    const deferredTransport = createDeferredMeshRaftTransport(
+      () => this.mesh,
+      options.network?.requestTimeoutMs,
+    )
     this.cluster = new RemoteAgentsCluster({
       stateDir: options.stateDir,
       verifier: options.verifier,
@@ -390,34 +516,48 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
       ...(options.invitationTtlMs === undefined
         ? {}
         : { invitationTtlMs: options.invitationTtlMs }),
-      ...(options.runtime === undefined ? {} : { runtime: options.runtime }),
-      raft: { ...(options.raft ?? {}), stateMachine },
+      runtime: runtimeFactory,
+      raft: {
+        ...(options.raft ?? {}),
+        ...(options.voters === undefined ? {} : { voters: options.voters }),
+        ...(options.initialWorkers === undefined ? {} : { workers: options.initialWorkers }),
+        ...(raftEndpoints === undefined ? {} : { endpoints: raftEndpoints }),
+        ...(options.raft?.transport === undefined ? { transport: deferredTransport } : {}),
+        stateMachine,
+      },
     })
-    this.workers = options.workers ?? {
-      list: () => {
-        const worker = this.ensureWorker()
-        return worker === undefined ? [] : [this.placementInfo(worker)]
-      },
-      get: (nodeId) => {
-        const worker = this.ensureWorker()
-        if (worker === undefined || worker.nodeId !== nodeId) return undefined
-        return this.workerProxy(worker)
-      },
-    }
+    this.workers = options.workers ?? this.createWorkerDirectory()
   }
 
   async start(): Promise<ClusterLifecycleStatus> {
-    return await this.cluster.start()
+    const status = await this.cluster.start()
+    this.startTrustWatch()
+    return status
   }
 
   async stop(): Promise<void> {
     this.disposeTools()
-    await this.cluster.stop()
-    this.leadCached = undefined
-    this.leadKey = undefined
+    if (this.trustTimer !== undefined) {
+      clearInterval(this.trustTimer)
+      this.trustTimer = undefined
+    }
+    const worker = this.workerSupervisor
     this.workerSupervisor = undefined
     this.workerKey = undefined
     this.workerFailureKey = undefined
+    if (worker !== undefined) {
+      try {
+        worker.stop()
+      } catch {
+        // Timer cleanup continues so the cluster still stops.
+      }
+    }
+    this.workerActive = false
+    await this.cluster.stop()
+    this.mesh = undefined
+    this.discovery = undefined
+    this.leadCached = undefined
+    this.leadKey = undefined
   }
 
   /** Lead-session authority for the currently configured cluster; refuses while unconfigured. */
@@ -443,12 +583,11 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
         ...(this.options.leadSessionHost === undefined
           ? {}
           : { sessionHost: this.options.leadSessionHost }),
-        ...(this.options.isTrustedNode === undefined
-          ? {}
-          : { isTrustedNode: this.options.isTrustedNode }),
-        ...(this.options.isRevokedNode === undefined
-          ? {}
-          : { isRevokedNode: this.options.isRevokedNode }),
+        isTrustedNode: (nodeId) =>
+          this.options.isTrustedNode?.(nodeId) ?? this.cluster.isNodeTrusted(nodeId),
+        isRevokedNode: (nodeId) =>
+          this.options.isRevokedNode?.(nodeId) ?? this.cluster.isNodeRevoked(nodeId),
+        remoteRelay: this.createLeadRelay(),
       })
       this.leadKey = key
     }
@@ -506,26 +645,607 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
     }
   }
 
+  private ownerTrustProvider(): WorkerOwnerTrustProvider {
+    const maxStalenessMs = this.options.ownerTrustStalenessMs ?? 30_000
+    return () => {
+      const view = this.cluster.ownerTrustView(maxStalenessMs)
+      return { trustState: view.state, trustConfirmation: view.confirmation }
+    }
+  }
+
+  private startTrustWatch(): void {
+    if (this.trustTimer !== undefined) return
+    const interval = this.options.peerCheckIntervalMs ?? 1_000
+    this.trustTimer = setInterval(() => {
+      if (this.trustCheckInFlight) return
+      this.trustCheckInFlight = true
+      void this.checkClusterTrust()
+        .catch(() => undefined)
+        .finally(() => {
+          this.trustCheckInFlight = false
+        })
+    }, interval)
+    this.trustTimer.unref?.()
+  }
+
+  private revokeLocalWorker(): void {
+    const worker = this.workerSupervisor
+    if (worker === undefined) return
+    worker.revoke()
+    worker.stop()
+    worker.setOnline(false)
+    this.workerActive = false
+  }
+
+  private async checkClusterTrust(): Promise<void> {
+    const status = this.cluster.status()
+    if (!status.configured || status.nodeId === undefined) return
+    if (this.cluster.isNodeRevoked(status.nodeId)) {
+      this.revokeLocalWorker()
+      return
+    }
+    const leaderId = status.leaderId
+    if (leaderId === null || leaderId === status.nodeId) return
+    const mesh = this.mesh
+    if (mesh === undefined || !mesh.isListening) return
+    try {
+      await mesh.request(
+        leaderId,
+        REMOTE_AGENTS_RPC_METHODS.clusterAuthorize,
+        {},
+        { timeoutMs: 1000 },
+      )
+    } catch (error) {
+      if (error instanceof MeshRpcError && error.code === 'node-revoked') {
+        this.revokeLocalWorker()
+      }
+    }
+  }
+
+  private createNetworkListener(context: ClusterRuntimeContext): ClusterServiceHandle {
+    return {
+      start: async () => {
+        const mesh = createHostMeshTransport(this.options.network, context.nodeId)
+        this.mesh = mesh
+        this.registerRpcHandlers(mesh)
+        try {
+          await mesh.start()
+        } catch (error) {
+          this.mesh = undefined
+          throw error
+        }
+      },
+      stop: async () => {
+        const mesh = this.mesh
+        this.mesh = undefined
+        if (mesh !== undefined) await mesh.stop()
+      },
+    }
+  }
+
+  private createNetworkDiscovery(context: ClusterRuntimeContext): ClusterServiceHandle {
+    return {
+      start: async () => {
+        const mesh = this.mesh
+        if (mesh === undefined) throw new Error('mesh listener is not started')
+        const discovery = createHostDiscovery(this.options.network, context, mesh.port)
+        if (discovery === undefined) return
+        this.discovery = discovery
+        try {
+          await discovery.start()
+        } catch (error) {
+          this.discovery = undefined
+          throw error
+        }
+      },
+      stop: async () => {
+        const discovery = this.discovery
+        this.discovery = undefined
+        if (discovery !== undefined) await discovery.stop()
+      },
+    }
+  }
+
+  private localLeaderService(): RemoteAgentsLeadService {
+    const status = this.replication.status()
+    const nodeId = this.cluster.status().nodeId
+    if (status.stopped) throw new ClusterError('leader-unavailable', 'leader is unavailable')
+    if (
+      !status.activeLeader ||
+      status.lease === null ||
+      nodeId === undefined ||
+      status.lease.leaderId !== nodeId
+    ) {
+      throw new ClusterError('not-leader', 'this node is not the active leader')
+    }
+    return this.lead
+  }
+
+  private assertWorkerLeaderPeer(from: string): void {
+    this.cluster.assertPeerAuthorized(from)
+    const leaderId = this.cluster.status().leaderId
+    if (leaderId === null) {
+      throw new ClusterError('leader-unavailable', 'the cluster has no current leader')
+    }
+    if (leaderId !== from) {
+      throw new ClusterError('not-leader', 'caller is not the current cluster leader')
+    }
+  }
+
+  private requireLocalWorker(): WorkerSupervisor {
+    const worker = this.ensureWorker()
+    if (worker === undefined) {
+      throw new ClusterError('worker-unavailable', 'no worker is active on this node')
+    }
+    return worker
+  }
+
+  private assertRequestLeader(
+    params: unknown,
+    from: string,
+  ): Record<string, unknown> & { readonly leaderNodeId: string } {
+    if (!isRecord(params) || params.leaderNodeId !== from) {
+      throw new ClusterError('forbidden', 'request leader does not match the authenticated caller')
+    }
+    return params as Record<string, unknown> & { readonly leaderNodeId: string }
+  }
+
+  private registerRpcHandlers(mesh: MeshTransport): void {
+    const guarded =
+      (run: (params: unknown, from: string) => unknown | Promise<unknown>) =>
+      async (params: unknown, from: string): Promise<unknown> => {
+        try {
+          return await run(params, from)
+        } catch (error) {
+          throw meshRpcFailure(error)
+        }
+      }
+    mesh.register(
+      RAFT_REQUEST_VOTE_METHOD,
+      guarded((params, from) => {
+        this.cluster.assertPeerAuthorized(from)
+        return this.cluster.handleRequestVote(params as RequestVoteRequest)
+      }),
+    )
+    mesh.register(
+      RAFT_APPEND_ENTRIES_METHOD,
+      guarded((params, from) => {
+        this.cluster.assertPeerAuthorized(from)
+        return this.cluster.handleAppendEntries(params as AppendEntriesRequest)
+      }),
+    )
+    mesh.register(
+      REMOTE_AGENTS_RPC_METHODS.leadOpen,
+      guarded((_params, from) => {
+        this.cluster.assertPeerAuthorized(from)
+        return this.localLeaderService().open({ kind: 'owner-device', nodeId: from })
+      }),
+    )
+    mesh.register(
+      REMOTE_AGENTS_RPC_METHODS.leadStream,
+      guarded((params, from) => {
+        this.cluster.assertPeerAuthorized(from)
+        const cursor = isRecord(params) ? params.cursor : undefined
+        return this.localLeaderService().stream(
+          { kind: 'owner-device', nodeId: from },
+          typeof cursor === 'number' ? cursor : undefined,
+        )
+      }),
+    )
+    mesh.register(
+      REMOTE_AGENTS_RPC_METHODS.leadPrompt,
+      guarded((params, from) => {
+        this.cluster.assertPeerAuthorized(from)
+        if (!isRecord(params) || typeof params.text !== 'string') {
+          throw new ClusterError('invalid-request', 'prompt text is required')
+        }
+        const requestId =
+          typeof params.requestId === 'string' && params.requestId.trim() !== ''
+            ? params.requestId
+            : undefined
+        return this.localLeaderService().prompt(
+          { kind: 'owner-device', nodeId: from },
+          params.text,
+          requestId,
+        )
+      }),
+    )
+    mesh.register(
+      REMOTE_AGENTS_RPC_METHODS.workerAdmit,
+      guarded(async (params, from) => {
+        this.assertWorkerLeaderPeer(from)
+        this.assertRequestLeader(params, from)
+        return await this.requireLocalWorker().admit(params as WorkerTaskRequest)
+      }),
+    )
+    mesh.register(
+      REMOTE_AGENTS_RPC_METHODS.workerFollowUp,
+      guarded(async (params, from) => {
+        this.assertWorkerLeaderPeer(from)
+        this.assertRequestLeader(params, from)
+        return await this.requireLocalWorker().followUp(params as WorkerFollowUpRequest)
+      }),
+    )
+    mesh.register(
+      REMOTE_AGENTS_RPC_METHODS.workerCancel,
+      guarded(async (params, from) => {
+        this.assertWorkerLeaderPeer(from)
+        this.assertRequestLeader(params, from)
+        return await this.requireLocalWorker().cancel(params as WorkerCancelRequest)
+      }),
+    )
+    mesh.register(
+      REMOTE_AGENTS_RPC_METHODS.workerReconcile,
+      guarded(async (params, from) => {
+        this.assertWorkerLeaderPeer(from)
+        this.assertRequestLeader(params, from)
+        return await this.requireLocalWorker().reconcile(params as WorkerReconcileRequest)
+      }),
+    )
+    mesh.register(
+      REMOTE_AGENTS_RPC_METHODS.workerPlacement,
+      guarded((_params, from) => {
+        this.cluster.assertPeerAuthorized(from)
+        const worker = this.ensureWorker()
+        return worker === undefined ? null : this.placementInfo(worker)
+      }),
+    )
+    mesh.register(
+      REMOTE_AGENTS_RPC_METHODS.workerStatus,
+      guarded((_params, from) => {
+        this.cluster.assertPeerAuthorized(from)
+        return this.requireLocalWorker().status()
+      }),
+    )
+    mesh.register(
+      REMOTE_AGENTS_RPC_METHODS.workerPendingEvents,
+      guarded((_params, from) => {
+        this.assertWorkerLeaderPeer(from)
+        return this.requireLocalWorker().pendingEvents()
+      }),
+    )
+    mesh.register(
+      REMOTE_AGENTS_RPC_METHODS.workerAcknowledgeEvent,
+      guarded((params, from) => {
+        this.assertWorkerLeaderPeer(from)
+        if (!isRecord(params) || typeof params.eventId !== 'string') {
+          throw new ClusterError('invalid-request', 'event id is required')
+        }
+        return this.requireLocalWorker().acknowledgeEvent(params.eventId)
+      }),
+    )
+    mesh.register(
+      REMOTE_AGENTS_RPC_METHODS.clusterAuthorize,
+      guarded((_params, from) => {
+        this.cluster.assertPeerAuthorized(from)
+        return true
+      }),
+    )
+    mesh.register(
+      REMOTE_AGENTS_RPC_METHODS.pairingJoinRequest,
+      guarded((params, from) => {
+        if (
+          !isRecord(params) ||
+          typeof params.joinerNodeId !== 'string' ||
+          params.joinerNodeId !== from
+        ) {
+          throw new ClusterError(
+            'invalid-request',
+            'join request does not match the authenticated peer',
+          )
+        }
+        if (this.cluster.isNodeRevoked(from)) {
+          throw new ClusterError('node-revoked', `node ${from} has been revoked`)
+        }
+        const pending = this.cluster.registerJoinRequest(params as unknown as JoinRequest)
+        return {
+          invitationId: pending.invitationId,
+          joinerNodeId: pending.joinerNodeId,
+        }
+      }),
+    )
+    mesh.register(
+      REMOTE_AGENTS_RPC_METHODS.pairingJoinConfirm,
+      guarded((params, from) => {
+        if (
+          !isRecord(params) ||
+          typeof params.joinerNodeId !== 'string' ||
+          params.joinerNodeId !== from ||
+          typeof params.invitationId !== 'string'
+        ) {
+          throw new ClusterError('invalid-request', 'pairing confirmation is invalid')
+        }
+        if (this.cluster.isNodeRevoked(from)) {
+          throw new ClusterError('node-revoked', `node ${from} has been revoked`)
+        }
+        this.cluster.acceptJoinerConfirmation(
+          params.invitationId,
+          params as unknown as JoinerConfirmation,
+        )
+        return true
+      }),
+    )
+    mesh.register(
+      REMOTE_AGENTS_RPC_METHODS.pairingJoinComplete,
+      guarded((params, from) => {
+        if (!isRecord(params) || typeof params.invitationId !== 'string') {
+          throw new ClusterError('invalid-request', 'pairing invitation id is required')
+        }
+        if (this.cluster.isNodeRevoked(from)) {
+          throw new ClusterError('node-revoked', `node ${from} has been revoked`)
+        }
+        return this.cluster.completedPairingFor(params.invitationId, from)
+      }),
+    )
+  }
+
+  private createLeadRelay(): LeadRemoteSessionRelay {
+    return {
+      open: async () =>
+        await this.requestLeader<RemoteLeadSessionView>(REMOTE_AGENTS_RPC_METHODS.leadOpen, {}),
+      stream: async (cursor) =>
+        await this.requestLeader<RemoteLeadStream>(
+          REMOTE_AGENTS_RPC_METHODS.leadStream,
+          cursor === undefined ? {} : { cursor },
+        ),
+      prompt: async (text, requestId) =>
+        await this.requestLeader<RemoteLeadPromptResult>(REMOTE_AGENTS_RPC_METHODS.leadPrompt, {
+          text,
+          ...(requestId === undefined ? {} : { requestId }),
+        }),
+    }
+  }
+
+  private async requestLeader<T>(method: string, params: unknown): Promise<T> {
+    const status = this.cluster.status()
+    const leaderId = status.leaderId
+    if (leaderId === null) {
+      throw new ClusterError('not-leader', 'this node is not the active leader')
+    }
+    if (leaderId === status.nodeId) {
+      throw new ClusterError('no-active-lease', 'leader lease is not active')
+    }
+    const mesh = this.mesh
+    if (mesh === undefined || !mesh.isListening) {
+      throw new ClusterError('leader-unavailable', 'the peer transport is not available')
+    }
+    try {
+      return await mesh.request<T>(leaderId, method, params, {
+        timeoutMs: this.options.network?.requestTimeoutMs ?? 5000,
+      })
+    } catch (error) {
+      if (error instanceof MeshRpcError) {
+        throw new ClusterError(error.code, error.message, { cause: error })
+      }
+      throw new ClusterError(
+        'leader-unavailable',
+        error instanceof Error ? error.message : 'leader request failed',
+        { cause: error },
+      )
+    }
+  }
+
+  private async requestPairingPeer<T>(peerId: string, method: string, params: unknown): Promise<T> {
+    const mesh = this.mesh
+    if (mesh === undefined || !mesh.isListening) {
+      throw new ClusterError('leader-unavailable', 'the peer transport is not available')
+    }
+    try {
+      return await mesh.request<T>(peerId, method, params, {
+        timeoutMs: this.options.network?.requestTimeoutMs ?? 5000,
+      })
+    } catch (error) {
+      if (error instanceof MeshRpcError) {
+        throw new ClusterError(error.code, error.message, { cause: error })
+      }
+      throw new ClusterError(
+        'pairing-failed',
+        error instanceof Error ? error.message : 'pairing request failed',
+        { cause: error },
+      )
+    }
+  }
+
+  /** Start joining a trusted PC over the configured authenticated peer link. */
+  async joinPairingInvitation(invitation: PairingInvitation, caller: AdminCaller): Promise<void> {
+    const request = this.cluster.beginJoin(caller, invitation)
+    await this.requestPairingPeer(
+      invitation.inviterNodeId,
+      REMOTE_AGENTS_RPC_METHODS.pairingJoinRequest,
+      request,
+    )
+  }
+
+  /** Confirm the matching pairing code locally and deliver the signed confirmation to the inviter. */
+  async confirmPairingJoin(
+    invitationId: string,
+    enteredCode: string,
+    inviterNodeId: string,
+    caller: AdminCaller,
+  ): Promise<void> {
+    const confirmation = this.cluster.confirmJoin(caller, invitationId, enteredCode)
+    await this.requestPairingPeer(
+      inviterNodeId,
+      REMOTE_AGENTS_RPC_METHODS.pairingJoinConfirm,
+      confirmation,
+    )
+  }
+
+  /** Fetch the completed node credential from the inviter and adopt the pairing. */
+  async finishPairingJoin(inviterNodeId: string, invitationId: string): Promise<TrustedNode> {
+    const result = await this.requestPairingPeer<PairingResult>(
+      inviterNodeId,
+      REMOTE_AGENTS_RPC_METHODS.pairingJoinComplete,
+      { invitationId },
+    )
+    return this.cluster.acceptPairingCompletion(invitationId, result.credential)
+  }
+
+  private async requestWorker<T>(
+    nodeId: string,
+    method: string,
+    params: unknown,
+    timeoutMs?: number,
+  ): Promise<T> {
+    const mesh = this.mesh
+    if (mesh === undefined || !mesh.isListening) {
+      throw new ClusterError('worker-unavailable', 'the peer transport is not available')
+    }
+    try {
+      return await mesh.request<T>(nodeId, method, params, {
+        timeoutMs: timeoutMs ?? this.options.network?.requestTimeoutMs ?? 10_000,
+      })
+    } catch (error) {
+      if (error instanceof MeshRpcError) {
+        throw new ClusterError(error.code, error.message, { cause: error })
+      }
+      throw new ClusterError(
+        'worker-unavailable',
+        error instanceof Error ? error.message : 'worker request failed',
+        { cause: error },
+      )
+    }
+  }
+
+  private remoteWorkerProxy(nodeId: string): OrchestrationWorker {
+    return {
+      admit: (request) =>
+        this.requestWorker(nodeId, REMOTE_AGENTS_RPC_METHODS.workerAdmit, request),
+      followUp: (request) =>
+        this.requestWorker(nodeId, REMOTE_AGENTS_RPC_METHODS.workerFollowUp, request),
+      cancel: (request) =>
+        this.requestWorker(nodeId, REMOTE_AGENTS_RPC_METHODS.workerCancel, request),
+      reconcile: (request) =>
+        this.requestWorker(nodeId, REMOTE_AGENTS_RPC_METHODS.workerReconcile, request),
+      status: () =>
+        this.requestWorker<WorkerSupervisorStatus>(
+          nodeId,
+          REMOTE_AGENTS_RPC_METHODS.workerStatus,
+          {},
+        ),
+      pendingEvents: () =>
+        this.requestWorker(nodeId, REMOTE_AGENTS_RPC_METHODS.workerPendingEvents, {}),
+      acknowledgeEvent: (eventId) =>
+        this.requestWorker(nodeId, REMOTE_AGENTS_RPC_METHODS.workerAcknowledgeEvent, { eventId }),
+    }
+  }
+
+  private createWorkerDirectory(): OrchestrationWorkers {
+    return {
+      list: async () => {
+        const infos: WorkerPlacementInfo[] = []
+        const local = this.ensureWorker()
+        if (local !== undefined) infos.push(this.placementInfo(local))
+        const status = this.cluster.status()
+        if (!status.configured || status.nodeId === undefined) return infos
+        const self = status.nodeId
+        const mesh = this.mesh
+        const remoteIds = status.workers.filter(
+          (id) => id !== self && this.cluster.isNodeTrusted(id) && !this.cluster.isNodeRevoked(id),
+        )
+        const remoteInfos = await Promise.all(
+          remoteIds.map(async (id): Promise<WorkerPlacementInfo> => {
+            if (mesh === undefined || !mesh.isListening) {
+              return { nodeId: id, online: false, revoked: false }
+            }
+            try {
+              const info = await this.requestWorker<WorkerPlacementInfo | null>(
+                id,
+                REMOTE_AGENTS_RPC_METHODS.workerPlacement,
+                {},
+                1500,
+              )
+              if (info === null || !isRecord(info) || info.nodeId !== id) {
+                return { nodeId: id, online: false, revoked: false }
+              }
+              return info
+            } catch {
+              return { nodeId: id, online: false, revoked: false }
+            }
+          }),
+        )
+        infos.push(...remoteInfos)
+        return infos
+      },
+      get: (nodeId) => {
+        const local = this.ensureWorker()
+        if (local !== undefined && local.nodeId === nodeId) return this.workerProxy(local)
+        const status = this.cluster.status()
+        if (
+          !status.configured ||
+          status.nodeId === undefined ||
+          nodeId === status.nodeId ||
+          !status.workers.includes(nodeId)
+        ) {
+          return undefined
+        }
+        if (this.mesh === undefined || !this.mesh.isListening) return undefined
+        if (!this.cluster.isNodeTrusted(nodeId) || this.cluster.isNodeRevoked(nodeId)) {
+          return undefined
+        }
+        return this.remoteWorkerProxy(nodeId)
+      },
+    }
+  }
+
   private ensureWorker(): WorkerSupervisor | undefined {
     const status = this.cluster.status()
     if (!status.configured || status.clusterId === undefined || status.nodeId === undefined) {
+      const existing = this.workerSupervisor
+      if (existing !== undefined && this.workerActive) {
+        existing.stop()
+        existing.setOnline(false)
+        this.workerActive = false
+      }
       return undefined
     }
-    const role = status.role ?? this.options.role ?? 'voter'
-    if (role !== 'worker' && role !== 'both') return undefined
+    const role = status.activeRole ?? status.role ?? this.options.role ?? 'voter'
+    const wantsWorker = role === 'worker' || role === 'both'
+    const revoked = this.cluster.isNodeRevoked(status.nodeId)
+    const existing = this.workerSupervisor
+    if (existing !== undefined && existing.status().revoked) {
+      existing.stop()
+      if (this.workerActive || existing.status().online) existing.setOnline(false)
+      this.workerActive = false
+      return undefined
+    }
+    if (!wantsWorker || revoked) {
+      if (existing !== undefined) {
+        if (revoked) existing.revoke()
+        if (this.workerActive) {
+          existing.stop()
+          existing.setOnline(false)
+          this.workerActive = false
+        } else if (revoked) {
+          existing.stop()
+        }
+      }
+      return undefined
+    }
     const key = `${status.clusterId}\u0000${status.nodeId}`
     if (this.workerKey === key && this.workerSupervisor !== undefined) {
+      if (!this.workerActive) {
+        this.workerSupervisor.setOnline(true)
+        this.workerSupervisor.start()
+        this.workerActive = true
+      }
       return this.workerSupervisor
     }
     if (this.workerFailureKey === key) return undefined
     const factory = this.options.workerFactory
     if (factory === undefined) return undefined
     try {
+      if (this.workerSupervisor !== undefined) {
+        this.workerSupervisor.stop()
+        this.workerSupervisor = undefined
+        this.workerActive = false
+      }
       const worker = factory({
         nodeId: status.nodeId,
         clusterId: status.clusterId,
         stateDir: this.options.stateDir,
         role,
+        ownerTrustProvider: this.ownerTrustProvider(),
       })
       if (worker === undefined) {
         this.workerFailureKey = key
@@ -534,8 +1254,10 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
       if (worker.nodeId !== status.nodeId) {
         throw new Error('worker supervisor node id does not match the cluster identity')
       }
+      worker.start()
       this.workerSupervisor = worker
       this.workerKey = key
+      this.workerActive = true
       return worker
     } catch (error) {
       this.workerFailureKey = key

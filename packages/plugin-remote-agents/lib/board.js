@@ -6,6 +6,90 @@ function isNonEmpty(value) {
 function isInteger(value, minimum = 0) {
     return typeof value === 'number' && Number.isSafeInteger(value) && value >= minimum;
 }
+function isPositiveFinite(value) {
+    return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+const DISPATCH_FIELDS = [
+    'workspaceId',
+    'workspacePath',
+    'repo',
+    'agentPreset',
+    'resources',
+    'timeBudgetMs',
+    'costBudget',
+];
+function parseDispatch(value) {
+    if (value === undefined)
+        return { ok: true, dispatch: undefined };
+    if (!isRecord(value))
+        return { ok: false, message: 'dispatch must be an object' };
+    const unknownKey = Object.keys(value).find((key) => !DISPATCH_FIELDS.includes(key));
+    if (unknownKey !== undefined) {
+        return { ok: false, message: `dispatch field ${unknownKey} is not supported` };
+    }
+    const workspaceId = value.workspaceId;
+    if (workspaceId !== undefined && !isNonEmpty(workspaceId)) {
+        return { ok: false, message: 'dispatch workspaceId must be a non-empty string' };
+    }
+    const workspacePath = value.workspacePath;
+    if (workspacePath !== undefined && !isNonEmpty(workspacePath)) {
+        return { ok: false, message: 'dispatch workspacePath must be a non-empty string' };
+    }
+    let repo;
+    if (value.repo !== undefined) {
+        if (!isRecord(value.repo))
+            return { ok: false, message: 'dispatch repo must be an object' };
+        const repoUnknown = Object.keys(value.repo).find((key) => key !== 'commit' && key !== 'branch');
+        if (repoUnknown !== undefined) {
+            return { ok: false, message: `dispatch repo field ${repoUnknown} is not supported` };
+        }
+        const commit = value.repo.commit;
+        if (!isNonEmpty(commit)) {
+            return { ok: false, message: 'dispatch repo commit must be a non-empty string' };
+        }
+        const branch = value.repo.branch;
+        if (branch !== undefined && !isNonEmpty(branch)) {
+            return { ok: false, message: 'dispatch repo branch must be a non-empty string' };
+        }
+        repo = { commit, ...(branch === undefined ? {} : { branch }) };
+    }
+    const agentPreset = value.agentPreset;
+    if (agentPreset !== undefined && !isNonEmpty(agentPreset)) {
+        return { ok: false, message: 'dispatch agentPreset must be a non-empty string' };
+    }
+    let resources;
+    if (value.resources !== undefined) {
+        if (!Array.isArray(value.resources)) {
+            return { ok: false, message: 'dispatch resources must be an array of non-empty strings' };
+        }
+        const list = [];
+        for (const item of value.resources) {
+            if (!isNonEmpty(item)) {
+                return { ok: false, message: 'dispatch resources must be an array of non-empty strings' };
+            }
+            list.push(item);
+        }
+        resources = list;
+    }
+    const timeBudgetMs = value.timeBudgetMs;
+    if (timeBudgetMs !== undefined && !isPositiveFinite(timeBudgetMs)) {
+        return { ok: false, message: 'dispatch timeBudgetMs must be a positive finite number' };
+    }
+    const costBudget = value.costBudget;
+    if (costBudget !== undefined && !isPositiveFinite(costBudget)) {
+        return { ok: false, message: 'dispatch costBudget must be a positive finite number' };
+    }
+    const dispatch = {
+        ...(workspaceId === undefined ? {} : { workspaceId }),
+        ...(workspacePath === undefined ? {} : { workspacePath }),
+        ...(repo === undefined ? {} : { repo }),
+        ...(agentPreset === undefined ? {} : { agentPreset }),
+        ...(resources === undefined ? {} : { resources }),
+        ...(timeBudgetMs === undefined ? {} : { timeBudgetMs }),
+        ...(costBudget === undefined ? {} : { costBudget }),
+    };
+    return { ok: true, dispatch: Object.keys(dispatch).length === 0 ? undefined : dispatch };
+}
 export function emptyBoardState() {
     return { schema: 1, revision: 0, tasks: {}, commandResults: {} };
 }
@@ -92,7 +176,9 @@ function refreshDependents(tasks, at) {
                     ...task,
                     status,
                     updatedAt: at,
-                    ...(status === 'blocked' ? { assignment: undefined } : {}),
+                    ...(status === 'blocked'
+                        ? { assignment: undefined, dispatch: undefined, reservation: undefined }
+                        : {}),
                 },
             };
             changed = true;
@@ -207,6 +293,24 @@ function assignTask(state, command) {
     if (task.attempts.some((attempt) => attempt.attemptId === command.attemptId)) {
         return error(state, command, 'attempt-exists', 'attempt id is already used');
     }
+    const parsed = parseDispatch(command.dispatch);
+    if (!parsed.ok)
+        return error(state, command, 'invalid-command', parsed.message);
+    const dispatch = parsed.dispatch;
+    const requestedResources = dispatch?.resources ?? [];
+    if (requestedResources.length > 0) {
+        for (const id of Object.keys(state.tasks).sort()) {
+            if (id === task.id)
+                continue;
+            const reservation = state.tasks[id]?.reservation;
+            if (reservation === undefined || reservation.workerId !== command.workerId)
+                continue;
+            const conflicting = requestedResources.find((resource) => reservation.resources.includes(resource));
+            if (conflicting !== undefined) {
+                return error(state, command, 'resource-busy', `resource ${conflicting} is already reserved on ${command.workerId} by task ${id}`);
+            }
+        }
+    }
     const at = command.at ?? 0;
     return success(state, command, {
         tasks: {
@@ -215,6 +319,14 @@ function assignTask(state, command) {
                 ...task,
                 status: 'assigned',
                 assignment: { workerId: command.workerId, attemptId: command.attemptId, assignedAt: at },
+                dispatch,
+                reservation: {
+                    taskId: task.id,
+                    workerId: command.workerId,
+                    attemptId: command.attemptId,
+                    resources: [...requestedResources],
+                    reservedAt: at,
+                },
                 updatedAt: at,
             },
         },
@@ -229,6 +341,9 @@ function startTask(state, command) {
     }
     if (task.assignment?.attemptId !== command.attemptId ||
         task.assignment.workerId !== command.workerId ||
+        (task.reservation !== undefined &&
+            (task.reservation.attemptId !== command.attemptId ||
+                task.reservation.workerId !== command.workerId)) ||
         !isInteger(command.term, 1) ||
         !isInteger(command.epoch, 1)) {
         return error(state, command, 'stale-attempt', 'start does not match the assigned attempt');
@@ -348,8 +463,10 @@ function finishTask(state, command, outcome) {
         [task.id]: {
             ...task,
             status: outcome,
-            attention: outcome === 'stopped' ? undefined : task.attention,
+            attention: undefined,
             assignment: undefined,
+            dispatch: undefined,
+            reservation: undefined,
             ...(result === undefined ? {} : { result }),
             updatedAt: at,
         },
@@ -369,6 +486,8 @@ function markUnknown(state, command) {
         return error(state, command, 'stale-attempt', 'unknown outcome names another attempt');
     }
     const at = command.at ?? 0;
+    // Unknown keeps the assignment, dispatch and reservation: the worker may
+    // still hold the attempt and its resources until reconciliation settles it.
     return success(state, command, {
         tasks: {
             ...state.tasks,
@@ -397,7 +516,10 @@ function reconcileTask(state, command) {
             [task.id]: {
                 ...task,
                 status: 'done',
+                attention: undefined,
                 assignment: undefined,
+                dispatch: undefined,
+                reservation: undefined,
                 result: {
                     attemptId: attempt.attemptId,
                     term: attempt.term,
@@ -418,7 +540,10 @@ function reconcileTask(state, command) {
                 [task.id]: {
                     ...task,
                     status: 'stopped',
+                    attention: undefined,
                     assignment: undefined,
+                    dispatch: undefined,
+                    reservation: undefined,
                     result: {
                         attemptId: attempt.attemptId,
                         term: attempt.term,

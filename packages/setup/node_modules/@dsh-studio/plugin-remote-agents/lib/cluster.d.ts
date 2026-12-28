@@ -1,4 +1,4 @@
-import { type AppendEntriesRequest, type AppendEntriesResponse, type DiscoveredCandidate, type DiscoveredMember, type JoinerConfirmation, type JoinRequest, type LogEntry, type MembershipAuthorizationPolicy, type MembershipChange, type MembershipChangeKind, type MembershipRole, type NodeCredential, type NodeRole, type OwnerAuthorityConfig, type OwnerDeviceRecord, type OwnerDeviceRegistration, type OwnerProof, type OwnerProofBinding, type OwnerProofVerifier, type OwnerTrustCommand, type OwnerTrustState, type PairingInvitation, type PairingResult, type PendingPairing, type ProposalResult, type RaftClock, type RaftPeerEndpoint, type RaftStatus, type RaftStorage, type RaftTransport, type RequestVoteRequest, type RequestVoteResponse, type RevokedNode, type TrustedNode } from '@dsh-studio/mesh-core';
+import { type AppendEntriesRequest, type AppendEntriesResponse, type DiscoveredCandidate, type DiscoveredMember, type JoinerConfirmation, type JoinRequest, type LogEntry, type MembershipAuthorizationPolicy, type MembershipChange, type MembershipChangeKind, type MembershipRole, type NodeCredential, type NodeRole, type OwnerAuthorityConfig, type OwnerDeviceRecord, type OwnerDeviceRegistration, type OwnerProof, type OwnerProofBinding, type OwnerProofVerifier, type OwnerTrustCommand, type OwnerTrustState, type PairingInvitation, type PairingResult, type PendingPairing, type ProposalResult, type RaftClock, type RaftPeerEndpoint, type RaftStatus, type RaftStorage, type RaftTransport, type RequestVoteRequest, type RequestVoteResponse, type RevokedNode, type TrustConfirmation, type TrustedNode } from '@dsh-studio/mesh-core';
 export type ActivationState = 'disabled' | 'enabled-unconfigured' | 'configured';
 export type AdminCaller = {
     readonly kind: 'local-owner-ui';
@@ -33,6 +33,8 @@ export interface OwnerRegistrationVerifier {
 export interface ClusterRuntimeContext {
     readonly nodeId: string;
     readonly fingerprint: string;
+    readonly publicKey: string;
+    readonly label: string;
     readonly clusterId: string;
     readonly role: NodeRole;
     /** Discovery packets only populate this candidate list; they never enroll. */
@@ -219,6 +221,7 @@ export declare class RemoteAgentsCluster {
     private readonly invitations;
     private readonly usedInvitations;
     private readonly pendingJoins;
+    private readonly completedPairings;
     private readonly candidates;
     /**
      * The one Raft node serving this cluster, including extended reducers when
@@ -234,6 +237,25 @@ export declare class RemoteAgentsCluster {
     private get raftStatePath();
     /** Public lifecycle and leader status; owner/trust administration is admin-only. */
     status(): ClusterLifecycleStatus;
+    /** True when the node is paired locally or present in replicated membership and not revoked. */
+    isNodeTrusted(nodeId: string): boolean;
+    /** True when replicated revocation or this node's trust roster marks the node revoked. */
+    isNodeRevoked(nodeId: string): boolean;
+    /**
+     * Gate an authenticated peer RPC on the replicated/local roster. Transport
+     * authentication identifies the peer; this check rejects unpaired and
+     * revoked peers before any handler runs.
+     */
+    assertPeerAuthorized(nodeId: string): void;
+    /**
+     * Replicated owner trust plus a quorum-confirmation timestamp for relayed
+     * worker decisions. The confirmation is null while unconfigured, behind the
+     * committed log, partitioned or stale, so callers fail closed.
+     */
+    ownerTrustView(maxStalenessMs?: number): {
+        readonly state: OwnerTrustState;
+        readonly confirmation: TrustConfirmation | null;
+    };
     private assertAdminCaller;
     private assertMutationCaller;
     private assertConfigured;
@@ -283,6 +305,8 @@ export declare class RemoteAgentsCluster {
     confirmPairingOnTrusted(caller: AdminCaller, invitationId: string, enteredCode: string): PendingPairing;
     acceptJoinerConfirmation(invitationId: string, confirmation: JoinerConfirmation): void;
     completePairingInvitation(caller: AdminCaller, invitationId: string): PairingResult;
+    /** Return a completed pairing result to its joining node only. */
+    completedPairingFor(invitationId: string, joinerNodeId: string): PairingResult;
     beginJoin(caller: AdminCaller, invitation: PairingInvitation): JoinRequest;
     confirmJoin(caller: AdminCaller, invitationId: string, enteredCode: string): JoinerConfirmation;
     acceptPairingCompletion(invitationId: string, credential: NodeCredential): TrustedNode;

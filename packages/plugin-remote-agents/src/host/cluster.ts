@@ -84,6 +84,7 @@ import {
   type RequestVoteRequest,
   type RequestVoteResponse,
   type RevokedNode,
+  type TrustConfirmation,
   type TrustedNode,
   TrustRegistry,
   verifyNodeCredential,
@@ -175,6 +176,8 @@ export interface OwnerRegistrationVerifier {
 export interface ClusterRuntimeContext {
   readonly nodeId: string
   readonly fingerprint: string
+  readonly publicKey: string
+  readonly label: string
   readonly clusterId: string
   readonly role: NodeRole
   /** Discovery packets only populate this candidate list; they never enroll. */
@@ -756,6 +759,7 @@ export class RemoteAgentsCluster {
   private readonly invitations = new Map<string, InvitationRecord>()
   private readonly usedInvitations = new Set<string>()
   private readonly pendingJoins = new Map<string, PendingJoinRecord>()
+  private readonly completedPairings = new Map<string, PairingResult>()
   private readonly candidates = new Map<string, DiscoveredCandidate>()
 
   /**
@@ -894,6 +898,66 @@ export class RemoteAgentsCluster {
       commitIndex: raftStatus?.commitIndex ?? 0,
       ownerConfigured: ownerTrust?.configured ?? false,
       ownerRevision: ownerTrust?.revision ?? 0,
+    }
+  }
+
+  /** True when the node is paired locally or present in replicated membership and not revoked. */
+  isNodeTrusted(nodeId: string): boolean {
+    if (typeof nodeId !== 'string' || !ID_PATTERN.test(nodeId)) return false
+    this.syncLocalTrustFromReplicated()
+    if (this.identity?.nodeId === nodeId) return !this.isNodeRevoked(nodeId)
+    if (this.isNodeRevoked(nodeId)) return false
+    if (this.localTrust?.trusted.some((item) => item.nodeId === nodeId) === true) return true
+    const status = this.raft?.status()
+    return (
+      status !== undefined && (status.voters.includes(nodeId) || status.workers.includes(nodeId))
+    )
+  }
+
+  /** True when replicated revocation or this node's trust roster marks the node revoked. */
+  isNodeRevoked(nodeId: string): boolean {
+    if (typeof nodeId !== 'string' || !ID_PATTERN.test(nodeId)) return false
+    this.syncLocalTrustFromReplicated()
+    if (this.localTrust?.revoked.some((item) => item.nodeId === nodeId) === true) return true
+    return this.raft?.state.revokedNodes.some((item) => item.nodeId === nodeId) === true
+  }
+
+  /**
+   * Gate an authenticated peer RPC on the replicated/local roster. Transport
+   * authentication identifies the peer; this check rejects unpaired and
+   * revoked peers before any handler runs.
+   */
+  assertPeerAuthorized(nodeId: string): void {
+    if (this.phase !== 'configured' || this.raft === undefined) {
+      throw new ClusterError('not-configured', 'cluster service is not configured')
+    }
+    if (this.isNodeRevoked(nodeId)) {
+      throw new ClusterError('node-revoked', `node ${nodeId} has been revoked`)
+    }
+    if (!this.isNodeTrusted(nodeId)) {
+      throw new ClusterError('unknown-node', `node ${nodeId} is not trusted`)
+    }
+  }
+
+  /**
+   * Replicated owner trust plus a quorum-confirmation timestamp for relayed
+   * worker decisions. The confirmation is null while unconfigured, behind the
+   * committed log, partitioned or stale, so callers fail closed.
+   */
+  ownerTrustView(maxStalenessMs = 30_000): {
+    readonly state: OwnerTrustState
+    readonly confirmation: TrustConfirmation | null
+  } {
+    const raft = this.raft
+    if (raft === undefined) {
+      const clusterId = this.clusterConfig?.clusterId ?? this.options.clusterId ?? 'unconfigured'
+      return { state: emptyOwnerTrustState(clusterId), confirmation: null }
+    }
+    const state = raft.state.ownerTrust
+    const confirmedAt = raft.quorumConfirmedAt(maxStalenessMs)
+    return {
+      state,
+      confirmation: confirmedAt === null ? null : { revision: state.revision, confirmedAt },
     }
   }
 
@@ -1355,6 +1419,7 @@ export class RemoteAgentsCluster {
     this.invitations.clear()
     this.pendingJoins.clear()
     this.usedInvitations.clear()
+    this.completedPairings.clear()
     this.candidates.clear()
   }
 
@@ -1368,6 +1433,7 @@ export class RemoteAgentsCluster {
     }
     this.invitations.clear()
     this.pendingJoins.clear()
+    this.completedPairings.clear()
     this.candidates.clear()
     this.phase = 'enabled-unconfigured'
   }
@@ -1395,6 +1461,7 @@ export class RemoteAgentsCluster {
     this.invitations.clear()
     this.pendingJoins.clear()
     this.usedInvitations.clear()
+    this.completedPairings.clear()
     this.candidates.clear()
     this.phase = 'enabled-unconfigured'
   }
@@ -1646,6 +1713,8 @@ export class RemoteAgentsCluster {
     const context: ClusterRuntimeContext = {
       nodeId: identity.nodeId,
       fingerprint: deriveNodeFingerprint(identity.publicKey),
+      publicKey: identity.publicKey,
+      label: configFile.label ?? identity.nodeId,
       clusterId: configFile.clusterId,
       role: configFile.role,
       onCandidate: (candidate) => this.recordCandidate(candidate),
@@ -1921,6 +1990,26 @@ export class RemoteAgentsCluster {
       revoked: trusted.revoked.filter((item) => item.nodeId !== result.trustedNode.nodeId),
       trustedAfterRevocations: trustedAfter,
     })
+    if (this.completedPairings.size >= 64) {
+      const oldest = this.completedPairings.keys().next().value
+      if (oldest !== undefined) this.completedPairings.delete(oldest)
+    }
+    this.completedPairings.set(invitationId, result)
+    return result
+  }
+
+  /** Return a completed pairing result to its joining node only. */
+  completedPairingFor(invitationId: string, joinerNodeId: string): PairingResult {
+    if (typeof invitationId !== 'string' || invitationId.trim() === '') {
+      throw new ClusterError('invalid-request', 'pairing invitation id is required')
+    }
+    const result = this.completedPairings.get(invitationId)
+    if (result === undefined) {
+      throw new ClusterError('unknown-pairing', 'pairing completion is not available')
+    }
+    if (result.trustedNode.nodeId !== joinerNodeId) {
+      throw new ClusterError('admin-forbidden', 'pairing completion belongs to another node')
+    }
     return result
   }
 

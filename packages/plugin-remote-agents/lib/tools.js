@@ -355,6 +355,25 @@ function taskStatusView(state, task) {
         unsatisfiedPrerequisites: [...unsatisfied],
         blockedReasons,
         ...(task.assignment === undefined ? {} : { assignment: { ...task.assignment } }),
+        ...(task.dispatch === undefined
+            ? {}
+            : {
+                dispatch: {
+                    ...task.dispatch,
+                    ...(task.dispatch.repo === undefined ? {} : { repo: { ...task.dispatch.repo } }),
+                    ...(task.dispatch.resources === undefined
+                        ? {}
+                        : { resources: [...task.dispatch.resources] }),
+                },
+            }),
+        ...(task.reservation === undefined
+            ? {}
+            : {
+                reservation: {
+                    ...task.reservation,
+                    resources: [...task.reservation.resources],
+                },
+            }),
         attempts: task.attempts.map((attempt) => ({ ...attempt })),
         ...(task.attention === undefined ? {} : { attention: { ...task.attention } }),
         ...(task.result === undefined ? {} : { result: task.result }),
@@ -749,6 +768,7 @@ export class OrchestrationTools {
             taskId: input.taskId,
             workerId: selected.nodeId,
             attemptId,
+            ...(Object.keys(dispatch).length === 0 ? {} : { dispatch }),
             at: this.now(),
         };
         const dryRun = applyBoardReducer(initial, assignCommand);
@@ -836,6 +856,26 @@ export class OrchestrationTools {
         if (task === undefined) {
             throw new OrchestrationToolError('unknown-task', `task ${input.taskId} does not exist`);
         }
+        if (input.commandId !== undefined) {
+            const prior = state.commandResults[input.commandId];
+            if (prior !== undefined) {
+                if (!prior.ok)
+                    throw boardError(prior);
+                const assignment = task.assignment;
+                return {
+                    ok: true,
+                    duplicate: true,
+                    started: true,
+                    taskId: input.taskId,
+                    ...(assignment === undefined
+                        ? {}
+                        : { workerId: assignment.workerId, attemptId: assignment.attemptId }),
+                    task: taskStatusView(state, task),
+                    command: prior,
+                    revision: state.revision,
+                };
+            }
+        }
         if (task.status === 'assigned') {
             const assignment = task.assignment;
             if (assignment === undefined || task.attempts.length > 0) {
@@ -845,30 +885,25 @@ export class OrchestrationTools {
                 throw new OrchestrationToolError('stale-attempt', 'prompt start names another attempt than the board assignment');
             }
             const commandId = input.commandId ?? `cmd-${this.newId()}`;
-            const prior = state.commandResults[commandId];
-            if (prior !== undefined) {
-                if (!prior.ok)
-                    throw boardError(prior);
-                return {
-                    ok: true,
-                    duplicate: true,
-                    started: true,
-                    taskId: input.taskId,
-                    workerId: assignment.workerId,
-                    attemptId: assignment.attemptId,
-                    task: taskStatusView(state, task),
-                    command: prior,
-                    revision: state.revision,
+            const saved = task.dispatch ?? {};
+            // Board dispatch is authoritative; prompt fields only fill fields it lacks.
+            const workspace = saved.workspaceId !== undefined || saved.workspacePath !== undefined
+                ? {
+                    ...(saved.workspaceId === undefined ? {} : { workspaceId: saved.workspaceId }),
+                    ...(saved.workspacePath === undefined ? {} : { workspacePath: saved.workspacePath }),
+                }
+                : {
+                    ...(input.workspaceId === undefined ? {} : { workspaceId: input.workspaceId }),
+                    ...(input.workspacePath === undefined ? {} : { workspacePath: input.workspacePath }),
                 };
-            }
             const dispatch = {
-                ...(input.workspaceId === undefined ? {} : { workspaceId: input.workspaceId }),
-                ...(input.workspacePath === undefined ? {} : { workspacePath: input.workspacePath }),
                 ...(input.repo === undefined ? {} : { repo: input.repo }),
                 ...(input.agentPreset === undefined ? {} : { agentPreset: input.agentPreset }),
                 ...(input.resources === undefined ? {} : { resources: input.resources }),
                 ...(input.timeBudgetMs === undefined ? {} : { timeBudgetMs: input.timeBudgetMs }),
                 ...(input.costBudget === undefined ? {} : { costBudget: input.costBudget }),
+                ...saved,
+                ...workspace,
             };
             const request = this.buildTaskRequest(caller, input.taskId, assignment.attemptId, input.prompt, dispatch);
             const worker = this.deps.workers.get(assignment.workerId);
@@ -1421,6 +1456,8 @@ export class OrchestrationTools {
                         workerId: view.assignment.workerId,
                         attemptId: view.assignment.attemptId,
                     }),
+                ...(view.dispatch === undefined ? {} : { dispatch: view.dispatch }),
+                ...(view.reservation === undefined ? {} : { reservation: view.reservation }),
                 ...(view.attention === undefined ? {} : { attention: view.attention }),
                 ...(view.result === undefined ? {} : { result: view.result }),
                 updatedAt: view.updatedAt,
@@ -1459,6 +1496,8 @@ export class OrchestrationTools {
                 unsatisfiedPrerequisites: view.unsatisfiedPrerequisites,
                 blockedReasons: view.blockedReasons,
                 assignable: view.status === 'accepted' && view.unsatisfiedPrerequisites.length === 0,
+                ...(view.dispatch === undefined ? {} : { dispatch: view.dispatch }),
+                ...(view.reservation === undefined ? {} : { reservation: view.reservation }),
             };
         }
         const evaluation = await this.evaluateWorkers(constraints);

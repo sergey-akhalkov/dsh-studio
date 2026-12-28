@@ -172,6 +172,9 @@ export class WorkerSupervisor {
     state;
     online = true;
     lockTail = Promise.resolve();
+    budgetSweepIntervalMs;
+    budgetTimer;
+    budgetSweepInFlight = false;
     constructor(options) {
         if (typeof options.nodeId !== 'string' || options.nodeId.trim() === '') {
             throw new Error('WorkerSupervisor nodeId is required');
@@ -196,10 +199,15 @@ export class WorkerSupervisor {
             (!isFiniteNumber(options.maxCostBudget) || options.maxCostBudget <= 0)) {
             throw new Error('WorkerSupervisor maxCostBudget must be positive');
         }
+        if (options.budgetSweepIntervalMs !== undefined &&
+            (!isFiniteNumber(options.budgetSweepIntervalMs) || options.budgetSweepIntervalMs <= 0)) {
+            throw new Error('WorkerSupervisor budgetSweepIntervalMs must be positive');
+        }
         this.options = options;
         this.nodeId = options.nodeId;
         this.events = options.events;
         this.interactions = options.interactions;
+        this.budgetSweepIntervalMs = options.budgetSweepIntervalMs ?? 1000;
         this.state = loadState(options.statePath);
     }
     clock() {
@@ -1238,16 +1246,68 @@ export class WorkerSupervisor {
             throw new InteractionError('worker-offline', 'worker is offline; relayed decision refused');
         }
         const now = input.now ?? this.clock();
+        const trust = await this.resolveOwnerTrust(input);
         const record = await this.interactions.decideRemote({
             interactionId: input.interactionId,
             value: input.value,
             ...(input.proof === undefined ? {} : { proof: input.proof }),
-            trustState: input.trustState,
-            trustConfirmation: input.trustConfirmation ?? null,
+            trustState: trust.trustState,
+            trustConfirmation: trust.trustConfirmation ?? null,
             now,
         });
         this.afterDecision(record, now);
         return record;
+    }
+    async resolveOwnerTrust(input) {
+        const provider = this.options.ownerTrustProvider;
+        if (provider !== undefined) {
+            let snapshot;
+            try {
+                snapshot = await provider();
+            }
+            catch {
+                this.options.logger?.warn('worker owner trust provider failed');
+                throw new InteractionError('trust-unconfirmed', 'owner trust could not be resolved current');
+            }
+            if (snapshot === null || snapshot === undefined || !isRecord(snapshot.trustState)) {
+                throw new InteractionError('trust-unconfirmed', 'owner trust was not confirmed current');
+            }
+            return snapshot;
+        }
+        if (input.trustState === undefined) {
+            throw new InteractionError('trust-unconfigured', 'worker has no owner trust provider and caller supplied no trust state');
+        }
+        return {
+            trustState: input.trustState,
+            ...(input.trustConfirmation === undefined
+                ? {}
+                : { trustConfirmation: input.trustConfirmation }),
+        };
+    }
+    /** Start periodic worker-side budget enforcement; idempotent and does not pin the process. */
+    start() {
+        if (this.budgetTimer !== undefined)
+            return;
+        this.budgetTimer = setInterval(() => {
+            if (this.budgetSweepInFlight)
+                return;
+            this.budgetSweepInFlight = true;
+            void this.sweep()
+                .catch((error) => {
+                this.options.logger?.warn(`worker budget sweep failed: ${messageOf(error)}`);
+            })
+                .finally(() => {
+                this.budgetSweepInFlight = false;
+            });
+        }, this.budgetSweepIntervalMs);
+        this.budgetTimer.unref();
+    }
+    /** Stop periodic worker-side budget enforcement; idempotent. */
+    stop() {
+        if (this.budgetTimer === undefined)
+            return;
+        clearInterval(this.budgetTimer);
+        this.budgetTimer = undefined;
     }
     /**
      * Enforce worker-side time and cost budgets without contacting the lead. Terminal

@@ -374,6 +374,7 @@ export class RemoteAgentsCluster {
     invitations = new Map();
     usedInvitations = new Set();
     pendingJoins = new Map();
+    completedPairings = new Map();
     candidates = new Map();
     /**
      * The one Raft node serving this cluster, including extended reducers when
@@ -500,6 +501,63 @@ export class RemoteAgentsCluster {
             commitIndex: raftStatus?.commitIndex ?? 0,
             ownerConfigured: ownerTrust?.configured ?? false,
             ownerRevision: ownerTrust?.revision ?? 0,
+        };
+    }
+    /** True when the node is paired locally or present in replicated membership and not revoked. */
+    isNodeTrusted(nodeId) {
+        if (typeof nodeId !== 'string' || !ID_PATTERN.test(nodeId))
+            return false;
+        this.syncLocalTrustFromReplicated();
+        if (this.identity?.nodeId === nodeId)
+            return !this.isNodeRevoked(nodeId);
+        if (this.isNodeRevoked(nodeId))
+            return false;
+        if (this.localTrust?.trusted.some((item) => item.nodeId === nodeId) === true)
+            return true;
+        const status = this.raft?.status();
+        return (status !== undefined && (status.voters.includes(nodeId) || status.workers.includes(nodeId)));
+    }
+    /** True when replicated revocation or this node's trust roster marks the node revoked. */
+    isNodeRevoked(nodeId) {
+        if (typeof nodeId !== 'string' || !ID_PATTERN.test(nodeId))
+            return false;
+        this.syncLocalTrustFromReplicated();
+        if (this.localTrust?.revoked.some((item) => item.nodeId === nodeId) === true)
+            return true;
+        return this.raft?.state.revokedNodes.some((item) => item.nodeId === nodeId) === true;
+    }
+    /**
+     * Gate an authenticated peer RPC on the replicated/local roster. Transport
+     * authentication identifies the peer; this check rejects unpaired and
+     * revoked peers before any handler runs.
+     */
+    assertPeerAuthorized(nodeId) {
+        if (this.phase !== 'configured' || this.raft === undefined) {
+            throw new ClusterError('not-configured', 'cluster service is not configured');
+        }
+        if (this.isNodeRevoked(nodeId)) {
+            throw new ClusterError('node-revoked', `node ${nodeId} has been revoked`);
+        }
+        if (!this.isNodeTrusted(nodeId)) {
+            throw new ClusterError('unknown-node', `node ${nodeId} is not trusted`);
+        }
+    }
+    /**
+     * Replicated owner trust plus a quorum-confirmation timestamp for relayed
+     * worker decisions. The confirmation is null while unconfigured, behind the
+     * committed log, partitioned or stale, so callers fail closed.
+     */
+    ownerTrustView(maxStalenessMs = 30_000) {
+        const raft = this.raft;
+        if (raft === undefined) {
+            const clusterId = this.clusterConfig?.clusterId ?? this.options.clusterId ?? 'unconfigured';
+            return { state: emptyOwnerTrustState(clusterId), confirmation: null };
+        }
+        const state = raft.state.ownerTrust;
+        const confirmedAt = raft.quorumConfirmedAt(maxStalenessMs);
+        return {
+            state,
+            confirmation: confirmedAt === null ? null : { revision: state.revision, confirmedAt },
         };
     }
     assertAdminCaller(caller, options = {}) {
@@ -927,6 +985,7 @@ export class RemoteAgentsCluster {
         this.invitations.clear();
         this.pendingJoins.clear();
         this.usedInvitations.clear();
+        this.completedPairings.clear();
         this.candidates.clear();
     }
     /** Disable cluster setup: stop the service and return to the unconfigured admin state. */
@@ -940,6 +999,7 @@ export class RemoteAgentsCluster {
         }
         this.invitations.clear();
         this.pendingJoins.clear();
+        this.completedPairings.clear();
         this.candidates.clear();
         this.phase = 'enabled-unconfigured';
     }
@@ -967,6 +1027,7 @@ export class RemoteAgentsCluster {
         this.invitations.clear();
         this.pendingJoins.clear();
         this.usedInvitations.clear();
+        this.completedPairings.clear();
         this.candidates.clear();
         this.phase = 'enabled-unconfigured';
     }
@@ -1191,6 +1252,8 @@ export class RemoteAgentsCluster {
         const context = {
             nodeId: identity.nodeId,
             fingerprint: deriveNodeFingerprint(identity.publicKey),
+            publicKey: identity.publicKey,
+            label: configFile.label ?? identity.nodeId,
             clusterId: configFile.clusterId,
             role: configFile.role,
             onCandidate: (candidate) => this.recordCandidate(candidate),
@@ -1434,6 +1497,26 @@ export class RemoteAgentsCluster {
             revoked: trusted.revoked.filter((item) => item.nodeId !== result.trustedNode.nodeId),
             trustedAfterRevocations: trustedAfter,
         });
+        if (this.completedPairings.size >= 64) {
+            const oldest = this.completedPairings.keys().next().value;
+            if (oldest !== undefined)
+                this.completedPairings.delete(oldest);
+        }
+        this.completedPairings.set(invitationId, result);
+        return result;
+    }
+    /** Return a completed pairing result to its joining node only. */
+    completedPairingFor(invitationId, joinerNodeId) {
+        if (typeof invitationId !== 'string' || invitationId.trim() === '') {
+            throw new ClusterError('invalid-request', 'pairing invitation id is required');
+        }
+        const result = this.completedPairings.get(invitationId);
+        if (result === undefined) {
+            throw new ClusterError('unknown-pairing', 'pairing completion is not available');
+        }
+        if (result.trustedNode.nodeId !== joinerNodeId) {
+            throw new ClusterError('admin-forbidden', 'pairing completion belongs to another node');
+        }
         return result;
     }
     beginJoin(caller, invitation) {

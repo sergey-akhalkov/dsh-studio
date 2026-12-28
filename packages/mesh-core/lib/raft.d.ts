@@ -56,6 +56,12 @@ export interface AppendEntriesRequest {
     readonly entries: readonly LogEntry[];
     readonly leaderCommit: number;
     readonly snapshot?: RaftSnapshot;
+    /**
+     * True only while the sending leader holds an active quorum lease. Followers
+     * use this with leader contact to confirm replicated owner-trust currency;
+     * it is advisory and never replaces Raft's own term/log checks.
+     */
+    readonly leaderActive?: boolean;
 }
 export interface AppendEntriesResponse {
     readonly term: number;
@@ -233,6 +239,7 @@ export declare class RaftNode<TState> {
     private activeSince;
     private readonly peerState;
     private readonly contacts;
+    private lastActiveLeaderContact;
     private readonly pending;
     private readonly rpcCancels;
     constructor(options: RaftOptions<TState>);
@@ -266,6 +273,12 @@ export declare class RaftNode<TState> {
      */
     propose(command: unknown): Promise<ProposalResult>;
     isActiveLeader(): boolean;
+    /**
+     * Wall-clock time at which this node last confirmed that the replicated
+     * owner-trust state is current under an active quorum lease, or null when
+     * confirmation is missing, stale or not yet applied locally.
+     */
+    quorumConfirmedAt(maxStalenessMs: number): number | null;
     /** Current fencing lease, or null when this node is not the active leader. */
     activeLease(): LeaderLease | null;
     /**
