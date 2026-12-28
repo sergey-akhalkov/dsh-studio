@@ -33,6 +33,8 @@ describe('weekly-git-cleanup published package', () => {
       expect(existsSync(join(vendored, 'lib', file))).toBe(true)
     }
     expect(existsSync(join(vendored, 'assets', 'weekly-cleanup.md'))).toBe(true)
+    expect(existsSync(join(packageDir, 'lib', 'client.js'))).toBe(true)
+    expect(existsSync(join(vendored, 'lib', 'client.js'))).toBe(true)
   })
 
   it('imports the vendored setup copy without missing modules', async () => {
