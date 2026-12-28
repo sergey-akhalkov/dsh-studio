@@ -16,9 +16,11 @@
   `packages/plugin-openspec/test/skill-provider.test.ts` with assertions for
   `openspec/changes/<name>/design/approved/`, `index.html`, required local assets and state captures,
   `design.md` link/approved states/flows/artifact revision/user approval, scratch or ignored paths,
-  spec-review verification, renewed approval/spec review on reference changes,
+  spec-review verification, renewed approval/spec review for any change to the reference,
+  approved states/flows or approved UX (no material qualifier),
   `reviews/ui/` final evidence with commit/viewport/theme/scenario, integration comparison and
-  approved-deviation exception, evidence currentness and unchanged-input preservation;
+  approved-deviation exception, evidence currentness (contradictory added or changed evidence
+  reopens; consistent supplementary evidence leaving reviewed inputs unchanged preserves);
   extend `packages/plugin-openspec/test/explore-guidance.test.ts` for the approved-prototype handoff
   and Explore writing no OpenSpec artifact; extend
   `packages/plugin-openspec/test/rulebook.test.ts` for the new Explore/Propose/Apply obligations.

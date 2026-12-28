@@ -17,13 +17,15 @@ delivered UI with the prototype the user actually approved.
   do not satisfy the requirement.
 - Spec review verifies that the tracked reference exists, is self-contained and matches the
   recorded user approval. A prototype-direction choice does not approve the complete plan or later
-  material elaboration; changes to the reference or approved UX require renewed user approval and a
-  new spec review.
+  material elaboration; any change to the reference, approved states/flows or approved UX requires
+  renewed user approval and a new spec review.
 - Conformance maps every approved prototype state and flow to implementation and final
   rendered/interaction evidence captured from the reviewed tree under `reviews/ui/`. The independent
   integration reviewer compares that evidence with the approved reference, records the comparison
   and blocks PASS on missing evidence, unavailable visual inspection or unexplained visual or
   interaction differences unless the user explicitly approved the deviation in `design.md`.
+  Contradictory added or changed comparison evidence reopens the affected review; only consistent
+  supplementary evidence that leaves reviewed inputs unchanged preserves PASS.
 - Explore keeps scratch prototypes under `.tmp/answers/` and writes no OpenSpec artifact; after
   user approval it reports the selected prototype path, approved states/flows and decision for
   Propose/Update to copy into the change.

@@ -28,9 +28,9 @@ SHALL NOT satisfy the requirement.
 
 ### Requirement: Approved reference validity
 
-Direction selection SHALL NOT approve the complete plan or later material elaboration. Material
-changes to the tracked reference, approved states/flows or approved UX SHALL require renewed user
-approval and a new spec review; the prior spec PASS is stale.
+Direction selection SHALL NOT approve the complete plan or later material elaboration. Changes to
+the tracked reference, approved states/flows or approved UX SHALL require renewed user approval and
+a new spec review; the prior spec PASS is stale.
 
 #### Scenario: Reference or approved UX changes
 
@@ -69,11 +69,11 @@ the current spec review covers it.
 ### Requirement: Durable review records and currentness
 
 Spec, lane and integration reviews SHALL commit Markdown records under
-`openspec/changes/<name>/reviews/` (`spec-review.md`, `lane-<N>.md`, `integration-review.md`) naming
-reviewer, session, reviewed commit, verdict, findings and closure. Missing, non-PASS or stale
-records stop the next gate. Checkbox, review-record and delivery-evidence changes do not stale a
-record; reviewed code, requirements, design, tasks, test or visual evidence changes do. Workflows
-records MUST NOT be used.
+`openspec/changes/<name>/reviews/` (`spec-review.md`, `lane-<N>.md`, `integration-review.md`).
+Missing, non-PASS or stale records stop the next gate. Checkbox, review-record and GIF-delivery
+changes do not stale a record; reviewed code, requirements, design, tasks, tests or visual evidence
+changes do; consistent supplementary evidence leaving inputs unchanged does not. Workflows records
+MUST NOT be used.
 
 #### Scenario: Record contents
 
@@ -93,13 +93,13 @@ records MUST NOT be used.
 
 #### Scenario: Progress and evidence stay current
 
-- **WHEN** only task checkboxes, a review record or delivery evidence changed after the reviewed
+- **WHEN** only task checkboxes, a review record or GIF-delivery evidence changed after the reviewed
   commit
 - **THEN** the record stays current for its gate
 
 #### Scenario: Comparison evidence changes
 
-- **WHEN** reviewed visual comparison evidence is replaced by contradictory evidence after the
-  reviewed commit
+- **WHEN** reviewed visual comparison evidence changes, or newly added evidence contradicts the
+  reviewed result
 - **THEN** the affected review is stale and reopens
-- **AND** adding comparison evidence without changing reviewed inputs preserves the PASS
+- **AND** consistent supplementary evidence that leaves reviewed inputs unchanged preserves PASS

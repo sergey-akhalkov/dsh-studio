@@ -48,9 +48,10 @@ relies on scratch, `.tmp/` or ignored `.dsh/design/` paths.
 
 Copying happens before spec review, so the reviewer can verify that the tracked reference exists,
 is self-contained and matches the recorded approval. Choosing a prototype direction is not complete
-plan approval; later material elaboration needs user approval. Changes to the tracked reference or
-approved UX require renewed user approval, invalidate the spec-review PASS and force a new review.
-The original approved reference remains intact when a later deviation is recorded.
+plan approval; later material elaboration needs user approval. Changes to the tracked reference,
+approved states/flows or approved UX require renewed user approval, invalidate the spec-review PASS
+and force a new review. The original approved reference remains intact when a later deviation is
+recorded.
 
 ### D2. Final evidence and comparison without moving GIF
 
@@ -63,9 +64,9 @@ visual/interaction differences block PASS unless the user explicitly approved th
 `design.md` and the current spec review covers it.
 
 Comparison evidence is reviewed input, unlike checkbox, review-record or GIF-delivery updates:
-adding evidence without changing reviewed inputs preserves PASS, while changing it with
-contradictory evidence reopens the affected review. The existing GIF task stays after integration
-review and remains the PR demonstration.
+changing it or adding contradictory evidence reopens the affected review; only consistent
+supplementary evidence that leaves reviewed inputs unchanged preserves PASS. The existing GIF task
+stays after integration review and remains the PR demonstration.
 
 ### D3. Guidance, rulebook and tests
 
