@@ -474,9 +474,14 @@ export class Hub {
                 throw error;
             return current;
         }
-        const latest = this.state.topics[topicKey(topic.nodeId, topic.sessionId)] ?? current;
-        const updated = { ...latest, title };
-        await this.propose({ type: 'topic.bind', topic: updated });
+        const key = topicKey(topic.nodeId, topic.sessionId);
+        await this.propose({
+            type: 'topic.patch',
+            nodeId: current.nodeId,
+            sessionId: current.sessionId,
+            title,
+        });
+        const updated = { ...(this.state.topics[key] ?? current), title };
         return updated;
     }
     async syncTopicTitles() {
@@ -526,10 +531,11 @@ export class Hub {
                         throw error;
                 });
             }
-            const latest = this.state.topics[topicKey(current.nodeId, current.sessionId)] ?? current;
             await this.propose({
-                type: 'topic.bind',
-                topic: { ...latest, pinnedMessageId: messageId },
+                type: 'topic.patch',
+                nodeId: current.nodeId,
+                sessionId: current.sessionId,
+                pinnedMessageId: messageId,
             });
         }
         catch (error) {
@@ -1000,8 +1006,10 @@ export class Hub {
         if (topic === undefined)
             return;
         await this.propose({
-            type: 'topic.bind',
-            topic: { ...topic, verbose: action.verbose },
+            type: 'topic.patch',
+            nodeId: action.nodeId,
+            sessionId: action.sessionId,
+            verbose: action.verbose,
         });
         const text = action.verbose
             ? '🔊 Verbose streaming enabled for this topic. Assistant messages and GUI prompt echoes will arrive as they occur. Send /quiet to return to completion-only delivery.'

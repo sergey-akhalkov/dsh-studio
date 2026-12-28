@@ -393,6 +393,14 @@ export type HubCommand =
   | { readonly type: 'hub.bind'; readonly chatId: number; readonly ownerId: number }
   | { readonly type: 'hub.unbind' }
   | { readonly type: 'topic.bind'; readonly topic: HubTopic }
+  | {
+      readonly type: 'topic.patch'
+      readonly nodeId: string
+      readonly sessionId: string
+      readonly title?: string
+      readonly verbose?: boolean
+      readonly pinnedMessageId?: number
+    }
   | { readonly type: 'actions.register'; readonly actions: Readonly<Record<string, HubAction>> }
   | { readonly type: 'outbox.enqueue'; readonly items: readonly HubOutboxItem[] }
   | { readonly type: 'outbox.discard'; readonly ids: readonly string[] }

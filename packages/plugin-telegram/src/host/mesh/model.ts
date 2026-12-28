@@ -274,6 +274,20 @@ export function applyHubCommand(previous: HubState, command: HubCommand): HubSta
           [topicKey(command.topic.nodeId, command.topic.sessionId)]: command.topic,
         },
       }
+    case 'topic.patch': {
+      const key = topicKey(command.nodeId, command.sessionId)
+      const current = state.topics[key]
+      if (current === undefined) return state
+      const updated: HubTopic = {
+        ...current,
+        ...(command.title === undefined ? {} : { title: command.title }),
+        ...(command.verbose === undefined ? {} : { verbose: command.verbose }),
+        ...(command.pinnedMessageId === undefined
+          ? {}
+          : { pinnedMessageId: command.pinnedMessageId }),
+      }
+      return { ...state, topics: { ...state.topics, [key]: updated } }
+    }
     case 'actions.register': {
       const merged = { ...state.actions, ...command.actions }
       const keys = Object.keys(merged).slice(-MAX_HISTORY)

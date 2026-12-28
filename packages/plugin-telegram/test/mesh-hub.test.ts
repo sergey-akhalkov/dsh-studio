@@ -1833,6 +1833,44 @@ describe('mesh Hub', () => {
     hub.stop()
   })
 
+  it('emits atomic topic patches that survive both proposal apply orders', async () => {
+    for (const order of ['forward', 'reverse'] as const) {
+      const topics = {
+        'desk\u0000s-desk': {
+          nodeId: 'desk',
+          sessionId: 's-desk',
+          threadId: 55,
+          title: 'Old title',
+          createdAt: 1,
+        },
+      }
+      const { hub, machine, telegram, peers, proposer } = setup({ topics })
+      peers.titles['desk:s-desk'] = 'Old title'
+      const original = proposer.propose.bind(proposer)
+      const held: HubCommand[] = []
+      proposer.propose = async (command) => {
+        if (command.type === 'topic.patch') {
+          held.push(command)
+          return
+        }
+        return original(command)
+      }
+      telegram.queue(messageUpdate(1, '/verbose', 55))
+      hub.start()
+      await waitFor(() => held.length === 1)
+      peers.titles['desk:s-desk'] = 'New title'
+      await (hub as unknown as { syncTopicTitles(): Promise<void> }).syncTopicTitles()
+      await waitFor(() => held.length === 2)
+      hub.stop()
+      expect(held.every((command) => command.type === 'topic.patch')).toBe(true)
+      const ordered = order === 'forward' ? held : [...held].reverse()
+      for (const command of ordered) machine.apply(0, 1, command)
+      const stored = machine.state.topics['desk\u0000s-desk']
+      expect(stored?.title).toBe('New title')
+      expect(stored?.verbose).toBe(true)
+    }
+  })
+
   it('uses the fallback completion when final text is empty or whitespace', async () => {
     const { hub, machine, telegram } = setup()
     await hub.handleRpc('desk', 'hub.events', {
