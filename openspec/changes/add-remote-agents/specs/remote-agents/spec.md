@@ -8,7 +8,7 @@ Lets one quorum-selected lead session delegate work to durable helper sessions o
 
 ### Requirement: One bound lead session per term
 
-At most one lead session SHALL be bound to the active leader lease per term and epoch. Only that session's orchestration tools may mutate the task board or dispatch work; other sessions on the leader PC and all sessions on other PCs MUST be refused. Lead-session creation, binding and replacement MUST require an owner-UI proof from an enrolled human device.
+At most one lead session SHALL be bound to the active leader lease per term and epoch. Only that session's orchestration tools may mutate the task board or dispatch work; other sessions on the leader PC and all sessions on other PCs MUST be refused. Lead-session creation, binding and replacement MUST be authorized by an enrolled owner-device authenticator.
 
 #### Scenario: Two sessions on the leader PC
 
@@ -22,27 +22,79 @@ At most one lead session SHALL be bound to the active leader lease per term and 
 
 #### Scenario: Human creates a lead session remotely
 
-- **WHEN** the owner uses a paired PC with a valid owner-UI proof to create and bind a lead session on the current leader
+- **WHEN** the owner uses a paired PC with a valid owner-device signature to create and bind a lead session on the current leader
 - **THEN** that session becomes the only lead session for the current term
 
 #### Scenario: Model, helper or relay node tries to bind
 
-- **WHEN** the lead model, a helper, or a node without a valid owner-UI proof attempts to create, replace or bind the lead session
+- **WHEN** the lead model, a helper, or a node without a valid owner-device signature attempts to create, replace or bind the lead session
 - **THEN** the attempt is refused
+
+### Requirement: Remote-agents owner-device authority
+
+Remote-agents approvals, answers that release tools, lead-session binding or replacement, and membership, role or revocation changes SHALL require a signature from an enrolled owner-device authenticator with human user verification. Owner signing authority MUST be opt-in per device, separate from node pairing, non-exportable, unreadable or unusable by model and helper tools, and absent on worker-only or headless nodes.
+
+#### Scenario: Owner device is enrolled separately
+
+- **WHEN** the owner explicitly enrolls a UI device with a platform or hardware authenticator
+- **THEN** its public key joins the trusted owner set while pairing a node alone grants no owner authority and worker-only nodes hold no owner signing authority
+
+#### Scenario: Model or helper tries to sign
+
+- **WHEN** a lead model or helper uses its normal file, shell or computer tools to look for a signing key or a silent signing API
+- **THEN** no owner private key or silent signer exists in the Harness home or Host process, and a valid proof cannot be produced without the authenticator's user verification
+
+#### Scenario: Relay or replay cannot alter authority
+
+- **WHEN** a relay alters, reuses or omits a signed proof, or a signer is not in the trusted owner set
+- **THEN** the target refuses the command and changes nothing
+
+### Requirement: Replicated owner decisions
+
+For replicated remote-agents decisions (membership, roles, revocation, lead binding or replacement), the signed proof and authorization context MUST be in the replicated command and verified deterministically by every voter before apply. Trusted owner keys and consumed proof ids MUST remain in replicated state across failover and restart.
+
+#### Scenario: Replicated role or membership change
+
+- **WHEN** a proof-carrying role or membership command is proposed
+- **THEN** every voter verifies the proof and applies it once, and only trusted nodes receive the resulting roster updates
+
+#### Scenario: Revoked node does not receive updates
+
+- **WHEN** the owner revokes a node
+- **THEN** the node is removed from trust and receives no further roster updates or work, only a terminal rejection on its next contact
+
+#### Scenario: Leader or follower tampers with a command
+
+- **WHEN** a leader proposes a membership or binding command with a missing or altered proof
+- **THEN** every voter rejects it and no replicated state changes
+
+#### Scenario: Failover and replay
+
+- **WHEN** a leader fails or restarts after proposing a proof-carrying command, or an old command is replayed
+- **THEN** voters verify it once and consumed proof ids in replicated state prevent a second application
+
+### Requirement: Local worker approval authority
+
+A worker's local owner UI MAY decide its local approvals by local OS/user authority without remote proof or owner signing authority; remotely relayed decisions MUST carry owner-device proof.
+
+#### Scenario: Local worker decision
+
+- **WHEN** the local owner UI on a worker approves an action at that worker
+- **THEN** the worker admits that local decision without needing a remote proof
 
 ### Requirement: Human access to the current leader
 
-Any paired PC's DSH interface SHALL expose the current leader PC, whether a lead session is bound, and access to that session. An owner MUST be able to open, send to and create or bind a lead session on the current leader; replacing an existing lead binding MUST require an explicit confirmation naming it, and access MUST follow a leader change.
+Any paired PC's DSH interface SHALL expose the current leader PC, whether a lead session is bound, and access to that session. An owner MUST be able to open and send to that session; with an enrolled owner-device authenticator, an owner MUST be able to create or bind a lead session on the current leader. Replacing an existing lead binding MUST require explicit confirmation naming it, and access MUST follow a leader change.
 
 #### Scenario: Failover while the owner is on the former leader
 
 - **WHEN** PC-A loses leadership to PC-B
-- **THEN** PC-A shows PC-B as the current leader and lets the owner view PC-B's lead session or create and bind one there
+- **THEN** PC-A shows PC-B as the current leader and lets the owner view PC-B's lead session or, with an enrolled owner device, create and bind one there
 
 #### Scenario: Replacing an existing lead session
 
 - **WHEN** a lead binding already exists and the owner chooses to replace it
-- **THEN** the interface names the current leader and session, requires confirmation, and a cancel or missing valid owner proof changes nothing
+- **THEN** the interface names the current leader and session, requires confirmation, and a cancel or missing valid owner-device signature changes nothing
 
 #### Scenario: New leader continues from the board
 
@@ -110,6 +162,11 @@ The lead SHALL be able to add and remove dependency edges between tasks. Self, u
 
 - **WHEN** a prerequisite is stopped or its outcome is unknown
 - **THEN** dependents remain blocked until the prerequisite is reconciled or the dependency edge is explicitly removed
+
+#### Scenario: Dependency added to a running or done task
+
+- **WHEN** adding a dependency edge would make a running or done task depend on another task
+- **THEN** the command is refused and the dependency graph is unchanged
 
 #### Scenario: Lead inspects graph state
 
@@ -180,22 +237,27 @@ Tasks MUST run in existing workspaces on the worker, and repository tasks MUST u
 
 ### Requirement: Human approval and worker authority
 
-Dangerous helper actions SHALL require a decision carrying a valid owner-UI proof unless the worker policy explicitly pre-authorizes them. The worker remains the authority; the lead model, helper and relay nodes MUST NOT approve or reject on the owner's behalf, and a pending request MUST be visible to the human.
+Dangerous helper actions SHALL require either a local owner-UI decision on the worker, a decision carrying a valid enrolled owner-device signature, or explicit worker policy that pre-authorizes them. The worker remains the authority; the lead model, helper and relay nodes MUST NOT approve or reject on the owner's behalf, and pending requests MUST be visible.
 
 #### Scenario: Lead model attempts approval
 
 - **WHEN** the lead model calls an approval endpoint for a helper action
-- **THEN** the call is refused because it has no valid owner-UI proof
+- **THEN** the call is refused because it has no valid owner-device signature or local owner-UI authority
 
 #### Scenario: Relay node forwards an unproven decision
 
-- **WHEN** the leader node relays a decision without a valid owner-UI proof
+- **WHEN** the leader node relays a decision without a valid owner-device signature
 - **THEN** the worker refuses it and leaves the request pending
+
+#### Scenario: Local worker owner decides
+
+- **WHEN** the local owner UI on a worker approves an action at that worker
+- **THEN** the worker admits the local decision without requiring a remote proof
 
 #### Scenario: Human approves inside the helper session
 
-- **WHEN** the owner chooses Allow in the helper's pending approval using an enrolled owner UI
-- **THEN** the worker verifies the proof, admits that action once and the helper continues
+- **WHEN** the owner chooses Allow in the helper's pending approval using an enrolled owner-device authenticator
+- **THEN** the worker verifies the owner-device signature, admits that action once and the helper continues
 
 #### Scenario: Request is denied or expires
 
@@ -348,12 +410,17 @@ The left sidebar SHALL provide a Cluster block alongside Workspaces when the clu
 
 ### Requirement: Cluster administration and pairing surface
 
-The Remote agents admin surface SHALL provide cluster enable or disable, this PC's node id and fingerprint, pending join requests with approve or deny and matching-code confirmation, trusted-node roles, and revoke with confirmation. It MUST show expired, failed and unreachable states and refuse operations to non-owner peers or model sessions.
+The Remote agents admin surface SHALL provide cluster enable or disable, this PC's node id and fingerprint, optional owner-device authenticator enrollment, pending join requests with approve or deny and matching-code confirmation, trusted-node roles, and revoke with confirmation. It MUST show expired, failed and unreachable states and refuse operations to non-owner peers or model sessions.
 
 #### Scenario: Enable cluster setup
 
 - **WHEN** the owner enables cluster setup on an unconfigured PC
 - **THEN** the PC shows its identity fingerprint and starts only the configured local cluster service
+
+#### Scenario: Enroll an owner device
+
+- **WHEN** the owner enrolls this UI device with its authenticator
+- **THEN** its public key joins the trusted owner set while the private key stays non-exportable and node pairing alone grants no owner authority
 
 #### Scenario: Approve a joining PC
 
@@ -365,10 +432,15 @@ The Remote agents admin surface SHALL provide cluster enable or disable, this PC
 - **WHEN** a request has a mismatched code, is denied, expires or fails mid-exchange
 - **THEN** the request closes with a named outcome and no node is added
 
-#### Scenario: Change role or revoke a node
+#### Scenario: Change a node role
 
-- **WHEN** the owner changes a node's voter or worker role or revokes it
-- **THEN** the roster changes only after confirmation and the target receives the resulting membership state
+- **WHEN** the owner changes a trusted node's voter or worker role
+- **THEN** the roster changes only after confirmation and trusted nodes receive the updated membership state
+
+#### Scenario: Revoke a node
+
+- **WHEN** the owner confirms revoking a node
+- **THEN** it is removed from trust, receives no further roster updates or work, and gets only a terminal rejection on its next contact
 
 #### Scenario: Non-owner tries administration
 
@@ -417,3 +489,13 @@ When a paired PC cannot reach the cluster or no leader is active, Cluster, targe
 
 - **WHEN** the former leader reconnects and a new leader is active
 - **THEN** its surfaces update to the new leader and preserve any typed input
+
+#### Scenario: Target-PC draft loses its PC
+
+- **WHEN** the selected target PC becomes offline or no quorum exists while a New Session draft is open
+- **THEN** creation is disabled, the draft is preserved, and the PC is selectable again after reconnect
+
+#### Scenario: Helper view loses connection
+
+- **WHEN** a helper-session view loses connection to its PC
+- **THEN** it shows the unavailable state, preserves the typed draft, and resumes from its event cursor after reconnect

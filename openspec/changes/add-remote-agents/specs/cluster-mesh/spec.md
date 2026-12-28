@@ -73,34 +73,24 @@ LAN discovery SHALL only offer a PC as a join candidate in the admin surface. Di
 - **WHEN** a discovery packet names an unknown PC or claims a role
 - **THEN** the packet changes no membership and no leader state
 
-### Requirement: Human-origin command proof
+### Requirement: Pluggable authorization policy
 
-Approvals, answers that release tools, lead-session binding or replacement, and membership or role changes SHALL carry a single-use proof minted by an enrolled owner UI device and verified by the node applying them. Relay nodes and models MUST NOT mint, reuse or read that proof, and owner tokens, cookies and private keys MUST NOT be exposed to model sessions or helpers.
+The shared mesh SHALL authorize plugin cluster actions through a policy supplied by each plugin and MUST NOT impose remote-agents owner-authenticator proofs on Telegram. A replicated command SHALL carry the authorization context its policy requires so every applying node verifies the same command; the library provides replicated owner-trust and nonce primitives for policies that use them.
 
-#### Scenario: Leader model or helper attempts a human-only action
+#### Scenario: Telegram enrollment policy is preserved
 
-- **WHEN** the lead model or a helper attempts to approve an action, bind a lead session or change membership
-- **THEN** the target node refuses the request because it has no valid owner-UI proof
+- **WHEN** Telegram automatic or static enrollment runs through the shared core without an owner-device proof
+- **THEN** its existing Telegram owner and policy authorization is accepted unchanged
 
-#### Scenario: Relay node forwards an unproven decision
+#### Scenario: Remote-agents policy rejects an unproven command
 
-- **WHEN** a leader node relays an approval or binding command without a valid owner-UI proof
-- **THEN** the worker or leader refuses it and the action remains pending or unchanged
+- **WHEN** a remote-agents admin command lacks the owner-authenticator proof required by its policy
+- **THEN** every voter or applying node rejects it and no replicated state changes
 
-#### Scenario: Proof is replayed or mismatched
+#### Scenario: Replicated proof cannot be replayed
 
-- **WHEN** a proof is reused, expired, or names a different action, target node or request
-- **THEN** the target node refuses it and applies no decision
-
-#### Scenario: Owner UI decision is verified
-
-- **WHEN** an enrolled owner UI device signs an allowed decision for the target node
-- **THEN** the target verifies it and applies it once
-
-#### Scenario: Model or helper seeks owner material
-
-- **WHEN** a model session or helper tries to read or use owner tokens, cookies, signing-key handles or admin RPC handles
-- **THEN** no tool, prompt, helper environment or result exposes them and any direct call is refused
+- **WHEN** a proof-carrying replicated command is replayed after leader failover or restart
+- **THEN** replicated consumed-proof state prevents a second application
 
 ### Requirement: Quorum leader election and lease fencing
 
@@ -152,7 +142,7 @@ Every cluster node SHALL have a replicated role: voter, worker, or both. Voter m
 
 ### Requirement: Durable replicated state with snapshot compaction
 
-Replicated mesh state SHALL persist term, vote, log and snapshots and restore from snapshot plus later entries. Snapshots MUST contain the complete opaque reduced state of every participating reducer, including Telegram Hub topics, outbox, interactions and journals, and MUST NOT contain helper or session transcripts, private keys or credentials.
+Replicated mesh state SHALL persist term, vote, log and snapshots and restore from snapshot plus later entries. Snapshots MUST contain the complete opaque reduced state of every participating reducer, including Telegram Hub routing/outbox payloads, interactions and journals, and MUST NOT contain full session or helper transcripts, private keys or credentials.
 
 #### Scenario: Restart from snapshot and tail
 
@@ -164,15 +154,20 @@ Replicated mesh state SHALL persist term, vote, log and snapshots and restore fr
 - **WHEN** a Telegram mesh state containing topics, outbox items, interactions, actions and drafts is compacted and restored
 - **THEN** the complete Hub state is preserved, not reconstructed from missing log entries
 
-#### Scenario: Snapshot excludes secrets and transcripts
+#### Scenario: Snapshot excludes full transcripts and secrets
 
 - **WHEN** a snapshot is written for any reducer
-- **THEN** it contains reduced state but no helper or session transcript text, private keys or credentials
+- **THEN** it contains the reduced state and allowed bounded Hub routing/outbox payloads but no full session or helper transcript, private key or credential
 
 #### Scenario: Legacy Telegram state is upgraded with backup
 
 - **WHEN** a node with a legacy Telegram Raft state file first compacts under the shared core
 - **THEN** it writes and verifies a backup before atomically replacing the state and preserves the prior committed Hub state
+
+#### Scenario: Older binary refuses compacted state
+
+- **WHEN** an older binary opens a versioned compacted state it does not understand
+- **THEN** it refuses fail-closed without rewriting it and the operator restores the verified backup before running the older release
 
 ### Requirement: Idempotent node session operations
 
@@ -195,7 +190,7 @@ The shared node adapter SHALL expose narrow versioned operations on the local DS
 
 ### Requirement: Durable node event queue, backpressure and interaction authority
 
-The node adapter SHALL keep a bounded durable event queue and remain the authority for questions and approvals. Events MUST be removed only after acknowledgement, backlog MUST apply backpressure without dropping terminal or attention events, and the first valid answer from local UI or a proven remote channel MUST win once; expiry MUST fail closed.
+The node adapter SHALL keep a bounded durable event queue and remain the authority for questions and approvals. Events MUST be removed only after acknowledgement, the admission bound MUST reserve headroom for terminal and attention records so backpressure never drops them, and the first valid answer from local owner UI or a proven remote channel MUST win once; expiry MUST fail closed.
 
 #### Scenario: Event acknowledgement is lost
 
@@ -205,7 +200,12 @@ The node adapter SHALL keep a bounded durable event queue and remain the authori
 #### Scenario: Backlog reaches its bound
 
 - **WHEN** unacknowledged events reach the configured entry or byte limit
-- **THEN** the worker stops admitting new remote task work while existing runs may continue, retains terminal and attention events, and resumes admissions after acknowledgement frees space
+- **THEN** the worker stops admitting new remote task work while existing runs may continue, reserved headroom retains every terminal and attention record within the hard cap, and admissions resume after acknowledgements free space
+
+#### Scenario: All in-flight tasks finish while the leader is offline
+
+- **WHEN** every admitted task finishes before the leader acknowledges any event
+- **THEN** the queue stays within its configured hard cap, keeps every terminal and attention record, and admits no new tasks until acknowledgements arrive
 
 #### Scenario: Two answers arrive
 
