@@ -85,4 +85,5 @@ and the code-first adaptation; the later test-only fix does not touch their revi
 final GIF was captured on the merged tree with the Lane dropdown open (Codex/Subagent only, no
 Claude), saved unavailable Claude with fallback, a real Save from Codex to Subagent, and the new
 Subagent tool-route note. No gaps remain in the delta scenarios, proposal goals or design
-decisions; integration review follows in task 3.4.
+decisions. Fresh integration review on `f72771edd` returned PASS (`reviews/integration-review.md`);
+all 31 scenarios, proposal goals and D1–D6 are met, with no new deferred blocking findings.
