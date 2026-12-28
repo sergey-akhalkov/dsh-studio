@@ -29,7 +29,7 @@
   packages/plugin-openspec/test/rulebook.test.ts` and expect RED. Then update
   `packages/plugin-openspec/src/host/rulebook.ts` without claiming automatic validation; rerun the
   suite until PASS.
-- [ ] 1.3 Lane review — an independent read-only reviewer checks tasks 1.1–1.2 against the delta
+- [x] 1.3 Lane review — an independent read-only reviewer checks tasks 1.1–1.2 against the delta
   specs and design, confirms the guidance is delivered to the intended skills, budgets hold,
   rulebook matches, and records PASS or blockers in
   `openspec/changes/require-design-feasibility/reviews/lane-1.md`.
