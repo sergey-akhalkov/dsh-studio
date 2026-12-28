@@ -1,0 +1,161 @@
+import { fetchRelations } from './api.js'
+import { type HostRuntime, remoteSelection } from './state.js'
+import { type LayoutService, REMOTE_PANEL_ID, type UiWorkspaceLike } from './types.js'
+
+interface ActivityRow {
+  readonly nodeId: string
+  readonly sessionId: string
+  readonly title: string
+  readonly role?: 'lead' | 'helper'
+  readonly leadSessionId?: string
+  readonly taskId?: string
+  readonly status: 'active' | 'completed' | 'archived'
+  readonly running: boolean
+  readonly attention: boolean
+  readonly attentionCount: number
+  readonly updatedAt?: number
+}
+
+interface ActivityItem {
+  readonly id: string
+  readonly status: string
+  readonly text: string
+  readonly time?: number | string | null
+  readonly action: { readonly kind: 'goto'; readonly onClick: () => void }
+  readonly details: {
+    readonly description: readonly string[]
+  }
+}
+
+interface ActivitySnapshotSource {
+  getSnapshot(): readonly ActivityItem[]
+  subscribe(listener: () => void): () => void
+}
+
+export interface ActivityServices {
+  readonly layout?: LayoutService
+  readonly uiWorkspace?: UiWorkspaceLike
+}
+
+function itemStatus(row: ActivityRow): string {
+  if (row.attention) return 'attention'
+  if (row.running) return 'running'
+  if (row.status === 'archived') return 'canceled'
+  return 'done'
+}
+
+function buildSource(
+  kind: 'lead' | 'helper',
+  services: ActivityServices,
+  host: HostRuntime,
+): (sessionId: string) => ActivitySnapshotSource {
+  const sources = new Map<string, ActivitySnapshotSource>()
+  return (sessionId) => {
+    const existing = sources.get(sessionId)
+    if (existing !== undefined) return existing
+    let snapshot: readonly ActivityItem[] = []
+    let signature = ''
+    let timer: ReturnType<typeof setInterval> | undefined
+    const listeners = new Set<() => void>()
+    let inFlight = false
+
+    const load = async (): Promise<void> => {
+      if (inFlight) return
+      inFlight = true
+      try {
+        const result = await fetchRelations(sessionId)
+        const rows =
+          (result.kind === 'lead' && kind === 'lead') ||
+          (result.kind === 'helper' && kind === 'helper')
+            ? (result.rows.filter((row) => row.role === kind) as readonly ActivityRow[])
+            : []
+        const next = rows.map((row): ActivityItem => {
+          let onClick = (): void => undefined
+          onClick = () => {
+            const localNodeId = host.state.getSnapshot().localNodeId
+            if (row.nodeId === localNodeId) {
+              remoteSelection.set(null)
+              services.layout?.selectPanel(null)
+              services.uiWorkspace?.openSession(row.sessionId)
+              return
+            }
+            remoteSelection.set({
+              nodeId: row.nodeId,
+              sessionId: row.sessionId,
+              title: row.title,
+              ...(row.role === undefined ? {} : { role: row.role }),
+              ...(row.leadSessionId === undefined ? {} : { leadSessionId: row.leadSessionId }),
+              ...(row.taskId === undefined ? {} : { taskId: row.taskId }),
+            })
+            services.layout?.selectPanel(REMOTE_PANEL_ID)
+          }
+          return {
+            id: `${row.nodeId}:${row.sessionId}`,
+            status: itemStatus(row),
+            text: `${row.title} · ${row.nodeId}`,
+            ...(row.updatedAt === undefined ? {} : { time: row.updatedAt }),
+            action: { kind: 'goto' as const, onClick },
+            details: {
+              description: [
+                `PC: ${row.nodeId}`,
+                ...(row.taskId === undefined ? [] : [`Task: ${row.taskId}`]),
+                ...(row.attention ? ['Waiting for owner approval or answer'] : []),
+              ],
+            },
+          }
+        })
+        const nextSignature = JSON.stringify(
+          next.map((item) => [item.id, item.status, item.text, item.time]),
+        )
+        if (nextSignature !== signature) {
+          signature = nextSignature
+          snapshot = next
+          for (const listener of [...listeners]) listener()
+        }
+      } catch {
+        // Keep the last known rows while a PC or the Host is unavailable.
+      } finally {
+        inFlight = false
+      }
+    }
+
+    const source: ActivitySnapshotSource = {
+      getSnapshot: () => snapshot,
+      subscribe(listener) {
+        listeners.add(listener)
+        if (timer === undefined) {
+          void load()
+          timer = setInterval(() => void load(), 5000)
+        }
+        return () => {
+          listeners.delete(listener)
+          if (listeners.size === 0 && timer !== undefined) {
+            clearInterval(timer)
+            timer = undefined
+          }
+        }
+      },
+    }
+    sources.set(sessionId, source)
+    return source
+  }
+}
+
+export function createActivityDefinitions(services: ActivityServices, host: HostRuntime) {
+  const leadSource = buildSource('lead', services, host)
+  const helperSource = buildSource('helper', services, host)
+  return [
+    {
+      id: 'remote-agents',
+      order: 210,
+      title: () => 'Remote subordinary agents',
+      observe: (sessionId: string) => leadSource(sessionId),
+    },
+    {
+      id: 'remote-agents-lead',
+      order: 211,
+      title: () => 'Lead agent',
+      observe: (sessionId: string) => helperSource(sessionId),
+    },
+  ] as const
+}

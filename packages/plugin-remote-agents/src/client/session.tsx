@@ -1,0 +1,765 @@
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react'
+import {
+  ApiError,
+  beginOwnerAssertion,
+  decideInteraction,
+  failOwnerRequest,
+  fetchRelations,
+  fetchSession,
+  promptSession,
+  stopSession,
+  waitForOwnerRequest,
+} from './api.js'
+import { drafts, preferredOwnerCredential, remoteSelection, sessionCache } from './state.js'
+import type {
+  BridgeInteraction,
+  CatalogSession,
+  HistoryEvent,
+  HostState,
+  LayoutService,
+  RemoteTarget,
+  SessionOpenResult,
+  UiWorkspaceLike,
+} from './types.js'
+
+export interface SessionPanelProps {
+  readonly host: {
+    readonly state: {
+      getSnapshot(): HostState
+      subscribe(listener: () => void): () => void
+    }
+  }
+  readonly services: {
+    readonly layout?: LayoutService
+    readonly uiWorkspace?: UiWorkspaceLike
+  }
+}
+
+const scrollPositions = new Map<string, number>()
+
+function parseQuestions(interaction: BridgeInteraction): readonly Record<string, unknown>[] {
+  return (interaction.questions ?? []).filter(
+    (item): item is Record<string, unknown> =>
+      typeof item === 'object' && item !== null && !Array.isArray(item),
+  )
+}
+
+function eventText(data: unknown): string | undefined {
+  if (typeof data === 'string') return data
+  if (typeof data !== 'object' || data === null) return undefined
+  const record = data as Record<string, unknown>
+  if (typeof record.text === 'string' && record.text.trim() !== '') return record.text
+  if (typeof record.message === 'string' && record.message.trim() !== '') return record.message
+  if (Array.isArray(record.content)) {
+    const parts = record.content
+      .map((part) => {
+        if (typeof part === 'string') return part
+        if (typeof part === 'object' && part !== null && 'text' in part) {
+          const text = (part as { text?: unknown }).text
+          return typeof text === 'string' ? text : ''
+        }
+        return ''
+      })
+      .filter((part) => part !== '')
+    if (parts.length > 0) return parts.join('\n')
+  }
+  if (typeof record.content === 'string') return record.content
+  return undefined
+}
+
+function summarize(data: unknown): string {
+  if (data === undefined) return ''
+  try {
+    const text = JSON.stringify(data)
+    if (text === undefined) return ''
+    return text.length > 1200 ? `${text.slice(0, 1200)}…` : text
+  } catch {
+    return String(data)
+  }
+}
+
+function EventRow({ event }: { readonly event: HistoryEvent }): ReactNode {
+  const type = event.type
+  const text = eventText(event.data)
+  if ((type === 'user/message' || type.startsWith('user/')) && text !== undefined) {
+    return (
+      <div className="ra-msg user" data-ra-event={type}>
+        <div className="ra-msg-role">You</div>
+        {text}
+      </div>
+    )
+  }
+  if ((type === 'assistant/message' || type.startsWith('assistant/')) && text !== undefined) {
+    return (
+      <div className="ra-msg assistant" data-ra-event={type}>
+        <div className="ra-msg-role">Assistant</div>
+        {text}
+      </div>
+    )
+  }
+  const summary = summarize(event.data)
+  return (
+    <details className="ra-event" data-ra-event={type}>
+      <summary>
+        {type}
+        {typeof event.time === 'number' ? ` · ${new Date(event.time).toLocaleTimeString()}` : ''}
+      </summary>
+      {summary === '' ? null : <pre>{summary}</pre>}
+    </details>
+  )
+}
+
+function questionTitle(question: Record<string, unknown>): string {
+  return typeof question.question === 'string'
+    ? question.question
+    : typeof question.header === 'string'
+      ? question.header
+      : 'Question'
+}
+
+function decisionValueKey(value: unknown): string {
+  if (typeof value === 'string') return value
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return String(value)
+  }
+}
+
+function QuestionCard(props: {
+  readonly interaction: BridgeInteraction
+  readonly disabled: boolean
+  readonly onSubmit: (value: { readonly answers: readonly Record<string, unknown>[] }) => void
+}): ReactNode {
+  const questions = parseQuestions(props.interaction)
+  const [selected, setSelected] = useState<Record<string, string[]>>({})
+  const [custom, setCustom] = useState<Record<string, string>>({})
+  const answer = (): void => {
+    props.onSubmit({
+      answers: questions.map((question) => {
+        const id = typeof question.id === 'string' ? question.id : 'question'
+        const chosen = selected[id] ?? []
+        const other = custom[id]?.trim()
+        return {
+          id,
+          selected: chosen,
+          ...(other === undefined || other === '' ? {} : { custom: other }),
+        }
+      }),
+    })
+  }
+  return (
+    <div className="ra-card q">
+      <div className="ra-card-title">Question</div>
+      {questions.length === 0 ? (
+        <div className="ra-card-desc">The session asked a question without structured details.</div>
+      ) : (
+        questions.map((question, index) => {
+          const id = typeof question.id === 'string' ? question.id : `question-${String(index)}`
+          const options = Array.isArray(question.options)
+            ? question.options.filter(
+                (option): option is Record<string, unknown> =>
+                  typeof option === 'object' && option !== null,
+              )
+            : []
+          const multi = question.multiSelect === true
+          return (
+            <div key={id} className="ra-card-desc">
+              <div>
+                <strong>{questionTitle(question)}</strong>
+              </div>
+              {typeof question.detail === 'string' ? (
+                <div className="ra-card-note">{question.detail}</div>
+              ) : null}
+              <div className="ra-card-actions" style={{ marginTop: 6 }}>
+                {options.map((option) => {
+                  const label = typeof option.label === 'string' ? option.label : String(option)
+                  const active = (selected[id] ?? []).includes(label)
+                  return (
+                    <button
+                      key={label}
+                      type="button"
+                      className={`ra-btn${active ? ' ra-primary' : ''}`}
+                      disabled={props.disabled}
+                      aria-pressed={active}
+                      title={
+                        typeof option.description === 'string' ? option.description : undefined
+                      }
+                      onClick={() =>
+                        setSelected((previous) => {
+                          const current = previous[id] ?? []
+                          return {
+                            ...previous,
+                            [id]: multi
+                              ? active
+                                ? current.filter((item) => item !== label)
+                                : [...current, label]
+                              : [label],
+                          }
+                        })
+                      }
+                    >
+                      {label}
+                    </button>
+                  )
+                })}
+              </div>
+              {options.length === 0 ? (
+                <input
+                  type="text"
+                  aria-label={`Answer to ${questionTitle(question)}`}
+                  placeholder="Your answer"
+                  disabled={props.disabled}
+                  value={custom[id] ?? ''}
+                  onChange={(event) =>
+                    setCustom((previous) => ({ ...previous, [id]: event.target.value }))
+                  }
+                  style={{ marginTop: 6, width: '100%', boxSizing: 'border-box' }}
+                />
+              ) : null}
+            </div>
+          )
+        })
+      )}
+      <div className="ra-card-actions">
+        <button
+          type="button"
+          className="ra-btn ra-primary"
+          disabled={props.disabled}
+          onClick={answer}
+        >
+          Submit answer
+        </button>
+      </div>
+      <div className="ra-card-note">Remote answers may require owner verification on this PC.</div>
+    </div>
+  )
+}
+
+function SessionView(props: {
+  readonly target: RemoteTarget
+  readonly hostState: HostState
+  readonly services: SessionPanelProps['services']
+}): ReactNode {
+  const { target, hostState, services } = props
+  const key = `${target.nodeId}:${target.sessionId}`
+  const cached = sessionCache.get(key)
+  const [result, setResult] = useState<SessionOpenResult | null>(cached?.result ?? null)
+  const [history, setHistory] = useState<readonly HistoryEvent[]>(cached?.history ?? [])
+  const [offline, setOffline] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [draft, setDraft] = useState(drafts.get(key) ?? '')
+  const [relations, setRelations] = useState<{
+    readonly kind: 'lead' | 'helper' | 'none'
+    readonly rows: readonly CatalogSession[]
+  }>({ kind: 'none', rows: [] })
+  const [verification, setVerification] = useState<{
+    readonly interactionId: string
+    readonly requestId: string
+    readonly url: string
+    readonly label: string
+  } | null>(null)
+  const [verificationError, setVerificationError] = useState<string | null>(null)
+  const resultRef = useRef(result)
+  const historyRef = useRef(history)
+  const draftRef = useRef(draft)
+  const threadRef = useRef<HTMLDivElement | null>(null)
+  resultRef.current = result
+  historyRef.current = history
+  draftRef.current = draft
+
+  const applyResult = useCallback(
+    (next: SessionOpenResult, append: boolean): void => {
+      setResult(next)
+      setHistory((previous) => {
+        if (!append || next.reset) return next.history
+        const lastSeq = previous.at(-1)?.seq ?? -1
+        const fresh = next.history.filter((event) => event.seq > lastSeq)
+        return fresh.length === 0 ? previous : [...previous, ...fresh]
+      })
+      setOffline(false)
+      setError(null)
+      const mergedHistory = (() => {
+        if (!append || next.reset) return next.history
+        const lastSeq = historyRef.current.at(-1)?.seq ?? -1
+        const fresh = next.history.filter((event) => event.seq > lastSeq)
+        return fresh.length === 0 ? historyRef.current : [...historyRef.current, ...fresh]
+      })()
+      resultRef.current = next
+      historyRef.current = mergedHistory
+      sessionCache.set(key, { result: next, history: mergedHistory })
+    },
+    [key],
+  )
+
+  const refresh = useCallback(async (): Promise<void> => {
+    try {
+      const current = resultRef.current
+      const next = await fetchSession(
+        target.nodeId,
+        target.sessionId,
+        current === null ? undefined : current.cursor,
+      )
+      applyResult(next, current !== null)
+    } catch (cause) {
+      const code = cause instanceof ApiError ? cause.code : 'network'
+      const message = cause instanceof Error ? cause.message : 'read failed'
+      setOffline(true)
+      setError(`${target.nodeId}: ${message}`)
+      if (code === 'session-not-found') setResult(null)
+    }
+  }, [applyResult, target.nodeId, target.sessionId])
+
+  useEffect(() => {
+    draftRef.current = drafts.get(key) ?? ''
+    setDraft(draftRef.current)
+    void refresh()
+    const timer = setInterval(() => void refresh(), 2600)
+    return () => clearInterval(timer)
+  }, [key, refresh])
+
+  useEffect(() => {
+    let disposed = false
+    const load = async (): Promise<void> => {
+      try {
+        const next = await fetchRelations(target.sessionId)
+        if (!disposed) {
+          setRelations({
+            kind: next.kind,
+            rows: next.rows as readonly CatalogSession[],
+          })
+        }
+      } catch {
+        // Relation rows stay at the last known state while a PC is offline.
+      }
+    }
+    void load()
+    const timer = setInterval(() => void load(), 6000)
+    return () => {
+      disposed = true
+      clearInterval(timer)
+    }
+  }, [target.sessionId])
+
+  useEffect(() => {
+    const node = threadRef.current
+    if (node === null) return
+    const saved = scrollPositions.get(key)
+    if (saved !== undefined) node.scrollTop = saved
+    const onScroll = (): void => {
+      scrollPositions.set(key, node.scrollTop)
+    }
+    node.addEventListener('scroll', onScroll)
+    return () => node.removeEventListener('scroll', onScroll)
+  }, [key])
+
+  const localNodeId = hostState.localNodeId
+  const session = result?.session ?? null
+  const capability = result?.capabilities
+  const readOnly = offline || capability?.prompt !== true
+  const title = result?.title ?? target.title ?? target.sessionId
+  const role =
+    session?.role ?? target.role ?? (relations.kind === 'none' ? undefined : relations.kind)
+  const pending = (result?.pendingInteractions ?? []).filter((item) => item.status === 'pending')
+
+  const openRelated = (row: CatalogSession): void => {
+    if (row.nodeId === localNodeId) {
+      remoteSelection.set(null)
+      services.layout?.selectPanel(null)
+      services.uiWorkspace?.openSession(row.sessionId)
+      return
+    }
+    remoteSelection.set({
+      nodeId: row.nodeId,
+      sessionId: row.sessionId,
+      title: row.title,
+      ...(row.role === undefined ? {} : { role: row.role }),
+      ...(row.leadSessionId === undefined ? {} : { leadSessionId: row.leadSessionId }),
+      ...(row.taskId === undefined ? {} : { taskId: row.taskId }),
+    })
+    services.layout?.selectPanel('remote-agents-session')
+  }
+
+  const send = async (): Promise<void> => {
+    const text = draftRef.current
+    if (readOnly || busy || text.trim() === '') return
+    setBusy(true)
+    setNotice(null)
+    try {
+      const requestId = crypto.randomUUID()
+      const outcome = await promptSession(target.nodeId, target.sessionId, text, requestId)
+      if (outcome.outcome === 'accepted') {
+        drafts.delete(key)
+        setDraft('')
+        draftRef.current = ''
+        await refresh()
+      } else {
+        setNotice(
+          `Send ${outcome.outcome}${outcome.message === undefined ? '' : `: ${outcome.message}`}`,
+        )
+      }
+    } catch (cause) {
+      setNotice(cause instanceof Error ? cause.message : 'send failed')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const stop = async (): Promise<void> => {
+    if (busy || offline) return
+    setBusy(true)
+    setNotice(null)
+    try {
+      const outcome = await stopSession(target.nodeId, target.sessionId, crypto.randomUUID())
+      setNotice(
+        outcome.outcome === 'accepted'
+          ? 'Stop accepted.'
+          : `Stop ${outcome.outcome}${outcome.message === undefined ? '' : `: ${outcome.message}`}`,
+      )
+      await refresh()
+    } catch (cause) {
+      setNotice(cause instanceof Error ? cause.message : 'stop failed')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const decide = async (interaction: BridgeInteraction, value: unknown): Promise<void> => {
+    if (offline || busy) return
+    setBusy(true)
+    setNotice(null)
+    setVerificationError(null)
+    try {
+      const requestId = `decision:${interaction.id}:${decisionValueKey(value)}`
+      if (localNodeId !== undefined && target.nodeId === localNodeId) {
+        await decideInteraction('local', interaction.id, value, undefined, requestId)
+        await refresh()
+        return
+      }
+      const owners = hostState.admin?.owners ?? []
+      if (owners.length === 0) {
+        throw new Error(
+          'No enrolled owner device on this PC; enroll one in Remote agents settings.',
+        )
+      }
+      const preferred = preferredOwnerCredential.getSnapshot()
+      const owner = owners.find((item) => item.credentialId === preferred) ?? owners[0]
+      if (owner === undefined) throw new Error('No enrolled owner device on this PC')
+      const handle = await beginOwnerAssertion({
+        credentialId: owner.credentialId,
+        interaction,
+        interactionId: interaction.id,
+        node: target.nodeId,
+        value,
+      })
+      setVerification({
+        interactionId: interaction.id,
+        requestId: handle.requestId,
+        url: handle.url,
+        label: owner.label ?? owner.credentialId.slice(0, 8),
+      })
+      try {
+        if (typeof window === 'undefined' || typeof window.open !== 'function') {
+          throw new Error('system browser is not available')
+        }
+        window.open(handle.url, '_blank', 'noopener,noreferrer')
+      } catch (browserError) {
+        await failOwnerRequest(
+          handle.requestId,
+          'missing-browser',
+          browserError instanceof Error ? browserError.message : 'system browser is not available',
+        ).catch(() => undefined)
+        throw new ApiError(
+          'missing-browser',
+          'the system browser could not open the owner verification page',
+        )
+      }
+      const view = await waitForOwnerRequest(handle.requestId)
+      if (view.proof === undefined) throw new Error('owner verification returned no proof')
+      await decideInteraction(target.nodeId, interaction.id, value, view.proof, requestId)
+      setVerification(null)
+      await refresh()
+    } catch (cause) {
+      const message =
+        cause instanceof ApiError
+          ? `${cause.code}: ${cause.message}`
+          : cause instanceof Error
+            ? cause.message
+            : 'decision failed'
+      setVerificationError(message)
+      setNotice(message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div
+      className="ra-remote-panel"
+      data-ra-node={target.nodeId}
+      data-ra-session={target.sessionId}
+    >
+      <div className="ra-remote-main">
+        <div className="ra-remote-head">
+          <button
+            type="button"
+            className="ra-icon-btn"
+            title="Return to conversation"
+            aria-label="Return to conversation"
+            onClick={() => services.layout?.selectPanel(null)}
+          >
+            ←
+          </button>
+          <span className="ra-remote-head-title">{title}</span>
+          <span className="ra-remote-head-meta">
+            <span className={`ra-dot ${offline ? 'offline' : 'online'}`} />
+            <span>{target.nodeId}</span>
+            {role === undefined ? null : <span className="ra-badge">{role}</span>}
+          </span>
+          {session?.running === true && offline === false ? (
+            <button
+              type="button"
+              className="ra-btn"
+              disabled={busy || capability?.stop !== true}
+              onClick={() => void stop()}
+            >
+              Stop
+            </button>
+          ) : null}
+        </div>
+        {offline ? (
+          <div className="ra-banner" role="status">
+            {target.nodeId} is offline — showing the last loaded history as read-only. Sending and
+            decisions are disabled. Reopen or wait to retry; drafts are preserved and not auto-sent.
+          </div>
+        ) : null}
+        {error === null ? null : (
+          <div className="ra-banner error" role="alert">
+            {error}
+          </div>
+        )}
+        {notice === null ? null : (
+          <div className="ra-banner error" role="status">
+            {notice}
+          </div>
+        )}
+        {verification === null ? null : (
+          <div className="ra-banner" role="status">
+            Waiting for owner verification ({verification.label}) in the system browser.{' '}
+            <a href={verification.url} target="_blank" rel="noreferrer">
+              Open owner verification page
+            </a>
+            . The decision applies only after the waiting PC confirms it.
+          </div>
+        )}
+        <div className="ra-remote-body">
+          <div className="ra-thread-wrap">
+            <div
+              className="ra-thread"
+              ref={threadRef}
+              role="log"
+              aria-label="Remote session history"
+            >
+              {history.length === 0 ? (
+                <div className="ra-empty">
+                  {result === null ? 'Loading history…' : 'No events in this session yet.'}
+                </div>
+              ) : (
+                history.map((event) => <EventRow key={event.seq} event={event} />)
+              )}
+            </div>
+            {verificationError === null ? null : (
+              <div className="ra-banner error" role="alert">
+                Owner verification: {verificationError}
+              </div>
+            )}
+            <div className="ra-composer">
+              <textarea
+                className="ra-textarea"
+                aria-label="Message the remote session"
+                placeholder={
+                  readOnly
+                    ? offline
+                      ? 'Offline — history is read-only'
+                      : 'This session cannot accept messages'
+                    : 'Message the remote session'
+                }
+                value={draft}
+                disabled={readOnly || busy}
+                onChange={(event) => {
+                  const next = event.target.value
+                  setDraft(next)
+                  draftRef.current = next
+                  drafts.set(key, next)
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                    event.preventDefault()
+                    void send()
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="ra-btn ra-primary"
+                disabled={readOnly || busy || draft.trim() === ''}
+                onClick={() => void send()}
+              >
+                Send
+              </button>
+            </div>
+          </div>
+          <aside className="ra-panel-side" aria-label="Session panel">
+            <div className="ra-panel-section">
+              <div className="ra-panel-head">
+                <span>Environment</span>
+              </div>
+              <div className="ra-panel-value">
+                PC: {target.nodeId}
+                <br />
+                Workspace: {result?.workspace?.title ?? 'unassigned'}
+                {result?.workspace?.path === undefined ? null : (
+                  <>
+                    <br />
+                    {result.workspace.path}
+                  </>
+                )}
+              </div>
+            </div>
+            <div className="ra-panel-section">
+              <div className="ra-panel-head">
+                <span>Subagents</span>
+                <span className="ra-panel-count">{result?.subagents.length ?? 0}</span>
+              </div>
+              {(result?.subagents ?? []).length === 0 ? (
+                <div className="ra-empty">No subagents</div>
+              ) : (
+                (result?.subagents ?? []).map((row) => (
+                  <button
+                    key={row.sessionId}
+                    type="button"
+                    className="ra-panel-row"
+                    onClick={() => openRelated(row)}
+                  >
+                    <span className="ra-panel-row-title">{row.title}</span>
+                    <span className="ra-panel-row-sub">
+                      {row.running ? 'Running' : row.attention ? 'Needs you' : 'Done'}
+                    </span>
+                  </button>
+                ))
+              )}
+            </div>
+            {pending.length === 0 ? null : (
+              <div className="ra-panel-section">
+                <div className="ra-panel-head">
+                  <span>Waiting for you</span>
+                  <span className="ra-panel-count">{pending.length}</span>
+                </div>
+                {pending.map((interaction) =>
+                  interaction.kind === 'approval' ? (
+                    <div key={interaction.id} className="ra-card">
+                      <div className="ra-card-title">
+                        Approval needed: {interaction.toolName ?? 'tool'}
+                      </div>
+                      {interaction.reason === undefined ? null : (
+                        <div className="ra-card-desc">{interaction.reason}</div>
+                      )}
+                      <div className="ra-card-actions">
+                        <button
+                          type="button"
+                          className="ra-btn ra-primary"
+                          disabled={busy || offline || verification !== null}
+                          onClick={() => void decide(interaction, 'allowed-once')}
+                        >
+                          Allow
+                        </button>
+                        <button
+                          type="button"
+                          className="ra-btn ra-danger"
+                          disabled={busy || offline || verification !== null}
+                          onClick={() => void decide(interaction, 'rejected')}
+                        >
+                          Deny
+                        </button>
+                      </div>
+                      <div className="ra-card-note">
+                        {localNodeId === target.nodeId
+                          ? 'Decided as the local owner UI on this PC.'
+                          : 'Opens this PC\u2019s loopback owner page for user verification.'}
+                      </div>
+                    </div>
+                  ) : (
+                    <QuestionCard
+                      key={interaction.id}
+                      interaction={interaction}
+                      disabled={busy || offline || verification !== null}
+                      onSubmit={(value) => void decide(interaction, value)}
+                    />
+                  ),
+                )}
+              </div>
+            )}
+            {relations.kind === 'none' ? null : (
+              <div className="ra-panel-section">
+                <div className="ra-panel-head">
+                  <span>
+                    {relations.kind === 'lead' ? 'Remote subordinary agents' : 'Lead agent'}
+                  </span>
+                  <span className="ra-panel-count">{relations.rows.length}</span>
+                </div>
+                {relations.rows.length === 0 ? (
+                  <div className="ra-empty">None</div>
+                ) : (
+                  relations.rows.map((row) => (
+                    <button
+                      key={`${row.nodeId}:${row.sessionId}`}
+                      type="button"
+                      className="ra-panel-row"
+                      onClick={() => openRelated(row)}
+                    >
+                      <span className="ra-panel-row-title">{row.title}</span>
+                      <span className="ra-panel-row-sub">
+                        {row.nodeId} ·{' '}
+                        {row.attention ? 'Needs approval' : row.running ? 'Running' : 'Done'}
+                        {row.taskId === undefined ? '' : ` · ${row.taskId}`}
+                      </span>
+                    </button>
+                  ))
+                )}
+              </div>
+            )}
+          </aside>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+export function RemoteSessionPanel(props: SessionPanelProps): ReactNode {
+  const selection = useSyncExternalStore(remoteSelection.subscribe, remoteSelection.getSnapshot)
+  const hostState = useSyncExternalStore(props.host.state.subscribe, props.host.state.getSnapshot)
+  if (selection === null) {
+    return (
+      <div className="ra-remote-panel">
+        <div className="ra-empty">Select a remote session in Workspaces.</div>
+      </div>
+    )
+  }
+  return (
+    <SessionView
+      key={`${selection.nodeId}:${selection.sessionId}`}
+      target={selection}
+      hostState={hostState}
+      services={props.services}
+    />
+  )
+}

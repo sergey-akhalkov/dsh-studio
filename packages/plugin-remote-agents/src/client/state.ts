@@ -1,0 +1,163 @@
+import { fetchCatalog, fetchHostState } from './api.js'
+import {
+  type CatalogSnapshot,
+  type HostState,
+  PREFERRED_OWNER_KEY,
+  type RemoteTarget,
+  WORKSPACES_FLAG_KEY,
+} from './types.js'
+
+export class Store<T> {
+  private value: T
+  private readonly listeners = new Set<() => void>()
+
+  constructor(initial: T) {
+    this.value = initial
+  }
+
+  readonly getSnapshot = (): T => this.value
+
+  readonly subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  set(next: T): void {
+    if (Object.is(this.value, next)) return
+    this.value = next
+    for (const listener of [...this.listeners]) listener()
+  }
+}
+
+function readStorage(key: string): string | null {
+  try {
+    return typeof window === 'undefined' ? null : window.localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+function writeStorage(key: string, value: string): void {
+  try {
+    if (typeof window !== 'undefined') window.localStorage.setItem(key, value)
+  } catch {
+    // Storage can be unavailable in hardened hosts; the in-memory flag still applies.
+  }
+}
+
+function persistentBoolean(key: string): Store<boolean> {
+  const store = new Store(readStorage(key) === '1')
+  const originalSet = store.set.bind(store)
+  store.set = (next: boolean): void => {
+    writeStorage(key, next ? '1' : '0')
+    originalSet(next)
+  }
+  return store
+}
+
+export const workspacesFlag = persistentBoolean(WORKSPACES_FLAG_KEY)
+
+export const preferredOwnerCredential = new Store<string>(readStorage(PREFERRED_OWNER_KEY) ?? '')
+export function setPreferredOwnerCredential(credentialId: string): void {
+  writeStorage(PREFERRED_OWNER_KEY, credentialId)
+  preferredOwnerCredential.set(credentialId)
+}
+
+export const remoteSelection = new Store<RemoteTarget | null>(null)
+export const localSelection = new Store<string | null>(null)
+export const drafts = new Map<string, string>()
+export function draftKey(nodeId: string, sessionId: string): string {
+  return `${nodeId}\u0000${sessionId}`
+}
+export interface SessionCacheEntry {
+  readonly result: Awaited<ReturnType<typeof import('./api.js').fetchSession>>
+  readonly history: readonly import('./types.js').HistoryEvent[]
+}
+export const sessionCache = new Map<string, SessionCacheEntry>()
+
+export interface HostRuntime {
+  readonly state: Store<HostState>
+  readonly catalog: Store<CatalogSnapshot>
+  refresh(): Promise<void>
+  start(): void
+  stop(): void
+}
+
+export function createHostRuntime(): HostRuntime {
+  const state = new Store<HostState>({ loaded: false, configured: false })
+  const catalog = new Store<CatalogSnapshot>({ loaded: false, peers: [] })
+  let timer: ReturnType<typeof setInterval> | undefined
+  let inFlight = false
+
+  const refresh = async (): Promise<void> => {
+    if (inFlight) return
+    inFlight = true
+    try {
+      let nextState: HostState
+      try {
+        nextState = await fetchHostState()
+      } catch (error) {
+        const previous = state.getSnapshot()
+        const code =
+          typeof error === 'object' && error !== null && 'code' in error
+            ? String((error as { code: unknown }).code)
+            : 'network'
+        const unavailable = code === 'http-404' || code === 'invalid-response'
+        nextState = {
+          ...previous,
+          loaded: true,
+          configured: unavailable ? false : previous.configured,
+          error: error instanceof Error ? error.message : 'Remote Agents is unavailable',
+        }
+      }
+      state.set(nextState)
+      if (!nextState.configured) {
+        catalog.set({ loaded: true, peers: [] })
+        return
+      }
+      try {
+        const result = await fetchCatalog()
+        catalog.set({
+          loaded: true,
+          ...(result.local === undefined ? {} : { local: result.local }),
+          peers: result.peers,
+        })
+      } catch (error) {
+        const previous = catalog.getSnapshot()
+        catalog.set({
+          ...previous,
+          loaded: true,
+          error: error instanceof Error ? error.message : 'catalog failed',
+        })
+      }
+    } finally {
+      inFlight = false
+    }
+  }
+
+  return {
+    state,
+    catalog,
+    refresh,
+    start() {
+      if (timer !== undefined) return
+      void refresh()
+      timer = setInterval(() => void refresh(), 3500)
+    },
+    stop() {
+      if (timer !== undefined) clearInterval(timer)
+      timer = undefined
+    },
+  }
+}
+
+export function sameRemoteTarget(left: RemoteTarget | null, right: RemoteTarget | null): boolean {
+  return (
+    left !== null &&
+    right !== null &&
+    left.nodeId === right.nodeId &&
+    left.sessionId === right.sessionId
+  )
+}
