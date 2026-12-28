@@ -1,6 +1,7 @@
 # Conformance
 
-Change `add-openspec-reviewers` at implementation commit `23ba6fcaf`.
+Change `add-openspec-reviewers` at implementation/merge commit `c8ec0c9c9` (merged
+`origin/main` rc67 and fresh-main/human-merge guidance; final plan commit `91a54125f`).
 
 ## Delta requirements and scenarios
 
@@ -37,7 +38,7 @@ Change `add-openspec-reviewers` at implementation commit `23ba6fcaf`.
 | Reviewer settings preserve read-only rulebook — availability fails | met | `rulebook.test.ts` registry failure tests keep workflows/runtime; `panel.test.ts` unavailable-reviewer section shows error with retry and RulebookSettings passes rulebook to `RulebookView`; existing rulebook render test covers the read-only rulebook. |
 | Reviewer settings preserve read-only rulebook — no side effects | met | `rulebook.test.ts` asserts no runtime acquire/refresh calls; rulebook route only reads typed registry and runtime status; client reads only `fetch(RULES_PATH)` and writes only through explicit Save (`panel.test.ts` Save disabled until change). |
 | Reviewer settings preserve read-only rulebook — no live session | met | `rulebook.test.ts` route tests call `GET /rules` without a session id or workspace and receive 200; the route has no session dependency. |
-| Reviewer settings actual form and save | met | Isolated-host run against a throwaway `DSH_HOME` with the local setup and Codex provider: the existing OpenSpec row page showed three editable selects, only Codex/Subagent selectable, saved unavailable Claude with Codex fallback, then saved Lane = Subagent and refreshed Host-effective routing to Subagent; see `reviews/gif-evidence.md` and `reviews/reviewer-settings.gif`. |
+| Reviewer settings actual form and save | met | Isolated-host run on the merged final tree (`91a54125f`) against a throwaway `DSH_HOME` with the local setup and Codex provider: the existing OpenSpec row page showed three editable selects, only Codex/Subagent selectable, saved unavailable Claude with Codex fallback; Lane changed from saved Codex to Subagent, Save succeeded with `Reviewer preferences saved.` and refreshed Host-effective routing to `Subagent (subagent)`; see `reviews/gif-evidence.md` and `reviews/reviewer-settings.gif`. |
 
 ## Proposal goals, non-goals and design decisions
 
@@ -61,10 +62,17 @@ Change `add-openspec-reviewers` at implementation commit `23ba6fcaf`.
 
 ## Serial gate evidence
 
-The final gate is rerun after the volatile-field, native-Subagent-availability and UI-limitation
-fixes; see the latest `reviews/integration-review.md` for the reviewed commit and gate results.
-Previous gate outputs on the pre-fix tree were green but do not cover those fixes.
+Final gate on `91a54125f` (code/guidance identical to merge commit `c8ec0c9c9`; generated outputs
+had no diff after `pnpm build` and `pnpm gen`):
 
-No gaps found in the delta scenarios, proposal goals or design decisions after applying the review
-fixes. Implementation and lane checks are complete; final full-gate evidence and integration review
-follow before delivery.
+- `pnpm check`: exit 0; 225 test files passed, 3243 tests passed, 3 skipped.
+- `pnpm gen:check`: exit 0; 805 generated files match (25 plugins).
+- `pnpm validate:repo`: exit 0; 1825 files scanned, 25 plugin packages, `AGENTS.md` 13488 bytes
+  (budget 16000), no problems.
+- `pnpm validate:composition`: exit 0.
+- `pnpm validate:installer`: exit 0; `install.ps1` enables the setup on DSH 0.4.0-rc.1.
+
+Fresh read-only reviews on `91a54125f` passed for the plan (`reviews/spec-review.md`), lane 1
+(`reviews/lane-1.md`) and lane 2 (`reviews/lane-2.md`), confirming closure of all prior findings.
+The final GIF was recaptured on the merged tree with a real save. No gaps remain in the delta
+scenarios, proposal goals or design decisions; integration review follows in task 3.4.
