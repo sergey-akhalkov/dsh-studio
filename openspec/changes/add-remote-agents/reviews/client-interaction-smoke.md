@@ -18,3 +18,9 @@
 - The throwaway profile had one workspace and one reusable blank session, so a two-row drag-and-drop gesture was skipped in this browser run; `localDropAction` mapping and workspace/session reorder operations are covered by `test/client/workspace-actions.test.ts`, and the Client calls public `workspaces.insertBefore` / `workspaces.insertSessionBefore` methods.
 - Native context menu extras outside this plugin's local action set (fork, copy session id, read-state marking, content-search stream) were not reimplemented; the experimental override remains off by default.
 - This is not the real Windows Hello/hardware-key or two-PC acceptance required by 4.8.
+
+## Fresh rerun on the current build (code through 002b1a2ff)
+
+- Isolated throwaway DSH Web profile with the rebuilt plugin and virtual WebAuthn only for setup; browser driven by headless Chromium CDP.
+- Observed: Workspaces override mounted; 2 nav rows; ArrowDown focus moved 0 -> 1; workspace menu items New Session / Rename / Edit workspace / Delete; workspace inline rename input present and focused, rename persisted; session menu items Open / Rename / Pin session / Archive session; session inline rename input present and focused, rename persisted; local session selected; override unmounted after flag disable and native workspace returned; no console errors.
+- Drag/drop was again skipped live because the fresh profile had one workspace and one session; two-session drag/drop remains under G3. Remote PC tree/main panel was not mounted in this profile (no second paired Host); G2 remains open.
