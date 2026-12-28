@@ -1,4 +1,5 @@
-import { type RaftClusterConfig } from './raft.js';
+import { type DiscoveredCandidate, type DiscoveredMember, type RaftClusterConfig } from '@dsh-studio/mesh-core';
+export type { DiscoveredCandidate, DiscoveredMember } from '@dsh-studio/mesh-core';
 export declare const DISCOVERY_PACKET_TYPE = "dsh-telegram-mesh";
 export declare const DISCOVERY_PROTOCOL_VERSION = 1;
 export declare const DEFAULT_MESH_PORT = 43170;
@@ -25,21 +26,6 @@ export interface EnrollmentPayload {
     readonly label: string;
     readonly meshPort: number;
     readonly seed: RaftClusterConfig;
-}
-export interface DiscoveredCandidate {
-    readonly nodeId: string;
-    readonly label: string;
-    readonly host: string;
-    readonly port: number;
-    readonly joinPort: number;
-    readonly publicKey: string;
-    readonly seenAt: number;
-}
-export interface DiscoveredMember {
-    readonly nodeId: string;
-    readonly label: string;
-    readonly host: string;
-    readonly port: number;
 }
 export declare function autoClusterStatePath(dshHome: string): string;
 /** TLS-PSK key for the mesh RPC; every holder of the bot token can derive it. */
@@ -71,28 +57,21 @@ export interface MeshDiscoveryOptions {
     readonly onCandidate?: (candidate: DiscoveredCandidate) => void;
     readonly onMember?: (member: DiscoveredMember) => void;
 }
-/** UDP LAN discovery with token-authenticated member announcements and joinable candidates. */
+/** Telegram-named wrapper over the shared generic UDP discovery implementation. */
 export declare class MeshDiscovery {
-    private readonly options;
-    private readonly socket;
-    private timer;
-    private stopped;
-    private readonly targets;
-    private readonly targetPorts;
-    private readonly intervalMs;
     readonly boundPort: number;
-    private bound;
+    private readonly discovery;
+    private stopped;
     constructor(options: MeshDiscoveryOptions);
     start(): Promise<void>;
     get isListening(): boolean;
     stop(): Promise<void>;
-    /** Send an immediate announcement; also used to acknowledge a newly joined roster. */
+    /** Send an immediate announcement; safe before start and after stop. */
     announce(): void;
     /** Inject a packet in tests without a network, using the same validation path. */
     handlePacket(raw: Buffer, rinfo: {
         address: string;
     }): void;
-    private onMessage;
 }
 export interface EnrollmentServerOptions {
     readonly nodeId: string;

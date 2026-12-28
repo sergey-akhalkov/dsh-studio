@@ -1,8 +1,17 @@
 /** Connector half running on every DSH Host: local authority plus a durable event queue. */
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
 import { basename, dirname, isAbsolute } from 'node:path'
+import {
+  type AdapterCaller,
+  type AdapterFileBlock,
+  type AdapterPromptContentPart,
+  type AdapterSessionController,
+  type AdapterSessionCreateRequest,
+  MeshRpcError,
+  NodeAdapter,
+} from '@dsh-studio/mesh-core'
 import {
   blockedShareReason,
   decodeVoiceToWav,
@@ -48,8 +57,7 @@ import type {
   MeshSessionRow,
   MeshWorkspace,
 } from './protocol.js'
-import { sessionDisplayTitle, sessionTitleOf } from './protocol.js'
-import { MeshRpcError } from './raft-transport.js'
+import { sessionTitleOf } from './protocol.js'
 
 interface ColdSnapshot {
   readonly session: {
@@ -98,59 +106,67 @@ export interface ConnectorPromptRequest {
   readonly media?: ConnectorMedia
 }
 
-interface CommandRecord {
-  readonly status: 'attempted' | 'done'
-  readonly argKey: string
-  readonly sessionId?: string
-  readonly turn?: number | null
-  readonly result?: unknown
-}
-
-interface ConnectorStoreShape {
+interface ConnectorEventStore {
   readonly schema: 1
   events: ConnectorEvent[]
-  commands: Record<string, CommandRecord>
 }
 
 const MAX_EVENTS = 2000
-const MAX_COMMANDS = 500
 
-function emptyStore(): ConnectorStoreShape {
-  return { schema: 1, events: [], commands: {} }
+function eventsPathFor(statePath: string): string {
+  const base = statePath.toLowerCase().endsWith('.json') ? statePath.slice(0, -5) : statePath
+  return `${base}.events.json`
 }
 
-function loadStore(path: string): ConnectorStoreShape {
+function parseEvents(path: string): ConnectorEvent[] | undefined {
   try {
-    if (!existsSync(path)) return emptyStore()
-    const value = JSON.parse(readFileSync(path, 'utf8')) as Partial<ConnectorStoreShape>
-    if (
-      value.schema !== 1 ||
-      !Array.isArray(value.events) ||
-      typeof value.commands !== 'object' ||
-      value.commands === null
-    ) {
-      return emptyStore()
-    }
-    return { schema: 1, events: [...value.events], commands: { ...value.commands } }
+    if (!existsSync(path)) return undefined
+    const value = JSON.parse(readFileSync(path, 'utf8')) as Partial<{
+      schema: unknown
+      events: unknown
+    }>
+    if (value.schema !== 1 || !Array.isArray(value.events)) return undefined
+    return [...value.events] as ConnectorEvent[]
   } catch {
-    return emptyStore()
+    return undefined
   }
 }
 
-function saveStore(path: string, store: ConnectorStoreShape): void {
+/** Events live beside the shared adapter's command ledger, never in the same file. */
+function loadEventStore(path: string, legacyPath: string): ConnectorEventStore {
+  const events = parseEvents(path) ?? parseEvents(legacyPath) ?? []
+  return { schema: 1, events }
+}
+
+function saveEventStore(path: string, events: readonly ConnectorEvent[]): void {
   mkdirSync(dirname(path), { recursive: true })
   const temp = `${path}.${process.pid}.tmp`
-  writeFileSync(temp, `${JSON.stringify(store, null, 2)}\n`, 'utf8')
+  writeFileSync(temp, `${JSON.stringify({ schema: 1, events }, null, 2)}\n`, 'utf8')
   renameSync(temp, path)
 }
 
-function argKey(value: unknown): string {
-  return JSON.stringify(value)
+const MEDIA_PLACEHOLDER = 'telegram-media:'
+
+function canonicalMedia(media: ConnectorMedia): ConnectorMedia {
+  return {
+    kind: media.kind,
+    fileId: media.fileId,
+    ...(media.fileName === undefined ? {} : { fileName: media.fileName }),
+    ...(media.mimeType === undefined ? {} : { mimeType: media.mimeType }),
+    ...(media.fileSize === undefined ? {} : { fileSize: media.fileSize }),
+    ...(media.duration === undefined ? {} : { duration: media.duration }),
+    ...(media.caption === undefined ? {} : { caption: media.caption }),
+  }
 }
 
-function sessionIdFor(requestId: string): string {
-  const hex = createHash('sha256').update(`telegram-mesh:${requestId}`).digest('hex')
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`
+function encodeMedia(media: ConnectorMedia): string {
+  return `${MEDIA_PLACEHOLDER}${Buffer.from(JSON.stringify(canonicalMedia(media)), 'utf8').toString('base64')}`
+}
+
+function decodeMedia(placeholder: string): ConnectorMedia {
+  return JSON.parse(
+    Buffer.from(placeholder.slice(MEDIA_PLACEHOLDER.length), 'base64').toString('utf8'),
+  ) as ConnectorMedia
 }
 
 function errorCode(error: unknown): string | undefined {
@@ -206,19 +222,79 @@ export class Connector {
   readonly nodeId: string
   readonly label: string
   readonly interactions: ConnectorInteractions
-  private store: ConnectorStoreShape
+  private readonly adapter: NodeAdapter
+  private readonly eventsPath: string
+  private readonly store: ConnectorEventStore
   private readonly silentTurnNotices = new Map<string, number>()
   private readonly activeTurns = new Set<string>()
   private readonly typingSentAt = new Map<string, number>()
   private readonly typingInFlight = new Set<string>()
-  private readonly promptsInFlight = new Map<string, Promise<ConnectorPromptResult>>()
   private ticking = false
   private stopped = false
 
   constructor(private readonly options: ConnectorOptions) {
     this.nodeId = options.nodeId
     this.label = options.label ?? options.nodeId
-    this.store = loadStore(options.statePath)
+    this.eventsPath = eventsPathFor(options.statePath)
+    this.store = loadEventStore(this.eventsPath, options.statePath)
+    const controller = options.controller
+    const create = controller?.create?.bind(controller)
+    const adapterController: AdapterSessionController | undefined =
+      controller === undefined
+        ? undefined
+        : {
+            list: (request) => controller.list(request),
+            prompt: async (request, signal) => {
+              const mediaPart = request.content.find(
+                (part): part is AdapterFileBlock =>
+                  part.type === 'file' && part.receiptId.startsWith(MEDIA_PLACEHOLDER),
+              )
+              if (mediaPart === undefined) return await controller.prompt(request, signal)
+              const media = decodeMedia(mediaPart.receiptId)
+              const text = request.content
+                .filter((part) => part.type === 'text')
+                .map((part) => part.text)
+                .join('')
+              let content: readonly PromptContentPartLike[]
+              try {
+                content = await this.promptContent(request.sessionId, text, media, signal)
+              } catch (error) {
+                const code = errorCode(error)
+                if (
+                  code === 'network' ||
+                  code === 'server' ||
+                  code === 'rate-limited' ||
+                  code === 'timeout'
+                ) {
+                  throw error
+                }
+                throw Object.assign(new Error(messageOf(error).slice(0, 1000)), {
+                  code: 'session/attachment-invalid',
+                })
+              }
+              return await controller.prompt({ ...request, content }, signal)
+            },
+            cancel: (request) => controller.cancel(request),
+            ...(create === undefined
+              ? {}
+              : {
+                  create: (request: AdapterSessionCreateRequest) => create(request),
+                }),
+          }
+    this.adapter = new NodeAdapter({
+      nodeId: options.nodeId,
+      label: this.label,
+      statePath: options.statePath,
+      controller: adapterController,
+      sessions: options.sessions,
+      sessionTitle: options.sessionTitle,
+      sessionQuery: options.sessionQuery,
+      workspaceRegistry: options.workspaceRegistry,
+      agentPresets: options.agentPresets,
+      sessionIdNamespace: 'telegram-mesh:',
+      limits: { maxPromptCharacters: 4096 },
+      ...(options.logger === undefined ? {} : { logger: options.logger }),
+    })
     this.interactions =
       options.interactions ??
       new ConnectorInteractions({
@@ -231,39 +307,17 @@ export class Connector {
       })
   }
 
+  private caller(from?: string): AdapterCaller {
+    return { peerId: from ?? this.nodeId }
+  }
+
   private save(): void {
-    const keys = Object.keys(this.store.commands)
-    if (keys.length > MAX_COMMANDS) {
-      for (const key of keys.slice(0, keys.length - MAX_COMMANDS)) delete this.store.commands[key]
-    }
     if (this.store.events.length > MAX_EVENTS)
       this.store.events = this.store.events.slice(-MAX_EVENTS)
     try {
-      saveStore(this.options.statePath, this.store)
+      saveEventStore(this.eventsPath, this.store.events)
     } catch (error) {
       this.options.logger?.warn(`telegram mesh connector state write failed: ${messageOf(error)}`)
-    }
-  }
-
-  /** A command whose ledger record was not persisted must not run. */
-  private saveCommand(): void {
-    saveStore(this.options.statePath, this.store)
-    const keys = Object.keys(this.store.commands)
-    if (keys.length > MAX_COMMANDS) {
-      for (const key of keys.slice(0, keys.length - MAX_COMMANDS)) delete this.store.commands[key]
-    }
-  }
-
-  /** Stage one command record; roll the in-memory change back when its durable write fails. */
-  private commitCommand(key: string, record: CommandRecord): void {
-    const previous = this.store.commands[key]
-    this.store.commands[key] = record
-    try {
-      this.saveCommand()
-    } catch (error) {
-      if (previous === undefined) delete this.store.commands[key]
-      else this.store.commands[key] = previous
-      throw error
     }
   }
 
@@ -283,18 +337,13 @@ export class Connector {
   }
 
   /** Async capabilities include the preset roster when the Host exposes it. */
-  async statusAsync(): Promise<ConnectorStatus> {
-    const base = this.status()
-    if (this.options.agentPresets === undefined) return base
-    try {
-      const presets = await this.options.agentPresets.list()
-      return {
-        ...base,
-        presets: presets.filter((preset) => preset.broken === undefined).map((preset) => preset.id),
-      }
-    } catch (error) {
-      this.options.logger?.warn(`telegram mesh preset listing failed: ${messageOf(error)}`)
-      return base
+  async statusAsync(from?: string): Promise<ConnectorStatus> {
+    const status = await this.adapter.status(this.caller(from))
+    return {
+      nodeId: status.nodeId,
+      label: status.label,
+      workspaces: status.workspaces,
+      presets: status.presets,
     }
   }
 
@@ -305,138 +354,18 @@ export class Connector {
   }
 
   /** Resolve one session title without walking every cold session in the workspace. */
-  async sessionTitle(sessionId: string): Promise<{ readonly title?: string }> {
-    const liveTitle = this.titleOf(sessionId)
-    if (liveTitle !== undefined) return { title: liveTitle }
-    if (this.options.sessionQuery?.readTitle !== undefined) {
-      try {
-        const title = sessionTitleOf((await this.options.sessionQuery.readTitle(sessionId))?.title)
-        if (title !== undefined) return { title }
-      } catch {
-        // An unreadable cold title falls back to the caller's short session label.
-      }
-    }
-    return {}
-  }
-
-  private coldSession(sessionId: string, snapshot: ColdSnapshot): SessionLike {
-    return {
-      id: sessionId,
-      header: {
-        ...(snapshot.session.origin === undefined ? {} : { origin: snapshot.session.origin }),
-        ...(snapshot.session.isSeeded === undefined ? {} : { isSeeded: snapshot.session.isSeeded }),
-        ...(snapshot.session.parentSession === undefined
-          ? {}
-          : { parentSession: snapshot.session.parentSession }),
-      },
-      snapshotEvents: () => snapshot.events,
-    }
+  async sessionTitle(sessionId: string, from?: string): Promise<{ readonly title?: string }> {
+    return await this.adapter.sessionTitle(this.caller(from), sessionId)
   }
 
   /** List local root sessions, including cold persisted sessions through the real DSH query API. */
-  async listSessions(): Promise<readonly MeshSessionRow[]> {
-    const controller = this.options.controller
-    if (controller === undefined) return []
-    const listed = await controller.list({})
-    const archived = new Set(this.options.workspaceRegistry?.archivedSessionIds ?? [])
-    const rows: MeshSessionRow[] = []
-    for (const item of listed.items) {
-      if (item.origin === 'subagent' || item.parentSessionId !== undefined) continue
-      const live = this.options.sessions?.get(item.sessionId)
-      let title: string | undefined
-      let cwd: string | undefined
-      if (live !== undefined) {
-        if (!isRootSession(live)) continue
-        title = this.options.sessionTitle?.get(live)?.title
-      } else if (this.options.sessionQuery !== undefined) {
-        const query = this.options.sessionQuery
-        let snapshot: ColdSnapshot
-        try {
-          snapshot = await query.readSession(item.sessionId)
-        } catch (error) {
-          this.options.logger?.warn(
-            `telegram mesh cold session read failed for ${item.sessionId.slice(0, 8)}: ${messageOf(error)}`,
-          )
-          // Without positive header evidence a cold fork must not be published as root.
-          continue
-        }
-        const session = this.coldSession(item.sessionId, snapshot)
-        if (!isRootSession(session)) continue
-        if (query.readTitle !== undefined) {
-          try {
-            title = (await query.readTitle(item.sessionId))?.title
-          } catch (error) {
-            this.options.logger?.warn(
-              `telegram mesh cold title read failed for ${item.sessionId.slice(0, 8)}: ${messageOf(error)}`,
-            )
-          }
-        } else {
-          title = this.options.sessionTitle?.get(session)?.title
-        }
-      } else {
-        continue
-      }
-      rows.push({
-        sessionId: item.sessionId,
-        title: sessionDisplayTitle(item.sessionId, title),
-        running: item.running === true,
-        archived: archived.has(item.sessionId),
-        ...(cwd === undefined ? {} : { cwd }),
-      })
-    }
-    return rows
-  }
-
-  private async sessionExists(sessionId: string): Promise<boolean> {
-    if (this.options.sessions?.get(sessionId) !== undefined) return true
-    try {
-      const listed = await this.options.controller?.list({})
-      return listed?.items.some((item) => item.sessionId === sessionId) === true
-    } catch {
-      return false
-    }
+  async listSessions(from?: string): Promise<readonly MeshSessionRow[]> {
+    return await this.adapter.listSessions(this.caller(from))
   }
 
   /** Create a session idempotently by requestId; the deterministic id is recorded before the call. */
-  async create(request: ConnectorCreateRequest): Promise<ConnectorCreateResult> {
-    const controller = this.options.controller
-    if (controller?.create === undefined)
-      throw new Error('sessionController.create is unavailable on this machine')
-    if (request.workspaceId !== undefined && request.cwd !== undefined)
-      throw new Error('choose workspaceId or cwd, not both')
-    const key = `create:${request.requestId}`
-    const keyArgs = argKey({
-      workspaceId: request.workspaceId,
-      cwd: request.cwd,
-      agentPreset: request.agentPreset,
-    })
-    const existing = this.store.commands[key]
-    if (existing?.status === 'done' && existing.argKey === keyArgs)
-      return existing.result as ConnectorCreateResult
-    let sessionId = existing?.argKey === keyArgs ? existing.sessionId : undefined
-    if (sessionId === undefined) {
-      sessionId = sessionIdFor(request.requestId)
-      this.commitCommand(key, { status: 'attempted', argKey: keyArgs, sessionId })
-    }
-    if (existing?.status === 'attempted' && (await this.sessionExists(sessionId))) {
-      const result = { sessionId }
-      this.commitCommand(key, { status: 'done', argKey: keyArgs, sessionId, result })
-      return result
-    }
-    const created = await controller.create({
-      sessionId,
-      ...(request.workspaceId === undefined ? {} : { workspaceId: request.workspaceId }),
-      ...(request.cwd === undefined ? {} : { cwd: request.cwd }),
-      ...(request.agentPreset === undefined ? {} : { agentPreset: request.agentPreset }),
-    })
-    const result = { sessionId: created.sessionId }
-    this.commitCommand(key, {
-      status: 'done',
-      argKey: keyArgs,
-      sessionId: result.sessionId,
-      result,
-    })
-    return result
+  async create(request: ConnectorCreateRequest, from?: string): Promise<ConnectorCreateResult> {
+    return await this.adapter.create(this.caller(from), request)
   }
 
   /** Build the Host prompt content, downloading and staging Telegram media when present. */
@@ -551,21 +480,8 @@ export class Connector {
     return parts
   }
 
-  /** Share one in-flight admission per request id so retries do not repeat media work. */
-  async prompt(request: ConnectorPromptRequest): Promise<ConnectorPromptResult> {
-    const running = this.promptsInFlight.get(request.requestId)
-    if (running !== undefined) return await running
-    const run = this.runPrompt(request).finally(() => {
-      if (this.promptsInFlight.get(request.requestId) === run) {
-        this.promptsInFlight.delete(request.requestId)
-      }
-    })
-    this.promptsInFlight.set(request.requestId, run)
-    return await run
-  }
-
-  /** Admit one prompt with optional Telegram media, requiring a true durable flush. */
-  private async runPrompt(request: ConnectorPromptRequest): Promise<ConnectorPromptResult> {
+  /** Admit one prompt with optional Telegram media through the shared node adapter. */
+  async prompt(request: ConnectorPromptRequest, from?: string): Promise<ConnectorPromptResult> {
     const controller = this.options.controller
     const sessions = this.options.sessions
     if (controller === undefined || sessions === undefined) {
@@ -586,96 +502,16 @@ export class Connector {
         notice: 'The prompt text must contain at most 4096 characters.',
       }
     }
-    if (this.options.workspaceRegistry?.archivedSessionIds.includes(request.sessionId) === true) {
-      return {
-        accepted: true,
-        outcome: 'rejected',
-        notice: 'This session is archived; unarchive it on its machine before sending new prompts.',
-      }
-    }
-    const key = `prompt:${request.requestId}`
-    const keyArgs = argKey({
+    const content: AdapterPromptContentPart[] | undefined =
+      request.media === undefined
+        ? undefined
+        : [{ type: 'file', receiptId: encodeMedia(request.media) }]
+    return await this.adapter.prompt(this.caller(from), {
+      requestId: request.requestId,
       sessionId: request.sessionId,
-      text: request.text,
-      ...(request.media === undefined ? {} : { media: request.media }),
+      ...(request.text === undefined ? {} : { text: request.text }),
+      ...(content === undefined ? {} : { content }),
     })
-    const existing = this.store.commands[key]
-    if (existing?.status === 'done' && existing.argKey === keyArgs)
-      return existing.result as ConnectorPromptResult
-    if (!(await this.sessionExists(request.sessionId))) {
-      const result: ConnectorPromptResult = {
-        accepted: true,
-        outcome: 'rejected',
-        notice: 'The session no longer exists on this machine.',
-      }
-      this.commitCommand(key, { status: 'done', argKey: keyArgs, result })
-      return result
-    }
-    this.commitCommand(key, {
-      ...(existing ?? { argKey: keyArgs }),
-      status: 'attempted',
-      argKey: keyArgs,
-    })
-    // Keep media work below the Hub's 180 s prompt RPC deadline.
-    const signal = AbortSignal.timeout(170_000)
-    let content: readonly PromptContentPartLike[]
-    try {
-      content = await this.promptContent(request.sessionId, request.text, request.media, signal)
-    } catch (error) {
-      const code = errorCode(error)
-      if (
-        code === 'network' ||
-        code === 'server' ||
-        code === 'rate-limited' ||
-        code === 'timeout'
-      ) {
-        throw error
-      }
-      const result: ConnectorPromptResult = {
-        accepted: true,
-        outcome: 'rejected',
-        notice: messageOf(error).slice(0, 1000),
-      }
-      this.commitCommand(key, { status: 'done', argKey: keyArgs, result })
-      return result
-    }
-    try {
-      await controller.prompt(
-        {
-          requestId: request.requestId,
-          sessionId: request.sessionId,
-          mode: 'queue',
-          content,
-        },
-        signal,
-      )
-    } catch (error) {
-      if (errorCode(error) === 'session/not-found') {
-        const result: ConnectorPromptResult = {
-          accepted: true,
-          outcome: 'rejected',
-          notice: 'The session no longer exists on this machine.',
-        }
-        this.commitCommand(key, { status: 'done', argKey: keyArgs, result })
-        return result
-      }
-      if (errorCode(error) === 'session/attachment-invalid') {
-        const result: ConnectorPromptResult = {
-          accepted: true,
-          outcome: 'rejected',
-          notice: messageOf(error).slice(0, 1000),
-        }
-        this.commitCommand(key, { status: 'done', argKey: keyArgs, result })
-        return result
-      }
-      throw error
-    }
-    const session = sessions.get(request.sessionId)
-    if (session === undefined) throw new Error('the admitted session detached before its flush')
-    if (!(await sessions.flush(session))) throw new Error('the session flush did not commit')
-    const result: ConnectorPromptResult = { accepted: true, outcome: 'delivered' }
-    this.commitCommand(key, { status: 'done', argKey: keyArgs, result })
-    return result
   }
 
   /** Send one local file to the owner's Telegram topic through the active Hub. */
@@ -765,73 +601,14 @@ export class Connector {
   }
 
   /** Stop the current turn once per requestId; the DSH controller keeps the queued inbox. */
-  async stopRun(request: {
-    readonly requestId: string
-    readonly sessionId: string
-  }): Promise<ConnectorStopResult> {
-    const controller = this.options.controller
-    if (controller === undefined)
-      return { stopped: false, notice: 'The session service is unavailable.' }
-    const key = `stop:${request.requestId}`
-    const keyArgs = argKey({ sessionId: request.sessionId })
-    const existing = this.store.commands[key]
-    if (existing?.status === 'done' && existing.argKey === keyArgs)
-      return existing.result as ConnectorStopResult
-    const live = this.options.sessions?.get(request.sessionId)
-    const currentTurn = live === undefined ? undefined : openTurnOf(live.snapshotEvents())
-    const retryRecord =
-      existing?.status === 'attempted' && existing.argKey === keyArgs ? existing : undefined
-    if (
-      retryRecord !== undefined &&
-      (retryRecord.turn === undefined || retryRecord.turn === null)
-    ) {
-      const result: ConnectorStopResult = {
-        stopped: false,
-        notice: 'The earlier stop request observed no live turn.',
-      }
-      this.commitCommand(key, { status: 'done', argKey: keyArgs, turn: null, result })
-      return result
-    }
-    if (retryRecord !== undefined && retryRecord.turn !== currentTurn) {
-      const result: ConnectorStopResult = {
-        stopped: true,
-        notice: 'Stop was already applied to the earlier turn.',
-      }
-      this.commitCommand(key, {
-        status: 'done',
-        argKey: keyArgs,
-        turn: retryRecord.turn,
-        result,
-      })
-      return result
-    }
-    const turn = retryRecord === undefined ? (currentTurn ?? null) : retryRecord.turn
-    this.commitCommand(key, {
-      status: 'attempted',
-      argKey: keyArgs,
-      turn,
-    })
-    let result: ConnectorStopResult
-    try {
-      controller.cancel({ sessionId: request.sessionId })
-      result = { stopped: true, notice: 'Stop requested for the current turn.' }
-    } catch (error) {
-      if (
-        errorCode(error) === 'session/not-found' ||
-        /not found|not attached/i.test(messageOf(error))
-      ) {
-        result = { stopped: false, notice: 'No live turn on this machine.' }
-      } else {
-        throw error
-      }
-    }
-    this.commitCommand(key, {
-      status: 'done',
-      argKey: keyArgs,
-      turn,
-      result,
-    })
-    return result
+  async stopRun(
+    request: {
+      readonly requestId: string
+      readonly sessionId: string
+    },
+    from?: string,
+  ): Promise<ConnectorStopResult> {
+    return await this.adapter.stopRun(this.caller(from), request)
   }
 
   private enqueue(event: ConnectorEvent): void {
@@ -1018,24 +795,24 @@ export class Connector {
   }
 
   /** RPC entry point for local connector operations. */
-  async handle(method: string, params: unknown): Promise<unknown> {
+  async handle(method: string, params: unknown, from?: string): Promise<unknown> {
     const p = (params ?? {}) as Record<string, unknown>
     try {
       switch (method) {
         case 'connector.status':
-          return await this.statusAsync()
+          return await this.statusAsync(from)
         case 'connector.title':
           return typeof p.sessionId === 'string' && p.sessionId.length > 0
-            ? await this.sessionTitle(p.sessionId)
+            ? await this.sessionTitle(p.sessionId, from)
             : {}
         case 'connector.list':
-          return { sessions: await this.listSessions() }
+          return { sessions: await this.listSessions(from) }
         case 'connector.create':
-          return await this.create(p as unknown as ConnectorCreateRequest)
+          return await this.create(p as unknown as ConnectorCreateRequest, from)
         case 'connector.prompt':
-          return await this.prompt(p as unknown as ConnectorPromptRequest)
+          return await this.prompt(p as unknown as ConnectorPromptRequest, from)
         case 'connector.stop':
-          return await this.stopRun(p as unknown as { requestId: string; sessionId: string })
+          return await this.stopRun(p as unknown as { requestId: string; sessionId: string }, from)
         default:
           throw new MeshRpcError('unknown-method', `unknown connector method: ${method}`)
       }

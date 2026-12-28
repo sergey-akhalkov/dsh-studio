@@ -8,12 +8,11 @@
  * the seed peer list, never profile paths.
  */
 import { createCipheriv, createDecipheriv, createHmac, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes, } from 'node:crypto';
-import { createSocket } from 'node:dgram';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, request as httpRequest, } from 'node:http';
 import { hostname, networkInterfaces } from 'node:os';
 import { dirname, join } from 'node:path';
-import { validateRaftClusterConfig } from './raft.js';
+import { MeshDiscovery as SharedMeshDiscovery, validateRaftClusterConfig, } from '@dsh-studio/mesh-core';
 export const DISCOVERY_PACKET_TYPE = 'dsh-telegram-mesh';
 export const DISCOVERY_PROTOCOL_VERSION = 1;
 export const DEFAULT_MESH_PORT = 43170;
@@ -21,7 +20,6 @@ export const DEFAULT_DISCOVERY_PORT = 43171;
 export const DEFAULT_JOIN_PORT = 43172;
 export const DEFAULT_DISCOVERY_INTERVAL_MS = 1500;
 const ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
-const MAX_DISCOVERY_PACKET_BYTES = 2048;
 const MAX_ENROLLMENT_BODY_BYTES = 64 * 1024;
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -50,6 +48,18 @@ export function defaultNodeId(computerName = hostname()) {
         .replace(/^-+|-+$/g, '')
         .slice(0, 64);
     return cleaned === '' ? 'node' : cleaned;
+}
+/** Keep the historical Telegram config shape (no empty worker list). */
+function telegramClusterConfig(value) {
+    const config = validateRaftClusterConfig(value);
+    return {
+        voters: config.voters,
+        ...(config.workers === undefined || config.workers.length === 0
+            ? {}
+            : { workers: config.workers }),
+        ...(config.jointWith === undefined ? {} : { jointWith: config.jointWith }),
+        endpoints: config.endpoints,
+    };
 }
 export function saveAutoClusterState(path, state) {
     mkdirSync(dirname(path), { recursive: true });
@@ -87,7 +97,7 @@ export function loadAutoClusterState(path) {
     }
     if (!isPort(raw.meshPort))
         throw new Error('auto cluster state meshPort is invalid');
-    const seed = validateRaftClusterConfig(raw.seed);
+    const seed = telegramClusterConfig(raw.seed);
     return {
         schema: 1,
         nodeId: raw.nodeId,
@@ -106,46 +116,23 @@ export function readPersistedClusterConfig(stateDir, nodeId) {
         return undefined;
     try {
         const raw = JSON.parse(readFileSync(path, 'utf8'));
-        if (!isRecord(raw) || !Array.isArray(raw.log))
+        if (!isRecord(raw))
             return undefined;
-        for (let index = raw.log.length - 1; index >= 0; index -= 1) {
-            const entry = raw.log[index];
+        const entries = Array.isArray(raw.log) ? raw.log : Array.isArray(raw.entries) ? raw.entries : [];
+        for (let index = entries.length - 1; index >= 0; index -= 1) {
+            const entry = entries[index];
             if (isRecord(entry) && entry.config !== undefined) {
-                return validateRaftClusterConfig(entry.config);
+                return telegramClusterConfig(entry.config);
             }
+        }
+        if (isRecord(raw.snapshot) && raw.snapshot.config !== undefined) {
+            return telegramClusterConfig(raw.snapshot.config);
         }
     }
     catch {
         return undefined;
     }
     return undefined;
-}
-function discoveryProof(psk, clusterId, nodeId, label, port, ts) {
-    return createHmac('sha256', psk)
-        .update(['member', clusterId, nodeId, label, String(port), String(ts)].join('\n'), 'utf8')
-        .digest('hex');
-}
-function localIPv4() {
-    const result = [];
-    for (const entries of Object.values(networkInterfaces())) {
-        for (const entry of entries ?? []) {
-            if (entry.family !== 'IPv4' || entry.internal)
-                continue;
-            const addressParts = entry.address.split('.').map(Number);
-            const maskParts = entry.netmask.split('.').map(Number);
-            if (addressParts.length !== 4 || maskParts.length !== 4)
-                continue;
-            const broadcastParts = addressParts.map((part, index) => {
-                const mask = maskParts[index] ?? 0;
-                return (part & mask) | (~mask & 255);
-            });
-            result.push({
-                address: entry.address,
-                broadcast: broadcastParts.join('.'),
-            });
-        }
-    }
-    return result;
 }
 /**
  * Prefer a real private LAN interface over VPN, WSL/Hyper-V and point-to-point
@@ -156,10 +143,12 @@ export function pickAdvertiseHost() {
     if (override !== undefined && override !== '')
         return override;
     const candidates = [];
+    let fallback;
     for (const [name, entries] of Object.entries(networkInterfaces())) {
         for (const entry of entries ?? []) {
             if (entry.family !== 'IPv4' || entry.internal)
                 continue;
+            fallback ??= entry.address;
             if (entry.address.startsWith('169.254.'))
                 continue;
             const lower = name.toLowerCase();
@@ -180,201 +169,87 @@ export function pickAdvertiseHost() {
         }
     }
     candidates.sort((left, right) => right.score - left.score || left.address.localeCompare(right.address));
-    return candidates[0]?.address ?? localIPv4()[0]?.address ?? '127.0.0.1';
+    return candidates[0]?.address ?? fallback ?? '127.0.0.1';
 }
 /** UDP LAN discovery with token-authenticated member announcements and joinable candidates. */
+const DISCOVERY_PROOF_PREFIX = `member\n${DISCOVERY_PACKET_TYPE}\n${DISCOVERY_PROTOCOL_VERSION}\n`;
+/** HMAC policy over the core's canonical proof input, wire-compatible with older Telegram peers. */
+function telegramMemberAuthenticator(psk) {
+    const digest = (input) => {
+        const legacy = input.startsWith(DISCOVERY_PROOF_PREFIX)
+            ? `member\n${input.slice(DISCOVERY_PROOF_PREFIX.length)}`
+            : input;
+        return createHmac('sha256', psk)
+            .update(legacy, 'utf8')
+            .digest('hex');
+    };
+    return {
+        clusterId: psk === undefined ? 'unconfigured' : clusterIdOf(psk),
+        sign: (input) => (psk === undefined ? '' : digest(input)),
+        verify: (input, proof) => psk !== undefined && proof === digest(input),
+    };
+}
+/** Telegram-named wrapper over the shared generic UDP discovery implementation. */
 export class MeshDiscovery {
-    options;
-    socket;
-    timer;
-    stopped = false;
-    targets;
-    targetPorts;
-    intervalMs;
     boundPort;
-    bound = false;
+    discovery;
+    stopped = false;
     constructor(options) {
-        this.options = options;
         if (!ID_PATTERN.test(options.nodeId))
             throw new Error('discovery nodeId is invalid');
         if (!isPort(options.port))
             throw new Error('discovery port is invalid');
-        this.socket = createSocket({ type: 'udp4', reuseAddr: true });
-        this.intervalMs = options.announceIntervalMs ?? DEFAULT_DISCOVERY_INTERVAL_MS;
         this.boundPort = options.discoveryPort;
-        const defaults = [...localIPv4().map((entry) => entry.broadcast), '255.255.255.255'];
-        const targets = options.targets === undefined || options.targets.length === 0 ? defaults : options.targets;
-        this.targets = [...new Set(targets)].filter((target) => target.trim() !== '');
-        this.targetPorts =
-            options.targetPorts === undefined || options.targetPorts.length === 0
-                ? [options.discoveryPort]
-                : options.targetPorts;
+        const targets = options.targets !== undefined && options.targets.length > 0 ? options.targets : undefined;
+        const targetPorts = options.targetPorts !== undefined && options.targetPorts.length > 0
+            ? options.targetPorts
+            : undefined;
+        this.discovery = new SharedMeshDiscovery({
+            role: options.role,
+            protocol: DISCOVERY_PACKET_TYPE,
+            nodeId: options.nodeId,
+            label: options.label,
+            port: options.port,
+            discoveryPort: options.discoveryPort,
+            ...(options.joinPort === undefined ? {} : { joinPort: options.joinPort }),
+            ...(options.publicKey === undefined ? {} : { publicKey: options.publicKey }),
+            ...(options.role === 'member'
+                ? {
+                    authenticator: telegramMemberAuthenticator(options.psk),
+                    ...(options.onCandidate === undefined ? {} : { onCandidate: options.onCandidate }),
+                    ...(options.onMember === undefined ? {} : { onMember: options.onMember }),
+                }
+                : {}),
+            ...(targets === undefined ? {} : { targets }),
+            ...(targetPorts === undefined ? {} : { targetPorts }),
+            ...(options.announceIntervalMs === undefined
+                ? {}
+                : { announceIntervalMs: options.announceIntervalMs }),
+        });
     }
     async start() {
         if (this.stopped)
             throw new Error('discovery is stopped');
-        if (this.bound)
-            return;
-        this.socket.on('message', (message, rinfo) => this.onMessage(message, rinfo));
-        this.socket.on('error', () => undefined);
-        await new Promise((resolve, reject) => {
-            const onError = (error) => {
-                this.socket.off('listening', onListening);
-                reject(error);
-            };
-            const onListening = () => {
-                this.socket.off('error', onError);
-                resolve();
-            };
-            this.socket.once('error', onError);
-            this.socket.once('listening', onListening);
-            this.socket.bind(this.options.discoveryPort, '0.0.0.0');
-        });
-        this.socket.setBroadcast(true);
-        this.bound = true;
-        this.announce();
-        this.timer = setInterval(() => this.announce(), this.intervalMs);
-        this.timer.unref?.();
+        await this.discovery.start();
     }
     get isListening() {
-        return this.bound && !this.stopped;
+        return !this.stopped && this.discovery.isListening;
     }
     stop() {
         if (this.stopped)
             return Promise.resolve();
         this.stopped = true;
-        if (this.timer !== undefined)
-            clearInterval(this.timer);
-        this.timer = undefined;
-        return new Promise((resolve) => {
-            if (!this.bound) {
-                resolve();
-                return;
-            }
-            this.socket.close(() => resolve());
-        });
+        return this.discovery.stop();
     }
-    /** Send an immediate announcement; also used to acknowledge a newly joined roster. */
+    /** Send an immediate announcement; safe before start and after stop. */
     announce() {
-        if (this.stopped || !this.bound)
+        if (this.stopped)
             return;
-        const ts = Date.now();
-        let packet;
-        if (this.options.role === 'member') {
-            const psk = this.options.psk;
-            if (psk === undefined)
-                return;
-            const clusterId = clusterIdOf(psk);
-            const label = this.options.label.trim().slice(0, 78) || this.options.nodeId;
-            packet = JSON.stringify({
-                t: DISCOVERY_PACKET_TYPE,
-                v: DISCOVERY_PROTOCOL_VERSION,
-                kind: 'member',
-                clusterId,
-                nodeId: this.options.nodeId,
-                label,
-                port: this.options.port,
-                ts,
-                proof: discoveryProof(psk, clusterId, this.options.nodeId, label, this.options.port, ts),
-            });
-        }
-        else {
-            if (this.options.joinPort === undefined ||
-                !isPort(this.options.joinPort) ||
-                this.options.publicKey === undefined) {
-                return;
-            }
-            packet = JSON.stringify({
-                t: DISCOVERY_PACKET_TYPE,
-                v: DISCOVERY_PROTOCOL_VERSION,
-                kind: 'available',
-                nodeId: this.options.nodeId,
-                label: this.options.label,
-                port: this.options.port,
-                joinPort: this.options.joinPort,
-                publicKey: this.options.publicKey,
-                ts,
-            });
-        }
-        const bytes = Buffer.from(packet, 'utf8');
-        for (const target of this.targets) {
-            for (const port of this.targetPorts) {
-                try {
-                    this.socket.send(bytes, port, target, () => undefined);
-                }
-                catch {
-                    // A broadcast on an interface without a route must not stop discovery.
-                }
-            }
-        }
+        this.discovery.announce();
     }
     /** Inject a packet in tests without a network, using the same validation path. */
     handlePacket(raw, rinfo) {
-        if (raw.length > MAX_DISCOVERY_PACKET_BYTES)
-            return;
-        let parsed;
-        try {
-            parsed = JSON.parse(raw.toString('utf8'));
-        }
-        catch {
-            return;
-        }
-        if (!isRecord(parsed))
-            return;
-        if (parsed.t !== DISCOVERY_PACKET_TYPE || parsed.v !== DISCOVERY_PROTOCOL_VERSION)
-            return;
-        if (typeof parsed.nodeId !== 'string' || !ID_PATTERN.test(parsed.nodeId))
-            return;
-        if (parsed.nodeId === this.options.nodeId)
-            return;
-        if (!isPort(parsed.port))
-            return;
-        if (typeof parsed.ts !== 'number' || !Number.isFinite(parsed.ts))
-            return;
-        if (Math.abs(Date.now() - parsed.ts) > 120_000)
-            return;
-        const label = typeof parsed.label === 'string' && parsed.label.trim() !== ''
-            ? parsed.label.trim().slice(0, 80)
-            : parsed.nodeId;
-        if (parsed.kind === 'member') {
-            const psk = this.options.psk;
-            if (psk === undefined || this.options.role !== 'member')
-                return;
-            if (typeof parsed.clusterId !== 'string' || parsed.clusterId !== clusterIdOf(psk))
-                return;
-            if (typeof parsed.proof !== 'string')
-                return;
-            const expected = discoveryProof(psk, parsed.clusterId, parsed.nodeId, label, parsed.port, parsed.ts);
-            if (parsed.proof !== expected)
-                return;
-            this.options.onMember?.({
-                nodeId: parsed.nodeId,
-                label,
-                host: rinfo.address,
-                port: parsed.port,
-            });
-            return;
-        }
-        if (parsed.kind === 'available') {
-            if (this.options.role !== 'member' || this.options.onCandidate === undefined)
-                return;
-            if (!isPort(parsed.joinPort) || typeof parsed.publicKey !== 'string')
-                return;
-            if (parsed.publicKey.length < 32 || parsed.publicKey.length > 2048)
-                return;
-            this.options.onCandidate?.({
-                nodeId: parsed.nodeId,
-                label,
-                host: rinfo.address,
-                port: parsed.port,
-                joinPort: parsed.joinPort,
-                publicKey: parsed.publicKey,
-                seenAt: Date.now(),
-            });
-        }
-    }
-    onMessage(message, rinfo) {
-        this.handlePacket(message, { address: rinfo.address });
+        this.discovery.handlePacket(raw, rinfo);
     }
 }
 function enrollmentKey(shared) {
@@ -457,7 +332,7 @@ function validateEnrollmentPayload(value) {
     }
     if (!isPort(value.meshPort))
         throw new Error('enrollment meshPort is invalid');
-    const seed = validateRaftClusterConfig(value.seed);
+    const seed = telegramClusterConfig(value.seed);
     return {
         schema: 1,
         token: value.token.trim(),

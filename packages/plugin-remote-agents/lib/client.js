@@ -1,0 +1,3769 @@
+window.__ModuleLoader__.load({
+  id: "@dsh-studio/plugin-remote-agents",
+  factory: (require) => {
+    var module = { exports: {} };
+    var exports = module.exports;
+    "use strict";
+    var __defProp = Object.defineProperty;
+    var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    var __getOwnPropNames = Object.getOwnPropertyNames;
+    var __hasOwnProp = Object.prototype.hasOwnProperty;
+    var __export = (target, all) => {
+      for (var name2 in all)
+        __defProp(target, name2, { get: all[name2], enumerable: true });
+    };
+    var __copyProps = (to, from, except, desc) => {
+      if (from && typeof from === "object" || typeof from === "function") {
+        for (let key of __getOwnPropNames(from))
+          if (!__hasOwnProp.call(to, key) && key !== except)
+            __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+      }
+      return to;
+    };
+    var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+
+    // packages/plugin-remote-agents/src/client/index.tsx
+    var index_exports = {};
+    __export(index_exports, {
+      WorkspacesRenderBoundary: () => WorkspacesRenderBoundary,
+      apply: () => apply,
+      name: () => name
+    });
+    module.exports = __toCommonJS(index_exports);
+    var import_react4 = require("react");
+
+    // packages/plugin-remote-agents/src/client/locale.ts
+    var NS = "dsh-studio-remote-agents";
+    var RU = {
+      "Remote subordinary agents": "\u0423\u0434\u0430\u043B\u0451\u043D\u043D\u044B\u0435 \u043F\u043E\u0434\u0447\u0438\u043D\u0451\u043D\u043D\u044B\u0435 \u0430\u0433\u0435\u043D\u0442\u044B",
+      "Lead agent": "\u0412\u0435\u0434\u0443\u0449\u0438\u0439 \u0430\u0433\u0435\u043D\u0442",
+      "PC: {node}": "\u041F\u041A: {node}",
+      "Task: {task}": "\u0417\u0430\u0434\u0430\u0447\u0430: {task}",
+      "Waiting for owner approval or answer": "\u041E\u0436\u0438\u0434\u0430\u0435\u0442 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u044F \u0438\u043B\u0438 \u043E\u0442\u0432\u0435\u0442\u0430 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430",
+      "no contact yet": "\u043A\u043E\u043D\u0442\u0430\u043A\u0442\u0430 \u0435\u0449\u0451 \u043D\u0435 \u0431\u044B\u043B\u043E",
+      Online: "\u041E\u043D\u043B\u0430\u0439\u043D",
+      online: "\u043E\u043D\u043B\u0430\u0439\u043D",
+      Checking: "\u041F\u0440\u043E\u0432\u0435\u0440\u043A\u0430",
+      "Checking\u2026": "\u041F\u0440\u043E\u0432\u0435\u0440\u043A\u0430\u2026",
+      checking: "\u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0430",
+      Offline: "\u041E\u0444\u043B\u0430\u0439\u043D",
+      offline: "\u043E\u0444\u043B\u0430\u0439\u043D",
+      "Needs you": "\u041D\u0443\u0436\u043D\u043E \u0432\u0430\u0448\u0435 \u0434\u0435\u0439\u0441\u0442\u0432\u0438\u0435",
+      Running: "\u0412\u044B\u043F\u043E\u043B\u043D\u044F\u0435\u0442\u0441\u044F",
+      Archived: "\u0412 \u0430\u0440\u0445\u0438\u0432\u0435",
+      Done: "\u0413\u043E\u0442\u043E\u0432\u043E",
+      leader: "\u043B\u0438\u0434\u0435\u0440",
+      lead: "\u0432\u0435\u0434\u0443\u0449\u0438\u0439",
+      helper: "\u043F\u043E\u043C\u043E\u0449\u043D\u0438\u043A",
+      configured: "\u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043D\u043E",
+      "enabled-unconfigured": "\u0432\u043A\u043B\u044E\u0447\u0435\u043D\u043E, \u043D\u0435 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043D\u043E",
+      disabled: "\u043E\u0442\u043A\u043B\u044E\u0447\u0435\u043D\u043E",
+      voter: "\u0438\u0437\u0431\u0438\u0440\u0430\u0442\u0435\u043B\u044C",
+      worker: "\u0438\u0441\u043F\u043E\u043B\u043D\u0438\u0442\u0435\u043B\u044C",
+      both: "\u0438\u0437\u0431\u0438\u0440\u0430\u0442\u0435\u043B\u044C \u0438 \u0438\u0441\u043F\u043E\u043B\u043D\u0438\u0442\u0435\u043B\u044C",
+      running: "\u0432\u044B\u043F\u043E\u043B\u043D\u044F\u0435\u0442\u0441\u044F",
+      stopped: "\u043E\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u043E",
+      unavailable: "\u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E",
+      "{status} \xB7 last contact {time}": "{status} \xB7 \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0439 \u043A\u043E\u043D\u0442\u0430\u043A\u0442 {time}",
+      "{label} workspaces": "\u0420\u0430\u0431\u043E\u0447\u0438\u0435 \u043E\u0431\u043B\u0430\u0441\u0442\u0438 {label}",
+      "No workspaces reported": "\u0420\u0430\u0431\u043E\u0447\u0438\u0435 \u043E\u0431\u043B\u0430\u0441\u0442\u0438 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u044B",
+      "PC offline \xB7 last contact {time}": "\u041F\u041A \u043E\u0444\u043B\u0430\u0439\u043D \xB7 \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0439 \u043A\u043E\u043D\u0442\u0430\u043A\u0442 {time}",
+      "Offline \xB7 last known tree \xB7 {time}": "\u041E\u0444\u043B\u0430\u0439\u043D \xB7 \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0435\u0435 \u0438\u0437\u0432\u0435\u0441\u0442\u043D\u043E\u0435 \u0434\u0435\u0440\u0435\u0432\u043E \xB7 {time}",
+      "No sessions": "\u041D\u0435\u0442 \u0441\u0435\u0441\u0441\u0438\u0439",
+      Workspaces: "\u0420\u0430\u0431\u043E\u0447\u0438\u0435 \u043E\u0431\u043B\u0430\u0441\u0442\u0438",
+      "New Session": "\u041D\u043E\u0432\u0430\u044F \u0441\u0435\u0441\u0441\u0438\u044F",
+      "Add workspace": "\u0414\u043E\u0431\u0430\u0432\u0438\u0442\u044C \u0440\u0430\u0431\u043E\u0447\u0443\u044E \u043E\u0431\u043B\u0430\u0441\u0442\u044C",
+      "Search workspaces and sessions": "\u041F\u043E\u0438\u0441\u043A \u043F\u043E \u0440\u0430\u0431\u043E\u0447\u0438\u043C \u043E\u0431\u043B\u0430\u0441\u0442\u044F\u043C \u0438 \u0441\u0435\u0441\u0441\u0438\u044F\u043C",
+      "local Workspaces action failed": "\u043D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0432\u044B\u043F\u043E\u043B\u043D\u0438\u0442\u044C \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0435 \u0434\u0435\u0439\u0441\u0442\u0432\u0438\u0435 Workspaces",
+      "Remote Agents: {error} \xB7 local Workspaces unavailable in the override": "\u0423\u0434\u0430\u043B\u0451\u043D\u043D\u044B\u0435 \u0430\u0433\u0435\u043D\u0442\u044B: {error} \xB7 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 Workspaces \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u044B \u0432 \u043F\u0435\u0440\u0435\u043E\u043F\u0440\u0435\u0434\u0435\u043B\u0435\u043D\u0438\u0438",
+      "Catalog refresh failed: {error}": "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0431\u043D\u043E\u0432\u0438\u0442\u044C \u043A\u0430\u0442\u0430\u043B\u043E\u0433: {error}",
+      "{node}: {message}": "{node}: {message}",
+      "No paired PCs yet": "\u0421\u043F\u0430\u0440\u0435\u043D\u043D\u044B\u0445 \u041F\u041A \u043F\u043E\u043A\u0430 \u043D\u0435\u0442",
+      "Loading PCs\u2026": "\u0417\u0430\u0433\u0440\u0443\u0437\u043A\u0430 \u041F\u041A\u2026",
+      "Remote Agents is not configured": "\u0423\u0434\u0430\u043B\u0451\u043D\u043D\u044B\u0435 \u0430\u0433\u0435\u043D\u0442\u044B \u043D\u0435 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043D\u044B",
+      Local: "\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u043E",
+      native: "\u0441\u0442\u0430\u043D\u0434\u0430\u0440\u0442\u043D\u044B\u0439",
+      "Toggle workspace {title}": "\u0421\u0432\u0435\u0440\u043D\u0443\u0442\u044C \u0438\u043B\u0438 \u0440\u0430\u0437\u0432\u0435\u0440\u043D\u0443\u0442\u044C \u0440\u0430\u0431\u043E\u0447\u0443\u044E \u043E\u0431\u043B\u0430\u0441\u0442\u044C {title}",
+      "New Session in this workspace": "\u041D\u043E\u0432\u0430\u044F \u0441\u0435\u0441\u0441\u0438\u044F \u0432 \u044D\u0442\u043E\u0439 \u0440\u0430\u0431\u043E\u0447\u0435\u0439 \u043E\u0431\u043B\u0430\u0441\u0442\u0438",
+      "New Session in {title}": "\u041D\u043E\u0432\u0430\u044F \u0441\u0435\u0441\u0441\u0438\u044F \u0432 {title}",
+      "Edit workspace": "\u0418\u0437\u043C\u0435\u043D\u0438\u0442\u044C \u0440\u0430\u0431\u043E\u0447\u0443\u044E \u043E\u0431\u043B\u0430\u0441\u0442\u044C",
+      "Edit workspace {title}": "\u0418\u0437\u043C\u0435\u043D\u0438\u0442\u044C \u0440\u0430\u0431\u043E\u0447\u0443\u044E \u043E\u0431\u043B\u0430\u0441\u0442\u044C {title}",
+      "Delete workspace": "\u0423\u0434\u0430\u043B\u0438\u0442\u044C \u0440\u0430\u0431\u043E\u0447\u0443\u044E \u043E\u0431\u043B\u0430\u0441\u0442\u044C",
+      'Delete workspace "{title}"?': "\u0423\u0434\u0430\u043B\u0438\u0442\u044C \u0440\u0430\u0431\u043E\u0447\u0443\u044E \u043E\u0431\u043B\u0430\u0441\u0442\u044C \xAB{title}\xBB?",
+      "Unarchive session": "\u0412\u0435\u0440\u043D\u0443\u0442\u044C \u0441\u0435\u0441\u0441\u0438\u044E \u0438\u0437 \u0430\u0440\u0445\u0438\u0432\u0430",
+      "Unarchive {title}": "\u0412\u0435\u0440\u043D\u0443\u0442\u044C \u0438\u0437 \u0430\u0440\u0445\u0438\u0432\u0430 {title}",
+      "Unpin session": "\u041E\u0442\u043A\u0440\u0435\u043F\u0438\u0442\u044C \u0441\u0435\u0441\u0441\u0438\u044E",
+      "Pin session": "\u0417\u0430\u043A\u0440\u0435\u043F\u0438\u0442\u044C \u0441\u0435\u0441\u0441\u0438\u044E",
+      "Unpin {title}": "\u041E\u0442\u043A\u0440\u0435\u043F\u0438\u0442\u044C {title}",
+      "Pin {title}": "\u0417\u0430\u043A\u0440\u0435\u043F\u0438\u0442\u044C {title}",
+      "Archive session": "\u0410\u0440\u0445\u0438\u0432\u0438\u0440\u043E\u0432\u0430\u0442\u044C \u0441\u0435\u0441\u0441\u0438\u044E",
+      "Archive {title}": "\u0410\u0440\u0445\u0438\u0432\u0438\u0440\u043E\u0432\u0430\u0442\u044C {title}",
+      "Expand Workspaces": "\u0420\u0430\u0437\u0432\u0435\u0440\u043D\u0443\u0442\u044C Workspaces",
+      Open: "\u041E\u0442\u043A\u0440\u044B\u0442\u044C",
+      Rename: "\u041F\u0435\u0440\u0435\u0438\u043C\u0435\u043D\u043E\u0432\u0430\u0442\u044C",
+      "Rename session": "\u041F\u0435\u0440\u0435\u0438\u043C\u0435\u043D\u043E\u0432\u0430\u0442\u044C \u0441\u0435\u0441\u0441\u0438\u044E",
+      "Rename workspace": "\u041F\u0435\u0440\u0435\u0438\u043C\u0435\u043D\u043E\u0432\u0430\u0442\u044C \u0440\u0430\u0431\u043E\u0447\u0443\u044E \u043E\u0431\u043B\u0430\u0441\u0442\u044C",
+      Delete: "\u0423\u0434\u0430\u043B\u0438\u0442\u044C",
+      "Save name": "\u0421\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C \u0438\u043C\u044F",
+      Cancel: "\u041E\u0442\u043C\u0435\u043D\u0430",
+      "Session name": "\u0418\u043C\u044F \u0441\u0435\u0441\u0441\u0438\u0438",
+      "Workspace name": "\u0418\u043C\u044F \u0440\u0430\u0431\u043E\u0447\u0435\u0439 \u043E\u0431\u043B\u0430\u0441\u0442\u0438",
+      "Unsupported local Workspaces action": "\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0435 \u0434\u0435\u0439\u0441\u0442\u0432\u0438\u0435 Workspaces \u043D\u0435 \u043F\u043E\u0434\u0434\u0435\u0440\u0436\u0438\u0432\u0430\u0435\u0442\u0441\u044F \u0442\u0435\u043A\u0443\u0449\u0438\u043C DSH host",
+      "Rename failed": "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u0435\u0440\u0435\u0438\u043C\u0435\u043D\u043E\u0432\u0430\u0442\u044C",
+      "Action menu": "\u041C\u0435\u043D\u044E \u0434\u0435\u0439\u0441\u0442\u0432\u0438\u0439",
+      Retry: "\u041F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u044C",
+      Question: "\u0412\u043E\u043F\u0440\u043E\u0441",
+      "The session asked a question without structured details.": "\u0421\u0435\u0441\u0441\u0438\u044F \u0437\u0430\u0434\u0430\u043B\u0430 \u0432\u043E\u043F\u0440\u043E\u0441 \u0431\u0435\u0437 \u0441\u0442\u0440\u0443\u043A\u0442\u0443\u0440\u0438\u0440\u043E\u0432\u0430\u043D\u043D\u044B\u0445 \u0434\u0435\u0442\u0430\u043B\u0435\u0439.",
+      "Your answer": "\u0412\u0430\u0448 \u043E\u0442\u0432\u0435\u0442",
+      "Answer to {question}": "\u041E\u0442\u0432\u0435\u0442 \u043D\u0430 {question}",
+      "Submit answer": "\u041E\u0442\u043F\u0440\u0430\u0432\u0438\u0442\u044C \u043E\u0442\u0432\u0435\u0442",
+      "Remote answers may require owner verification on this PC.": "\u0423\u0434\u0430\u043B\u0451\u043D\u043D\u044B\u0435 \u043E\u0442\u0432\u0435\u0442\u044B \u043C\u043E\u0433\u0443\u0442 \u0442\u0440\u0435\u0431\u043E\u0432\u0430\u0442\u044C \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u044F \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430 \u043D\u0430 \u044D\u0442\u043E\u043C \u041F\u041A.",
+      You: "\u0412\u044B",
+      Assistant: "\u0410\u0441\u0441\u0438\u0441\u0442\u0435\u043D\u0442",
+      "Loading history\u2026": "\u0417\u0430\u0433\u0440\u0443\u0437\u043A\u0430 \u0438\u0441\u0442\u043E\u0440\u0438\u0438\u2026",
+      "Load earlier history": "\u0417\u0430\u0433\u0440\u0443\u0437\u0438\u0442\u044C \u0431\u043E\u043B\u0435\u0435 \u0440\u0430\u043D\u043D\u044E\u044E \u0438\u0441\u0442\u043E\u0440\u0438\u044E",
+      "Loading earlier history\u2026": "\u0417\u0430\u0433\u0440\u0443\u0437\u043A\u0430 \u0431\u043E\u043B\u0435\u0435 \u0440\u0430\u043D\u043D\u0435\u0439 \u0438\u0441\u0442\u043E\u0440\u0438\u0438\u2026",
+      "Last known": "\u041F\u043E\u0441\u043B\u0435\u0434\u043D\u0435\u0435 \u0438\u0437\u0432\u0435\u0441\u0442\u043D\u043E\u0435",
+      "No events in this session yet.": "\u0412 \u044D\u0442\u043E\u0439 \u0441\u0435\u0441\u0441\u0438\u0438 \u043F\u043E\u043A\u0430 \u043D\u0435\u0442 \u0441\u043E\u0431\u044B\u0442\u0438\u0439.",
+      "Owner verification: {error}": "\u041F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u0435 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430: {error}",
+      "Message the remote session": "\u041D\u0430\u043F\u0438\u0441\u0430\u0442\u044C \u0432 \u0443\u0434\u0430\u043B\u0451\u043D\u043D\u0443\u044E \u0441\u0435\u0441\u0441\u0438\u044E",
+      "Offline \u2014 history is read-only": "\u041E\u0444\u043B\u0430\u0439\u043D \u2014 \u0438\u0441\u0442\u043E\u0440\u0438\u044F \u0442\u043E\u043B\u044C\u043A\u043E \u0434\u043B\u044F \u0447\u0442\u0435\u043D\u0438\u044F",
+      "This session cannot accept messages": "\u042D\u0442\u0430 \u0441\u0435\u0441\u0441\u0438\u044F \u043D\u0435 \u043F\u0440\u0438\u043D\u0438\u043C\u0430\u0435\u0442 \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u044F",
+      Send: "\u041E\u0442\u043F\u0440\u0430\u0432\u0438\u0442\u044C",
+      "Workspace: {title}": "\u0420\u0430\u0431\u043E\u0447\u0430\u044F \u043E\u0431\u043B\u0430\u0441\u0442\u044C: {title}",
+      unassigned: "\u043D\u0435 \u043D\u0430\u0437\u043D\u0430\u0447\u0435\u043D\u0430",
+      Environment: "\u041E\u043A\u0440\u0443\u0436\u0435\u043D\u0438\u0435",
+      Subagents: "\u0421\u0443\u0431\u0430\u0433\u0435\u043D\u0442\u044B",
+      "Waiting for you": "\u041E\u0436\u0438\u0434\u0430\u0435\u0442 \u0432\u0430\u0441",
+      None: "\u041D\u0435\u0442",
+      "No subagents": "\u041D\u0435\u0442 \u0441\u0443\u0431\u0430\u0433\u0435\u043D\u0442\u043E\u0432",
+      "Approval needed: {tool}": "\u0422\u0440\u0435\u0431\u0443\u0435\u0442\u0441\u044F \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u0435: {tool}",
+      Allow: "\u0420\u0430\u0437\u0440\u0435\u0448\u0438\u0442\u044C",
+      Deny: "\u0417\u0430\u043F\u0440\u0435\u0442\u0438\u0442\u044C",
+      "Decided as the local owner UI on this PC.": "\u0420\u0435\u0448\u0435\u043D\u0438\u0435 \u043F\u0440\u0438\u043D\u044F\u0442\u043E \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u043C \u0438\u043D\u0442\u0435\u0440\u0444\u0435\u0439\u0441\u043E\u043C \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430 \u043D\u0430 \u044D\u0442\u043E\u043C \u041F\u041A.",
+      "Opens this PC\u2019s loopback owner page for user verification.": "\u041E\u0442\u043A\u0440\u043E\u0435\u0442 loopback-\u0441\u0442\u0440\u0430\u043D\u0438\u0446\u0443 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430 \u043D\u0430 \u044D\u0442\u043E\u043C \u041F\u041A \u0434\u043B\u044F \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0438 \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u044F.",
+      "Return to conversation": "\u0412\u0435\u0440\u043D\u0443\u0442\u044C\u0441\u044F \u043A \u0440\u0430\u0437\u0433\u043E\u0432\u043E\u0440\u0443",
+      "Return to previous session": "\u0412\u0435\u0440\u043D\u0443\u0442\u044C\u0441\u044F \u043A \u043F\u0440\u0435\u0434\u044B\u0434\u0443\u0449\u0435\u0439 \u0441\u0435\u0441\u0441\u0438\u0438",
+      "Remote session": "\u0423\u0434\u0430\u043B\u0451\u043D\u043D\u0430\u044F \u0441\u0435\u0441\u0441\u0438\u044F",
+      "{node} is offline \u2014 showing the last loaded history as read-only. Sending and decisions are disabled. Drafts are preserved and not auto-sent. Select Retry to reconnect.": "{node} \u043E\u0444\u043B\u0430\u0439\u043D \u2014 \u043F\u043E\u043A\u0430\u0437\u0430\u043D\u0430 \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u044F\u044F \u0437\u0430\u0433\u0440\u0443\u0436\u0435\u043D\u043D\u0430\u044F \u0438\u0441\u0442\u043E\u0440\u0438\u044F \u0442\u043E\u043B\u044C\u043A\u043E \u0434\u043B\u044F \u0447\u0442\u0435\u043D\u0438\u044F. \u041E\u0442\u043F\u0440\u0430\u0432\u043A\u0430 \u0438 \u0440\u0435\u0448\u0435\u043D\u0438\u044F \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u044B. \u0427\u0435\u0440\u043D\u043E\u0432\u0438\u043A\u0438 \u0441\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u044B \u0438 \u043D\u0435 \u043E\u0442\u043F\u0440\u0430\u0432\u043B\u044F\u044E\u0442\u0441\u044F \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438. \u041D\u0430\u0436\u043C\u0438\u0442\u0435 \xAB\u041F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u044C\xBB, \u0447\u0442\u043E\u0431\u044B \u043F\u0435\u0440\u0435\u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u0442\u044C\u0441\u044F.",
+      "Waiting for owner verification ({label}) in the system browser.": "\u041E\u0436\u0438\u0434\u0430\u043D\u0438\u0435 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u044F \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430 ({label}) \u0432 \u0441\u0438\u0441\u0442\u0435\u043C\u043D\u043E\u043C \u0431\u0440\u0430\u0443\u0437\u0435\u0440\u0435.",
+      "Open owner verification page": "\u041E\u0442\u043A\u0440\u044B\u0442\u044C \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u0443 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u044F \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430",
+      ". The decision applies only after the waiting PC confirms it.": ". \u0420\u0435\u0448\u0435\u043D\u0438\u0435 \u043F\u0440\u0438\u043C\u0435\u043D\u0438\u0442\u0441\u044F \u0442\u043E\u043B\u044C\u043A\u043E \u043F\u043E\u0441\u043B\u0435 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u044F \u043E\u0436\u0438\u0434\u0430\u044E\u0449\u0438\u043C \u041F\u041A.",
+      "Select a remote session in Workspaces.": "\u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u0443\u0434\u0430\u043B\u0451\u043D\u043D\u0443\u044E \u0441\u0435\u0441\u0441\u0438\u044E \u0432 Workspaces.",
+      "Remote session history": "\u0418\u0441\u0442\u043E\u0440\u0438\u044F \u0443\u0434\u0430\u043B\u0451\u043D\u043D\u043E\u0439 \u0441\u0435\u0441\u0441\u0438\u0438",
+      "Session panel": "\u041F\u0430\u043D\u0435\u043B\u044C \u0441\u0435\u0441\u0441\u0438\u0438",
+      Stop: "\u041E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C",
+      "Stop accepted.": "\u041E\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0430 \u043F\u0440\u0438\u043D\u044F\u0442\u0430.",
+      "Stop refused{detail}": "\u041E\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0430 \u043E\u0442\u043A\u043B\u043E\u043D\u0435\u043D\u0430{detail}",
+      "Stop outcome unknown; retry reuses this request id{detail}": "\u0420\u0435\u0437\u0443\u043B\u044C\u0442\u0430\u0442 \u043E\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0438 \u043D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u0435\u043D; \u043F\u043E\u0432\u0442\u043E\u0440 \u0438\u0441\u043F\u043E\u043B\u044C\u0437\u0443\u0435\u0442 \u044D\u0442\u043E\u0442 \u0436\u0435 request id{detail}",
+      "Stop outcome unknown; retry reuses this request id: {message}": "\u0420\u0435\u0437\u0443\u043B\u044C\u0442\u0430\u0442 \u043E\u0441\u0442\u0430\u043D\u043E\u0432\u043A\u0438 \u043D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u0435\u043D; \u043F\u043E\u0432\u0442\u043E\u0440 \u0438\u0441\u043F\u043E\u043B\u044C\u0437\u0443\u0435\u0442 \u044D\u0442\u043E\u0442 \u0436\u0435 request id: {message}",
+      "Send refused{detail}": "\u041E\u0442\u043F\u0440\u0430\u0432\u043A\u0430 \u043E\u0442\u043A\u043B\u043E\u043D\u0435\u043D\u0430{detail}",
+      "Send outcome unknown; retry reuses this request id{detail}": "\u0420\u0435\u0437\u0443\u043B\u044C\u0442\u0430\u0442 \u043E\u0442\u043F\u0440\u0430\u0432\u043A\u0438 \u043D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u0435\u043D; \u043F\u043E\u0432\u0442\u043E\u0440 \u0438\u0441\u043F\u043E\u043B\u044C\u0437\u0443\u0435\u0442 \u044D\u0442\u043E\u0442 \u0436\u0435 request id{detail}",
+      "Send {outcome}{detail}": "\u041E\u0442\u043F\u0440\u0430\u0432\u043A\u0430: {outcome}{detail}",
+      "Send outcome unknown; retry reuses this request id: {message}": "\u0420\u0435\u0437\u0443\u043B\u044C\u0442\u0430\u0442 \u043E\u0442\u043F\u0440\u0430\u0432\u043A\u0438 \u043D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u0435\u043D; \u043F\u043E\u0432\u0442\u043E\u0440 \u0438\u0441\u043F\u043E\u043B\u044C\u0437\u0443\u0435\u0442 \u044D\u0442\u043E\u0442 \u0436\u0435 request id: {message}",
+      "No enrolled owner device on this PC; enroll one in Remote agents settings.": "\u041D\u0430 \u044D\u0442\u043E\u043C \u041F\u041A \u043D\u0435\u0442 \u0437\u0430\u0440\u0435\u0433\u0438\u0441\u0442\u0440\u0438\u0440\u043E\u0432\u0430\u043D\u043D\u043E\u0433\u043E \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0430 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430; \u0434\u043E\u0431\u0430\u0432\u044C\u0442\u0435 \u0435\u0433\u043E \u0432 \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0430\u0445 \xAB\u0423\u0434\u0430\u043B\u0451\u043D\u043D\u044B\u0435 \u0430\u0433\u0435\u043D\u0442\u044B\xBB.",
+      "No enrolled owner device on this PC": "\u041D\u0430 \u044D\u0442\u043E\u043C \u041F\u041A \u043D\u0435\u0442 \u0437\u0430\u0440\u0435\u0433\u0438\u0441\u0442\u0440\u0438\u0440\u043E\u0432\u0430\u043D\u043D\u043E\u0433\u043E \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0430 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430",
+      "system browser is not available": "\u0441\u0438\u0441\u0442\u0435\u043C\u043D\u044B\u0439 \u0431\u0440\u0430\u0443\u0437\u0435\u0440 \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D",
+      "the system browser could not open the owner verification page": "\u0441\u0438\u0441\u0442\u0435\u043C\u043D\u044B\u0439 \u0431\u0440\u0430\u0443\u0437\u0435\u0440 \u043D\u0435 \u0441\u043C\u043E\u0433 \u043E\u0442\u043A\u0440\u044B\u0442\u044C \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u0443 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u044F \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430",
+      "owner verification returned no proof": "\u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u0435 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430 \u043D\u0435 \u0432\u0435\u0440\u043D\u0443\u043B\u043E proof",
+      "decision failed": "\u043D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u0440\u0438\u043D\u044F\u0442\u044C \u0440\u0435\u0448\u0435\u043D\u0438\u0435",
+      "session address no longer matches the selected PC, profile or instance": "\u0430\u0434\u0440\u0435\u0441 \u0441\u0435\u0441\u0441\u0438\u0438 \u0431\u043E\u043B\u044C\u0448\u0435 \u043D\u0435 \u0441\u043E\u043E\u0442\u0432\u0435\u0442\u0441\u0442\u0432\u0443\u0435\u0442 \u0432\u044B\u0431\u0440\u0430\u043D\u043D\u043E\u043C\u0443 \u041F\u041A, \u043F\u0440\u043E\u0444\u0438\u043B\u044E \u0438\u043B\u0438 \u044D\u043A\u0437\u0435\u043C\u043F\u043B\u044F\u0440\u0443",
+      "read failed": "\u043D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u0440\u043E\u0447\u0438\u0442\u0430\u0442\u044C",
+      "send failed": "\u043D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0442\u043F\u0440\u0430\u0432\u0438\u0442\u044C",
+      "stop failed": "\u043D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C",
+      tool: "\u0438\u043D\u0441\u0442\u0440\u0443\u043C\u0435\u043D\u0442",
+      "Needs approval": "\u041D\u0443\u0436\u043D\u043E \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u0435",
+      "Remote agents": "\u0423\u0434\u0430\u043B\u0451\u043D\u043D\u044B\u0435 \u0430\u0433\u0435\u043D\u0442\u044B",
+      "Paired PCs elect a leader and expose their real workspaces and sessions inside Workspaces. Remote actions require an owner device verified by this PC's loopback owner page.": "\u0421\u043F\u0430\u0440\u0435\u043D\u043D\u044B\u0435 \u041F\u041A \u0432\u044B\u0431\u0438\u0440\u0430\u044E\u0442 \u043B\u0438\u0434\u0435\u0440\u0430 \u0438 \u043F\u043E\u043A\u0430\u0437\u044B\u0432\u0430\u044E\u0442 \u0441\u0432\u043E\u0438 \u0440\u0435\u0430\u043B\u044C\u043D\u044B\u0435 \u0440\u0430\u0431\u043E\u0447\u0438\u0435 \u043E\u0431\u043B\u0430\u0441\u0442\u0438 \u0438 \u0441\u0435\u0441\u0441\u0438\u0438 \u0432\u043D\u0443\u0442\u0440\u0438 Workspaces. \u0414\u043B\u044F \u0443\u0434\u0430\u043B\u0451\u043D\u043D\u044B\u0445 \u0434\u0435\u0439\u0441\u0442\u0432\u0438\u0439 \u043D\u0443\u0436\u043D\u043E \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u043E \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430, \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0451\u043D\u043D\u043E\u0435 loopback-\u0441\u0442\u0440\u0430\u043D\u0438\u0446\u0435\u0439 \u044D\u0442\u043E\u0433\u043E \u041F\u041A.",
+      "Working\u2026": "\u0412\u044B\u043F\u043E\u043B\u043D\u044F\u0435\u0442\u0441\u044F\u2026",
+      "This PC": "\u042D\u0442\u043E\u0442 \u041F\u041A",
+      "Activation:": "\u0410\u043A\u0442\u0438\u0432\u0430\u0446\u0438\u044F:",
+      "Node:": "\u0423\u0437\u0435\u043B:",
+      "Role:": "\u0420\u043E\u043B\u044C:",
+      "Leader:": "\u041B\u0438\u0434\u0435\u0440:",
+      "Cluster:": "\u041A\u043B\u0430\u0441\u0442\u0435\u0440:",
+      "Fingerprint:": "\u041E\u0442\u043F\u0435\u0447\u0430\u0442\u043E\u043A:",
+      "not configured": "\u043D\u0435 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043D\u043E",
+      "Loopback owner page:": "Loopback-\u0441\u0442\u0440\u0430\u043D\u0438\u0446\u0430 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430:",
+      "Owner verification unavailable: {code} \u2014 {message}": "\u041F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u0435 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430 \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E: {code} \u2014 {message}",
+      "Disable cluster setup": "\u041E\u0442\u043A\u043B\u044E\u0447\u0438\u0442\u044C \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0443 \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0430",
+      "Reset local trust": "\u0421\u0431\u0440\u043E\u0441\u0438\u0442\u044C \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0435 \u0434\u043E\u0432\u0435\u0440\u0438\u0435",
+      "Workspaces integration": "\u0418\u043D\u0442\u0435\u0433\u0440\u0430\u0446\u0438\u044F \u0441 Workspaces",
+      "Shows remote PCs, their real workspaces and sessions, and Local workspaces in a plugin-owned Workspaces region. Off by default while local Workspaces parity is being verified; disabling it returns the native Workspaces region immediately.": "\u041F\u043E\u043A\u0430\u0437\u044B\u0432\u0430\u0435\u0442 \u0443\u0434\u0430\u043B\u0451\u043D\u043D\u044B\u0435 \u041F\u041A, \u0438\u0445 \u0440\u0435\u0430\u043B\u044C\u043D\u044B\u0435 \u0440\u0430\u0431\u043E\u0447\u0438\u0435 \u043E\u0431\u043B\u0430\u0441\u0442\u0438 \u0438 \u0441\u0435\u0441\u0441\u0438\u0438, \u0430 \u0442\u0430\u043A\u0436\u0435 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0440\u0430\u0431\u043E\u0447\u0438\u0435 \u043E\u0431\u043B\u0430\u0441\u0442\u0438 \u0432 \u0441\u043E\u0431\u0441\u0442\u0432\u0435\u043D\u043D\u043E\u043C \u0440\u0435\u0433\u0438\u043E\u043D\u0435 Workspaces. \u041F\u043E \u0443\u043C\u043E\u043B\u0447\u0430\u043D\u0438\u044E \u0432\u044B\u043A\u043B\u044E\u0447\u0435\u043D\u043E, \u043F\u043E\u043A\u0430 \u043F\u0440\u043E\u0432\u0435\u0440\u044F\u0435\u0442\u0441\u044F \u043F\u0430\u0440\u0438\u0442\u0435\u0442 \u0441 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u043C\u0438 Workspaces; \u043E\u0442\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u0435 \u0441\u0440\u0430\u0437\u0443 \u0432\u043E\u0437\u0432\u0440\u0430\u0449\u0430\u0435\u0442 \u0441\u0442\u0430\u043D\u0434\u0430\u0440\u0442\u043D\u044B\u0439 \u0440\u0435\u0433\u0438\u043E\u043D Workspaces.",
+      "Enable Workspaces integration (experimental)": "\u0412\u043A\u043B\u044E\u0447\u0438\u0442\u044C \u0438\u043D\u0442\u0435\u0433\u0440\u0430\u0446\u0438\u044E \u0441 Workspaces (\u044D\u043A\u0441\u043F\u0435\u0440\u0438\u043C\u0435\u043D\u0442\u0430\u043B\u044C\u043D\u043E)",
+      "Owner devices": "\u0423\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0430 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430",
+      "The private key stays in the platform authenticator or hardware security key. Only the public key and credential metadata are stored.": "\u0417\u0430\u043A\u0440\u044B\u0442\u044B\u0439 \u043A\u043B\u044E\u0447 \u043E\u0441\u0442\u0430\u0451\u0442\u0441\u044F \u0432 \u043F\u043B\u0430\u0442\u0444\u043E\u0440\u043C\u0435\u043D\u043D\u043E\u043C \u0430\u0443\u0442\u0435\u043D\u0442\u0438\u0444\u0438\u043A\u0430\u0442\u043E\u0440\u0435 \u0438\u043B\u0438 \u0430\u043F\u043F\u0430\u0440\u0430\u0442\u043D\u043E\u043C \u043A\u043B\u044E\u0447\u0435. \u0425\u0440\u0430\u043D\u044F\u0442\u0441\u044F \u0442\u043E\u043B\u044C\u043A\u043E \u043E\u0442\u043A\u0440\u044B\u0442\u044B\u0439 \u043A\u043B\u044E\u0447 \u0438 \u043C\u0435\u0442\u0430\u0434\u0430\u043D\u043D\u044B\u0435 \u0443\u0447\u0451\u0442\u043D\u044B\u0445 \u0434\u0430\u043D\u043D\u044B\u0445.",
+      "No owner device is enrolled on this cluster.": "\u0412 \u044D\u0442\u043E\u043C \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0435 \u043D\u0435\u0442 \u0437\u0430\u0440\u0435\u0433\u0438\u0441\u0442\u0440\u0438\u0440\u043E\u0432\u0430\u043D\u043D\u044B\u0445 \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430.",
+      "preferred signer \xB7 ": "\u043F\u0440\u0435\u0434\u043F\u043E\u0447\u0442\u0438\u0442\u0435\u043B\u044C\u043D\u044B\u0439 \u043F\u043E\u0434\u043F\u0438\u0441\u0430\u043D\u0442 \xB7 ",
+      "added {time}": "\u0434\u043E\u0431\u0430\u0432\u043B\u0435\u043D\u043E {time}",
+      "Use for signing": "\u0418\u0441\u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u044C \u0434\u043B\u044F \u043F\u043E\u0434\u043F\u0438\u0441\u0438",
+      Revoke: "\u041E\u0442\u043E\u0437\u0432\u0430\u0442\u044C",
+      "The last owner device cannot be removed through this surface": "\u041F\u043E\u0441\u043B\u0435\u0434\u043D\u0435\u0435 \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u043E \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430 \u043D\u0435\u043B\u044C\u0437\u044F \u0443\u0434\u0430\u043B\u0438\u0442\u044C \u0447\u0435\u0440\u0435\u0437 \u044D\u0442\u043E\u0442 \u0438\u043D\u0442\u0435\u0440\u0444\u0435\u0439\u0441",
+      "Owner device label (optional)": "\u041D\u0430\u0437\u0432\u0430\u043D\u0438\u0435 \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0430 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430 (\u043D\u0435\u043E\u0431\u044F\u0437\u0430\u0442\u0435\u043B\u044C\u043D\u043E)",
+      "Owner device label": "\u041D\u0430\u0437\u0432\u0430\u043D\u0438\u0435 \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0430 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430",
+      "This PC role": "\u0420\u043E\u043B\u044C \u044D\u0442\u043E\u0433\u043E \u041F\u041A",
+      Voter: "\u0418\u0437\u0431\u0438\u0440\u0430\u0442\u0435\u043B\u044C",
+      Worker: "\u0418\u0441\u043F\u043E\u043B\u043D\u0438\u0442\u0435\u043B\u044C",
+      "Voter and worker": "\u0418\u0437\u0431\u0438\u0440\u0430\u0442\u0435\u043B\u044C \u0438 \u0438\u0441\u043F\u043E\u043B\u043D\u0438\u0442\u0435\u043B\u044C",
+      "Paired only": "\u0422\u043E\u043B\u044C\u043A\u043E \u0441\u043F\u0430\u0440\u0435\u043D",
+      "Role for {node}": "\u0420\u043E\u043B\u044C \u0434\u043B\u044F {node}",
+      "Change role": "\u0418\u0437\u043C\u0435\u043D\u0438\u0442\u044C \u0440\u043E\u043B\u044C",
+      "Configure cluster with this owner device": "\u041D\u0430\u0441\u0442\u0440\u043E\u0438\u0442\u044C \u043A\u043B\u0430\u0441\u0442\u0435\u0440 \u0441 \u044D\u0442\u0438\u043C \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u043E\u043C \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430",
+      "Configure as an additional member": "\u041D\u0430\u0441\u0442\u0440\u043E\u0438\u0442\u044C \u043A\u0430\u043A \u0434\u043E\u043F\u043E\u043B\u043D\u0438\u0442\u0435\u043B\u044C\u043D\u043E\u0433\u043E \u0443\u0447\u0430\u0441\u0442\u043D\u0438\u043A\u0430",
+      "Move section up": "\u041F\u0435\u0440\u0435\u043C\u0435\u0441\u0442\u0438\u0442\u044C \u0441\u0435\u043A\u0446\u0438\u044E \u0432\u0432\u0435\u0440\u0445",
+      "Move section down": "\u041F\u0435\u0440\u0435\u043C\u0435\u0441\u0442\u0438\u0442\u044C \u0441\u0435\u043A\u0446\u0438\u044E \u0432\u043D\u0438\u0437",
+      "Matching code: {code}. Enter it on the trusted PC, confirm it there, then click Join PC again.": "\u041A\u043E\u0434 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u044F: {code}. \u0412\u0432\u0435\u0434\u0438\u0442\u0435 \u0435\u0433\u043E \u043D\u0430 \u0434\u043E\u0432\u0435\u0440\u0435\u043D\u043D\u043E\u043C \u041F\u041A, \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u0435 \u0442\u0430\u043C, \u0437\u0430\u0442\u0435\u043C \u0441\u043D\u043E\u0432\u0430 \u043D\u0430\u0436\u043C\u0438\u0442\u0435 \xAB\u041F\u0440\u0438\u0441\u043E\u0435\u0434\u0438\u043D\u0438\u0442\u044C\u0441\u044F \u043A \u041F\u041A\xBB.",
+      "This PC joined the cluster as an additional member. Owner trust comes from the replicated cluster.": "\u042D\u0442\u043E\u0442 \u041F\u041A \u043F\u0440\u0438\u0441\u043E\u0435\u0434\u0438\u043D\u0438\u043B\u0441\u044F \u043A \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0443 \u043A\u0430\u043A \u0434\u043E\u043F\u043E\u043B\u043D\u0438\u0442\u0435\u043B\u044C\u043D\u044B\u0439 \u0443\u0447\u0430\u0441\u0442\u043D\u0438\u043A. \u0414\u043E\u0432\u0435\u0440\u0438\u0435 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0435\u0432 \u043F\u043E\u043B\u0443\u0447\u0435\u043D\u043E \u0438\u0437 \u0440\u0435\u043F\u043B\u0438\u0446\u0438\u0440\u043E\u0432\u0430\u043D\u043D\u043E\u0433\u043E \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0430.",
+      "Enroll owner device": "\u0417\u0430\u0440\u0435\u0433\u0438\u0441\u0442\u0440\u0438\u0440\u043E\u0432\u0430\u0442\u044C \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u043E \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430",
+      "Owner trust is configured but no trusted owner device is available on this PC.": "\u0414\u043E\u0432\u0435\u0440\u0438\u0435 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0435\u0432 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043D\u043E, \u043D\u043E \u043D\u0430 \u044D\u0442\u043E\u043C \u041F\u041A \u043D\u0435\u0442 \u0434\u043E\u0432\u0435\u0440\u0435\u043D\u043D\u043E\u0433\u043E \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0430 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430.",
+      Pairing: "\u0421\u043E\u043F\u0440\u044F\u0436\u0435\u043D\u0438\u0435",
+      "Create pairing invitation": "\u0421\u043E\u0437\u0434\u0430\u0442\u044C \u043F\u0440\u0438\u0433\u043B\u0430\u0448\u0435\u043D\u0438\u0435 \u0434\u043B\u044F \u0441\u043E\u043F\u0440\u044F\u0436\u0435\u043D\u0438\u044F",
+      "Share the invitation JSON with the joining PC.": "\u041F\u0435\u0440\u0435\u0434\u0430\u0439\u0442\u0435 JSON \u043F\u0440\u0438\u0433\u043B\u0430\u0448\u0435\u043D\u0438\u044F \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0430\u0435\u043C\u043E\u043C\u0443 \u041F\u041A.",
+      "Pairing invitation JSON": "JSON \u043F\u0440\u0438\u0433\u043B\u0430\u0448\u0435\u043D\u0438\u044F \u0434\u043B\u044F \u0441\u043E\u043F\u0440\u044F\u0436\u0435\u043D\u0438\u044F",
+      "Joining PC {node} \xB7 invitation {id}": "\u041F\u043E\u0434\u043A\u043B\u044E\u0447\u0430\u0435\u043C\u044B\u0439 \u041F\u041A {node} \xB7 \u043F\u0440\u0438\u0433\u043B\u0430\u0448\u0435\u043D\u0438\u0435 {id}",
+      "code {code}": "\u043A\u043E\u0434 {code}",
+      "Confirmation code for {node}": "\u041A\u043E\u0434 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u044F \u0434\u043B\u044F {node}",
+      "Matching code": "\u0421\u043E\u0432\u043F\u0430\u0434\u0430\u044E\u0449\u0438\u0439 \u043A\u043E\u0434",
+      "Confirm matching code": "\u041F\u043E\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u044C \u0441\u043E\u0432\u043F\u0430\u0434\u0430\u044E\u0449\u0438\u0439 \u043A\u043E\u0434",
+      "Discovered PCs": "\u041D\u0430\u0439\u0434\u0435\u043D\u043D\u044B\u0435 \u041F\u041A",
+      "No unpaired PCs discovered on the LAN. Discovery only offers candidates and never enrolls them.": "\u0412 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0439 \u0441\u0435\u0442\u0438 \u043D\u0435\u0442 \u043D\u0435\u0441\u043F\u0430\u0440\u0435\u043D\u043D\u044B\u0445 \u041F\u041A. \u041E\u0431\u043D\u0430\u0440\u0443\u0436\u0435\u043D\u0438\u0435 \u0442\u043E\u043B\u044C\u043A\u043E \u043F\u0440\u0435\u0434\u043B\u0430\u0433\u0430\u0435\u0442 \u043A\u0430\u043D\u0434\u0438\u0434\u0430\u0442\u043E\u0432 \u0438 \u043D\u0435 \u0434\u043E\u0431\u0430\u0432\u043B\u044F\u0435\u0442 \u0438\u0445 \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438.",
+      "last seen {time}": "\u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0439 \u0440\u0430\u0437 \u0432\u0438\u0434\u0435\u043D {time}",
+      "Configure this PC before creating a pairing invitation.": "\u041D\u0430\u0441\u0442\u0440\u043E\u0439\u0442\u0435 \u044D\u0442\u043E\u0442 \u041F\u041A \u043F\u0435\u0440\u0435\u0434 \u0441\u043E\u0437\u0434\u0430\u043D\u0438\u0435\u043C \u043F\u0440\u0438\u0433\u043B\u0430\u0448\u0435\u043D\u0438\u044F \u0434\u043B\u044F \u0441\u043E\u043F\u0440\u044F\u0436\u0435\u043D\u0438\u044F.",
+      "Join another PC": "\u041F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u0442\u044C\u0441\u044F \u043A \u0434\u0440\u0443\u0433\u043E\u043C\u0443 \u041F\u041A",
+      "Paste an invitation from a trusted PC and enter the matching code.": "\u0412\u0441\u0442\u0430\u0432\u044C\u0442\u0435 \u043F\u0440\u0438\u0433\u043B\u0430\u0448\u0435\u043D\u0438\u0435 \u043E\u0442 \u0434\u043E\u0432\u0435\u0440\u0435\u043D\u043D\u043E\u0433\u043E \u041F\u041A \u0438 \u0432\u0432\u0435\u0434\u0438\u0442\u0435 \u0441\u043E\u0432\u043F\u0430\u0434\u0430\u044E\u0449\u0438\u0439 \u043A\u043E\u0434.",
+      "Invitation JSON to join": "JSON \u043F\u0440\u0438\u0433\u043B\u0430\u0448\u0435\u043D\u0438\u044F \u0434\u043B\u044F \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u044F",
+      "Invitation JSON": "JSON \u043F\u0440\u0438\u0433\u043B\u0430\u0448\u0435\u043D\u0438\u044F",
+      "Inviting PC node id": "ID \u0443\u0437\u043B\u0430 \u043F\u0440\u0438\u0433\u043B\u0430\u0448\u0430\u044E\u0449\u0435\u0433\u043E \u041F\u041A",
+      "Invitation id": "ID \u043F\u0440\u0438\u0433\u043B\u0430\u0448\u0435\u043D\u0438\u044F",
+      "Joining code": "\u041A\u043E\u0434 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u044F",
+      "Join PC": "\u041F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u0442\u044C \u041F\u041A",
+      "Trusted PCs": "\u0414\u043E\u0432\u0435\u0440\u0435\u043D\u043D\u044B\u0435 \u041F\u041A",
+      "No paired PCs yet.": "\u0421\u043F\u0430\u0440\u0435\u043D\u043D\u044B\u0445 \u041F\u041A \u043F\u043E\u043A\u0430 \u043D\u0435\u0442.",
+      "Local first-owner reset limit": "\u041E\u0433\u0440\u0430\u043D\u0438\u0447\u0435\u043D\u0438\u0435 \u0441\u0431\u0440\u043E\u0441\u0430 \u043F\u0435\u0440\u0432\u043E\u0433\u043E \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430",
+      "Losing every trusted owner device has no remote recovery. Reset each voter locally and bootstrap again, or restore a verified pre-loss backup.": "\u041F\u0440\u0438 \u043F\u043E\u0442\u0435\u0440\u0435 \u0432\u0441\u0435\u0445 \u0434\u043E\u0432\u0435\u0440\u0435\u043D\u043D\u044B\u0445 \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430 \u0443\u0434\u0430\u043B\u0451\u043D\u043D\u043E\u0435 \u0432\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435 \u043D\u0435\u0432\u043E\u0437\u043C\u043E\u0436\u043D\u043E. \u0421\u0431\u0440\u043E\u0441\u044C\u0442\u0435 \u043A\u0430\u0436\u0434\u043E\u0433\u043E \u0438\u0437\u0431\u0438\u0440\u0430\u0442\u0435\u043B\u044F \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E \u0438 \u0432\u044B\u043F\u043E\u043B\u043D\u0438\u0442\u0435 \u043D\u0430\u0447\u0430\u043B\u044C\u043D\u0443\u044E \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0443 \u0437\u0430\u043D\u043E\u0432\u043E \u0438\u043B\u0438 \u0432\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u0435 \u043F\u0440\u043E\u0432\u0435\u0440\u0435\u043D\u043D\u0443\u044E \u0440\u0435\u0437\u0435\u0440\u0432\u043D\u0443\u044E \u043A\u043E\u043F\u0438\u044E.",
+      "No trusted owner device is available to prove this action": "\u041D\u0435\u0442 \u0434\u043E\u0432\u0435\u0440\u0435\u043D\u043D\u043E\u0433\u043E \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0430 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430 \u0434\u043B\u044F \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u044F \u044D\u0442\u043E\u0433\u043E \u0434\u0435\u0439\u0441\u0442\u0432\u0438\u044F",
+      "registration returned no credential": "\u0440\u0435\u0433\u0438\u0441\u0442\u0440\u0430\u0446\u0438\u044F \u043D\u0435 \u0432\u0435\u0440\u043D\u0443\u043B\u0430 \u0443\u0447\u0451\u0442\u043D\u044B\u0435 \u0434\u0430\u043D\u043D\u044B\u0435",
+      "Cluster configured with owner device {id}.": "\u041A\u043B\u0430\u0441\u0442\u0435\u0440 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043D \u0441 \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u043E\u043C \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430 {id}.",
+      "Owner device {id} added.": "\u0423\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u043E \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430 {id} \u0434\u043E\u0431\u0430\u0432\u043B\u0435\u043D\u043E.",
+      "Revoke owner device {label}?": "\u041E\u0442\u043E\u0437\u0432\u0430\u0442\u044C \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u043E \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430 {label}?",
+      "Owner device removed.": "\u0423\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u043E \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430 \u0443\u0434\u0430\u043B\u0435\u043D\u043E.",
+      "Pairing invitation created. Share it with the joining PC.": "\u041F\u0440\u0438\u0433\u043B\u0430\u0448\u0435\u043D\u0438\u0435 \u0434\u043B\u044F \u0441\u043E\u043F\u0440\u044F\u0436\u0435\u043D\u0438\u044F \u0441\u043E\u0437\u0434\u0430\u043D\u043E. \u041F\u0435\u0440\u0435\u0434\u0430\u0439\u0442\u0435 \u0435\u0433\u043E \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0430\u0435\u043C\u043E\u043C\u0443 \u041F\u041A.",
+      "Enter the code shown on the joining PC": "\u0412\u0432\u0435\u0434\u0438\u0442\u0435 \u043A\u043E\u0434, \u043F\u043E\u043A\u0430\u0437\u0430\u043D\u043D\u044B\u0439 \u043D\u0430 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0430\u0435\u043C\u043E\u043C \u041F\u041A",
+      "Pairing confirmation recorded.": "\u041F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u0435 \u0441\u043E\u043F\u0440\u044F\u0436\u0435\u043D\u0438\u044F \u0437\u0430\u043F\u0438\u0441\u0430\u043D\u043E.",
+      "Deny pairing request from {node}?": "\u041E\u0442\u043A\u043B\u043E\u043D\u0438\u0442\u044C \u0437\u0430\u043F\u0440\u043E\u0441 \u043D\u0430 \u0441\u043E\u043F\u0440\u044F\u0436\u0435\u043D\u0438\u0435 \u043E\u0442 {node}?",
+      "Pairing request from {node} denied.": "\u0417\u0430\u043F\u0440\u043E\u0441 \u043D\u0430 \u0441\u043E\u043F\u0440\u044F\u0436\u0435\u043D\u0438\u0435 \u043E\u0442 {node} \u043E\u0442\u043A\u043B\u043E\u043D\u0451\u043D.",
+      "Joined the trusted PC.": "\u041F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u0435 \u043A \u0434\u043E\u0432\u0435\u0440\u0435\u043D\u043D\u043E\u043C\u0443 \u041F\u041A \u0432\u044B\u043F\u043E\u043B\u043D\u0435\u043D\u043E.",
+      "Revoke paired PC {node}?": "\u041E\u0442\u043E\u0437\u0432\u0430\u0442\u044C \u0441\u043F\u0430\u0440\u0435\u043D\u043D\u044B\u0439 \u041F\u041A {node}?",
+      "Node {node} revoked.": "\u0423\u0437\u0435\u043B {node} \u043E\u0442\u043E\u0437\u0432\u0430\u043D.",
+      "Role for {node} is already {role}.": "\u0420\u043E\u043B\u044C \u0434\u043B\u044F {node} \u0443\u0436\u0435 {role}.",
+      "Change role of {node} from {current} to {target}? The trusted nodes receive the change only after owner verification.": "\u0418\u0437\u043C\u0435\u043D\u0438\u0442\u044C \u0440\u043E\u043B\u044C {node} \u0441 {current} \u043D\u0430 {target}? \u0414\u043E\u0432\u0435\u0440\u0435\u043D\u043D\u044B\u0435 \u0443\u0437\u043B\u044B \u043F\u043E\u043B\u0443\u0447\u0430\u0442 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u0435 \u0442\u043E\u043B\u044C\u043A\u043E \u043F\u043E\u0441\u043B\u0435 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u044F \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430.",
+      "Role for {node} updated to {role}.": "\u0420\u043E\u043B\u044C \u0434\u043B\u044F {node} \u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0430 \u0434\u043E {role}.",
+      "Disable cluster setup on this PC?": "\u041E\u0442\u043A\u043B\u044E\u0447\u0438\u0442\u044C \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0443 \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0430 \u043D\u0430 \u044D\u0442\u043E\u043C \u041F\u041A?",
+      "Cluster setup disabled.": "\u041D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0430 \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0430 \u043E\u0442\u043A\u043B\u044E\u0447\u0435\u043D\u0430.",
+      "Reset local cluster trust? This backs up local cluster files and requires fresh bootstrap.": "\u0421\u0431\u0440\u043E\u0441\u0438\u0442\u044C \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0435 \u0434\u043E\u0432\u0435\u0440\u0438\u0435 \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0430? \u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0444\u0430\u0439\u043B\u044B \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0430 \u0431\u0443\u0434\u0443\u0442 \u0441\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u044B \u0432 \u0440\u0435\u0437\u0435\u0440\u0432\u043D\u0443\u044E \u043A\u043E\u043F\u0438\u044E, \u0430 \u0434\u043B\u044F \u043F\u0440\u043E\u0434\u043E\u043B\u0436\u0435\u043D\u0438\u044F \u043F\u043E\u0442\u0440\u0435\u0431\u0443\u0435\u0442\u0441\u044F \u043D\u043E\u0432\u0430\u044F \u043D\u0430\u0447\u0430\u043B\u044C\u043D\u0430\u044F \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0430.",
+      "Local cluster state reset. Configure again with a fresh owner device.": "\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0435 \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0435 \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0430 \u0441\u0431\u0440\u043E\u0448\u0435\u043D\u043E. \u041D\u0430\u0441\u0442\u0440\u043E\u0439\u0442\u0435 \u043A\u043B\u0430\u0441\u0442\u0435\u0440 \u0437\u0430\u043D\u043E\u0432\u043E \u0441 \u043D\u043E\u0432\u044B\u043C \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u043E\u043C \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430."
+    };
+    var EN = Object.fromEntries(
+      Object.keys(RU).map((key) => [key, key])
+    );
+    var translateEn = (key, params) => {
+      if (params === void 0) return key;
+      return key.replace(
+        /\{(\w+)\}/g,
+        (match, name2) => name2 in params ? String(params[name2]) : match
+      );
+    };
+    function registerLocale(ctx, locale) {
+      let t = translateEn;
+      if (locale === void 0) return t;
+      ctx.effect(
+        () => locale.register(NS, "en", EN),
+        "remote agents locale en"
+      );
+      ctx.effect(
+        () => locale.register(NS, "ru", RU),
+        "remote agents locale ru"
+      );
+      t = locale.bind(NS);
+      return t;
+    }
+
+    // packages/plugin-remote-agents/src/client/session.tsx
+    var import_react = require("react");
+
+    // packages/plugin-remote-agents/src/client/types.ts
+    var REMOTE_PANEL_ID = "remote-agents-session";
+    var API_BASE = "/api/plugins/dsh-studio-remote-agents";
+    var WORKSPACES_FLAG_KEY = "dsh.remoteAgents.workspacesOverride";
+    var PREFERRED_OWNER_KEY = "dsh.remoteAgents.preferredOwnerCredential";
+
+    // packages/plugin-remote-agents/src/client/api.ts
+    var ApiError = class extends Error {
+      constructor(code, message, nodeId) {
+        super(message);
+        this.code = code;
+        this.nodeId = nodeId;
+      }
+      code;
+      nodeId;
+      name = "ApiError";
+    };
+    async function requestJson(path, init) {
+      let response;
+      try {
+        response = await fetch(path, {
+          ...init,
+          headers: {
+            accept: "application/json",
+            ...init?.body === void 0 ? {} : { "content-type": "application/json" },
+            ...init?.headers ?? {}
+          }
+        });
+      } catch (error) {
+        throw new ApiError("network", error instanceof Error ? error.message : "request failed");
+      }
+      let body;
+      try {
+        body = await response.json();
+      } catch {
+        throw new ApiError("invalid-response", `HTTP ${String(response.status)}`);
+      }
+      const envelope = body;
+      if (!response.ok || envelope.ok === false) {
+        throw new ApiError(
+          envelope.error?.code ?? `http-${String(response.status)}`,
+          envelope.error?.message ?? `HTTP ${String(response.status)}`,
+          envelope.error?.nodeId
+        );
+      }
+      return body;
+    }
+    var get = (path) => requestJson(`${API_BASE}${path}`);
+    var post = (path, body) => requestJson(`${API_BASE}${path}`, { method: "POST", body: JSON.stringify(body) });
+    async function fetchHostState() {
+      const data = await get("/state");
+      return {
+        loaded: true,
+        configured: data.configured === true,
+        ...data.activation === void 0 ? {} : { activation: data.activation },
+        ...typeof data.localNodeId === "string" ? { localNodeId: data.localNodeId } : {},
+        ...data.cluster === void 0 ? {} : { cluster: data.cluster },
+        ...data.admin === void 0 ? {} : { admin: data.admin },
+        ...data.owner === void 0 ? {} : { owner: data.owner }
+      };
+    }
+    async function fetchCatalog() {
+      const data = await get("/catalog");
+      return {
+        ...data.local === void 0 ? {} : { local: data.local },
+        peers: data.peers ?? []
+      };
+    }
+    async function fetchSession(nodeId, sessionId, afterSeq, address, beforeSeq) {
+      const query = new URLSearchParams({ node: nodeId, sessionId });
+      if (afterSeq !== void 0) query.set("afterSeq", String(afterSeq));
+      if (beforeSeq !== void 0) query.set("beforeSeq", String(beforeSeq));
+      if (address?.clusterId !== void 0) query.set("clusterId", address.clusterId);
+      if (address?.profileId !== void 0) query.set("profileId", address.profileId);
+      if (address?.instanceId !== void 0) query.set("instanceId", address.instanceId);
+      const data = await get(`/session?${query.toString()}`);
+      return data.result;
+    }
+    async function promptSession(nodeId, sessionId, text, requestId, address) {
+      const data = await post("/prompt", {
+        node: nodeId,
+        sessionId,
+        text,
+        requestId,
+        ...address?.clusterId === void 0 ? {} : { clusterId: address.clusterId },
+        ...address?.profileId === void 0 ? {} : { profileId: address.profileId },
+        ...address?.instanceId === void 0 ? {} : { instanceId: address.instanceId }
+      });
+      return data.outcome;
+    }
+    async function stopSession(nodeId, sessionId, requestId, address) {
+      const data = await post("/stop", {
+        node: nodeId,
+        sessionId,
+        requestId,
+        ...address?.clusterId === void 0 ? {} : { clusterId: address.clusterId },
+        ...address?.profileId === void 0 ? {} : { profileId: address.profileId },
+        ...address?.instanceId === void 0 ? {} : { instanceId: address.instanceId }
+      });
+      return data.outcome;
+    }
+    async function decideInteraction(nodeId, interactionId, value, proof, requestId) {
+      const data = await post("/decision", {
+        node: nodeId,
+        interactionId,
+        value,
+        ...proof === void 0 ? {} : { proof },
+        ...requestId === void 0 ? {} : { requestId }
+      });
+      if (data.outcome !== void 0 && data.outcome.outcome !== "accepted") {
+        throw new ApiError(
+          data.outcome.code ?? "delivery-unknown",
+          data.outcome.message ?? "decision delivery could not be confirmed",
+          nodeId
+        );
+      }
+      if (data.interaction === void 0) {
+        throw new ApiError("delivery-unknown", "decision result was not confirmed", nodeId);
+      }
+      return { interaction: data.interaction };
+    }
+    async function failOwnerRequest(requestId, code, message) {
+      await post("/owner/fail", {
+        requestId,
+        code,
+        ...message === void 0 ? {} : { message }
+      });
+    }
+    async function beginOwnerRegistration(label) {
+      const data = await post("/owner/begin", {
+        kind: "registration",
+        ...label === void 0 ? {} : { label }
+      });
+      return data.handle;
+    }
+    async function beginOwnerAssertion(input) {
+      const data = await post("/owner/begin", {
+        kind: "assertion",
+        ...input
+      });
+      return data.handle;
+    }
+    async function beginAdminAssertion(input) {
+      const data = await post("/admin/begin", input);
+      return data.handle;
+    }
+    async function fetchOwnerRequest(requestId) {
+      const data = await get(
+        `/owner?id=${encodeURIComponent(requestId)}`
+      );
+      return data.request;
+    }
+    async function adminAction(body) {
+      return await post("/admin", body);
+    }
+    async function fetchRelations(sessionId, address) {
+      const query = new URLSearchParams({ sessionId });
+      if (address?.nodeId !== void 0) query.set("node", address.nodeId);
+      if (address?.profileId !== void 0) query.set("profileId", address.profileId);
+      if (address?.instanceId !== void 0) query.set("instanceId", address.instanceId);
+      const data = await get(`/relations?${query.toString()}`);
+      return { kind: data.kind, rows: data.rows ?? [] };
+    }
+    async function waitForOwnerRequest(requestId, signal) {
+      const deadline = Date.now() + 125e3;
+      while (Date.now() < deadline) {
+        if (signal?.aborted === true)
+          throw new ApiError("cancelled", "owner verification was cancelled");
+        const view = await fetchOwnerRequest(requestId);
+        if (view.state === "completed") return view;
+        if (view.state === "failed") {
+          throw new ApiError(
+            view.error?.code ?? "verification-failed",
+            view.error?.message ?? "owner verification failed"
+          );
+        }
+        await new Promise((resolve) => setTimeout(resolve, 900));
+      }
+      throw new ApiError("timed-out", "owner verification timed out");
+    }
+
+    // packages/plugin-remote-agents/src/client/browser.ts
+    function openOwnerPage(url, t) {
+      if (typeof window === "undefined" || typeof window.open !== "function") {
+        throw new Error(t("system browser is not available"));
+      }
+      const opened = window.open(url, "_blank");
+      if (opened === null) {
+        throw new Error(t("the system browser could not open the owner verification page"));
+      }
+      try {
+        opened.opener = null;
+      } catch {
+      }
+    }
+
+    // packages/plugin-remote-agents/src/client/focus.ts
+    function captureFocusRestorer() {
+      const active = typeof document === "undefined" ? null : document.activeElement;
+      return () => {
+        const restore = () => {
+          if (active === null || active.isConnected === false) return;
+          if (typeof active.focus === "function") active.focus();
+        };
+        if (typeof setTimeout === "function") setTimeout(restore, 0);
+        else restore();
+      };
+    }
+
+    // packages/plugin-remote-agents/src/client/state.ts
+    var Store = class {
+      value;
+      listeners = /* @__PURE__ */ new Set();
+      constructor(initial) {
+        this.value = initial;
+      }
+      getSnapshot = () => this.value;
+      subscribe = (listener) => {
+        this.listeners.add(listener);
+        return () => {
+          this.listeners.delete(listener);
+        };
+      };
+      set(next) {
+        if (Object.is(this.value, next)) return;
+        this.value = next;
+        for (const listener of [...this.listeners]) listener();
+      }
+    };
+    function readStorage(key) {
+      try {
+        return typeof window === "undefined" ? null : window.localStorage.getItem(key);
+      } catch {
+        return null;
+      }
+    }
+    function writeStorage(key, value) {
+      try {
+        if (typeof window !== "undefined") window.localStorage.setItem(key, value);
+      } catch {
+      }
+    }
+    function persistentBoolean(key) {
+      const store = new Store(readStorage(key) === "1");
+      const originalSet = store.set.bind(store);
+      store.set = (next) => {
+        writeStorage(key, next ? "1" : "0");
+        originalSet(next);
+      };
+      return store;
+    }
+    var workspacesFlag = persistentBoolean(WORKSPACES_FLAG_KEY);
+    var preferredOwnerCredential = new Store(readStorage(PREFERRED_OWNER_KEY) ?? "");
+    function setPreferredOwnerCredential(credentialId) {
+      writeStorage(PREFERRED_OWNER_KEY, credentialId);
+      preferredOwnerCredential.set(credentialId);
+    }
+    var remoteSelection = new Store(null);
+    var localSelection = new Store(null);
+    var remoteReturnStack = new Store([]);
+    var DraftStore = class {
+      values = /* @__PURE__ */ new Map();
+      listeners = /* @__PURE__ */ new Map();
+      get(key) {
+        return this.values.get(key);
+      }
+      set(key, value) {
+        if (this.values.get(key) === value) return;
+        this.values.set(key, value);
+        this.notify(key);
+      }
+      delete(key) {
+        if (!this.values.delete(key)) return;
+        this.notify(key);
+      }
+      subscribe(key, listener) {
+        let listeners = this.listeners.get(key);
+        if (listeners === void 0) {
+          listeners = /* @__PURE__ */ new Set();
+          this.listeners.set(key, listeners);
+        }
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+          if (listeners.size === 0) this.listeners.delete(key);
+        };
+      }
+      notify(key) {
+        for (const listener of [...this.listeners.get(key) ?? []]) listener();
+      }
+    };
+    var drafts = new DraftStore();
+    function remoteAddressKey(address) {
+      return [
+        address.clusterId ?? "",
+        address.nodeId,
+        address.profileId ?? "",
+        address.instanceId ?? "",
+        address.sessionId
+      ].map((part) => encodeURIComponent(part)).join("\0");
+    }
+    function draftKey(nodeId, sessionId, address) {
+      return remoteAddressKey({ nodeId, sessionId, ...address });
+    }
+    function clearRemoteReturn() {
+      if (remoteReturnStack.getSnapshot().length > 0) remoteReturnStack.set([]);
+    }
+    function pushRemoteReturn(target) {
+      remoteReturnStack.set([...remoteReturnStack.getSnapshot(), target]);
+    }
+    function popRemoteReturn() {
+      const stack = remoteReturnStack.getSnapshot();
+      const previous = stack.at(-1);
+      if (previous === void 0) return null;
+      remoteReturnStack.set(stack.slice(0, -1));
+      return previous;
+    }
+    var offlineSessions = /* @__PURE__ */ new Set();
+    function markSessionOffline(key) {
+      offlineSessions.add(key);
+    }
+    function clearSessionOffline(key) {
+      offlineSessions.delete(key);
+    }
+    function isSessionOffline(key) {
+      return offlineSessions.has(key);
+    }
+    var pendingPrompts = /* @__PURE__ */ new Map();
+    var pendingStops = /* @__PURE__ */ new Map();
+    function promptCommandId(key, text) {
+      const existing = pendingPrompts.get(key);
+      if (existing?.text === text) return existing.requestId;
+      const requestId = globalThis.crypto.randomUUID();
+      pendingPrompts.set(key, { text, requestId });
+      return requestId;
+    }
+    function settlePromptCommand(key, requestId, outcome) {
+      if (outcome !== "accepted" && outcome !== "refused") return;
+      if (pendingPrompts.get(key)?.requestId === requestId) pendingPrompts.delete(key);
+    }
+    function stopCommandId(key) {
+      const existing = pendingStops.get(key);
+      if (existing !== void 0) return existing;
+      const requestId = globalThis.crypto.randomUUID();
+      pendingStops.set(key, requestId);
+      return requestId;
+    }
+    function settleStopCommand(key, requestId, outcome) {
+      if (outcome !== "accepted" && outcome !== "refused") return;
+      if (pendingStops.get(key) === requestId) pendingStops.delete(key);
+    }
+    function createLatestRequestGuard() {
+      let current = 0;
+      return {
+        begin: () => ++current,
+        isCurrent: (request) => request === current,
+        invalidate: () => {
+          current += 1;
+        }
+      };
+    }
+    function mergeHistory(previous, next, append) {
+      if (!append || next.reset) return next.history;
+      const lastSeq = previous.at(-1)?.seq ?? -1;
+      const fresh = next.history.filter((event) => event.seq > lastSeq);
+      return fresh.length === 0 ? previous : [...previous, ...fresh];
+    }
+    function prependHistory(previous, page) {
+      const firstSeq = previous[0]?.seq;
+      if (firstSeq === void 0) return previous;
+      const older = page.filter((event) => event.seq < firstSeq);
+      return older.length === 0 ? previous : [...older, ...previous];
+    }
+    function nextHistoryState(previous, next, append) {
+      const freshBaseline = !append || next.reset;
+      const hasOlder = freshBaseline ? next.hasOlder === true : previous?.hasOlder === true;
+      if (hasOlder) return { result: { ...next, hasOlder: true }, hasOlder: true };
+      const { hasOlder: _hasOlder, ...rest } = next;
+      return { result: rest, hasOlder: false };
+    }
+    function canApplyOlderPage(mounted, requestIsCurrent, baselineFirstSeq, currentFirstSeq) {
+      return mounted && requestIsCurrent && currentFirstSeq === baselineFirstSeq;
+    }
+    function shouldClearOlderLoading(mounted, requestIsCurrent) {
+      return mounted && requestIsCurrent;
+    }
+    var sessionCache = /* @__PURE__ */ new Map();
+    function createHostRuntime() {
+      const state = new Store({ loaded: false, configured: false });
+      const catalog = new Store({ loaded: false, peers: [] });
+      let timer;
+      let inFlight = false;
+      const refresh = async () => {
+        if (inFlight) return;
+        inFlight = true;
+        try {
+          let nextState;
+          try {
+            nextState = await fetchHostState();
+          } catch (error) {
+            const previous = state.getSnapshot();
+            const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "network";
+            const unavailable = code === "http-404" || code === "invalid-response";
+            nextState = {
+              ...previous,
+              loaded: true,
+              configured: unavailable ? false : previous.configured,
+              error: error instanceof Error ? error.message : "Remote Agents is unavailable"
+            };
+          }
+          state.set(nextState);
+          if (!nextState.configured) {
+            catalog.set({ loaded: true, checking: false, peers: [] });
+            return;
+          }
+          const beforeCatalog = catalog.getSnapshot();
+          catalog.set({ ...beforeCatalog, checking: true });
+          try {
+            const result = await fetchCatalog();
+            catalog.set({
+              loaded: true,
+              checking: false,
+              ...result.local === void 0 ? {} : { local: result.local },
+              peers: result.peers
+            });
+          } catch (error) {
+            const previous = catalog.getSnapshot();
+            const message = error instanceof Error ? error.message : "catalog failed";
+            catalog.set({
+              ...previous,
+              loaded: true,
+              checking: false,
+              error: message,
+              peers: previous.peers.map((peer) => ({
+                ...peer,
+                reachable: false,
+                stale: true,
+                checking: false,
+                error: peer.error ?? { code: "catalog-unavailable", message }
+              }))
+            });
+          }
+        } finally {
+          inFlight = false;
+        }
+      };
+      return {
+        state,
+        catalog,
+        refresh,
+        start() {
+          if (timer !== void 0) return;
+          void refresh();
+          timer = setInterval(() => void refresh(), 3500);
+        },
+        stop() {
+          if (timer !== void 0) clearInterval(timer);
+          timer = void 0;
+        }
+      };
+    }
+    function sameRemoteTarget(left, right) {
+      return left !== null && right !== null && left.nodeId === right.nodeId && left.sessionId === right.sessionId && left.clusterId === right.clusterId && left.profileId === right.profileId && left.instanceId === right.instanceId;
+    }
+
+    // packages/plugin-remote-agents/src/client/interaction.ts
+    function decisionValueKey(value) {
+      if (typeof value === "string") return value;
+      try {
+        return JSON.stringify(value);
+      } catch {
+        return String(value);
+      }
+    }
+    function decisionRequestId(interactionId, value) {
+      return `decision:${interactionId}:${decisionValueKey(value)}`;
+    }
+    function isComposerReadOnly(offline, canPrompt) {
+      return offline || canPrompt !== true;
+    }
+    function createRefreshGate() {
+      let inFlight = false;
+      return {
+        tryBegin(offline, force) {
+          if (offline && !force) return false;
+          if (inFlight) return false;
+          inFlight = true;
+          return true;
+        },
+        finish() {
+          inFlight = false;
+        }
+      };
+    }
+    function shouldClearDraftAfterSend(currentDraft, sentText) {
+      return currentDraft === sentText;
+    }
+    function stopControlVisible(input) {
+      return input.initialized && input.running && !input.offline && input.canStop === true;
+    }
+    function openLocalSession(services, sessionId) {
+      localSelection.set(sessionId);
+      services.uiWorkspace?.openSession(sessionId);
+    }
+    function memberConfigurePayload(role) {
+      return { action: "configure", role };
+    }
+
+    // packages/plugin-remote-agents/src/client/sections.ts
+    var DEFAULT_REMOTE_SECTIONS = [
+      "environment",
+      "subagents",
+      "waiting",
+      "relation"
+    ];
+    var SECTION_ORDER_KEY = "dsh-studio.remote-agents.section-order";
+    function normalizeSectionOrder(value) {
+      const known = new Set(DEFAULT_REMOTE_SECTIONS);
+      const result = [];
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          if (typeof item === "string" && known.has(item)) {
+            const id = item;
+            if (!result.includes(id)) result.push(id);
+          }
+        }
+      }
+      for (const id of DEFAULT_REMOTE_SECTIONS) {
+        if (!result.includes(id)) result.push(id);
+      }
+      return result;
+    }
+    function visibleSectionIds(order, visible) {
+      return normalizeSectionOrder(order).filter(
+        (id) => id === "environment" || id === "subagents" || id === "waiting" && visible.waiting || id === "relation" && visible.relation
+      );
+    }
+    function moveSectionAmong(order, id, direction, visible) {
+      const next = normalizeSectionOrder(order);
+      const from = next.indexOf(id);
+      if (from < 0) return next;
+      let target = from + direction;
+      while (target >= 0 && target < next.length) {
+        const candidate = next[target];
+        if (candidate === void 0 || visible.includes(candidate)) break;
+        target += direction;
+      }
+      if (target < 0 || target >= next.length) return next;
+      const moved = next[from];
+      const crossed = next[target];
+      if (moved === void 0 || crossed === void 0) return next;
+      next[from] = crossed;
+      next[target] = moved;
+      return next;
+    }
+    function readSectionOrder() {
+      try {
+        if (typeof window === "undefined") return [...DEFAULT_REMOTE_SECTIONS];
+        const raw = window.localStorage.getItem(SECTION_ORDER_KEY);
+        return normalizeSectionOrder(raw === null ? null : JSON.parse(raw));
+      } catch {
+        return [...DEFAULT_REMOTE_SECTIONS];
+      }
+    }
+    function writeSectionOrder(order) {
+      try {
+        if (typeof window !== "undefined") {
+          window.localStorage.setItem(SECTION_ORDER_KEY, JSON.stringify(normalizeSectionOrder(order)));
+        }
+      } catch {
+      }
+    }
+
+    // packages/plugin-remote-agents/src/client/selection.ts
+    function targetFromSession(row, catalog) {
+      return {
+        nodeId: row.nodeId,
+        sessionId: row.sessionId,
+        title: row.title,
+        ...row.role === void 0 ? {} : { role: row.role },
+        ...row.leadSessionId === void 0 ? {} : { leadSessionId: row.leadSessionId },
+        ...row.taskId === void 0 ? {} : { taskId: row.taskId },
+        ...row.workspaceId === void 0 ? {} : { workspaceId: row.workspaceId },
+        ...(row.clusterId ?? catalog?.clusterId) === void 0 ? {} : { clusterId: row.clusterId ?? catalog?.clusterId },
+        ...(row.profileId ?? catalog?.profileId) === void 0 ? {} : { profileId: row.profileId ?? catalog?.profileId },
+        ...(row.instanceId ?? catalog?.instanceId) === void 0 ? {} : { instanceId: row.instanceId ?? catalog?.instanceId }
+      };
+    }
+    function isRemoteRowSelected(activePanel, selected, row, catalog) {
+      if (activePanel !== REMOTE_PANEL_ID) return false;
+      return sameRemoteTarget(selected, targetFromSession(row, catalog));
+    }
+    function isLocalRowSelected(activePanel, localSelected, sessionId) {
+      return activePanel === null && localSelected === sessionId;
+    }
+    function resultMatchesTarget(target, result) {
+      return result.nodeId === target.nodeId && (target.clusterId === void 0 || result.clusterId === target.clusterId) && (target.profileId === void 0 || result.profileId === target.profileId) && (target.instanceId === void 0 || result.instanceId === target.instanceId);
+    }
+
+    // packages/plugin-remote-agents/src/client/session.tsx
+    var import_jsx_runtime = require("react/jsx-runtime");
+    var scrollPositions = /* @__PURE__ */ new Map();
+    function parseQuestions(interaction) {
+      return (interaction.questions ?? []).filter(
+        (item) => typeof item === "object" && item !== null && !Array.isArray(item)
+      );
+    }
+    function eventText(data) {
+      if (typeof data === "string") return data;
+      if (typeof data !== "object" || data === null) return void 0;
+      const record = data;
+      if (typeof record.text === "string" && record.text.trim() !== "") return record.text;
+      if (typeof record.message === "string" && record.message.trim() !== "") return record.message;
+      if (Array.isArray(record.content)) {
+        const parts = record.content.map((part) => {
+          if (typeof part === "string") return part;
+          if (typeof part === "object" && part !== null && "text" in part) {
+            const text = part.text;
+            return typeof text === "string" ? text : "";
+          }
+          return "";
+        }).filter((part) => part !== "");
+        if (parts.length > 0) return parts.join("\n");
+      }
+      if (typeof record.content === "string") return record.content;
+      return void 0;
+    }
+    function summarize(data) {
+      if (data === void 0) return "";
+      try {
+        const text = JSON.stringify(data);
+        if (text === void 0) return "";
+        return text.length > 1200 ? `${text.slice(0, 1200)}\u2026` : text;
+      } catch {
+        return String(data);
+      }
+    }
+    function EventRow({
+      event,
+      t
+    }) {
+      const type = event.type;
+      const text = eventText(event.data);
+      if ((type === "user/message" || type.startsWith("user/")) && text !== void 0) {
+        return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-msg user", "data-ra-event": type, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-msg-role", children: t("You") }),
+          text
+        ] });
+      }
+      if ((type === "assistant/message" || type.startsWith("assistant/")) && text !== void 0) {
+        return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-msg assistant", "data-ra-event": type, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-msg-role", children: t("Assistant") }),
+          text
+        ] });
+      }
+      const summary = summarize(event.data);
+      return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("details", { className: "ra-event", "data-ra-event": type, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("summary", { children: [
+          type,
+          typeof event.time === "number" ? ` \xB7 ${new Date(event.time).toLocaleTimeString()}` : ""
+        ] }),
+        summary === "" ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("pre", { children: summary })
+      ] });
+    }
+    function questionTitle(question, t) {
+      return typeof question.question === "string" ? question.question : typeof question.header === "string" ? question.header : t("Question");
+    }
+    function QuestionCard(props) {
+      const questions = parseQuestions(props.interaction);
+      const [selected, setSelected] = (0, import_react.useState)({});
+      const [custom, setCustom] = (0, import_react.useState)({});
+      const answer = () => {
+        props.onSubmit({
+          answers: questions.map((question) => {
+            const id = typeof question.id === "string" ? question.id : "question";
+            const chosen = selected[id] ?? [];
+            const other = custom[id]?.trim();
+            return {
+              id,
+              selected: chosen,
+              ...other === void 0 || other === "" ? {} : { custom: other }
+            };
+          })
+        });
+      };
+      return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-card q", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-card-title", children: props.t("Question") }),
+        questions.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-card-desc", children: props.t("The session asked a question without structured details.") }) : questions.map((question, index) => {
+          const id = typeof question.id === "string" ? question.id : `question-${String(index)}`;
+          const options = Array.isArray(question.options) ? question.options.filter(
+            (option) => typeof option === "object" && option !== null
+          ) : [];
+          const multi = question.multiSelect === true;
+          return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-card-desc", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: questionTitle(question, props.t) }) }),
+            typeof question.detail === "string" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-card-note", children: question.detail }) : null,
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-card-actions", style: { marginTop: 6 }, children: options.map((option) => {
+              const label = typeof option.label === "string" ? option.label : String(option);
+              const active = (selected[id] ?? []).includes(label);
+              return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                "button",
+                {
+                  type: "button",
+                  className: `ra-btn${active ? " ra-primary" : ""}`,
+                  disabled: props.disabled,
+                  "aria-pressed": active,
+                  title: typeof option.description === "string" ? option.description : void 0,
+                  onClick: () => setSelected((previous) => {
+                    const current = previous[id] ?? [];
+                    return {
+                      ...previous,
+                      [id]: multi ? active ? current.filter((item) => item !== label) : [...current, label] : [label]
+                    };
+                  }),
+                  children: label
+                },
+                label
+              );
+            }) }),
+            options.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              "input",
+              {
+                type: "text",
+                "aria-label": props.t("Answer to {question}", {
+                  question: questionTitle(question, props.t)
+                }),
+                placeholder: props.t("Your answer"),
+                disabled: props.disabled,
+                value: custom[id] ?? "",
+                onChange: (event) => setCustom((previous) => ({ ...previous, [id]: event.target.value })),
+                style: { marginTop: 6, width: "100%", boxSizing: "border-box" }
+              }
+            ) : null
+          ] }, id);
+        }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-card-actions", children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          "button",
+          {
+            type: "button",
+            className: "ra-btn ra-primary",
+            disabled: props.disabled,
+            onClick: answer,
+            children: props.t("Submit answer")
+          }
+        ) }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-card-note", children: props.t("Remote answers may require owner verification on this PC.") })
+      ] });
+    }
+    function SessionView(props) {
+      const { target, hostState, services, t } = props;
+      const key = draftKey(target.nodeId, target.sessionId, target);
+      const cached = sessionCache.get(key);
+      const [result, setResult] = (0, import_react.useState)(cached?.result ?? null);
+      const [history, setHistory] = (0, import_react.useState)(cached?.history ?? []);
+      const [offline, setOffline] = (0, import_react.useState)(() => isSessionOffline(key));
+      const [initialized, setInitialized] = (0, import_react.useState)(false);
+      const [hasOlder, setHasOlder] = (0, import_react.useState)(() => cached?.result.hasOlder === true);
+      const [loadingOlder, setLoadingOlder] = (0, import_react.useState)(false);
+      const [relationsStale, setRelationsStale] = (0, import_react.useState)(false);
+      const [error, setError] = (0, import_react.useState)(null);
+      const [notice, setNotice] = (0, import_react.useState)(null);
+      const [busy, setBusy] = (0, import_react.useState)(false);
+      const draft = (0, import_react.useSyncExternalStore)(
+        (listener) => drafts.subscribe(key, listener),
+        () => drafts.get(key) ?? ""
+      );
+      const [relations, setRelations] = (0, import_react.useState)({ kind: "none", rows: [] });
+      const [verification, setVerification] = (0, import_react.useState)(null);
+      const [verificationError, setVerificationError] = (0, import_react.useState)(null);
+      const [sectionOrder, setSectionOrder] = (0, import_react.useState)(readSectionOrder);
+      const resultRef = (0, import_react.useRef)(result);
+      const historyRef = (0, import_react.useRef)(history);
+      const draftRef = (0, import_react.useRef)(draft);
+      const offlineRef = (0, import_react.useRef)(isSessionOffline(key));
+      const requestGuardRef = (0, import_react.useRef)(createLatestRequestGuard());
+      const olderGuardRef = (0, import_react.useRef)(createLatestRequestGuard());
+      const mountedRef = (0, import_react.useRef)(true);
+      const refreshGateRef = (0, import_react.useRef)(createRefreshGate());
+      const threadRef = (0, import_react.useRef)(null);
+      const panelRef = (0, import_react.useRef)(null);
+      const returnStack = (0, import_react.useSyncExternalStore)(
+        remoteReturnStack.subscribe,
+        remoteReturnStack.getSnapshot
+      );
+      resultRef.current = result;
+      historyRef.current = history;
+      draftRef.current = draft;
+      const applyResult = (0, import_react.useCallback)(
+        (next, append) => {
+          const historyState = nextHistoryState(resultRef.current, next, append);
+          setResult(historyState.result);
+          setHasOlder(historyState.hasOlder);
+          if (next.reset) {
+            olderGuardRef.current.invalidate();
+            setLoadingOlder(false);
+          }
+          setHistory((previous) => {
+            return mergeHistory(previous, next, append);
+          });
+          setOffline(false);
+          offlineRef.current = false;
+          clearSessionOffline(key);
+          setInitialized(true);
+          setError(null);
+          const mergedHistory = mergeHistory(historyRef.current, next, append);
+          resultRef.current = historyState.result;
+          historyRef.current = mergedHistory;
+          sessionCache.set(key, { result: historyState.result, history: mergedHistory });
+        },
+        [key]
+      );
+      const refresh = (0, import_react.useCallback)(
+        async (force = false) => {
+          if (!refreshGateRef.current.tryBegin(offlineRef.current, force)) return;
+          const requestSeq = requestGuardRef.current.begin();
+          try {
+            const current = resultRef.current;
+            const next = await fetchSession(
+              target.nodeId,
+              target.sessionId,
+              current === null ? void 0 : current.cursor,
+              target
+            );
+            if (!requestGuardRef.current.isCurrent(requestSeq)) return;
+            if (!resultMatchesTarget(target, next)) {
+              throw new ApiError(
+                "address-mismatch",
+                t("session address no longer matches the selected PC, profile or instance")
+              );
+            }
+            applyResult(next, current !== null);
+          } catch (cause) {
+            if (!requestGuardRef.current.isCurrent(requestSeq)) return;
+            const code = cause instanceof ApiError ? cause.code : "network";
+            const message = cause instanceof Error ? cause.message : t("read failed");
+            setOffline(true);
+            offlineRef.current = true;
+            markSessionOffline(key);
+            setInitialized(true);
+            setError(`${target.nodeId}: ${message}`);
+            if (code === "session-not-found") setResult(null);
+          } finally {
+            refreshGateRef.current.finish();
+          }
+        },
+        [applyResult, target.nodeId, target.sessionId]
+      );
+      (0, import_react.useEffect)(() => {
+        mountedRef.current = true;
+        draftRef.current = drafts.get(key) ?? "";
+        void refresh();
+        const timer = setInterval(() => {
+          if (!offlineRef.current) void refresh();
+        }, 2600);
+        return () => {
+          mountedRef.current = false;
+          requestGuardRef.current.invalidate();
+          olderGuardRef.current.invalidate();
+          clearInterval(timer);
+        };
+      }, [key, refresh]);
+      (0, import_react.useEffect)(() => {
+        let disposed = false;
+        const load = async () => {
+          try {
+            const next = await fetchRelations(target.sessionId, {
+              nodeId: target.nodeId,
+              ...target.profileId === void 0 ? {} : { profileId: target.profileId },
+              ...target.instanceId === void 0 ? {} : { instanceId: target.instanceId }
+            });
+            if (!disposed) {
+              setRelations({
+                kind: next.kind,
+                rows: next.rows
+              });
+              setRelationsStale(false);
+            }
+          } catch {
+            if (!disposed) setRelationsStale(true);
+          }
+        };
+        void load();
+        const timer = setInterval(() => void load(), 6e3);
+        return () => {
+          disposed = true;
+          clearInterval(timer);
+        };
+      }, [target.instanceId, target.nodeId, target.profileId, target.sessionId]);
+      (0, import_react.useEffect)(() => {
+        const node = threadRef.current;
+        if (node === null) return;
+        const saved = scrollPositions.get(key);
+        if (saved !== void 0) node.scrollTop = saved;
+        const onScroll = () => {
+          scrollPositions.set(key, node.scrollTop);
+        };
+        node.addEventListener("scroll", onScroll);
+        return () => node.removeEventListener("scroll", onScroll);
+      }, [key]);
+      const loadOlder = async () => {
+        if (loadingOlder || offline || !initialized) return;
+        const firstSeq = historyRef.current[0]?.seq;
+        if (firstSeq === void 0) return;
+        setLoadingOlder(true);
+        const request = olderGuardRef.current.begin();
+        const baselineFirstSeq = firstSeq;
+        const thread = threadRef.current;
+        const previousHeight = thread?.scrollHeight ?? 0;
+        const previousTop = thread?.scrollTop ?? 0;
+        try {
+          const page = await fetchSession(target.nodeId, target.sessionId, void 0, target, firstSeq);
+          if (!canApplyOlderPage(
+            mountedRef.current,
+            olderGuardRef.current.isCurrent(request),
+            baselineFirstSeq,
+            historyRef.current[0]?.seq
+          )) {
+            return;
+          }
+          if (!resultMatchesTarget(target, page)) {
+            throw new ApiError(
+              "address-mismatch",
+              t("session address no longer matches the selected PC, profile or instance")
+            );
+          }
+          const merged = prependHistory(historyRef.current, page.history);
+          historyRef.current = merged;
+          setHistory(merged);
+          const nextHasOlder = page.hasOlder === true || page.truncated;
+          setHasOlder(nextHasOlder);
+          const base = resultRef.current;
+          if (base !== null) {
+            const updated = nextHasOlder ? { ...base, hasOlder: true } : (() => {
+              const { hasOlder: _hasOlder, ...rest } = base;
+              return rest;
+            })();
+            resultRef.current = updated;
+            setResult(updated);
+            sessionCache.set(key, { result: updated, history: merged });
+          }
+          if (thread !== null && typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(() => {
+              const current = threadRef.current;
+              if (current !== null) {
+                current.scrollTop = previousTop + (current.scrollHeight - previousHeight);
+              }
+            });
+          }
+        } catch (cause) {
+          if (mountedRef.current && olderGuardRef.current.isCurrent(request)) {
+            setNotice(`${target.nodeId}: ${cause instanceof Error ? cause.message : t("read failed")}`);
+          }
+        } finally {
+          if (shouldClearOlderLoading(mountedRef.current, olderGuardRef.current.isCurrent(request))) {
+            setLoadingOlder(false);
+          }
+        }
+      };
+      (0, import_react.useEffect)(() => {
+        panelRef.current?.focus();
+      }, [key]);
+      const localNodeId = hostState.localNodeId;
+      const session = result?.session ?? null;
+      const capability = result?.capabilities;
+      const readOnly = isComposerReadOnly(offline, capability?.prompt) || !initialized;
+      const title = result?.title ?? target.title ?? target.sessionId;
+      const role = session?.role ?? target.role ?? (relations.kind === "none" ? void 0 : relations.kind);
+      const pending = (result?.pendingInteractions ?? []).filter((item) => item.status === "pending");
+      const relationVisible = relations.kind !== "none" && relations.rows.length > 0;
+      const visibleSections = visibleSectionIds(sectionOrder, {
+        waiting: pending.length > 0,
+        relation: relationVisible
+      });
+      const relationUpRef = (0, import_react.useRef)(null);
+      const relationDownRef = (0, import_react.useRef)(null);
+      const moveRelation = (direction) => {
+        const next = moveSectionAmong(sectionOrder, "relation", direction, visibleSections);
+        if (next.join("|") === sectionOrder.join("|")) return;
+        setSectionOrder(next);
+        writeSectionOrder(next);
+        const nextVisible = visibleSectionIds(next, {
+          waiting: pending.length > 0,
+          relation: relationVisible
+        });
+        const atEdge = direction === -1 ? nextVisible[0] === "relation" : nextVisible[nextVisible.length - 1] === "relation";
+        const focusRef = atEdge ? direction === -1 ? relationDownRef : relationUpRef : direction === -1 ? relationUpRef : relationDownRef;
+        requestAnimationFrame(() => focusRef.current?.focus());
+      };
+      const openRelated = (row) => {
+        if (row.nodeId === localNodeId) {
+          remoteSelection.set(null);
+          clearRemoteReturn();
+          services.layout?.selectPanel(null);
+          openLocalSession(services, row.sessionId);
+          return;
+        }
+        pushRemoteReturn(target);
+        remoteSelection.set(
+          targetFromSession(row, {
+            ...result?.clusterId === void 0 ? {} : { clusterId: result.clusterId },
+            ...result?.profileId === void 0 ? {} : { profileId: result.profileId },
+            ...result?.instanceId === void 0 ? {} : { instanceId: result.instanceId }
+          })
+        );
+        services.layout?.selectPanel("remote-agents-session");
+      };
+      const send = async () => {
+        const text = draftRef.current;
+        if (readOnly || busy || text.trim() === "") return;
+        setBusy(true);
+        setNotice(null);
+        const requestId = promptCommandId(key, text);
+        try {
+          const outcome = await promptSession(target.nodeId, target.sessionId, text, requestId, target);
+          settlePromptCommand(key, requestId, outcome.outcome);
+          if (outcome.outcome === "accepted") {
+            if (shouldClearDraftAfterSend(drafts.get(key), text)) {
+              drafts.delete(key);
+              draftRef.current = "";
+            }
+            await refresh();
+          } else {
+            const detail = outcome.message === void 0 ? "" : `: ${outcome.message}`;
+            setNotice(
+              outcome.outcome === "refused" ? t("Send refused{detail}", { detail }) : outcome.outcome === "unknown" ? t("Send outcome unknown; retry reuses this request id{detail}", { detail }) : t("Send {outcome}{detail}", { outcome: outcome.outcome, detail })
+            );
+          }
+        } catch (cause) {
+          setNotice(
+            t("Send outcome unknown; retry reuses this request id: {message}", {
+              message: cause instanceof Error ? cause.message : t("send failed")
+            })
+          );
+        } finally {
+          setBusy(false);
+        }
+      };
+      const stop = async () => {
+        if (busy || offline || !initialized) return;
+        setBusy(true);
+        setNotice(null);
+        const requestId = stopCommandId(key);
+        try {
+          const outcome = await stopSession(target.nodeId, target.sessionId, requestId, target);
+          settleStopCommand(key, requestId, outcome.outcome);
+          setNotice(
+            outcome.outcome === "accepted" ? t("Stop accepted.") : outcome.outcome === "refused" ? t("Stop refused{detail}", {
+              detail: outcome.message === void 0 ? "" : `: ${outcome.message}`
+            }) : t("Stop outcome unknown; retry reuses this request id{detail}", {
+              detail: outcome.message === void 0 ? "" : `: ${outcome.message}`
+            })
+          );
+          await refresh();
+        } catch (cause) {
+          setNotice(
+            t("Stop outcome unknown; retry reuses this request id: {message}", {
+              message: cause instanceof Error ? cause.message : t("stop failed")
+            })
+          );
+        } finally {
+          setBusy(false);
+        }
+      };
+      const decide = async (interaction, value) => {
+        if (offline || busy || !initialized) return;
+        const restoreFocus = captureFocusRestorer();
+        setBusy(true);
+        setNotice(null);
+        setVerificationError(null);
+        try {
+          const requestId = decisionRequestId(interaction.id, value);
+          if (localNodeId !== void 0 && target.nodeId === localNodeId) {
+            await decideInteraction("local", interaction.id, value, void 0, requestId);
+            await refresh();
+            return;
+          }
+          const owners = hostState.admin?.owners ?? [];
+          if (owners.length === 0) {
+            throw new Error(
+              t("No enrolled owner device on this PC; enroll one in Remote agents settings.")
+            );
+          }
+          const preferred = preferredOwnerCredential.getSnapshot();
+          const owner = owners.find((item) => item.credentialId === preferred) ?? owners[0];
+          if (owner === void 0) throw new Error(t("No enrolled owner device on this PC"));
+          const handle = await beginOwnerAssertion({
+            credentialId: owner.credentialId,
+            interaction,
+            interactionId: interaction.id,
+            node: target.nodeId,
+            value
+          });
+          setVerification({
+            interactionId: interaction.id,
+            requestId: handle.requestId,
+            url: handle.url,
+            label: owner.label ?? owner.credentialId.slice(0, 8)
+          });
+          try {
+            openOwnerPage(handle.url, t);
+          } catch (browserError) {
+            await failOwnerRequest(
+              handle.requestId,
+              "missing-browser",
+              browserError instanceof Error ? browserError.message : t("system browser is not available")
+            ).catch(() => void 0);
+            throw new ApiError(
+              "missing-browser",
+              t("the system browser could not open the owner verification page")
+            );
+          }
+          const view = await waitForOwnerRequest(handle.requestId);
+          if (view.proof === void 0) throw new Error(t("owner verification returned no proof"));
+          await decideInteraction(target.nodeId, interaction.id, value, view.proof, requestId);
+          setVerification(null);
+          await refresh();
+        } catch (cause) {
+          const message = cause instanceof ApiError ? `${cause.code}: ${cause.message}` : cause instanceof Error ? cause.message : t("decision failed");
+          setVerificationError(message);
+          setVerification(null);
+          setNotice(message);
+        } finally {
+          setBusy(false);
+          restoreFocus();
+        }
+      };
+      const relationSection = relationVisible ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-section", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-head", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            "button",
+            {
+              type: "button",
+              className: "ra-icon-btn",
+              ref: relationUpRef,
+              title: t("Move section up"),
+              "aria-label": t("Move section up"),
+              disabled: visibleSections[0] === "relation",
+              onClick: () => moveRelation(-1),
+              children: "\u2191"
+            }
+          ),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            "button",
+            {
+              type: "button",
+              className: "ra-icon-btn",
+              ref: relationDownRef,
+              title: t("Move section down"),
+              "aria-label": t("Move section down"),
+              disabled: visibleSections[visibleSections.length - 1] === "relation",
+              onClick: () => moveRelation(1),
+              children: "\u2193"
+            }
+          ),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: relations.kind === "lead" ? t("Remote subordinary agents") : t("Lead agent") }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-panel-count", children: relations.rows.length })
+        ] }),
+        relations.rows.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-empty", children: t("None") }) : relations.rows.map((row) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+          "button",
+          {
+            type: "button",
+            className: "ra-panel-row",
+            onClick: () => openRelated(row),
+            children: [
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-panel-row-title", children: row.title }),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "ra-panel-row-sub", children: [
+                row.nodeId,
+                " \xB7",
+                " ",
+                offline || relationsStale ? t("Last known") : row.attention ? t("Needs approval") : row.running ? t("Running") : t("Done"),
+                row.taskId === void 0 ? "" : ` \xB7 ${row.taskId}`,
+                row.updatedAt === void 0 ? "" : ` \xB7 ${new Date(row.updatedAt).toLocaleTimeString()}`
+              ] })
+            ]
+          },
+          remoteAddressKey(row)
+        ))
+      ] }) : null;
+      const environmentSection = /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-section", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-panel-head", children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: t("Environment") }) }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-value", children: [
+          t("PC: {node}", { node: target.nodeId }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("br", {}),
+          t("Workspace: {title}", {
+            title: result?.workspace?.title ?? t("unassigned")
+          }),
+          result?.workspace?.path === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("br", {}),
+            result.workspace.path
+          ] })
+        ] })
+      ] });
+      const subagentsSection = /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-section", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-head", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: t("Subagents") }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-panel-count", children: result?.subagents.length ?? 0 })
+        ] }),
+        (result?.subagents ?? []).length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-empty", children: t("No subagents") }) : (result?.subagents ?? []).map((row) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+          "button",
+          {
+            type: "button",
+            className: "ra-panel-row",
+            onClick: () => openRelated(row),
+            children: [
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-panel-row-title", children: row.title }),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-panel-row-sub", children: offline ? t("Last known") : row.running ? t("Running") : row.attention ? t("Needs you") : t("Done") })
+            ]
+          },
+          row.sessionId
+        ))
+      ] });
+      const waitingSection = /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_jsx_runtime.Fragment, { children: pending.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-section", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-head", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: t("Waiting for you") }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-panel-count", children: pending.length })
+        ] }),
+        pending.map(
+          (interaction) => interaction.kind === "approval" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-card", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-card-title", children: t("Approval needed: {tool}", {
+              tool: interaction.toolName ?? t("tool")
+            }) }),
+            interaction.reason === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-card-desc", children: interaction.reason }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-card-actions", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                "button",
+                {
+                  type: "button",
+                  className: "ra-btn ra-primary",
+                  disabled: busy || offline || verification !== null || !initialized,
+                  onClick: () => void decide(interaction, "allowed-once"),
+                  children: t("Allow")
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                "button",
+                {
+                  type: "button",
+                  className: "ra-btn ra-danger",
+                  disabled: busy || offline || verification !== null || !initialized,
+                  onClick: () => void decide(interaction, "rejected"),
+                  children: t("Deny")
+                }
+              )
+            ] }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-card-note", children: localNodeId === target.nodeId ? t("Decided as the local owner UI on this PC.") : t("Opens this PC\u2019s loopback owner page for user verification.") })
+          ] }, interaction.id) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            QuestionCard,
+            {
+              interaction,
+              disabled: busy || offline || verification !== null || !initialized,
+              onSubmit: (value) => void decide(interaction, value),
+              t
+            },
+            interaction.id
+          )
+        )
+      ] }) });
+      const sections = {
+        environment: environmentSection,
+        subagents: subagentsSection,
+        waiting: waitingSection,
+        relation: relationSection
+      };
+      return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+        "section",
+        {
+          ref: panelRef,
+          className: "ra-remote-panel",
+          tabIndex: -1,
+          "aria-label": t("Remote session"),
+          "data-ra-node": target.nodeId,
+          "data-ra-session": target.sessionId,
+          children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-remote-main", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-remote-head", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                "button",
+                {
+                  type: "button",
+                  className: "ra-icon-btn",
+                  title: returnStack.length > 0 ? t("Return to previous session") : t("Return to conversation"),
+                  "aria-label": returnStack.length > 0 ? t("Return to previous session") : t("Return to conversation"),
+                  onClick: () => {
+                    const previous = popRemoteReturn();
+                    if (previous !== null) {
+                      remoteSelection.set(previous);
+                      services.layout?.selectPanel("remote-agents-session");
+                      return;
+                    }
+                    clearRemoteReturn();
+                    services.layout?.selectPanel(null);
+                  },
+                  children: "\u2190"
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-remote-head-title", children: title }),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "ra-remote-head-meta", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: `ra-dot ${offline ? "offline" : "online"}` }),
+                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: target.nodeId }),
+                role === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-badge", children: t(role) })
+              ] }),
+              stopControlVisible({
+                initialized,
+                running: session?.running === true,
+                offline,
+                canStop: capability?.stop
+              }) ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", className: "ra-btn", disabled: busy, onClick: () => void stop(), children: t("Stop") }) : null
+            ] }),
+            offline ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-banner", role: "status", children: [
+              t(
+                "{node} is offline \u2014 showing the last loaded history as read-only. Sending and decisions are disabled. Drafts are preserved and not auto-sent. Select Retry to reconnect.",
+                { node: target.nodeId }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                "button",
+                {
+                  type: "button",
+                  className: "ra-btn",
+                  style: { marginLeft: 8 },
+                  onClick: () => {
+                    offlineRef.current = false;
+                    void refresh(true);
+                  },
+                  children: t("Retry")
+                }
+              )
+            ] }) : null,
+            error === null ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-banner error", role: "alert", children: error }),
+            notice === null ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-banner error", role: "status", children: notice }),
+            verification === null ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-banner", role: "status", children: [
+              t("Waiting for owner verification ({label}) in the system browser.", {
+                label: verification.label
+              }),
+              " ",
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("a", { href: verification.url, target: "_blank", rel: "noreferrer", children: t("Open owner verification page") }),
+              t(". The decision applies only after the waiting PC confirms it.")
+            ] }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-remote-body", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-thread-wrap", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+                  "div",
+                  {
+                    className: "ra-thread",
+                    ref: threadRef,
+                    role: "log",
+                    "aria-label": t("Remote session history"),
+                    children: [
+                      hasOlder ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-thread-more", children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                        "button",
+                        {
+                          type: "button",
+                          className: "ra-btn",
+                          disabled: loadingOlder || offline || !initialized,
+                          onClick: () => void loadOlder(),
+                          children: loadingOlder ? t("Loading earlier history\u2026") : t("Load earlier history")
+                        }
+                      ) }) : null,
+                      history.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-empty", children: result === null ? t("Loading history\u2026") : t("No events in this session yet.") }) : history.map((event) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(EventRow, { event, t }, event.seq))
+                    ]
+                  }
+                ),
+                verificationError === null ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-banner error", role: "alert", children: t("Owner verification: {error}", { error: verificationError }) }),
+                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-composer", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                    "textarea",
+                    {
+                      className: "ra-textarea",
+                      "aria-label": t("Message the remote session"),
+                      placeholder: readOnly ? offline ? t("Offline \u2014 history is read-only") : t("This session cannot accept messages") : t("Message the remote session"),
+                      value: draft,
+                      disabled: readOnly || busy,
+                      onChange: (event) => {
+                        const next = event.target.value;
+                        draftRef.current = next;
+                        drafts.set(key, next);
+                      },
+                      onKeyDown: (event) => {
+                        if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                          event.preventDefault();
+                          void send();
+                        }
+                      }
+                    }
+                  ),
+                  /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                    "button",
+                    {
+                      type: "button",
+                      className: "ra-btn ra-primary",
+                      disabled: readOnly || busy || draft.trim() === "",
+                      onClick: () => void send(),
+                      children: t("Send")
+                    }
+                  )
+                ] })
+              ] }),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("aside", { className: "ra-panel-side", "aria-label": t("Session panel"), children: visibleSections.map((id) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_react.Fragment, { children: sections[id] }, id)) })
+            ] })
+          ] })
+        }
+      );
+    }
+    function RemoteSessionPanel(props) {
+      const selection = (0, import_react.useSyncExternalStore)(remoteSelection.subscribe, remoteSelection.getSnapshot);
+      const hostState = (0, import_react.useSyncExternalStore)(props.host.state.subscribe, props.host.state.getSnapshot);
+      if (selection === null) {
+        return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-remote-panel", children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-empty", children: props.t("Select a remote session in Workspaces.") }) });
+      }
+      return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+        SessionView,
+        {
+          target: selection,
+          hostState,
+          services: props.services,
+          t: props.t
+        },
+        remoteAddressKey(selection)
+      );
+    }
+
+    // packages/plugin-remote-agents/src/client/settings.tsx
+    var import_react2 = require("react");
+
+    // packages/plugin-remote-agents/src/client/roles.ts
+    function roleOfNode(voters, workers, nodeId) {
+      const voter = voters?.includes(nodeId) === true;
+      const worker = workers?.includes(nodeId) === true;
+      if (voter && worker) return "both";
+      if (voter) return "voter";
+      if (worker) return "worker";
+      return "none";
+    }
+    function roleLabel(role) {
+      if (role === "both") return "Voter and worker";
+      if (role === "voter") return "Voter";
+      if (role === "worker") return "Worker";
+      return "Paired only";
+    }
+    function roleChangeKinds(current, target) {
+      const currentVoter = current === "voter" || current === "both";
+      const currentWorker = current === "worker" || current === "both";
+      const wantVoter = target !== "worker";
+      const wantWorker = target !== "voter";
+      const kinds = [];
+      if (currentVoter && !wantVoter) kinds.push("voter.remove");
+      if (currentWorker && !wantWorker) kinds.push("worker.remove");
+      if (!currentVoter && wantVoter) kinds.push("voter.add");
+      if (!currentWorker && wantWorker) kinds.push("worker.add");
+      return kinds;
+    }
+
+    // packages/plugin-remote-agents/src/client/settings.tsx
+    var import_jsx_runtime2 = require("react/jsx-runtime");
+    function messageOf(error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+    function RemoteSettings(props) {
+      const t = props.t;
+      const state = (0, import_react2.useSyncExternalStore)(props.host.state.subscribe, props.host.state.getSnapshot);
+      const flag = (0, import_react2.useSyncExternalStore)(workspacesFlag.subscribe, workspacesFlag.getSnapshot);
+      const preferred = (0, import_react2.useSyncExternalStore)(
+        preferredOwnerCredential.subscribe,
+        preferredOwnerCredential.getSnapshot
+      );
+      const [notice, setNotice] = (0, import_react2.useState)(null);
+      const [error, setError] = (0, import_react2.useState)(null);
+      const [busy, setBusy] = (0, import_react2.useState)(false);
+      const [role, setRole] = (0, import_react2.useState)("voter");
+      const [ownerLabel, setOwnerLabel] = (0, import_react2.useState)("");
+      const [invitationText, setInvitationText] = (0, import_react2.useState)("");
+      const [pairingCode, setPairingCode] = (0, import_react2.useState)({});
+      const [joinInvitation, setJoinInvitation] = (0, import_react2.useState)("");
+      const [joinNode, setJoinNode] = (0, import_react2.useState)("");
+      const [joinId, setJoinId] = (0, import_react2.useState)("");
+      const [joinCode, setJoinCode] = (0, import_react2.useState)("");
+      const [roleTargets, setRoleTargets] = (0, import_react2.useState)({});
+      const admin = state.admin;
+      const owners = admin?.owners ?? [];
+      const signingCredential = owners.find((owner) => owner.credentialId === preferred)?.credentialId ?? owners[0]?.credentialId;
+      const configured = admin?.configured === true || state.configured;
+      const run = async (action) => {
+        const restoreFocus = captureFocusRestorer();
+        setBusy(true);
+        setError(null);
+        setNotice(null);
+        try {
+          await action();
+          await props.host.refresh();
+        } catch (cause) {
+          setError(messageOf(cause));
+        } finally {
+          setBusy(false);
+          restoreFocus();
+        }
+      };
+      const assertWithOwner = async (input) => {
+        if (signingCredential === void 0) {
+          throw new Error(t("No trusted owner device is available to prove this action"));
+        }
+        const handle = await beginAdminAssertion({
+          ...input,
+          credentialId: signingCredential
+        });
+        try {
+          openOwnerPage(handle.url, t);
+        } catch (browserError) {
+          await failOwnerRequest(handle.requestId, "missing-browser", messageOf(browserError)).catch(
+            () => void 0
+          );
+          throw browserError;
+        }
+        const view = await waitForOwnerRequest(handle.requestId);
+        if (view.proof === void 0) throw new Error(t("owner verification returned no proof"));
+        return view.proof;
+      };
+      const enrollOwner = async () => {
+        const handle = await beginOwnerRegistration(ownerLabel.trim() || void 0);
+        try {
+          openOwnerPage(handle.url, t);
+        } catch (browserError) {
+          await failOwnerRequest(handle.requestId, "missing-browser", messageOf(browserError)).catch(
+            () => void 0
+          );
+          throw browserError;
+        }
+        const view = await waitForOwnerRequest(handle.requestId);
+        if (view.registration === void 0) {
+          throw new Error(t("registration returned no credential"));
+        }
+        const registration = view.registration;
+        if (!configured) {
+          await adminAction({
+            action: "configure",
+            role,
+            ...ownerLabel.trim() === "" ? {} : { label: ownerLabel.trim() },
+            bootstrapOwner: { registration, localConfirmation: true }
+          });
+          setNotice(
+            t("Cluster configured with owner device {id}.", {
+              id: registration.credentialId.slice(0, 8)
+            })
+          );
+          setOwnerLabel("");
+          return;
+        }
+        const proof = await assertWithOwner({ action: "owner.add", registration });
+        await adminAction({ action: "owner.add", registration, proof });
+        setNotice(t("Owner device {id} added.", { id: registration.credentialId.slice(0, 8) }));
+        setOwnerLabel("");
+      };
+      const configureAsMember = async () => {
+        await adminAction(memberConfigurePayload(role));
+        setNotice(
+          t(
+            "This PC joined the cluster as an additional member. Owner trust comes from the replicated cluster."
+          )
+        );
+      };
+      const removeOwner = async (owner) => {
+        if (typeof window !== "undefined" && !window.confirm(
+          t("Revoke owner device {label}?", {
+            label: owner.label ?? owner.credentialId.slice(0, 8)
+          })
+        )) {
+          return;
+        }
+        const proof = await assertWithOwner({
+          action: "owner.remove",
+          targetCredentialId: owner.credentialId
+        });
+        await adminAction({ action: "owner.remove", credentialId: owner.credentialId, proof });
+        setNotice(t("Owner device removed."));
+      };
+      const createInvitation = async () => {
+        const result = await adminAction({ action: "invite" });
+        setInvitationText(JSON.stringify(result.invitation));
+        setNotice(t("Pairing invitation created. Share it with the joining PC."));
+      };
+      const confirmPairing = async (invitationId) => {
+        const code = (pairingCode[invitationId] ?? "").trim();
+        if (code === "") throw new Error(t("Enter the code shown on the joining PC"));
+        await adminAction({ action: "pair.confirm", invitationId, code });
+        setNotice(t("Pairing confirmation recorded."));
+      };
+      const denyPairing = async (invitationId, joinerNodeId) => {
+        if (typeof window !== "undefined" && !window.confirm(t("Deny pairing request from {node}?", { node: joinerNodeId }))) {
+          return;
+        }
+        await adminAction({ action: "pair.deny", invitationId });
+        setNotice(t("Pairing request from {node} denied.", { node: joinerNodeId }));
+      };
+      const joinPairing = async () => {
+        const invitation = JSON.parse(joinInvitation);
+        if (joinCode.trim() === "") {
+          const result = await adminAction({
+            action: "pair.join.begin",
+            invitation,
+            inviterNodeId: joinNode.trim(),
+            invitationId: joinId.trim()
+          });
+          setJoinCode(result.code);
+          setNotice(
+            t(
+              "Matching code: {code}. Enter it on the trusted PC, confirm it there, then click Join PC again.",
+              { code: result.code }
+            )
+          );
+          return;
+        }
+        await adminAction({
+          action: "pair.join",
+          invitation,
+          inviterNodeId: joinNode.trim(),
+          invitationId: joinId.trim(),
+          code: joinCode.trim()
+        });
+        setJoinCode("");
+        setNotice(t("Joined the trusted PC."));
+      };
+      const revokeNode = async (nodeId) => {
+        if (typeof window !== "undefined" && !window.confirm(t("Revoke paired PC {node}?", { node: nodeId })))
+          return;
+        const proof = await assertWithOwner({ action: "revoke", nodeId });
+        await adminAction({ action: "revoke", nodeId, proof });
+        setNotice(t("Node {node} revoked.", { node: nodeId }));
+      };
+      const changeRole = async (nodeId, target) => {
+        const current = roleOfNode(admin?.voters, admin?.workers, nodeId);
+        if (current === target) {
+          setNotice(
+            t("Role for {node} is already {role}.", { node: nodeId, role: t(roleLabel(target)) })
+          );
+          return;
+        }
+        if (typeof window !== "undefined" && !window.confirm(
+          t(
+            "Change role of {node} from {current} to {target}? The trusted nodes receive the change only after owner verification.",
+            { node: nodeId, current: t(roleLabel(current)), target: t(roleLabel(target)) }
+          )
+        )) {
+          return;
+        }
+        const proofs = {};
+        for (const kind of roleChangeKinds(current, target)) {
+          proofs[kind] = await assertWithOwner({ action: kind, nodeId });
+        }
+        await adminAction({ action: "node.role", nodeId, role: target, proofs });
+        setNotice(t("Role for {node} updated to {role}.", { node: nodeId, role: t(roleLabel(target)) }));
+      };
+      return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "ra-settings", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h2", { children: t("Remote agents") }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t(
+          "Paired PCs elect a leader and expose their real workspaces and sessions inside Workspaces. Remote actions require an owner device verified by this PC's loopback owner page."
+        ) }),
+        notice === null ? null : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-settings-notice ok", role: "status", children: notice }),
+        error === null ? null : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-settings-notice error", role: "alert", children: error }),
+        busy ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-settings-notice", role: "status", children: t("Working\u2026") }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h3", { children: t("This PC") }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "ra-settings-row", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { children: [
+            t("Activation:"),
+            " ",
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("code", { children: t(state.activation ?? (configured ? "configured" : "enabled-unconfigured")) })
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { children: [
+            t("Node:"),
+            " ",
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("code", { children: admin?.nodeId ?? state.localNodeId ?? t("not configured") })
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { children: [
+            t("Role:"),
+            " ",
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("code", { children: admin?.role === void 0 ? "\u2014" : t(admin.role) })
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { children: [
+            t("Leader:"),
+            " ",
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("code", { children: admin?.leaderId ?? "\u2014" })
+          ] })
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "ra-settings-row", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { children: [
+            t("Cluster:"),
+            " ",
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("code", { children: admin?.clusterId ?? "\u2014" })
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { children: [
+            t("Fingerprint:"),
+            " ",
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("code", { children: admin?.fingerprint ?? "\u2014" })
+          ] })
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-settings-row", children: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { children: [
+          t("Loopback owner page:"),
+          " ",
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("code", { children: state.owner?.origin ?? admin?.origin ?? "http://localhost:47823" }),
+          " (",
+          t(state.owner?.state ?? "stopped"),
+          ")"
+        ] }) }),
+        state.owner?.error === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-settings-notice error", children: t("Owner verification unavailable: {code} \u2014 {message}", {
+          code: state.owner.error.code,
+          message: state.owner.error.message
+        }) }),
+        admin?.configured === true ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "ra-settings-row", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+            "button",
+            {
+              type: "button",
+              className: "ra-btn",
+              disabled: busy,
+              onClick: () => {
+                if (typeof window !== "undefined" && !window.confirm(t("Disable cluster setup on this PC?")))
+                  return;
+                void run(async () => {
+                  await adminAction({ action: "disable" });
+                  setNotice(t("Cluster setup disabled."));
+                });
+              },
+              children: t("Disable cluster setup")
+            }
+          ),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+            "button",
+            {
+              type: "button",
+              className: "ra-btn ra-danger",
+              disabled: busy,
+              onClick: () => {
+                if (typeof window !== "undefined" && !window.confirm(
+                  t(
+                    "Reset local cluster trust? This backs up local cluster files and requires fresh bootstrap."
+                  )
+                ))
+                  return;
+                void run(async () => {
+                  await adminAction({ action: "reset" });
+                  setNotice(
+                    t("Local cluster state reset. Configure again with a fresh owner device.")
+                  );
+                });
+              },
+              children: t("Reset local trust")
+            }
+          )
+        ] }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h3", { children: t("Workspaces integration") }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t(
+          "Shows remote PCs, their real workspaces and sessions, and Local workspaces in a plugin-owned Workspaces region. Off by default while local Workspaces parity is being verified; disabling it returns the native Workspaces region immediately."
+        ) }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "ra-settings-row", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+            "input",
+            {
+              type: "checkbox",
+              checked: flag,
+              disabled: !configured,
+              onChange: (event) => workspacesFlag.set(event.target.checked)
+            }
+          ),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { children: t("Enable Workspaces integration (experimental)") })
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h3", { children: t("Owner devices") }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t(
+          "The private key stays in the platform authenticator or hardware security key. Only the public key and credential metadata are stored."
+        ) }),
+        owners.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-settings-notice", children: t("No owner device is enrolled on this cluster.") }) : owners.map((owner) => /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "ra-pairing-item", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("code", { children: owner.label ?? owner.credentialId.slice(0, 12) }),
+            " ",
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "ra-muted", children: [
+              owner.credentialId === preferred ? t("preferred signer \xB7 ") : "",
+              t("added {time}", { time: new Date(owner.addedAt).toLocaleString() })
+            ] })
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "ra-settings-row", style: { margin: 0 }, children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+              "button",
+              {
+                type: "button",
+                className: "ra-btn",
+                disabled: busy,
+                onClick: () => setPreferredOwnerCredential(owner.credentialId),
+                children: t("Use for signing")
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+              "button",
+              {
+                type: "button",
+                className: "ra-btn ra-danger",
+                disabled: busy || !configured || owners.length <= 1,
+                title: owners.length <= 1 ? t("The last owner device cannot be removed through this surface") : void 0,
+                onClick: () => void run(() => removeOwner(owner)),
+                children: t("Revoke")
+              }
+            )
+          ] })
+        ] }, owner.credentialId)),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "ra-settings-row", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+            "input",
+            {
+              type: "text",
+              placeholder: t("Owner device label (optional)"),
+              "aria-label": t("Owner device label"),
+              value: ownerLabel,
+              onChange: (event) => setOwnerLabel(event.target.value)
+            }
+          ),
+          configured ? null : /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
+            "select",
+            {
+              "aria-label": t("This PC role"),
+              value: role,
+              onChange: (event) => setRole(event.target.value),
+              children: [
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: "voter", children: t("Voter") }),
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: "worker", children: t("Worker") }),
+                /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: "both", children: t("Voter and worker") })
+              ]
+            }
+          ),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+            "button",
+            {
+              type: "button",
+              className: "ra-btn ra-primary",
+              disabled: busy || state.owner?.state !== "running",
+              onClick: () => void run(enrollOwner),
+              children: configured ? t("Enroll owner device") : t("Configure cluster with this owner device")
+            }
+          ),
+          configured ? null : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+            "button",
+            {
+              type: "button",
+              className: "ra-btn",
+              disabled: busy,
+              onClick: () => void run(configureAsMember),
+              children: t("Configure as an additional member")
+            }
+          )
+        ] }),
+        configured && signingCredential === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-settings-notice error", children: t("Owner trust is configured but no trusted owner device is available on this PC.") }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h3", { children: t("Pairing") }),
+        configured ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "ra-settings-row", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+              "button",
+              {
+                type: "button",
+                className: "ra-btn",
+                disabled: busy,
+                onClick: () => void run(createInvitation),
+                children: t("Create pairing invitation")
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "ra-muted", children: t("Share the invitation JSON with the joining PC.") })
+          ] }),
+          invitationText === "" ? null : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+            "textarea",
+            {
+              readOnly: true,
+              "aria-label": t("Pairing invitation JSON"),
+              value: invitationText,
+              onFocus: (event) => event.currentTarget.select()
+            }
+          ),
+          (admin?.pendingPairings ?? []).map((pending) => /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "ra-pairing-item", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { children: [
+              t("Joining PC {node} \xB7 invitation {id}", {
+                node: pending.joinerNodeId,
+                id: pending.invitationId.slice(0, 8)
+              }),
+              pending.code === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
+                " \xB7 ",
+                t("code {code}", { code: pending.code })
+              ] })
+            ] }),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "ra-settings-row", style: { margin: 0 }, children: [
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                "input",
+                {
+                  type: "text",
+                  "aria-label": t("Confirmation code for {node}", {
+                    node: pending.joinerNodeId
+                  }),
+                  placeholder: t("Matching code"),
+                  value: pairingCode[pending.invitationId] ?? "",
+                  onChange: (event) => setPairingCode((previous) => ({
+                    ...previous,
+                    [pending.invitationId]: event.target.value
+                  }))
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                "button",
+                {
+                  type: "button",
+                  className: "ra-btn",
+                  disabled: busy,
+                  onClick: () => void run(() => confirmPairing(pending.invitationId)),
+                  children: t("Confirm matching code")
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                "button",
+                {
+                  type: "button",
+                  className: "ra-btn ra-danger",
+                  disabled: busy,
+                  onClick: () => void run(() => denyPairing(pending.invitationId, pending.joinerNodeId)),
+                  children: t("Deny")
+                }
+              )
+            ] })
+          ] }, pending.invitationId)),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h4", { children: t("Discovered PCs") }),
+          (admin?.candidates ?? []).length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-settings-notice", children: t(
+            "No unpaired PCs discovered on the LAN. Discovery only offers candidates and never enrolls them."
+          ) }) : (admin?.candidates ?? []).map((candidate) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-pairing-item", children: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("code", { children: candidate.label ?? candidate.nodeId }),
+            " ",
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "ra-muted", children: [
+              candidate.nodeId,
+              candidate.host === void 0 ? "" : ` \xB7 ${candidate.host}${candidate.port === void 0 ? "" : `:${String(candidate.port)}`}`,
+              candidate.seenAt === void 0 ? "" : ` \xB7 ${t("last seen {time}", { time: new Date(candidate.seenAt).toLocaleString() })}`
+            ] })
+          ] }) }, candidate.nodeId))
+        ] }) : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-settings-notice", children: t("Configure this PC before creating a pairing invitation.") }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h3", { children: t("Join another PC") }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t("Paste an invitation from a trusted PC and enter the matching code.") }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+          "textarea",
+          {
+            "aria-label": t("Invitation JSON to join"),
+            placeholder: t("Invitation JSON"),
+            value: joinInvitation,
+            onChange: (event) => setJoinInvitation(event.target.value)
+          }
+        ),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "ra-settings-row", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+            "input",
+            {
+              type: "text",
+              "aria-label": t("Inviting PC node id"),
+              placeholder: t("Inviting PC node id"),
+              value: joinNode,
+              onChange: (event) => setJoinNode(event.target.value)
+            }
+          ),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+            "input",
+            {
+              type: "text",
+              "aria-label": t("Invitation id"),
+              placeholder: t("Invitation id"),
+              value: joinId,
+              onChange: (event) => setJoinId(event.target.value)
+            }
+          ),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+            "input",
+            {
+              type: "text",
+              "aria-label": t("Joining code"),
+              placeholder: t("Matching code"),
+              value: joinCode,
+              onChange: (event) => setJoinCode(event.target.value)
+            }
+          ),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+            "button",
+            {
+              type: "button",
+              className: "ra-btn",
+              disabled: busy || joinInvitation.trim() === "" || joinNode.trim() === "" || joinId.trim() === "" || joinCode.trim() === "",
+              onClick: () => void run(joinPairing),
+              children: t("Join PC")
+            }
+          )
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h3", { children: t("Trusted PCs") }),
+        (admin?.trustedNodes ?? []).length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-settings-notice", children: t("No paired PCs yet.") }) : (admin?.trustedNodes ?? []).map((node) => /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "ra-pairing-item", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("code", { children: node.nodeId }),
+            " ",
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "ra-muted", children: [
+              t(roleLabel(roleOfNode(admin?.voters, admin?.workers, node.nodeId))),
+              " ",
+              node.fingerprint === void 0 ? "" : `\xB7 ${node.fingerprint}`
+            ] })
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "ra-settings-row", style: { margin: 0 }, children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
+              "select",
+              {
+                "aria-label": t("Role for {node}", { node: node.nodeId }),
+                value: roleTargets[node.nodeId] ?? (roleOfNode(admin?.voters, admin?.workers, node.nodeId) === "none" ? "worker" : roleOfNode(admin?.voters, admin?.workers, node.nodeId)),
+                disabled: busy || admin?.configured !== true,
+                onChange: (event) => setRoleTargets((previous) => ({
+                  ...previous,
+                  [node.nodeId]: event.target.value
+                })),
+                children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: "voter", children: t("Voter") }),
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: "worker", children: t("Worker") }),
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: "both", children: t("Voter and worker") })
+                ]
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+              "button",
+              {
+                type: "button",
+                className: "ra-btn",
+                disabled: busy || admin?.configured !== true || signingCredential === void 0 || (roleTargets[node.nodeId] ?? (roleOfNode(admin?.voters, admin?.workers, node.nodeId) === "none" ? "worker" : roleOfNode(admin?.voters, admin?.workers, node.nodeId))) === roleOfNode(admin?.voters, admin?.workers, node.nodeId),
+                onClick: () => {
+                  const target = roleTargets[node.nodeId] ?? (roleOfNode(admin?.voters, admin?.workers, node.nodeId) === "none" ? "worker" : roleOfNode(admin?.voters, admin?.workers, node.nodeId));
+                  if (target !== "none") {
+                    void run(() => changeRole(node.nodeId, target));
+                  }
+                },
+                children: t("Change role")
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+              "button",
+              {
+                type: "button",
+                className: "ra-btn ra-danger",
+                disabled: busy || admin?.configured !== true,
+                onClick: () => void run(() => revokeNode(node.nodeId)),
+                children: t("Revoke")
+              }
+            )
+          ] })
+        ] }, node.nodeId)),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h3", { children: t("Local first-owner reset limit") }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t(
+          "Losing every trusted owner device has no remote recovery. Reset each voter locally and bootstrap again, or restore a verified pre-loss backup."
+        ) })
+      ] });
+    }
+
+    // packages/plugin-remote-agents/src/client/styles.ts
+    var CLIENT_CSS = `
+    .ra-ws{display:flex;flex-direction:column;min-height:0;height:100%;color:var(--dsw-alias-label-primary,#e7e9ee);font:13px/1.4 var(--dsw-font-sans,system-ui,sans-serif)}
+    .ra-ws-collapsed{align-items:center;padding:8px 4px;gap:8px}
+    .ra-ws-head{display:flex;align-items:center;justify-content:space-between;padding:8px 10px 4px;gap:6px}
+    .ra-ws-title{font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--dsw-alias-label-tertiary,#8f96a6)}
+    .ra-ws-actions{display:flex;gap:2px}
+    .ra-icon-btn{display:inline-flex;align-items:center;justify-content:center;min-width:24px;height:24px;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary,#a9afbd);font:inherit;cursor:pointer}
+    .ra-icon-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.08));color:var(--dsw-alias-label-primary,#fff)}
+    .ra-search{margin:2px 10px 8px;box-sizing:border-box;width:calc(100% - 20px);background:var(--dsw-alias-bg-layer-1,#18191c);border:1px solid var(--dsw-alias-border-l2,#30333c);border-radius:6px;color:inherit;font:inherit;padding:5px 8px;outline:none}
+    .ra-search:focus{border-color:var(--dsw-alias-border-focus,#4d7cff)}
+    .ra-ws-scroll{flex:1;min-height:0;overflow:auto;padding:0 6px 12px}
+    .ra-section{margin-top:6px}
+    .ra-section-head{display:flex;align-items:center;justify-content:space-between;padding:4px 4px;color:var(--dsw-alias-label-tertiary,#8f96a6);font-size:10px;font-weight:600;letter-spacing:.06em;text-transform:uppercase}
+    .ra-pc,.ra-local-ws{margin:1px 0}
+    .ra-pc-head,.ra-folder-row{display:flex;align-items:center;gap:4px;width:100%;box-sizing:border-box;border:0;background:transparent;color:inherit;font:inherit;text-align:left;border-radius:6px;padding:4px 4px;cursor:pointer}
+    .ra-pc-head:hover,.ra-folder-row:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.06))}
+    .ra-pc-name{font-weight:600;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .ra-dot{display:inline-block;width:7px;height:7px;border-radius:50%;flex:none}
+    .ra-dot.online{background:var(--dsw-alias-state-business-primary,#35c777);box-shadow:0 0 0 2px rgba(53,199,119,.16)}
+    .ra-dot.offline{background:var(--dsw-alias-label-dimmed,#6b7280)}
+    .ra-dot.checking{background:var(--dsw-alias-state-warn-primary,#c9a227)}
+    .ra-badge{font-size:9px;line-height:1;padding:2px 4px;border-radius:4px;background:var(--dsw-alias-interactive-bg-hover,rgba(77,124,255,.16));color:var(--dsw-alias-link,#a9c1ff);text-transform:uppercase;letter-spacing:.04em}
+    .ra-folder-row{padding-left:14px;color:var(--dsw-alias-label-secondary,#b6bdca);font-size:12px}
+    .ra-folder-icon{opacity:.65;font-size:11px}
+    .ra-folder-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .ra-session-row{display:flex;align-items:center;gap:6px;width:100%;box-sizing:border-box;border:0;background:transparent;color:inherit;font:inherit;text-align:left;padding:4px 6px 4px 26px;border-radius:6px;cursor:pointer}
+    .ra-session-row:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.06))}
+    .ra-session-row.selected{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.08));color:var(--dsw-alias-label-primary,#fff)}
+    .ra-session-row.local{padding:0 4px 0 0;gap:2px}
+    .ra-session-open{display:flex;align-items:center;gap:6px;flex:1;min-width:0;border:0;background:transparent;color:inherit;font:inherit;text-align:left;padding:4px 6px 4px 26px;border-radius:6px;cursor:pointer}
+    .ra-session-open:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.06))}
+    .ra-session-row.offline{opacity:.62}
+    .ra-session-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
+    .ra-session-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
+    .ra-session-meta{font-size:10px;color:var(--dsw-alias-label-tertiary,#8f96a6);display:flex;gap:6px;align-items:center}
+    .ra-pill{font-size:9px;border-radius:4px;padding:1px 4px;white-space:nowrap}
+    .ra-pill.attention{background:rgba(245,166,35,.16);color:var(--dsw-alias-state-warn-label,#f5b454)}
+    .ra-pill.running{background:rgba(53,199,119,.14);color:var(--dsw-alias-state-business-primary,#7fe0a8)}
+    .ra-pill.done{background:rgba(255,255,255,.06);color:var(--dsw-alias-label-tertiary,#8f96a6)}
+    .ra-pill.offline{background:rgba(255,255,255,.04);color:var(--dsw-alias-label-dimmed,#7f8797)}
+    .ra-pill.checking{background:rgba(201,162,39,.14);color:var(--dsw-alias-state-warn-label,#c9a227)}
+    .ra-row-actions{display:inline-flex;gap:1px;opacity:0}
+    .ra-session-row:hover .ra-row-actions,.ra-session-row:focus-within .ra-row-actions{opacity:1}
+    .ra-folder-row:hover .ra-row-actions,.ra-folder-row:focus-within .ra-row-actions{opacity:1}
+    .ra-row-actions .ra-icon-btn{min-width:20px;height:20px;font-size:11px}
+    .ra-empty{padding:5px 12px;color:var(--dsw-alias-label-tertiary,#7f8797);font-size:11px}
+    .ra-error{padding:5px 12px;color:var(--dsw-alias-state-error-primary,#f0a8a8);font-size:11px}
+    .ra-remote-panel{display:flex;height:100%;min-height:0;background:var(--dsw-alias-bg-layer-1,#17181b);color:var(--dsw-alias-label-primary,#e7e9ee);font:13px/1.5 var(--dsw-font-sans,system-ui,sans-serif)}
+    .ra-remote-panel:focus{outline:none}
+    .ra-remote-main{display:flex;flex-direction:column;flex:1;min-width:0;min-height:0}
+    .ra-remote-head{display:flex;align-items:center;gap:8px;padding:10px 16px;border-bottom:1px solid var(--dsw-alias-border-l2,#2b2e36);min-height:44px;box-sizing:border-box}
+    .ra-remote-head-title{font-weight:600;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .ra-remote-head-meta{font-size:11px;color:var(--dsw-alias-label-tertiary,#8f96a6);display:flex;gap:6px;align-items:center}
+    .ra-banner{padding:7px 16px;font-size:12px;background:var(--dsw-alias-state-warn-tertiary,rgba(245,166,35,.10));color:var(--dsw-alias-state-warn-label,#e8c27e);border-bottom:1px solid var(--dsw-alias-state-warn-secondary,rgba(245,166,35,.18))}
+    .ra-banner.error{background:rgba(240,100,100,.1);color:var(--dsw-alias-state-error-primary,#f0a8a8)}
+    .ra-remote-body{display:flex;flex:1;min-height:0;min-width:0}
+    .ra-thread-wrap{display:flex;flex-direction:column;flex:1;min-width:0;min-height:0}
+    .ra-thread{flex:1;min-height:0;overflow:auto;padding:16px 22px;display:flex;flex-direction:column;gap:12px}
+    .ra-thread-more{display:flex;justify-content:center}
+    .ra-msg{max-width:min(720px,92%);border-radius:10px;padding:8px 11px;white-space:pre-wrap;word-break:break-word}
+    .ra-msg.user{align-self:flex-end;background:rgba(77,124,255,.16);border:1px solid rgba(77,124,255,.22)}
+    .ra-msg.assistant{align-self:flex-start;background:var(--dsw-alias-bg-layer-2,#202227);border:1px solid var(--dsw-alias-border-l2,#2e323c)}
+    .ra-msg-role{font-size:10px;text-transform:uppercase;letter-spacing:.06em;color:var(--dsw-alias-label-tertiary,#8f96a6);margin-bottom:3px}
+    .ra-event{align-self:flex-start;font:11px/1.4 ui-monospace,Consolas,monospace;color:var(--dsw-alias-label-tertiary,#8f96a6);padding:3px 2px;max-width:100%;overflow-wrap:anywhere}
+    .ra-event summary{cursor:pointer}
+    .ra-event pre{margin:4px 0 0;white-space:pre-wrap;max-height:240px;overflow:auto;color:var(--dsw-alias-label-secondary,#b6bdca)}
+    .ra-composer{border-top:1px solid var(--dsw-alias-border-l2,#2b2e36);padding:10px 16px 12px;display:flex;gap:8px;align-items:flex-end}
+    .ra-textarea{flex:1;min-height:38px;max-height:180px;resize:vertical;box-sizing:border-box;background:var(--dsw-alias-bg-layer-2,#202227);border:1px solid var(--dsw-alias-border-l2,#30333c);border-radius:8px;color:inherit;font:inherit;padding:8px 10px;outline:none}
+    .ra-textarea:focus{border-color:var(--dsw-alias-border-focus,#4d7cff)}
+    .ra-textarea:disabled{opacity:.5}
+    .ra-btn{border:1px solid var(--dsw-alias-border-l2,#343844);background:var(--dsw-alias-bg-layer-2,#22242a);color:inherit;border-radius:7px;padding:6px 10px;font:inherit;cursor:pointer}
+    .ra-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.08))}
+    .ra-btn:disabled{opacity:.45;cursor:default}
+    .ra-primary{background:var(--dsw-alias-button-primary-fill,#3d6df2);border-color:var(--dsw-alias-button-primary-fill,#3d6df2);color:var(--dsw-alias-label-on-color,#fff)}
+    .ra-primary:hover{background:var(--dsw-alias-button-primary-hover,#4d7cff);border-color:var(--dsw-alias-button-primary-hover,#4d7cff)}
+    .ra-danger{color:var(--dsw-alias-state-error-primary,#f0a8a8);border-color:rgba(240,100,100,.3)}
+    .ra-panel-side{width:280px;flex:none;border-left:1px solid var(--dsw-alias-border-l2,#2b2e36);overflow:auto;padding:10px 0;display:flex;flex-direction:column}
+    .ra-panel-section{margin:0 0 10px}
+    .ra-panel-head{display:flex;align-items:center;gap:6px;width:100%;border:0;background:transparent;color:inherit;font:inherit;text-align:left;padding:5px 12px;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:var(--dsw-alias-label-secondary,#a9afbd)}
+    .ra-panel-count{margin-left:auto;color:var(--dsw-alias-label-tertiary,#8f96a6);font-weight:400}
+    .ra-panel-row{display:flex;flex-direction:column;gap:1px;width:100%;box-sizing:border-box;border:0;background:transparent;color:inherit;font:inherit;text-align:left;padding:4px 12px;cursor:pointer}
+    .ra-panel-row:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.06))}
+    .ra-panel-row-title{font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .ra-panel-row-sub{font-size:10px;color:var(--dsw-alias-label-tertiary,#8f96a6);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .ra-panel-value{padding:4px 12px;font-size:11px;color:var(--dsw-alias-label-secondary,#b6bdca);word-break:break-word}
+    .ra-card{margin:0 12px 8px;padding:9px 10px;border:1px solid rgba(245,166,35,.24);border-radius:8px;background:rgba(245,166,35,.06)}
+    .ra-card.q{border-color:rgba(77,124,255,.25);background:rgba(77,124,255,.06)}
+    .ra-card-title{font-weight:600;font-size:12px;margin-bottom:2px}
+    .ra-card-desc{font-size:11px;color:var(--dsw-alias-label-secondary,#b6bdca);margin-bottom:7px;overflow-wrap:anywhere}
+    .ra-card-actions{display:flex;gap:6px;flex-wrap:wrap}
+    .ra-card-note{font-size:10px;color:var(--dsw-alias-label-tertiary,#8f96a6);margin-top:6px;overflow-wrap:anywhere}
+    .ra-settings{max-width:820px;padding:18px 22px;color:var(--dsw-alias-label-primary,#e7e9ee);font:13px/1.5 var(--dsw-font-sans,system-ui,sans-serif)}
+    .ra-settings h2{font-size:17px;margin:0 0 4px}
+    .ra-settings h3{font-size:13px;margin:20px 0 8px}
+    .ra-settings p{color:var(--dsw-alias-label-secondary,#a9afbd);margin:0 0 8px;font-size:12px}
+    .ra-settings-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:6px 0}
+    .ra-settings input[type=text],.ra-settings input[type=password],.ra-settings select,.ra-settings textarea{background:var(--dsw-alias-bg-layer-1,#18191c);border:1px solid var(--dsw-alias-border-l2,#30333c);border-radius:6px;color:inherit;font:inherit;padding:5px 7px}
+    .ra-settings textarea{width:100%;min-height:90px;box-sizing:border-box;font:11px/1.4 ui-monospace,Consolas,monospace}
+    .ra-settings code{font:11px/1.4 ui-monospace,Consolas,monospace;color:var(--dsw-alias-link,#b6c6ea)}
+    .ra-settings-notice{padding:7px 9px;border-radius:6px;background:var(--dsw-alias-bg-layer-2,#202227);border:1px solid var(--dsw-alias-border-l2,#30333c);font-size:12px;margin:8px 0;overflow-wrap:anywhere}
+    .ra-settings-notice.error{border-color:rgba(240,100,100,.35);color:var(--dsw-alias-state-error-primary,#f0a8a8)}
+    .ra-settings-notice.ok{border-color:var(--dsw-alias-state-success-tertiary,rgba(53,199,119,.3));color:var(--dsw-alias-state-success-primary,#8fe0ae)}
+    .ra-pairing-item{padding:7px 9px;border:1px solid var(--dsw-alias-border-l2,#30333c);border-radius:7px;margin:5px 0;display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+    .ra-muted{color:var(--dsw-alias-label-tertiary,#8f96a6);font-size:11px}
+    .ra-ws button:focus-visible,.ra-ws input:focus-visible,.ra-menu button:focus-visible,.ra-remote-panel button:focus-visible,.ra-remote-panel textarea:focus-visible,.ra-remote-panel a:focus-visible,.ra-remote-panel summary:focus-visible,.ra-settings button:focus-visible,.ra-settings input:focus-visible,.ra-settings select:focus-visible,.ra-settings textarea:focus-visible{outline:2px solid var(--dsw-alias-border-focus,#4d7cff);outline-offset:1px}
+    .ra-menu{position:fixed;z-index:1000;min-width:180px;padding:4px;border:1px solid var(--dsw-alias-border-l2,#333640);border-radius:8px;background:var(--dsw-alias-bg-layer-2,#202227);box-shadow:0 8px 24px rgba(0,0,0,.35);display:flex;flex-direction:column}
+    .ra-menu button{border:0;background:transparent;color:inherit;text-align:left;padding:6px 10px;border-radius:5px;font:inherit;cursor:pointer}
+    .ra-menu button:hover,.ra-menu button:focus-visible{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.08))}
+    .ra-rename-form{display:flex;gap:2px;align-items:center;flex:1;min-width:0}
+    .ra-rename-input{flex:1;min-width:0;background:var(--dsw-alias-bg-layer-1,#18191c);border:1px solid var(--dsw-alias-border-focus,#4d7cff);border-radius:5px;color:inherit;font:inherit;padding:2px 5px}
+    .ra-local-ws[draggable=true],.ra-session-row.local[draggable=true]{cursor:grab}
+    `;
+
+    // packages/plugin-remote-agents/src/client/activities.ts
+    function itemStatus(row) {
+      if (row.attention) return "attention";
+      if (row.running) return "running";
+      if (row.status === "archived") return "canceled";
+      return "done";
+    }
+    function buildSource(kind, services, host, t) {
+      const sources = /* @__PURE__ */ new Map();
+      return (sessionId) => {
+        const existing = sources.get(sessionId);
+        if (existing !== void 0) return existing;
+        let snapshot = [];
+        let signature = "";
+        let timer;
+        const listeners = /* @__PURE__ */ new Set();
+        let inFlight = false;
+        const clearRows = () => {
+          if (snapshot.length === 0) return;
+          signature = "[]";
+          snapshot = [];
+          for (const listener of [...listeners]) listener();
+        };
+        const load = async () => {
+          if (inFlight) return;
+          inFlight = true;
+          try {
+            const hostState = host.state.getSnapshot();
+            if (!hostState.configured || hostState.error !== void 0) {
+              clearRows();
+              return;
+            }
+            const result = await fetchRelations(sessionId);
+            const rows = result.kind === "lead" && kind === "lead" || result.kind === "helper" && kind === "helper" ? result.rows : [];
+            const next = rows.map((row) => {
+              let onClick = () => void 0;
+              onClick = () => {
+                const localNodeId = host.state.getSnapshot().localNodeId;
+                if (row.nodeId === localNodeId) {
+                  remoteSelection.set(null);
+                  clearRemoteReturn();
+                  services.layout?.selectPanel(null);
+                  openLocalSession(services, row.sessionId);
+                  return;
+                }
+                clearRemoteReturn();
+                remoteSelection.set({
+                  nodeId: row.nodeId,
+                  sessionId: row.sessionId,
+                  title: row.title,
+                  ...row.clusterId === void 0 ? {} : { clusterId: row.clusterId },
+                  ...row.profileId === void 0 ? {} : { profileId: row.profileId },
+                  ...row.instanceId === void 0 ? {} : { instanceId: row.instanceId },
+                  ...row.workspaceId === void 0 ? {} : { workspaceId: row.workspaceId },
+                  ...row.role === void 0 ? {} : { role: row.role },
+                  ...row.leadSessionId === void 0 ? {} : { leadSessionId: row.leadSessionId },
+                  ...row.taskId === void 0 ? {} : { taskId: row.taskId }
+                });
+                services.layout?.selectPanel(REMOTE_PANEL_ID);
+              };
+              return {
+                id: remoteAddressKey(row),
+                status: itemStatus(row),
+                text: `${row.title} \xB7 ${row.nodeId}`,
+                ...row.updatedAt === void 0 ? {} : { time: row.updatedAt },
+                action: { kind: "goto", onClick },
+                details: {
+                  description: [
+                    t("PC: {node}", { node: row.nodeId }),
+                    ...row.taskId === void 0 ? [] : [t("Task: {task}", { task: row.taskId })],
+                    ...row.attention ? [t("Waiting for owner approval or answer")] : []
+                  ]
+                }
+              };
+            });
+            const nextSignature = JSON.stringify([
+              next.map((item) => [
+                item.id,
+                item.status,
+                item.text,
+                item.time,
+                item.details.description
+              ]),
+              rows.map((row) => [
+                row.role ?? "",
+                row.leadSessionId ?? "",
+                row.taskId ?? "",
+                row.workspaceId ?? ""
+              ])
+            ]);
+            if (nextSignature !== signature) {
+              signature = nextSignature;
+              snapshot = next;
+              for (const listener of [...listeners]) listener();
+            }
+          } catch {
+            clearRows();
+          } finally {
+            inFlight = false;
+          }
+        };
+        const source = {
+          getSnapshot: () => snapshot,
+          subscribe(listener) {
+            listeners.add(listener);
+            if (timer === void 0) {
+              void load();
+              timer = setInterval(() => void load(), 5e3);
+            }
+            return () => {
+              listeners.delete(listener);
+              if (listeners.size === 0 && timer !== void 0) {
+                clearInterval(timer);
+                timer = void 0;
+              }
+            };
+          }
+        };
+        sources.set(sessionId, source);
+        return source;
+      };
+    }
+    function createActivityDefinitions(services, host, t = translateEn) {
+      const leadSource = buildSource("lead", services, host, t);
+      const helperSource = buildSource("helper", services, host, t);
+      return [
+        {
+          id: "remote-agents",
+          order: 210,
+          title: () => t("Remote subordinary agents"),
+          observe: (sessionId) => leadSource(sessionId)
+        },
+        {
+          id: "remote-agents-lead",
+          order: 211,
+          title: () => t("Lead agent"),
+          observe: (sessionId) => helperSource(sessionId)
+        }
+      ];
+    }
+
+    // packages/plugin-remote-agents/src/client/override.ts
+    function createWorkspacesOverride(options) {
+      let release;
+      let failed = false;
+      let stopped = false;
+      const releaseRegistration = () => {
+        const dispose = release;
+        release = void 0;
+        dispose?.();
+      };
+      return {
+        sync() {
+          if (stopped) return;
+          if (!options.wanted()) {
+            failed = false;
+            releaseRegistration();
+            return;
+          }
+          if (failed || release !== void 0) return;
+          release = options.slots.inject(
+            "sidebar.workspaces",
+            () => options.slots.register({ name: "sidebar.workspaces", priority: -100 }, options.component)
+          );
+        },
+        fail() {
+          failed = true;
+          releaseRegistration();
+        },
+        dispose() {
+          stopped = true;
+          releaseRegistration();
+        }
+      };
+    }
+
+    // packages/plugin-remote-agents/src/client/surfaces.ts
+    var name = "@dsh-studio/plugin-remote-agents";
+    function service(scope, name2) {
+      try {
+        return scope.get(name2);
+      } catch {
+        return void 0;
+      }
+    }
+    function registerClientSurfaces(ctx, host, t, components) {
+      ctx.inject(["slots", "layout", "uiWorkspace", "workspaces", "sessions"], (scope) => {
+        const slots = service(scope, "slots");
+        const layout = service(scope, "layout");
+        if (slots === void 0 || layout === void 0) return;
+        const services = {
+          layout,
+          uiWorkspace: service(scope, "uiWorkspace"),
+          workspaces: service(scope, "workspaces"),
+          sessions: service(scope, "sessions")
+        };
+        let failOverride = () => void 0;
+        const WorkspacesComponent = (props) => components.workspaces(props, services, () => failOverride());
+        const controller = createWorkspacesOverride({
+          slots,
+          component: WorkspacesComponent,
+          wanted: () => workspacesFlag.getSnapshot() && host.state.getSnapshot().configured
+        });
+        failOverride = () => controller.fail();
+        scope.effect(() => {
+          const sync = () => controller.sync();
+          const offFlag = workspacesFlag.subscribe(sync);
+          const offState = host.state.subscribe(sync);
+          sync();
+          return () => {
+            offFlag();
+            offState();
+            controller.dispose();
+          };
+        }, "remote agents workspaces override");
+      });
+      ctx.inject(["slots", "layout", "uiWorkspace"], (scope) => {
+        const slots = service(scope, "slots");
+        const layout = service(scope, "layout");
+        if (slots === void 0 || layout === void 0) return;
+        const uiWorkspace = service(scope, "uiWorkspace");
+        const Panel = () => components.remotePanel({ layout, uiWorkspace });
+        scope.effect(
+          () => slots.inject(
+            "main",
+            () => slots.register(
+              { name: "main", key: REMOTE_PANEL_ID },
+              Panel
+            )
+          ),
+          "remote agents main panel"
+        );
+      });
+      ctx.inject(["sessionPanelActivities", "slots", "layout", "uiWorkspace"], (scope) => {
+        const activities = service(scope, "sessionPanelActivities");
+        if (activities === void 0) return;
+        const layout = service(scope, "layout");
+        const uiWorkspace = service(scope, "uiWorkspace");
+        const definitions = createActivityDefinitions({ layout, uiWorkspace }, host, t);
+        let registered = false;
+        let disposers = [];
+        const disposeActivities = () => {
+          for (const dispose of disposers.splice(0)) dispose();
+          registered = false;
+        };
+        const sync = () => {
+          const configured = host.state.getSnapshot().configured;
+          if (configured && !registered) {
+            registered = true;
+            disposers = definitions.map((definition) => activities.register(definition));
+          } else if (!configured && registered) {
+            disposeActivities();
+          }
+        };
+        scope.effect(() => {
+          const off = host.state.subscribe(sync);
+          sync();
+          return () => {
+            off();
+            disposeActivities();
+          };
+        }, "remote agents activities");
+      });
+      ctx.inject(["slots"], (scope) => {
+        const slots = service(scope, "slots");
+        if (slots === void 0) return;
+        const SettingsComponent = () => components.settings();
+        scope.effect(
+          () => slots.inject(
+            "settings.section",
+            () => slots.register(
+              {
+                name: "settings.section",
+                id: "remote-agents",
+                order: 210,
+                label: () => t("Remote agents")
+              },
+              SettingsComponent
+            )
+          ),
+          "remote agents settings section"
+        );
+      });
+    }
+
+    // packages/plugin-remote-agents/src/client/workspaces.tsx
+    var import_react3 = require("react");
+
+    // packages/plugin-remote-agents/src/client/tree.ts
+    function matches(value, query) {
+      return query.trim() === "" || value.toLowerCase().includes(query.trim().toLowerCase());
+    }
+    function byActivity(left, right) {
+      const rank = (row) => row.attention ? 0 : row.running ? 1 : row.archived ? 3 : 2;
+      return rank(left) - rank(right) || (right.updatedAt ?? 0) - (left.updatedAt ?? 0);
+    }
+    function buildCatalogTree(catalog, query, keyPrefix) {
+      const sessions = catalog?.sessions ?? [];
+      const rows = [];
+      for (const workspace of catalog?.workspaces ?? []) {
+        const workspaceMatches = matches(workspace.title, query);
+        const matchingSessions = sessions.filter((session) => session.workspaceId === workspace.id && matches(session.title, query)).sort(byActivity);
+        if (query.trim() !== "" && !workspaceMatches && matchingSessions.length === 0) continue;
+        rows.push({
+          key: `${keyPrefix}:${workspace.id}`,
+          workspace,
+          sessions: matchingSessions
+        });
+      }
+      return rows;
+    }
+
+    // packages/plugin-remote-agents/src/client/workspace-actions.ts
+    function nextTreeFocusIndex(current, total, key) {
+      if (total <= 0) return null;
+      if (key === "ArrowDown") return Math.min(total - 1, current + 1);
+      if (key === "ArrowUp") return Math.max(0, current - 1);
+      if (key === "Home") return 0;
+      if (key === "End") return total - 1;
+      return null;
+    }
+    function nextRenameValue(currentTitle, draft) {
+      const title = draft.trim();
+      if (title === "" || title === currentTitle) return null;
+      return title;
+    }
+    function localDropAction(drag, target) {
+      if (drag === null || drag.id === target.id) return null;
+      if (drag.kind === "workspace") {
+        if (target.kind !== "workspace") return null;
+        return { kind: "workspace", workspaceId: drag.id, beforeWorkspaceId: target.id };
+      }
+      return {
+        kind: "session",
+        workspaceId: target.workspaceId,
+        sessionId: drag.id,
+        ...target.kind === "session" ? { beforeSessionId: target.id } : {}
+      };
+    }
+
+    // packages/plugin-remote-agents/src/client/workspaces.tsx
+    var import_jsx_runtime3 = require("react/jsx-runtime");
+    var EMPTY_LOCAL = {
+      items: [],
+      pinnedSessionIds: [],
+      archivedSessionIds: []
+    };
+    function formatContact(lastContact, t) {
+      if (lastContact === null) return t("no contact yet");
+      try {
+        return new Date(lastContact).toLocaleString();
+      } catch {
+        return new Date(lastContact).toISOString();
+      }
+    }
+    function sessionPill(row, t, reachable = true, checking = false) {
+      if (checking) return { label: t("Checking\u2026"), tone: "checking" };
+      if (!reachable) return { label: t("Offline"), tone: "offline" };
+      if (row.attention) return { label: t("Needs you"), tone: "attention" };
+      if (row.running) return { label: t("Running"), tone: "running" };
+      if (row.archived) return { label: t("Archived"), tone: "done" };
+      return { label: t("Done"), tone: "done" };
+    }
+    function useActivePanel(layout) {
+      const [active, setActive] = (0, import_react3.useState)(
+        () => layout?.panelInfo?.getSnapshot().activePanelId ?? null
+      );
+      (0, import_react3.useEffect)(() => {
+        const info = layout?.panelInfo;
+        if (info === void 0) return;
+        setActive(info.getSnapshot().activePanelId);
+        return info.subscribe(() => setActive(info.getSnapshot().activePanelId));
+      }, [layout]);
+      return active;
+    }
+    function RemotePcGroup(props) {
+      const { peer, services, query, t } = props;
+      const checking = props.checking || peer.checking === true;
+      const catalog = peer.catalog;
+      const tree = buildCatalogTree(catalog, query, peer.nodeId);
+      const collapsed = props.collapsedPcs.has(peer.nodeId);
+      const lastContact = formatContact(peer.lastContact, t);
+      return /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-pc", "data-ra-pc": peer.nodeId, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
+          "button",
+          {
+            type: "button",
+            className: "ra-pc-head",
+            "data-ra-nav": true,
+            "aria-expanded": !collapsed,
+            onClick: () => props.togglePc(peer.nodeId),
+            title: t("{status} \xB7 last contact {time}", {
+              status: checking ? t("Checking") : peer.reachable ? t("Online") : t("Offline"),
+              time: lastContact
+            }),
+            children: [
+              /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { "aria-hidden": "true", children: collapsed ? "\u25B8" : "\u25BE" }),
+              /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+                "span",
+                {
+                  className: `ra-dot ${checking ? "checking" : peer.reachable ? "online" : "offline"}`,
+                  role: "img",
+                  "aria-label": t(checking ? "checking" : peer.reachable ? "online" : "offline")
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-pc-name", children: peer.label || peer.nodeId }),
+              peer.nodeId === props.leaderId ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-badge", children: t("leader") }) : null
+            ]
+          }
+        ),
+        collapsed ? null : /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("section", { "aria-label": t("{label} workspaces", { label: peer.label || peer.nodeId }), children: [
+          peer.error === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-error", role: "status", children: t("{node}: {message}", { node: peer.nodeId, message: peer.error.message }) }),
+          catalog === void 0 || catalog.workspaces.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-empty", children: checking ? t("Checking\u2026") : peer.reachable ? t("No workspaces reported") : catalog === void 0 ? t("PC offline \xB7 last contact {time}", { time: lastContact }) : t("Offline \xB7 last known tree \xB7 {time}", { time: lastContact }) }) : tree.map(({ key, workspace, sessions: rows }) => {
+            const workspaceCollapsed = props.collapsedWorkspaces.has(key);
+            return /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-pc-workspace", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
+                "button",
+                {
+                  type: "button",
+                  className: "ra-folder-row",
+                  "data-ra-nav": true,
+                  "aria-expanded": !workspaceCollapsed,
+                  onClick: () => props.toggleWorkspace(key),
+                  title: workspace.path,
+                  children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { "aria-hidden": "true", children: workspaceCollapsed ? "\u25B8" : "\u25BE" }),
+                    /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-folder-icon", "aria-hidden": "true", children: "\u25AD" }),
+                    /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-folder-title", children: workspace.title })
+                  ]
+                }
+              ),
+              workspaceCollapsed ? null : rows.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-empty", children: t("No sessions") }) : rows.map((row) => {
+                const pill = sessionPill(row, t, peer.reachable, checking);
+                const selected = isRemoteRowSelected(
+                  props.activePanel,
+                  props.selected,
+                  row,
+                  catalog
+                );
+                return /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+                  "button",
+                  {
+                    type: "button",
+                    "data-ra-nav": true,
+                    className: `ra-session-row${selected ? " selected" : ""}${peer.reachable ? "" : " offline"}`,
+                    "aria-current": selected ? "true" : void 0,
+                    onClick: () => {
+                      clearRemoteReturn();
+                      remoteSelection.set(targetFromSession(row, catalog));
+                      services.layout?.selectPanel(REMOTE_PANEL_ID);
+                    },
+                    children: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("span", { className: "ra-session-main", children: [
+                      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-session-title", children: row.title }),
+                      /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("span", { className: "ra-session-meta", children: [
+                        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: `ra-pill ${pill.tone}`, children: pill.label }),
+                        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { children: peer.label || row.nodeId })
+                      ] })
+                    ] })
+                  },
+                  row.sessionId
+                );
+              })
+            ] }, workspace.id);
+          })
+        ] })
+      ] });
+    }
+    function WorkspacesPanel(props) {
+      const { host, services, t } = props;
+      const state = (0, import_react3.useSyncExternalStore)(host.state.subscribe, host.state.getSnapshot);
+      const catalog = (0, import_react3.useSyncExternalStore)(host.catalog.subscribe, host.catalog.getSnapshot);
+      const selected = (0, import_react3.useSyncExternalStore)(remoteSelection.subscribe, remoteSelection.getSnapshot);
+      const localSelected = (0, import_react3.useSyncExternalStore)(localSelection.subscribe, localSelection.getSnapshot);
+      const activePanel = useActivePanel(services.layout);
+      const workspaceList = services.workspaces?.list;
+      const localSnapshot = (0, import_react3.useSyncExternalStore)(
+        workspaceList === void 0 ? () => () => void 0 : (listener) => workspaceList.subscribe(listener),
+        workspaceList === void 0 ? () => EMPTY_LOCAL : () => workspaceList.getSnapshot()
+      );
+      const [query, setQuery] = (0, import_react3.useState)("");
+      const [collapsedPcs, setCollapsedPcs] = (0, import_react3.useState)(/* @__PURE__ */ new Set());
+      const [collapsedWorkspaces, setCollapsedWorkspaces] = (0, import_react3.useState)(/* @__PURE__ */ new Set());
+      const [notice, setNotice] = (0, import_react3.useState)(null);
+      const [renaming, setRenaming] = (0, import_react3.useState)(null);
+      const [renameDraft, setRenameDraft] = (0, import_react3.useState)("");
+      const [menu, setMenu] = (0, import_react3.useState)(null);
+      const [dragging, setDragging] = (0, import_react3.useState)(null);
+      const scrollRef = (0, import_react3.useRef)(null);
+      const menuRef = (0, import_react3.useRef)(null);
+      const renameTriggerRef = (0, import_react3.useRef)(null);
+      (0, import_react3.useEffect)(() => {
+        if (menu === null) return;
+        menuRef.current?.querySelector('button[role="menuitem"]')?.focus();
+        const close = (event) => {
+          if (menuRef.current?.contains(event.target) === true) return;
+          const trigger = menu.trigger;
+          setMenu(null);
+          if (trigger?.isConnected === true) trigger.focus();
+        };
+        const key = (event) => {
+          if (event.key !== "Escape") return;
+          const trigger = menu.trigger;
+          setMenu(null);
+          if (trigger?.isConnected === true) trigger.focus();
+        };
+        document.addEventListener("mousedown", close);
+        document.addEventListener("keydown", key);
+        return () => {
+          document.removeEventListener("mousedown", close);
+          document.removeEventListener("keydown", key);
+        };
+      }, [menu]);
+      if (props.collapsed) {
+        return /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-ws ra-ws-collapsed", children: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+          "button",
+          {
+            type: "button",
+            className: "ra-icon-btn",
+            title: t("Expand Workspaces"),
+            "aria-label": t("Expand Workspaces"),
+            onClick: props.expandSidebar,
+            children: "\u25A4"
+          }
+        ) });
+      }
+      const matches2 = (value) => query.trim() === "" || value.toLowerCase().includes(query.trim().toLowerCase());
+      const toggle = (setter, value) => {
+        setter((previous) => {
+          const next = new Set(previous);
+          if (next.has(value)) next.delete(value);
+          else next.add(value);
+          return next;
+        });
+      };
+      const localCatalog = catalog.local;
+      const localWorkspaces = localCatalog?.workspaces ?? [];
+      const localSessions = localCatalog?.sessions ?? [];
+      const pinned = new Set(localSnapshot.pinnedSessionIds);
+      const archived = new Set(localSnapshot.archivedSessionIds);
+      const leaderId = state.cluster?.leaderId ?? state.admin?.leaderId ?? null;
+      const run = async (action) => {
+        try {
+          setNotice(null);
+          await action();
+          await host.refresh();
+        } catch (error) {
+          setNotice(error instanceof Error ? error.message : t("local Workspaces action failed"));
+        }
+      };
+      const addWorkspace = async () => {
+        const pick = services.uiWorkspace?.pickDirectory;
+        const create = services.workspaces?.create;
+        if (pick === void 0 || create === void 0) return;
+        const path = await pick.call(services.uiWorkspace);
+        if (path === null || path === "") return;
+        await create.call(services.workspaces, { path });
+      };
+      const openLocalSession2 = (sessionId) => {
+        openLocalSession(services, sessionId);
+      };
+      const beginRename = (next, trigger) => {
+        renameTriggerRef.current = trigger ?? null;
+        setMenu(null);
+        setRenaming(next);
+        setRenameDraft(next.currentTitle);
+      };
+      const cancelRename = () => {
+        const finishing = renaming;
+        const trigger = renameTriggerRef.current;
+        renameTriggerRef.current = null;
+        setRenaming(null);
+        setRenameDraft("");
+        requestAnimationFrame(() => {
+          if (trigger?.isConnected === true) {
+            trigger.focus();
+            return;
+          }
+          if (finishing === null) return;
+          const selector = finishing.kind === "workspace" ? `[data-ra-workspace-focus="${finishing.id}"]` : `[data-ra-session-focus="${finishing.id}"]`;
+          document.querySelector(selector)?.focus();
+        });
+      };
+      const saveRename = async () => {
+        const active = renaming;
+        if (active === null) return;
+        const title = nextRenameValue(active.currentTitle, renameDraft);
+        if (title === null) {
+          cancelRename();
+          return;
+        }
+        await run(async () => {
+          if (active.kind === "workspace") {
+            if (services.workspaces?.rename === void 0) {
+              throw new Error(t("Unsupported local Workspaces action"));
+            }
+            await services.workspaces.rename(active.id, title);
+          } else {
+            const sessions = services.sessions;
+            if (sessions === void 0) {
+              throw new Error(t("Unsupported local Workspaces action"));
+            }
+            const result = await sessions.using(
+              active.id,
+              { source: "workspaceOperation" },
+              (reference) => reference.binding.session.rename(title)
+            );
+            if (!result?.ok) throw new Error(result?.error?.message ?? t("Rename failed"));
+          }
+          cancelRename();
+        });
+      };
+      const deleteLocalWorkspace = (workspaceId, title) => {
+        if (typeof window !== "undefined" && !window.confirm(t('Delete workspace "{title}"?', { title }))) {
+          return;
+        }
+        void run(() => services.workspaces?.delete?.(workspaceId));
+      };
+      const togglePin = (sessionId, pinnedNow) => run(
+        () => pinnedNow ? services.uiWorkspace?.unpinSession?.(sessionId) : services.uiWorkspace?.pinSession?.(sessionId)
+      );
+      const toggleArchive = (sessionId, archivedNow) => run(
+        () => archivedNow ? services.uiWorkspace?.unarchiveSession?.(sessionId) : services.uiWorkspace?.archiveSession?.(sessionId)
+      );
+      const openMenuAt = (x, y, data, trigger) => {
+        const maxX = typeof window === "undefined" ? x : Math.max(8, window.innerWidth - 220);
+        const maxY = typeof window === "undefined" ? y : Math.max(8, window.innerHeight - 240);
+        setMenu({ ...data, x: Math.min(x, maxX), y: Math.min(y, maxY), trigger });
+      };
+      const openContextMenu = (event, data) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const current = event.currentTarget;
+        const trigger = current.matches("[data-ra-nav]") === true ? current : current.querySelector("[data-ra-nav]") ?? current;
+        openMenuAt(event.clientX, event.clientY, data, trigger);
+      };
+      const openKeyboardMenu = (event, data) => {
+        if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const rect = event.currentTarget.getBoundingClientRect();
+        openMenuAt(rect.left, rect.bottom, data, event.currentTarget);
+      };
+      const dismissMenu = (restoreFocus = false) => {
+        const trigger = menu?.trigger;
+        setMenu(null);
+        if (restoreFocus && trigger?.isConnected === true) {
+          requestAnimationFrame(() => trigger.focus());
+        }
+      };
+      const menuKeyDown = (event) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          dismissMenu(true);
+          return;
+        }
+        const buttons = Array.from(
+          menuRef.current?.querySelectorAll('button[role="menuitem"]') ?? []
+        );
+        const current = buttons.indexOf(event.target);
+        if (current < 0) return;
+        const next = nextTreeFocusIndex(current, buttons.length, event.key);
+        if (next === null || next === current) return;
+        event.preventDefault();
+        buttons[next]?.focus();
+      };
+      const startDrag = (event, source, blockedSelector) => {
+        event.stopPropagation();
+        if (event.target.closest(blockedSelector) !== null) {
+          event.preventDefault();
+          return;
+        }
+        setDragging(source);
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("text/plain", source.id);
+      };
+      const dropLocal = (event, target) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const action = localDropAction(dragging, target);
+        setDragging(null);
+        if (action === null) return;
+        void run(async () => {
+          if (action.kind === "workspace") {
+            if (services.workspaces?.insertBefore === void 0) {
+              throw new Error(t("Unsupported local Workspaces action"));
+            }
+            await services.workspaces.insertBefore(action.workspaceId, action.beforeWorkspaceId);
+          } else {
+            if (services.workspaces?.insertSessionBefore === void 0) {
+              throw new Error(t("Unsupported local Workspaces action"));
+            }
+            await services.workspaces.insertSessionBefore(
+              action.workspaceId,
+              action.sessionId,
+              action.beforeSessionId
+            );
+          }
+        });
+      };
+      const treeKeyDown = (event) => {
+        const target = event.target;
+        if (target === null || !target.matches("[data-ra-nav]")) return;
+        if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+          const expanded = target.getAttribute("aria-expanded");
+          if (event.key === "ArrowRight" && expanded === "false" || event.key === "ArrowLeft" && expanded === "true") {
+            event.preventDefault();
+            target.click();
+          }
+          return;
+        }
+        if (scrollRef.current === null) return;
+        const nodes = Array.from(
+          scrollRef.current.querySelectorAll("[data-ra-nav]")
+        ).filter((node) => node.getClientRects().length > 0);
+        const current = nodes.indexOf(target);
+        if (current < 0) return;
+        const next = nextTreeFocusIndex(current, nodes.length, event.key);
+        if (next === null || next === current) return;
+        event.preventDefault();
+        nodes[next]?.focus();
+      };
+      const renameForm = (label) => /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
+        "form",
+        {
+          className: "ra-rename-form",
+          onSubmit: (event) => {
+            event.preventDefault();
+            void saveRename();
+          },
+          children: [
+            /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+              "input",
+              {
+                className: "ra-rename-input",
+                ref: (node) => {
+                  if (node === null || node.dataset.raFocused === "true") return;
+                  node.dataset.raFocused = "true";
+                  node.focus();
+                  node.select();
+                },
+                "aria-label": label,
+                value: renameDraft,
+                onChange: (event) => setRenameDraft(event.target.value),
+                onFocus: (event) => event.currentTarget.select(),
+                onKeyDown: (event) => {
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    cancelRename();
+                  }
+                }
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+              "button",
+              {
+                type: "submit",
+                className: "ra-icon-btn",
+                title: t("Save name"),
+                "aria-label": t("Save name"),
+                children: "\u2713"
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+              "button",
+              {
+                type: "button",
+                className: "ra-icon-btn",
+                title: t("Cancel"),
+                "aria-label": t("Cancel"),
+                onClick: cancelRename,
+                children: "\xD7"
+              }
+            )
+          ]
+        }
+      );
+      return /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-ws", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-ws-head", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-ws-title", children: t("Workspaces") }),
+          /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-ws-actions", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+              "button",
+              {
+                type: "button",
+                className: "ra-icon-btn",
+                title: t("New Session"),
+                "aria-label": t("New Session"),
+                onClick: () => services.uiWorkspace?.startSession?.(),
+                children: "\uFF0B"
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+              "button",
+              {
+                type: "button",
+                className: "ra-icon-btn",
+                title: t("Add workspace"),
+                "aria-label": t("Add workspace"),
+                onClick: () => void run(addWorkspace),
+                children: "\uFF0B\u25AD"
+              }
+            )
+          ] })
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+          "input",
+          {
+            className: "ra-search",
+            type: "search",
+            placeholder: t("Search workspaces and sessions"),
+            "aria-label": t("Search workspaces and sessions"),
+            value: query,
+            onChange: (event) => setQuery(event.target.value)
+          }
+        ),
+        notice === null ? null : /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-error", children: notice }),
+        state.error === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-error", children: t("Remote Agents: {error} \xB7 local Workspaces unavailable in the override", {
+          error: state.error
+        }) }),
+        catalog.error === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-error", role: "alert", children: t("Catalog refresh failed: {error}", { error: catalog.error }) }),
+        /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-ws-scroll", ref: scrollRef, onKeyDown: treeKeyDown, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-section", children: catalog.loaded && state.configured ? catalog.peers.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-empty", children: t("No paired PCs yet") }) : catalog.peers.map((peer) => /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+            RemotePcGroup,
+            {
+              host,
+              services,
+              peer,
+              leaderId,
+              activePanel,
+              selected,
+              query,
+              collapsedPcs,
+              togglePc: (nodeId) => toggle(setCollapsedPcs, nodeId),
+              collapsedWorkspaces,
+              toggleWorkspace: (key) => toggle(setCollapsedWorkspaces, key),
+              checking: catalog.checking === true,
+              t
+            },
+            peer.nodeId
+          )) : /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-empty", children: state.configured ? t("Loading PCs\u2026") : t("Remote Agents is not configured") }) }),
+          /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-section", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-section-head", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { children: t("Local") }),
+              localCatalog === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-muted", children: t("native") }) : null
+            ] }),
+            localWorkspaces.length === 0 ? localSnapshot.items.filter((workspace) => matches2(workspace.title)).map((workspace) => /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-local-ws", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-folder-row", title: workspace.path, children: [
+                /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-folder-icon", "aria-hidden": "true", children: "\u25AD" }),
+                /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-folder-title", children: workspace.title })
+              ] }),
+              workspace.sessionIds.map((sessionId) => /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+                "button",
+                {
+                  type: "button",
+                  className: "ra-session-row local",
+                  "data-ra-nav": true,
+                  onClick: () => openLocalSession2(sessionId),
+                  children: sessionId
+                },
+                sessionId
+              ))
+            ] }, workspace.workspaceId)) : localWorkspaces.filter(
+              (workspace) => matches2(workspace.title) || localSessions.some(
+                (session) => session.workspaceId === workspace.id && matches2(session.title)
+              )
+            ).map((workspace) => {
+              const key = `local:${workspace.id}`;
+              const workspaceCollapsed = collapsedWorkspaces.has(key);
+              const membership = new Map(
+                workspace.sessionIds.map((sessionId, index) => [sessionId, index])
+              );
+              const rows = localSessions.filter(
+                (session) => session.workspaceId === workspace.id && matches2(session.title)
+              ).sort(
+                (left, right) => (membership.get(left.sessionId) ?? Number.MAX_SAFE_INTEGER) - (membership.get(right.sessionId) ?? Number.MAX_SAFE_INTEGER)
+              );
+              return (
+                // biome-ignore lint/a11y/noStaticElementInteractions: the row container carries drag, drop and context-menu handling for its nested controls
+                /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
+                  "div",
+                  {
+                    className: "ra-local-ws",
+                    draggable: true,
+                    onDragStart: (event) => startDrag(event, { kind: "workspace", id: workspace.id }, "button"),
+                    onDragOver: (event) => {
+                      if (dragging === null) return;
+                      event.preventDefault();
+                      event.dataTransfer.dropEffect = "move";
+                    },
+                    onDrop: (event) => dropLocal(event, {
+                      kind: "workspace",
+                      id: workspace.id,
+                      workspaceId: workspace.id
+                    }),
+                    onDragEnd: () => setDragging(null),
+                    onContextMenu: (event) => openContextMenu(event, {
+                      kind: "workspace",
+                      id: workspace.id,
+                      title: workspace.title,
+                      pinned: false,
+                      archived: false
+                    }),
+                    children: [
+                      /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-folder-row", title: workspace.path, children: [
+                        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+                          "button",
+                          {
+                            type: "button",
+                            className: "ra-icon-btn",
+                            "data-ra-nav": true,
+                            "data-ra-workspace-focus": workspace.id,
+                            "aria-label": t("Toggle workspace {title}", { title: workspace.title }),
+                            "aria-expanded": !workspaceCollapsed,
+                            onClick: () => toggle(setCollapsedWorkspaces, key),
+                            onKeyDown: (event) => {
+                              if (event.key === "F2") {
+                                event.preventDefault();
+                                event.stopPropagation();
+                                beginRename(
+                                  {
+                                    kind: "workspace",
+                                    id: workspace.id,
+                                    currentTitle: workspace.title
+                                  },
+                                  event.currentTarget
+                                );
+                                return;
+                              }
+                              openKeyboardMenu(event, {
+                                kind: "workspace",
+                                id: workspace.id,
+                                title: workspace.title,
+                                pinned: false,
+                                archived: false
+                              });
+                            },
+                            children: workspaceCollapsed ? "\u25B8" : "\u25BE"
+                          }
+                        ),
+                        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-folder-icon", "aria-hidden": "true", children: "\u25AD" }),
+                        renaming?.kind === "workspace" && renaming.id === workspace.id ? renameForm(t("Workspace name")) : /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-folder-title", children: workspace.title }),
+                        /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("span", { className: "ra-row-actions", children: [
+                          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+                            "button",
+                            {
+                              type: "button",
+                              className: "ra-icon-btn",
+                              title: t("New Session in this workspace"),
+                              "aria-label": t("New Session in {title}", { title: workspace.title }),
+                              onClick: () => services.uiWorkspace?.startSession?.(workspace.id),
+                              children: "\uFF0B"
+                            }
+                          ),
+                          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+                            "button",
+                            {
+                              type: "button",
+                              className: "ra-icon-btn",
+                              title: t("Edit workspace"),
+                              "aria-label": t("Edit workspace {title}", { title: workspace.title }),
+                              onClick: () => services.uiWorkspace?.editProject?.(workspace.id),
+                              children: "\u270E"
+                            }
+                          ),
+                          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+                            "button",
+                            {
+                              type: "button",
+                              className: "ra-icon-btn",
+                              title: t("Delete workspace"),
+                              "aria-label": t("Delete workspace"),
+                              onClick: () => deleteLocalWorkspace(workspace.id, workspace.title),
+                              children: "\xD7"
+                            }
+                          )
+                        ] })
+                      ] }),
+                      workspaceCollapsed ? null : rows.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-empty", children: t("No sessions") }) : rows.map((row) => {
+                        const isPinned = pinned.has(row.sessionId);
+                        const isArchived = archived.has(row.sessionId) || row.archived;
+                        const selectedLocal = isLocalRowSelected(
+                          activePanel,
+                          localSelected,
+                          row.sessionId
+                        );
+                        const pill = sessionPill(row, t);
+                        return (
+                          // biome-ignore lint/a11y/noStaticElementInteractions: the row container carries drag, drop and context-menu handling for its nested controls
+                          /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
+                            "div",
+                            {
+                              className: `ra-session-row local${selectedLocal ? " selected" : ""}`,
+                              draggable: !isArchived,
+                              onDragStart: (event) => startDrag(
+                                event,
+                                { kind: "session", id: row.sessionId },
+                                ".ra-row-actions"
+                              ),
+                              onDragOver: (event) => {
+                                if (dragging?.kind !== "session") return;
+                                event.preventDefault();
+                                event.dataTransfer.dropEffect = "move";
+                              },
+                              onDrop: (event) => dropLocal(event, {
+                                kind: "session",
+                                id: row.sessionId,
+                                workspaceId: workspace.id
+                              }),
+                              onDragEnd: () => setDragging(null),
+                              onContextMenu: (event) => openContextMenu(event, {
+                                kind: "session",
+                                id: row.sessionId,
+                                workspaceId: workspace.id,
+                                title: row.title,
+                                pinned: isPinned,
+                                archived: isArchived
+                              }),
+                              children: [
+                                renaming?.kind === "session" && renaming.id === row.sessionId ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-session-open", children: renameForm(t("Session name")) }) : /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+                                  "button",
+                                  {
+                                    type: "button",
+                                    className: "ra-session-open",
+                                    "data-ra-nav": true,
+                                    "data-ra-session-focus": row.sessionId,
+                                    "aria-current": selectedLocal ? "true" : void 0,
+                                    onClick: () => openLocalSession2(row.sessionId),
+                                    onKeyDown: (event) => {
+                                      if (event.key === "F2") {
+                                        event.preventDefault();
+                                        beginRename(
+                                          {
+                                            kind: "session",
+                                            id: row.sessionId,
+                                            workspaceId: workspace.id,
+                                            currentTitle: row.title
+                                          },
+                                          event.currentTarget
+                                        );
+                                        return;
+                                      }
+                                      openKeyboardMenu(event, {
+                                        kind: "session",
+                                        id: row.sessionId,
+                                        workspaceId: workspace.id,
+                                        title: row.title,
+                                        pinned: isPinned,
+                                        archived: isArchived
+                                      });
+                                    },
+                                    children: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("span", { className: "ra-session-main", children: [
+                                      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-session-title", children: row.title }),
+                                      /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("span", { className: "ra-session-meta", children: [
+                                        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: `ra-pill ${pill.tone}`, children: pill.label }),
+                                        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { children: t("Local") })
+                                      ] })
+                                    ] })
+                                  }
+                                ),
+                                /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-row-actions", children: isArchived ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+                                  "button",
+                                  {
+                                    type: "button",
+                                    className: "ra-icon-btn",
+                                    title: t("Unarchive session"),
+                                    "aria-label": t("Unarchive {title}", { title: row.title }),
+                                    onClick: (event) => {
+                                      event.stopPropagation();
+                                      void toggleArchive(row.sessionId, true);
+                                    },
+                                    children: "\u21A5"
+                                  }
+                                ) : /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+                                  /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+                                    "button",
+                                    {
+                                      type: "button",
+                                      className: "ra-icon-btn",
+                                      title: isPinned ? t("Unpin session") : t("Pin session"),
+                                      "aria-label": isPinned ? t("Unpin {title}", { title: row.title }) : t("Pin {title}", { title: row.title }),
+                                      onClick: (event) => {
+                                        event.stopPropagation();
+                                        void togglePin(row.sessionId, isPinned);
+                                      },
+                                      children: isPinned ? "\u2605" : "\u2606"
+                                    }
+                                  ),
+                                  /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+                                    "button",
+                                    {
+                                      type: "button",
+                                      className: "ra-icon-btn",
+                                      title: t("Archive session"),
+                                      "aria-label": t("Archive {title}", { title: row.title }),
+                                      onClick: (event) => {
+                                        event.stopPropagation();
+                                        void toggleArchive(row.sessionId, false);
+                                      },
+                                      children: "\u25A3"
+                                    }
+                                  )
+                                ] }) })
+                              ]
+                            },
+                            row.sessionId
+                          )
+                        );
+                      })
+                    ]
+                  },
+                  workspace.id
+                )
+              );
+            })
+          ] })
+        ] }),
+        menu === null ? null : /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+          "div",
+          {
+            ref: menuRef,
+            className: "ra-menu",
+            role: "menu",
+            "aria-label": t("Action menu"),
+            style: { left: menu.x, top: menu.y },
+            onKeyDown: menuKeyDown,
+            children: menu.kind === "workspace" ? /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+                "button",
+                {
+                  type: "button",
+                  role: "menuitem",
+                  onClick: () => {
+                    const workspaceId = menu.id;
+                    dismissMenu(true);
+                    services.uiWorkspace?.startSession?.(workspaceId);
+                  },
+                  children: t("New Session")
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+                "button",
+                {
+                  type: "button",
+                  role: "menuitem",
+                  onClick: () => beginRename(
+                    {
+                      kind: "workspace",
+                      id: menu.id,
+                      currentTitle: menu.title
+                    },
+                    menu.trigger
+                  ),
+                  children: t("Rename")
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+                "button",
+                {
+                  type: "button",
+                  role: "menuitem",
+                  onClick: () => {
+                    const workspaceId = menu.id;
+                    dismissMenu(true);
+                    services.uiWorkspace?.editProject?.(workspaceId);
+                  },
+                  children: t("Edit workspace")
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+                "button",
+                {
+                  type: "button",
+                  role: "menuitem",
+                  onClick: () => {
+                    const workspaceId = menu.id;
+                    const title = menu.title;
+                    dismissMenu();
+                    deleteLocalWorkspace(workspaceId, title);
+                  },
+                  children: t("Delete")
+                }
+              )
+            ] }) : /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+                "button",
+                {
+                  type: "button",
+                  role: "menuitem",
+                  onClick: () => {
+                    const sessionId = menu.id;
+                    dismissMenu(true);
+                    openLocalSession2(sessionId);
+                  },
+                  children: t("Open")
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+                "button",
+                {
+                  type: "button",
+                  role: "menuitem",
+                  onClick: () => beginRename(
+                    {
+                      kind: "session",
+                      id: menu.id,
+                      ...menu.workspaceId === void 0 ? {} : { workspaceId: menu.workspaceId },
+                      currentTitle: menu.title
+                    },
+                    menu.trigger
+                  ),
+                  children: t("Rename")
+                }
+              ),
+              menu.archived ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+                "button",
+                {
+                  type: "button",
+                  role: "menuitem",
+                  onClick: () => {
+                    const sessionId = menu.id;
+                    dismissMenu(true);
+                    void toggleArchive(sessionId, true);
+                  },
+                  children: t("Unarchive session")
+                }
+              ) : /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+                /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+                  "button",
+                  {
+                    type: "button",
+                    role: "menuitem",
+                    onClick: () => {
+                      const sessionId = menu.id;
+                      const pinnedNow = menu.pinned;
+                      dismissMenu(true);
+                      void togglePin(sessionId, pinnedNow);
+                    },
+                    children: menu.pinned ? t("Unpin session") : t("Pin session")
+                  }
+                ),
+                /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+                  "button",
+                  {
+                    type: "button",
+                    role: "menuitem",
+                    onClick: () => {
+                      const sessionId = menu.id;
+                      dismissMenu(true);
+                      void toggleArchive(sessionId, false);
+                    },
+                    children: t("Archive session")
+                  }
+                )
+              ] })
+            ] })
+          }
+        )
+      ] });
+    }
+
+    // packages/plugin-remote-agents/src/client/index.tsx
+    var import_jsx_runtime4 = require("react/jsx-runtime");
+    var WorkspacesRenderBoundary = class extends import_react4.Component {
+      state = { failed: false };
+      static getDerivedStateFromError() {
+        return { failed: true };
+      }
+      componentDidCatch() {
+        this.props.onFailure();
+      }
+      render() {
+        return this.state.failed ? null : this.props.children ?? null;
+      }
+    };
+    function installStyles(ctx) {
+      if (typeof document === "undefined") return;
+      ctx.effect(() => {
+        const existing = document.getElementById("dsh-studio-remote-agents-style");
+        if (existing !== null) return () => void 0;
+        const style = document.createElement("style");
+        style.id = "dsh-studio-remote-agents-style";
+        style.textContent = CLIENT_CSS;
+        document.head.appendChild(style);
+        return () => style.remove();
+      }, "remote agents styles");
+    }
+    function apply(ctx) {
+      installStyles(ctx);
+      const t = registerLocale(ctx, ctx.get("locale"));
+      const host = createHostRuntime();
+      host.start();
+      ctx.effect(
+        () => () => {
+          host.stop();
+        },
+        "remote agents host polling"
+      );
+      registerClientSurfaces(ctx, host, t, {
+        workspaces: (props, services, onFailure) => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(WorkspacesRenderBoundary, { onFailure, children: /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(
+          WorkspacesPanel,
+          {
+            host,
+            services,
+            t,
+            collapsed: props.collapsed,
+            wide: props.wide,
+            expandSidebar: props.expandSidebar
+          }
+        ) }),
+        remotePanel: (services) => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(RemoteSessionPanel, { host, services, t }),
+        settings: () => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(RemoteSettings, { host, t })
+      });
+    }
+    return module.exports;
+  },
+});

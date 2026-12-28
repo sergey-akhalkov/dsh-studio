@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import {
+  existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -146,14 +147,16 @@ export function buildSetupManifest(
   plugins: PackageManifest[],
   version: string,
   versions: DshVersions,
+  libraries: readonly PackageManifest[] = [],
 ): PackageManifest {
   const dependencies: Record<string, string> = {}
+  const libraryNames = new Set(libraries.map((library) => library.name))
   // pnpm does not install dependencies of bundled packages, so each plugin's
   // runtime dependencies must be hoisted into the setup's own dependency set.
   const runtime = new Map<string, string>()
   for (const plugin of plugins) {
     for (const [name, range] of Object.entries(plugin.dependencies ?? {})) {
-      if (name === plugin.name) continue
+      if (name === plugin.name || libraryNames.has(name)) continue
       const existing = runtime.get(name)
       if (existing !== undefined && existing !== range) {
         throw new Error(`conflicting runtime dependency ${name}: "${existing}" vs "${range}"`)
@@ -162,9 +165,12 @@ export function buildSetupManifest(
     }
   }
   const bundled: string[] = []
-  for (const plugin of [...plugins].sort((left, right) => left.name.localeCompare(right.name))) {
-    dependencies[plugin.name] = plugin.version
-    bundled.push(plugin.name)
+  const exact = [...plugins, ...libraries].sort((left, right) =>
+    left.name.localeCompare(right.name),
+  )
+  for (const manifest of exact) {
+    dependencies[manifest.name] = manifest.version
+    bundled.push(manifest.name)
   }
   for (const [name, range] of [...runtime].sort(([left], [right]) => left.localeCompare(right))) {
     dependencies[name] = range
@@ -195,13 +201,16 @@ export function buildSetupManifest(
 export function validateSetupManifest(
   manifest: PackageManifest,
   plugins: PackageManifest[],
+  libraries: readonly PackageManifest[] = [],
 ): string[] {
   const problems: string[] = []
   const expected = new Map(plugins.map((plugin) => [plugin.name, plugin.version]))
+  const expectedLibraries = new Map(libraries.map((library) => [library.name, library.version]))
+  const workspaceNames = new Map([...expected, ...expectedLibraries])
   const runtime = new Map<string, string>()
   for (const plugin of plugins) {
     for (const [name, range] of Object.entries(plugin.dependencies ?? {})) {
-      if (expected.has(name) || name === plugin.name) continue
+      if (workspaceNames.has(name) || name === plugin.name) continue
       const existing = runtime.get(name)
       if (existing !== undefined && existing !== range) {
         problems.push(`conflicting runtime dependency ${name}: "${existing}" vs "${range}"`)
@@ -221,6 +230,13 @@ export function validateSetupManifest(
       problems.push(`dependency ${name} is "${declared}", expected exact "${version}"`)
     }
   }
+  for (const [name, version] of expectedLibraries) {
+    const declared = manifest.dependencies?.[name]
+    if (declared === undefined) problems.push(`missing dependency ${name}`)
+    else if (declared !== version) {
+      problems.push(`dependency ${name} is "${declared}", expected exact "${version}"`)
+    }
+  }
   for (const [name, range] of runtime) {
     const declared = manifest.dependencies?.[name]
     if (declared === undefined) problems.push(`missing runtime dependency ${name}`)
@@ -229,14 +245,16 @@ export function validateSetupManifest(
     }
   }
   for (const name of Object.keys(manifest.dependencies ?? {})) {
-    if (!expected.has(name) && !runtime.has(name)) problems.push(`unexpected dependency ${name}`)
+    if (!workspaceNames.has(name) && !runtime.has(name)) {
+      problems.push(`unexpected dependency ${name}`)
+    }
   }
   const bundled = new Set(manifest.bundleDependencies ?? [])
-  for (const name of expected.keys()) {
+  for (const name of workspaceNames.keys()) {
     if (!bundled.has(name)) problems.push(`missing bundleDependency ${name}`)
   }
   for (const name of bundled) {
-    if (!expected.has(name)) problems.push(`unexpected bundleDependency ${name}`)
+    if (!workspaceNames.has(name)) problems.push(`unexpected bundleDependency ${name}`)
   }
   return problems
 }
@@ -254,12 +272,13 @@ export function readPluginFiles(
 ): Array<{ path: string; content: Buffer }> {
   const collected: Array<{ path: string; content: Buffer }> = []
   const add = (relativePath: string): void => {
-    if (skip.has(relativePath)) return
-    const absolute = join(pkg.dir, relativePath)
+    const normalized = relativePath.replaceAll('\\', '/')
+    if (skip.has(normalized)) return
+    const absolute = join(pkg.dir, normalized)
     if (!statSync(absolute, { throwIfNoEntry: false })?.isFile()) {
       throw new Error(`${pkg.relativeDir}: declared file "${relativePath}" does not exist`)
     }
-    collected.push({ path: relativePath, content: readFileSync(absolute) })
+    collected.push({ path: normalized, content: readFileSync(absolute) })
   }
 
   for (const pattern of pkg.manifest.files ?? []) {
@@ -279,6 +298,78 @@ export function readPluginFiles(
     for (const name of matches) add(join(directory, name))
   }
   return collected
+}
+
+/**
+ * Validate that each library is vendored exactly once, at its exact version,
+ * with only its declared publishable files.
+ */
+export function validateVendoredLibraries(
+  libraries: readonly WorkspacePackage[],
+  vendorRoot: string = SETUP_VENDOR_DIR,
+): string[] {
+  const problems: string[] = []
+  if (libraries.length === 0) return problems
+  const packages = new Map<string, Array<{ path: string; version?: string }>>()
+  for (const file of walkFiles(vendorRoot)) {
+    if (basename(file) !== 'package.json') continue
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'))
+      if (!isRecord(parsed) || typeof parsed.name !== 'string') continue
+      const entries = packages.get(parsed.name) ?? []
+      entries.push({
+        path: relative(vendorRoot, file).replaceAll('\\', '/'),
+        ...(typeof parsed.version === 'string' ? { version: parsed.version } : {}),
+      })
+      packages.set(parsed.name, entries)
+    } catch {
+      // Other package manifests are checked by their own owners.
+    }
+  }
+  for (const library of libraries) {
+    const name = library.manifest.name
+    const copies = packages.get(name) ?? []
+    if (copies.length === 0) {
+      problems.push(`missing vendored library ${name}`)
+      continue
+    }
+    if (copies.length > 1) {
+      problems.push(`duplicate vendored library ${name}`)
+      continue
+    }
+    const copy = copies[0]
+    if (copy?.version !== library.manifest.version) {
+      problems.push(
+        `vendored library ${name} has version "${copy?.version ?? 'missing'}", expected "${library.manifest.version}"`,
+      )
+    }
+    const directory = join(vendorRoot, name)
+    let declared: Array<{ path: string; content: Buffer }>
+    try {
+      declared = readPluginFiles(library)
+    } catch (error) {
+      problems.push(
+        `vendored library ${name}: ${error instanceof Error ? error.message : String(error)}`,
+      )
+      continue
+    }
+    const expectedPaths = new Set(['package.json', ...declared.map((file) => file.path)])
+    for (const file of declared) {
+      const target = join(directory, file.path)
+      if (!existsSync(target)) {
+        problems.push(`vendored library ${name} is missing declared file ${file.path}`)
+      } else if (!readFileSync(target).equals(file.content)) {
+        problems.push(`vendored library ${name} has stale file ${file.path}`)
+      }
+    }
+    for (const file of walkFiles(directory)) {
+      const path = relative(directory, file).replaceAll('\\', '/')
+      if (!expectedPaths.has(path)) {
+        problems.push(`vendored library ${name} has undeclared file ${path}`)
+      }
+    }
+  }
+  return problems
 }
 
 /** Read every file of a runtime dependency package, skipping nested node_modules. */
@@ -303,10 +394,12 @@ export function computeGenerated(
   defaults: DefaultsEntry[],
   setupVersion: string,
   versions: DshVersions,
+  libraries: readonly WorkspacePackage[] = [],
 ): GeneratedFiles {
   const files: GeneratedFiles = new Map()
   const allRows: FragmentRow[] = []
   const rowIds = new Set<string>()
+  const libraryNames = new Set(libraries.map((library) => library.manifest.name))
 
   for (const { pkg, rows } of pluginRows) {
     for (const row of rows) {
@@ -335,6 +428,18 @@ export function computeGenerated(
       files.set(join(SETUP_VENDOR_DIR, pkg.manifest.name, file.path), file.content)
     }
   }
+  for (const library of libraries) {
+    const vendored: Array<{ path: string; content: Buffer }> = [
+      {
+        path: 'package.json',
+        content: Buffer.from(JSON.stringify(library.manifest, null, 2) + '\n'),
+      },
+      ...readPluginFiles(library),
+    ]
+    for (const file of vendored) {
+      files.set(join(SETUP_VENDOR_DIR, library.manifest.name, file.path), file.content)
+    }
+  }
 
   // The vendored plugin copies cannot resolve their own dependencies from the
   // setup's node_modules, so small runtime dependency trees are vendored beside
@@ -345,7 +450,7 @@ export function computeGenerated(
   // repository path scanner treats as machine paths; install it from the registry
   // like the large Hindsight runtime tree instead of vendoring it.
   const registryInstalled = (name: string): boolean =>
-    name === HINDSIGHT_PACKAGE || name === 'ogg-opus-decoder'
+    name === HINDSIGHT_PACKAGE || name === 'ogg-opus-decoder' || libraryNames.has(name)
   const runtimeDependencies = new Map<string, string>()
   const storeCandidates = (name: string): string[] => {
     const store = join('node_modules', '.pnpm')
@@ -413,6 +518,7 @@ export function computeGenerated(
           pluginRows.map(({ pkg }) => pkg.manifest),
           setupVersion,
           versions,
+          libraries.map((library) => library.manifest),
         ),
         null,
         2,

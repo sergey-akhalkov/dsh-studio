@@ -1,0 +1,33 @@
+{
+  "name": "@dsh-studio/mesh-core",
+  "version": "11.0.0-rc78",
+  "description": "Shared authenticated LAN mesh library for DSH cluster plugins",
+  "license": "MIT",
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "bin": {
+    "dsh-mesh-restore": "./lib/restore-cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./restore": {
+      "types": "./lib/restore.d.ts",
+      "default": "./lib/restore.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/index.js",
+    "lib/index.d.ts",
+    "lib/*.js",
+    "lib/*.d.ts",
+    "README.md"
+  ],
+  "engines": {
+    "dsh": ">=0.4.0-rc.1"
+  }
+}

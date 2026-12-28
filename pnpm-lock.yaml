@@ -54,6 +54,8 @@ importers:
         specifier: 2.9.1
         version: 2.9.1
 
+  packages/mesh-core: {}
+
   packages/plugin-admin-indicator:
     devDependencies:
       '@deepseek-ai/cordis':
@@ -348,6 +350,16 @@ importers:
         specifier: 0.4.0-rc.1
         version: 0.4.0-rc.1(@deepseek-ai/cordis@4.3.0)(@deepseek-ai/dsh-error@0.4.0-rc.1(@deepseek-ai/cordis@4.3.0))(@deepseek-ai/dsh-llm@0.4.0-rc.1(@deepseek-ai/cordis@4.3.0)(@deepseek-ai/dsh-error@0.4.0-rc.1(@deepseek-ai/cordis@4.3.0)))(@deepseek-ai/dsh-scope@0.4.0-rc.1(@deepseek-ai/cordis@4.3.0))
 
+  packages/plugin-remote-agents:
+    dependencies:
+      '@dsh-studio/mesh-core':
+        specifier: 11.0.0-rc78
+        version: link:../mesh-core
+    devDependencies:
+      '@deepseek-ai/cordis':
+        specifier: 4.3.0
+        version: 4.3.0
+
   packages/plugin-rtk:
     dependencies:
       fflate:
@@ -409,6 +421,9 @@ importers:
       '@deepseek-ai/schemastery':
         specifier: ~3.18.5
         version: 3.18.5
+      '@dsh-studio/mesh-core':
+        specifier: 11.0.0-rc78
+        version: link:../mesh-core
       ogg-opus-decoder:
         specifier: 1.6.0
         version: 1.6.0

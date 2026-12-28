@@ -1,7 +1,9 @@
 packages:
-  # Only plugin packages are pnpm workspace projects. The setup bundle is a
-  # publishable package with vendored plugin copies under its own node_modules;
-  # a workspace install would prune those copies, so it stays outside the workspace.
+  # Plugin packages and the shared mesh library are pnpm workspace projects.
+  # The setup bundle is a publishable package with vendored plugin copies under
+  # its own node_modules; a workspace install would prune those copies, so it
+  # stays outside the workspace.
+  - packages/mesh-core
   - packages/plugin-*
 
 autoInstallPeers: false

@@ -1,6 +1,7 @@
 {
   "files": [],
   "references": [
+    { "path": "./packages/mesh-core" },
     { "path": "./packages/plugin-admin-indicator" },
     { "path": "./packages/plugin-answer-page" },
     { "path": "./packages/plugin-coordinator" },
@@ -19,6 +20,7 @@
     { "path": "./packages/plugin-ponytail" },
     { "path": "./packages/plugin-question-timeout" },
     { "path": "./packages/plugin-refactoring" },
+    { "path": "./packages/plugin-remote-agents" },
     { "path": "./packages/plugin-rtk" },
     { "path": "./packages/plugin-rust" },
     { "path": "./packages/plugin-session-retro" },
