@@ -45,3 +45,11 @@ Run directly with the bundled Node runtime (pnpm pre-hooks not invoked, so the p
 | OpenSpec validation | `openspec validate "add-remote-agents" --strict` | valid |
 
 This rerun is not the final delivery gate: 4.8 (real Windows Hello/hardware-key Desktop/installed-Web and two-PC acceptance), 4.10 (mounted browser/Tab/focus/visual and live drag-and-drop evidence), conformance 6.1, integration review 6.3, GIF 6.4 and PR 6.5 remain open. The failed full-suite test is unrelated to this change and passed on isolated rerun; no source change was needed.
+
+## Published-tree rerun (4c0c4551, v11.0.0-rc80)
+
+Run directly with the bundled Node runtime on origin/main rc80 (branch erify-rc80).
+
+- Full repository tests: 270 files passed, 1 skipped; 3599 tests passed, 5 skipped (3604 total), 89.47s; exit 0.
+- Typecheck exit 0; Biome check exit 0 (125 warnings, 33 infos); generate --check exit 0 (888 files match); validate-repo exit 0 (2074 files, 26 plugin packages); validate-composition exit 0; validate-installer exit 0; openspec validate add-remote-agents --strict valid.
+- This is the published rc80 tree; 4.8 real two-PC/hardware-key acceptance, 4.10 lane PASS, 6.1 conformance, 6.3 integration review, 6.4 GIF and 6.5 PR closure remain open.
