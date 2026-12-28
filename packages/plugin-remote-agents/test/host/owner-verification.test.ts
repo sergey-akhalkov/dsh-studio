@@ -543,6 +543,7 @@ describe('plugin-owned loopback owner verification', () => {
     const html = await page.text()
     const match = /<script>([\s\S]*?)<\/script>/u.exec(html)
     if (match?.[1] === undefined) throw new Error('owner page script not found')
+    const script = match[1]
     const elements: Record<string, Record<string, unknown>> = {
       copy: { textContent: '' },
       run: { disabled: true, hidden: false, onclick: undefined },
@@ -552,6 +553,9 @@ describe('plugin-owned loopback owner verification', () => {
     let sawBinaryCredentialId = false
     const navigator = {
       credentials: {
+        async create() {
+          throw new Error('registration is not expected in this test')
+        },
         async get({ publicKey }: { publicKey: Record<string, unknown> }) {
           const allow = publicKey.allowCredentials as readonly { id: unknown }[]
           const first = allow[0]?.id
@@ -578,7 +582,7 @@ describe('plugin-owned loopback owner verification', () => {
     }
     const fakeFetch = (input: string, init?: RequestInit): Promise<Response> =>
       fetch(input.startsWith('http') ? input : `${origin}${input}`, init)
-    runInNewContext(match[1], {
+    runInNewContext(script, {
       document: { getElementById: (id: string) => elements[id] },
       location: { search: `?request=${encodeURIComponent(assertion.requestId)}` },
       URLSearchParams,
@@ -612,5 +616,78 @@ describe('plugin-owned loopback owner verification', () => {
         config,
       ),
     ).toBe(true)
+  })
+
+  it('reports unavailable WebAuthn and authenticator cancellation from the served page', async () => {
+    const { service, origin, config } = await startService()
+    const html = await (await fetch(`${origin}/`)).text()
+    const match = /<script>([\s\S]*?)<\/script>/u.exec(html)
+    if (match?.[1] === undefined) throw new Error('owner page script not found')
+    const script = match[1]
+
+    const runPage = async (
+      requestId: string,
+      navigator: Record<string, unknown>,
+    ): Promise<Record<string, Record<string, unknown>>> => {
+      const elements: Record<string, Record<string, unknown>> = {
+        copy: { textContent: '' },
+        run: { disabled: true, hidden: false, onclick: undefined },
+        status: { textContent: '' },
+      }
+      const fakeFetch = (input: string, init?: RequestInit): Promise<Response> =>
+        fetch(input.startsWith('http') ? input : `${origin}${input}`, init)
+      runInNewContext(script, {
+        document: { getElementById: (id: string) => elements[id] },
+        location: { search: `?request=${encodeURIComponent(requestId)}` },
+        URLSearchParams,
+        navigator,
+        Uint8Array,
+        fetch: fakeFetch,
+        btoa,
+        atob,
+        console,
+      })
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        if (elements.run?.disabled === false) break
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      expect(elements.run?.disabled).toBe(false)
+      const runButton = elements.run
+      if (runButton === undefined) throw new Error('owner page run button is missing')
+      await (runButton.onclick as () => Promise<void>)()
+      return elements
+    }
+
+    const unsupportedRequest = service.beginRegistration()
+    const unsupportedElements = await runPage(unsupportedRequest.requestId, {})
+    expect(String(unsupportedElements.status?.textContent)).toMatch(/WebAuthn is not available/i)
+    expect(service.getRequest(unsupportedRequest.requestId)).toMatchObject({
+      state: 'failed',
+      error: { code: 'unsupported-authenticator' },
+    })
+
+    const credential = makeCredential(origin, config.rpId)
+    const registrationRequest = service.beginRegistration()
+    const registrationOptions = await pageOptions(origin, registrationRequest.requestId)
+    const registration = service.completeRegistration(
+      registrationRequest.requestId,
+      registrationResponse(registrationOptions.challenge, credential),
+    )
+    const assertion = service.beginAssertion({ device: registration, binding })
+    const cancelledElements = await runPage(assertion.requestId, {
+      credentials: {
+        async create() {
+          throw new Error('registration is not expected in this test')
+        },
+        async get() {
+          throw Object.assign(new Error('user cancelled'), { name: 'NotAllowedError' })
+        },
+      },
+    })
+    expect(String(cancelledElements.status?.textContent)).toContain('user cancelled')
+    expect(service.getRequest(assertion.requestId)).toMatchObject({
+      state: 'failed',
+      error: { code: 'cancelled' },
+    })
   })
 })

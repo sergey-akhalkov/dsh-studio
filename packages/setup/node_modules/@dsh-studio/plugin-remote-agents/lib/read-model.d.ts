@@ -28,6 +28,8 @@ export interface RemoteRelationLinks {
         readonly sessionId: string;
         readonly leadSessionId?: string;
         readonly leadNodeId?: string;
+        readonly leadProfileId?: string;
+        readonly leadInstanceId?: string;
         readonly taskId?: string;
         readonly title?: string;
         readonly status?: string;
@@ -77,6 +79,8 @@ export interface RemoteSessionRow {
     readonly leadSessionId?: string;
     readonly taskId?: string;
     readonly leadNodeId?: string;
+    readonly leadProfileId?: string;
+    readonly leadInstanceId?: string;
     readonly environment: {
         readonly nodeId: string;
         readonly profileId: string;
@@ -128,6 +132,7 @@ export interface RemoteSessionOpen {
     readonly capabilities: RemoteSessionCapabilities;
     readonly pendingInteractions: readonly BridgeInteraction[];
     readonly interactionCursor: number;
+    readonly interactionIncarnation: string;
     readonly interactionEvents: readonly BridgeEvent[];
     readonly subagents: readonly RemoteSessionRow[];
     readonly workspace?: RemoteWorkspaceRow;
@@ -142,6 +147,7 @@ export interface RemoteSessionStream {
     readonly reset: boolean;
     readonly interactionEvents: readonly BridgeEvent[];
     readonly interactionCursor: number;
+    readonly interactionIncarnation: string;
     readonly interactionReset: boolean;
     readonly pendingInteractions?: readonly BridgeInteraction[];
 }
@@ -201,6 +207,7 @@ export declare class RemoteSessionReadModel {
     stream(sessionId: string, cursor?: number, options?: {
         readonly limit?: number;
         readonly interactionCursor?: number;
+        readonly interactionIncarnation?: string;
     }): Promise<RemoteSessionStream>;
     /** Deliver a prompt to the real DSH session with request-id idempotence. */
     prompt(sessionId: string, text: string, requestId: string): Promise<RemoteCommandOutcome>;
@@ -208,8 +215,10 @@ export declare class RemoteSessionReadModel {
     stop(sessionId: string, requestId: string): Promise<RemoteCommandOutcome>;
     /** Answer a bridged interaction once; later answers are refused by the bridge. */
     decide(interactionId: string, value: unknown, source: 'local-owner-ui' | 'remote-owner', requestId?: string): BridgeInteraction;
+    /** Enforce the current workspace policy before a remotely relayed decision. */
+    assertRemoteDecisionAllowed(interactionId: string): Promise<void>;
     private assertSessionId;
-    private record;
+    private runCommand;
     private readEvents;
 }
 /** Generate a request id when the caller does not supply one. */

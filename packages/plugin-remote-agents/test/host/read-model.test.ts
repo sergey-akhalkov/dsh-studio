@@ -331,6 +331,21 @@ describe('RemoteSessionReadModel', () => {
       await expect(action()).rejects.toThrow(/permitted workspaces|session not found/)
     }
     await expect(restricted.watch('session-1')).resolves.toBeTypeOf('function')
+
+    const releaseDenied = restricted.interactions.watch('session-2')
+    const deniedApproval = restricted.interactions.handleApproval(
+      { agent: { id: 'session-2' }, toolName: 'shell' },
+      async () => 'unavailable',
+    )
+    const denied = restricted.interactions.pending('session-2')[0]
+    if (denied === undefined) throw new Error('expected a pending denied interaction')
+    await expect(restricted.assertRemoteDecisionAllowed(denied.id)).rejects.toThrow(
+      /permitted workspaces/,
+    )
+    expect(restricted.interactions.get(denied.id)).toMatchObject({ status: 'pending' })
+    restricted.interactions.close(denied.id, 'cancelled')
+    await expect(deniedApproval).resolves.toBe('cancelled')
+    releaseDenied()
   })
 
   it('carries profile and instance identity and environment in composite addresses', async () => {
@@ -412,6 +427,7 @@ describe('RemoteSessionReadModel', () => {
     )
     const streamedOpen = await h.readModel.stream('session-1', opened.cursor, {
       interactionCursor: opened.interactionCursor,
+      interactionIncarnation: opened.interactionIncarnation,
     })
     expect(streamedOpen.interactionEvents).toMatchObject([
       { type: 'opened', interaction: { kind: 'approval', status: 'pending' } },
@@ -422,12 +438,14 @@ describe('RemoteSessionReadModel', () => {
     await expect(approval).resolves.toBe('allowed-once')
     const streamedDecided = await h.readModel.stream('session-1', opened.cursor, {
       interactionCursor: streamedOpen.interactionCursor,
+      interactionIncarnation: streamedOpen.interactionIncarnation,
     })
     expect(streamedDecided.interactionEvents).toMatchObject([
       { type: 'decided', interaction: { status: 'answered' } },
     ])
     const reset = await h.readModel.stream('session-1', opened.cursor, {
       interactionCursor: 999,
+      interactionIncarnation: streamedDecided.interactionIncarnation,
     })
     expect(reset).toMatchObject({
       interactionReset: true,
@@ -443,5 +461,42 @@ describe('RemoteSessionReadModel', () => {
       /another command/,
     )
     await expect(h.readModel.stop('session-1', 'shared-id')).rejects.toThrow(/another command/)
+  })
+
+  it('reserves request identity before uncertain delivery and coalesces identical concurrent retries', async () => {
+    const h = harness()
+    h.flush.mockResolvedValueOnce(false)
+    await expect(h.readModel.prompt('session-1', 'first', 'uncertain-id')).resolves.toMatchObject({
+      outcome: 'unknown',
+      code: 'flush-unconfirmed',
+    })
+    expect(h.prompt).toHaveBeenCalledTimes(1)
+    await expect(h.readModel.prompt('session-1', 'different', 'uncertain-id')).rejects.toThrow(
+      /another command/,
+    )
+    expect(h.prompt).toHaveBeenCalledTimes(1)
+    await expect(h.readModel.prompt('session-1', 'first', 'uncertain-id')).resolves.toMatchObject({
+      outcome: 'accepted',
+    })
+    expect(h.prompt).toHaveBeenCalledTimes(2)
+
+    h.prompt.mockClear()
+    let release: ((value: { accepted: true }) => void) | undefined
+    h.prompt.mockImplementationOnce(
+      () =>
+        new Promise<{ accepted: true }>((resolve) => {
+          release = resolve
+        }),
+    )
+    const first = h.readModel.prompt('session-1', 'same', 'concurrent-id')
+    const second = h.readModel.prompt('session-1', 'same', 'concurrent-id')
+    await vi.waitFor(() => expect(h.prompt).toHaveBeenCalledTimes(1))
+    expect(release).toBeTypeOf('function')
+    release?.({ accepted: true })
+    await expect(Promise.all([first, second])).resolves.toMatchObject([
+      { outcome: 'accepted' },
+      { outcome: 'accepted' },
+    ])
+    expect(h.prompt).toHaveBeenCalledTimes(1)
   })
 })

@@ -110,6 +110,10 @@ export interface WorkerPlacementEvaluation {
 export interface OrchestrationToolsDeps {
     readonly lead: OrchestrationLeadService;
     readonly workers: OrchestrationWorkers;
+    readonly leadIdentity?: {
+        readonly profileId: string;
+        readonly instanceId: string;
+    };
     readonly now?: () => number;
     readonly newId?: () => string;
     readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;

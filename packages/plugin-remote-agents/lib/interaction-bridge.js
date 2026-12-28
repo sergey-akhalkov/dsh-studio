@@ -46,12 +46,12 @@ function timeoutDeadline(timeout, now) {
     const record = timeout;
     for (const field of ['deadlineAt', 'expiresAt']) {
         const value = record[field];
-        if (typeof value === 'number' && Number.isFinite(value) && value > now)
+        if (typeof value === 'number' && Number.isFinite(value))
             return value;
     }
     const remaining = record.remainingMs;
-    if (typeof remaining === 'number' && Number.isFinite(remaining) && remaining > 0) {
-        return now + remaining;
+    if (typeof remaining === 'number' && Number.isFinite(remaining) && remaining >= 0) {
+        return now + Math.max(0, remaining);
     }
     return undefined;
 }
@@ -128,6 +128,7 @@ function sessionIdOf(event) {
 }
 /** In-memory pending-interaction store for one Host process. */
 export class PendingInteractionBridge {
+    incarnation = randomBytes(8).toString('hex');
     records = new Map();
     watches = new Map();
     events = [];
@@ -238,23 +239,32 @@ export class PendingInteractionBridge {
     snapshot(sessionId) {
         return {
             cursor: this.eventSeq,
+            incarnation: this.incarnation,
             interactions: this.list(sessionId),
         };
     }
     /** Interaction changes after a cursor, or an explicit reset when the cursor is unusable. */
-    eventsSince(cursor, sessionId) {
+    eventsSince(cursor, sessionId, incarnation) {
         if (cursor === undefined) {
-            return { events: [], cursor: this.eventSeq, reset: false };
+            return {
+                events: [],
+                cursor: this.eventSeq,
+                reset: false,
+                incarnation: this.incarnation,
+            };
         }
         if (!Number.isFinite(cursor) || cursor < 0) {
             throw new BridgeError('invalid-cursor', 'interaction cursor is invalid');
         }
         const oldest = this.events[0]?.seq;
-        if (cursor > this.eventSeq || (oldest !== undefined && cursor < oldest - 1)) {
+        if (incarnation !== this.incarnation ||
+            cursor > this.eventSeq ||
+            (oldest !== undefined && cursor < oldest - 1)) {
             return {
                 events: this.events.filter((event) => sessionId === undefined || event.interaction.sessionId === sessionId),
                 cursor: this.eventSeq,
                 reset: true,
+                incarnation: this.incarnation,
                 interactions: this.list(sessionId),
             };
         }
@@ -263,6 +273,7 @@ export class PendingInteractionBridge {
                 (sessionId === undefined || event.interaction.sessionId === sessionId)),
             cursor: this.eventSeq,
             reset: false,
+            incarnation: this.incarnation,
         };
     }
     /** Return the recorded answer for an idempotent addressed retry. */
@@ -285,6 +296,12 @@ export class PendingInteractionBridge {
         const record = this.records.get(interactionId);
         if (record === undefined) {
             throw new BridgeError('interaction-not-found', 'the pending interaction does not exist');
+        }
+        if (record.view.status === 'pending' &&
+            record.view.expiresAt !== undefined &&
+            this.now() >= record.view.expiresAt) {
+            this.close(interactionId, 'timed-out');
+            throw new BridgeError('interaction-timed-out', 'the pending interaction timed out');
         }
         if (record.view.status !== 'pending') {
             throw new BridgeError('interaction-closed', 'the pending interaction is already closed');

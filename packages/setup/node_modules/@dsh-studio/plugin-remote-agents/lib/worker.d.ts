@@ -57,6 +57,8 @@ export interface WorkerTaskRequest {
     readonly attemptId: string;
     readonly leaderNodeId: string;
     readonly leadSessionId?: string;
+    readonly leadProfileId?: string;
+    readonly leadInstanceId?: string;
     readonly term: number;
     readonly epoch: number;
     readonly workspaceId?: string;
@@ -146,6 +148,8 @@ export interface WorkerAttempt {
     readonly nodeId: string;
     readonly leaderNodeId: string;
     readonly leadSessionId?: string;
+    readonly leadProfileId?: string;
+    readonly leadInstanceId?: string;
     readonly term: number;
     readonly epoch: number;
     readonly status: WorkerAttemptStatus;
@@ -353,6 +357,8 @@ export declare class WorkerSupervisor {
         readonly attemptId: string;
         readonly leadNodeId: string;
         readonly leadSessionId?: string;
+        readonly leadProfileId?: string;
+        readonly leadInstanceId?: string;
         readonly status: WorkerAttemptStatus;
         readonly updatedAt: number;
     }[];

@@ -159,6 +159,7 @@ export interface WorkerPlacementEvaluation {
 export interface OrchestrationToolsDeps {
   readonly lead: OrchestrationLeadService
   readonly workers: OrchestrationWorkers
+  readonly leadIdentity?: { readonly profileId: string; readonly instanceId: string }
   readonly now?: () => number
   readonly newId?: () => string
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
@@ -1008,6 +1009,12 @@ export class OrchestrationTools {
       attemptId,
       leaderNodeId: caller.nodeId,
       leadSessionId: caller.sessionId,
+      ...(this.deps.leadIdentity === undefined
+        ? {}
+        : {
+            leadProfileId: this.deps.leadIdentity.profileId,
+            leadInstanceId: this.deps.leadIdentity.instanceId,
+          }),
       term: caller.term,
       epoch: caller.epoch,
       prompt,

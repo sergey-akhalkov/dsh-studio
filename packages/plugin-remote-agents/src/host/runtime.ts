@@ -672,6 +672,8 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
       readonly sessionId: string
       readonly leadSessionId?: string
       readonly leadNodeId?: string
+      readonly leadProfileId?: string
+      readonly leadInstanceId?: string
       readonly taskId?: string
       readonly title?: string
       readonly status?: string
@@ -684,6 +686,8 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
           sessionId: link.sessionId,
           ...(link.leadSessionId === undefined ? {} : { leadSessionId: link.leadSessionId }),
           leadNodeId: link.leadNodeId,
+          ...(link.leadProfileId === undefined ? {} : { leadProfileId: link.leadProfileId }),
+          ...(link.leadInstanceId === undefined ? {} : { leadInstanceId: link.leadInstanceId }),
           taskId: link.taskId,
           ...(task?.title === undefined ? {} : { title: task.title }),
           status: link.status,
@@ -808,7 +812,14 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
   /** Register the model-facing orchestration tools; repeated calls return the active disposer. */
   registerTools(registry: RemoteAgentToolRegistry): () => void {
     if (this.toolsDisposer !== undefined) return this.toolsDisposer
-    const tools = createOrchestrationTools({ lead: this, workers: this.workers })
+    const tools = createOrchestrationTools({
+      lead: this,
+      workers: this.workers,
+      leadIdentity: {
+        profileId: this.options.profileId ?? 'default',
+        instanceId: this.options.instanceId ?? 'default',
+      },
+    })
     const dispose = tools.register(registry)
     let disposed = false
     const disposer = (): void => {
@@ -1224,6 +1235,9 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
             ...(typeof params.interactionCursor === 'number'
               ? { interactionCursor: params.interactionCursor }
               : {}),
+            ...(typeof params.interactionIncarnation === 'string'
+              ? { interactionIncarnation: params.interactionIncarnation }
+              : {}),
           },
         )
       }),
@@ -1277,13 +1291,18 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
           throw new ClusterError('unconfigured', 'remote agents cluster is not configured')
         }
         try {
+          const requestId =
+            typeof params.requestId === 'string' && params.requestId !== ''
+              ? params.requestId
+              : undefined
+          if (requestId === undefined || this.interactions.receipt(requestId) === undefined) {
+            await this.readModel.assertRemoteDecisionAllowed(params.interactionId)
+          }
           return await applyRemoteDecision(this.interactions, {
             interactionId: params.interactionId,
             value: params.value,
             proof: params.proof,
-            ...(typeof params.requestId === 'string' && params.requestId !== ''
-              ? { requestId: params.requestId }
-              : {}),
+            ...(requestId === undefined ? {} : { requestId }),
             trust: this.cluster.ownerTrustView(this.options.ownerTrustStalenessMs ?? 30_000),
             config: {
               clusterId: status.clusterId,

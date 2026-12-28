@@ -427,6 +427,8 @@ export class RemoteAgentsHostRuntime {
                     sessionId: link.sessionId,
                     ...(link.leadSessionId === undefined ? {} : { leadSessionId: link.leadSessionId }),
                     leadNodeId: link.leadNodeId,
+                    ...(link.leadProfileId === undefined ? {} : { leadProfileId: link.leadProfileId }),
+                    ...(link.leadInstanceId === undefined ? {} : { leadInstanceId: link.leadInstanceId }),
                     taskId: link.taskId,
                     ...(task?.title === undefined ? {} : { title: task.title }),
                     status: link.status,
@@ -534,7 +536,14 @@ export class RemoteAgentsHostRuntime {
     registerTools(registry) {
         if (this.toolsDisposer !== undefined)
             return this.toolsDisposer;
-        const tools = createOrchestrationTools({ lead: this, workers: this.workers });
+        const tools = createOrchestrationTools({
+            lead: this,
+            workers: this.workers,
+            leadIdentity: {
+                profileId: this.options.profileId ?? 'default',
+                instanceId: this.options.instanceId ?? 'default',
+            },
+        });
         const dispose = tools.register(registry);
         let disposed = false;
         const disposer = () => {
@@ -858,6 +867,9 @@ export class RemoteAgentsHostRuntime {
                 ...(typeof params.interactionCursor === 'number'
                     ? { interactionCursor: params.interactionCursor }
                     : {}),
+                ...(typeof params.interactionIncarnation === 'string'
+                    ? { interactionIncarnation: params.interactionIncarnation }
+                    : {}),
             });
         }));
         mesh.register(REMOTE_AGENTS_RPC_METHODS.remotePrompt, guarded(async (params, from) => {
@@ -892,13 +904,17 @@ export class RemoteAgentsHostRuntime {
                 throw new ClusterError('unconfigured', 'remote agents cluster is not configured');
             }
             try {
+                const requestId = typeof params.requestId === 'string' && params.requestId !== ''
+                    ? params.requestId
+                    : undefined;
+                if (requestId === undefined || this.interactions.receipt(requestId) === undefined) {
+                    await this.readModel.assertRemoteDecisionAllowed(params.interactionId);
+                }
                 return await applyRemoteDecision(this.interactions, {
                     interactionId: params.interactionId,
                     value: params.value,
                     proof: params.proof,
-                    ...(typeof params.requestId === 'string' && params.requestId !== ''
-                        ? { requestId: params.requestId }
-                        : {}),
+                    ...(requestId === undefined ? {} : { requestId }),
                     trust: this.cluster.ownerTrustView(this.options.ownerTrustStalenessMs ?? 30_000),
                     config: {
                         clusterId: status.clusterId,

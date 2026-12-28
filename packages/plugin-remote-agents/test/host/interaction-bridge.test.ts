@@ -157,9 +157,9 @@ describe('pending interaction bridge', () => {
     const bridge = new PendingInteractionBridge()
     bridge.watch('session-1')
     const baseline = bridge.snapshot('session-1')
-    expect(baseline).toEqual({ cursor: 0, interactions: [] })
+    expect(baseline).toMatchObject({ cursor: 0, interactions: [] })
     const pending = bridge.handleApproval(approvalEvent(), async () => 'unavailable')
-    const opened = bridge.eventsSince(baseline.cursor, 'session-1')
+    const opened = bridge.eventsSince(baseline.cursor, 'session-1', baseline.incarnation)
     expect(opened).toMatchObject({
       reset: false,
       events: [{ type: 'opened', interaction: { kind: 'approval', status: 'pending' } }],
@@ -167,19 +167,49 @@ describe('pending interaction bridge', () => {
     const interaction = firstPending(bridge, 'session-1')
     bridge.decide(interaction.id, 'allowed-once', 'local-owner-ui')
     await expect(pending).resolves.toBe('allowed-once')
-    const decided = bridge.eventsSince(opened.cursor, 'session-1')
+    const decided = bridge.eventsSince(opened.cursor, 'session-1', opened.incarnation)
     expect(decided).toMatchObject({
       reset: false,
       events: [{ type: 'decided', interaction: { status: 'answered' } }],
     })
-    expect(bridge.eventsSince(999, 'session-1')).toMatchObject({
+    expect(bridge.eventsSince(999, 'session-1', decided.incarnation)).toMatchObject({
       reset: true,
       interactions: [{ id: interaction.id, status: 'answered' }],
     })
-    expect(bridge.snapshot('other-session')).toEqual({
+    expect(bridge.snapshot('other-session')).toMatchObject({
       cursor: decided.cursor,
       interactions: [],
     })
+  })
+
+  it('forces a reset when a cursor comes from a restarted bridge process', async () => {
+    const first = new PendingInteractionBridge()
+    first.watch('session-1')
+    const firstPending = first.handleApproval(approvalEvent(), async () => 'unavailable')
+    const old = first.snapshot('session-1')
+    const oldEvents = first.eventsSince(0, 'session-1', old.incarnation)
+    expect(oldEvents.events).toHaveLength(1)
+    first.close(first.pending()[0]?.id ?? '', 'cancelled')
+    await expect(firstPending).resolves.toBe('cancelled')
+
+    const restarted = new PendingInteractionBridge()
+    restarted.watch('session-1')
+    const restartedPending = restarted.handleApproval(
+      approvalEvent({ toolName: 'new-tool' }),
+      async () => 'unavailable',
+    )
+    const stale = restarted.eventsSince(oldEvents.cursor, 'session-1', old.incarnation)
+    expect(stale).toMatchObject({
+      reset: true,
+      incarnation: restarted.incarnation,
+      events: [{ type: 'opened', interaction: { toolName: 'new-tool' } }],
+      interactions: [{ status: 'pending', toolName: 'new-tool' }],
+    })
+    expect(
+      restarted.eventsSince(oldEvents.cursor, 'session-1', restarted.incarnation),
+    ).toMatchObject({ reset: false, events: [] })
+    restarted.close(restarted.pending()[0]?.id ?? '', 'cancelled')
+    await expect(restartedPending).resolves.toBe('cancelled')
   })
 
   it('closes a timed question at its deadline without an external abort', async () => {

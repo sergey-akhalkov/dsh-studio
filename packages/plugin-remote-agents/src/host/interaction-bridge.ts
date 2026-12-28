@@ -84,6 +84,7 @@ export interface BridgeEvent {
 
 export interface BridgeSnapshot {
   readonly cursor: number
+  readonly incarnation: string
   readonly interactions: readonly BridgeInteraction[]
 }
 
@@ -91,6 +92,7 @@ export interface BridgeEventPage {
   readonly events: readonly BridgeEvent[]
   readonly cursor: number
   readonly reset: boolean
+  readonly incarnation: string
   readonly interactions?: readonly BridgeInteraction[]
 }
 
@@ -143,11 +145,11 @@ function timeoutDeadline(timeout: unknown, now: number): number | undefined {
   const record = timeout as Record<string, unknown>
   for (const field of ['deadlineAt', 'expiresAt'] as const) {
     const value = record[field]
-    if (typeof value === 'number' && Number.isFinite(value) && value > now) return value
+    if (typeof value === 'number' && Number.isFinite(value)) return value
   }
   const remaining = record.remainingMs
-  if (typeof remaining === 'number' && Number.isFinite(remaining) && remaining > 0) {
-    return now + remaining
+  if (typeof remaining === 'number' && Number.isFinite(remaining) && remaining >= 0) {
+    return now + Math.max(0, remaining)
   }
   return undefined
 }
@@ -236,6 +238,7 @@ function sessionIdOf(event: { readonly agent?: { readonly id?: unknown } }): str
 
 /** In-memory pending-interaction store for one Host process. */
 export class PendingInteractionBridge {
+  readonly incarnation = randomBytes(8).toString('hex')
   private readonly records = new Map<string, BridgeRecord>()
   private readonly watches = new Map<string, number>()
   private readonly events: BridgeEvent[] = []
@@ -359,26 +362,41 @@ export class PendingInteractionBridge {
   snapshot(sessionId?: string): BridgeSnapshot {
     return {
       cursor: this.eventSeq,
+      incarnation: this.incarnation,
       interactions: this.list(sessionId),
     }
   }
 
   /** Interaction changes after a cursor, or an explicit reset when the cursor is unusable. */
-  eventsSince(cursor: number | undefined, sessionId?: string): BridgeEventPage {
+  eventsSince(
+    cursor: number | undefined,
+    sessionId?: string,
+    incarnation?: string,
+  ): BridgeEventPage {
     if (cursor === undefined) {
-      return { events: [], cursor: this.eventSeq, reset: false }
+      return {
+        events: [],
+        cursor: this.eventSeq,
+        reset: false,
+        incarnation: this.incarnation,
+      }
     }
     if (!Number.isFinite(cursor) || cursor < 0) {
       throw new BridgeError('invalid-cursor', 'interaction cursor is invalid')
     }
     const oldest = this.events[0]?.seq
-    if (cursor > this.eventSeq || (oldest !== undefined && cursor < oldest - 1)) {
+    if (
+      incarnation !== this.incarnation ||
+      cursor > this.eventSeq ||
+      (oldest !== undefined && cursor < oldest - 1)
+    ) {
       return {
         events: this.events.filter(
           (event) => sessionId === undefined || event.interaction.sessionId === sessionId,
         ),
         cursor: this.eventSeq,
         reset: true,
+        incarnation: this.incarnation,
         interactions: this.list(sessionId),
       }
     }
@@ -390,6 +408,7 @@ export class PendingInteractionBridge {
       ),
       cursor: this.eventSeq,
       reset: false,
+      incarnation: this.incarnation,
     }
   }
 
@@ -422,6 +441,14 @@ export class PendingInteractionBridge {
     const record = this.records.get(interactionId)
     if (record === undefined) {
       throw new BridgeError('interaction-not-found', 'the pending interaction does not exist')
+    }
+    if (
+      record.view.status === 'pending' &&
+      record.view.expiresAt !== undefined &&
+      this.now() >= record.view.expiresAt
+    ) {
+      this.close(interactionId, 'timed-out')
+      throw new BridgeError('interaction-timed-out', 'the pending interaction timed out')
     }
     if (record.view.status !== 'pending') {
       throw new BridgeError('interaction-closed', 'the pending interaction is already closed')

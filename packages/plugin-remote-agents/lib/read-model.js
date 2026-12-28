@@ -274,6 +274,12 @@ export class RemoteSessionReadModel {
                                 : { leadSessionId: helper.leadSessionId }),
                             ...(helper.taskId === undefined ? {} : { taskId: helper.taskId }),
                             ...(helper.leadNodeId === undefined ? {} : { leadNodeId: helper.leadNodeId }),
+                            ...(helper.leadProfileId === undefined
+                                ? {}
+                                : { leadProfileId: helper.leadProfileId }),
+                            ...(helper.leadInstanceId === undefined
+                                ? {}
+                                : { leadInstanceId: helper.leadInstanceId }),
                         }),
                 environment: {
                     nodeId: this.nodeId,
@@ -410,6 +416,7 @@ export class RemoteSessionReadModel {
             },
             pendingInteractions: interactionSnapshot.interactions,
             interactionCursor: interactionSnapshot.cursor,
+            interactionIncarnation: interactionSnapshot.incarnation,
             interactionEvents: [],
             subagents: catalog.subagents.filter((row) => row.parentSessionId === sessionId),
             ...(workspace === undefined ? {} : { workspace }),
@@ -432,10 +439,11 @@ export class RemoteSessionReadModel {
         }
         const view = await this.readEvents(sessionId);
         const limit = clampLimit(options.limit, this.pageEvents);
-        const interactionPage = this.interactions.eventsSince(options.interactionCursor, sessionId);
+        const interactionPage = this.interactions.eventsSince(options.interactionCursor, sessionId, options.interactionIncarnation);
         const interactionFields = {
             interactionEvents: interactionPage.events,
             interactionCursor: interactionPage.cursor,
+            interactionIncarnation: interactionPage.incarnation,
             interactionReset: interactionPage.reset,
             ...(interactionPage.interactions === undefined
                 ? {}
@@ -486,70 +494,64 @@ export class RemoteSessionReadModel {
             throw new ReadModelError('invalid-request', 'request id is required');
         }
         const fingerprint = `prompt\u0000${sessionId}\u0000${requestId}\u0000${text}`;
-        const previous = this.commandResults.get(requestId);
-        if (previous !== undefined) {
-            if (previous.fingerprint !== fingerprint) {
-                throw new ReadModelError('request-id-conflict', 'request id was already used for another command');
+        return await this.runCommand(requestId, fingerprint, async () => {
+            if (this.options.controller === undefined) {
+                return {
+                    requestId,
+                    sessionId,
+                    outcome: 'refused',
+                    code: 'session-service-unavailable',
+                    message: 'the session controller is not available',
+                };
             }
-            return previous.result;
-        }
-        if (this.options.controller === undefined) {
-            return this.record(fingerprint, {
-                requestId,
-                sessionId,
-                outcome: 'refused',
-                code: 'session-service-unavailable',
-                message: 'the session controller is not available',
-            });
-        }
-        try {
-            await this.options.controller.prompt({
-                requestId,
-                sessionId,
-                mode: 'queue',
-                content: [{ type: 'text', text }],
-            }, AbortSignal.timeout(170_000));
-        }
-        catch (error) {
-            const uncertain = error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
-            const result = {
-                requestId,
-                sessionId,
-                outcome: uncertain ? 'unknown' : 'refused',
-                code: uncertain ? 'delivery-unknown' : 'prompt-refused',
-                message: error instanceof Error ? error.message : 'prompt delivery failed',
-            };
-            return uncertain ? result : this.record(fingerprint, result);
-        }
-        const live = this.options.sessions?.get(sessionId);
-        if (live === undefined) {
-            return {
-                requestId,
-                sessionId,
-                outcome: 'unknown',
-                code: 'session-not-live',
-                message: 'the session is not live after prompt admission',
-            };
-        }
-        if (this.options.sessions?.flush !== undefined) {
-            let flushed = false;
             try {
-                flushed = await this.options.sessions.flush(live);
+                await this.options.controller.prompt({
+                    requestId,
+                    sessionId,
+                    mode: 'queue',
+                    content: [{ type: 'text', text }],
+                }, AbortSignal.timeout(170_000));
             }
-            catch {
-                flushed = false;
+            catch (error) {
+                const uncertain = error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
+                return {
+                    requestId,
+                    sessionId,
+                    outcome: uncertain ? 'unknown' : 'refused',
+                    code: uncertain ? 'delivery-unknown' : 'prompt-refused',
+                    message: error instanceof Error ? error.message : 'prompt delivery failed',
+                };
             }
-            if (!flushed) {
+            const live = this.options.sessions?.get(sessionId);
+            if (live === undefined) {
                 return {
                     requestId,
                     sessionId,
                     outcome: 'unknown',
-                    code: 'flush-unconfirmed',
-                    message: 'the session flush did not commit',
+                    code: 'session-not-live',
+                    message: 'the session is not live after prompt admission',
                 };
             }
-        }
-        return this.record(fingerprint, { requestId, sessionId, outcome: 'accepted' });
+            if (this.options.sessions?.flush !== undefined) {
+                let flushed = false;
+                try {
+                    flushed = await this.options.sessions.flush(live);
+                }
+                catch {
+                    flushed = false;
+                }
+                if (!flushed) {
+                    return {
+                        requestId,
+                        sessionId,
+                        outcome: 'unknown',
+                        code: 'flush-unconfirmed',
+                        message: 'the session flush did not commit',
+                    };
+                }
+            }
+            return { requestId, sessionId, outcome: 'accepted' };
+        });
     }
     /** Stop the current run of a real DSH session. */
     async stop(sessionId, requestId) {
@@ -559,63 +561,98 @@ export class RemoteSessionReadModel {
             throw new ReadModelError('invalid-request', 'request id is required');
         }
         const fingerprint = `stop\u0000${sessionId}\u0000${requestId}`;
-        const previous = this.commandResults.get(requestId);
-        if (previous !== undefined) {
-            if (previous.fingerprint !== fingerprint) {
-                throw new ReadModelError('request-id-conflict', 'request id was already used for another command');
+        return await this.runCommand(requestId, fingerprint, async () => {
+            if (this.options.controller === undefined) {
+                return {
+                    requestId,
+                    sessionId,
+                    outcome: 'refused',
+                    code: 'session-service-unavailable',
+                    message: 'the session controller is not available',
+                };
             }
-            return previous.result;
-        }
-        if (this.options.controller === undefined) {
-            return this.record(fingerprint, {
-                requestId,
-                sessionId,
-                outcome: 'refused',
-                code: 'session-service-unavailable',
-                message: 'the session controller is not available',
-            });
-        }
-        try {
-            const result = this.options.controller.cancel({ sessionId });
-            if (result.accepted === true) {
-                return this.record(fingerprint, { requestId, sessionId, outcome: 'accepted' });
+            try {
+                const result = this.options.controller.cancel({ sessionId });
+                if (result.accepted === true) {
+                    return { requestId, sessionId, outcome: 'accepted' };
+                }
+                return {
+                    requestId,
+                    sessionId,
+                    outcome: 'refused',
+                    code: 'stop-refused',
+                    message: 'the stop request was not accepted',
+                };
             }
-            return this.record(fingerprint, {
-                requestId,
-                sessionId,
-                outcome: 'refused',
-                code: 'stop-refused',
-                message: 'the stop request was not accepted',
-            });
-        }
-        catch (error) {
-            const uncertain = error instanceof Error && error.name === 'TimeoutError';
-            return this.record(fingerprint, {
-                requestId,
-                sessionId,
-                outcome: uncertain ? 'unknown' : 'refused',
-                code: uncertain ? 'delivery-unknown' : 'stop-refused',
-                message: error instanceof Error ? error.message : 'stop request failed',
-            });
-        }
+            catch (error) {
+                const uncertain = error instanceof Error && error.name === 'TimeoutError';
+                return {
+                    requestId,
+                    sessionId,
+                    outcome: uncertain ? 'unknown' : 'refused',
+                    code: uncertain ? 'delivery-unknown' : 'stop-refused',
+                    message: error instanceof Error ? error.message : 'stop request failed',
+                };
+            }
+        });
     }
     /** Answer a bridged interaction once; later answers are refused by the bridge. */
     decide(interactionId, value, source, requestId) {
         return this.interactions.decide(interactionId, value, source, requestId);
+    }
+    /** Enforce the current workspace policy before a remotely relayed decision. */
+    async assertRemoteDecisionAllowed(interactionId) {
+        const interaction = this.interactions.get(interactionId);
+        if (interaction === undefined) {
+            throw new ReadModelError('interaction-not-found', 'the pending interaction does not exist');
+        }
+        if (interaction.status !== 'pending')
+            return;
+        await this.assertSessionAllowed(interaction.sessionId);
     }
     assertSessionId(sessionId) {
         if (!isNonEmptyString(sessionId)) {
             throw new ReadModelError('invalid-request', 'session id is required');
         }
     }
-    record(fingerprint, result) {
-        this.commandResults.set(result.requestId, { fingerprint, result });
-        if (this.commandResults.size > 512) {
-            const first = this.commandResults.keys().next().value;
-            if (first !== undefined)
-                this.commandResults.delete(first);
+    runCommand(requestId, fingerprint, run) {
+        const existing = this.commandResults.get(requestId);
+        if (existing !== undefined) {
+            if (existing.fingerprint !== fingerprint) {
+                return Promise.reject(new ReadModelError('request-id-conflict', 'request id was already used for another command'));
+            }
+            if (existing.result !== undefined)
+                return Promise.resolve(existing.result);
+            if (existing.promise !== undefined)
+                return existing.promise;
         }
-        return result;
+        const entry = existing ??
+            (() => {
+                const created = { fingerprint };
+                this.commandResults.set(requestId, created);
+                return created;
+            })();
+        const promise = run().then((result) => {
+            if (entry.promise === promise)
+                entry.promise = undefined;
+            if (result.outcome !== 'unknown')
+                entry.result = result;
+            return result;
+        }, (error) => {
+            if (entry.promise === promise)
+                entry.promise = undefined;
+            throw error;
+        });
+        entry.promise = promise;
+        if (this.commandResults.size > 512) {
+            for (const [key, item] of this.commandResults) {
+                if (item.promise === undefined && item.result !== undefined) {
+                    this.commandResults.delete(key);
+                    break;
+                }
+            }
+        }
+        return promise;
     }
     async readEvents(sessionId) {
         let raw;

@@ -603,6 +603,12 @@ export class OrchestrationTools {
             attemptId,
             leaderNodeId: caller.nodeId,
             leadSessionId: caller.sessionId,
+            ...(this.deps.leadIdentity === undefined
+                ? {}
+                : {
+                    leadProfileId: this.deps.leadIdentity.profileId,
+                    leadInstanceId: this.deps.leadIdentity.instanceId,
+                }),
             term: caller.term,
             epoch: caller.epoch,
             prompt,

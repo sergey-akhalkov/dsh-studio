@@ -70,12 +70,14 @@ export interface BridgeEvent {
 }
 export interface BridgeSnapshot {
     readonly cursor: number;
+    readonly incarnation: string;
     readonly interactions: readonly BridgeInteraction[];
 }
 export interface BridgeEventPage {
     readonly events: readonly BridgeEvent[];
     readonly cursor: number;
     readonly reset: boolean;
+    readonly incarnation: string;
     readonly interactions?: readonly BridgeInteraction[];
 }
 export interface BridgeDecision {
@@ -85,6 +87,7 @@ export interface BridgeDecision {
 }
 /** In-memory pending-interaction store for one Host process. */
 export declare class PendingInteractionBridge {
+    readonly incarnation: string;
     private readonly records;
     private readonly watches;
     private readonly events;
@@ -114,7 +117,7 @@ export declare class PendingInteractionBridge {
     /** Consistent baseline for a session view: pending snapshot plus a stream cursor. */
     snapshot(sessionId?: string): BridgeSnapshot;
     /** Interaction changes after a cursor, or an explicit reset when the cursor is unusable. */
-    eventsSince(cursor: number | undefined, sessionId?: string): BridgeEventPage;
+    eventsSince(cursor: number | undefined, sessionId?: string, incarnation?: string): BridgeEventPage;
     /** Return the recorded answer for an idempotent addressed retry. */
     receipt(requestId: string): BridgeInteraction | undefined;
     /** Deliver the first valid answer to the original waiting DSH request. */

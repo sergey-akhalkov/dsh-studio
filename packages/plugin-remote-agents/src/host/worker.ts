@@ -140,6 +140,8 @@ export interface WorkerTaskRequest {
   readonly attemptId: string
   readonly leaderNodeId: string
   readonly leadSessionId?: string
+  readonly leadProfileId?: string
+  readonly leadInstanceId?: string
   readonly term: number
   readonly epoch: number
   readonly workspaceId?: string
@@ -244,6 +246,8 @@ export interface WorkerAttempt {
   readonly nodeId: string
   readonly leaderNodeId: string
   readonly leadSessionId?: string
+  readonly leadProfileId?: string
+  readonly leadInstanceId?: string
   readonly term: number
   readonly epoch: number
   readonly status: WorkerAttemptStatus
@@ -373,6 +377,8 @@ interface StoredAttempt {
   attemptId: string
   leaderNodeId: string
   leadSessionId?: string
+  leadProfileId?: string
+  leadInstanceId?: string
   term: number
   epoch: number
   workspaceId?: string
@@ -415,6 +421,8 @@ interface NormalizedTaskRequest {
   readonly attemptId: string
   readonly leaderNodeId: string
   readonly leadSessionId?: string
+  readonly leadProfileId?: string
+  readonly leadInstanceId?: string
   readonly term: number
   readonly epoch: number
   readonly workspaceId?: string
@@ -584,6 +592,8 @@ function copyAttempt(attempt: StoredAttempt, nodeId: string): WorkerAttempt {
     nodeId,
     leaderNodeId: attempt.leaderNodeId,
     ...(attempt.leadSessionId === undefined ? {} : { leadSessionId: attempt.leadSessionId }),
+    ...(attempt.leadProfileId === undefined ? {} : { leadProfileId: attempt.leadProfileId }),
+    ...(attempt.leadInstanceId === undefined ? {} : { leadInstanceId: attempt.leadInstanceId }),
     term: attempt.term,
     epoch: attempt.epoch,
     status: attempt.status,
@@ -778,6 +788,15 @@ export class WorkerSupervisor {
         ...refuse('invalid-request', 'leadSessionId must be a non-empty string'),
       }
     }
+    for (const field of ['leadProfileId', 'leadInstanceId'] as const) {
+      const value = input[field]
+      if (value !== undefined && (typeof value !== 'string' || value.trim() === '')) {
+        return {
+          ok: false,
+          ...refuse('invalid-request', `${field} must be a non-empty string`),
+        }
+      }
+    }
     if (
       input.agentPreset !== undefined &&
       (typeof input.agentPreset !== 'string' || input.agentPreset.trim() === '')
@@ -846,6 +865,8 @@ export class WorkerSupervisor {
         attemptId: input.attemptId,
         leaderNodeId: input.leaderNodeId,
         ...(input.leadSessionId === undefined ? {} : { leadSessionId: input.leadSessionId }),
+        ...(input.leadProfileId === undefined ? {} : { leadProfileId: input.leadProfileId }),
+        ...(input.leadInstanceId === undefined ? {} : { leadInstanceId: input.leadInstanceId }),
         term: input.term,
         epoch: input.epoch,
         ...(input.workspaceId === undefined ? {} : { workspaceId: input.workspaceId }),
@@ -868,6 +889,8 @@ export class WorkerSupervisor {
           attemptId: request.attemptId,
           leaderNodeId: request.leaderNodeId,
           leadSessionId: request.leadSessionId ?? null,
+          leadProfileId: request.leadProfileId ?? null,
+          leadInstanceId: request.leadInstanceId ?? null,
           term: request.term,
           epoch: request.epoch,
           workspaceId: request.workspaceId ?? null,
@@ -1178,6 +1201,8 @@ export class WorkerSupervisor {
         attemptId: request.attemptId,
         leaderNodeId: request.leaderNodeId,
         ...(request.leadSessionId === undefined ? {} : { leadSessionId: request.leadSessionId }),
+        ...(request.leadProfileId === undefined ? {} : { leadProfileId: request.leadProfileId }),
+        ...(request.leadInstanceId === undefined ? {} : { leadInstanceId: request.leadInstanceId }),
         term: request.term,
         epoch: request.epoch,
         ...(workspace.workspaceId === undefined ? {} : { workspaceId: workspace.workspaceId }),
@@ -1997,6 +2022,8 @@ export class WorkerSupervisor {
     readonly attemptId: string
     readonly leadNodeId: string
     readonly leadSessionId?: string
+    readonly leadProfileId?: string
+    readonly leadInstanceId?: string
     readonly status: WorkerAttemptStatus
     readonly updatedAt: number
   }[] {
@@ -2012,6 +2039,12 @@ export class WorkerSupervisor {
               ...(attempt.leadSessionId === undefined
                 ? {}
                 : { leadSessionId: attempt.leadSessionId }),
+              ...(attempt.leadProfileId === undefined
+                ? {}
+                : { leadProfileId: attempt.leadProfileId }),
+              ...(attempt.leadInstanceId === undefined
+                ? {}
+                : { leadInstanceId: attempt.leadInstanceId }),
               status: attempt.status,
               updatedAt: attempt.updatedAt,
             },

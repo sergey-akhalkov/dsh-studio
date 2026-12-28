@@ -564,6 +564,7 @@ button:disabled{opacity:.5;cursor:default}code{color:#a9c1ff}.status{margin-top:
   run.onclick=async()=>{
     run.disabled=true;status.textContent='Waiting for your authenticator…';
     try{
+      if(!navigator||!navigator.credentials||typeof navigator.credentials.create!=='function'||typeof navigator.credentials.get!=='function'){throw Object.assign(new Error('WebAuthn is not available in this browser'),{name:'NotSupportedError'})}
       const challenge=Uint8Array.from(atob(options.challenge.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));
       if(options.kind==='registration'){
         const publicKey={challenge,rp:{id:options.rpId,name:'DeepSeek Harness Remote Agents'},user:{id:challenge,name:'owner',displayName:'Owner'},pubKeyCredParams:[{type:'public-key',alg:-7},{type:'public-key',alg:-8}],timeout:options.timeout,attestation:'none',authenticatorSelection:{userVerification:'required',residentKey:'preferred'}};

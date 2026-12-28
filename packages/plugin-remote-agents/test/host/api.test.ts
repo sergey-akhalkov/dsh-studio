@@ -56,6 +56,15 @@ function harness() {
     })),
   }
   const readModel = {
+    catalog: vi.fn(async () => ({
+      nodeId: 'pc-a',
+      profileId: 'default',
+      instanceId: 'default',
+      workspaces: [],
+      sessions: [],
+      subagents: [],
+      generatedAt: 1,
+    })),
     openSession: vi.fn(async (sessionId: string) => ({
       nodeId: 'pc-a',
       sessionId,
@@ -427,10 +436,152 @@ describe('remote agents Host HTTP routes', () => {
       body: JSON.stringify({ requestId: 'verify-1', code: 'cancelled', message: 'cancelled' }),
     })
     expect(failed.status).toBe(200)
-    expect(h.owner.failRequest).toHaveBeenCalledWith(
-      'verify-1',
-      'cancelled',
-      'cancelled',
-    )
+    expect(h.owner.failRequest).toHaveBeenCalledWith('verify-1', 'cancelled', 'cancelled')
+  })
+
+  it('resolves historical lead endpoints by stored node/profile/instance, not by current role', async () => {
+    const h = harness()
+    const row = (
+      nodeId: string,
+      sessionId: string,
+      title: string,
+      extra: Record<string, unknown>,
+    ) => ({
+      nodeId,
+      sessionId,
+      title,
+      profileId: extra.profileId ?? 'desktop',
+      instanceId: extra.instanceId ?? (nodeId === 'pc-a' ? 'instance-a' : 'instance-b'),
+      status: 'completed',
+      running: false,
+      archived: false,
+      attention: false,
+      attentionCount: 0,
+      ...extra,
+    })
+    const helper = row('pc-a', 'helper-1', 'Helper', {
+      role: 'helper',
+      leadSessionId: 'lead-old',
+      leadNodeId: 'pc-a',
+      leadProfileId: 'desktop',
+      leadInstanceId: 'instance-a',
+    })
+    const oldLead = row('pc-a', 'lead-old', 'Old lead', {})
+    const newLead = row('pc-a', 'lead-new', 'New lead', { role: 'lead' })
+    const peerSameId = row('pc-b', 'lead-old', 'Peer with the same id', {
+      instanceId: 'instance-b',
+      role: 'lead',
+    })
+    h.readModel.catalog.mockResolvedValueOnce({
+      nodeId: 'pc-a',
+      profileId: 'desktop',
+      instanceId: 'instance-a',
+      workspaces: [],
+      sessions: [helper, oldLead, newLead],
+      subagents: [],
+      generatedAt: 2,
+    } as never)
+    h.requestPeer.mockResolvedValueOnce({
+      nodeId: 'pc-b',
+      profileId: 'desktop',
+      instanceId: 'instance-b',
+      workspaces: [],
+      sessions: [peerSameId],
+      subagents: [],
+      generatedAt: 2,
+    } as never)
+
+    const helperView = await call(h.routes, `${ROUTES.relations}?sessionId=helper-1`)
+    expect(helperView.status).toBe(200)
+    const helperBody = (await helperView.json()) as {
+      kind: string
+      rows: { nodeId: string; sessionId: string; title: string }[]
+    }
+    expect(helperBody.kind).toBe('helper')
+    expect(helperBody.rows).toMatchObject([
+      { nodeId: 'pc-a', sessionId: 'lead-old', title: 'Old lead' },
+    ])
+
+    // The replacement lead has no helpers yet; the historical lead keeps its helper relation.
+    h.readModel.catalog.mockResolvedValue({
+      nodeId: 'pc-a',
+      profileId: 'desktop',
+      instanceId: 'instance-a',
+      workspaces: [],
+      sessions: [helper, oldLead, newLead],
+      subagents: [],
+      generatedAt: 3,
+    } as never)
+    h.requestPeer.mockResolvedValue({
+      nodeId: 'pc-b',
+      profileId: 'desktop',
+      instanceId: 'instance-b',
+      workspaces: [],
+      sessions: [peerSameId],
+      subagents: [],
+      generatedAt: 3,
+    } as never)
+    const newLeadView = await call(h.routes, `${ROUTES.relations}?sessionId=lead-new`)
+    await expect(newLeadView.json()).resolves.toMatchObject({ kind: 'lead', rows: [] })
+    const oldLeadView = await call(h.routes, `${ROUTES.relations}?sessionId=lead-old`)
+    await expect(oldLeadView.json()).resolves.toMatchObject({
+      kind: 'lead',
+      rows: [expect.objectContaining({ sessionId: 'helper-1' })],
+    })
+  })
+
+  it('shows decision context with the real session, question/answer and admin target', async () => {
+    const h = harness()
+    const interaction = {
+      id: 'q-1',
+      kind: 'question',
+      sessionId: 'session-9',
+      requestId: 'q-1',
+      questions: [
+        {
+          id: 'q',
+          question: 'Which branch?',
+          options: [{ label: 'main' }, { label: 'feature' }],
+        },
+      ],
+      createdAt: 100,
+      status: 'pending',
+    }
+    const response = await call(h.routes, ROUTES.ownerBegin, {
+      method: 'POST',
+      body: JSON.stringify({
+        kind: 'assertion',
+        credentialId: 'cred-1',
+        node: 'pc-b',
+        interactionId: 'q-1',
+        interaction,
+        value: { answers: [{ id: 'q', selected: ['main'] }] },
+      }),
+    })
+    expect(response.status).toBe(200)
+    const ownerCall = h.owner.beginAssertion.mock.calls[0] as unknown as [
+      { context: { title: string; detail: string; action: string; targetNode: string } },
+    ]
+    expect(ownerCall[0].context).toMatchObject({
+      action: 'Answer question',
+      targetNode: 'pc-b',
+    })
+    expect(ownerCall[0].context.detail).toContain('Session session-9')
+    expect(ownerCall[0].context.detail).toContain('Which branch?')
+    expect(ownerCall[0].context.detail).toContain('q: main')
+
+    const revoked = await call(h.routes, ROUTES.adminBegin, {
+      method: 'POST',
+      body: JSON.stringify({ action: 'revoke', credentialId: 'cred-1', nodeId: 'pc-b' }),
+    })
+    expect(revoked.status).toBe(200)
+    const adminCall = h.owner.beginAssertion.mock.calls[1] as unknown as [
+      { context: { title: string; detail: string; targetNode: string } },
+    ]
+    expect(adminCall[0].context).toMatchObject({
+      detail: 'Target: pc-b',
+      targetNode: 'pc-b',
+    })
+    expect(adminCall[0].context.title).toContain('pc-a')
   })
 })

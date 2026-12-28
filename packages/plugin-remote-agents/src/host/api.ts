@@ -314,22 +314,62 @@ export function registerRemoteAgentsRoutes(
         )
         const allRows = catalogs.flatMap((catalog) => [...catalog.sessions, ...catalog.subagents])
         const own = allRows.find((row) => row.nodeId === self && row.sessionId === sessionId)
-        if (own?.role === 'lead') {
-          const rows = allRows.filter(
-            (row) => row.role === 'helper' && row.leadSessionId === sessionId,
-          )
-          return json(200, { ok: true, kind: 'lead', rows })
+        if (own === undefined) return json(200, { ok: true, kind: 'none', rows: [] })
+        const sameEndpoint = (
+          row: (typeof allRows)[number],
+          nodeId: string | undefined,
+          targetSessionId: string | undefined,
+          profileId: string | undefined,
+          instanceId: string | undefined,
+        ): boolean =>
+          nodeId !== undefined &&
+          targetSessionId !== undefined &&
+          row.nodeId === nodeId &&
+          row.sessionId === targetSessionId &&
+          (profileId === undefined || row.profileId === profileId) &&
+          (instanceId === undefined || row.instanceId === instanceId)
+        const helpers = allRows.filter(
+          (row) =>
+            row.role === 'helper' &&
+            row.leadSessionId === own.sessionId &&
+            (row.leadNodeId === undefined || row.leadNodeId === own.nodeId) &&
+            (row.leadProfileId === undefined || row.leadProfileId === own.profileId) &&
+            (row.leadInstanceId === undefined || row.leadInstanceId === own.instanceId),
+        )
+        if (helpers.length > 0 || own.role === 'lead') {
+          return json(200, { ok: true, kind: 'lead', rows: helpers })
         }
-        if (own?.role === 'helper') {
-          const lead = allRows.find(
-            (row) =>
-              row.role === 'lead' &&
-              (own.leadSessionId === undefined || row.sessionId === own.leadSessionId),
+        if (own.leadSessionId !== undefined) {
+          const lead = allRows.find((row) =>
+            sameEndpoint(
+              row,
+              own.leadNodeId ?? self,
+              own.leadSessionId,
+              own.leadProfileId,
+              own.leadInstanceId,
+            ),
           )
           return json(200, {
             ok: true,
             kind: 'helper',
-            rows: lead === undefined ? [] : [lead],
+            rows:
+              lead === undefined
+                ? [
+                    {
+                      nodeId: own.leadNodeId ?? self,
+                      sessionId: own.leadSessionId,
+                      title: own.leadSessionId.slice(0, 12),
+                      profileId: own.leadProfileId ?? own.profileId,
+                      instanceId: own.leadInstanceId ?? own.instanceId,
+                      role: 'lead',
+                      status: 'completed',
+                      running: false,
+                      archived: false,
+                      attention: false,
+                      attentionCount: 0,
+                    },
+                  ]
+                : [lead],
           })
         }
         return json(200, { ok: true, kind: 'none', rows: [] })
@@ -413,6 +453,7 @@ export function registerRemoteAgentsRoutes(
         const cursor = url.searchParams.get('cursor')
         const limit = url.searchParams.get('limit')
         const interactionCursor = url.searchParams.get('interactionCursor')
+        const interactionIncarnation = url.searchParams.get('interactionIncarnation')
         const self = localNodeId()
         const result: RemoteSessionStream =
           nodeId === self
@@ -424,6 +465,7 @@ export function registerRemoteAgentsRoutes(
                   ...(interactionCursor === null
                     ? {}
                     : { interactionCursor: Number(interactionCursor) }),
+                  ...(interactionIncarnation === null ? {} : { interactionIncarnation }),
                 },
               )
             : await runtime.requestPeer<RemoteSessionStream>(
@@ -436,6 +478,7 @@ export function registerRemoteAgentsRoutes(
                   ...(interactionCursor === null
                     ? {}
                     : { interactionCursor: Number(interactionCursor) }),
+                  ...(interactionIncarnation === null ? {} : { interactionIncarnation }),
                 },
                 4000,
               )
@@ -635,10 +678,48 @@ export function registerRemoteAgentsRoutes(
                     ? 'Deny'
                     : 'Decide'
                 : 'Answer question'
-            const detail =
-              interaction.kind === 'approval'
-                ? `${interaction.toolName ?? 'tool'}${interaction.reason === undefined ? '' : ` — ${interaction.reason}`}`
-                : 'Session question'
+            let detail: string
+            if (interaction.kind === 'approval') {
+              detail = `Session ${interaction.sessionId} · ${interaction.toolName ?? 'tool'} · ${
+                body.value === 'allowed-once'
+                  ? 'Allow once'
+                  : body.value === 'rejected'
+                    ? 'Deny'
+                    : String(body.value)
+              }${interaction.reason === undefined ? '' : ` — ${interaction.reason}`}`
+            } else {
+              const questions = (interaction.questions ?? [])
+                .map((item) =>
+                  typeof item === 'object' && item !== null && 'question' in item
+                    ? String((item as { question?: unknown }).question ?? '')
+                    : '',
+                )
+                .filter((item) => item !== '')
+                .join('; ')
+              const answers =
+                typeof body.value === 'object' &&
+                body.value !== null &&
+                'answers' in body.value &&
+                Array.isArray((body.value as { answers?: unknown }).answers)
+                  ? (body.value as { answers: readonly Record<string, unknown>[] }).answers
+                      .map((entry) => {
+                        const selected = Array.isArray(entry.selected)
+                          ? entry.selected.join(', ')
+                          : ''
+                        const custom =
+                          typeof entry.custom === 'string' && entry.custom !== ''
+                            ? `${selected === '' ? '' : ' / '}${entry.custom}`
+                            : ''
+                        return `${String(entry.id ?? '')}: ${selected}${custom}`
+                      })
+                      .join('; ')
+                  : JSON.stringify(body.value)
+              detail =
+                `Session ${interaction.sessionId} · Question: ${questions || 'unstructured'} · Answer: ${answers}`.slice(
+                  0,
+                  500,
+                )
+            }
             context = {
               title: `${action} remote action from ${body.node}`,
               detail,
@@ -832,13 +913,27 @@ export function registerRemoteAgentsRoutes(
             code: 'invalid-request',
           })
         }
+        const registrationCredentialId =
+          action === 'owner.add' &&
+          typeof body.registration === 'object' &&
+          body.registration !== null &&
+          'credentialId' in body.registration
+            ? String((body.registration as { credentialId?: unknown }).credentialId ?? '')
+            : ''
+        const actionTarget =
+          action === 'owner.remove'
+            ? stringField(body, 'targetCredentialId')
+            : action === 'revoke'
+              ? stringField(body, 'nodeId')
+              : registrationCredentialId || status.clusterId
         const handle = owner.beginAssertion({
           device,
           binding,
           context: {
-            title: `Owner verification for ${action}`,
+            title: `Owner verification for ${action} on ${status.nodeId ?? 'this PC'}`,
+            detail: `Target: ${actionTarget.slice(0, 120)}`,
             action,
-            targetNode: status.clusterId,
+            targetNode: actionTarget,
           },
         })
         return json(200, { ok: true, handle })
