@@ -169,6 +169,9 @@ Any failing step blocks merge or release; a main push with an untagged version a
   never restart/reload that host from a session.
 - **UI follows the house palette**: copy the nearest shipped control's tokens, sizes, and fonts; invent none.
 - **Do not combine** the setup bundle with an individual plugin bundle for the same plugin.
+- **Fresh `main` first.** Before any code work — research, worktree creation, edits, or commands —
+  fetch the latest `main` from `origin` and work from that fresh tip; create worktrees from it,
+  never from stale `main`.
 - **Concurrent sessions are normal.** Never stash, revert, or commit another session's changes;
   work on your own branch/worktree.
 - **Never bypass release validation.** No skip markers or manual publication: only rc releases skip

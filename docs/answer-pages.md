@@ -126,6 +126,12 @@ containing illustrative markup and CSS. It is the only exception to the hand-wri
 ban; the surrounding page layout and manually authored SVG coordinates remain forbidden, and the
 bundled renderer still produces one self-contained offline HTML file.
 
+Explore guidance requires prototyping through `huashu-design` for relevant visible surfaces: the
+lead first captures the current interface with `computer-use`, then produces several distinct
+prototype versions faithful to the captured layout and style as scratch files under
+`.tmp/answers/`. The report keeps the single bounded `html` fence below; the scratch variants do not
+relax this adapter limit.
+
 The prototype follows these constraints:
 
 - inspect the project's existing interface, component sources, styling tokens, and available visual
