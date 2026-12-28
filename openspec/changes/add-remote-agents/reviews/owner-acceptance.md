@@ -29,3 +29,9 @@ Status: **in progress — task 4.8 remains open.** This record contains only san
 - Desktop host acceptance (only installed Web was used here).
 
 Do not mark task 4.8 complete from this single-PC enrollment record. The next owner action is to continue with the remaining Part A failure states and, if a second PC with DSH is available, Part B of `owner-acceptance-procedure.md`.
+
+## UX acceptance gap found during two-PC preparation (owner feedback)
+
+The owner rejected console-driven setup as a user-facing workflow: a normal user must be able to create a cluster on one PC and attach a discovered LAN PC from DSH settings/UI only, with no PowerShell, scripts, manual IPs or hand-edited config.
+
+Current rc80 status: discovery lists LAN candidates in Settings, but forming/joining a cluster still requires a pre-seeded `clusterId`, shared PSK and peer endpoints (only exposed through the throwaway `Start-TwoPc.cmd` acceptance harness). The harness is test scaffolding, not an approved user flow, and does not close G5 or any UX requirement. A proper LAN flow needs a UI action to create a cluster, have a discovered PC request to join, exchange cluster parameters only through the human-confirmed pairing channel, and preserve explicit confirmation of the matching code on both PCs plus owner Windows Hello user verification. Automatic discovery must still never enroll or grant trust by itself. This is an open implementation gap for follow-up.
