@@ -62,7 +62,7 @@ describe('weekly-git-cleanup config', () => {
 
 describe('weekly-git-cleanup prompt asset', () => {
   it('ships the owner prompt without a Workflows path and keeps the worktree protection', () => {
-    expect(TEMPLATE_VERSION).toBe(2)
+    expect(TEMPLATE_VERSION).toBe(3)
     expect(asset.startsWith(TASK_MARKER)).toBe(true)
     expect(asset).toContain(REGISTRY_PLACEHOLDER)
     expect(asset).toContain('`.agents/worktrees/`')
@@ -79,6 +79,15 @@ describe('weekly-git-cleanup prompt asset', () => {
     expect(asset).toContain('`kind` = `dir`')
     expect(asset).toContain('первый — основной каталог')
     expect(asset).not.toContain('`tables.workspaces` с полем `path`')
+  })
+
+  it('does not treat an empty branch reflog as unknown age', () => {
+    expect(asset).toContain(
+      'Для ветки без worktree подтверждённая последняя активность — дата tip-коммита',
+    )
+    expect(asset).toContain('Пустой или отсутствующий reflog ветки не делает возраст неизвестным')
+    expect(asset).toContain('`pack-refs`')
+    expect(asset).toContain('не используй время файлов `.git/logs` или `.git/refs`')
   })
 
   it('renders the effective Workspace registry path without leaving a placeholder', () => {

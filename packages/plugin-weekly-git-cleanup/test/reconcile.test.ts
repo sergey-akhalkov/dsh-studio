@@ -94,7 +94,7 @@ describe('weekly-git-cleanup reconciliation', () => {
     expect(readBinding(file)).toEqual({
       version: 1,
       taskId: 'task-1',
-      templateVersion: 2,
+      templateVersion: 3,
       lastAppliedPrompt: prompt(),
       promptOwned: true,
       state: 'bound',
@@ -288,7 +288,7 @@ describe('weekly-git-cleanup reconciliation', () => {
     expect(schedule.tasks[0]?.status).toBe('active')
     expect(readBinding(file)).toMatchObject({
       taskId: created.id,
-      templateVersion: 2,
+      templateVersion: 3,
       lastAppliedPrompt: prompt('plugin-v2'),
       state: 'bound',
     })
