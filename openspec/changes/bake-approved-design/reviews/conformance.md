@@ -1,9 +1,10 @@
 # Conformance Matrix
 
 - **Change**: `bake-approved-design`
-- **Implementation commit**: `03b27d957`
+- **Implementation commit**: `92e6530fe` (initial `092216eaa`; lane repair `30c4012a3`; generated
+  outputs `03b27d957`; integration repair `92e6530fe`)
 - **Spec-review PASS**: `cf097be8ddf14ebbe8975a4431f1d5410c652c1c` (`reviews/spec-review.md`)
-- **Lane 1 PASS**: `30c4012a3` (`reviews/lane-1.md`)
+- **Lane 1 PASS**: `30c4012a3` and repair re-review `92e6530fe` (`reviews/lane-1.md`)
 - **Result**: all delta requirements, scenarios, proposal changes, goals and design decisions are
   `met`; no gap found before the full gate.
 
@@ -59,6 +60,10 @@
   current guidance; 6 fail when relevant guidance is reverted; 10,211/10,240 bytes).
 - Narrow tests after fixes: `skill-provider.test.ts`, `explore-guidance.test.ts`,
   `rulebook.test.ts` — 3 files, 30 tests passed.
+- Integration repair verification: `rulebook.ts:82` now explicitly records the tracked approved
+  prototype reference before spec review; `rulebook.test.ts:58-63` asserts both recording and
+  verification; regenerated compiled and vendored rulebook files match; lane repair re-review PASS
+  is recorded in `reviews/lane-1.md`.
 - Generation check: `node scripts/generate.ts --check` — 811 generated files match (25 plugins).
 - Repository validation: `node scripts/validate-repo.ts` — 1823 files scanned, 25 plugin packages, no
   problems.

@@ -1,8 +1,8 @@
 # Full Gate
 
 - **Change**: `bake-approved-design`
-- **Tree**: `34be8762f` (implementation tree unchanged from `03b27d957`; only documentation,
-  task checkbox and review records changed since)
+- **Tree**: `92e6530fe` (includes the integration repair to rulebook source/tests and regenerated
+  outputs; the earlier gate ran on `34be8762f` with the same results)
 - **Result**: PASS with non-blocking pre-existing lint warnings.
 
 ## Commands and results
@@ -23,3 +23,5 @@
   resulting tree and conformance matrix; the final review record follows this gate.
 - This change modifies guidance, rulebook and tests only; no visible runtime behavior changes, so
   the GIF task records not-applicable status.
+- Re-run after the integration-review repair (`92e6530fe`): all commands and counts above passed
+  again; `git diff --exit-code -- packages/plugin-openspec/lib packages/setup` stayed clean.

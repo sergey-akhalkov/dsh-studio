@@ -27,3 +27,18 @@ packages/plugin-openspec/test/explore-guidance.test.ts packages/plugin-openspec/
 with 3 files and 30 tests passing; the reviewer inspected but did not rerun the tests.
 
 No unrelated edits were found. Task 1.2 is checked on this PASS; lane 2 proceeds after it.
+
+## Integration repair re-review
+
+- **Reviewer**: fresh read-only `subagent_codex` session `lane-recheck-approved-design`
+- **Reviewed commit**: `92e6530fe3f613ba4b92b390ee8e241683a2b64e`
+- **Compared with**: `30c4012a3c8a5df6f428565a322273df37dcd0af`
+- **Verdict**: PASS
+
+The integration review found that the Propose rulebook description did not explicitly require
+recording the tracked approved prototype reference before spec review. Commit `92e6530fe` adds that
+clause to `rulebook.ts:82`, asserts it in `rulebook.test.ts:58-63` while keeping the verification
+assertion, and matches the regenerated compiled and setup-vendored outputs. The reviewer confirmed
+no unrelated implementation changes, verified the corrected lane SHA and conformance ranges, and
+confirmed the guidance remains 10,211/10,240 UTF-8 bytes with LF endings. The author-reported narrow
+suite is 3 files / 30 tests passing; the reviewer inspected but did not rerun tests.
