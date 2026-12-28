@@ -28,4 +28,10 @@ describe('working-principles fallback prompt', () => {
     expect(contract).toContain('fetch the latest main from origin')
     expect(contract).toContain('never from a stale main')
   })
+
+  it('sends finished user-facing artifacts to Telegram when the tool is available', () => {
+    expect(contract).toContain('`telegram_send_file`')
+    expect(contract).toContain('HTML reports, GIFs, screenshots')
+    expect(contract).toContain("user's Telegram topic before ending the turn")
+  })
 })
