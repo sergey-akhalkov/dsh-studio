@@ -1114,8 +1114,8 @@ The plugin materializes the six official upstream workflow skills (`openspec-exp
 entries. The materialization runs only in that private directory with an isolated home environment
 and refreshes whenever the runtime selection changes; it never installs or rewrites project or
 user-level skill files. The plugin appends its delivery guidance to `openspec-propose`,
-`openspec-update-change`, and `openspec-apply-change`, keeps Explore collaboration guidance in the
-managed project context, and registers a short always-on `dsh-studio:change-delegation` section
+`openspec-update-change`, and `openspec-apply-change`, appends Explore collaboration guidance to
+`openspec-explore`, and registers a short always-on `dsh-studio:change-delegation` section
 (order 130). The `/openspec-apply` command and picker remain removed. Normal user and project skill
 precedence applies; local copies win, and the panel reports missing skills and local overrides
 without overwriting them. See [openspec.md](openspec.md) for the runtime contract, skill delivery,
@@ -1220,7 +1220,7 @@ for items the CLI reports. Commit facts come from a bounded read-only `git log` 
 workspace is not a git repository or git is unavailable, rows and details render without commit
 facts and no error is shown. The DSH component library is consumed as a host-provided external
 module, and a host without the right-sidebar services registers no panel while runtime management,
-Explore context sync, and separately installed official workflow skills remain unaffected.
+delivered Explore guidance, and separately installed official workflow skills remain unaffected.
 
 A named change detail validates the name against current CLI membership of the requested family
 before containment checks and file reads: the active family comes from `list --json`, the archived
@@ -1367,54 +1367,37 @@ slot under both `@dsh-studio/setup#dsh-studio-openspec` and
 `@dsh-studio/plugin-openspec#dsh-studio-openspec`. It reads
 `GET /api/plugins/dsh-studio-openspec/rules`; the route needs no live session or usable runtime, so
 the page still describes the managed rules while installation is pending or the runtime is
-unavailable. The row summary and page show the exact managed Explore context block (both markers,
-`policy-revision: 1`, and the guidance), the policy synchronization facts (optional Host
-`agent/pre-step` hook before `next()`, five-second bound, five-minute success recheck, and
-thirty-second failure backoff), and the current runtime summary (phase, selected
+unavailable. The row summary and page show the complete plugin-owned Explore guidance appended to
+the delivered `openspec-explore` skill and the current runtime summary (phase, selected
 executable/version/source, private cache path, `autoInstall`, `updateIntervalHours`, PATH exposure,
 and `lastError`).
 
-It also lists all four workflow rules: Explore uses the managed project context and the delivered
-`openspec-explore` skill with `/openspec-explore `; Propose uses the
-delivered `openspec-propose` skill with the plugin-owned delivery guidance and `/openspec-propose `;
-Apply uses the delivered `openspec-apply-change` skill with the delivery guidance and
-`/openspec-apply-change <name>` only for an incomplete change; Archive uses the delivered
-`openspec-archive-change` skill unchanged, has no draft, and keeps the panel `Archive` action's
-completion and user-click safeguards. Propose and Apply include the PR branch-freshness rule that
-syncs the working branch with the current target branch and verifies the PR has no merge conflicts;
-the project-wide Explore block is inactive outside Explore.
+It also lists all four workflow rules: Explore uses the delivered `openspec-explore` skill with the
+Explore guidance and `/openspec-explore `; Propose uses the delivered `openspec-propose` skill with
+the plugin-owned delivery guidance and `/openspec-propose `; Apply uses the delivered
+`openspec-apply-change` skill with the delivery guidance and `/openspec-apply-change <name>` only
+for an incomplete change; Archive uses the delivered `openspec-archive-change` skill unchanged, has
+no draft, and keeps the panel `Archive` action's completion and user-click safeguards. Propose and
+Apply include the PR branch-freshness rule that syncs the working branch with the current target
+branch and verifies the PR has no merge conflicts.
 
 The view is read-only: it cannot edit anything, write configuration, install or refresh the runtime,
-install skills, or trigger context synchronization. Retry after a read error only fetches the
-rulebook again. Runtime settings remain profile configuration and are not editable on this page.
+or install skills. Retry after a read error only fetches the rulebook again. Runtime settings remain
+profile configuration and are not editable on this page.
 
-## OpenSpec Explore context
+## OpenSpec Explore guidance
 
-For a workspace that already has its own `openspec/` root and an existing `openspec/config.yaml`
-(or `config.yml` only when `config.yaml` is absent), `@dsh-studio/plugin-openspec` maintains one
-marked, plugin-owned block in the `context` string. It never creates a missing workspace root or
-config; it runs `openspec init` only in its private skill-cache staging directory to materialize
-skills. The exact markers are
-`<!-- dsh-studio:openspec-explore:begin -->` and `<!-- dsh-studio:openspec-explore:end -->`; the
-block carries `policy-revision: 1` and Explore-conditional guidance that applies only to the
-official Explore workflow or an explicit Explore request.
+The plugin appends `assets/guidance/explore-context.md` to the loaded body of the delivered
+`openspec-explore` skill at load time, as it does for Propose and Apply. The guidance is
+Explore-conditional and applies only to the official Explore workflow or an explicit Explore
+request. It is not an always-on prompt section.
 
-The manager preserves existing user context, comments, field order, unrelated values, untouched
-bytes, BOM, and line endings. Source configs and resulting contexts are limited to 1 MiB and 50,000
-UTF-8 bytes. Invalid or unsupported YAML, unsafe link/file targets, duplicate or incomplete markers,
-and manually edited or unowned blocks are rejected without overwriting. Ownership metadata and
-content-addressed backups live outside the project under
-`<cacheRoot>/project-context/<workspace-key>/<config-key>/backups/<content-hash>.yaml`; backup or
-metadata failures prevent replacement. Writers serialize on a per-config lock revalidated around an
-atomic replace.
-
-An optional Host `agent/pre-step` hook awaits one coalesced attempt before `next()`, bounded to five
-seconds; failures never block an agent step and the work needs no CLI or network. Successes recheck
-after five minutes, skipped or failed attempts back off for thirty seconds. The panel reports
-`not-checked`, `updated`, `unchanged`, `skipped`, `error`, or `unavailable` for the confirmed
-workspace. Browsing, Retry, and draft insertion never write context. Disabling or removing the
-plugin leaves the managed block, backups, ownership metadata, and user skills in place with no
-automatic rollback or cleanup; restoring the context manually is a separate explicit action.
+The plugin never modifies the cached upstream `SKILL.md`, workspace `openspec/config.yaml`,
+`openspec/config.yml`, or any other project file, and it does not write project context on agent
+steps. Normal user and project skill precedence applies: a local `openspec-explore` skill overrides
+the delivered skill and does not receive the plugin-owned guidance; the plugin reports missing
+skills and local overrides without overwriting them. Disabling or removing the plugin leaves user
+skills in place with no automatic skill cleanup.
 
 For a substantive Explore investigation, the current DSH model and Codex each investigate and draft
 independently. Codex receives a fresh, read-only, text-only `subagent_codex` call with the same

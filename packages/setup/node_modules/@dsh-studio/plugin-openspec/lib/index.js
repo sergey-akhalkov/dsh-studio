@@ -5,7 +5,6 @@ import { assertReportedCapability, capabilitySpecVersion, limitConcurrency, list
 import { archiveWorkspaceChange, changePhase, enrichActiveChanges, enrichArchivedChanges, listWorkspaceCapabilities, listWorkspaceChanges, NO_LOCAL_ROOT_MESSAGE, readActiveWorkspaceRows, readWorkspaceChangeRows, scanArchiveProducers, } from './change-list.js';
 import { currentOpenSpecCli, invalidateOpenSpecCli, withOpenSpecCli } from './cli-context.js';
 import { loadExploreContextGuidance } from './explore-guidance.js';
-import { registerExploreContextSync } from './explore-sync.js';
 import { buildOpenSpecRulebook } from './rulebook.js';
 import { OpenSpecRuntimeError, OpenSpecRuntimeManager } from './runtime.js';
 import { registerOpenSpecSkills } from './skills.js';
@@ -47,7 +46,6 @@ export function apply(ctx, config = {}) {
     catch (error) {
         log(`OpenSpec Explore context guidance was not registered: ${error instanceof Error ? error.message : String(error)}`);
     }
-    const contextStatus = registerExploreContextSync(ctx, runtime, guidance);
     if (typeof ctx.provide === 'function') {
         try {
             ctx.provide('openspecRuntime', { status: () => runtime.status() });
@@ -57,7 +55,7 @@ export function apply(ctx, config = {}) {
         }
     }
     registerRulebookRoute(ctx, runtime, guidance);
-    registerChangeRoute(ctx, runtime, contextStatus);
+    registerChangeRoute(ctx, runtime);
     ctx.effect(() => {
         const stopSkills = runtime.onChange(() => {
             const selection = runtime.selectionNow();
@@ -148,7 +146,7 @@ function readErrorResponse(error, fallback) {
     }
     return errorResponse(error, fallback);
 }
-async function attachRuntimeMetadata(response, runtime, contextStatus, ctx) {
+async function attachRuntimeMetadata(response, runtime, ctx) {
     if (!(response.headers.get('content-type') ?? '').includes('application/json'))
         return response;
     try {
@@ -159,7 +157,6 @@ async function attachRuntimeMetadata(response, runtime, contextStatus, ctx) {
             return jsonResponse(response.status, {
                 ...record,
                 runtime: runtime.status(),
-                context: contextStatus.status(workspace),
                 ...(workspace === undefined
                     ? {}
                     : { workflows: await observeWorkflowAvailability(ctx, workspace) }),
@@ -171,7 +168,7 @@ async function attachRuntimeMetadata(response, runtime, contextStatus, ctx) {
     }
     return response;
 }
-async function withRuntime(runtime, contextStatus, ctx, run) {
+async function withRuntime(runtime, ctx, run) {
     let selection = runtime.selectionNow();
     if (selection === undefined) {
         try {
@@ -183,19 +180,17 @@ async function withRuntime(runtime, contextStatus, ctx, run) {
                 code: 'runtime',
                 phase: error instanceof OpenSpecRuntimeError ? error.phase : 'unavailable',
                 runtime: runtime.status(),
-                context: contextStatus.latest(),
             });
         }
     }
     try {
         const response = await withOpenSpecCli(selection, run);
-        return await attachRuntimeMetadata(response, runtime, contextStatus, ctx);
+        return await attachRuntimeMetadata(response, runtime, ctx);
     }
     catch (error) {
         return jsonResponse(500, {
             error: error instanceof Error ? error.message : String(error),
             runtime: runtime.status(),
-            context: contextStatus.latest(),
         });
     }
 }
@@ -399,7 +394,7 @@ function readResponse(workspace, version) {
  * registration is an effect, so disposal removes the routes with the context
  * that owns them.
  */
-function registerRoutes(ctx, runtime, contextStatus) {
+function registerRoutes(ctx, runtime) {
     const services = changeRouteServices(ctx);
     if (services === undefined)
         return;
@@ -964,7 +959,7 @@ function registerRoutes(ctx, runtime, contextStatus) {
     ];
     const routes = routeHandlers.map((route) => ({
         ...route,
-        fetch: (request) => withRuntime(runtime, contextStatus, ctx, () => route.fetch(request)),
+        fetch: (request) => withRuntime(runtime, ctx, () => route.fetch(request)),
     }));
     for (const route of routes) {
         const register = () => services.connection.fetch.register(route);
@@ -1016,14 +1011,14 @@ export function registerRulebookRoute(ctx, runtime, guidance) {
  * owns the registrations. A host without `inject` (or an older host without
  * `connection.fetch`) keeps the runtime manager and registers no routes.
  */
-export function registerChangeRoute(ctx, runtime, contextStatus) {
+export function registerChangeRoute(ctx, runtime) {
     if (changeRouteServices(ctx) !== undefined) {
-        registerRoutes(ctx, runtime, contextStatus);
+        registerRoutes(ctx, runtime);
         return;
     }
     if (typeof ctx.inject !== 'function')
         return;
     ctx.inject(['connection', 'agents', 'workingDirectory'], (serviceCtx) => {
-        registerRoutes(serviceCtx, runtime, contextStatus);
+        registerRoutes(serviceCtx, runtime);
     });
 }

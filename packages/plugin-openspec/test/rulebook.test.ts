@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from 'vitest'
-import { managedExploreBlock } from '../src/host/explore-context.ts'
 import { RULES_ROUTE, registerRulebookRoute } from '../src/host/index.ts'
 import { buildOpenSpecRulebook } from '../src/host/rulebook.ts'
 
@@ -18,11 +17,9 @@ const status = {
 }
 
 describe('OpenSpec rulebook', () => {
-  it('shows the exact managed Explore block and the delivery guidance on propose and apply', () => {
+  it('shows the delivered Explore guidance and the delivery guidance on propose and apply', () => {
     const guidance = '## DSH Explore collaboration\nUse two independent drafts.'
     const rulebook = buildOpenSpecRulebook(guidance, status)
-    expect(rulebook.policyRevision).toBe(1)
-    expect(rulebook.sync).toMatchObject({ timeoutSeconds: 5 })
     expect(rulebook.runtime).toMatchObject({
       phase: 'ready',
       autoInstall: true,
@@ -38,11 +35,8 @@ describe('OpenSpec rulebook', () => {
     const explore = rulebook.workflows.find((workflow) => workflow.id === 'explore')
     expect(explore?.custom).toBe(true)
     expect(explore?.draft).toBe('/openspec-explore ')
-    expect(explore?.instructions).toBe(managedExploreBlock(guidance))
-    expect(explore?.instructions).toContain('<!-- dsh-studio:openspec-explore:begin -->')
-    expect(explore?.instructions).toContain('policy-revision: 1')
-    expect(explore?.instructions).toContain(guidance)
-    expect(explore?.instructions).toContain('<!-- dsh-studio:openspec-explore:end -->')
+    expect(explore?.instructions).toBe(guidance)
+    expect(explore?.notes.join('\n')).toContain('never modified')
     expect(explore?.notes.join('\n')).toContain('independently investigate and draft')
     const propose = rulebook.workflows.find((workflow) => workflow.id === 'propose')
     expect(propose?.custom).toBe(true)
@@ -54,7 +48,6 @@ describe('OpenSpec rulebook', () => {
     expect(apply?.instructions).toContain('delivery guidance')
     for (const workflow of rulebook.workflows.filter((entry) => entry.id === 'archive')) {
       expect(workflow.custom).toBe(false)
-      expect(workflow.source).toBe('none')
       expect(workflow.instructions).toContain('No plugin-owned instructions')
       expect(workflow.notes.join(' ')).toContain(
         'review records and whole-spec PASS are not required',
@@ -95,10 +88,10 @@ describe('OpenSpec rulebook', () => {
     const response = await route.fetch(new Request(`http://localhost${RULES_ROUTE}`))
     expect(response.status).toBe(200)
     const body = (await response.json()) as {
-      policyRevision: number
       workflows: Array<{ id: string; instructions: string }>
     }
-    expect(body.policyRevision).toBe(1)
+    expect('policyRevision' in body).toBe(false)
+    expect('sync' in body).toBe(false)
     expect(body.workflows.find((workflow) => workflow.id === 'explore')?.instructions).toContain(
       'Managed guidance.',
     )

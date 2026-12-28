@@ -78,8 +78,10 @@ delta specs, and `tasks.md`, and is archived under `openspec/changes/archive/<da
 Flow: **propose** (proposal -> design -> delta specs -> tasks) -> **apply** (implement and tick
 tasks) -> **sync** deltas into main specs -> **archive**. `@dsh-studio/plugin-openspec` manages the
 official standalone OpenSpec CLI privately in a user cache, materializes the six official workflow
-skills from the selected CLI into its private cache with plugin-owned delivery guidance, and keeps
-Explore context guidance in existing project config. The delivered skills keep normal user/project
+skills from the selected CLI into its private cache, appends plugin-owned delivery guidance to
+`openspec-propose`/`openspec-update-change`/`openspec-apply-change`, and appends the Explore
+collaboration guidance to `openspec-explore` in the delivered body without editing cached upstream
+skill files or workspace files. The delivered skills keep normal user/project
 precedence. A behavior change that touches a documented requirement updates its delta spec and design
 rationale in the same change.
 

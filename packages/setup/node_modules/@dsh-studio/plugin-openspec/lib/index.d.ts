@@ -1,5 +1,4 @@
 import type { Context } from '@deepseek-ai/cordis';
-import { type ContextSyncMonitor } from './explore-sync.js';
 import { OpenSpecRuntimeManager } from './runtime.js';
 /**
  * OpenSpec plugin: manages a verified standalone OpenSpec CLI in a private
@@ -66,5 +65,5 @@ export declare function registerRulebookRoute(ctx: Context, runtime: OpenSpecRun
  * owns the registrations. A host without `inject` (or an older host without
  * `connection.fetch`) keeps the runtime manager and registers no routes.
  */
-export declare function registerChangeRoute(ctx: Context, runtime: OpenSpecRuntimeManager, contextStatus: ContextSyncMonitor): void;
+export declare function registerChangeRoute(ctx: Context, runtime: OpenSpecRuntimeManager): void;
 export {};

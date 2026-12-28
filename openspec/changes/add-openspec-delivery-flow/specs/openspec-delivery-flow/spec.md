@@ -21,7 +21,8 @@ Workflows services.
 #### Scenario: Explore stays separate
 
 - **WHEN** the model loads `openspec-explore`
-- **THEN** it receives no delivery guidance; Explore policy remains in the managed project context
+- **THEN** it receives the plugin-owned Explore collaboration guidance appended to the loaded body,
+  not the Propose/Update/Apply delivery guidance
 
 #### Scenario: Repository config carries facts only
 

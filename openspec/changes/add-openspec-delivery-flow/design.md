@@ -191,7 +191,8 @@ process handling. Validate the six official `SKILL.md` files, publish them atomi
 A failed refresh keeps the previous usable catalog; the plugin never writes workspace or user skill
 files. Append the plugin-owned `delivery-guidance.md` to propose, update-change and apply-change,
 keep the short `change-delegation.md` always-on pointer with `alwaysOn: false` opt-out, and keep
-Explore collaboration in the managed project context rather than appending a second Explore addendum.
+Explore collaboration appended to the delivered `openspec-explore` body the same way, never written
+into workspace configuration.
 
 The guidance and every future change's final `tasks.md` serial group include branch freshness and
 mergeability: fetch the current target branch, merge or rebase it into the working branch, resolve

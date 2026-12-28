@@ -20,7 +20,7 @@ import {
 } from '../src/host/change-list.ts'
 import { invalidateOpenSpecCli, withOpenSpecCli } from '../src/host/cli-context.ts'
 import { CHANGES_ROUTE, registerChangeRoute, SPECS_ROUTE } from '../src/host/index.ts'
-import { testContextStatus, testRuntime } from './helpers/runtime.ts'
+import { testRuntime } from './helpers/runtime.ts'
 
 const SELECTION = {
   executable: process.execPath,
@@ -867,7 +867,7 @@ function routeHarness(workspaces: ReadonlyMap<string, string>): RouteHarness {
       return services[name]
     },
   }
-  registerChangeRoute(ctx as never, testRuntime(), testContextStatus)
+  registerChangeRoute(ctx as never, testRuntime())
   const routeOf = (path: string): FetchRoute => {
     const registered = routes.get(path)
     if (registered === undefined) throw new Error(`route ${path} not registered`)
@@ -950,7 +950,6 @@ describe('change list route', () => {
         phase: 'ready',
         selection: { executable: process.execPath, version: '2.4.2', generation: 1 },
       },
-      context: { state: 'not-checked' },
       workflows: {
         complete: false,
         workflows: {
@@ -1597,7 +1596,7 @@ describe('change list route', () => {
         return undefined
       },
     }
-    expect(() => registerChangeRoute(ctx as never, testRuntime(), testContextStatus)).not.toThrow()
+    expect(() => registerChangeRoute(ctx as never, testRuntime())).not.toThrow()
   })
 })
 

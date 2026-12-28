@@ -45,7 +45,6 @@ import {
   type ChangeParts,
   type ChangeRow,
   type CommitFact,
-  type ContextSyncInfo,
   type CountsResponse,
   canOpenOpenSpec,
   capabilityAddress,
@@ -206,7 +205,6 @@ const EN: Record<string, string> = {
   'state.refreshing': 'Updating…',
   'state.retry': 'Retry',
   'status.runtime': 'Runtime',
-  'status.context': 'Explore context',
   'status.starting': 'Starting',
   'status.installing': 'Installing',
   'status.updating': 'Updating',
@@ -214,11 +212,6 @@ const EN: Record<string, string> = {
   'status.unavailable': 'Unavailable',
   'status.unsupported': 'Unsupported platform',
   'status.configurationError': 'Configuration error',
-  'status.notChecked': 'Not checked',
-  'status.unchanged': 'Current',
-  'status.updated': 'Updated',
-  'status.skipped': 'Skipped',
-  'status.error': 'Needs attention',
   'status.managed': 'managed',
   'status.external': 'external',
   'status.exposure.active': 'new DSH commands inherit it',
@@ -231,7 +224,6 @@ const EN: Record<string, string> = {
   'rulebook.summary': 'Managed rules for Explore, Propose, Apply, and Archive · read-only',
   'rulebook.title': 'OpenSpec rules',
   'rulebook.readOnly': 'Read-only preview of the exact rules the plugin applies.',
-  'rulebook.policy': 'Policy revision',
   'rulebook.runtime': 'Runtime configuration',
   'rulebook.runtimeUnavailable': 'Runtime status is unavailable.',
   'rulebook.status': 'Status',
@@ -242,15 +234,9 @@ const EN: Record<string, string> = {
   'rulebook.exposure': 'DSH command exposure',
   'rulebook.on': 'On',
   'rulebook.off': 'Off',
-  'rulebook.sync': 'Context synchronization',
-  'rulebook.syncTrigger': 'Trigger',
-  'rulebook.timeout': 'Timeout',
-  'rulebook.successRecheck': 'Success recheck',
-  'rulebook.failureBackoff': 'Failure backoff',
   'rulebook.skill': 'Skill',
   'rulebook.draft': 'Panel draft',
   'rulebook.noDraft': 'Panel Archive action',
-  'rulebook.target': 'Applied to',
   'rulebook.custom': 'Plugin-managed rules',
   'rulebook.officialOnly': 'Official skill only',
   'rulebook.instructions': 'Custom instructions',
@@ -515,9 +501,8 @@ interface RulebookState {
 
 function decodeRulebook(value: unknown): OpenSpecRulebookInfo | undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
-  const record = value as { readonly policyRevision?: unknown; readonly workflows?: unknown }
-  if (typeof record.policyRevision !== 'number' || !Array.isArray(record.workflows))
-    return undefined
+  const record = value as { readonly workflows?: unknown }
+  if (!Array.isArray(record.workflows)) return undefined
   return value as OpenSpecRulebookInfo
 }
 
@@ -626,14 +611,6 @@ function RulebookWorkflowCard(props: {
         </dd>
         <dt>{t('rulebook.draft')}</dt>
         <dd>{workflow.draft === null ? t('rulebook.noDraft') : <code>{workflow.draft}</code>}</dd>
-        {workflow.target === undefined ? null : (
-          <>
-            <dt>{t('rulebook.target')}</dt>
-            <dd>
-              <code>{workflow.target}</code>
-            </dd>
-          </>
-        )}
       </dl>
       <h5>{workflow.custom ? t('rulebook.instructions') : t('rulebook.noCustom')}</h5>
       {workflow.custom ? (
@@ -662,7 +639,6 @@ export function RulebookView(props: {
   readonly onRetry?: () => void
 }): ReactNode {
   const { rulebook, t } = props
-  const sync = rulebook.sync
   return (
     <div className="dsh-openspec-rulebook">
       <style>{PANEL_CSS}</style>
@@ -671,23 +647,7 @@ export function RulebookView(props: {
           <h3>{t('rulebook.title')}</h3>
           <p>{t('rulebook.readOnly')}</p>
         </div>
-        <span className="dsh-openspec-rule-badge">
-          {t('rulebook.policy')} {String(rulebook.policyRevision)}
-        </span>
       </header>
-      <section className="dsh-openspec-rule-card">
-        <h4>{t('rulebook.sync')}</h4>
-        <dl className="dsh-openspec-rule-facts">
-          <dt>{t('rulebook.syncTrigger')}</dt>
-          <dd>{sync.trigger}</dd>
-          <dt>{t('rulebook.timeout')}</dt>
-          <dd>{`${String(sync.timeoutSeconds)} s`}</dd>
-          <dt>{t('rulebook.successRecheck')}</dt>
-          <dd>{sync.successRecheck}</dd>
-          <dt>{t('rulebook.failureBackoff')}</dt>
-          <dd>{sync.failureBackoff}</dd>
-        </dl>
-      </section>
       <section className="dsh-openspec-rule-card">
         <h4>{t('rulebook.runtime')}</h4>
         {rulebook.runtime === null ? (
@@ -3028,7 +2988,6 @@ function errorState(props: {
 
 interface PanelDiagnostics {
   readonly runtime?: RuntimeStatusInfo
-  readonly context?: ContextSyncInfo
   readonly workflows?: WorkflowAvailabilityInfo
 }
 
@@ -3051,23 +3010,6 @@ function runtimePhaseLabel(phase: RuntimeStatusInfo['phase'], t: Translate): str
   }
 }
 
-function contextStateLabel(state: ContextSyncInfo['state'], t: Translate): string {
-  switch (state) {
-    case 'not-checked':
-      return t('status.notChecked')
-    case 'unchanged':
-      return t('status.unchanged')
-    case 'updated':
-      return t('status.updated')
-    case 'skipped':
-      return t('status.skipped')
-    case 'unavailable':
-      return t('status.unavailable')
-    case 'error':
-      return t('status.error')
-  }
-}
-
 function workflowLabel(name: 'explore' | 'propose' | 'applyChange', t: Translate): string {
   return name === 'explore'
     ? t('workflow.explore')
@@ -3078,7 +3020,7 @@ function workflowLabel(name: 'explore' | 'propose' | 'applyChange', t: Translate
 
 function diagnosticsWarnings(diagnostics: PanelDiagnostics, t: Translate): string[] {
   const warnings: string[] = []
-  const { runtime, context, workflows } = diagnostics
+  const { runtime, workflows } = diagnostics
   if (runtime !== undefined) {
     if (
       runtime.phase === 'installing' ||
@@ -3127,7 +3069,7 @@ function diagnosticsWarnings(diagnostics: PanelDiagnostics, t: Translate): strin
         )
       } else if (observation.state === 'overridden') {
         warnings.push(
-          `${label} uses a local skill from ${observation.provider ?? 'an unknown provider'} instead of the official ${observation.skill}; it may not read the managed project context.`,
+          `${label} uses a local skill from ${observation.provider ?? 'an unknown provider'} instead of the official ${observation.skill}; it may not include the plugin's guidance.`,
         )
       } else if (observation.state === 'unknown' && !unknownReported) {
         unknownReported = true
@@ -3137,20 +3079,12 @@ function diagnosticsWarnings(diagnostics: PanelDiagnostics, t: Translate): strin
       }
     }
   }
-  if (
-    context !== undefined &&
-    (context.state === 'error' || context.state === 'unavailable' || context.state === 'skipped')
-  ) {
-    warnings.push(
-      `Explore context is ${contextStateLabel(context.state, t).toLowerCase()}${context.message === undefined ? '' : `: ${context.message}`}. Browsing and Retry never write project files; fix the reported prerequisite and Retry.`,
-    )
-  }
   return warnings
 }
 
 function diagnosticsLines(diagnostics: PanelDiagnostics, t: Translate): string[] {
   const lines: string[] = []
-  const { runtime, context } = diagnostics
+  const { runtime } = diagnostics
   if (runtime !== undefined) {
     const selection = runtime.selection
     const parts = [`${t('status.runtime')}: ${runtimePhaseLabel(runtime.phase, t)}`]
@@ -3162,10 +3096,6 @@ function diagnosticsLines(diagnostics: PanelDiagnostics, t: Translate): string[]
       parts.push(selection.executable)
     }
     lines.push(parts.join(' · '))
-  }
-  if (context !== undefined) {
-    const detail = context.message === undefined ? '' : ` · ${context.message}`
-    lines.push(`${t('status.context')}: ${contextStateLabel(context.state, t)}${detail}`)
   }
   return lines
 }
@@ -3263,7 +3193,6 @@ export function RootView(props: RootViewProps): ReactNode {
       ? undefined
       : {
           ...(list.runtime === undefined ? {} : { runtime: list.runtime }),
-          ...(list.context === undefined ? {} : { context: list.context }),
           ...(list.workflows === undefined ? {} : { workflows: list.workflows }),
         })
   const inventory = props.capabilities.phase === 'ready' ? props.capabilities.value : undefined

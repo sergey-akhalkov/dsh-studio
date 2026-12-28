@@ -93,7 +93,7 @@ mergeability rule below.
 
 The plugin SHALL expose a read-only rulebook on its DSH Plugins row configuration page for setup and
 direct-bundle installations. It SHALL show the plugin-owned rules for Explore, Propose, Apply, and
-Archive, the exact managed Explore block, synchronization policy, and current runtime values. Reads
+Archive, the exact Explore guidance appended to the delivered skill, and current runtime values. Reads
 and retries MUST require no live session, cause no side effects, and report missing or unavailable
 data.
 
@@ -104,12 +104,13 @@ data.
   `@dsh-studio/plugin-openspec#dsh-studio-openspec`
 - **AND** it reads `/api/plugins/dsh-studio-openspec/rules` without requiring a live session
 
-#### Scenario: Explore exact block and scope
+#### Scenario: Explore delivered guidance and scope
 
 - **WHEN** the rulebook displays Explore
-- **THEN** it identifies `openspec-explore`, `custom=true`, source `managed project context`, and the
-  exact managed block including its markers and `policy-revision: 1`
-- **AND** it identifies the literal `/openspec-explore ` draft and the existing-project scope
+- **THEN** it identifies `openspec-explore`, `custom=true`, and the complete Explore collaboration
+  guidance appended at load time
+- **AND** it identifies the literal `/openspec-explore ` draft and that cached and workspace files
+  are never modified
 
 #### Scenario: Propose shows delivery guidance
 
@@ -130,12 +131,6 @@ data.
 - **THEN** it identifies `openspec-archive-change`, `custom=false`, source `none`, no draft, and the
   retained completion and user-click safeguards
 
-#### Scenario: Synchronization policy is visible
-
-- **WHEN** the rulebook data is available
-- **THEN** it shows policy revision 1 and the optional Host `agent/pre-step` synchronization hook before `next()`
-- **AND** it shows the five-second timeout, five-minute success recheck, and 30-second failure backoff
-
 #### Scenario: Runtime summary is observational
 
 - **WHEN** the rulebook displays current runtime state
@@ -145,11 +140,11 @@ data.
 #### Scenario: Reading and retrying have no triggers
 
 - **WHEN** the user opens or retries the settings page, or the rules route is read directly
-- **THEN** the operation requires no live session and does not read or write project configuration, edit rules, install or update skills or runtime, or trigger context synchronization
+- **THEN** the operation requires no live session and does not read or write project configuration, edit rules, install or update skills or runtime
 - **AND** it neither inserts nor submits composer drafts, executes Archive, nor adds model prompt text
 
 #### Scenario: Rulebook data is missing or unavailable
 
 - **WHEN** the rules route or required rulebook data is missing or unavailable
 - **THEN** the page shows an explicit error with Retry rather than an empty rulebook or a claim that no custom instructions exist
-- **AND** Retry repeats only the read-only request without runtime acquisition, refresh, setup, or synchronization
+- **AND** Retry repeats only the read-only request without runtime acquisition, refresh, or setup

@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest'
-import { managedExploreBlock } from '../src/host/explore-context.ts'
 import { loadExploreContextGuidance } from '../src/host/explore-guidance.ts'
 
 describe('managed Explore guidance asset', () => {
@@ -71,15 +70,6 @@ describe('managed Explore guidance asset', () => {
     expect(guidance).toContain(
       'saying only that a value is unchanged or not discussed is not enough',
     )
-  })
-
-  it('wraps the same asset as the managed project block', () => {
-    const block = managedExploreBlock(guidance)
-    expect(
-      block.startsWith('<!-- dsh-studio:openspec-explore:begin -->\npolicy-revision: 1\n\n'),
-    ).toBe(true)
-    expect(block).toContain(guidance)
-    expect(block.endsWith('<!-- dsh-studio:openspec-explore:end -->')).toBe(true)
   })
 
   it('contains the optional report, prototype, confinement, verification, and reuse rules', () => {

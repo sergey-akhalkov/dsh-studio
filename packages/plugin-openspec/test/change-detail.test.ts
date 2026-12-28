@@ -40,7 +40,7 @@ import {
   workspaceIdentity,
 } from '../src/host/index.ts'
 import { WORKSPACE_READ_ENTRIES_MAX, WorkspaceReads } from '../src/host/workspace-reads.ts'
-import { testContextStatus, testRuntime, withoutRuntimeMetadata } from './helpers/runtime.ts'
+import { testRuntime, withoutRuntimeMetadata } from './helpers/runtime.ts'
 
 const SELECTION = {
   executable: process.execPath,
@@ -1731,7 +1731,7 @@ function routeHarness(workspaces: ReadonlyMap<string, string>): RouteHarness {
       return callback()
     },
   }
-  registerChangeRoute(ctx as never, testRuntime(), testContextStatus)
+  registerChangeRoute(ctx as never, testRuntime())
   return {
     routes,
     removedServiceReads,
@@ -4074,7 +4074,7 @@ describe('openspec read routes', () => {
       },
     }
 
-    registerChangeRoute(ctx as never, testRuntime(), testContextStatus)
+    registerChangeRoute(ctx as never, testRuntime())
     expect(registered).toEqual([])
     expect(deps).toEqual(['connection', 'agents', 'workingDirectory'])
     expect(runInjected).toBeDefined()
@@ -4122,7 +4122,7 @@ describe('openspec read routes', () => {
         injectCalled = true
       },
     }
-    registerChangeRoute(ctx as never, testRuntime(), testContextStatus)
+    registerChangeRoute(ctx as never, testRuntime())
     expect(registered).toEqual([CHANGES_ROUTE, CHANGE_DETAIL_ROUTE, SPECS_ROUTE, ARCHIVE_ROUTE])
     expect(injectCalled).toBe(false)
   })
@@ -4141,12 +4141,10 @@ describe('openspec read routes', () => {
         }
       },
     }
-    expect(() =>
-      registerChangeRoute(partial as never, testRuntime(), testContextStatus),
-    ).not.toThrow()
+    expect(() => registerChangeRoute(partial as never, testRuntime())).not.toThrow()
     expect(registered).toEqual([])
     expect(() =>
-      registerChangeRoute({ get: () => undefined } as never, testRuntime(), testContextStatus),
+      registerChangeRoute({ get: () => undefined } as never, testRuntime()),
     ).not.toThrow()
   })
 })

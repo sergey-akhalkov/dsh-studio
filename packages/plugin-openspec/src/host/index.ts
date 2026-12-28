@@ -42,7 +42,6 @@ import {
 } from './change-list.js'
 import { currentOpenSpecCli, invalidateOpenSpecCli, withOpenSpecCli } from './cli-context.js'
 import { loadExploreContextGuidance } from './explore-guidance.js'
-import { type ContextSyncMonitor, registerExploreContextSync } from './explore-sync.js'
 import { buildOpenSpecRulebook } from './rulebook.js'
 import { OpenSpecRuntimeError, OpenSpecRuntimeManager } from './runtime.js'
 import { registerOpenSpecSkills } from './skills.js'
@@ -99,7 +98,6 @@ export function apply(ctx: Context, config: BundleConfig = {}): void {
       }`,
     )
   }
-  const contextStatus = registerExploreContextSync(ctx, runtime, guidance)
   if (typeof ctx.provide === 'function') {
     try {
       ctx.provide('openspecRuntime' as never, { status: () => runtime.status() } as never)
@@ -108,7 +106,7 @@ export function apply(ctx: Context, config: BundleConfig = {}): void {
     }
   }
   registerRulebookRoute(ctx, runtime, guidance)
-  registerChangeRoute(ctx, runtime, contextStatus)
+  registerChangeRoute(ctx, runtime)
   ctx.effect(() => {
     const stopSkills = runtime.onChange(() => {
       const selection = runtime.selectionNow()
@@ -253,7 +251,6 @@ function readErrorResponse(error: unknown, fallback: string): Response {
 async function attachRuntimeMetadata(
   response: Response,
   runtime: OpenSpecRuntimeManager,
-  contextStatus: ContextSyncMonitor,
   ctx: Context,
 ): Promise<Response> {
   if (!(response.headers.get('content-type') ?? '').includes('application/json')) return response
@@ -265,7 +262,6 @@ async function attachRuntimeMetadata(
       return jsonResponse(response.status, {
         ...record,
         runtime: runtime.status(),
-        context: contextStatus.status(workspace),
         ...(workspace === undefined
           ? {}
           : { workflows: await observeWorkflowAvailability(ctx, workspace) }),
@@ -279,7 +275,6 @@ async function attachRuntimeMetadata(
 
 async function withRuntime(
   runtime: OpenSpecRuntimeManager,
-  contextStatus: ContextSyncMonitor,
   ctx: Context,
   run: () => Promise<Response>,
 ): Promise<Response> {
@@ -293,18 +288,16 @@ async function withRuntime(
         code: 'runtime',
         phase: error instanceof OpenSpecRuntimeError ? error.phase : 'unavailable',
         runtime: runtime.status(),
-        context: contextStatus.latest(),
       })
     }
   }
   try {
     const response = await withOpenSpecCli(selection, run)
-    return await attachRuntimeMetadata(response, runtime, contextStatus, ctx)
+    return await attachRuntimeMetadata(response, runtime, ctx)
   } catch (error: unknown) {
     return jsonResponse(500, {
       error: error instanceof Error ? error.message : String(error),
       runtime: runtime.status(),
-      context: contextStatus.latest(),
     })
   }
 }
@@ -567,11 +560,7 @@ function readResponse(workspace: string, version: number): Record<string, number
  * registration is an effect, so disposal removes the routes with the context
  * that owns them.
  */
-function registerRoutes(
-  ctx: Context,
-  runtime: OpenSpecRuntimeManager,
-  contextStatus: ContextSyncMonitor,
-): void {
+function registerRoutes(ctx: Context, runtime: OpenSpecRuntimeManager): void {
   const services = changeRouteServices(ctx)
   if (services === undefined) return
   const reads = new WorkspaceReads()
@@ -1235,8 +1224,7 @@ function registerRoutes(
   ]
   const routes: readonly FetchRoute[] = routeHandlers.map((route) => ({
     ...route,
-    fetch: (request: Request) =>
-      withRuntime(runtime, contextStatus, ctx, () => route.fetch(request)),
+    fetch: (request: Request) => withRuntime(runtime, ctx, () => route.fetch(request)),
   }))
   for (const route of routes) {
     const register = (): (() => void) => services.connection.fetch.register(route)
@@ -1292,17 +1280,13 @@ export function registerRulebookRoute(
  * owns the registrations. A host without `inject` (or an older host without
  * `connection.fetch`) keeps the runtime manager and registers no routes.
  */
-export function registerChangeRoute(
-  ctx: Context,
-  runtime: OpenSpecRuntimeManager,
-  contextStatus: ContextSyncMonitor,
-): void {
+export function registerChangeRoute(ctx: Context, runtime: OpenSpecRuntimeManager): void {
   if (changeRouteServices(ctx) !== undefined) {
-    registerRoutes(ctx, runtime, contextStatus)
+    registerRoutes(ctx, runtime)
     return
   }
   if (typeof ctx.inject !== 'function') return
   ctx.inject(['connection', 'agents', 'workingDirectory'], (serviceCtx) => {
-    registerRoutes(serviceCtx, runtime, contextStatus)
+    registerRoutes(serviceCtx, runtime)
   })
 }

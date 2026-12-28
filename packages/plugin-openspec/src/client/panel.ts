@@ -127,8 +127,6 @@ export interface ChangeListResponse {
   readonly version?: number
   /** Observational private-runtime state; absent on older hosts. */
   readonly runtime?: RuntimeStatusInfo
-  /** Observational Explore-context state for the confirmed workspace. */
-  readonly context?: ContextSyncInfo
   /** Effective official workflow-skill availability. */
   readonly workflows?: WorkflowAvailabilityInfo
 }
@@ -157,23 +155,6 @@ export interface RuntimeStatusInfo {
   readonly lastError?: string
   readonly exposure: 'active' | 'inactive' | 'external' | 'error'
   readonly exposureError?: string
-}
-
-export type ContextSyncStateInfo =
-  | 'not-checked'
-  | 'updated'
-  | 'unchanged'
-  | 'skipped'
-  | 'error'
-  | 'unavailable'
-
-export interface ContextSyncInfo {
-  readonly state: ContextSyncStateInfo
-  readonly message?: string
-  readonly configPath?: string
-  readonly backupPath?: string
-  readonly policyRevision?: number
-  readonly updatedAt?: string
 }
 
 export interface WorkflowObservationInfo {
@@ -208,20 +189,11 @@ export interface RulebookWorkflowInfo {
   readonly skill: string
   readonly draft: string | null
   readonly custom: boolean
-  readonly source: 'managed-project-context' | 'none'
-  readonly target?: string
   readonly instructions: string
   readonly notes: readonly string[]
 }
 
 export interface OpenSpecRulebookInfo {
-  readonly policyRevision: number
-  readonly sync: {
-    readonly trigger: string
-    readonly timeoutSeconds: number
-    readonly successRecheck: string
-    readonly failureBackoff: string
-  }
   readonly runtime: RulebookRuntimeInfo | null
   readonly workflows: readonly RulebookWorkflowInfo[]
 }
