@@ -48,6 +48,7 @@
     "yaml": "2.9.1"
   },
   "bundleDependencies": [
+    "@dsh-studio/mesh-core",
     "@dsh-studio/plugin-admin-indicator",
     "@dsh-studio/plugin-answer-page",
     "@dsh-studio/plugin-computer-use-recorder",

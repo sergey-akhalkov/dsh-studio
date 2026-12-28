@@ -455,7 +455,7 @@ describe('setup manifest', () => {
 })
 
 describe('shared libraries', () => {
-  it('lists a library as an exact dependency without bundling or runtime hoisting', () => {
+  it('lists a library as an exact bundled dependency without runtime hoisting', () => {
     const mesh = library('@dsh-studio/mesh-core', '0.2.0')
     const owner = plugin('@dsh-studio/plugin-a', '0.1.0', {
       '@dsh-studio/mesh-core': '0.2.0',
@@ -467,11 +467,11 @@ describe('shared libraries', () => {
       '@dsh-studio/plugin-a': '0.1.0',
       '@openai/codex': '0.164.0',
     })
-    expect(manifest.bundleDependencies).toEqual(['@dsh-studio/plugin-a'])
+    expect(manifest.bundleDependencies).toEqual(['@dsh-studio/mesh-core', '@dsh-studio/plugin-a'])
     expect(validateSetupManifest(manifest, [owner], [mesh])).toEqual([])
   })
 
-  it('reports missing, version-mismatched and bundled library declarations', () => {
+  it('reports missing, version-mismatched and unbundled library declarations', () => {
     const mesh = library('@dsh-studio/mesh-core', '0.2.0')
     const owner = plugin('@dsh-studio/plugin-a', '0.1.0', {
       '@dsh-studio/mesh-core': '0.2.0',
@@ -491,12 +491,14 @@ describe('shared libraries', () => {
     expect(validateSetupManifest(mismatched, [owner], [mesh])).toEqual([
       'dependency @dsh-studio/mesh-core is "0.3.0", expected exact "0.2.0"',
     ])
-    const bundled = {
+    const unbundled = {
       ...manifest,
-      bundleDependencies: [...(manifest.bundleDependencies ?? []), '@dsh-studio/mesh-core'],
+      bundleDependencies: (manifest.bundleDependencies ?? []).filter(
+        (name) => name !== '@dsh-studio/mesh-core',
+      ),
     }
-    expect(validateSetupManifest(bundled, [owner], [mesh])).toEqual([
-      'unexpected bundleDependency @dsh-studio/mesh-core',
+    expect(validateSetupManifest(unbundled, [owner], [mesh])).toEqual([
+      'missing bundleDependency @dsh-studio/mesh-core',
     ])
   })
 
@@ -534,7 +536,7 @@ describe('shared libraries', () => {
         files.get(SETUP_MANIFEST_FILE)?.toString() ?? '{}',
       ) as PackageManifest
       expect(manifest.dependencies?.['@dsh-studio/mesh-core']).toBe('0.2.0')
-      expect(manifest.bundleDependencies).not.toContain('@dsh-studio/mesh-core')
+      expect(manifest.bundleDependencies).toContain('@dsh-studio/mesh-core')
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

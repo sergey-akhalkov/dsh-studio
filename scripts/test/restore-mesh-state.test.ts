@@ -3,6 +3,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import {
+  RAFT_STATE_FORMAT,
+  RAFT_STATE_VERSION,
+  type RaftPersistedStateV2,
+} from '../../packages/mesh-core/src/raft.ts'
 import { FileRaftStorage, legacyBackupPath } from '../../packages/mesh-core/src/state-store.ts'
 import { rootDir } from '../lib/workspace.ts'
 
@@ -19,9 +24,9 @@ const LEGACY_STATE = {
   ],
 }
 
-const V2_STATE = {
-  format: 'dsh-mesh-raft-state',
-  version: 2,
+const V2_STATE: RaftPersistedStateV2 = {
+  format: RAFT_STATE_FORMAT,
+  version: RAFT_STATE_VERSION,
   currentTerm: 1,
   votedFor: null,
   commitIndex: 0,

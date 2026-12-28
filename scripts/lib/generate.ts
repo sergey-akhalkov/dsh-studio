@@ -165,13 +165,12 @@ export function buildSetupManifest(
     }
   }
   const bundled: string[] = []
-  const exact = [
-    ...plugins.map((manifest) => ({ manifest, bundled: true })),
-    ...libraries.map((manifest) => ({ manifest, bundled: false })),
-  ].sort((left, right) => left.manifest.name.localeCompare(right.manifest.name))
-  for (const { manifest, bundled: isBundled } of exact) {
+  const exact = [...plugins, ...libraries].sort((left, right) =>
+    left.name.localeCompare(right.name),
+  )
+  for (const manifest of exact) {
     dependencies[manifest.name] = manifest.version
-    if (isBundled) bundled.push(manifest.name)
+    bundled.push(manifest.name)
   }
   for (const [name, range] of [...runtime].sort(([left], [right]) => left.localeCompare(right))) {
     dependencies[name] = range
@@ -251,11 +250,11 @@ export function validateSetupManifest(
     }
   }
   const bundled = new Set(manifest.bundleDependencies ?? [])
-  for (const name of expected.keys()) {
+  for (const name of workspaceNames.keys()) {
     if (!bundled.has(name)) problems.push(`missing bundleDependency ${name}`)
   }
   for (const name of bundled) {
-    if (!expected.has(name)) problems.push(`unexpected bundleDependency ${name}`)
+    if (!workspaceNames.has(name)) problems.push(`unexpected bundleDependency ${name}`)
   }
   return problems
 }
