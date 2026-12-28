@@ -48,6 +48,31 @@ Open the Remote agents settings page and enable cluster setup to create the PC i
 the configured service. Disabling cluster setup stops the service and removes the three main-shell
 components.
 
+### Host configuration
+
+The rendered `dsh-studio-remote-agents` row accepts these optional fields in a profile patch; all
+defaults are inert or conservative:
+
+| Field                                      | Default                   | Meaning                                                                                             |
+| ------------------------------------------ | ------------------------- | --------------------------------------------------------------------------------------------------- |
+| `stateDir`                                 | `$DSH_HOME/remote-agents` | Owner-protected identity, roster and Raft/board state directory                                     |
+| `rpId`, `origin`                           | none                      | Stable profile WebAuthn relying-party ID and origin; the Host stays inert until both are configured |
+| `hasOwnerUi`                               | `true`                    | Whether this PC has a local owner UI; headless, unattended or helper-only PCs set `false`           |
+| `role`                                     | `voter`                   | Initial cluster role: `voter`, `worker` or `both`; the saved setup wins after configuration         |
+| `nodeId`, `label`, `clusterId`             | derived                   | Initial identity overrides; identity and cluster id are persisted after setup                       |
+| `allowedWorkspaceRoots`, `workspaces`      | empty                     | Worker workspace allowlist and configured workspace ids/paths                                       |
+| `maxConcurrentRuns`                        | `4`                       | Worker local concurrency limit                                                                      |
+| `defaultTimeBudgetMs`, `defaultCostBudget` | `900000`, `1000000`       | Worker-enforced per-task budgets                                                                    |
+| `maxTimeBudgetMs`, `maxCostBudget`         | none                      | Optional worker budget ceilings                                                                     |
+| `resourceSlots`, `labels`                  | none, empty               | Advertised exclusive resource slots and placement labels                                            |
+
+Until the profile-level owner-authority origin seam is available in a released DSH version, supply
+`rpId` and `origin` explicitly in the profile patch; a mismatch with the installed origin still
+fails closed. Owner-device proof verification is also fail-closed unless the Host has a compatible
+enrolled-device verifier, so owner-authorized bindings and administration remain unavailable until
+the authenticator acceptance work lands. Local status, pairing and the cluster service still start
+with a configured origin.
+
 ## Pairing, roles and administration
 
 Every PC creates its own persistent node identity. Pairing uses an expiring single-use invitation

@@ -68,6 +68,7 @@ import {
   type PairingResult,
   type PendingPairing,
   type PolicyResult,
+  type ProposalResult,
   policyFailure,
   policyOk,
   RAFT_STATE_FORMAT,
@@ -77,6 +78,7 @@ import {
   RaftNode,
   type RaftPeerEndpoint,
   type RaftPersistedStateV2,
+  type RaftStatus,
   type RaftStorage,
   type RaftTransport,
   type RequestVoteRequest,
@@ -209,6 +211,30 @@ export interface ClusterRaftOptions {
   readonly maxEntriesPerAppend?: number
   readonly snapshotThreshold?: number
   readonly onError?: (error: unknown) => void
+  /**
+   * Optional extended reducer for the same Raft node. The remote-agents Host
+   * uses it to combine owner-trust/membership with the orchestration board and
+   * lead binding, so every replicated decision shares one log and one lease.
+   */
+  readonly stateMachine?: ClusterRaftStateMachine
+}
+
+/** Extended deterministic reducer hosted on the cluster's single Raft node. */
+export interface ClusterRaftStateMachine {
+  initialState(clusterId: string): ClusterReplicatedState
+  apply(
+    state: ClusterReplicatedState,
+    entry: Pick<LogEntry, 'index' | 'term' | 'command'>,
+    config: OwnerAuthorityConfig,
+    verifier: OwnerProofVerifier,
+  ): Promise<ClusterReplicatedState>
+}
+
+/** Public view of the shared Raft host for a composed Host service. */
+export interface ClusterReplicationHost {
+  status(): RaftStatus
+  readonly state: ClusterReplicatedState
+  propose(command: unknown): Promise<ProposalResult>
 }
 
 export interface RemoteAgentsClusterOptions {
@@ -731,6 +757,22 @@ export class RemoteAgentsCluster {
   private readonly usedInvitations = new Set<string>()
   private readonly pendingJoins = new Map<string, PendingJoinRecord>()
   private readonly candidates = new Map<string, DiscoveredCandidate>()
+
+  /**
+   * The one Raft node serving this cluster, including extended reducers when
+   * configured. Undefined while disabled, unconfigured or stopped.
+   */
+  get replicationHost(): ClusterReplicationHost | undefined {
+    const raft = this.raft
+    if (raft === undefined) return undefined
+    return {
+      status: () => raft.status(),
+      get state() {
+        return raft.state
+      },
+      propose: (command) => raft.propose(command),
+    }
+  }
 
   constructor(options: RemoteAgentsClusterOptions) {
     if (!isRecord(options)) {
@@ -1550,6 +1592,7 @@ export class RemoteAgentsCluster {
     const storage =
       options.storage ?? new FileRaftStorage<ClusterReplicatedState>({ path: this.raftStatePath })
     const ownerConfig = this.ownerConfig(configFile.clusterId)
+    const stateMachine = options.stateMachine
     return new RaftNode<ClusterReplicatedState>({
       id: identity.nodeId,
       voters,
@@ -1558,8 +1601,13 @@ export class RemoteAgentsCluster {
       learner,
       transport: options.transport ?? this.createTransport(),
       storage,
-      initialState: () => initialClusterState(configFile.clusterId),
-      onApply: (state, entry) => applyClusterCommand(state, entry, ownerConfig, this.verifier),
+      initialState: () =>
+        stateMachine?.initialState(configFile.clusterId) ??
+        initialClusterState(configFile.clusterId),
+      onApply: (state, entry) =>
+        stateMachine === undefined
+          ? applyClusterCommand(state, entry, ownerConfig, this.verifier)
+          : stateMachine.apply(state, entry, ownerConfig, this.verifier),
       membershipPolicy: createRemoteAgentsMembershipPolicy(ownerConfig, this.verifier),
       wallClock: options.wallClock ?? this.wallClock,
       ...(options.clock === undefined ? {} : { clock: options.clock }),

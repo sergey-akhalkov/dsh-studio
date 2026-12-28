@@ -1,4 +1,4 @@
-import { type AppendEntriesRequest, type AppendEntriesResponse, type DiscoveredCandidate, type DiscoveredMember, type JoinerConfirmation, type JoinRequest, type LogEntry, type MembershipAuthorizationPolicy, type MembershipChange, type MembershipChangeKind, type MembershipRole, type NodeCredential, type NodeRole, type OwnerAuthorityConfig, type OwnerDeviceRecord, type OwnerDeviceRegistration, type OwnerProof, type OwnerProofBinding, type OwnerProofVerifier, type OwnerTrustCommand, type OwnerTrustState, type PairingInvitation, type PairingResult, type PendingPairing, type RaftClock, type RaftPeerEndpoint, type RaftStorage, type RaftTransport, type RequestVoteRequest, type RequestVoteResponse, type RevokedNode, type TrustedNode } from '@dsh-studio/mesh-core';
+import { type AppendEntriesRequest, type AppendEntriesResponse, type DiscoveredCandidate, type DiscoveredMember, type JoinerConfirmation, type JoinRequest, type LogEntry, type MembershipAuthorizationPolicy, type MembershipChange, type MembershipChangeKind, type MembershipRole, type NodeCredential, type NodeRole, type OwnerAuthorityConfig, type OwnerDeviceRecord, type OwnerDeviceRegistration, type OwnerProof, type OwnerProofBinding, type OwnerProofVerifier, type OwnerTrustCommand, type OwnerTrustState, type PairingInvitation, type PairingResult, type PendingPairing, type ProposalResult, type RaftClock, type RaftPeerEndpoint, type RaftStatus, type RaftStorage, type RaftTransport, type RequestVoteRequest, type RequestVoteResponse, type RevokedNode, type TrustedNode } from '@dsh-studio/mesh-core';
 export type ActivationState = 'disabled' | 'enabled-unconfigured' | 'configured';
 export type AdminCaller = {
     readonly kind: 'local-owner-ui';
@@ -66,6 +66,23 @@ export interface ClusterRaftOptions {
     readonly maxEntriesPerAppend?: number;
     readonly snapshotThreshold?: number;
     readonly onError?: (error: unknown) => void;
+    /**
+     * Optional extended reducer for the same Raft node. The remote-agents Host
+     * uses it to combine owner-trust/membership with the orchestration board and
+     * lead binding, so every replicated decision shares one log and one lease.
+     */
+    readonly stateMachine?: ClusterRaftStateMachine;
+}
+/** Extended deterministic reducer hosted on the cluster's single Raft node. */
+export interface ClusterRaftStateMachine {
+    initialState(clusterId: string): ClusterReplicatedState;
+    apply(state: ClusterReplicatedState, entry: Pick<LogEntry, 'index' | 'term' | 'command'>, config: OwnerAuthorityConfig, verifier: OwnerProofVerifier): Promise<ClusterReplicatedState>;
+}
+/** Public view of the shared Raft host for a composed Host service. */
+export interface ClusterReplicationHost {
+    status(): RaftStatus;
+    readonly state: ClusterReplicatedState;
+    propose(command: unknown): Promise<ProposalResult>;
 }
 export interface RemoteAgentsClusterOptions {
     /** Owner-protected state directory, for example `$DSH_HOME/remote-agents`. */
@@ -203,6 +220,11 @@ export declare class RemoteAgentsCluster {
     private readonly usedInvitations;
     private readonly pendingJoins;
     private readonly candidates;
+    /**
+     * The one Raft node serving this cluster, including extended reducers when
+     * configured. Undefined while disabled, unconfigured or stopped.
+     */
+    get replicationHost(): ClusterReplicationHost | undefined;
     constructor(options: RemoteAgentsClusterOptions);
     get activationState(): ActivationState;
     get state(): ActivationState;

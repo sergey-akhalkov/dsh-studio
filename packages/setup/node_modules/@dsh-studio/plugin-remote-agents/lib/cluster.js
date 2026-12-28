@@ -375,6 +375,22 @@ export class RemoteAgentsCluster {
     usedInvitations = new Set();
     pendingJoins = new Map();
     candidates = new Map();
+    /**
+     * The one Raft node serving this cluster, including extended reducers when
+     * configured. Undefined while disabled, unconfigured or stopped.
+     */
+    get replicationHost() {
+        const raft = this.raft;
+        if (raft === undefined)
+            return undefined;
+        return {
+            status: () => raft.status(),
+            get state() {
+                return raft.state;
+            },
+            propose: (command) => raft.propose(command),
+        };
+    }
     constructor(options) {
         if (!isRecord(options)) {
             throw new ClusterError('invalid-config', 'cluster options are required');
@@ -1124,6 +1140,7 @@ export class RemoteAgentsCluster {
         const learner = options.learner ?? !voters.includes(identity.nodeId);
         const storage = options.storage ?? new FileRaftStorage({ path: this.raftStatePath });
         const ownerConfig = this.ownerConfig(configFile.clusterId);
+        const stateMachine = options.stateMachine;
         return new RaftNode({
             id: identity.nodeId,
             voters,
@@ -1132,8 +1149,11 @@ export class RemoteAgentsCluster {
             learner,
             transport: options.transport ?? this.createTransport(),
             storage,
-            initialState: () => initialClusterState(configFile.clusterId),
-            onApply: (state, entry) => applyClusterCommand(state, entry, ownerConfig, this.verifier),
+            initialState: () => stateMachine?.initialState(configFile.clusterId) ??
+                initialClusterState(configFile.clusterId),
+            onApply: (state, entry) => stateMachine === undefined
+                ? applyClusterCommand(state, entry, ownerConfig, this.verifier)
+                : stateMachine.apply(state, entry, ownerConfig, this.verifier),
             membershipPolicy: createRemoteAgentsMembershipPolicy(ownerConfig, this.verifier),
             wallClock: options.wallClock ?? this.wallClock,
             ...(options.clock === undefined ? {} : { clock: options.clock }),

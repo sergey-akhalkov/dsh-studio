@@ -1,11 +1,259 @@
-/** Remote-agents Host half. Cluster services are implemented by the Host lane. */
+/**
+ * Remote-agents Host entry.
+ *
+ * The bundle row ships disabled. Once enabled, `apply` starts the cluster
+ * service (enabled/unconfigured until local setup enables the cluster, or
+ * configured when saved setup exists), wires the shared lead/board authority
+ * and worker supervisor, and registers the model-facing orchestration tools
+ * with the Host tool registry. Owner-device proof verification is fail-closed
+ * until the profile WebAuthn origin/authenticator seam is available.
+ */
+import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
+import {
+  InteractionAuthority,
+  NodeAdapter,
+  type NodeAdapterOptions,
+  NodeEventQueue,
+  type OwnerProofVerifier,
+} from '@dsh-studio/mesh-core'
+import { GitWorkspaceCheckout } from './git-workspace.js'
+import {
+  createRemoteAgentsHost,
+  type RemoteAgentsWorkerFactoryContext,
+  type ResolvedRemoteAgentsHostConfig,
+  resolveRemoteAgentsConfig,
+} from './runtime.js'
+import { createLeadSessionHost, type LeadSessionHostSurfaces } from './session-host.js'
+import type { RemoteAgentToolRegistry } from './tools.js'
+import { WorkerSupervisor } from './worker.js'
 
 export const name = '@dsh-studio/plugin-remote-agents'
 
 export const inject: readonly string[] = []
 
-/** Host plugin entry; the cluster service attaches here in the Host implementation lane. */
-export function apply(_ctx: Context): void {
-  // Scaffold: no listener, discovery, tools or admin surface before Host task 3.2.
+interface HostLogger {
+  info?(message: string): void
+  warn?(message: string): void
+}
+
+/** Narrow Cordis Host surface used here without importing DSH internals. */
+interface HostContextLike {
+  get(name: string): unknown
+  inject?(names: readonly string[], callback: (owner: HostContextLike) => void): unknown
+  effect?(callback: () => () => void, label?: string): unknown
+  logger?(name?: string): HostLogger
+}
+
+const WORKER_QUEUE_OPTIONS = {
+  maxEntries: 1024,
+  maxBytes: 4 * 1024 * 1024,
+  reserveBytesPerEvent: 8192,
+} as const
+
+const failClosedOwnerVerifier: OwnerProofVerifier = { verify: () => false }
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function workerServices(
+  ctx: HostContextLike,
+):
+  | Pick<
+      NodeAdapterOptions,
+      | 'controller'
+      | 'sessions'
+      | 'sessionTitle'
+      | 'sessionQuery'
+      | 'workspaceRegistry'
+      | 'agentPresets'
+    >
+  | undefined {
+  const sessions = ctx.get('sessions') as NodeAdapterOptions['sessions']
+  const controller = ctx.get('sessionController') as NodeAdapterOptions['controller']
+  const sessionTitle = ctx.get('sessionTitle') as NodeAdapterOptions['sessionTitle']
+  if (sessions === undefined || controller === undefined || sessionTitle === undefined) {
+    return undefined
+  }
+  return {
+    sessions,
+    controller,
+    sessionTitle,
+    sessionQuery: ctx.get('sessionQuery') as NodeAdapterOptions['sessionQuery'],
+    workspaceRegistry: ctx.get('workspaceRegistry') as NodeAdapterOptions['workspaceRegistry'],
+    agentPresets: ctx.get('agentPresets') as NodeAdapterOptions['agentPresets'],
+  }
+}
+
+function makeWorkerFactory(
+  config: ResolvedRemoteAgentsHostConfig,
+  rpId: string,
+  origin: string,
+  services:
+    | Pick<
+        NodeAdapterOptions,
+        | 'controller'
+        | 'sessions'
+        | 'sessionTitle'
+        | 'sessionQuery'
+        | 'workspaceRegistry'
+        | 'agentPresets'
+      >
+    | undefined,
+): ((context: RemoteAgentsWorkerFactoryContext) => WorkerSupervisor | undefined) | undefined {
+  if (services === undefined) return undefined
+  return (context) => {
+    const workerDir = join(context.stateDir, 'worker', context.nodeId)
+    const allowedWorkspaceRoots =
+      config.allowedWorkspaceRoots.length > 0
+        ? [...config.allowedWorkspaceRoots]
+        : config.workspaces.map((workspace) => workspace.path)
+    const workspaces = config.workspaces.map((workspace) => ({
+      id: workspace.id,
+      title: workspace.title ?? workspace.id,
+      path: workspace.path,
+    }))
+    const adapter = new NodeAdapter({
+      nodeId: context.nodeId,
+      label: config.label ?? context.nodeId,
+      statePath: join(workerDir, 'adapter.json'),
+      ...(services.controller === undefined ? {} : { controller: services.controller }),
+      ...(services.sessions === undefined ? {} : { sessions: services.sessions }),
+      ...(services.sessionTitle === undefined ? {} : { sessionTitle: services.sessionTitle }),
+      ...(services.sessionQuery === undefined ? {} : { sessionQuery: services.sessionQuery }),
+      ...(services.workspaceRegistry === undefined
+        ? {}
+        : { workspaceRegistry: services.workspaceRegistry }),
+      ...(services.agentPresets === undefined ? {} : { agentPresets: services.agentPresets }),
+      workspaces,
+      allowedWorkspaceRoots,
+      capacity: {
+        maxConcurrentRuns: config.maxConcurrentRuns,
+        ...(config.resourceSlots === undefined ? {} : { resourceSlots: config.resourceSlots }),
+      },
+    })
+    const events = new NodeEventQueue({
+      statePath: join(workerDir, 'events.json'),
+      ...WORKER_QUEUE_OPTIONS,
+    })
+    const interactions = new InteractionAuthority({
+      nodeId: context.nodeId,
+      statePath: join(workerDir, 'interactions.json'),
+      ownerConfig: {
+        clusterId: context.clusterId,
+        rpId,
+        origin,
+      },
+      ownerVerifier: failClosedOwnerVerifier,
+    })
+    return new WorkerSupervisor({
+      nodeId: context.nodeId,
+      statePath: join(workerDir, 'supervisor.json'),
+      adapter,
+      events,
+      interactions,
+      workspaceGit: new GitWorkspaceCheckout(),
+      workspaces,
+      allowedWorkspaceRoots,
+      ...(config.resourceSlots === undefined ? {} : { resourceSlots: config.resourceSlots }),
+      maxConcurrentRuns: config.maxConcurrentRuns,
+      defaultTimeBudgetMs: config.defaultTimeBudgetMs,
+      defaultCostBudget: config.defaultCostBudget,
+      ...(config.maxTimeBudgetMs === undefined ? {} : { maxTimeBudgetMs: config.maxTimeBudgetMs }),
+      ...(config.maxCostBudget === undefined ? {} : { maxCostBudget: config.maxCostBudget }),
+    })
+  }
+}
+
+/** Wire one Harness Host: cluster, lead authority, worker supervisor and orchestration tools. */
+export async function apply(rawCtx: Context, rawConfig?: unknown): Promise<void> {
+  const ctx = rawCtx as unknown as HostContextLike
+  const logger = ctx.logger?.('dsh-studio-remote-agents') ?? {}
+  let config: ResolvedRemoteAgentsHostConfig
+  try {
+    config = resolveRemoteAgentsConfig(rawConfig)
+  } catch (error) {
+    logger.warn?.(`remote agents config is invalid: ${messageOf(error)}`)
+    return
+  }
+  if (config.rpId === undefined || config.origin === undefined) {
+    logger.warn?.(
+      'remote agents is inert: the stable profile owner-authority origin is unavailable',
+    )
+    return
+  }
+  const sessionSurfaces: LeadSessionHostSurfaces = {
+    ...(ctx.get('sessions') === undefined
+      ? {}
+      : {
+          sessions: ctx.get('sessions') as LeadSessionHostSurfaces['sessions'],
+        }),
+    ...(ctx.get('sessionController') === undefined
+      ? {}
+      : {
+          controller: ctx.get('sessionController') as LeadSessionHostSurfaces['controller'],
+        }),
+    ...(ctx.get('sessionQuery') === undefined
+      ? {}
+      : {
+          sessionQuery: ctx.get('sessionQuery') as LeadSessionHostSurfaces['sessionQuery'],
+        }),
+  }
+  const hasSessionAccess =
+    sessionSurfaces.sessions !== undefined || sessionSurfaces.sessionQuery !== undefined
+  const workerFactory = makeWorkerFactory(config, config.rpId, config.origin, workerServices(ctx))
+  const runtime = createRemoteAgentsHost({
+    stateDir: config.stateDir,
+    rpId: config.rpId,
+    origin: config.origin,
+    verifier: failClosedOwnerVerifier,
+    hasOwnerUi: config.hasOwnerUi,
+    role: config.role,
+    ...(config.nodeId === undefined ? {} : { nodeId: config.nodeId }),
+    ...(config.label === undefined ? {} : { label: config.label }),
+    ...(config.clusterId === undefined ? {} : { clusterId: config.clusterId }),
+    ...(config.invitationTtlMs === undefined ? {} : { invitationTtlMs: config.invitationTtlMs }),
+    ...(hasSessionAccess ? { leadSessionHost: createLeadSessionHost(sessionSurfaces) } : {}),
+    ...(workerFactory === undefined ? {} : { workerFactory }),
+    localWorkerInfo: {
+      os: process.platform,
+      labels: [...config.labels],
+      workspaces: config.workspaces.map((workspace) => workspace.id),
+      ...(config.resourceSlots === undefined
+        ? {}
+        : {
+            resources: config.resourceSlots.map((resource) => ({
+              id: resource.id,
+              ...(resource.capacity === undefined ? {} : { capacity: resource.capacity }),
+              ...(resource.available === undefined ? {} : { available: resource.available }),
+              ...(resource.labels === undefined ? {} : { labels: [...resource.labels] }),
+            })),
+          }),
+    },
+    logger: {
+      warn: (message) => logger.warn?.(message),
+    },
+  })
+  try {
+    await runtime.start()
+  } catch (error) {
+    logger.warn?.(`remote agents failed to start: ${messageOf(error)}`)
+    return
+  }
+  ctx.effect?.(
+    () => () => {
+      void runtime.stop().catch((error: unknown) => {
+        logger.warn?.(`remote agents failed to stop: ${messageOf(error)}`)
+      })
+    },
+    'remote agents lifecycle',
+  )
+  const registerToolsOn = (owner: HostContextLike): void => {
+    const tools = owner.get('tools') as RemoteAgentToolRegistry | undefined
+    if (tools === undefined || typeof tools.register !== 'function') return
+    owner.effect?.(() => runtime.registerTools(tools), 'remote agents orchestration tools')
+  }
+  if (typeof ctx.inject === 'function') ctx.inject(['tools'], registerToolsOn)
+  else registerToolsOn(ctx)
 }
