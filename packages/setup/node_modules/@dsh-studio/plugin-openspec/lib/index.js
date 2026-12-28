@@ -5,6 +5,7 @@ import { assertReportedCapability, capabilitySpecVersion, limitConcurrency, list
 import { archiveWorkspaceChange, changePhase, enrichActiveChanges, enrichArchivedChanges, listWorkspaceCapabilities, listWorkspaceChanges, NO_LOCAL_ROOT_MESSAGE, readActiveWorkspaceRows, readWorkspaceChangeRows, scanArchiveProducers, } from './change-list.js';
 import { currentOpenSpecCli, invalidateOpenSpecCli, withOpenSpecCli } from './cli-context.js';
 import { loadExploreContextGuidance } from './explore-guidance.js';
+import { buildReviewerSettingsView } from './reviewers.js';
 import { buildOpenSpecRulebook } from './rulebook.js';
 import { OpenSpecRuntimeError, OpenSpecRuntimeManager } from './runtime.js';
 import { registerOpenSpecSkills } from './skills.js';
@@ -22,6 +23,8 @@ import { WorkspaceReads } from './workspace-reads.js';
  */
 /** Cordis plugin name, equal to the package name. */
 export const name = '@dsh-studio/plugin-openspec';
+/** Re-export the Cordis config schema consumed by the Plugins page form. */
+export { Config } from './config.js';
 /** Register the private runtime and retained panel routes. */
 export function apply(ctx, config = {}) {
     const log = (message) => {
@@ -38,6 +41,7 @@ export function apply(ctx, config = {}) {
     });
     const skills = registerOpenSpecSkills(ctx, runtime, log, {
         ...(config.alwaysOn === undefined ? {} : { alwaysOn: config.alwaysOn }),
+        reviewers: () => config.reviewers,
     });
     let guidance = '';
     try {
@@ -54,7 +58,7 @@ export function apply(ctx, config = {}) {
             // Another generation already owns the optional observation service.
         }
     }
-    registerRulebookRoute(ctx, runtime, guidance);
+    registerRulebookRoute(ctx, runtime, guidance, () => config.reviewers);
     registerChangeRoute(ctx, runtime);
     ctx.effect(() => {
         const stopSkills = runtime.onChange(() => {
@@ -972,19 +976,34 @@ function registerRoutes(ctx, runtime) {
         }
     }
 }
-/**
- * Register the read-only rulebook route without requiring an OpenSpec runtime
- * or a live session. The settings page must still explain the managed rules
- * while installation is pending or unavailable.
- */
-export function registerRulebookRoute(ctx, runtime, guidance) {
+function rulebookReviewerView(ctx, preferences) {
+    const unavailable = () => buildReviewerSettingsView(preferences, undefined);
+    try {
+        const tools = ctx.get('tools');
+        if (tools === undefined)
+            return unavailable();
+        if (typeof tools.get === 'function') {
+            const get = tools.get.bind(tools);
+            return buildReviewerSettingsView(preferences, (tool) => get(tool) !== undefined);
+        }
+        if (typeof tools.getAll === 'function') {
+            const getAll = tools.getAll.bind(tools);
+            return buildReviewerSettingsView(preferences, (tool) => getAll().some((entry) => entry.name === tool));
+        }
+        return unavailable();
+    }
+    catch {
+        return unavailable();
+    }
+}
+export function registerRulebookRoute(ctx, runtime, guidance, reviewers = () => ({})) {
     const connection = ctx.get('connection');
     const registry = connection?.fetch;
     if (registry === undefined || typeof registry.register !== 'function') {
         if (typeof ctx.inject !== 'function')
             return;
         ctx.inject(['connection'], (serviceCtx) => {
-            registerRulebookRoute(serviceCtx, runtime, guidance);
+            registerRulebookRoute(serviceCtx, runtime, guidance, reviewers);
         });
         return;
     }
@@ -993,7 +1012,8 @@ export function registerRulebookRoute(ctx, runtime, guidance) {
         methods: ['GET'],
         requestBody: 'buffered',
         async fetch() {
-            return jsonResponse(200, buildOpenSpecRulebook(guidance, runtime.status()));
+            const reviewerView = rulebookReviewerView(ctx, reviewers());
+            return jsonResponse(200, buildOpenSpecRulebook(guidance, runtime.status(), reviewerView));
         },
     };
     const register = () => registry.register(route);
