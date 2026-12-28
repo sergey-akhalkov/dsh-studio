@@ -6,6 +6,7 @@ import {
   failOwnerRequest,
   waitForOwnerRequest,
 } from './api.js'
+import { captureFocusRestorer } from './focus.js'
 import { type NodeRole, roleChangeKinds, roleLabel, roleOfNode } from './roles.js'
 import {
   type HostRuntime,
@@ -58,6 +59,7 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
   const configured = admin?.configured === true || state.configured
 
   const run = async (action: () => Promise<void>): Promise<void> => {
+    const restoreFocus = captureFocusRestorer()
     setBusy(true)
     setError(null)
     setNotice(null)
@@ -68,6 +70,7 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
       setError(messageOf(cause))
     } finally {
       setBusy(false)
+      restoreFocus()
     }
   }
 

@@ -3,6 +3,7 @@
   "version": "11.0.0-rc77",
   "description": "Remote DSH agents cluster: paired PCs, one leader, durable helper sessions on workers, and cluster administration",
   "license": "MIT",
+  "icon": "./icon.svg",
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
@@ -14,9 +15,13 @@
     "./client": "./lib/client.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./cordis.fragment.yml": "./cordis.fragment.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
   "files": [
+    "icon.svg",
+    "locale/*.json",
     "lib/index.js",
     "lib/index.d.ts",
     "lib/*.js",

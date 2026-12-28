@@ -546,10 +546,11 @@ body{margin:0;background:#151517;color:#e7e9ee;font:14px/1.5 ui-sans-serif,syste
 main{width:min(520px,calc(100vw - 48px));background:#1d1e22;border:1px solid #333640;border-radius:12px;padding:24px}
 h1{font-size:17px;margin:0 0 8px}p{color:#a9afbd;margin:0 0 16px}button{background:#3d6df2;color:#fff;border:0;border-radius:8px;padding:9px 14px;font:inherit;cursor:pointer}
 button:disabled{opacity:.5;cursor:default}code{color:#a9c1ff}.status{margin-top:14px;color:#cfd4e0}
+button:focus-visible{outline:2px solid #8ab4ff;outline-offset:2px}main:focus,.status:focus{outline:none}
 .context{margin:0 0 14px;padding:10px;border:1px solid #333640;border-radius:8px;background:#17181b;color:#d7dbe5;font:12px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:220px;overflow:auto}
-</style></head><body><main><h1>Remote agents owner verification</h1>
-<p id="copy">Checking this verification request…</p><pre id="context" class="context"></pre><button id="run" type="button" disabled>Verify with this device</button>
-<p class="status" id="status" role="status" aria-live="polite"></p></main>
+</style></head><body><main tabindex="-1" aria-labelledby="owner-title"><h1 id="owner-title">Remote agents owner verification</h1>
+<p id="copy" aria-live="polite">Checking this verification request…</p><pre id="context" class="context" aria-label="Verification details"></pre><button id="run" type="button" disabled aria-describedby="copy">Verify with this device</button>
+<p class="status" id="status" role="status" aria-live="polite" tabindex="-1"></p></main>
 <script>
 (function(){
   const p=new URLSearchParams(location.search);const id=p.get('request');
@@ -560,7 +561,7 @@ button:disabled{opacity:.5;cursor:default}code{color:#a9c1ff}.status{margin-top:
     if(!id){copy.textContent='Missing verification request.';return}
     const r=await fetch('/api/owner/request?id='+encodeURIComponent(id));const data=await r.json();
     if(!r.ok||data.state!=='pending'){copy.textContent='This verification request is no longer active.';return}
-    options=data.options;run.disabled=false;
+    options=data.options;run.disabled=false;if(typeof run.focus==='function')run.focus();
     const context=options.context||{title:data.kind==='registration'?'Enroll this device as an owner authenticator':'Confirm this owner action'};
     copy.textContent=context.title+(context.detail?' — '+context.detail:'')+(context.action?' ['+context.action+(context.targetNode?' on '+context.targetNode:'')+']':'');
     if(contextEl){const lines=[];if(context.sessionId)lines.push('Session: '+context.sessionId);if(context.interactionId)lines.push('Interaction: '+context.interactionId);if(context.requestId&&context.requestId!==context.interactionId)lines.push('Request: '+context.requestId);if(context.question)lines.push('Question: '+context.question);if(context.answer)lines.push('Answer: '+context.answer);if(context.detail&&!context.question)lines.push(context.detail);contextEl.textContent=lines.join('\\n');}
@@ -575,21 +576,21 @@ button:disabled{opacity:.5;cursor:default}code{color:#a9c1ff}.status{margin-top:
         const cred=await navigator.credentials.create({publicKey});
         const response={id:cred.id,rawId:b64u(cred.rawId),type:cred.type,response:{clientDataJSON:b64u(cred.response.clientDataJSON),attestationObject:b64u(cred.response.attestationObject)}};
         const result=await fetch('/api/owner/register?id='+encodeURIComponent(id),{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({response})});
-        const data=await result.json();if(!result.ok)throw new Error(data.error||'Registration failed');status.textContent='Owner device enrolled. You may close this page.';
+        const data=await result.json();if(!result.ok)throw new Error(data.error||'Registration failed');status.textContent='Owner device enrolled. You may close this page.';if(typeof status.focus==='function')status.focus();
       }else{
         const allowCredentials=(options.allowCredentials||[]).map(item=>{const raw=atob(String(item.id).replace(/-/g,'+').replace(/_/g,'/'));const bytes=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);return {type:item.type,id:bytes}});
         const publicKey={challenge,rpId:options.rpId,allowCredentials,timeout:options.timeout,userVerification:'required'};
         const cred=await navigator.credentials.get({publicKey});
         const response={id:cred.id,rawId:b64u(cred.rawId),type:cred.type,response:{clientDataJSON:b64u(cred.response.clientDataJSON),authenticatorData:b64u(cred.response.authenticatorData),signature:b64u(cred.response.signature),userHandle:cred.response.userHandle?b64u(cred.response.userHandle):undefined}};
         const result=await fetch('/api/owner/assert?id='+encodeURIComponent(id),{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({response})});
-        const data=await result.json();if(!result.ok)throw new Error(data.error||'Verification failed');status.textContent='Owner action verified. Return to DeepSeek Harness.';
+        const data=await result.json();if(!result.ok)throw new Error(data.error||'Verification failed');status.textContent='Owner action verified. Return to DeepSeek Harness.';if(typeof status.focus==='function')status.focus();
       }
       run.hidden=true;
     }catch(error){
       const name=(error&&error.name)||'';const message=(error&&error.message)||'Verification was not completed.';
       const code=name==='NotSupportedError'?'unsupported-authenticator':name==='SecurityError'?'origin-mismatch':name==='AbortError'?'cancelled':name==='NotAllowedError'&&/timed? ?out/i.test(message)?'timed-out':'cancelled';
       try{await fetch('/api/owner/fail?id='+encodeURIComponent(id),{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({code,message})})}catch(_){}
-      status.textContent=message;run.disabled=false;
+      status.textContent=message;run.disabled=false;if(typeof status.focus==='function')status.focus();
     }
   };
   load().catch(()=>{copy.textContent='The owner verification page could not load.'});

@@ -17,6 +17,7 @@ import {
   stopSession,
   waitForOwnerRequest,
 } from './api.js'
+import { captureFocusRestorer } from './focus.js'
 import {
   createLatestRequestGuard,
   draftKey,
@@ -468,6 +469,7 @@ function SessionView(props: {
 
   const decide = async (interaction: BridgeInteraction, value: unknown): Promise<void> => {
     if (offline || busy) return
+    const restoreFocus = captureFocusRestorer()
     setBusy(true)
     setNotice(null)
     setVerificationError(null)
@@ -532,6 +534,7 @@ function SessionView(props: {
       setNotice(message)
     } finally {
       setBusy(false)
+      restoreFocus()
     }
   }
 

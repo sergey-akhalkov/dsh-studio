@@ -42,14 +42,14 @@ export const CLIENT_CSS = `
 .ra-session-row:hover .ra-row-actions,.ra-session-row:focus-within .ra-row-actions{opacity:1}
 .ra-row-actions .ra-icon-btn{min-width:20px;height:20px;font-size:11px}
 .ra-empty{padding:5px 12px;color:var(--dsw-alias-label-tertiary,#7f8797);font-size:11px}
-.ra-error{padding:5px 12px;color:#f0a8a8;font-size:11px}
+.ra-error{padding:5px 12px;color:var(--dsw-alias-state-error-primary,#f0a8a8);font-size:11px}
 .ra-remote-panel{display:flex;height:100%;min-height:0;background:var(--dsw-alias-bg-layer-1,#17181b);color:var(--dsw-alias-label-primary,#e7e9ee);font:13px/1.5 var(--dsw-font-sans,system-ui,sans-serif)}
 .ra-remote-main{display:flex;flex-direction:column;flex:1;min-width:0;min-height:0}
 .ra-remote-head{display:flex;align-items:center;gap:8px;padding:10px 16px;border-bottom:1px solid var(--dsw-alias-border-l2,#2b2e36);min-height:44px;box-sizing:border-box}
 .ra-remote-head-title{font-weight:600;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ra-remote-head-meta{font-size:11px;color:var(--dsw-alias-label-tertiary,#8f96a6);display:flex;gap:6px;align-items:center}
 .ra-banner{padding:7px 16px;font-size:12px;background:rgba(245,166,35,.10);color:#e8c27e;border-bottom:1px solid rgba(245,166,35,.18)}
-.ra-banner.error{background:rgba(240,100,100,.1);color:#f0a8a8}
+.ra-banner.error{background:rgba(240,100,100,.1);color:var(--dsw-alias-state-error-primary,#f0a8a8)}
 .ra-remote-body{display:flex;flex:1;min-height:0;min-width:0}
 .ra-thread-wrap{display:flex;flex-direction:column;flex:1;min-width:0;min-height:0}
 .ra-thread{flex:1;min-height:0;overflow:auto;padding:16px 22px;display:flex;flex-direction:column;gap:12px}
@@ -69,7 +69,7 @@ export const CLIENT_CSS = `
 .ra-btn:disabled{opacity:.45;cursor:default}
 .ra-primary{background:#3d6df2;border-color:#3d6df2;color:#fff}
 .ra-primary:hover{background:#4d7cff}
-.ra-danger{color:#f0a8a8;border-color:rgba(240,100,100,.3)}
+.ra-danger{color:var(--dsw-alias-state-error-primary,#f0a8a8);border-color:rgba(240,100,100,.3)}
 .ra-panel-side{width:280px;flex:none;border-left:1px solid var(--dsw-alias-border-l2,#2b2e36);overflow:auto;padding:10px 0}
 .ra-panel-section{margin:0 0 10px}
 .ra-panel-head{display:flex;align-items:center;gap:6px;width:100%;border:0;background:transparent;color:inherit;font:inherit;text-align:left;padding:5px 12px;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:var(--dsw-alias-label-secondary,#a9afbd)}
@@ -92,10 +92,11 @@ export const CLIENT_CSS = `
 .ra-settings-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:6px 0}
 .ra-settings input[type=text],.ra-settings input[type=password],.ra-settings select,.ra-settings textarea{background:var(--dsw-alias-bg-layer-1,#18191c);border:1px solid var(--dsw-alias-border-l2,#30333c);border-radius:6px;color:inherit;font:inherit;padding:5px 7px}
 .ra-settings textarea{width:100%;min-height:90px;box-sizing:border-box;font:11px/1.4 ui-monospace,Consolas,monospace}
-.ra-settings code{font:11px/1.4 ui-monospace,Consolas,monospace;color:#b6c6ea}
+.ra-settings code{font:11px/1.4 ui-monospace,Consolas,monospace;color:var(--dsw-alias-link,#b6c6ea)}
 .ra-settings-notice{padding:7px 9px;border-radius:6px;background:var(--dsw-alias-bg-layer-2,#202227);border:1px solid var(--dsw-alias-border-l2,#30333c);font-size:12px;margin:8px 0;overflow-wrap:anywhere}
-.ra-settings-notice.error{border-color:rgba(240,100,100,.35);color:#f0a8a8}
+.ra-settings-notice.error{border-color:rgba(240,100,100,.35);color:var(--dsw-alias-state-error-primary,#f0a8a8)}
 .ra-settings-notice.ok{border-color:rgba(53,199,119,.3);color:#8fe0ae}
 .ra-pairing-item{padding:7px 9px;border:1px solid var(--dsw-alias-border-l2,#30333c);border-radius:7px;margin:5px 0;display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}
 .ra-muted{color:var(--dsw-alias-label-tertiary,#8f96a6);font-size:11px}
+.ra-ws button:focus-visible,.ra-ws input:focus-visible,.ra-remote-panel button:focus-visible,.ra-remote-panel textarea:focus-visible,.ra-remote-panel a:focus-visible,.ra-remote-panel summary:focus-visible,.ra-settings button:focus-visible,.ra-settings input:focus-visible,.ra-settings select:focus-visible,.ra-settings textarea:focus-visible{outline:2px solid var(--dsw-alias-border-focus,#4d7cff);outline-offset:1px}
 `
