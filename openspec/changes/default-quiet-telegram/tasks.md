@@ -32,7 +32,8 @@
   independent modes per topic, and the mode surviving a title refresh; run `pnpm exec vitest run
   packages/plugin-telegram/test/mesh-router.test.ts packages/plugin-telegram/test/mesh-hub.test.ts`
   and expect RED. Then add `HubTopic.verbose`, the `verbosity` message action, router
-  classification, and Hub handling through `topic.bind`; rerun the two suites until PASS.
+  classification, and Hub handling through atomic `topic.patch` merges (title, verbose,
+  pinnedMessageId) rather than a full `topic.bind` snapshot; rerun the two suites until PASS.
 - [x] 1.3 Advertise artifact delivery to agents from the Telegram plugin. Test first: extend
   `packages/plugin-telegram/test/file-share-tool.test.ts` to require the tool description to name
   HTML reports/pages, GIFs, screenshots, images, and PDFs and the `present` caveat, and add a

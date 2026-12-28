@@ -68,16 +68,17 @@ memory would not survive leader change.
 
 ### D2. Replicated per-topic mode and commands
 
-`HubTopic.verbose?: boolean` added; absent or `false` means quiet. `/verbose` sets `true`, `/quiet`
-sets `false`; both are rewritten through the existing `topic.bind` command after spreading the
-current topic, so `title`, `threadId`, `pinnedMessageId`, and `createdAt` stay intact, and title
-updates (`updateTopicTitle`) already spread the stored topic, preserving the flag. The router
-gains one action `{ kind: 'verbosity', nodeId, sessionId, threadId, verbose }` for a session-topic
-command addressed to the owner/bot; `/verbose` and `/quiet` outside a known topiced session are
-ignored (no prompt, no mode change) while other commands keep their existing routing. The Hub
-handles the action by proposing the topic update and enqueuing one plain notice in the topic:
-`🔊 Verbose streaming enabled ...` / `🔇 Quiet mode enabled ...` (priority 0). No new `HubCommand`
-type is needed.
+`HubTopic.verbose?: boolean` added; absent or `false` means quiet. Topic creation still uses
+`topic.bind`, while every later mutation goes through one deterministic `topic.patch` command that
+merges only its supplied fields (`title`, `verbose`, `pinnedMessageId`) into the current stored
+topic. `/verbose` sets `verbose: true` and `/quiet` sets `verbose: false`; `updateTopicTitle` and
+`pinTopicMessage` use the same patch command, so concurrent or reordered proposals cannot overwrite
+one another's fields. The router gains one action
+`{ kind: 'verbosity', nodeId, sessionId, threadId, verbose }` for a session-topic command addressed
+to the owner/bot; `/verbose` and `/quiet` outside a known topiced session are ignored (no prompt, no
+mode change) while other commands keep their existing routing. The Hub handles the action by
+proposing the topic patch and enqueuing one plain notice in the topic:
+`🔊 Verbose streaming enabled ...` / `🔇 Quiet mode enabled ...` (priority 0).
 
 ### D3. Artifact guidance
 
@@ -117,6 +118,9 @@ type is needed.
   commands. Mitigation: document that all Hub candidates should be upgraded before using the new
   commands, and that the old leader keeps pre-change behavior until upgraded. A version gate is not
   added because the existing mesh protocol has no capability negotiation for Telegram commands.
+- [Concurrent title refresh, pin update, and `/verbose` proposals] -> Each update is an atomic
+  `topic.patch` in the replicated state machine applied to the then-current topic, so apply order
+  cannot drop a field; deterministic tests cover both proposal interleavings.
 - [Replicated state growth] -> `final.text` duplicates the final assistant message in the Connector
   event queue and the currently unbounded Raft log for that turn; the existing docs already note the
   unbounded log, and the duplicated text is bounded by the assistant output size.

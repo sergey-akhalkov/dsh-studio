@@ -44,8 +44,10 @@
 ## Delta requirements and scenarios
 
 Legend: **M** = modified requirement, **A** = added requirement. Evidence below names the exact
-test or code path; carried base scenarios are marked as unchanged base behavior retained by the
-MODIFIED block.
+test or code path. The base `telegram-bridge` spec is largely single-host wording that predates the
+mesh implementation; scenarios carried into MODIFIED blocks that describe removed single-host
+mechanics are marked **gap (inherited)** and are unchanged by this change (not introduced or
+worsened here).
 
 ### A — Topic verbosity control
 
@@ -55,8 +57,8 @@ MODIFIED block.
 | Quiet is the default | `mesh-hub.test.ts` `sends only the final assistant text on turn end in a quiet default topic`; `suppresses direct GUI prompt echoes in a quiet topic`; `sends session errors and archive notices immediately in a quiet topic`; question-card test runs in a quiet topic |
 | Quiet restores completion-only delivery | `mesh-hub.test.ts` `switches a topic to verbose streaming ...` (second half sends a quiet turn and asserts only final text) |
 | Topic modes are independent | `mesh-hub.test.ts` `keeps verbose and quiet topic modes independent` |
-| Mode survives leader change or restart | Replicated `HubTopic.verbose` through `topic.bind` (`model.ts`), restored in `state.topics`; tests starting from pre-populated verbose topics stream through a fresh Hub instance; existing runtime failover tests exercise state replication |
-| Mode survives title refresh | `mesh-hub.test.ts` `keeps the topic verbosity when a title update races with /verbose`; `updateTopicTitle` re-reads the stored topic after the await; title-refresh assertion in the switch test |
+| Mode survives leader change or restart | Replicated `HubTopic.verbose` through `topic.patch`/`topic.bind` (`model.ts`), restored in `state.topics`; tests starting from pre-populated verbose topics stream through a fresh Hub instance; existing runtime failover tests exercise state replication (indirect test evidence for mode specifically) |
+| Mode survives title refresh | `mesh-hub.test.ts` `keeps the topic verbosity when a title update races with /verbose` and `emits atomic topic patches that survive both proposal apply orders`; `mesh-model.test.ts` `merges topic patches atomically in either order without losing fields`; title-refresh assertion in the switch test |
 
 ### A — Agent artifact prompt guidance
 
@@ -84,11 +86,11 @@ MODIFIED block.
 | Streamed final text is not repeated after switching to quiet | `mesh-hub.test.ts` `switches a topic to verbose streaming with /verbose and back to quiet with /quiet` (dedup assertion: streamed text appears once after `/quiet` + turn-end) |
 | Unstreamed final text is delivered once after switching to verbose | `mesh-hub.test.ts` `delivers a quiet turn final text after /verbose if it was never streamed` |
 | Legacy silent turn-end without final text still completes | `mesh-hub.test.ts` `falls back to a generic completion for a legacy silent turn-end`; empty/whitespace final test |
-| Refused final text is not replayed | `mesh-hub.test.ts` `does not resend a failed streamed assistant identity after a quiet turn end` (outbox `failed` path recorded in `completedOutboxIds`) |
+| Refused final text is not replayed | `mesh-hub.test.ts` `does not resend a failed streamed assistant identity after a quiet turn end` (outbox `failed`/forbidden path recorded in `completedOutboxIds`); the inherited "while delivery is suspended" wording is single-host mechanics, unchanged by this change |
 | Uncertain final text is not resent | `mesh-hub.test.ts` `does not resend an uncertain streamed assistant identity after a quiet turn end` |
 | Turn without text still notifies | `mesh-connector.test.ts` `captures streamed assistant text, errors and a fallback only for an empty turn` and `rate-limits silent turn-end notices per session`; `mesh-hub.test.ts` legacy fallback and `coalesces silent turns without starving outbox delivery` |
 | Paired failure is one message | Pre-existing error path retained unchanged: `connector.ts` emits one `error` event for a turn-end error; no separate `agent/error` event is forwarded (`observeEvent` handles assistant/prompt/turn-end only), so a paired failure cannot produce two messages |
-| Standalone error is one named message | `mesh-hub.test.ts` `sends session errors and archive notices immediately in a quiet topic`; topic routing identifies the session; carried base wording for the error notice retained unchanged |
+| Standalone error is one named message | `mesh-hub.test.ts` `sends session errors and archive notices immediately in a quiet topic`; the error lands in the session's topic; the notice text itself omits the session title (inherited wording, unchanged) |
 
 ### M — Remote input
 
@@ -99,9 +101,9 @@ MODIFIED block.
 | Quiet command is not a prompt | Same router test and switch test |
 | Verbosity command outside a topic is ignored | `mesh-router.test.ts` classification test (`/verbose`, `/quiet` in General or unknown thread → ignore) |
 | General-topic commands still work | Existing tests `creates a session on the selected machine through /new wizard and queues the idea`, `lists root sessions from all machines with machine-grouped actions` |
-| Reply to a settled question is consumed | Carried base behavior; `mesh-hub.test.ts` question-card test plus `mesh-router.test.ts` quoted-card classification |
+| Reply to a settled question is consumed | `hub.ts` `handleReply` closed/expired/superseded branches; `mesh-hub.test.ts` question-card test and `mesh-router.test.ts` quoted-card classification; no direct settled-reply test exists (pre-existing) |
 | General topic routes nothing | Carried base behavior; `hub-router.ts` general-text panel path; `/sessions` test |
-| Selecting a cold session creates its topic | Carried base behavior; `hub.ts` `select-session` action / `ensureTopic`; existing `/sessions` panel tests |
+| Selecting a cold session creates its topic | `hub.ts` `runAction` `select-session` → `ensureTopic`; existing `/sessions` panel tests cover the panel (no direct cold-selection test; pre-existing) |
 
 ### M — Assistant text streaming
 
@@ -112,12 +114,12 @@ MODIFIED block.
 | Duplicate event is ignored | `mesh-model.test.ts` `deduplicates connector events and keeps order until acknowledged`; `seenEventIds`/`events.ingest` state machine |
 | Repeated identity before turn end is not re-sent | `mesh-model.test.ts` `does not re-enqueue a terminal outbox id after failover replay`; `outbox.enqueue` pending/completed id dedup |
 | Tool and reasoning payloads stay private | `surfaces.ts` `assistantTextMessageOf` selects only `type: 'text'` blocks; unchanged connector capture; `mesh-connector.test.ts` capture test |
-| Identity namespaces do not collide | `surfaces.ts` `assistantTextMessageOf` uses `id:` vs `seq:` namespaces; outbox ids include the full event id; unchanged base behavior |
-| Archived session stops streaming | Carried base wording; mesh `connector.ts` filters archived direct prompts and hub archive event is immediate; no new streaming path bypasses it |
+| Identity namespaces do not collide | Mesh connector event ids use the unique event sequence (`${nodeId}:${sessionId}:seq:${event.seq}:assistant`) and outbox item ids include the full event id; inherited message-id namespace wording belongs to the removed single-host bridge; outcome is unique identities (pre-existing event-id scheme, unchanged) |
+| Archived session stops streaming | **gap (inherited)**: mesh filters archived direct prompts in `connector.ts` but has no archive guard on assistant/turn-end delivery; unchanged by this change |
 | Closed turn stays closed | `mesh-hub.test.ts` turn-end identity dedup tests (`does not resend...`, `forwards verbose...`); repeated turn-end ids are deduped by `seenEventIds`/outbox ids |
-| Older turn end keeps newer activity | Carried base behavior; unchanged event ordering/typing path (`connector.ts` activeTurns per session) |
+| Older turn end keeps newer activity | **gap (inherited)**: mesh has no single-host working-marker/turn state; unchanged by this change |
 | Overlapping turns stay independent | Carried base behavior; different turns have distinct turn-end/assistant ids in outbox and event streams; new tests cover per-turn final delivery |
-| Older turn end syncs a title | `mesh-hub.test.ts` `syncs the DSH title into the topic and follows later title changes`; title race test |
+| Older turn end syncs a title | **gap (inherited)** for the working-marker premise; generic title sync is covered by `mesh-hub.test.ts` `syncs the DSH title into the topic and follows later title changes` and the atomic title patch tests |
 
 ### M — Owner-message echo
 
@@ -131,7 +133,7 @@ MODIFIED block.
 | A bridge command is not echoed | `mesh-connector.test.ts` prompt test; `mesh-hub.test.ts` switch test (`peers.prompts` empty); `/new` test |
 | A non-direct user message is not echoed | `mesh-connector.test.ts` prompt test; `ownerPromptMessageOf` requires direct user source |
 | Subagent and fork sessions stay silent | `mesh-connector.test.ts` capture test observes subagent and expects no event; `isRootSession` guard |
-| A suspended echo is refused | Carried base behavior; hub polls/outbox gate (`prepareAudience`/`flushOneOutbox`) unchanged |
+| A suspended echo is refused | **gap (inherited)**: mesh audience gating defers event processing rather than refusing with a warning and marking the echo; unchanged by this change |
 | An archived topic receives no echo | Carried base behavior; archived prompt filter in `connector.ts` and hub topic state unchanged |
 | A duplicate event produces one echo | `events.ingest` `seenEventIds` dedup; `mesh-model.test.ts` deduplicates events; `mesh-connector.test.ts` prompt dedup |
 | Echo order is preserved | `mesh-hub.test.ts` owner-prompt test asserts quote before reply; verbose topic |
