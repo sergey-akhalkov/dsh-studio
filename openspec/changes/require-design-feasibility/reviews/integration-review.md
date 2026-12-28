@@ -1,0 +1,72 @@
+# Integration Review
+
+- **Change**: `require-design-feasibility`
+- **Reviewer**: fresh read-only `subagent_codex` sessions `integration-reviewer-feasibility`
+  (initial) and `integration-recheck` (focused re-review); author is `lead`
+- **Base**: `f9a24b4112`
+- **Reviewed commit**: `0a9b1a3cbb19e1161b32735d63c046e5ab52a4f2`
+- **Prior reviewed commit**: `8caeaae42392`
+- **Verdict**: PASS
+- **Scope**: full diff `f9a24b4112..0a9b1a3cbb19`, proposal, design, both delta specs, tasks,
+  `reviews/spec-review.md`, `reviews/lane-1.md`, `reviews/conformance.md`, delivered guidance,
+  rulebook source/compiled output, tests, generated setup copies and current specs.
+
+## Findings and closure
+
+The integration review at `8caeaae42392` returned FINDINGS for inaccurate line references in
+`reviews/conformance.md`; the implementation itself conformed. The five reference corrections
+(Explore fallback, external-change blockers, research boundary, prototype clauses and delivery
+reassessment) were made in `0a9b1a3cbb19`. The focused re-review verified each corrected reference
+against the actual files, confirmed all other rows were already met, and found no remaining
+inaccurate evidence or uncovered requirement, scenario, goal or decision.
+
+The reviewer confirmed spec and lane review records remain valid, only `reviews/conformance.md`
+changed since `8caeaae42392`, implementation inputs are unchanged from the full-gate commit
+`2f7563b1b`, generated/vendored counterparts match byte-for-byte, delivery guidance measures
+10,222/10,240 UTF-8 bytes, and no out-of-scope edits, secrets or machine-specific absolute paths
+were introduced.
+
+## Conformance matrix
+
+Every delta requirement and scenario is `met`; the detailed evidence locations are in
+`reviews/conformance.md`, verified row by row by the integration reviewer.
+
+| Delta requirement / scenario | Result |
+| --- | --- |
+| `openspec-explore` — Feasible option verification in Explore | met |
+| Option verified against real contracts | met |
+| Collaboration suspended or Codex unavailable | met |
+| Missing or future capability | met |
+| Unapproved external change | met |
+| Unsettled critical assumption | met |
+| Research boundary preserved | met |
+| `openspec-explore` — Verified prototype mechanisms in Explore | met |
+| Prototype shows verified mechanism | met |
+| `openspec-delivery-flow` — Verified design feasibility before options | met |
+| Option recorded with evidence | met |
+| Direct Propose shows no unverified prototype | met |
+| Out-of-scope or unavailable dependency | met |
+| `openspec-delivery-flow` — Prototype mapping and feasibility reassessment | met |
+| Approved prototype maps to mechanisms | met |
+| Platform base or scope changes | met |
+| `openspec-delivery-flow` — Spec review precedes the human handoff (modified) | met |
+| Plan reaches the user only after PASS | met |
+| Plan edit after PASS | met |
+| Checkbox-only progress does not stale the plan | met |
+| Spec-less change | met |
+| Review criteria | met |
+| No runtime reproduction required | met |
+
+Proposal goals and design decisions D1–D3, delivery boundaries/local precedence, non-goals,
+provider lifecycle/migration and the byte budget are also `met`.
+
+The reported full gate (503 tests, TypeScript, Biome, generation check and repository validation)
+remains applicable because implementation inputs are unchanged since `2f7563b1b`.
+
+## Limits and next actions
+
+The reviewer did not rerun write-producing checks; the gate results remain author-reported and
+were inspected for plausibility and coverage. No visible runtime behavior changed, so no GIF
+capture is required. PR task 2.6 remains open pending owner authorization; branch refresh, any
+required re-verification and mergeability confirmation remain prerequisites before publication.
+No code changes follow this PASS before PR preparation.
