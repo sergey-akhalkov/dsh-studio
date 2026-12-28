@@ -23,3 +23,13 @@ Non-blocking notes: the test does not explicitly assert the "other user-facing f
 "When ... is available" condition, and the RED step was verified from the old commit rather than a
 separate RED commit. The review was scoped to lane 2; the full repository gate is a final-group
 concern.
+
+## Final merged review — PASS at `0b33b128c` (HEAD `3063934fe`)
+
+After merging origin/main (which added the code-first contract rule and test), the contract keeps
+main's line verbatim and adds the shortened artifact rule: `With telegram_send_file, send finished
+HTML reports, GIFs, screenshots, and other user files to Telegram before ending the turn.` The asset
+is 1197 UTF-8 bytes (limit 1200) and the registered section with footer is 1335 bytes (limit 1600);
+the vendored copy matches byte-for-byte; the adapted prompt test fails on the old branch contract and
+the working-principles suite passes 3 files / 17 tests. Non-blocking notes: the test does not
+explicitly assert the `With` condition or "other user files"; the full gate was run by the lead.

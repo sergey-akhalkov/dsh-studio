@@ -25,3 +25,17 @@ The reviewer confirmed all three blockers closed and the additional dedup/indepe
 - Biome on the changed files: clean.
 - `node scripts/generate.ts --check`: 803 generated files match for 25 plugins.
 - Working tree clean; no live Telegram bot or real failover was run in this lane review.
+
+## Follow-up reviews — atomic topic patches and merge (final PASS at `3063934fe`)
+
+- `f0952f43e`: the integration-found lost-update race between concurrent topic proposals was fixed
+  with the replicated `topic.patch` command merging only supplied fields; `updateTopicTitle`,
+  `pinTopicMessage`, and `handleVerbosity` use it, `topic.bind` remains for creation, and
+  deterministic both-order tests were added in `mesh-model.test.ts` and `mesh-hub.test.ts`.
+  Reviewer `lane1-reviewer` returned PASS (Telegram package 195 tests, targeted model+hub+router 60
+  tests, tsc/Biome/gen:check clean).
+- Merge `0b33b128c` / final HEAD `3063934fe`: only main's comment/test-fixture-path changes touched
+  the package, and the plugin README was adapted to main's docs-free structure while retaining
+  quiet default, `/verbose`/`/quiet`, artifact guidance, and accurate rolling-upgrade warnings.
+  Reviewer `lane1-reviewer` returned PASS (Telegram package 195 tests, tsc, Biome, gen:check 803,
+  clean tree).

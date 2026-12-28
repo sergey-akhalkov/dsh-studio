@@ -57,3 +57,37 @@ missing/empty/whitespace final uses the fallback. The amendment updates proposal
 and adds the delta-spec scenario `Unstreamed final text is delivered after switching to verbose`.
 `openspec validate default-quiet-telegram --strict` passes and the reviewer confirmed the plan
 matches the final code and tests with no blocking findings.
+
+## Amendment review — atomic topic patches and mixed-version rollout (commits `f0952f43e` … `1094259eb`)
+
+- Reviewer: `spec-reviewer`, fresh read-only subagent session (not the author)
+- Reviewed commits: `7ea577ace`, `1094259eb`, `90dc663de`
+- Verdict: PASS
+- Date: 2026-12-28
+
+Integration review found a lost-update race when topic title/pin/verbosity updates wrote full
+`topic.bind` snapshots. The plan now specifies the new replicated `topic.patch` command that merges
+only supplied fields into the current topic, used by `updateTopicTitle`, `pinTopicMessage`, and
+`handleVerbosity`, with both-order regression tests. The amendment also documents the mixed-version
+hazard accurately: old followers have no handler for `topic.patch`, so their state machine yields no
+state and the replica becomes invalid/diverges; an old leader may overwrite fields through stale
+`topic.bind` and treats `/verbose` or `/quiet` as prompts. Safe order: update followers first and
+the old leader last (or stop-the-world), with no new leader or patch until every voter is upgraded
+and no `/verbose`/`/quiet` in a mixed cluster. The reviewer confirmed all blocking findings closed
+and the plan matches code, tests, docs, and conformance.
+
+## Amendment review — merge with origin/main docs removal and code-first contract (commit `3063934fe`)
+
+- Reviewer: `spec-reviewer`, fresh read-only subagent session (not the author)
+- Reviewed commit: `3063934fe` (merged code revision `0b33b128c`)
+- Verdict: PASS
+- Date: 2026-12-28
+
+`origin/main` removed the root `docs/` folder and added a code-first rule to the working-principles
+contract. The amendment drops this change's former edits to `docs/telegram.md`, `docs/plugins.md`,
+and `docs/principles.md`, records documentation in the plugin README, root README Telegram row,
+source, tests, and delta spec, keeps the main code-first contract line alongside the shortened
+artifact rule (`With telegram_send_file, ... to Telegram before ending the turn`, 1197-byte asset,
+1335-byte registered section), and updates conformance to the merged gate (verify:changed 34 files /
+366 tests, build diff clean, gen:check 803, validate:repo 1799, composition/installer passed, strict
+valid). `openspec validate default-quiet-telegram --strict` passes; no blocking findings remain.

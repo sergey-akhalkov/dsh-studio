@@ -32,3 +32,18 @@ At HEAD `de585afd2`, the reviewer confirmed the plan matches the final behavior,
 and vendored setup files match sources (`pnpm gen:check`: 803 files), `pnpm validate:repo` clean,
 Biome clean, `git diff --check` clean, and working tree clean. Narrow tests and byte-identical lib
 compilation were verified on the unchanged files since `d29c1e2fb` (81 tests across 8 files).
+
+## Later rounds — atomic patches, mixed-version wording, merge with main (PASS at `3063934fe`)
+
+- `90dc663de`: reviewer confirmed old-follower wording corrected everywhere (no handler for
+  `topic.patch` yields no state / invalid replica, not "ignore"), and conformance records the actual
+  post-fix installer exit code 0. PASS.
+- Merge `0b33b128c` / `3063934fe`: origin/main removed the root `docs/` folder and added the
+  code-first contract line. Merge resolution dropped our three `docs/*.md` edits, adapted the
+  plugin README and root README Telegram row to the docs-free structure, shortened the contract rule
+  to fit 1200 bytes (asset 1197, registered with footer 1335), and regenerated vendored outputs;
+  conformance was updated to merged revision `0b33b128c` and merged gate evidence (verify:changed
+  34 files / 366 tests, build-diff-clean, gen:check 803, validate:repo 1799, composition and
+  installer passed, strict valid). Reviewer `lane3-reviewer` returned PASS on HEAD `3063934fe`:
+  vendored README matches source, no docs/ links remain, docs/plan/conformance consistent, tree
+  clean and Biome/gen:check clean.
