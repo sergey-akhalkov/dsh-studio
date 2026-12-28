@@ -154,7 +154,9 @@ across machines. Voice notes and files sent in a session topic become normal use
 through the built-in speech service, files through DSH attachments), and the agent can share GIFs,
 HTML, and other artifacts back with `telegram_send_file`; an always-on prompt section, the tool
 description, and the working-principles fallback tell agents to send finished HTML reports or
-pages, GIFs, screenshots, images, and PDFs to Telegram because `present` alone does not send them.
+pages, GIFs, screenshots, images, and PDFs to Telegram because `present` alone does not send them;
+the prompt section is registered only while the bridge runtime is active, while the tool
+description and fallback rule are always present and conditioned on tool availability.
 The setup bundle
 enables `dsh-studio-telegram`; a profile patch
 with the machine-local token, owner id, group id, and optional `instanceId` starts automatic LAN

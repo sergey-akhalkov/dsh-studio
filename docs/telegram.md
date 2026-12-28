@@ -132,8 +132,8 @@ sessions, report events and relay interactive requests; they never poll the shar
   by extension. File bytes travel in bounded chunks over authenticated mesh RPC to the active Hub,
   which sends them only through its leader-lease gate; chunks stay in Hub memory and are never
   stored in Raft. A failed or unknown upload outcome is reported to the agent and is not retried
-  automatically. The tool is available only in a live root session and only while the bridge has an
-  active runtime. While that runtime is active the plugin also registers an always-on
+  automatically. The tool is available only in a live root session, and a call without an active
+  runtime is refused. While that runtime is active the plugin also registers an always-on
   `dsh-studio:telegram-bridge` prompt section (at most 600 UTF-8 bytes) telling agents that
   root-session replies mirror to Telegram and to send finished HTML reports or pages, GIFs,
   screenshots, images, and PDFs with `telegram_send_file` before ending the turn, because

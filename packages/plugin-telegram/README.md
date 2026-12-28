@@ -21,8 +21,10 @@ The default **automatic LAN mesh** runs every Host as a Connector + Raft voter +
 configured Hub discovers enabled PCs on the LAN and offers them in Telegram; selected PCs receive the
 bot token, owner/chat ids and cluster roster encrypted and join as full Hub candidates through Raft
 joint consensus. One quorum-elected leader with a renewable lease is the only Telegram consumer.
-Assistant replies are rendered as Telegram HTML, and direct GUI prompts are echoed once as a quoted
-`You:` message; prompts admitted from Telegram are not echoed. See
+Topics are quiet by default: a completed turn sends one completion with its final assistant reply
+rendered as Telegram HTML, while intermediate assistant text and GUI prompt echoes stay suppressed.
+`/verbose` in a topic restores constant streaming and the quoted `You:` echo of direct GUI prompts
+(prompts admitted from Telegram are never echoed). See
 [LAN mesh mode](../../docs/telegram.md#lan-mesh-mode) for firewall ports, enrollment security,
 `/machines`, `/sessions`, `/new`, `/stop`, `/inbox`, failover and limits. An explicit `mesh` object
 keeps the advanced static mutual-TLS mode (`node scripts/telegram-mesh-cluster.ts init` and
@@ -144,12 +146,13 @@ description carries the same artifact list and caveat, and the always-on working
 fallback contract includes one equivalent rule conditioned on `telegram_send_file` availability.
 An enabled joinable node without a wired runtime registers no Telegram prompt section.
 
-Each direct owner prompt typed in the GUI is echoed once into its root session's topic as one new
-Telegram HTML message, `<blockquote>You: <escaped text></blockquote>`, with the `You:` label added by
-the bridge and owner Markdown or literal HTML kept literal. The echo arrives before the assistant
-reply it produced. Telegram-admitted prompts (including a `/new` idea), commands, question replies,
-subagent and fork sessions, and archived topics are not echoed. An oversized echo is trimmed to the
-message budget with its blockquote closed.
+In a verbose topic, each direct owner prompt typed in the GUI is echoed once into its root session's
+topic as one new Telegram HTML message, `<blockquote>You: <escaped text></blockquote>`, with the
+`You:` label added by the bridge and owner Markdown or literal HTML kept literal. The echo arrives
+before the assistant reply it produced. A quiet topic (the default) sends no GUI prompt echo and
+receives only the turn's final completion. Telegram-admitted prompts (including a `/new` idea),
+commands, question replies, subagent and fork sessions, and archived topics are not echoed. An
+oversized echo is trimmed to the message budget with its blockquote closed.
 
 All cluster nodes run a Connector, a Raft voter, and a standby Hub; only the elected leader with a
 valid lease polls Telegram and sends messages. Incoming Telegram pages and outgoing sends are
