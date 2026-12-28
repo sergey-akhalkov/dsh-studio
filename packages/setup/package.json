@@ -14,6 +14,7 @@
     "dsh": ">=0.4.0-rc.1"
   },
   "dependencies": {
+    "@dsh-studio/mesh-core": "11.0.0-rc76",
     "@dsh-studio/plugin-admin-indicator": "11.0.0-rc76",
     "@dsh-studio/plugin-answer-page": "11.0.0-rc76",
     "@dsh-studio/plugin-computer-use-recorder": "11.0.0-rc76",
@@ -32,6 +33,7 @@
     "@dsh-studio/plugin-ponytail": "11.0.0-rc76",
     "@dsh-studio/plugin-question-timeout": "11.0.0-rc76",
     "@dsh-studio/plugin-refactoring": "11.0.0-rc76",
+    "@dsh-studio/plugin-remote-agents": "11.0.0-rc76",
     "@dsh-studio/plugin-rtk": "11.0.0-rc76",
     "@dsh-studio/plugin-rust": "11.0.0-rc76",
     "@dsh-studio/plugin-selection-sync": "11.0.0-rc76",
@@ -46,6 +48,7 @@
     "yaml": "2.9.1"
   },
   "bundleDependencies": [
+    "@dsh-studio/mesh-core",
     "@dsh-studio/plugin-admin-indicator",
     "@dsh-studio/plugin-answer-page",
     "@dsh-studio/plugin-computer-use-recorder",
@@ -64,6 +67,7 @@
     "@dsh-studio/plugin-ponytail",
     "@dsh-studio/plugin-question-timeout",
     "@dsh-studio/plugin-refactoring",
+    "@dsh-studio/plugin-remote-agents",
     "@dsh-studio/plugin-rtk",
     "@dsh-studio/plugin-rust",
     "@dsh-studio/plugin-selection-sync",
