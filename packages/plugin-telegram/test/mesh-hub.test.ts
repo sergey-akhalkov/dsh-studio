@@ -2073,4 +2073,153 @@ describe('mesh Hub', () => {
     expect(machine.state.topics['laptop\u0000s-laptop']?.verbose).toBeUndefined()
     hub.stop()
   })
+
+  it('sends session errors and archive notices immediately in a quiet topic', async () => {
+    const topics = {
+      'desk\u0000s-desk': {
+        nodeId: 'desk',
+        sessionId: 's-desk',
+        threadId: 55,
+        title: 'Desk task',
+        createdAt: 1,
+      },
+    }
+    const { hub, telegram } = setup({ topics })
+    await hub.handleRpc('desk', 'hub.events', {
+      nodeId: 'desk',
+      events: [
+        {
+          id: 'desk:s-desk:turn:1:error:1',
+          nodeId: 'desk',
+          kind: 'error',
+          sessionId: 's-desk',
+          seq: 1,
+          text: 'boom',
+          turn: 1,
+          title: 'Desk task',
+          createdAt: 1,
+        } satisfies ConnectorEvent,
+        {
+          id: 'desk:s-desk:archived',
+          nodeId: 'desk',
+          kind: 'session-archived',
+          sessionId: 's-desk',
+          seq: 0,
+          createdAt: 2,
+        } satisfies ConnectorEvent,
+      ],
+    })
+    hub.start()
+    await waitFor(() =>
+      telegram.sent.some((entry) => entry.threadId === 55 && entry.text.includes('boom')),
+    )
+    await waitFor(() =>
+      telegram.sent.some((entry) => entry.threadId === 55 && entry.text.includes('archived')),
+    )
+    hub.stop()
+  })
+
+  it('forwards verbose assistant messages in order without a turn-end duplicate', async () => {
+    const topics = {
+      'desk\u0000s-desk': {
+        nodeId: 'desk',
+        sessionId: 's-desk',
+        threadId: 55,
+        title: 'Desk task',
+        createdAt: 1,
+        verbose: true,
+      },
+    }
+    const { hub, machine, telegram } = setup({ topics })
+    await hub.handleRpc('desk', 'hub.events', {
+      nodeId: 'desk',
+      events: [
+        {
+          id: 'desk:s-desk:seq:1:assistant',
+          nodeId: 'desk',
+          kind: 'assistant',
+          sessionId: 's-desk',
+          seq: 1,
+          text: 'First',
+          title: 'Desk task',
+          createdAt: 1,
+        } satisfies ConnectorEvent,
+        {
+          id: 'desk:s-desk:seq:2:assistant',
+          nodeId: 'desk',
+          kind: 'assistant',
+          sessionId: 's-desk',
+          seq: 2,
+          text: 'Second',
+          title: 'Desk task',
+          createdAt: 2,
+        } satisfies ConnectorEvent,
+        {
+          id: 'desk:s-desk:turn:1:done',
+          nodeId: 'desk',
+          kind: 'turn-end',
+          sessionId: 's-desk',
+          seq: 3,
+          text: 'Turn completed.',
+          turn: 1,
+          notify: false,
+          final: { seq: 2, text: 'Second' },
+          title: 'Desk task',
+          createdAt: 3,
+        } satisfies ConnectorEvent,
+      ],
+    })
+    hub.start()
+    await waitFor(() => telegram.sent.some((entry) => entry.text === 'Second'))
+    await waitFor(() => machine.state.pendingEvents.length === 0)
+    await waitFor(() => machine.state.outbox.length === 0)
+    expect(telegram.sent.map((entry) => entry.text)).toEqual(['First', 'Second'])
+    hub.stop()
+  })
+
+  it('splits a quiet final completion into ordered HTML parts', async () => {
+    const { hub, machine, telegram } = setup()
+    const finalText = '**bold** '.repeat(900)
+    await hub.handleRpc('desk', 'hub.events', {
+      nodeId: 'desk',
+      events: [
+        {
+          id: 'desk:s-desk:seq:1:assistant',
+          nodeId: 'desk',
+          kind: 'assistant',
+          sessionId: 's-desk',
+          seq: 1,
+          text: 'progress',
+          title: 'Desk task',
+          createdAt: 1,
+        } satisfies ConnectorEvent,
+        {
+          id: 'desk:s-desk:turn:1:done',
+          nodeId: 'desk',
+          kind: 'turn-end',
+          sessionId: 's-desk',
+          seq: 2,
+          text: 'Turn completed.',
+          turn: 1,
+          notify: false,
+          final: { seq: 1, text: finalText },
+          title: 'Desk task',
+          createdAt: 2,
+        } satisfies ConnectorEvent,
+      ],
+    })
+    hub.start()
+    await waitFor(() => telegram.sent.filter((entry) => entry.parseMode === 'HTML').length > 1)
+    await waitFor(() => machine.state.pendingEvents.length === 0)
+    await waitFor(() => machine.state.outbox.length === 0)
+    expect(telegram.sent.some((entry) => entry.text === 'progress')).toBe(false)
+    const parts = telegram.sent.filter((entry) => entry.parseMode === 'HTML')
+    expect(parts.length).toBeGreaterThan(1)
+    for (const part of parts) {
+      expect(part.text).toContain('<b>bold</b>')
+      expect(part.text).not.toContain('**')
+      expect(part.threadId).toBe(parts[0]?.threadId)
+    }
+    hub.stop()
+  })
 })
