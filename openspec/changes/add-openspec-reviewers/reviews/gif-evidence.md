@@ -3,6 +3,9 @@
 - **Artifact**: `openspec/changes/add-openspec-reviewers/reviews/reviewer-settings.gif`
 - **Artifact metadata**: 880×630, 4 frames (2000/2600/1800/2600 ms, loop 0), 125,364 bytes,
   SHA-256 `25806d5495132d0292ab35946b170db30fbb2a293180d4dce7acf74a60900133`.
+- **PR attachment**: [PR #82](https://github.com/sergey-akhalkov/dsh-studio/pull/82) — uploaded UI
+  asset `https://github.com/user-attachments/assets/395ae2d4-f0df-46b3-a678-14ab652b5b43` in the
+  PR body.
 - **Environment**: isolated throwaway `DSH_HOME` under `.tmp/gif-home`, profile created from the web
   template, local setup bundle linked from this worktree, Codex subagent bundle installed; the
   profile patch seeded `reviewers` `spec: codex`, `lane: codex`, `integration: claude` so both the
@@ -35,4 +38,4 @@
 
 No credentials, tokens, session content or unrelated application data are included in the frames.
 The temporary host was stopped after capture. The GIF is committed under the change reviews
-directory for PR attachment; the PR body should link it when the PR is opened.
+directory and is attached to PR #82.
