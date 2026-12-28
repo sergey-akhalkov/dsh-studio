@@ -31,7 +31,7 @@
   run the bounded task-scoped simplification pass over this task's rulebook and test changes
   before lane review; keep behavior, contracts and tests green, and record the result or "no safe
   task-scoped simplification" in the task progress note without adding an artifact.
-- [ ] 1.3 Lane review — a fresh independent read-only reviewer checks tasks 1.1–1.2 against the
+- [x] 1.3 Lane review — a fresh independent read-only reviewer checks tasks 1.1–1.2 against the
   delta spec and design, confirms guidance delivery, semantic preservation, byte budget, rulebook
   match and test evidence, and records PASS or blockers in
   `openspec/changes/add-green-refactor-pass/reviews/lane-1.md`.
