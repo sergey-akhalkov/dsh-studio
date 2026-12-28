@@ -1,6 +1,6 @@
 /** Stable private marker at the start of the packaged Automation-task prompt. */
 export const TASK_MARKER = '<!-- dsh-studio:weekly-git-cleanup owner=primary template=1 -->';
-export const TEMPLATE_VERSION = 1;
+export const TEMPLATE_VERSION = 2;
 export const REGISTRY_PLACEHOLDER = '{{WORKSPACE_REGISTRY_FILE}}';
 /**
  * Render the packaged prompt for this Host. The asset must still carry the
