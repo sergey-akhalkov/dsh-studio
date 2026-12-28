@@ -2,8 +2,7 @@
 
 ## OpenSpec delivery guidance (dsh-studio)
 
-Single source for OpenSpec flow in the Propose, Update and Apply skills; config holds repo facts
-and local checks.
+Single source for OpenSpec flow; config holds repo facts and local checks.
 
 ### Scope and consent
 
@@ -40,14 +39,14 @@ approves neither plan nor elaboration. Reference/UX changes need renewed user ap
 
 ### Author and reviewer independence
 
-- Lead authors/repairs proposal, design, delta specs, tasks unless user names another author.
-  Reviewer is fresh read-only, never plan author; if Codex authored it, lead or another fresh
-  context reviews. Codex may research/review.
+- Lead authors/repairs the plan unless user names another author. Reviewer is fresh read-only,
+  never plan author; if Codex authored it, lead or another fresh context reviews. Codex may
+  research/review.
 - Before any Codex call and before every reviewer call, including Claude, Subagent, a fallback and
   a repeated round, replace credentials, tokens, keys and secret values with synthetic markers and
   name the redacted categories without exposing values.
 - A reviewer never edits files or writes PASS for unreviewed/failed work; failed/unavailable review
-  isn't completed or approval.
+  is not approval.
 
 ### Model spec review before the human
 
@@ -80,20 +79,21 @@ approves neither plan nor elaboration. Reference/UX changes need renewed user ap
 - Every lane is top-level `## N.` with owned paths; independent lanes name paths in headings, else
   one constraint (hot file, generated output, serial gate). Shared files, generated
   output, full gates and contracts stay in serial tail. Parallel lanes use separate worktrees
-  with disjoint paths/state; commit frozen shared contracts first. Workers get only the task,
-  owned paths, interface, constraints and verification command, never the author's conversation.
+  with disjoint paths/state; commit frozen shared contracts first. Workers get only task, owned
+  paths, interface, constraints and verification command, never author conversation.
 - Each lane ends with tracked `N.x Lane review` for its implementation tasks; check it only after
   independent PASS covers all (a one-task lane's review is its task review). It verifies tasks,
   revert-failing tests, surrounding contracts, error paths and boundaries. Reviewer gets lane
-  tasks, lane-base diff, results and specs/design, never the checkbox.
+  tasks, diff, results and specs/design, never the checkbox.
 - New code invalidates lane PASS; parallel reviews may run concurrently; PASS precedes merge.
 - One checkbox is one verifiable deliverable with exact files/interfaces, verification.
   Behavior changes name failing test first, expected RED, minimal implementation, bounded
   simplification after GREEN before lane review, post-fix result; bugs name original-trigger
-  regression. The pass removes removable task-scoped paths/state/duplicate rules, keeps
-  behavior/contracts/tests, and may report "no safe simplification"; no artifact. Refactors green
-  before/after; docs/config/generated output name lint/build/schema check. No checkboxes for
-  writing/running tests/commits; TDD isn't ritual for non-behavioral work.
+  regression. The pass removes removable paths/state/duplicate rules within the task and direct
+  dependencies, keeps behavior/contracts/tests, may report "no safe simplification", and adds no
+  separate artifact, checkbox or review. Refactors green before/after; docs/config/generated
+  output name lint/build/schema check. No checkboxes for writing/running tests/commits; TDD isn't
+  ritual for non-behavioral work.
 
 ### Review records and validity
 
@@ -115,8 +115,8 @@ Nothing follows.
 
 Before conformance, run a bounded seam pass over the merged diff: remove duplicate
 mechanisms, state/rules and unnecessary adapters; keep behavior/contracts/tests; if code changes,
-refresh affected lane reviews and checks; allow "no safe simplification"; large refactors stay
-separate; no artifact or gate.
+refresh affected lane reviews and checks; allow "no safe simplification"; no artifact or gate.
+Neither pass starts repo-wide or architectural restructuring; use a separate change.
 
 1. **Conformance.** Map every delta requirement/scenario, proposal goal, design decision,
    approved prototype state/flow to code/test evidence; fix gaps. Capture final
@@ -131,14 +131,13 @@ separate; no artifact or gate.
    evidence for every requirement/scenario; any gap, missing row or proposal/design contradiction
    blocks PASS. It compares final visual/interaction evidence with the approved reference; missing
    evidence or unexplained differences block PASS unless the user approved the deviation in
-   `design.md` and current spec review covers it. First round full; later rounds check changed
-   inputs/prior findings. New code, merges, conflicts, base updates or changed/contradictory
+   `design.md` and current spec review covers it. First round full; later rounds check changes
+   and prior findings. New code, merges, conflicts, base updates or changed/contradictory
    comparison evidence invalidate PASS. Record conformance matrix, comparison and verdict in
    `reviews/integration-review.md`. No PR before PASS.
 4. **GIF.** For visible behavior, record and inspect a sanitized GIF of the approved scenario on
    final tree without secrets/unrelated sessions; attach it to PR; for none, state why GIF is not
-   applicable. A local path is not an attachment: leave PR task open without authorized upload. A
-   defect repeats these gates.
+   applicable. A local path is not an attachment: leave PR task open without authorized upload.
 5. **PR.** Before open/update, fetch the target branch (`origin/main` or default): merge or rebase
    it into the working branch. Resolve conflicts, rerun full gate and integration review
    if code/base changed, push, and confirm the PR is mergeable with no merge conflicts before
@@ -146,4 +145,4 @@ separate; no artifact or gate.
    branch-update and mergeability task. Open with change link, review records, gate results, GIF,
    and deferred findings; keep worktree. Opening ends delivery; merging is the human owner's
    task. Agents MUST NOT merge the PR, enable auto-merge or otherwise land it; report the PR link
-   to the user. Merge, spec sync and archive remain human-owned.
+   to the user. Spec sync and archive stay human-owned.

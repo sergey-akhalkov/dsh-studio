@@ -515,15 +515,18 @@ describe('openspec plugin skills', () => {
   it('requires bounded simplification after GREEN and before conformance', () => {
     const text = guidance.replace(/\s+/gu, ' ')
     expect(text).toContain('bounded simplification after GREEN before lane review')
-    expect(text).toContain('removes removable task-scoped paths/state/duplicate rules')
+    expect(text).toContain(
+      'removes removable paths/state/duplicate rules within the task and direct dependencies',
+    )
     expect(text).toContain('keeps behavior/contracts/tests')
     expect(text).toContain('may report "no safe simplification"')
-    expect(text).toContain('no artifact')
+    expect(text).toContain('within the task and direct dependencies')
+    expect(text).toContain('adds no separate artifact, checkbox or review')
+    expect(text).toContain('Neither pass starts repo-wide or architectural restructuring')
     expect(text).toContain('Final serial group: seam pass, conformance, full gate')
     expect(text).toContain('Before conformance, run a bounded seam pass over the merged diff')
     expect(text).toContain('remove duplicate mechanisms, state/rules and unnecessary adapters')
     expect(text).toContain('refresh affected lane reviews and checks')
-    expect(text).toContain('large refactors stay separate')
     expect(text).toContain('no artifact or gate')
   })
 
