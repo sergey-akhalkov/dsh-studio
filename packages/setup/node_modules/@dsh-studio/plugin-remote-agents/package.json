@@ -22,7 +22,8 @@
     "lib/*.js",
     "lib/*.d.ts",
     "cordis.patch.yml",
-    "cordis.fragment.yml"
+    "cordis.fragment.yml",
+    "README.md"
   ],
   "engines": {
     "dsh": ">=0.4.0-rc.1"

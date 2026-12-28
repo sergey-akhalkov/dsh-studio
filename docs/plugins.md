@@ -180,6 +180,26 @@ until the line is removed. The full security model, setup, quorum, failover, lim
 | `approvalWaitMs` | `120000`      | Bounded approval wait before the fail-closed outcome                                                   |
 | `questionTtlMs`  | `900000`      | How long an actionable question message stays answerable                                               |
 
+## Remote agents
+
+[`packages/plugin-remote-agents`](../packages/plugin-remote-agents) is the Host and Client cluster
+plugin, shipped disabled by default. Enabling the bundle exposes only the admin setup page until
+cluster setup is configured with a PC identity; then it starts the cluster service and adds the
+target-PC selector after Creator mode in New Session, the Cluster sidebar block beside Workspaces,
+and the Remote agents section for the bound lead session. Helpers open as full plugin-owned remote
+sessions, not local Subagents.
+
+The plugin keeps its replicated task board and lead binding, explicit worker placement, budgets and
+worktree isolation, owner-device administration and remote lead/helper views. Transport, pairing,
+Raft/snapshots, the generalized node adapter, event queue and owner-proof primitives come from the
+internal library [`packages/mesh-core`](../packages/mesh-core), which is imported directly by
+`plugin-telegram` and `plugin-remote-agents` and is not itself a DSH bundle row, profile bundle
+selection or Cordis service.
+
+Activation states, pairing and roles, owner-device bootstrap and loss limits, local and relayed
+approvals, backup/restore and first-version limits are documented in
+[remote-agents.md](remote-agents.md).
+
 ## Answer pages
 
 [`packages/plugin-answer-page`](../packages/plugin-answer-page) is the DSH adapter over the separately

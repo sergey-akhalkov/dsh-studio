@@ -367,6 +367,31 @@ them in `/inbox` rather than resending. A new leader waits at least the old poll
 becoming active. Two nodes do not form a failover quorum; no majority means no active Hub and the
 phone cannot control the cluster until quorum returns.
 
+### Shared mesh core and state recovery
+
+Telegram's transport, Raft leadership, discovery, node adapter and event queue now come from the
+internal library [`@dsh-studio/mesh-core`](../packages/mesh-core). Telegram keeps its Hub, topics,
+outbox, Telegram state, interaction behavior and automatic or static enrollment policy; no Telegram
+credential is required by the shared library and no Telegram-derived credential authenticates a
+remote-agents node.
+
+The shared Raft core supports versioned snapshots and log compaction, preserving the complete
+Telegram Hub reduced state while excluding full session transcripts, attachments, private keys and
+credentials. On first opening a legacy `telegram-mesh/raft-<node>.json` file, the core writes and
+verifies a pre-compaction backup at `<statePath>.pre-compaction-backup.json` before atomically
+installing the v2 representation. Older binaries fail closed on v2 compacted state without
+rewriting it. To roll back, stop DSH and restore the verified backup before starting the older
+release:
+
+```sh
+dsh-mesh-restore --state "<path to raft-<node>.json>"
+```
+
+The installed entry point ships with `@dsh-studio/mesh-core`; the repository wrapper
+`node scripts/restore-mesh-state.ts --state "<path>"` runs the same code. Corrupt,
+version-mismatched or missing backups are refused. See
+[remote-agents.md](remote-agents.md#state-backup-and-rollback) for the shared storage rules.
+
 ## Migrating an existing installation
 
 Remove `mesh: false` from an old local-bridge profile and keep the token, owner id, chat id and
@@ -416,7 +441,8 @@ rejected as a removed mode.
 - A leader change aborts the in-flight long poll and fences old in-flight Telegram calls. A new
   leader waits at least the old poll window before polling. Two voters need both alive; three
   tolerate one failure; five tolerate two.
-- The Raft log is durable but unbounded. Back up the mesh state directory and add compaction before
-  high-volume long-term use.
+- The Raft log is durable and bounded by versioned snapshots and compaction. Back up the mesh state
+  directory; the shared core also verifies and preserves a pre-compaction legacy backup for
+  downgrade recovery.
 - If the bridge is configured in the setup layer, a profile `cordis.patch.yml` value still wins. Do
   not install the setup bundle and an individual plugin bundle for the same plugin.
