@@ -17,17 +17,26 @@ import {
   stopSession,
   waitForOwnerRequest,
 } from './api.js'
+import { openOwnerPage } from './browser.js'
 import { captureFocusRestorer } from './focus.js'
 import { decisionRequestId, isComposerReadOnly } from './interaction.js'
 import type { Translate } from './locale.js'
 import { targetFromSession } from './selection.js'
 import {
+  clearRemoteReturn,
+  clearSessionOffline,
   createLatestRequestGuard,
   draftKey,
   drafts,
+  isSessionOffline,
+  markSessionOffline,
   mergeHistory,
+  popRemoteReturn,
   preferredOwnerCredential,
   promptCommandId,
+  pushRemoteReturn,
+  remoteAddressKey,
+  remoteReturnStack,
   remoteSelection,
   sessionCache,
   settlePromptCommand,
@@ -271,11 +280,12 @@ function SessionView(props: {
   readonly t: Translate
 }): ReactNode {
   const { target, hostState, services, t } = props
-  const key = draftKey(target.nodeId, target.sessionId)
+  const key = draftKey(target.nodeId, target.sessionId, target)
   const cached = sessionCache.get(key)
   const [result, setResult] = useState<SessionOpenResult | null>(cached?.result ?? null)
   const [history, setHistory] = useState<readonly HistoryEvent[]>(cached?.history ?? [])
-  const [offline, setOffline] = useState(false)
+  const [offline, setOffline] = useState(() => isSessionOffline(key))
+  const [initialized, setInitialized] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -294,9 +304,14 @@ function SessionView(props: {
   const resultRef = useRef(result)
   const historyRef = useRef(history)
   const draftRef = useRef(draft)
-  const offlineRef = useRef(false)
+  const offlineRef = useRef(isSessionOffline(key))
   const requestGuardRef = useRef(createLatestRequestGuard())
   const threadRef = useRef<HTMLDivElement | null>(null)
+  const panelRef = useRef<HTMLDivElement | null>(null)
+  const returnStack = useSyncExternalStore(
+    remoteReturnStack.subscribe,
+    remoteReturnStack.getSnapshot,
+  )
   resultRef.current = result
   historyRef.current = history
   draftRef.current = draft
@@ -309,6 +324,8 @@ function SessionView(props: {
       })
       setOffline(false)
       offlineRef.current = false
+      clearSessionOffline(key)
+      setInitialized(true)
       setError(null)
       const mergedHistory = mergeHistory(historyRef.current, next, append)
       resultRef.current = next
@@ -337,6 +354,8 @@ function SessionView(props: {
         const message = cause instanceof Error ? cause.message : t('read failed')
         setOffline(true)
         offlineRef.current = true
+        markSessionOffline(key)
+        setInitialized(true)
         setError(`${target.nodeId}: ${message}`)
         if (code === 'session-not-found') setResult(null)
       }
@@ -361,7 +380,11 @@ function SessionView(props: {
     let disposed = false
     const load = async (): Promise<void> => {
       try {
-        const next = await fetchRelations(target.sessionId)
+        const next = await fetchRelations(target.sessionId, {
+          nodeId: target.nodeId,
+          ...(target.profileId === undefined ? {} : { profileId: target.profileId }),
+          ...(target.instanceId === undefined ? {} : { instanceId: target.instanceId }),
+        })
         if (!disposed) {
           setRelations({
             kind: next.kind,
@@ -378,7 +401,7 @@ function SessionView(props: {
       disposed = true
       clearInterval(timer)
     }
-  }, [target.sessionId])
+  }, [target.instanceId, target.nodeId, target.profileId, target.sessionId])
 
   useEffect(() => {
     const node = threadRef.current
@@ -392,10 +415,14 @@ function SessionView(props: {
     return () => node.removeEventListener('scroll', onScroll)
   }, [key])
 
+  useEffect(() => {
+    panelRef.current?.focus()
+  }, [key])
+
   const localNodeId = hostState.localNodeId
   const session = result?.session ?? null
   const capability = result?.capabilities
-  const readOnly = isComposerReadOnly(offline, capability?.prompt)
+  const readOnly = isComposerReadOnly(offline, capability?.prompt) || !initialized
   const title = result?.title ?? target.title ?? target.sessionId
   const role =
     session?.role ?? target.role ?? (relations.kind === 'none' ? undefined : relations.kind)
@@ -404,10 +431,12 @@ function SessionView(props: {
   const openRelated = (row: CatalogSession): void => {
     if (row.nodeId === localNodeId) {
       remoteSelection.set(null)
+      clearRemoteReturn()
       services.layout?.selectPanel(null)
       services.uiWorkspace?.openSession(row.sessionId)
       return
     }
+    pushRemoteReturn(target)
     remoteSelection.set(
       targetFromSession(row, {
         ...(result?.clusterId === undefined ? {} : { clusterId: result.clusterId }),
@@ -520,10 +549,7 @@ function SessionView(props: {
         label: owner.label ?? owner.credentialId.slice(0, 8),
       })
       try {
-        if (typeof window === 'undefined' || typeof window.open !== 'function') {
-          throw new Error(t('system browser is not available'))
-        }
-        window.open(handle.url, '_blank', 'noopener,noreferrer')
+        openOwnerPage(handle.url, t)
       } catch (browserError) {
         await failOwnerRequest(
           handle.requestId,
@@ -550,6 +576,7 @@ function SessionView(props: {
             ? cause.message
             : t('decision failed')
       setVerificationError(message)
+      setVerification(null)
       setNotice(message)
     } finally {
       setBusy(false)
@@ -558,8 +585,11 @@ function SessionView(props: {
   }
 
   return (
-    <div
+    <section
+      ref={panelRef}
       className="ra-remote-panel"
+      tabIndex={-1}
+      aria-label={t('Remote session')}
       data-ra-node={target.nodeId}
       data-ra-session={target.sessionId}
     >
@@ -568,9 +598,22 @@ function SessionView(props: {
           <button
             type="button"
             className="ra-icon-btn"
-            title={t('Return to conversation')}
-            aria-label={t('Return to conversation')}
-            onClick={() => services.layout?.selectPanel(null)}
+            title={
+              returnStack.length > 0 ? t('Return to previous session') : t('Return to conversation')
+            }
+            aria-label={
+              returnStack.length > 0 ? t('Return to previous session') : t('Return to conversation')
+            }
+            onClick={() => {
+              const previous = popRemoteReturn()
+              if (previous !== null) {
+                remoteSelection.set(previous)
+                services.layout?.selectPanel('remote-agents-session')
+                return
+              }
+              clearRemoteReturn()
+              services.layout?.selectPanel(null)
+            }}
           >
             ←
           </button>
@@ -796,7 +839,7 @@ function SessionView(props: {
                 ) : (
                   relations.rows.map((row) => (
                     <button
-                      key={`${row.nodeId}:${row.sessionId}`}
+                      key={remoteAddressKey(row)}
                       type="button"
                       className="ra-panel-row"
                       onClick={() => openRelated(row)}
@@ -810,6 +853,9 @@ function SessionView(props: {
                             ? t('Running')
                             : t('Done')}
                         {row.taskId === undefined ? '' : ` · ${row.taskId}`}
+                        {row.updatedAt === undefined
+                          ? ''
+                          : ` · ${new Date(row.updatedAt).toLocaleTimeString()}`}
                       </span>
                     </button>
                   ))
@@ -819,7 +865,7 @@ function SessionView(props: {
           </aside>
         </div>
       </div>
-    </div>
+    </section>
   )
 }
 
@@ -835,7 +881,7 @@ export function RemoteSessionPanel(props: SessionPanelProps): ReactNode {
   }
   return (
     <SessionView
-      key={`${selection.nodeId}:${selection.sessionId}`}
+      key={remoteAddressKey(selection)}
       target={selection}
       hostState={hostState}
       services={props.services}

@@ -1,9 +1,18 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  clearRemoteReturn,
+  clearSessionOffline,
   createHostRuntime,
   createLatestRequestGuard,
+  draftKey,
+  isSessionOffline,
+  markSessionOffline,
   mergeHistory,
+  popRemoteReturn,
   promptCommandId,
+  pushRemoteReturn,
+  remoteAddressKey,
+  remoteReturnStack,
   settlePromptCommand,
   settleStopCommand,
   stopCommandId,
@@ -111,7 +120,14 @@ describe('remote Host runtime store', () => {
     await host.refresh()
     expect(host.catalog.getSnapshot()).toMatchObject({
       loaded: true,
-      peers: [expect.objectContaining({ nodeId: 'pc-b', reachable: true })],
+      peers: [
+        expect.objectContaining({
+          nodeId: 'pc-b',
+          reachable: false,
+          stale: true,
+          error: { code: 'catalog-unavailable', message: 'catalog timeout' },
+        }),
+      ],
       error: 'catalog timeout',
     })
   })
@@ -153,6 +169,49 @@ describe('remote Host runtime store', () => {
     const stoppedAt = fetchMock.mock.calls.length
     await vi.advanceTimersByTimeAsync(10_000)
     expect(fetchMock).toHaveBeenCalledTimes(stoppedAt)
+  })
+})
+
+describe('remote address state isolation', () => {
+  it('keys drafts and caches by cluster, node, profile, instance and session', () => {
+    const base = {
+      clusterId: 'cluster-1',
+      nodeId: 'pc-a',
+      profileId: 'desktop',
+      instanceId: 'instance-a',
+      sessionId: 's-1',
+    }
+    const key = remoteAddressKey(base)
+    expect(key).not.toBe(remoteAddressKey({ ...base, clusterId: 'cluster-2' }))
+    expect(key).not.toBe(remoteAddressKey({ ...base, profileId: 'other' }))
+    expect(key).not.toBe(remoteAddressKey({ ...base, instanceId: 'instance-b' }))
+    expect(key).not.toBe(remoteAddressKey({ ...base, sessionId: 's-2' }))
+    expect(draftKey('pc-a', 's-1', { profileId: 'desktop' })).not.toBe(
+      draftKey('pc-a', 's-1', { profileId: 'other' }),
+    )
+  })
+
+  it('persists offline retry state and the remote return stack across view unmounts', () => {
+    const key = draftKey('pc-b', 's-1')
+    markSessionOffline(key)
+    expect(isSessionOffline(key)).toBe(true)
+    clearSessionOffline(key)
+    expect(isSessionOffline(key)).toBe(false)
+    clearRemoteReturn()
+    const lead = {
+      clusterId: 'cluster-1',
+      nodeId: 'pc-a',
+      profileId: 'default',
+      instanceId: 'default',
+      sessionId: 'lead-1',
+    }
+    const helper = { ...lead, nodeId: 'pc-b', sessionId: 'helper-1' }
+    pushRemoteReturn(lead)
+    pushRemoteReturn(helper)
+    expect(remoteReturnStack.getSnapshot()).toEqual([lead, helper])
+    expect(popRemoteReturn()).toEqual(helper)
+    expect(popRemoteReturn()).toEqual(lead)
+    expect(popRemoteReturn()).toBeNull()
   })
 })
 

@@ -23,9 +23,14 @@ describe('remote-agents Client bundle', () => {
       immediately: true,
       external: [],
     })
-    const registrations: Record<string, unknown>[] = []
+    const registrations: {
+      options: Record<string, unknown>
+      component: (props: never) => unknown
+    }[] = []
     const disposed: Record<string, unknown>[] = []
     const activities: { id: string; order?: number; title: () => string }[] = []
+    const disposedActivities: string[] = []
+    let panelServices: Record<string, unknown> | undefined
     const slots = {
       inject: vi.fn((_name: string, callback: () => unknown) => {
         const dispose = callback()
@@ -33,8 +38,8 @@ describe('remote-agents Client bundle', () => {
           if (typeof dispose === 'function') (dispose as () => void)()
         }
       }),
-      register: vi.fn((options: Record<string, unknown>) => {
-        registrations.push(options)
+      register: vi.fn((options: Record<string, unknown>, component: (props: never) => unknown) => {
+        registrations.push({ options, component })
         return () => {
           disposed.push(options)
         }
@@ -64,21 +69,33 @@ describe('remote-agents Client bundle', () => {
       sessionPanelActivities: {
         register: vi.fn((activity: { id: string; order?: number; title: () => string }) => {
           activities.push(activity)
-          return () => undefined
+          return () => {
+            disposedActivities.push(activity.id)
+          }
         }),
       },
     }
     const disposers: (() => void)[] = []
-    const snapshot = {
+    let snapshot = {
       loaded: true,
       configured: true,
       localNodeId: 'pc-a',
       cluster: { nodeId: 'pc-a', leaderId: 'pc-a' },
     }
+    const stateListeners = new Set<() => void>()
+    const setConfigured = (configured: boolean): void => {
+      snapshot = { ...snapshot, configured }
+      for (const listener of stateListeners) listener()
+    }
     const host = {
       state: {
         getSnapshot: () => snapshot,
-        subscribe: () => () => undefined,
+        subscribe: (listener: () => void) => {
+          stateListeners.add(listener)
+          return () => {
+            stateListeners.delete(listener)
+          }
+        },
       },
       catalog: {
         getSnapshot: () => ({ loaded: true, peers: [] }),
@@ -101,20 +118,32 @@ describe('remote-agents Client bundle', () => {
     workspacesFlag.set(true)
     registerClientSurfaces(ctx as never, host as never, translateEn, {
       workspaces: () => null,
-      remotePanel: () => null,
+      remotePanel: (panel) => {
+        panelServices = panel as Record<string, unknown>
+        return null
+      },
       settings: () => null,
     })
     try {
       expect(registrations).toEqual(
         expect.arrayContaining([
-          { name: 'main', key: 'remote-agents-session' },
           {
-            name: 'settings.section',
-            id: 'remote-agents',
-            order: 210,
-            label: expect.any(Function),
+            options: { name: 'main', key: 'remote-agents-session' },
+            component: expect.any(Function),
           },
-          { name: 'sidebar.workspaces', priority: -100 },
+          {
+            options: {
+              name: 'settings.section',
+              id: 'remote-agents',
+              order: 210,
+              label: expect.any(Function),
+            },
+            component: expect.any(Function),
+          },
+          {
+            options: { name: 'sidebar.workspaces', priority: -100 },
+            component: expect.any(Function),
+          },
         ]),
       )
       expect(activities.map((activity) => [activity.id, activity.order, activity.title()])).toEqual(
@@ -123,6 +152,13 @@ describe('remote-agents Client bundle', () => {
           ['remote-agents-lead', 211, 'Lead agent'],
         ],
       )
+      const main = registrations.find((entry) => entry.options.name === 'main')
+      expect(main).toBeDefined()
+      main?.component({} as never)
+      expect(panelServices?.layout).toBe(services.layout)
+      expect(panelServices?.uiWorkspace).toBe(services.uiWorkspace)
+      setConfigured(false)
+      expect(disposedActivities).toEqual(['remote-agents', 'remote-agents-lead'])
       workspacesFlag.set(false)
       expect(disposed).toEqual(
         expect.arrayContaining([{ name: 'sidebar.workspaces', priority: -100 }]),

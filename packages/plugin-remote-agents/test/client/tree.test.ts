@@ -98,6 +98,7 @@ describe('remote selection identity', () => {
     })
     expect(sameRemoteTarget(target, { ...target })).toBe(true)
     expect(sameRemoteTarget(target, { ...target, profileId: 'other' })).toBe(false)
+    expect(sameRemoteTarget(target, { ...target, profileId: undefined })).toBe(false)
     expect(sameRemoteTarget(target, { ...target, sessionId: 's-2' })).toBe(false)
     expect(sameRemoteTarget(null, target)).toBe(false)
   })

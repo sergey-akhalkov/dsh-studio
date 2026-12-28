@@ -251,6 +251,9 @@ export function registerRemoteAgentsRoutes(ctx, runtime, owner) {
                     return json(200, { ok: true, kind: 'none', rows: [] });
                 }
                 const self = status.nodeId;
+                const requestedNode = url.searchParams.get('node') ?? self;
+                const requestedProfile = url.searchParams.get('profileId') ?? undefined;
+                const requestedInstance = url.searchParams.get('instanceId') ?? undefined;
                 const catalogs = [];
                 try {
                     catalogs.push(await runtime.readModel.catalog());
@@ -272,7 +275,10 @@ export function registerRemoteAgentsRoutes(ctx, runtime, owner) {
                     }
                 }));
                 const allRows = catalogs.flatMap((catalog) => [...catalog.sessions, ...catalog.subagents]);
-                const own = allRows.find((row) => row.nodeId === self && row.sessionId === sessionId);
+                const own = allRows.find((row) => row.nodeId === requestedNode &&
+                    row.sessionId === sessionId &&
+                    (requestedProfile === undefined || row.profileId === requestedProfile) &&
+                    (requestedInstance === undefined || row.instanceId === requestedInstance));
                 if (own === undefined)
                     return json(200, { ok: true, kind: 'none', rows: [] });
                 const sameEndpoint = (row, nodeId, targetSessionId, profileId, instanceId) => nodeId !== undefined &&
@@ -290,7 +296,7 @@ export function registerRemoteAgentsRoutes(ctx, runtime, owner) {
                     return json(200, { ok: true, kind: 'lead', rows: helpers });
                 }
                 if (own.leadSessionId !== undefined) {
-                    const lead = allRows.find((row) => sameEndpoint(row, own.leadNodeId ?? self, own.leadSessionId, own.leadProfileId, own.leadInstanceId));
+                    const lead = allRows.find((row) => sameEndpoint(row, own.leadNodeId ?? own.nodeId, own.leadSessionId, own.leadProfileId, own.leadInstanceId));
                     return json(200, {
                         ok: true,
                         kind: 'helper',

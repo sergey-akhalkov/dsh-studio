@@ -90,11 +90,12 @@ export function registerClientSurfaces(
   })
 
   // One keyed main panel; per-address state lives in the plugin store.
-  ctx.inject(['slots', 'layout'], (scope) => {
+  ctx.inject(['slots', 'layout', 'uiWorkspace'], (scope) => {
     const slots = service<SlotsService>(scope, 'slots')
     const layout = service<LayoutService>(scope, 'layout')
     if (slots === undefined || layout === undefined) return
-    const Panel = () => components.remotePanel({ layout })
+    const uiWorkspace = service<UiWorkspaceLike>(scope, 'uiWorkspace')
+    const Panel = () => components.remotePanel({ layout, uiWorkspace })
     scope.effect(
       () =>
         slots.inject('main', () =>
@@ -114,9 +115,29 @@ export function registerClientSurfaces(
     const layout = service<LayoutService>(scope, 'layout')
     const uiWorkspace = service<UiWorkspaceLike>(scope, 'uiWorkspace')
     const definitions = createActivityDefinitions({ layout, uiWorkspace }, host, t)
-    for (const definition of definitions) {
-      scope.effect(() => activities.register(definition), `remote agents activity ${definition.id}`)
+    let registered = false
+    let disposers: (() => void)[] = []
+    const disposeActivities = (): void => {
+      for (const dispose of disposers.splice(0)) dispose()
+      registered = false
     }
+    const sync = (): void => {
+      const configured = host.state.getSnapshot().configured
+      if (configured && !registered) {
+        registered = true
+        disposers = definitions.map((definition) => activities.register(definition))
+      } else if (!configured && registered) {
+        disposeActivities()
+      }
+    }
+    scope.effect(() => {
+      const off = host.state.subscribe(sync)
+      sync()
+      return () => {
+        off()
+        disposeActivities()
+      }
+    }, 'remote agents activities')
   })
 
   // Admin/settings page.

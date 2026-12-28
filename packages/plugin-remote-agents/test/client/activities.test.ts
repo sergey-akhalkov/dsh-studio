@@ -164,4 +164,34 @@ describe('remote-agents Session panel activities', () => {
     expect(source.getSnapshot()).toEqual([])
     dispose()
   })
+
+  it('clears previously loaded relation rows when a later Host read fails', async () => {
+    vi.useFakeTimers()
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        relationsResponse('lead', [
+          {
+            nodeId: 'pc-b',
+            sessionId: 'helper-1',
+            title: 'Run full suite',
+            status: 'active',
+            running: true,
+            attention: false,
+            attentionCount: 0,
+          },
+        ]),
+      )
+      .mockRejectedValueOnce(new Error('host offline'))
+    vi.stubGlobal('fetch', fetchMock)
+    const definitions = createActivityDefinitions({}, host('pc-a'))
+    const source = definitions[0].observe('lead-1')
+    const dispose = source.subscribe(() => undefined)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(source.getSnapshot()).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(source.getSnapshot()).toEqual([])
+    dispose()
+    vi.useRealTimers()
+  })
 })

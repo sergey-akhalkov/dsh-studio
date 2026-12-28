@@ -6,6 +6,7 @@ import {
   failOwnerRequest,
   waitForOwnerRequest,
 } from './api.js'
+import { openOwnerPage } from './browser.js'
 import { captureFocusRestorer } from './focus.js'
 import type { Translate } from './locale.js'
 import { type NodeRole, roleChangeKinds, roleLabel, roleOfNode } from './roles.js'
@@ -20,13 +21,6 @@ import type { AdminStatus, OwnerDevice } from './types.js'
 export interface SettingsProps {
   readonly host: HostRuntime
   readonly t: Translate
-}
-
-function openOwnerPage(url: string, t: Translate): void {
-  if (typeof window === 'undefined' || typeof window.open !== 'function') {
-    throw new Error(t('system browser is not available'))
-  }
-  window.open(url, '_blank', 'noopener,noreferrer')
 }
 
 function messageOf(error: unknown): string {

@@ -16,6 +16,9 @@ export const RU: Readonly<Record<string, string>> = {
   'no contact yet': 'контакта ещё не было',
   Online: 'Онлайн',
   online: 'онлайн',
+  Checking: 'Проверка',
+  'Checking…': 'Проверка…',
+  checking: 'проверка',
   Offline: 'Офлайн',
   offline: 'офлайн',
   'Needs you': 'Нужно ваше действие',
@@ -47,6 +50,8 @@ export const RU: Readonly<Record<string, string>> = {
   'local Workspaces action failed': 'не удалось выполнить локальное действие Workspaces',
   'Remote Agents: {error} · local Workspaces unavailable in the override':
     'Удалённые агенты: {error} · локальные Workspaces недоступны в переопределении',
+  'Catalog refresh failed: {error}': 'Не удалось обновить каталог: {error}',
+  '{node}: {message}': '{node}: {message}',
   'No paired PCs yet': 'Спаренных ПК пока нет',
   'Loading PCs…': 'Загрузка ПК…',
   'Remote Agents is not configured': 'Удалённые агенты не настроены',
@@ -101,6 +106,8 @@ export const RU: Readonly<Record<string, string>> = {
   'Opens this PC’s loopback owner page for user verification.':
     'Откроет loopback-страницу владельца на этом ПК для проверки пользователя.',
   'Return to conversation': 'Вернуться к разговору',
+  'Return to previous session': 'Вернуться к предыдущей сессии',
+  'Remote session': 'Удалённая сессия',
   '{node} is offline — showing the last loaded history as read-only. Sending and decisions are disabled. Drafts are preserved and not auto-sent. Select Retry to reconnect.':
     '{node} офлайн — показана последняя загруженная история только для чтения. Отправка и решения недоступны. Черновики сохранены и не отправляются автоматически. Нажмите «Повторить», чтобы переподключиться.',
   'Waiting for owner verification ({label}) in the system browser.':

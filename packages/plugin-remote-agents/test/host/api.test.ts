@@ -739,4 +739,75 @@ describe('remote agents Host HTTP routes', () => {
     expect(response.status).toBe(200)
     expect(h.runtime.cluster.denyPairingInvitation).toHaveBeenCalledWith(LOCAL_OWNER_UI, 'inv-1')
   })
+
+  it('resolves relations by full remote session address even when a local session shares the id', async () => {
+    const h = harness()
+    const row = (nodeId: string, sessionId: string, extra: Record<string, unknown>) => ({
+      nodeId,
+      clusterId: 'cluster-1',
+      profileId: 'default',
+      instanceId: 'default',
+      sessionId,
+      title: sessionId,
+      status: 'active',
+      running: false,
+      archived: false,
+      attention: false,
+      attentionCount: 0,
+      ...extra,
+    })
+    const sharedId = 'shared-session'
+    h.readModel.catalog.mockResolvedValueOnce({
+      nodeId: 'pc-a',
+      profileId: 'default',
+      instanceId: 'default',
+      workspaces: [],
+      sessions: [
+        row('pc-a', sharedId, { role: 'lead' }),
+        row('pc-a', 'local-helper', {
+          role: 'helper',
+          leadSessionId: sharedId,
+          leadNodeId: 'pc-a',
+          leadProfileId: 'default',
+          leadInstanceId: 'default',
+        }),
+      ],
+      subagents: [],
+      generatedAt: 1,
+    } as never)
+    h.requestPeer.mockResolvedValueOnce({
+      nodeId: 'pc-b',
+      clusterId: 'cluster-1',
+      profileId: 'default',
+      instanceId: 'default',
+      workspaces: [],
+      sessions: [
+        row('pc-b', sharedId, { role: 'lead' }),
+        row('pc-b', 'remote-helper', {
+          role: 'helper',
+          leadSessionId: sharedId,
+          leadNodeId: 'pc-b',
+          leadProfileId: 'default',
+          leadInstanceId: 'default',
+        }),
+      ],
+      subagents: [],
+      generatedAt: 1,
+    } as never)
+    const response = await call(
+      h.routes,
+      `${ROUTES.relations}?sessionId=${sharedId}&node=pc-b&profileId=default&instanceId=default`,
+    )
+    expect(response.status).toBe(200)
+    await expect(response.json()).resolves.toMatchObject({
+      kind: 'lead',
+      rows: [
+        expect.objectContaining({
+          nodeId: 'pc-b',
+          sessionId: 'remote-helper',
+          profileId: 'default',
+        }),
+      ],
+    })
+  })
 })

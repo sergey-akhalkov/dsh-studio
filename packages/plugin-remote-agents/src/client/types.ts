@@ -83,6 +83,7 @@ export interface PeerState {
   readonly reachable: boolean
   readonly lastContact: number | null
   readonly stale?: boolean
+  readonly checking?: boolean
   readonly catalog?: RemoteCatalog
   readonly error?: { readonly code: string; readonly message: string }
 }
@@ -159,6 +160,7 @@ export interface HostState {
 
 export interface CatalogSnapshot {
   readonly loaded: boolean
+  readonly checking?: boolean
   readonly local?: RemoteCatalog
   readonly peers: readonly PeerState[]
   readonly error?: string

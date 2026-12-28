@@ -174,4 +174,21 @@ describe('remote-agents Client Host API', () => {
       value: 'allowed-once',
     })
   })
+
+  it('addresses relation queries to the remote node, profile and instance', async () => {
+    const fetchMock = vi.fn(async (_url: string) =>
+      jsonResponse({ ok: true, kind: 'none', rows: [] }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(
+      fetchRelations('s 1', {
+        nodeId: 'pc-b',
+        profileId: 'desktop',
+        instanceId: 'instance-b',
+      }),
+    ).resolves.toEqual({ kind: 'none', rows: [] })
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      '/api/plugins/dsh-studio-remote-agents/relations?sessionId=s+1&node=pc-b&profileId=desktop&instanceId=instance-b',
+    )
+  })
 })

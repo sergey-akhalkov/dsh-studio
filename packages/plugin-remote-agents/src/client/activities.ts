@@ -1,10 +1,14 @@
 import { fetchRelations } from './api.js'
 import { type Translate, translateEn } from './locale.js'
-import { type HostRuntime, remoteSelection } from './state.js'
+import { clearRemoteReturn, type HostRuntime, remoteSelection } from './state.js'
 import { type LayoutService, REMOTE_PANEL_ID, type UiWorkspaceLike } from './types.js'
 
 interface ActivityRow {
   readonly nodeId: string
+  readonly clusterId?: string
+  readonly profileId?: string
+  readonly instanceId?: string
+  readonly workspaceId?: string
   readonly sessionId: string
   readonly title: string
   readonly role?: 'lead' | 'helper'
@@ -60,11 +64,22 @@ function buildSource(
     let timer: ReturnType<typeof setInterval> | undefined
     const listeners = new Set<() => void>()
     let inFlight = false
+    const clearRows = (): void => {
+      if (snapshot.length === 0) return
+      signature = '[]'
+      snapshot = []
+      for (const listener of [...listeners]) listener()
+    }
 
     const load = async (): Promise<void> => {
       if (inFlight) return
       inFlight = true
       try {
+        const hostState = host.state.getSnapshot()
+        if (!hostState.configured || hostState.error !== undefined) {
+          clearRows()
+          return
+        }
         const result = await fetchRelations(sessionId)
         const rows =
           (result.kind === 'lead' && kind === 'lead') ||
@@ -77,14 +92,20 @@ function buildSource(
             const localNodeId = host.state.getSnapshot().localNodeId
             if (row.nodeId === localNodeId) {
               remoteSelection.set(null)
+              clearRemoteReturn()
               services.layout?.selectPanel(null)
               services.uiWorkspace?.openSession(row.sessionId)
               return
             }
+            clearRemoteReturn()
             remoteSelection.set({
               nodeId: row.nodeId,
               sessionId: row.sessionId,
               title: row.title,
+              ...(row.clusterId === undefined ? {} : { clusterId: row.clusterId }),
+              ...(row.profileId === undefined ? {} : { profileId: row.profileId }),
+              ...(row.instanceId === undefined ? {} : { instanceId: row.instanceId }),
+              ...(row.workspaceId === undefined ? {} : { workspaceId: row.workspaceId }),
               ...(row.role === undefined ? {} : { role: row.role }),
               ...(row.leadSessionId === undefined ? {} : { leadSessionId: row.leadSessionId }),
               ...(row.taskId === undefined ? {} : { taskId: row.taskId }),
@@ -115,7 +136,7 @@ function buildSource(
           for (const listener of [...listeners]) listener()
         }
       } catch {
-        // Keep the last known rows while a PC or the Host is unavailable.
+        clearRows()
       } finally {
         inFlight = false
       }

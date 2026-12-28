@@ -69,9 +69,54 @@ export function setPreferredOwnerCredential(credentialId: string): void {
 
 export const remoteSelection = new Store<RemoteTarget | null>(null)
 export const localSelection = new Store<string | null>(null)
+export const remoteReturnStack = new Store<readonly RemoteTarget[]>([])
 export const drafts = new Map<string, string>()
-export function draftKey(nodeId: string, sessionId: string): string {
-  return `${nodeId}\u0000${sessionId}`
+export function remoteAddressKey(address: {
+  readonly clusterId?: string
+  readonly nodeId: string
+  readonly profileId?: string
+  readonly instanceId?: string
+  readonly sessionId: string
+}): string {
+  return [
+    address.clusterId ?? '',
+    address.nodeId,
+    address.profileId ?? '',
+    address.instanceId ?? '',
+    address.sessionId,
+  ]
+    .map((part) => encodeURIComponent(part))
+    .join('\u0000')
+}
+export function draftKey(
+  nodeId: string,
+  sessionId: string,
+  address?: Pick<RemoteTarget, 'clusterId' | 'profileId' | 'instanceId'>,
+): string {
+  return remoteAddressKey({ nodeId, sessionId, ...address })
+}
+export function clearRemoteReturn(): void {
+  if (remoteReturnStack.getSnapshot().length > 0) remoteReturnStack.set([])
+}
+export function pushRemoteReturn(target: RemoteTarget): void {
+  remoteReturnStack.set([...remoteReturnStack.getSnapshot(), target])
+}
+export function popRemoteReturn(): RemoteTarget | null {
+  const stack = remoteReturnStack.getSnapshot()
+  const previous = stack.at(-1)
+  if (previous === undefined) return null
+  remoteReturnStack.set(stack.slice(0, -1))
+  return previous
+}
+const offlineSessions = new Set<string>()
+export function markSessionOffline(key: string): void {
+  offlineSessions.add(key)
+}
+export function clearSessionOffline(key: string): void {
+  offlineSessions.delete(key)
+}
+export function isSessionOffline(key: string): boolean {
+  return offlineSessions.has(key)
 }
 const pendingPrompts = new Map<string, { readonly text: string; readonly requestId: string }>()
 const pendingStops = new Map<string, string>()
@@ -173,22 +218,34 @@ export function createHostRuntime(): HostRuntime {
       }
       state.set(nextState)
       if (!nextState.configured) {
-        catalog.set({ loaded: true, peers: [] })
+        catalog.set({ loaded: true, checking: false, peers: [] })
         return
       }
+      const beforeCatalog = catalog.getSnapshot()
+      catalog.set({ ...beforeCatalog, checking: true })
       try {
         const result = await fetchCatalog()
         catalog.set({
           loaded: true,
+          checking: false,
           ...(result.local === undefined ? {} : { local: result.local }),
           peers: result.peers,
         })
       } catch (error) {
         const previous = catalog.getSnapshot()
+        const message = error instanceof Error ? error.message : 'catalog failed'
         catalog.set({
           ...previous,
           loaded: true,
-          error: error instanceof Error ? error.message : 'catalog failed',
+          checking: false,
+          error: message,
+          peers: previous.peers.map((peer) => ({
+            ...peer,
+            reachable: false,
+            stale: true,
+            checking: false,
+            error: peer.error ?? { code: 'catalog-unavailable', message },
+          })),
         })
       }
     } finally {
@@ -213,15 +270,13 @@ export function createHostRuntime(): HostRuntime {
 }
 
 export function sameRemoteTarget(left: RemoteTarget | null, right: RemoteTarget | null): boolean {
-  const sameOptional = (a: string | undefined, b: string | undefined): boolean =>
-    a === undefined || b === undefined || a === b
   return (
     left !== null &&
     right !== null &&
     left.nodeId === right.nodeId &&
     left.sessionId === right.sessionId &&
-    sameOptional(left.clusterId, right.clusterId) &&
-    sameOptional(left.profileId, right.profileId) &&
-    sameOptional(left.instanceId, right.instanceId)
+    left.clusterId === right.clusterId &&
+    left.profileId === right.profileId &&
+    left.instanceId === right.instanceId
   )
 }

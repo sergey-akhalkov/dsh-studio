@@ -222,10 +222,23 @@ export async function adminAction<T = unknown>(body: Record<string, unknown>): P
   return await post<T>('/admin', body)
 }
 
-export async function fetchRelations(sessionId: string): Promise<{
+export interface RelationAddress {
+  readonly nodeId?: string
+  readonly profileId?: string
+  readonly instanceId?: string
+}
+
+export async function fetchRelations(
+  sessionId: string,
+  address?: RelationAddress,
+): Promise<{
   readonly kind: 'lead' | 'helper' | 'none'
   readonly rows: readonly {
     readonly nodeId: string
+    readonly clusterId?: string
+    readonly profileId?: string
+    readonly instanceId?: string
+    readonly workspaceId?: string
     readonly sessionId: string
     readonly title: string
     readonly role?: 'lead' | 'helper'
@@ -238,10 +251,18 @@ export async function fetchRelations(sessionId: string): Promise<{
     readonly updatedAt?: number
   }[]
 }> {
+  const query = new URLSearchParams({ sessionId })
+  if (address?.nodeId !== undefined) query.set('node', address.nodeId)
+  if (address?.profileId !== undefined) query.set('profileId', address.profileId)
+  if (address?.instanceId !== undefined) query.set('instanceId', address.instanceId)
   const data = await get<{
     kind: 'lead' | 'helper' | 'none'
     rows?: readonly {
       readonly nodeId: string
+      readonly clusterId?: string
+      readonly profileId?: string
+      readonly instanceId?: string
+      readonly workspaceId?: string
       readonly sessionId: string
       readonly title: string
       readonly role?: 'lead' | 'helper'
@@ -253,7 +274,7 @@ export async function fetchRelations(sessionId: string): Promise<{
       readonly attentionCount: number
       readonly updatedAt?: number
     }[]
-  }>(`/relations?sessionId=${encodeURIComponent(sessionId)}`)
+  }>(`/relations?${query.toString()}`)
   return { kind: data.kind, rows: data.rows ?? [] }
 }
 

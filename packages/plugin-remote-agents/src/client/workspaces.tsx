@@ -1,7 +1,7 @@
 import { type ReactNode, useEffect, useState, useSyncExternalStore } from 'react'
 import type { Translate } from './locale.js'
 import { isLocalRowSelected, isRemoteRowSelected, targetFromSession } from './selection.js'
-import { type HostRuntime, localSelection, remoteSelection } from './state.js'
+import { clearRemoteReturn, type HostRuntime, localSelection, remoteSelection } from './state.js'
 import { buildCatalogTree, byActivity } from './tree.js'
 import {
   type CatalogSession,
@@ -39,7 +39,9 @@ function sessionPill(
   row: CatalogSession,
   t: Translate,
   reachable = true,
+  checking = false,
 ): { readonly label: string; readonly tone: string } {
+  if (checking) return { label: t('Checking…'), tone: 'checking' }
   if (!reachable) return { label: t('Offline'), tone: 'offline' }
   if (row.attention) return { label: t('Needs you'), tone: 'attention' }
   if (row.running) return { label: t('Running'), tone: 'running' }
@@ -71,6 +73,7 @@ function RemotePcGroup(props: {
         readonly reachable: boolean
         readonly lastContact: number | null
         readonly stale?: boolean
+        readonly checking?: boolean
         readonly catalog?: RemoteCatalog
         readonly roles?: { readonly voter?: boolean; readonly worker?: boolean }
         readonly error?: { readonly code: string; readonly message: string }
@@ -83,9 +86,11 @@ function RemotePcGroup(props: {
   readonly togglePc: (nodeId: string) => void
   readonly collapsedWorkspaces: ReadonlySet<string>
   readonly toggleWorkspace: (key: string) => void
+  readonly checking: boolean
   readonly t: Translate
 }): ReactNode {
   const { peer, services, query, t } = props
+  const checking = props.checking || peer.checking === true
   const catalog = peer.catalog
   const tree = buildCatalogTree(catalog, query, peer.nodeId)
   const collapsed = props.collapsedPcs.has(peer.nodeId)
@@ -98,28 +103,35 @@ function RemotePcGroup(props: {
         aria-expanded={!collapsed}
         onClick={() => props.togglePc(peer.nodeId)}
         title={t('{status} · last contact {time}', {
-          status: peer.reachable ? t('Online') : t('Offline'),
+          status: checking ? t('Checking') : peer.reachable ? t('Online') : t('Offline'),
           time: lastContact,
         })}
       >
         <span aria-hidden="true">{collapsed ? '▸' : '▾'}</span>
         <span
-          className={`ra-dot ${peer.reachable ? 'online' : 'offline'}`}
+          className={`ra-dot ${checking ? 'checking' : peer.reachable ? 'online' : 'offline'}`}
           role="img"
-          aria-label={t(peer.reachable ? 'online' : 'offline')}
+          aria-label={t(checking ? 'checking' : peer.reachable ? 'online' : 'offline')}
         />
         <span className="ra-pc-name">{peer.label || peer.nodeId}</span>
         {peer.nodeId === props.leaderId ? <span className="ra-badge">{t('leader')}</span> : null}
       </button>
       {collapsed ? null : (
         <section aria-label={t('{label} workspaces', { label: peer.label || peer.nodeId })}>
+          {peer.error === undefined ? null : (
+            <div className="ra-error" role="status">
+              {t('{node}: {message}', { node: peer.nodeId, message: peer.error.message })}
+            </div>
+          )}
           {catalog === undefined || catalog.workspaces.length === 0 ? (
             <div className="ra-empty">
-              {peer.reachable
-                ? t('No workspaces reported')
-                : catalog === undefined
-                  ? t('PC offline · last contact {time}', { time: lastContact })
-                  : t('Offline · last known tree · {time}', { time: lastContact })}
+              {checking
+                ? t('Checking…')
+                : peer.reachable
+                  ? t('No workspaces reported')
+                  : catalog === undefined
+                    ? t('PC offline · last contact {time}', { time: lastContact })
+                    : t('Offline · last known tree · {time}', { time: lastContact })}
             </div>
           ) : (
             tree.map(({ key, workspace, sessions: rows }) => {
@@ -143,7 +155,7 @@ function RemotePcGroup(props: {
                     <div className="ra-empty">{t('No sessions')}</div>
                   ) : (
                     rows.map((row) => {
-                      const pill = sessionPill(row, t, peer.reachable)
+                      const pill = sessionPill(row, t, peer.reachable, checking)
                       const selected = isRemoteRowSelected(
                         props.activePanel,
                         props.selected,
@@ -159,6 +171,7 @@ function RemotePcGroup(props: {
                           }`}
                           aria-current={selected ? 'true' : undefined}
                           onClick={() => {
+                            clearRemoteReturn()
                             remoteSelection.set(targetFromSession(row, catalog))
                             services.layout?.selectPanel(REMOTE_PANEL_ID)
                           }}
@@ -303,6 +316,11 @@ export function WorkspacesPanel(props: {
           })}
         </div>
       )}
+      {catalog.error === undefined ? null : (
+        <div className="ra-error" role="alert">
+          {t('Catalog refresh failed: {error}', { error: catalog.error })}
+        </div>
+      )}
       <div className="ra-ws-scroll">
         <div className="ra-section">
           {catalog.loaded && state.configured ? (
@@ -323,6 +341,7 @@ export function WorkspacesPanel(props: {
                   togglePc={(nodeId) => toggle(setCollapsedPcs, nodeId)}
                   collapsedWorkspaces={collapsedWorkspaces}
                   toggleWorkspace={(key) => toggle(setCollapsedWorkspaces, key)}
+                  checking={catalog.checking === true}
                   t={t}
                 />
               ))
@@ -339,13 +358,31 @@ export function WorkspacesPanel(props: {
             {localCatalog === undefined ? <span className="ra-muted">{t('native')}</span> : null}
           </div>
           {localWorkspaces.length === 0
-            ? (localSnapshot.items.length > 0 ? localSnapshot.items : []).map((workspace) => {
-                const rows = localSnapshot.items.filter(
-                  (item) => item.workspaceId === workspace.workspaceId,
-                )
-                void rows
-                return null
-              })
+            ? localSnapshot.items
+                .filter((workspace) => matches(workspace.title))
+                .map((workspace) => (
+                  <div key={workspace.workspaceId} className="ra-local-ws">
+                    <div className="ra-folder-row" title={workspace.path}>
+                      <span className="ra-folder-icon" aria-hidden="true">
+                        ▭
+                      </span>
+                      <span className="ra-folder-title">{workspace.title}</span>
+                    </div>
+                    {workspace.sessionIds.map((sessionId) => (
+                      <button
+                        key={sessionId}
+                        type="button"
+                        className="ra-session-row local"
+                        onClick={() => {
+                          localSelection.set(sessionId)
+                          services.uiWorkspace?.openSession(sessionId)
+                        }}
+                      >
+                        {sessionId}
+                      </button>
+                    ))}
+                  </div>
+                ))
             : localWorkspaces
                 .filter(
                   (workspace) =>

@@ -16,16 +16,16 @@ export const CLIENT_CSS = `
 .ra-pc-head:hover,.ra-folder-row:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.06))}
 .ra-pc-name{font-weight:600;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ra-dot{display:inline-block;width:7px;height:7px;border-radius:50%;flex:none}
-.ra-dot.online{background:#35c777;box-shadow:0 0 0 2px rgba(53,199,119,.16)}
-.ra-dot.offline{background:#6b7280}
-.ra-dot.checking{background:#c9a227}
-.ra-badge{font-size:9px;line-height:1;padding:2px 4px;border-radius:4px;background:rgba(77,124,255,.16);color:#a9c1ff;text-transform:uppercase;letter-spacing:.04em}
+.ra-dot.online{background:var(--dsw-alias-state-business-primary,#35c777);box-shadow:0 0 0 2px rgba(53,199,119,.16)}
+.ra-dot.offline{background:var(--dsw-alias-label-dimmed,#6b7280)}
+.ra-dot.checking{background:var(--dsw-alias-state-warn-primary,#c9a227)}
+.ra-badge{font-size:9px;line-height:1;padding:2px 4px;border-radius:4px;background:var(--dsw-alias-interactive-bg-hover,rgba(77,124,255,.16));color:var(--dsw-alias-link,#a9c1ff);text-transform:uppercase;letter-spacing:.04em}
 .ra-folder-row{padding-left:14px;color:var(--dsw-alias-label-secondary,#b6bdca);font-size:12px}
 .ra-folder-icon{opacity:.65;font-size:11px}
 .ra-folder-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ra-session-row{display:flex;align-items:center;gap:6px;width:100%;box-sizing:border-box;border:0;background:transparent;color:inherit;font:inherit;text-align:left;padding:4px 6px 4px 26px;border-radius:6px;cursor:pointer}
 .ra-session-row:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.06))}
-.ra-session-row.selected{background:rgba(77,124,255,.16);color:#fff}
+.ra-session-row.selected{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.08));color:var(--dsw-alias-label-primary,#fff)}
 .ra-session-row.local{padding:0 4px 0 0;gap:2px}
 .ra-session-open{display:flex;align-items:center;gap:6px;flex:1;min-width:0;border:0;background:transparent;color:inherit;font:inherit;text-align:left;padding:4px 6px 4px 26px;border-radius:6px;cursor:pointer}
 .ra-session-open:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.06))}
@@ -34,16 +34,18 @@ export const CLIENT_CSS = `
 .ra-session-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
 .ra-session-meta{font-size:10px;color:var(--dsw-alias-label-tertiary,#8f96a6);display:flex;gap:6px;align-items:center}
 .ra-pill{font-size:9px;border-radius:4px;padding:1px 4px;white-space:nowrap}
-.ra-pill.attention{background:rgba(245,166,35,.16);color:#f5b454}
-.ra-pill.running{background:rgba(53,199,119,.14);color:#7fe0a8}
-.ra-pill.done{background:rgba(255,255,255,.06);color:#8f96a6}
-.ra-pill.offline{background:rgba(255,255,255,.04);color:#7f8797}
+.ra-pill.attention{background:rgba(245,166,35,.16);color:var(--dsw-alias-state-warn-label,#f5b454)}
+.ra-pill.running{background:rgba(53,199,119,.14);color:var(--dsw-alias-state-business-primary,#7fe0a8)}
+.ra-pill.done{background:rgba(255,255,255,.06);color:var(--dsw-alias-label-tertiary,#8f96a6)}
+.ra-pill.offline{background:rgba(255,255,255,.04);color:var(--dsw-alias-label-dimmed,#7f8797)}
+.ra-pill.checking{background:rgba(201,162,39,.14);color:var(--dsw-alias-state-warn-label,#c9a227)}
 .ra-row-actions{display:inline-flex;gap:1px;opacity:0}
 .ra-session-row:hover .ra-row-actions,.ra-session-row:focus-within .ra-row-actions{opacity:1}
 .ra-row-actions .ra-icon-btn{min-width:20px;height:20px;font-size:11px}
 .ra-empty{padding:5px 12px;color:var(--dsw-alias-label-tertiary,#7f8797);font-size:11px}
 .ra-error{padding:5px 12px;color:var(--dsw-alias-state-error-primary,#f0a8a8);font-size:11px}
 .ra-remote-panel{display:flex;height:100%;min-height:0;background:var(--dsw-alias-bg-layer-1,#17181b);color:var(--dsw-alias-label-primary,#e7e9ee);font:13px/1.5 var(--dsw-font-sans,system-ui,sans-serif)}
+.ra-remote-panel:focus{outline:none}
 .ra-remote-main{display:flex;flex-direction:column;flex:1;min-width:0;min-height:0}
 .ra-remote-head{display:flex;align-items:center;gap:8px;padding:10px 16px;border-bottom:1px solid var(--dsw-alias-border-l2,#2b2e36);min-height:44px;box-sizing:border-box}
 .ra-remote-head-title{font-weight:600;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
