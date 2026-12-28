@@ -52,7 +52,7 @@
   verifies the conformance matrix; record PASS or blockers in
   `openspec/changes/require-design-feasibility/reviews/integration-review.md`.
 - [x] 2.5 GIF — this change has no visible runtime behavior; record that a GIF is not applicable.
-- [ ] 2.6 PR — fetch the target branch, rebase or merge it into the working branch, rerun required
+- [x] 2.6 PR — fetch the target branch, rebase or merge it into the working branch, rerun required
   checks if the base changed, push and open the PR with the change link, review records and gate
   results only after the owner authorizes publication; resolve every conflict, rerun the full
   gate and renew integration review when code or base changed, confirm the PR has no merge
