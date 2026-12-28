@@ -325,10 +325,10 @@ jobs:
             exit 1
           elif [ "$TAG" = "v2.0.0" ]; then
             gh api repos/$GH_REPO/releases/generate-notes -f tag_name=$TAG --jq .body > "$RUNNER_TEMP/generated-notes.md"
-            cat "$RUNNER_TEMP/generated-notes.md" docs/release-notes/v2.0.0.md > "$RUNNER_TEMP/release-body.md"
+            cat "$RUNNER_TEMP/generated-notes.md" release-notes/v2.0.0.md > "$RUNNER_TEMP/release-body.md"
             gh release create "$TAG" --notes-file "$RUNNER_TEMP/release-body.md" --target "$RELEASE_SHA"
           elif [ "$AUTOMATED" = "true" ]; then
-            NOTES="docs/release-notes/v${{ needs.gate.outputs.version }}.md"
+            NOTES="release-notes/v${{ needs.gate.outputs.version }}.md"
             if [ ! -s "$NOTES" ]; then
               echo "missing tracked release notes: $NOTES"
               exit 1

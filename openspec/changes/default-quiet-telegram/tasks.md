@@ -59,8 +59,8 @@
 
 - [x] 2.1 Add the conditional artifact rule to the always-on fallback contract. Test first: add an
   assertion in `packages/plugin-working-principles/test/prompt.test.ts` that the contract tells the
-  agent to send finished HTML reports, GIFs, screenshots, and other user-facing files to the user's
-  Telegram topic when `telegram_send_file` is available; run `pnpm exec vitest run
+  agent to send finished HTML reports, GIFs, screenshots, and other user files to Telegram with
+  `telegram_send_file` before ending the turn; run `pnpm exec vitest run
   packages/plugin-working-principles/test` and expect RED. Then add one line to
   `assets/working-principles/contract.md` and rerun the suite, including the 1200-byte asset budget,
   until PASS.
@@ -69,15 +69,16 @@
 
 ## 3. Shared documentation and generated output
 
-**Owns:** `README.md`, `docs/telegram.md`, `docs/plugins.md`, `docs/principles.md`, generated `packages/*/lib/**`, `packages/setup/**`. Lanes 1–2 do not edit generated output or run `pnpm build`/`pnpm gen`; this serial lane is the only generated-output writer.
+**Owns:** `README.md`, generated `packages/*/lib/**`, `packages/setup/**`. Lanes 1–2 do not edit generated output or run `pnpm build`/`pnpm gen`; this serial lane is the only generated-output writer.
 
 - [x] 3.1 Document quiet default, per-topic `/verbose` and `/quiet`, and the artifact guidance in
-  `docs/telegram.md`, `docs/plugins.md`, `docs/principles.md`, and the root `README.md`; document
+  the plugin README and root `README.md` (the merged main base removed the root `docs/` folder);
+  document
   the rolling-upgrade order for the new replicated `topic.patch` command (followers first, old
   leader last or stop-the-world, no new leader or patch before every voter is upgraded, no
   `/verbose` or `/quiet` in a mixed cluster, old followers do not recognize it so their replica
   state becomes invalid, old leader may overwrite via stale `topic.bind`); run `pnpm exec biome check --write
-  docs/telegram.md docs/plugins.md docs/principles.md README.md` until clean.
+  README.md packages/plugin-telegram/README.md` until clean.
 - [x] 3.2 Rebuild and regenerate the packaged artifacts with `pnpm build` and `pnpm gen`, then run
   `pnpm gen:check` and inspect the committed diff to confirm only the expected `lib/**` and setup
   bundle outputs changed.

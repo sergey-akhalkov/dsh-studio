@@ -99,7 +99,7 @@ carry a provenance pin or an upstream license obligation.
 
 #### Scenario: Adaptation record
 
-- **WHEN** a reader follows the guideline text to its owning documentation
+- **WHEN** a reader follows the guideline text to its owning source
 - **THEN** it names the source and lists the removals with their reason
 
 #### Scenario: No verbatim claim

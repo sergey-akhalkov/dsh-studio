@@ -74,14 +74,14 @@ those artifacts and the same caveat.
 ### Requirement: Fallback contract artifact rule
 
 The always-on working-principles fallback contract SHALL include one rule telling agents to send
-finished HTML reports, GIFs, screenshots, and other user-facing files to the user's Telegram topic
+finished HTML reports, GIFs, screenshots, and other user files to Telegram before ending the turn
 when `telegram_send_file` is available.
 
 #### Scenario: Fallback contract carries the artifact rule
 
 - **WHEN** the working-principles fallback contract is assembled
-- **THEN** it tells the agent to send finished HTML reports, GIFs, screenshots, and other
-  user-facing files to the user's Telegram topic when `telegram_send_file` is available
+- **THEN** it tells the agent to send finished HTML reports, GIFs, screenshots, and other user
+  files to Telegram before ending the turn when `telegram_send_file` is available
 
 ## MODIFIED Requirements
 

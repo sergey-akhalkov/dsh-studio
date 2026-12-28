@@ -43,7 +43,7 @@ function fixture(input: FixtureInput): Command {
   const files = input.files ?? {
     'packages/setup/package.json': JSON.stringify({ version }),
     'package.json': JSON.stringify({ version }),
-    [`docs/release-notes/v${version}.md`]: NOTES,
+    [`release-notes/v${version}.md`]: NOTES,
   }
   const tags = input.tags ?? {}
   return (command, args) => {
@@ -392,7 +392,7 @@ describe('release commit message parsing', () => {
           files: {
             'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
             'package.json': JSON.stringify({ version: '1.2.4' }),
-            'docs/release-notes/v1.2.4.md': notes,
+            'release-notes/v1.2.4.md': notes,
           },
         }),
       })
@@ -428,7 +428,7 @@ describe('release commit message parsing', () => {
           files: {
             'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
             'package.json': JSON.stringify({ version: '1.2.4' }),
-            'docs/release-notes/v1.2.4.md': NOTES.replace('A patch release.', summary),
+            'release-notes/v1.2.4.md': NOTES.replace('A patch release.', summary),
           },
         }),
       })
@@ -470,7 +470,7 @@ describe('release commit message parsing', () => {
         files: {
           'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
           'package.json': JSON.stringify({ version: '1.2.4' }),
-          'docs/release-notes/v1.2.4.md': canonical,
+          'release-notes/v1.2.4.md': canonical,
         },
       }),
     })
@@ -530,7 +530,7 @@ describe('release commit message parsing', () => {
           files: {
             'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
             'package.json': JSON.stringify({ version: '1.2.4' }),
-            'docs/release-notes/v1.2.4.md': notes,
+            'release-notes/v1.2.4.md': notes,
           },
         }),
       })
@@ -571,7 +571,7 @@ describe('release commit message parsing', () => {
           files: {
             'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
             'package.json': JSON.stringify({ version: '1.2.4' }),
-            'docs/release-notes/v1.2.4.md': notes,
+            'release-notes/v1.2.4.md': notes,
           },
         }),
       })
@@ -597,7 +597,7 @@ describe('release commit message parsing', () => {
           files: {
             'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
             'package.json': JSON.stringify({ version: '1.2.4' }),
-            'docs/release-notes/v1.2.4.md': notes,
+            'release-notes/v1.2.4.md': notes,
           },
         }),
       })
@@ -635,7 +635,7 @@ describe('release commit message parsing', () => {
         files: {
           'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
           'package.json': JSON.stringify({ version: '1.2.4' }),
-          'docs/release-notes/v1.2.4.md': notes,
+          'release-notes/v1.2.4.md': notes,
         },
       }),
     })
@@ -799,7 +799,7 @@ describe('release commit message parsing', () => {
         files: {
           'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
           'package.json': JSON.stringify({ version: '1.2.4' }),
-          'docs/release-notes/v1.2.4.md': notes,
+          'release-notes/v1.2.4.md': notes,
         },
       }),
     })
@@ -829,7 +829,7 @@ describe('release commit message parsing', () => {
           files: {
             'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
             'package.json': JSON.stringify({ version: '1.2.4' }),
-            'docs/release-notes/v1.2.4.md': mutated,
+            'release-notes/v1.2.4.md': mutated,
           },
         }),
       })
@@ -1028,7 +1028,7 @@ describe('release workflow commit gate', () => {
           files: {
             'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
             'package.json': JSON.stringify({ version: '1.2.4' }),
-            'docs/release-notes/v1.2.4.md': notes,
+            'release-notes/v1.2.4.md': notes,
           },
           tags: { 'v1.2.3': BASE },
         }),
@@ -1085,7 +1085,7 @@ describe('release workflow commit gate', () => {
         files: {
           'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
           'package.json': JSON.stringify({ version: '1.2.4' }),
-          'docs/release-notes/v1.2.4.md': input.notes,
+          'release-notes/v1.2.4.md': input.notes,
         },
       }),
     })
@@ -1316,7 +1316,7 @@ describe('release workflow commit gate', () => {
         files: {
           'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
           'package.json': JSON.stringify({ version: '1.2.4' }),
-          'docs/release-notes/v1.2.4.md': notes,
+          'release-notes/v1.2.4.md': notes,
         },
       }),
     })
@@ -1447,7 +1447,7 @@ describe('release workflow commit gate', () => {
           files: {
             'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
             'package.json': JSON.stringify({ version: '1.2.4' }),
-            'docs/release-notes/v1.2.4.md': notes,
+            'release-notes/v1.2.4.md': notes,
           },
         }),
       })
@@ -1552,7 +1552,7 @@ describe('release workflow commit gate', () => {
           files: {
             'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
             'package.json': JSON.stringify({ version: '1.2.4' }),
-            'docs/release-notes/v1.2.4.md': notes,
+            'release-notes/v1.2.4.md': notes,
           },
         }),
       })
@@ -1569,7 +1569,7 @@ describe('release workflow commit gate', () => {
         files: {
           'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
           'package.json': JSON.stringify({ version: '1.2.4' }),
-          'docs/release-notes/v1.2.4.md': inline,
+          'release-notes/v1.2.4.md': inline,
         },
       }),
     })

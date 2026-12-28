@@ -96,13 +96,13 @@ describe('repository single-source policy guards', () => {
 
   it('rejects active Workflows instructions and runtime paths', () => {
     withFile(
-      'docs/active-workflows-guidance.md',
+      'scripts/active-workflows-guidance.md',
       `Run \`${removed('workflows', '({ action: "start" })')}\` and read \`${removed('.dsh/', 'workflows/runs')}\`.\n`,
       () => {
         const result = run()
         expect(result.status).toBe(1)
         const stderr = result.stderr?.toString() ?? ''
-        expect(stderr).toContain('docs/active-workflows-guidance.md')
+        expect(stderr).toContain('scripts/active-workflows-guidance.md')
         expect(stderr).toContain('Workflows')
       },
     )
@@ -281,10 +281,7 @@ describe('repository single-source policy guards', () => {
     )
     const records = [
       'openspec/changes/archive/1999-01-01-history/proposal.md',
-      'docs/release-notes/v2.0.0.md',
-      'docs/openspec-status.md',
-      'docs/exploratory-testing-acceptance.md',
-      'docs/issue-triage-acceptance.md',
+      'release-notes/v2.0.0.md',
       'openspec/specs/daily-release/spec.md',
     ]
     const saved = new Map<string, string | undefined>()

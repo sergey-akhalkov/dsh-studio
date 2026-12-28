@@ -50,11 +50,11 @@ describe('always-on answer-page trigger budget', () => {
     expect(bytes, `the registered section is ${bytes} bytes`).toBe(MEASURED_BYTES)
     expect(section.text).not.toContain('\r')
     expect(section.text.endsWith('\n')).toBe(false)
-    const docs = readFileSync(
-      fileURLToPath(new URL('../../../docs/answer-pages.md', import.meta.url)),
+    const readme = readFileSync(
+      fileURLToPath(new URL('../../../README.md', import.meta.url)),
       'utf8',
     )
-    expect(docs).toContain(`${MEASURED_BYTES} bytes`)
+    expect(readme).toContain(`${MEASURED_BYTES} bytes`)
   })
 
   it('keeps the trigger, presentation, exclusions, and suspension', () => {

@@ -107,10 +107,10 @@ those unrecognized commands in a topic as prompts.
   `telegram_send_file` availability.
 - The `telegram_send_file` tool description is expanded to name the same artifacts and the
   `present` caveat, keeping the existing refusals, limits, and receipt wording.
-- The working-principles `contract.md` gains one conditional line: when `telegram_send_file` is
-  available, send finished HTML reports, GIFs, screenshots, and other user-facing files to the
-  user's Telegram topic before ending the turn. The contract stays under its 1200-byte asset cap
-  (906 bytes now, 1076 bytes planned) and the prompt/budget tests assert the line.
+- The working-principles `contract.md` gains one conditional line: with `telegram_send_file`, send
+  finished HTML reports, GIFs, screenshots, and other user files to Telegram before ending the
+  turn. The contract stays under its 1200-byte asset cap (1064 bytes at the current main base; 1197
+  bytes with this line) and the prompt/budget tests assert the line.
 
 ## Risks / Trade-offs
 

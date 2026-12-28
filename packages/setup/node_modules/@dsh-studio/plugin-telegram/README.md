@@ -1,8 +1,8 @@
 # @dsh-studio/plugin-telegram
 
-Telegram mesh for DeepSeek Harness: one private forum group with a topic per root session, streamed
-assistant messages rendered as Telegram HTML on demand, quiet completion-only delivery by default,
-per-topic `/verbose` and `/quiet`, a quoted echo of each direct GUI prompt in verbose topics,
+Telegram mesh for DeepSeek Harness: one private forum group with a topic per root session, quiet
+completion-only delivery by default with per-topic `/verbose` streaming and `/quiet`, assistant
+messages rendered as Telegram HTML, a quoted echo of each direct GUI prompt in verbose topics,
 questions and approvals with inline keyboards, `/machines`, `/sessions`, `/new` with a
 machine/workspace/preset picker, `/stop`, `/inbox`, inbound voice transcription and file
 attachments, outbound artifact sharing with `telegram_send_file`, and automatic LAN enrollment with
@@ -24,9 +24,8 @@ joint consensus. One quorum-elected leader with a renewable lease is the only Te
 Topics are quiet by default: a completed turn sends one completion with its final assistant reply
 rendered as Telegram HTML, while intermediate assistant text and GUI prompt echoes stay suppressed.
 `/verbose` in a topic restores constant streaming and the quoted `You:` echo of direct GUI prompts
-(prompts admitted from Telegram are never echoed). See
-[LAN mesh mode](../../docs/telegram.md#lan-mesh-mode) for firewall ports, enrollment security,
-`/machines`, `/sessions`, `/new`, `/stop`, `/inbox`, failover and limits. An explicit `mesh` object
+(prompts admitted from Telegram are never echoed). The mesh commands, firewall ports, enrollment
+security, failover and limits live in `src/host/`. An explicit `mesh` object
 keeps the advanced static mutual-TLS mode (`node scripts/telegram-mesh-cluster.ts init` and
 `install.ps1 -TelegramMeshBundle`).
 
@@ -162,5 +161,4 @@ All cluster nodes run a Connector, a Raft voter, and a standby Hub; only the ele
 valid lease polls Telegram and sends messages. Incoming Telegram pages and outgoing sends are
 recorded in Raft. A leader change fenced in-flight calls and leaves old `sending` items marked
 unknown in `/inbox` instead of resending them. The security model, profile override, firewall ports,
-shared-token limits, failover, and the unbounded Raft log are documented in the repository's
-`docs/telegram.md`.
+shared-token limits, failover, and the unbounded Raft log live in `src/host/`.

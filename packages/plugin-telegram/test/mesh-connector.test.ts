@@ -392,7 +392,7 @@ describe('mesh Connector', () => {
     const { make, controller, live } = setup({
       media: {
         async getFile(fileId) {
-          return { file_path: fileId === 'photo-1' ? 'photos/one.png' : 'docs/notes.txt' }
+          return { file_path: fileId === 'photo-1' ? 'photos/one.png' : 'notes/notes.txt' }
         },
         async downloadFile(filePath) {
           return filePath === 'photos/one.png' ? png : document

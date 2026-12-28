@@ -27,8 +27,6 @@ The local Hindsight runtime is provisioned as a second phase after the profile i
 installed and verified, when `uv` and a DeepSeek key are available; a runtime that
 is already configured and healthy is skipped without prompting. Pass -NoHindsight
 to skip that phase, -HindsightOnly to run only it, or -RepairHindsight to force it.
-See docs/install.md and docs/hindsight.md for the Hindsight options and behavior.
-
 .PARAMETER Profile
 Profile name under `$DshHome/profiles`. Default: desktop.
 

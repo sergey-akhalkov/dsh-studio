@@ -2,7 +2,7 @@
  * The committed dependency inventory's shape and structural validation. The
  * inventory is the single authoritative list; `pnpm gen` embeds the validated
  * value into the Host module, and `validate:repo` proves agreement with every
- * owning document. This module has no runtime imports so the scripts and the
+ * owning source file. This module has no runtime imports so the scripts and the
  * Host share exactly one schema.
  */
 
@@ -43,7 +43,7 @@ export interface ForkSpec {
   readonly bundled: ReadonlyArray<{ readonly package: string; readonly version: string }>
 }
 
-/** The document that owns a row's value, and the readable field inside it. */
+/** The file that owns a row's value, and the readable field inside it. */
 export interface Owner {
   readonly document: string
   readonly field?: string
@@ -85,13 +85,6 @@ export interface InventoryRow {
   readonly covers?: Readonly<Record<string, string>>
 }
 
-/** One prerequisite the inventory promises to cover. */
-export interface PrerequisiteCoverage {
-  readonly id: string
-  readonly document: string
-  readonly command: string
-}
-
 /** Packages and host requirements deliberately left out, each with its reason. */
 export interface Exclusions {
   readonly build: ReadonlyArray<{ readonly package: string; readonly reason: string }>
@@ -101,7 +94,6 @@ export interface Exclusions {
 /** The whole document. */
 export interface Inventory {
   readonly version: 1
-  readonly prerequisiteCoverage: readonly PrerequisiteCoverage[]
   readonly exclusions: Exclusions
   readonly rows: readonly InventoryRow[]
 }
@@ -342,7 +334,7 @@ function readRow(value: unknown, index: number): InventoryRow {
 /** Validate and detach an inventory document; throws with the exact field path. */
 export function readInventory(value: unknown): Inventory {
   if (!isRecord(value)) throw new Error('dependencies.yml must be an object')
-  onlyKeys(value, ['version', 'prerequisiteCoverage', 'exclusions', 'rows'], 'inventory')
+  onlyKeys(value, ['version', 'exclusions', 'rows'], 'inventory')
   if (value.version !== 1) throw new Error('inventory.version must be 1')
   if (!Array.isArray(value.rows)) throw new Error('inventory.rows must be a list')
   const ids = new Set<string>()
@@ -351,20 +343,6 @@ export function readInventory(value: unknown): Inventory {
     if (ids.has(row.id)) throw new Error(`duplicate row id "${row.id}"`)
     ids.add(row.id)
     return row
-  })
-
-  if (!Array.isArray(value.prerequisiteCoverage)) {
-    throw new Error('inventory.prerequisiteCoverage must be a list')
-  }
-  const coverage = value.prerequisiteCoverage.map((entry, index) => {
-    const at = `prerequisiteCoverage[${String(index)}]`
-    if (!isRecord(entry)) throw new Error(`${at} must be an object`)
-    onlyKeys(entry, ['id', 'document', 'command'], at)
-    return {
-      id: text(entry.id, `${at}.id`),
-      document: documentPath(entry.document, `${at}.document`),
-      command: text(entry.command, `${at}.command`),
-    }
   })
 
   if (!isRecord(value.exclusions)) throw new Error('inventory.exclusions must be an object')
@@ -391,7 +369,6 @@ export function readInventory(value: unknown): Inventory {
 
   return {
     version: 1,
-    prerequisiteCoverage: coverage,
     exclusions: { build, host },
     rows,
   }

@@ -51,8 +51,10 @@ Telegram.
   `packages/plugin-working-principles/assets/working-principles/contract.md`.
 - Tests: Telegram mesh router, Hub, connector, artifact tool and plugin startup coverage; working
   principles prompt and budget assertions.
-- Docs and generated output: Telegram guide, plugin README and locale, `docs/principles.md`,
-  `docs/plugins.md`, root `README.md`, rebuilt `lib/**` and regenerated setup bundle outputs.
+- Docs and generated output: plugin README and locale, the root `README.md` Telegram row, rebuilt
+  `lib/**` and regenerated setup bundle outputs. The merged main base removed the root `docs/`
+  folder under its code-first policy, so this change drops its former edits there and keeps
+  behavior documented in source, tests, and the plugin README.
 - Rolling-upgrade limitation: the new replicated `topic.patch` command is emitted by title refresh,
   pin updates, and `/verbose` or `/quiet`, so every Hub voter must be upgraded before any new node
   leads or patches (update followers first and the old leader last, or stop the world). Old

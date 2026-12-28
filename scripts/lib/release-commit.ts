@@ -364,9 +364,7 @@ export function validateAutomatedReleaseCommit(input: AutomatedCommitValidationI
   const expectedIssues = input.completedIssues.filter((issue) => !excludedSet.has(issue))
   const notes = input.notesContent
   if (notes === undefined || notes === null) {
-    problems.push(
-      `the tracked release notes file docs/release-notes/v${trailers.version}.md is missing`,
-    )
+    problems.push(`the tracked release notes file release-notes/v${trailers.version}.md is missing`)
   } else if (notes.trim() === '') {
     problems.push('the tracked release notes file is empty')
   } else {

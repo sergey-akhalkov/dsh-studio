@@ -35,8 +35,9 @@
 - **D3 (artifact guidance):** implemented in `guidance.ts` (`dsh-studio:telegram-bridge`, order 150,
   literal two-sentence text), wired in `wireMeshRuntimeContext` via `ctx.inject(['systemPrompt'],
   ...)` or direct fallback, structural type in `surfaces.ts`; tool description updated; fallback rule
-  added. Section measured 314 UTF-8 bytes (limit 600); contract asset 1076 bytes, registered with
-  footer 1214 bytes (limits 1200/1600). Tests: `prompt-guidance.test.ts`, `file-share-tool.test.ts`,
+  added. Section measured 314 UTF-8 bytes (limit 600); the merged contract asset is 1197 bytes
+  (limit 1200) with the main code-first line, and registered with footer stays under 1600. Tests:
+  `prompt-guidance.test.ts`, `file-share-tool.test.ts`,
   `startup.test.ts`, working-principles `prompt.test.ts`/`budget.test.ts`.
 - **D4 (unchanged delivery paths):** questions/approvals still enqueued by replicated
   `interaction.report` and covered by `mesh-hub.test.ts` question-card test; errors/archive notice
@@ -69,13 +70,13 @@ worsened here).
 | --- | --- |
 | Agent is told to share finished artifacts | `prompt-guidance.test.ts` content test and `registers the section when a mesh runtime is wired into the host`; `file-share-tool.test.ts` description test |
 | No bridge runtime adds no prompt section | `startup.test.ts` joinable-node test (`sections` empty); `prompt-guidance.test.ts` absent-service test |
-| Prompt section stays within its budget | `prompt-guidance.test.ts` asserts `Buffer.byteLength(TELEGRAM_PROMPT_TEXT, 'utf8') <= 600` (measured 314); `docs/telegram.md` and `packages/plugin-telegram/README.md` state the limit |
+| Prompt section stays within its budget | `prompt-guidance.test.ts` asserts `Buffer.byteLength(TELEGRAM_PROMPT_TEXT, 'utf8') <= 600` (measured 314); `packages/plugin-telegram/README.md` states the limit |
 
 ### A — Fallback contract artifact rule
 
 | Scenario | Evidence |
 | --- | --- |
-| Fallback contract carries the artifact rule | `packages/plugin-working-principles/test/prompt.test.ts` (`sends finished user-facing artifacts to Telegram when the tool is available`); `budget.test.ts` asset ≤1200; `skill-provider.test.ts` registered section ≤1600 |
+| Fallback contract carries the artifact rule | `packages/plugin-working-principles/test/prompt.test.ts` (`tells agents to send finished artifacts to Telegram when the tool is available`); `budget.test.ts` asset ≤1200; `skill-provider.test.ts` registered section ≤1600 |
 
 ### M — Completion and error notifications
 

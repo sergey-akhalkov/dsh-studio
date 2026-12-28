@@ -106,10 +106,10 @@ function wire(overrides: Partial<WireRow> & Pick<WireRow, 'id' | 'shape' | 'stat
     releaseUrl: 'https://example.test/release',
     presence: null,
     range: null,
-    owner: { document: 'docs/example.md' },
+    owner: { document: 'src/example.md' },
     update: {
       class: 'edit',
-      command: 'Edit docs/example.md to {target}',
+      command: 'Edit src/example.md to {target}',
       followUp: ['Run the check.'],
     },
     risk: 'one risk',
@@ -649,7 +649,7 @@ describe('table anatomy', () => {
     expect(text).toContain('detail.result')
     expect(text).toContain('detail.usedBy')
     expect(text).toContain('detail.owner')
-    expect(text).toContain('docs/example.md')
+    expect(text).toContain('src/example.md')
     expect(text).toContain('detail.package')
     expect(text).toContain('npm install --global pnpm@11.28.6')
     expect(text).toContain('detail.followUp')

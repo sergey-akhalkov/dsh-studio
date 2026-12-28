@@ -19,7 +19,7 @@ const row: WireRow = {
   releaseUrl: null,
   presence: null,
   range: null,
-  owner: { document: 'docs/a.md' },
+  owner: { document: 'src/a.md' },
   update: { class: 'edit', command: 'Edit {target}', followUp: [] },
   risk: 'risk',
 }

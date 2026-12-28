@@ -62,7 +62,7 @@ function fixture(input: FixtureInput = {}): Command {
   const files = input.files ?? {
     'packages/setup/package.json': JSON.stringify({ version }),
     'package.json': JSON.stringify({ version }),
-    [`docs/release-notes/v${version}.md`]: NOTES,
+    [`release-notes/v${version}.md`]: NOTES,
   }
   const tags = input.tags ?? { 'v1.2.3': BASE, 'v1.2.4': SHA }
   return (command, args) => {
@@ -251,7 +251,7 @@ function recoveryCloseoutFixture(
     files: {
       'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
       'package.json': JSON.stringify({ version: '1.2.4' }),
-      'docs/release-notes/v1.2.4.md': notesWithIssues([7]),
+      'release-notes/v1.2.4.md': notesWithIssues([7]),
       [`parent:${proposal}`]: proposalText,
       [proposal]: proposalText,
     },
@@ -338,7 +338,7 @@ describe('verified release recovery', () => {
       files: {
         'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
         'package.json': JSON.stringify({ version: '1.2.4' }),
-        'docs/release-notes/v1.2.4.md': notesWithIssues([7]),
+        'release-notes/v1.2.4.md': notesWithIssues([7]),
         [`parent:${proposal}`]: proposalText,
         [proposal]: proposalText,
       },
@@ -371,7 +371,7 @@ describe('verified release recovery', () => {
         files: {
           'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
           'package.json': JSON.stringify({ version: '1.2.4' }),
-          'docs/release-notes/v1.2.4.md': notesWithIssues([7]),
+          'release-notes/v1.2.4.md': notesWithIssues([7]),
           [`parent:${proposal}`]: proposalText,
           [proposal]: proposalText,
         },
@@ -394,7 +394,7 @@ describe('verified release recovery', () => {
         files: {
           'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
           'package.json': JSON.stringify({ version: '1.2.4' }),
-          'docs/release-notes/v1.2.4.md': notesWithIssues([7]),
+          'release-notes/v1.2.4.md': notesWithIssues([7]),
           [`parent:${proposal}`]: proposalText,
           [proposal]: proposalText,
         },
@@ -429,7 +429,7 @@ describe('verified release recovery', () => {
         message,
         log: `${proposal}\n`,
         tags: { 'v1.2.3': BASE, 'v1.2.4': SHA },
-        files: { ...baseFiles, 'docs/release-notes/v1.2.4.md': notesWithIssues([7]) },
+        files: { ...baseFiles, 'release-notes/v1.2.4.md': notesWithIssues([7]) },
       }),
     })
     expect(valid.code).toBe(0)
@@ -440,7 +440,7 @@ describe('verified release recovery', () => {
         message,
         log: `${proposal}\n`,
         tags: { 'v1.2.3': BASE },
-        files: { ...baseFiles, 'docs/release-notes/v1.2.4.md': NOTES },
+        files: { ...baseFiles, 'release-notes/v1.2.4.md': NOTES },
       }),
     })
     expect(removed.code).toBe(1)
@@ -452,7 +452,7 @@ describe('verified release recovery', () => {
         message,
         log: `${proposal}\n`,
         tags: { 'v1.2.3': BASE },
-        files: { ...baseFiles, 'docs/release-notes/v1.2.4.md': notesWithIssues([8]) },
+        files: { ...baseFiles, 'release-notes/v1.2.4.md': notesWithIssues([8]) },
       }),
     })
     expect(substituted.code).toBe(1)
@@ -474,7 +474,7 @@ describe('verified release recovery', () => {
             'package.json': JSON.stringify({ version: '1.2.4' }),
             [`parent:${proposalPath}`]: proposalText,
             [proposalPath]: proposalText,
-            'docs/release-notes/v1.2.4.md': notes,
+            'release-notes/v1.2.4.md': notes,
           },
         }),
       })
@@ -497,7 +497,7 @@ describe('verified release recovery', () => {
         sha: SHA,
         stage: 'release',
         command: fixture({
-          files: { ...baseFiles, 'docs/release-notes/v1.2.4.md': notes },
+          files: { ...baseFiles, 'release-notes/v1.2.4.md': notes },
         }),
       })
     for (const summary of [
@@ -785,7 +785,7 @@ describe('verified release recovery', () => {
     const files = {
       'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
       'package.json': JSON.stringify({ version: '1.2.4' }),
-      'docs/release-notes/v1.2.4.md': notesWithIssues([7]),
+      'release-notes/v1.2.4.md': notesWithIssues([7]),
       [`parent:${proposal}`]: proposalText,
       [proposal]: proposalText,
     }
@@ -879,7 +879,7 @@ describe('verified release recovery', () => {
         files: {
           'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
           'package.json': JSON.stringify({ version: '1.2.4' }),
-          'docs/release-notes/v1.2.4.md': notesWithIssues([7]),
+          'release-notes/v1.2.4.md': notesWithIssues([7]),
           [`parent:${proposal}`]: proposalText,
           [proposal]: proposalText,
         },
@@ -1305,7 +1305,7 @@ describe('verified release recovery', () => {
         files: {
           'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
           'package.json': JSON.stringify({ version: '1.2.4' }),
-          'docs/release-notes/v1.2.4.md': notesWithIssues([7]),
+          'release-notes/v1.2.4.md': notesWithIssues([7]),
           [`parent:${proposal}`]: proposalText,
           [proposal]: proposalText,
         },
@@ -1353,7 +1353,7 @@ describe('verified release recovery', () => {
         files: {
           'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
           'package.json': JSON.stringify({ version: '1.2.4' }),
-          'docs/release-notes/v1.2.4.md': notesWithIssues([7]),
+          'release-notes/v1.2.4.md': notesWithIssues([7]),
           [`parent:${proposal}`]: proposalText,
           [proposal]: proposalText,
         },
@@ -1435,7 +1435,7 @@ describe('verified release recovery', () => {
       const files = {
         'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
         'package.json': JSON.stringify({ version: '1.2.4' }),
-        'docs/release-notes/v1.2.4.md': notesWithIssues([7]),
+        'release-notes/v1.2.4.md': notesWithIssues([7]),
         [`parent:${proposal}`]: proposalText,
         [proposal]: proposalText,
       }
@@ -1822,7 +1822,7 @@ describe('verified release recovery', () => {
       sha: SHA,
       stage: 'publish',
       command: fixture({
-        files: { ...recoverBaseFiles, 'docs/release-notes/v1.2.4.md': notes },
+        files: { ...recoverBaseFiles, 'release-notes/v1.2.4.md': notes },
       }),
     })
 
@@ -2039,7 +2039,7 @@ describe('verified release recovery', () => {
             [proposalA]: '# Proposal\n\nFixes #7\n',
             [`parent:${proposalB}`]: '# Proposal\n\nFixes #8\n',
             [proposalB]: '# Proposal\n\nFixes #8\n',
-            'docs/release-notes/v1.2.4.md': notes,
+            'release-notes/v1.2.4.md': notes,
           },
         }),
       })
@@ -2200,7 +2200,7 @@ describe('verified release recovery', () => {
           [proposalA]: '# Proposal\n\nFixes #7\n',
           [`parent:${proposalB}`]: '# Proposal\n\nFixes #8\n',
           [proposalB]: '# Proposal\n\nFixes #8\n',
-          'docs/release-notes/v1.2.4.md': notes,
+          'release-notes/v1.2.4.md': notes,
         },
       }),
     })

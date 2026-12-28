@@ -23,7 +23,7 @@ const SETUP_TESTS = [
   'scripts/test/validate-installer.test.ts',
 ] as const
 
-const DOC_PATHS = /^(?:docs\/|openspec\/|\.dsh\/design\/|README\.md$|AGENTS\.md$|LICENSE$)/
+const DOC_PATHS = /^(?:release-notes\/|openspec\/|\.dsh\/design\/|README\.md$|AGENTS\.md$|LICENSE$)/
 /** Tracked profile selections are runtime data written by plugin-selection-sync, never executable inputs. */
 const PROFILE_SNAPSHOT = /^profiles\/[^/]+\.plugins\.json$/u
 const PLUGIN_PACKAGE = /^packages\/(plugin-[^/]+)\/(.+)$/u

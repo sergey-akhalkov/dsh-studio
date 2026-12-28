@@ -19,6 +19,8 @@ holds only repository facts and local checks.
   never from a stale `main`.
 - Enter the change's own worktree before the first code edit. Keep code, generated output, checks
   and commits there; never edit the main checkout.
+- The code is the only source of truth: write it short and clear, and add no prose docs or comments
+  that restate it; comment only the why.
 
 ### Interface criteria
 
