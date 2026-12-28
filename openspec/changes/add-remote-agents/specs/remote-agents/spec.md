@@ -83,6 +83,15 @@ The first owner-device public key SHALL be established only by explicit local co
 - **WHEN** an authenticator registration or assertion comes from a relying-party ID or origin different from the profile's configured DSH owner-authority origin
 - **THEN** it is refused rather than creating or accepting a second credential, and enrollment uses the stable origin shared by desktop, web dev and installed hosts
 
+### Requirement: Owner-device loss recovery limit
+
+Losing all trusted owner devices SHALL leave no remote recovery path; normal enrollment and administration MUST NOT proceed until every voter is reset locally and the cluster is rebootstrapped from an unconfigured state.
+
+#### Scenario: All owner devices are lost
+
+- **WHEN** no trusted owner device remains
+- **THEN** normal enrollment and administration cannot proceed until each voter is reset locally and the cluster is rebootstrapped from an unconfigured state, with no remote recovery path
+
 ### Requirement: Replicated owner decisions
 
 For replicated remote-agents decisions (membership, roles, revocation, owner-device enrollment or removal, lead binding or replacement), the signed proof and authorization context MUST be in the replicated command and verified deterministically by every voter before apply. Trusted owner keys and consumed proof ids MUST remain in replicated state across failover and restart.
@@ -139,6 +148,20 @@ A worker's local owner UI MAY decide its local approvals by local OS/user author
 
 - **WHEN** the local owner UI on a worker approves an action at that worker
 - **THEN** the worker admits that local decision without needing a remote proof
+
+### Requirement: Worker owner-trust freshness
+
+Before accepting a remotely relayed decision, a worker SHALL verify it against an owner-trust revision confirmed by the active quorum within the configured maximum staleness. When the worker is partitioned, cannot confirm current trust, or detects a newer trust revision, it MUST fail closed for remote decisions while local owner UI authority remains available.
+
+#### Scenario: Revoked owner key before worker sync
+
+- **WHEN** an owner key was revoked before the worker's last trust sync and the worker later receives a decision signed by that key
+- **THEN** the worker refreshes or refuses the decision and does not apply it
+
+#### Scenario: Partitioned worker has stale trust
+
+- **WHEN** a worker cannot confirm current owner trust within the configured staleness bound
+- **THEN** it refuses remotely relayed decisions while local owner UI approvals remain available
 
 ### Requirement: Human access to the current leader
 
