@@ -56,6 +56,9 @@ describe('OpenSpec rulebook', () => {
       'independent feasibility checks against real contracts and allowed scope',
     )
     expect(propose?.instructions).toContain(
+      'recording the tracked approved prototype reference before spec review',
+    )
+    expect(propose?.instructions).toContain(
       'verification of the tracked approved prototype reference',
     )
     expect(propose?.instructions).toContain(

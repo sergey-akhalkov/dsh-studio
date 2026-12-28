@@ -5,7 +5,7 @@
 - **Reviewers**: fresh read-only `subagent_codex` sessions `lane-reviewer-approved-design`
   (initial) and `lane-checker-approved-design` (focused re-review); author is `lead`
 - **Base**: `e7e2072c9` (planning and spec-review record)
-- **Reviewed commit**: `30c4012a30`
+- **Reviewed commit**: `30c4012a3c8a5df6f428565a322273df37dcd0af`
 - **Initial reviewed commit**: `092216eaa`
 - **Verdict**: PASS
 
