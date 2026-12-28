@@ -5,8 +5,8 @@
  * service (enabled/unconfigured until local setup enables the cluster, or
  * configured when saved setup exists), wires the shared lead/board authority
  * and worker supervisor, and registers the model-facing orchestration tools
- * with the Host tool registry. Owner-device proof verification is fail-closed
- * until the profile WebAuthn origin/authenticator seam is available.
+ * with the Host tool registry. Owner-device proof verification is served by the
+ * plugin's fixed localhost WebAuthn owner page and its deterministic verifier.
  */
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -15,9 +15,10 @@ import {
   NodeAdapter,
   type NodeAdapterOptions,
   NodeEventQueue,
-  type OwnerProofVerifier,
 } from '@dsh-studio/mesh-core'
+import { registerRemoteAgentsRoutes } from './api.js'
 import { GitWorkspaceCheckout } from './git-workspace.js'
+import { OwnerVerificationService } from './owner-verification.js'
 import {
   createRemoteAgentsHost,
   type RemoteAgentsWorkerFactoryContext,
@@ -42,6 +43,7 @@ interface HostContextLike {
   get(name: string): unknown
   inject?(names: readonly string[], callback: (owner: HostContextLike) => void): unknown
   effect?(callback: () => () => void, label?: string): unknown
+  on?(event: string, listener: (...args: never[]) => unknown): (() => boolean) | void
   logger?(name?: string): HostLogger
 }
 
@@ -50,8 +52,6 @@ const WORKER_QUEUE_OPTIONS = {
   maxBytes: 4 * 1024 * 1024,
   reserveBytesPerEvent: 8192,
 } as const
-
-const failClosedOwnerVerifier: OwnerProofVerifier = { verify: () => false }
 
 function usageNumber(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
@@ -134,8 +134,7 @@ function workerServices(
 
 function makeWorkerFactory(
   config: ResolvedRemoteAgentsHostConfig,
-  rpId: string,
-  origin: string,
+  ownerVerification: OwnerVerificationService,
   services:
     | Pick<
         NodeAdapterOptions,
@@ -188,10 +187,10 @@ function makeWorkerFactory(
       statePath: join(workerDir, 'interactions.json'),
       ownerConfig: {
         clusterId: context.clusterId,
-        rpId,
-        origin,
+        rpId: config.rpId,
+        origin: config.origin,
       },
-      ownerVerifier: failClosedOwnerVerifier,
+      ownerVerifier: ownerVerification,
     })
     const costMeter =
       services.sessions === undefined && services.sessionQuery === undefined
@@ -238,12 +237,11 @@ export async function apply(rawCtx: Context, rawConfig?: unknown): Promise<void>
     logger.warn?.(`remote agents config is invalid: ${messageOf(error)}`)
     return
   }
-  if (config.rpId === undefined || config.origin === undefined) {
-    logger.warn?.(
-      'remote agents is inert: the stable profile owner-authority origin is unavailable',
-    )
-    return
-  }
+  const ownerVerification = new OwnerVerificationService({
+    origin: config.origin,
+    rpId: config.rpId,
+    hasOwnerUi: config.hasOwnerUi,
+  })
   const sessionSurfaces: LeadSessionHostSurfaces = {
     ...(ctx.get('sessions') === undefined
       ? {}
@@ -263,12 +261,16 @@ export async function apply(rawCtx: Context, rawConfig?: unknown): Promise<void>
   }
   const hasSessionAccess =
     sessionSurfaces.sessions !== undefined || sessionSurfaces.sessionQuery !== undefined
-  const workerFactory = makeWorkerFactory(config, config.rpId, config.origin, workerServices(ctx))
+  const services = workerServices(ctx)
+  const workerFactory = makeWorkerFactory(config, ownerVerification, services)
   const runtime = createRemoteAgentsHost({
     stateDir: config.stateDir,
     rpId: config.rpId,
     origin: config.origin,
-    verifier: failClosedOwnerVerifier,
+    verifier: ownerVerification,
+    registrationVerifier: {
+      verify: (registration, config) => ownerVerification.verifyRegistration(registration, config),
+    },
     hasOwnerUi: config.hasOwnerUi,
     role: config.role,
     ...(config.nodeId === undefined ? {} : { nodeId: config.nodeId }),
@@ -281,6 +283,7 @@ export async function apply(rawCtx: Context, rawConfig?: unknown): Promise<void>
     ownerTrustStalenessMs: config.ownerTrustStalenessMs,
     peerCheckIntervalMs: config.peerCheckIntervalMs,
     ...(hasSessionAccess ? { leadSessionHost: createLeadSessionHost(sessionSurfaces) } : {}),
+    ...(services === undefined ? {} : { readModelServices: services }),
     ...(workerFactory === undefined ? {} : { workerFactory }),
     localWorkerInfo: {
       os: process.platform,
@@ -301,16 +304,48 @@ export async function apply(rawCtx: Context, rawConfig?: unknown): Promise<void>
       warn: (message) => logger.warn?.(message),
     },
   })
+  if (config.hasOwnerUi) {
+    const ownerStatus = await ownerVerification.start()
+    if (ownerStatus.state === 'unavailable') {
+      logger.warn?.(
+        `remote agents owner verification is unavailable: ${
+          ownerStatus.error?.message ?? 'owner page could not start'
+        }`,
+      )
+    }
+  }
   try {
     await runtime.start()
   } catch (error) {
     logger.warn?.(`remote agents failed to start: ${messageOf(error)}`)
+    await ownerVerification.stop().catch(() => undefined)
     return
   }
+  const offApproval =
+    typeof ctx.on === 'function'
+      ? ctx.on('approval/request', ((event: unknown, next: () => Promise<unknown>) =>
+          runtime.interactions.handleApproval(
+            event as Parameters<typeof runtime.interactions.handleApproval>[0],
+            next as Parameters<typeof runtime.interactions.handleApproval>[1],
+          )) as (...args: never[]) => unknown)
+      : undefined
+  const offQuestions =
+    typeof ctx.on === 'function'
+      ? ctx.on('user-questions/request', ((event: unknown, next: () => Promise<unknown>) =>
+          runtime.interactions.handleQuestion(
+            event as Parameters<typeof runtime.interactions.handleQuestion>[0],
+            next as Parameters<typeof runtime.interactions.handleQuestion>[1],
+          )) as (...args: never[]) => unknown)
+      : undefined
   ctx.effect?.(
     () => () => {
+      offApproval?.()
+      offQuestions?.()
       void runtime.stop().catch((error: unknown) => {
         logger.warn?.(`remote agents failed to stop: ${messageOf(error)}`)
+      })
+      void ownerVerification.stop().catch((error: unknown) => {
+        logger.warn?.(`remote agents owner verification failed to stop: ${messageOf(error)}`)
       })
     },
     'remote agents lifecycle',
@@ -322,4 +357,5 @@ export async function apply(rawCtx: Context, rawConfig?: unknown): Promise<void>
   }
   if (typeof ctx.inject === 'function') ctx.inject(['tools'], registerToolsOn)
   else registerToolsOn(ctx)
+  registerRemoteAgentsRoutes(ctx, runtime, ownerVerification)
 }

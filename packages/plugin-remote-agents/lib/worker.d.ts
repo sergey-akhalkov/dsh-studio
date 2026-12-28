@@ -344,4 +344,13 @@ export declare class WorkerSupervisor {
     /** Revoke this worker durably: no further work, follow-ups or relayed decisions. */
     revoke(): void;
     status(): WorkerSupervisorStatus;
+    /** Durable helper-session links for the Host workspace catalog. */
+    sessionLinks(): readonly {
+        readonly sessionId: string;
+        readonly taskId: string;
+        readonly attemptId: string;
+        readonly leadNodeId: string;
+        readonly status: WorkerAttemptStatus;
+        readonly updatedAt: number;
+    }[];
 }

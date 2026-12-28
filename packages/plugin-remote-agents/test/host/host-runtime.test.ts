@@ -848,18 +848,20 @@ describe('remote-agents Host runtime', () => {
   })
 
   it('resolves Host defaults and rejects invalid configuration', () => {
+    const ownerOrigin = 'http://localhost:47823'
+    const ownerRpId = 'localhost'
     const config = resolveRemoteAgentsConfig({
       stateDir: 'state-dir',
-      rpId: RP_ID,
-      origin: ORIGIN,
+      rpId: ownerRpId,
+      origin: ownerOrigin,
       labels: ['a'],
       allowedWorkspaceRoots: ['root'],
       workspaces: [{ id: 'project', path: 'root/project' }],
     })
     expect(config).toMatchObject({
       stateDir: 'state-dir',
-      rpId: RP_ID,
-      origin: ORIGIN,
+      rpId: ownerRpId,
+      origin: ownerOrigin,
       hasOwnerUi: true,
       role: 'voter',
       allowedWorkspaceRoots: ['root'],
@@ -869,6 +871,10 @@ describe('remote-agents Host runtime', () => {
     })
     expect(config.defaultTimeBudgetMs).toBeGreaterThan(0)
     expect(config.defaultCostBudget).toBeGreaterThan(0)
+    expect(resolveRemoteAgentsConfig({ stateDir: 'state-dir' })).toMatchObject({
+      rpId: 'localhost',
+      origin: 'http://localhost:47823',
+    })
     expect(() => resolveRemoteAgentsConfig({ role: 'leader' })).toThrow(/role/)
     expect(() => resolveRemoteAgentsConfig({ maxConcurrentRuns: 0 })).toThrow(/maxConcurrentRuns/)
     expect(() => resolveRemoteAgentsConfig({ workspaces: [{ id: 'bad id', path: 'x' }] })).toThrow(
@@ -896,11 +902,11 @@ describe('remote-agents Host runtime', () => {
     }
     await apply(ctx as never, {
       stateDir,
-      rpId: RP_ID,
-      origin: ORIGIN,
+      rpId: 'localhost',
+      origin: 'http://localhost:47823',
       nodeId: NODE_ID,
       clusterId: CLUSTER_ID,
-      hasOwnerUi: true,
+      hasOwnerUi: false,
       role: 'voter',
     })
     expect(tools.registered.map((definition) => definition.name)).toEqual([
@@ -918,18 +924,28 @@ describe('remote-agents Host runtime', () => {
     for (const effect of effects) effect.dispose()
   })
 
-  it('stays inert without the stable owner-authority origin and never registers tools', async () => {
+  it('starts with default loopback owner origin and registers tools without DSH WebAuthn config', async () => {
     const tools = toolRegistry()
     const logger = { warn: vi.fn() }
     await apply(
       {
         get: (name: string) => (name === 'tools' ? tools : undefined),
-        effect: () => () => undefined,
+        effect(callback: () => () => void) {
+          callback()
+          return () => undefined
+        },
         logger: () => logger,
       } as never,
-      { stateDir: tempDir() },
+      {
+        stateDir: tempDir(),
+        nodeId: NODE_ID,
+        clusterId: CLUSTER_ID,
+        hasOwnerUi: false,
+      },
     )
-    expect(tools.registered).toEqual([])
-    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('owner-authority origin'))
+    expect(tools.registered.map((definition) => definition.name)).toEqual([
+      ...REMOTE_AGENT_TOOL_NAMES,
+    ])
+    expect(logger.warn).not.toHaveBeenCalled()
   })
 })

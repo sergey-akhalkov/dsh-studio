@@ -1,8 +1,10 @@
 import { type AdapterResourceSlot, type NodeRole, type OwnerProofVerifier, type PairingInvitation, type TrustedNode } from '@dsh-studio/mesh-core';
 import type { BoardCommand, BoardCommandResult, BoardState } from './board.js';
 import { type AdminCaller, type ClusterLifecycleStatus, type ClusterRaftOptions, type ClusterRuntimeFactory, type OwnerRegistrationVerifier, RemoteAgentsCluster } from './cluster.js';
+import { PendingInteractionBridge } from './interaction-bridge.js';
 import { type LeadSessionHost, RemoteAgentsLeadService } from './lead.js';
 import { type HostNetworkConfig } from './network.js';
+import { type RemoteReadModelOptions, RemoteSessionReadModel } from './read-model.js';
 import { type LeadCaller, type LeaderLeaseStatus, type OrchestrationLeadService, type OrchestrationWorkers, type RemoteAgentToolRegistry } from './tools.js';
 import type { WorkerOwnerTrustProvider, WorkerSupervisor } from './worker.js';
 export interface RemoteAgentsWorkspaceConfig {
@@ -43,8 +45,8 @@ export interface RemoteAgentsHostConfig {
 }
 export interface ResolvedRemoteAgentsHostConfig {
     readonly stateDir: string;
-    readonly rpId?: string;
-    readonly origin?: string;
+    readonly rpId: string;
+    readonly origin: string;
     readonly hasOwnerUi: boolean;
     readonly role: NodeRole;
     readonly nodeId?: string;
@@ -111,6 +113,8 @@ export interface RemoteAgentsHostOptions {
     readonly ownerTrustStalenessMs?: number;
     readonly peerCheckIntervalMs?: number;
     readonly leadSessionHost?: LeadSessionHost;
+    /** Real DSH session/workspace services for the Host remote read model. */
+    readonly readModelServices?: Pick<RemoteReadModelOptions, 'controller' | 'sessions' | 'sessionTitle' | 'sessionQuery' | 'workspaceRegistry'>;
     /** Explicit worker directory, used by tests or a future cross-node transport. */
     readonly workers?: OrchestrationWorkers;
     readonly workerFactory?: (context: RemoteAgentsWorkerFactoryContext) => WorkerSupervisor | undefined;
@@ -128,6 +132,7 @@ export interface RemoteAgentsHostOptions {
 export declare class RemoteAgentsHostRuntime implements OrchestrationLeadService {
     readonly cluster: RemoteAgentsCluster;
     readonly workers: OrchestrationWorkers;
+    readonly interactions: PendingInteractionBridge;
     private readonly options;
     private readonly replication;
     private leadCached;
@@ -142,6 +147,10 @@ export declare class RemoteAgentsHostRuntime implements OrchestrationLeadService
     private trustCheckInFlight;
     private toolsRuntime;
     private toolsDisposer;
+    private readModelCached;
+    private readModelKey;
+    private readonly watchDisposers;
+    private readonly watchTimers;
     /** Actual loopback/LAN listener port while configured and running. */
     get networkPort(): number | undefined;
     /** True while the configured UDP discovery socket is running. */
@@ -149,6 +158,13 @@ export declare class RemoteAgentsHostRuntime implements OrchestrationLeadService
     constructor(options: RemoteAgentsHostOptions);
     start(): Promise<ClusterLifecycleStatus>;
     stop(): Promise<void>;
+    /** Real-session read model for this configured Host. */
+    get readModel(): RemoteSessionReadModel;
+    private relationLinks;
+    /** Watch a remote session for this peer so its pending interactions are bridged. */
+    touchRemoteWatch(from: string, sessionId: string): void;
+    /** Send one authenticated request to a paired peer over the running mesh. */
+    requestPeer<T>(nodeId: string, method: string, params: unknown, timeoutMs?: number): Promise<T>;
     /** Lead-session authority for the currently configured cluster; refuses while unconfigured. */
     get lead(): RemoteAgentsLeadService;
     leaseStatus(): LeaderLeaseStatus;

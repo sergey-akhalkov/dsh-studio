@@ -28,6 +28,12 @@ export const REMOTE_AGENTS_RPC_METHODS = {
   pairingJoinRequest: 'remote-agents.pairing.joinRequest',
   pairingJoinConfirm: 'remote-agents.pairing.joinConfirm',
   pairingJoinComplete: 'remote-agents.pairing.joinComplete',
+  remoteCatalog: 'remote-agents.remote.catalog',
+  remoteSessionOpen: 'remote-agents.remote.sessionOpen',
+  remoteSessionStream: 'remote-agents.remote.sessionStream',
+  remotePrompt: 'remote-agents.remote.prompt',
+  remoteStop: 'remote-agents.remote.stop',
+  remoteDecision: 'remote-agents.remote.decision',
 } as const
 
 export interface HostNetworkTlsConfig {

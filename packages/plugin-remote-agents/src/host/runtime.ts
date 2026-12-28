@@ -17,6 +17,7 @@ import {
   MeshRpcError,
   type MeshTransport,
   type NodeRole,
+  type OwnerProof,
   type OwnerProofVerifier,
   type PairingInvitation,
   type PairingResult,
@@ -25,6 +26,7 @@ import {
   type RaftPeerEndpoint,
   type RequestVoteRequest,
   type TrustedNode,
+  verifyOwnerProofAtIngress,
 } from '@dsh-studio/mesh-core'
 import type { BoardCommand, BoardCommandResult, BoardState } from './board.js'
 import {
@@ -39,6 +41,7 @@ import {
   type OwnerRegistrationVerifier,
   RemoteAgentsCluster,
 } from './cluster.js'
+import { BridgeError, PendingInteractionBridge } from './interaction-bridge.js'
 import {
   applyLeadReplicatedCommand,
   initialLeadReplicatedState,
@@ -60,6 +63,13 @@ import {
   parseHostNetworkConfig,
   REMOTE_AGENTS_RPC_METHODS,
 } from './network.js'
+import { resolveOwnerOrigin } from './owner-verification.js'
+import {
+  type RemoteReadModelOptions,
+  type RemoteRelationLinks,
+  RemoteSessionReadModel,
+  remoteInteractionProofBinding,
+} from './read-model.js'
 import {
   createOrchestrationTools,
   type LeadCaller,
@@ -126,8 +136,8 @@ export interface RemoteAgentsHostConfig {
 
 export interface ResolvedRemoteAgentsHostConfig {
   readonly stateDir: string
-  readonly rpId?: string
-  readonly origin?: string
+  readonly rpId: string
+  readonly origin: string
   readonly hasOwnerUi: boolean
   readonly role: NodeRole
   readonly nodeId?: string
@@ -260,6 +270,7 @@ export function resolveRemoteAgentsConfig(raw: unknown = {}): ResolvedRemoteAgen
   }
   const rpId = optionalString(raw.rpId, 'rpId')
   const origin = optionalString(raw.origin, 'origin')
+  const ownerOrigin = resolveOwnerOrigin(origin, rpId)
   const nodeId = optionalId(raw.nodeId, 'nodeId')
   const label = optionalString(raw.label, 'label')
   const clusterId = optionalId(raw.clusterId, 'clusterId')
@@ -277,8 +288,8 @@ export function resolveRemoteAgentsConfig(raw: unknown = {}): ResolvedRemoteAgen
       : positiveNumber(raw.maxCostBudget, 'maxCostBudget', 0)
   return {
     stateDir,
-    ...(rpId === undefined ? {} : { rpId }),
-    ...(origin === undefined ? {} : { origin }),
+    rpId: ownerOrigin.rpId,
+    origin: ownerOrigin.origin,
     hasOwnerUi: booleanValue(raw.hasOwnerUi, 'hasOwnerUi', true),
     role,
     ...(nodeId === undefined ? {} : { nodeId }),
@@ -367,6 +378,11 @@ export interface RemoteAgentsHostOptions {
   readonly ownerTrustStalenessMs?: number
   readonly peerCheckIntervalMs?: number
   readonly leadSessionHost?: LeadSessionHost
+  /** Real DSH session/workspace services for the Host remote read model. */
+  readonly readModelServices?: Pick<
+    RemoteReadModelOptions,
+    'controller' | 'sessions' | 'sessionTitle' | 'sessionQuery' | 'workspaceRegistry'
+  >
   /** Explicit worker directory, used by tests or a future cross-node transport. */
   readonly workers?: OrchestrationWorkers
   readonly workerFactory?: (
@@ -405,6 +421,7 @@ function meshRpcFailure(error: unknown): MeshRpcError {
 export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
   readonly cluster: RemoteAgentsCluster
   readonly workers: OrchestrationWorkers
+  readonly interactions: PendingInteractionBridge
   private readonly options: RemoteAgentsHostOptions
   private readonly replication: LeadReplicationHost
   private leadCached: RemoteAgentsLeadService | undefined
@@ -419,6 +436,10 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
   private trustCheckInFlight = false
   private toolsRuntime: OrchestrationTools | undefined
   private toolsDisposer: (() => void) | undefined
+  private readModelCached: RemoteSessionReadModel | undefined
+  private readModelKey: string | undefined
+  private readonly watchDisposers = new Map<string, () => void>()
+  private readonly watchTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
   /** Actual loopback/LAN listener port while configured and running. */
   get networkPort(): number | undefined {
@@ -433,6 +454,9 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
 
   constructor(options: RemoteAgentsHostOptions) {
     this.options = options
+    this.interactions = new PendingInteractionBridge(
+      options.wallClock === undefined ? {} : { now: options.wallClock },
+    )
     const runtime = this
     const stateMachine: ClusterRaftStateMachine = {
       initialState: (clusterId) => initialLeadReplicatedState(clusterId),
@@ -558,6 +582,138 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
     this.discovery = undefined
     this.leadCached = undefined
     this.leadKey = undefined
+    this.readModelCached = undefined
+    this.readModelKey = undefined
+    for (const timer of this.watchTimers.values()) clearTimeout(timer)
+    this.watchTimers.clear()
+    for (const dispose of this.watchDisposers.values()) dispose()
+    this.watchDisposers.clear()
+    this.interactions.dispose()
+  }
+
+  /** Real-session read model for this configured Host. */
+  get readModel(): RemoteSessionReadModel {
+    const status = this.cluster.status()
+    if (!status.configured || status.clusterId === undefined || status.nodeId === undefined) {
+      this.readModelCached = undefined
+      this.readModelKey = undefined
+      throw new ClusterError('unconfigured', 'remote agents cluster is not configured')
+    }
+    const key = `${status.clusterId}\u0000${status.nodeId}`
+    if (this.readModelCached === undefined || this.readModelKey !== key) {
+      this.readModelCached = new RemoteSessionReadModel({
+        nodeId: status.nodeId,
+        clusterId: status.clusterId,
+        ...(this.options.readModelServices ?? {}),
+        interactions: this.interactions,
+        relations: () => this.relationLinks(),
+        ...(this.options.wallClock === undefined ? {} : { now: this.options.wallClock }),
+      })
+      this.readModelKey = key
+    }
+    return this.readModelCached
+  }
+
+  private relationLinks(): RemoteRelationLinks {
+    const host = this.cluster.replicationHost
+    const state = host?.state as LeadReplicatedState | undefined
+    const binding = state?.board.leadBinding
+    const status = this.cluster.status()
+    const leadActive =
+      binding !== undefined &&
+      status.activeLeader &&
+      status.term === binding.term &&
+      status.leaderId === binding.nodeId
+    const lead =
+      binding === undefined
+        ? undefined
+        : {
+            nodeId: binding.nodeId,
+            sessionId: binding.sessionId,
+            term: binding.term,
+            epoch: binding.epoch,
+            active: leadActive,
+          }
+    const helpers: {
+      readonly sessionId: string
+      readonly leadSessionId?: string
+      readonly leadNodeId?: string
+      readonly taskId?: string
+      readonly title?: string
+      readonly status?: string
+    }[] = []
+    const worker = this.workerSupervisor
+    if (worker !== undefined) {
+      for (const link of worker.sessionLinks()) {
+        helpers.push({
+          sessionId: link.sessionId,
+          ...(binding === undefined ? {} : { leadSessionId: binding.sessionId }),
+          leadNodeId: link.leadNodeId,
+          taskId: link.taskId,
+          ...(state?.board.tasks[link.taskId]?.title === undefined
+            ? {}
+            : { title: state.board.tasks[link.taskId]!.title }),
+          status: link.status,
+        })
+      }
+    }
+    return {
+      ...(lead === undefined ? {} : { lead }),
+      ...(helpers.length === 0 ? {} : { helpers }),
+    }
+  }
+
+  /** Watch a remote session for this peer so its pending interactions are bridged. */
+  touchRemoteWatch(from: string, sessionId: string): void {
+    const key = `${from}\u0000${sessionId}`
+    if (!this.watchDisposers.has(key)) {
+      this.watchDisposers.set(key, this.interactions.watch(sessionId))
+    }
+    const previous = this.watchTimers.get(key)
+    if (previous !== undefined) clearTimeout(previous)
+    const timer = setTimeout(() => {
+      this.watchTimers.delete(key)
+      const dispose = this.watchDisposers.get(key)
+      this.watchDisposers.delete(key)
+      dispose?.()
+    }, 10 * 60_000)
+    timer.unref?.()
+    this.watchTimers.set(key, timer)
+  }
+
+  /** Send one authenticated request to a paired peer over the running mesh. */
+  async requestPeer<T>(
+    nodeId: string,
+    method: string,
+    params: unknown,
+    timeoutMs = 3000,
+  ): Promise<T> {
+    const status = this.cluster.status()
+    if (
+      !status.configured ||
+      status.nodeId === undefined ||
+      nodeId === status.nodeId ||
+      !this.cluster.isNodeTrusted(nodeId) ||
+      this.cluster.isNodeRevoked(nodeId)
+    ) {
+      throw new ClusterError('not-trusted', `node ${nodeId} is not an available paired PC`)
+    }
+    const mesh = this.mesh
+    if (mesh === undefined || !mesh.isListening) {
+      throw new ClusterError('node-offline', `node ${nodeId} is offline`)
+    }
+    try {
+      return await mesh.request<T>(nodeId, method, params, { timeoutMs })
+    } catch (error) {
+      if (error instanceof MeshRpcError) {
+        throw new ClusterError(error.code, error.message, { cause: error })
+      }
+      throw new ClusterError(
+        'node-offline',
+        error instanceof Error ? error.message : `node ${nodeId} is offline`,
+        { cause: error },
+      )
+    }
   }
 
   /** Lead-session authority for the currently configured cluster; refuses while unconfigured. */
@@ -994,6 +1150,132 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
           throw new ClusterError('node-revoked', `node ${from} has been revoked`)
         }
         return this.cluster.completedPairingFor(params.invitationId, from)
+      }),
+    )
+    mesh.register(
+      REMOTE_AGENTS_RPC_METHODS.remoteCatalog,
+      guarded((_params, from) => {
+        this.cluster.assertPeerAuthorized(from)
+        return this.readModel.catalog()
+      }),
+    )
+    mesh.register(
+      REMOTE_AGENTS_RPC_METHODS.remoteSessionOpen,
+      guarded((params, from) => {
+        this.cluster.assertPeerAuthorized(from)
+        if (!isRecord(params) || typeof params.sessionId !== 'string') {
+          throw new ClusterError('invalid-request', 'session id is required')
+        }
+        this.touchRemoteWatch(from, params.sessionId)
+        return this.readModel.openSession(params.sessionId, {
+          ...(typeof params.afterSeq === 'number' ? { afterSeq: params.afterSeq } : {}),
+          ...(typeof params.limit === 'number' ? { limit: params.limit } : {}),
+        })
+      }),
+    )
+    mesh.register(
+      REMOTE_AGENTS_RPC_METHODS.remoteSessionStream,
+      guarded((params, from) => {
+        this.cluster.assertPeerAuthorized(from)
+        if (!isRecord(params) || typeof params.sessionId !== 'string') {
+          throw new ClusterError('invalid-request', 'session id is required')
+        }
+        this.touchRemoteWatch(from, params.sessionId)
+        return this.readModel.stream(
+          params.sessionId,
+          typeof params.cursor === 'number' ? params.cursor : undefined,
+          typeof params.limit === 'number' ? { limit: params.limit } : {},
+        )
+      }),
+    )
+    mesh.register(
+      REMOTE_AGENTS_RPC_METHODS.remotePrompt,
+      guarded((params, from) => {
+        this.cluster.assertPeerAuthorized(from)
+        if (
+          !isRecord(params) ||
+          typeof params.sessionId !== 'string' ||
+          typeof params.text !== 'string' ||
+          typeof params.requestId !== 'string'
+        ) {
+          throw new ClusterError('invalid-request', 'session id, text and request id are required')
+        }
+        this.touchRemoteWatch(from, params.sessionId)
+        return this.readModel.prompt(params.sessionId, params.text, params.requestId)
+      }),
+    )
+    mesh.register(
+      REMOTE_AGENTS_RPC_METHODS.remoteStop,
+      guarded((params, from) => {
+        this.cluster.assertPeerAuthorized(from)
+        if (
+          !isRecord(params) ||
+          typeof params.sessionId !== 'string' ||
+          typeof params.requestId !== 'string'
+        ) {
+          throw new ClusterError('invalid-request', 'session id and request id are required')
+        }
+        return this.readModel.stop(params.sessionId, params.requestId)
+      }),
+    )
+    mesh.register(
+      REMOTE_AGENTS_RPC_METHODS.remoteDecision,
+      guarded(async (params, from) => {
+        this.cluster.assertPeerAuthorized(from)
+        if (
+          !isRecord(params) ||
+          typeof params.interactionId !== 'string' ||
+          params.value === undefined
+        ) {
+          throw new ClusterError(
+            'invalid-request',
+            'interaction id and decision value are required',
+          )
+        }
+        const interaction = this.interactions.get(params.interactionId)
+        if (interaction === undefined) {
+          throw new ClusterError('interaction-not-found', 'the pending interaction does not exist')
+        }
+        if (interaction.status !== 'pending') {
+          throw new ClusterError('interaction-closed', 'the pending interaction is already closed')
+        }
+        const proof = isRecord(params.proof) ? (params.proof as unknown as OwnerProof) : undefined
+        if (proof === undefined) {
+          throw new ClusterError('owner-proof-required', 'owner-device proof is required')
+        }
+        const status = this.cluster.status()
+        const host = this.cluster.replicationHost
+        if (
+          !status.configured ||
+          status.clusterId === undefined ||
+          status.nodeId === undefined ||
+          host === undefined
+        ) {
+          throw new ClusterError('unconfigured', 'remote agents cluster is not configured')
+        }
+        try {
+          await verifyOwnerProofAtIngress(
+            proof,
+            remoteInteractionProofBinding(interaction, params.value, status.nodeId),
+            host.state.ownerTrust,
+            { clusterId: status.clusterId, rpId: this.options.rpId, origin: this.options.origin },
+            this.options.verifier,
+            (this.options.wallClock ?? Date.now)(),
+          )
+        } catch (error) {
+          throw new ClusterError(
+            error instanceof Error && 'code' in error
+              ? String((error as { code: unknown }).code)
+              : 'invalid-proof',
+            error instanceof Error ? error.message : 'owner proof is invalid',
+          )
+        }
+        try {
+          return this.interactions.decide(params.interactionId, params.value, 'remote-owner')
+        } catch (error) {
+          if (error instanceof BridgeError) throw new ClusterError(error.code, error.message)
+          throw error
+        }
       }),
     )
   }

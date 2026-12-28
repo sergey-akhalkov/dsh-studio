@@ -1972,4 +1972,29 @@ export class WorkerSupervisor {
       leadership: { ...this.state.leadership },
     }
   }
+
+  /** Durable helper-session links for the Host workspace catalog. */
+  sessionLinks(): readonly {
+    readonly sessionId: string
+    readonly taskId: string
+    readonly attemptId: string
+    readonly leadNodeId: string
+    readonly status: WorkerAttemptStatus
+    readonly updatedAt: number
+  }[] {
+    return Object.values(this.state.attempts).flatMap((attempt) =>
+      attempt.sessionId === undefined
+        ? []
+        : [
+            {
+              sessionId: attempt.sessionId,
+              taskId: attempt.taskId,
+              attemptId: attempt.attemptId,
+              leadNodeId: attempt.leaderNodeId,
+              status: attempt.status,
+              updatedAt: attempt.updatedAt,
+            },
+          ],
+    )
+  }
 }
