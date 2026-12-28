@@ -109,6 +109,9 @@ window.__ModuleLoader__.load({
       You: "\u0412\u044B",
       Assistant: "\u0410\u0441\u0441\u0438\u0441\u0442\u0435\u043D\u0442",
       "Loading history\u2026": "\u0417\u0430\u0433\u0440\u0443\u0437\u043A\u0430 \u0438\u0441\u0442\u043E\u0440\u0438\u0438\u2026",
+      "Load earlier history": "\u0417\u0430\u0433\u0440\u0443\u0437\u0438\u0442\u044C \u0431\u043E\u043B\u0435\u0435 \u0440\u0430\u043D\u043D\u044E\u044E \u0438\u0441\u0442\u043E\u0440\u0438\u044E",
+      "Loading earlier history\u2026": "\u0417\u0430\u0433\u0440\u0443\u0437\u043A\u0430 \u0431\u043E\u043B\u0435\u0435 \u0440\u0430\u043D\u043D\u0435\u0439 \u0438\u0441\u0442\u043E\u0440\u0438\u0438\u2026",
+      "Last known": "\u041F\u043E\u0441\u043B\u0435\u0434\u043D\u0435\u0435 \u0438\u0437\u0432\u0435\u0441\u0442\u043D\u043E\u0435",
       "No events in this session yet.": "\u0412 \u044D\u0442\u043E\u0439 \u0441\u0435\u0441\u0441\u0438\u0438 \u043F\u043E\u043A\u0430 \u043D\u0435\u0442 \u0441\u043E\u0431\u044B\u0442\u0438\u0439.",
       "Owner verification: {error}": "\u041F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u0435 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430: {error}",
       "Message the remote session": "\u041D\u0430\u043F\u0438\u0441\u0430\u0442\u044C \u0432 \u0443\u0434\u0430\u043B\u0451\u043D\u043D\u0443\u044E \u0441\u0435\u0441\u0441\u0438\u044E",
@@ -339,9 +342,10 @@ window.__ModuleLoader__.load({
         peers: data.peers ?? []
       };
     }
-    async function fetchSession(nodeId, sessionId, afterSeq, address) {
+    async function fetchSession(nodeId, sessionId, afterSeq, address, beforeSeq) {
       const query = new URLSearchParams({ node: nodeId, sessionId });
       if (afterSeq !== void 0) query.set("afterSeq", String(afterSeq));
+      if (beforeSeq !== void 0) query.set("beforeSeq", String(beforeSeq));
       if (address?.clusterId !== void 0) query.set("clusterId", address.clusterId);
       if (address?.profileId !== void 0) query.set("profileId", address.profileId);
       if (address?.instanceId !== void 0) query.set("instanceId", address.instanceId);
@@ -494,6 +498,20 @@ window.__ModuleLoader__.load({
     function isComposerReadOnly(offline, canPrompt) {
       return offline || canPrompt !== true;
     }
+    function createRefreshGate() {
+      let inFlight = false;
+      return {
+        tryBegin(offline, force) {
+          if (offline && !force) return false;
+          if (inFlight) return false;
+          inFlight = true;
+          return true;
+        },
+        finish() {
+          inFlight = false;
+        }
+      };
+    }
 
     // packages/plugin-remote-agents/src/client/state.ts
     var Store = class {
@@ -621,6 +639,12 @@ window.__ModuleLoader__.load({
       const lastSeq = previous.at(-1)?.seq ?? -1;
       const fresh = next.history.filter((event) => event.seq > lastSeq);
       return fresh.length === 0 ? previous : [...previous, ...fresh];
+    }
+    function prependHistory(previous, page) {
+      const firstSeq = previous[0]?.seq;
+      if (firstSeq === void 0) return previous;
+      const older = page.filter((event) => event.seq < firstSeq);
+      return older.length === 0 ? previous : [...older, ...previous];
     }
     var sessionCache = /* @__PURE__ */ new Map();
     function createHostRuntime() {
@@ -884,6 +908,9 @@ window.__ModuleLoader__.load({
       const [history, setHistory] = (0, import_react.useState)(cached?.history ?? []);
       const [offline, setOffline] = (0, import_react.useState)(() => isSessionOffline(key));
       const [initialized, setInitialized] = (0, import_react.useState)(false);
+      const [hasOlder, setHasOlder] = (0, import_react.useState)(() => cached?.result.hasOlder === true);
+      const [loadingOlder, setLoadingOlder] = (0, import_react.useState)(false);
+      const [relationsStale, setRelationsStale] = (0, import_react.useState)(false);
       const [error, setError] = (0, import_react.useState)(null);
       const [notice, setNotice] = (0, import_react.useState)(null);
       const [busy, setBusy] = (0, import_react.useState)(false);
@@ -896,6 +923,7 @@ window.__ModuleLoader__.load({
       const draftRef = (0, import_react.useRef)(draft);
       const offlineRef = (0, import_react.useRef)(isSessionOffline(key));
       const requestGuardRef = (0, import_react.useRef)(createLatestRequestGuard());
+      const refreshGateRef = (0, import_react.useRef)(createRefreshGate());
       const threadRef = (0, import_react.useRef)(null);
       const panelRef = (0, import_react.useRef)(null);
       const returnStack = (0, import_react.useSyncExternalStore)(
@@ -908,6 +936,7 @@ window.__ModuleLoader__.load({
       const applyResult = (0, import_react.useCallback)(
         (next, append) => {
           setResult(next);
+          if (!append) setHasOlder(next.hasOlder === true);
           setHistory((previous) => {
             return mergeHistory(previous, next, append);
           });
@@ -925,7 +954,7 @@ window.__ModuleLoader__.load({
       );
       const refresh = (0, import_react.useCallback)(
         async (force = false) => {
-          if (offlineRef.current && !force) return;
+          if (!refreshGateRef.current.tryBegin(offlineRef.current, force)) return;
           const requestSeq = requestGuardRef.current.begin();
           try {
             const current = resultRef.current;
@@ -953,6 +982,8 @@ window.__ModuleLoader__.load({
             setInitialized(true);
             setError(`${target.nodeId}: ${message}`);
             if (code === "session-not-found") setResult(null);
+          } finally {
+            refreshGateRef.current.finish();
           }
         },
         [applyResult, target.nodeId, target.sessionId]
@@ -983,8 +1014,10 @@ window.__ModuleLoader__.load({
                 kind: next.kind,
                 rows: next.rows
               });
+              setRelationsStale(false);
             }
           } catch {
+            if (!disposed) setRelationsStale(true);
           }
         };
         void load();
@@ -1005,6 +1038,51 @@ window.__ModuleLoader__.load({
         node.addEventListener("scroll", onScroll);
         return () => node.removeEventListener("scroll", onScroll);
       }, [key]);
+      const loadOlder = async () => {
+        if (loadingOlder || offline || !initialized) return;
+        const firstSeq = historyRef.current[0]?.seq;
+        if (firstSeq === void 0) return;
+        setLoadingOlder(true);
+        const thread = threadRef.current;
+        const previousHeight = thread?.scrollHeight ?? 0;
+        const previousTop = thread?.scrollTop ?? 0;
+        try {
+          const page = await fetchSession(target.nodeId, target.sessionId, void 0, target, firstSeq);
+          if (!resultMatchesTarget(target, page)) {
+            throw new ApiError(
+              "address-mismatch",
+              t("session address no longer matches the selected PC, profile or instance")
+            );
+          }
+          const merged = prependHistory(historyRef.current, page.history);
+          historyRef.current = merged;
+          setHistory(merged);
+          const nextHasOlder = page.hasOlder === true || page.truncated;
+          setHasOlder(nextHasOlder);
+          const base = resultRef.current;
+          if (base !== null) {
+            const updated = nextHasOlder ? { ...base, hasOlder: true } : (() => {
+              const { hasOlder: _hasOlder, ...rest } = base;
+              return rest;
+            })();
+            resultRef.current = updated;
+            setResult(updated);
+            sessionCache.set(key, { result: updated, history: merged });
+          }
+          if (thread !== null && typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(() => {
+              const current = threadRef.current;
+              if (current !== null) {
+                current.scrollTop = previousTop + (current.scrollHeight - previousHeight);
+              }
+            });
+          }
+        } catch (cause) {
+          setNotice(`${target.nodeId}: ${cause instanceof Error ? cause.message : t("read failed")}`);
+        } finally {
+          setLoadingOlder(false);
+        }
+      };
       (0, import_react.useEffect)(() => {
         panelRef.current?.focus();
       }, [key]);
@@ -1231,14 +1309,26 @@ window.__ModuleLoader__.load({
             ] }),
             /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-remote-body", children: [
               /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-thread-wrap", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
                   "div",
                   {
                     className: "ra-thread",
                     ref: threadRef,
                     role: "log",
                     "aria-label": t("Remote session history"),
-                    children: history.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-empty", children: result === null ? t("Loading history\u2026") : t("No events in this session yet.") }) : history.map((event) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(EventRow, { event, t }, event.seq))
+                    children: [
+                      hasOlder ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-thread-more", children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                        "button",
+                        {
+                          type: "button",
+                          className: "ra-btn",
+                          disabled: loadingOlder || offline || !initialized,
+                          onClick: () => void loadOlder(),
+                          children: loadingOlder ? t("Loading earlier history\u2026") : t("Load earlier history")
+                        }
+                      ) }) : null,
+                      history.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-empty", children: result === null ? t("Loading history\u2026") : t("No events in this session yet.") }) : history.map((event) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(EventRow, { event, t }, event.seq))
+                    ]
                   }
                 ),
                 verificationError === null ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-banner error", role: "alert", children: t("Owner verification: {error}", { error: verificationError }) }),
@@ -1305,7 +1395,7 @@ window.__ModuleLoader__.load({
                       onClick: () => openRelated(row),
                       children: [
                         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-panel-row-title", children: row.title }),
-                        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-panel-row-sub", children: row.running ? t("Running") : row.attention ? t("Needs you") : t("Done") })
+                        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-panel-row-sub", children: offline ? t("Last known") : row.running ? t("Running") : row.attention ? t("Needs you") : t("Done") })
                       ]
                     },
                     row.sessionId
@@ -1374,7 +1464,7 @@ window.__ModuleLoader__.load({
                           row.nodeId,
                           " \xB7",
                           " ",
-                          row.attention ? t("Needs approval") : row.running ? t("Running") : t("Done"),
+                          offline || relationsStale ? t("Last known") : row.attention ? t("Needs approval") : row.running ? t("Running") : t("Done"),
                           row.taskId === void 0 ? "" : ` \xB7 ${row.taskId}`,
                           row.updatedAt === void 0 ? "" : ` \xB7 ${new Date(row.updatedAt).toLocaleTimeString()}`
                         ] })
@@ -2057,6 +2147,7 @@ window.__ModuleLoader__.load({
     .ra-remote-body{display:flex;flex:1;min-height:0;min-width:0}
     .ra-thread-wrap{display:flex;flex-direction:column;flex:1;min-width:0;min-height:0}
     .ra-thread{flex:1;min-height:0;overflow:auto;padding:16px 22px;display:flex;flex-direction:column;gap:12px}
+    .ra-thread-more{display:flex;justify-content:center}
     .ra-msg{max-width:min(720px,92%);border-radius:10px;padding:8px 11px;white-space:pre-wrap;word-break:break-word}
     .ra-msg.user{align-self:flex-end;background:rgba(77,124,255,.16);border:1px solid rgba(77,124,255,.22)}
     .ra-msg.assistant{align-self:flex-start;background:var(--dsw-alias-bg-layer-2,#202227);border:1px solid var(--dsw-alias-border-l2,#2e323c)}

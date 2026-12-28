@@ -55,6 +55,7 @@ export const CLIENT_CSS = `
 .ra-remote-body{display:flex;flex:1;min-height:0;min-width:0}
 .ra-thread-wrap{display:flex;flex-direction:column;flex:1;min-width:0;min-height:0}
 .ra-thread{flex:1;min-height:0;overflow:auto;padding:16px 22px;display:flex;flex-direction:column;gap:12px}
+.ra-thread-more{display:flex;justify-content:center}
 .ra-msg{max-width:min(720px,92%);border-radius:10px;padding:8px 11px;white-space:pre-wrap;word-break:break-word}
 .ra-msg.user{align-self:flex-end;background:rgba(77,124,255,.16);border:1px solid rgba(77,124,255,.22)}
 .ra-msg.assistant{align-self:flex-start;background:var(--dsw-alias-bg-layer-2,#202227);border:1px solid var(--dsw-alias-border-l2,#2e323c)}

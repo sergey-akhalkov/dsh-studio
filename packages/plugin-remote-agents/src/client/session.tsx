@@ -19,7 +19,7 @@ import {
 } from './api.js'
 import { openOwnerPage } from './browser.js'
 import { captureFocusRestorer } from './focus.js'
-import { decisionRequestId, isComposerReadOnly } from './interaction.js'
+import { createRefreshGate, decisionRequestId, isComposerReadOnly } from './interaction.js'
 import type { Translate } from './locale.js'
 import { resultMatchesTarget, targetFromSession } from './selection.js'
 import {
@@ -33,6 +33,7 @@ import {
   mergeHistory,
   popRemoteReturn,
   preferredOwnerCredential,
+  prependHistory,
   promptCommandId,
   pushRemoteReturn,
   remoteAddressKey,
@@ -286,6 +287,9 @@ function SessionView(props: {
   const [history, setHistory] = useState<readonly HistoryEvent[]>(cached?.history ?? [])
   const [offline, setOffline] = useState(() => isSessionOffline(key))
   const [initialized, setInitialized] = useState(false)
+  const [hasOlder, setHasOlder] = useState(() => cached?.result.hasOlder === true)
+  const [loadingOlder, setLoadingOlder] = useState(false)
+  const [relationsStale, setRelationsStale] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -306,6 +310,7 @@ function SessionView(props: {
   const draftRef = useRef(draft)
   const offlineRef = useRef(isSessionOffline(key))
   const requestGuardRef = useRef(createLatestRequestGuard())
+  const refreshGateRef = useRef(createRefreshGate())
   const threadRef = useRef<HTMLDivElement | null>(null)
   const panelRef = useRef<HTMLDivElement | null>(null)
   const returnStack = useSyncExternalStore(
@@ -319,6 +324,7 @@ function SessionView(props: {
   const applyResult = useCallback(
     (next: SessionOpenResult, append: boolean): void => {
       setResult(next)
+      if (!append) setHasOlder(next.hasOlder === true)
       setHistory((previous) => {
         return mergeHistory(previous, next, append)
       })
@@ -337,7 +343,7 @@ function SessionView(props: {
 
   const refresh = useCallback(
     async (force = false): Promise<void> => {
-      if (offlineRef.current && !force) return
+      if (!refreshGateRef.current.tryBegin(offlineRef.current, force)) return
       const requestSeq = requestGuardRef.current.begin()
       try {
         const current = resultRef.current
@@ -365,6 +371,8 @@ function SessionView(props: {
         setInitialized(true)
         setError(`${target.nodeId}: ${message}`)
         if (code === 'session-not-found') setResult(null)
+      } finally {
+        refreshGateRef.current.finish()
       }
     },
     [applyResult, target.nodeId, target.sessionId],
@@ -397,8 +405,10 @@ function SessionView(props: {
             kind: next.kind,
             rows: next.rows as readonly CatalogSession[],
           })
+          setRelationsStale(false)
         }
       } catch {
+        if (!disposed) setRelationsStale(true)
         // Relation rows stay at the last known state while a PC is offline.
       }
     }
@@ -421,6 +431,54 @@ function SessionView(props: {
     node.addEventListener('scroll', onScroll)
     return () => node.removeEventListener('scroll', onScroll)
   }, [key])
+
+  const loadOlder = async (): Promise<void> => {
+    if (loadingOlder || offline || !initialized) return
+    const firstSeq = historyRef.current[0]?.seq
+    if (firstSeq === undefined) return
+    setLoadingOlder(true)
+    const thread = threadRef.current
+    const previousHeight = thread?.scrollHeight ?? 0
+    const previousTop = thread?.scrollTop ?? 0
+    try {
+      const page = await fetchSession(target.nodeId, target.sessionId, undefined, target, firstSeq)
+      if (!resultMatchesTarget(target, page)) {
+        throw new ApiError(
+          'address-mismatch',
+          t('session address no longer matches the selected PC, profile or instance'),
+        )
+      }
+      const merged = prependHistory(historyRef.current, page.history)
+      historyRef.current = merged
+      setHistory(merged)
+      const nextHasOlder = page.hasOlder === true || page.truncated
+      setHasOlder(nextHasOlder)
+      const base = resultRef.current
+      if (base !== null) {
+        const updated = nextHasOlder
+          ? { ...base, hasOlder: true }
+          : (() => {
+              const { hasOlder: _hasOlder, ...rest } = base
+              return rest
+            })()
+        resultRef.current = updated
+        setResult(updated)
+        sessionCache.set(key, { result: updated, history: merged })
+      }
+      if (thread !== null && typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          const current = threadRef.current
+          if (current !== null) {
+            current.scrollTop = previousTop + (current.scrollHeight - previousHeight)
+          }
+        })
+      }
+    } catch (cause) {
+      setNotice(`${target.nodeId}: ${cause instanceof Error ? cause.message : t('read failed')}`)
+    } finally {
+      setLoadingOlder(false)
+    }
+  }
 
   useEffect(() => {
     panelRef.current?.focus()
@@ -689,6 +747,18 @@ function SessionView(props: {
               role="log"
               aria-label={t('Remote session history')}
             >
+              {hasOlder ? (
+                <div className="ra-thread-more">
+                  <button
+                    type="button"
+                    className="ra-btn"
+                    disabled={loadingOlder || offline || !initialized}
+                    onClick={() => void loadOlder()}
+                  >
+                    {loadingOlder ? t('Loading earlier history…') : t('Load earlier history')}
+                  </button>
+                </div>
+              ) : null}
               {history.length === 0 ? (
                 <div className="ra-empty">
                   {result === null ? t('Loading history…') : t('No events in this session yet.')}
@@ -774,7 +844,13 @@ function SessionView(props: {
                   >
                     <span className="ra-panel-row-title">{row.title}</span>
                     <span className="ra-panel-row-sub">
-                      {row.running ? t('Running') : row.attention ? t('Needs you') : t('Done')}
+                      {offline
+                        ? t('Last known')
+                        : row.running
+                          ? t('Running')
+                          : row.attention
+                            ? t('Needs you')
+                            : t('Done')}
                     </span>
                   </button>
                 ))
@@ -854,11 +930,13 @@ function SessionView(props: {
                       <span className="ra-panel-row-title">{row.title}</span>
                       <span className="ra-panel-row-sub">
                         {row.nodeId} ·{' '}
-                        {row.attention
-                          ? t('Needs approval')
-                          : row.running
-                            ? t('Running')
-                            : t('Done')}
+                        {offline || relationsStale
+                          ? t('Last known')
+                          : row.attention
+                            ? t('Needs approval')
+                            : row.running
+                              ? t('Running')
+                              : t('Done')}
                         {row.taskId === undefined ? '' : ` · ${row.taskId}`}
                         {row.updatedAt === undefined
                           ? ''

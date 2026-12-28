@@ -178,6 +178,15 @@ describe('RemoteSessionReadModel', () => {
     expect(opened.history.map((event) => event.seq)).toEqual([8, 9, 10])
     expect(opened.cursor).toBe(10)
     expect(opened.truncated).toBe(true)
+    expect(opened.hasOlder).toBe(true)
+    const older = await h.readModel.openSession('session-1', { beforeSeq: 8, limit: 3 })
+    expect(older.history.map((event) => event.seq)).toEqual([5, 6, 7])
+    expect(older.hasOlder).toBe(true)
+    expect(older.truncated).toBe(true)
+    const oldest = await h.readModel.openSession('session-1', { beforeSeq: 5, limit: 4 })
+    expect(oldest.history.map((event) => event.seq)).toEqual([1, 2, 3, 4])
+    expect(oldest.hasOlder).toBeUndefined()
+    expect(oldest.truncated).toBe(false)
 
     await expect(h.readModel.stream('session-1', 7, { limit: 2 })).resolves.toMatchObject({
       events: [{ seq: 8 }, { seq: 9 }],

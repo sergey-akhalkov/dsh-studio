@@ -395,7 +395,18 @@ export class RemoteSessionReadModel {
         let history;
         let truncated;
         let reset = false;
-        if (options.afterSeq !== undefined) {
+        let hasOlder = false;
+        if (options.beforeSeq !== undefined) {
+            if (!Number.isFinite(options.beforeSeq) || options.beforeSeq < 0) {
+                throw new ReadModelError('invalid-request', 'history cursor is invalid');
+            }
+            const beforeSeq = options.beforeSeq;
+            const earlier = view.events.filter((event) => event.seq < beforeSeq);
+            hasOlder = earlier.length > limit;
+            truncated = hasOlder;
+            history = hasOlder ? earlier.slice(-limit) : earlier;
+        }
+        else if (options.afterSeq !== undefined) {
             if (!Number.isFinite(options.afterSeq) || options.afterSeq < 0) {
                 throw new ReadModelError('invalid-request', 'history cursor is invalid');
             }
@@ -414,6 +425,7 @@ export class RemoteSessionReadModel {
         }
         else {
             truncated = view.events.length > limit;
+            hasOlder = truncated;
             history = truncated ? view.events.slice(-limit) : view.events;
         }
         const catalog = await this.catalog();
@@ -439,6 +451,7 @@ export class RemoteSessionReadModel {
                 sessionId,
             },
             title: session?.title ?? shortId(sessionId),
+            ...(hasOlder ? { hasOlder: true } : {}),
             session,
             history,
             cursor: history.at(-1)?.seq ?? options.afterSeq ?? 0,

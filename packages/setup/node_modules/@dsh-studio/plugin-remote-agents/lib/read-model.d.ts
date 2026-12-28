@@ -124,6 +124,7 @@ export interface RemoteSessionOpen {
         readonly sessionId: string;
     };
     readonly title: string;
+    readonly hasOlder?: boolean;
     readonly session: RemoteSessionRow | null;
     readonly history: readonly RemoteHistoryEvent[];
     readonly cursor: number;
@@ -214,6 +215,7 @@ export declare class RemoteSessionReadModel {
     /** Open one remote session with its latest history and pending interactions. */
     openSession(sessionId: string, options?: {
         readonly afterSeq?: number;
+        readonly beforeSeq?: number;
         readonly limit?: number;
     }): Promise<RemoteSessionOpen>;
     /** Read events after a cursor; an unrecoverable cursor asks the view to reset. */

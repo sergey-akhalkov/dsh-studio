@@ -14,3 +14,23 @@ export function decisionRequestId(interactionId: string, value: unknown): string
 export function isComposerReadOnly(offline: boolean, canPrompt: boolean | undefined): boolean {
   return offline || canPrompt !== true
 }
+
+export interface RefreshGate {
+  tryBegin(offline: boolean, force: boolean): boolean
+  finish(): void
+}
+
+export function createRefreshGate(): RefreshGate {
+  let inFlight = false
+  return {
+    tryBegin(offline, force) {
+      if (offline && !force) return false
+      if (inFlight) return false
+      inFlight = true
+      return true
+    },
+    finish() {
+      inFlight = false
+    },
+  }
+}

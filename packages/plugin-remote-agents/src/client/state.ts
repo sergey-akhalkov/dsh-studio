@@ -175,6 +175,16 @@ export function mergeHistory(
   return fresh.length === 0 ? previous : [...previous, ...fresh]
 }
 
+export function prependHistory(
+  previous: readonly HistoryEvent[],
+  page: readonly HistoryEvent[],
+): readonly HistoryEvent[] {
+  const firstSeq = previous[0]?.seq
+  if (firstSeq === undefined) return previous
+  const older = page.filter((event) => event.seq < firstSeq)
+  return older.length === 0 ? previous : [...older, ...previous]
+}
+
 export interface SessionCacheEntry {
   readonly result: Awaited<ReturnType<typeof import('./api.js').fetchSession>>
   readonly history: readonly import('./types.js').HistoryEvent[]

@@ -859,6 +859,7 @@ export class RemoteAgentsHostRuntime {
             await this.touchRemoteWatch(from, params.sessionId);
             return this.readModel.openSession(params.sessionId, {
                 ...(typeof params.afterSeq === 'number' ? { afterSeq: params.afterSeq } : {}),
+                ...(typeof params.beforeSeq === 'number' ? { beforeSeq: params.beforeSeq } : {}),
                 ...(typeof params.limit === 'number' ? { limit: params.limit } : {}),
             });
         }));

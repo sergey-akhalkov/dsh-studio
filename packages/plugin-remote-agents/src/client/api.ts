@@ -101,9 +101,11 @@ export async function fetchSession(
     readonly profileId?: string
     readonly instanceId?: string
   },
+  beforeSeq?: number,
 ): Promise<SessionOpenResult> {
   const query = new URLSearchParams({ node: nodeId, sessionId })
   if (afterSeq !== undefined) query.set('afterSeq', String(afterSeq))
+  if (beforeSeq !== undefined) query.set('beforeSeq', String(beforeSeq))
   if (address?.clusterId !== undefined) query.set('clusterId', address.clusterId)
   if (address?.profileId !== undefined) query.set('profileId', address.profileId)
   if (address?.instanceId !== undefined) query.set('instanceId', address.instanceId)

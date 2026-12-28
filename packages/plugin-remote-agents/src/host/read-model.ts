@@ -158,6 +158,7 @@ export interface RemoteSessionOpen {
     readonly sessionId: string
   }
   readonly title: string
+  readonly hasOlder?: boolean
   readonly session: RemoteSessionRow | null
   readonly history: readonly RemoteHistoryEvent[]
   readonly cursor: number
@@ -637,7 +638,11 @@ export class RemoteSessionReadModel {
   /** Open one remote session with its latest history and pending interactions. */
   async openSession(
     sessionId: string,
-    options: { readonly afterSeq?: number; readonly limit?: number } = {},
+    options: {
+      readonly afterSeq?: number
+      readonly beforeSeq?: number
+      readonly limit?: number
+    } = {},
   ): Promise<RemoteSessionOpen> {
     this.assertSessionId(sessionId)
     await this.assertSessionAllowed(sessionId)
@@ -646,7 +651,17 @@ export class RemoteSessionReadModel {
     let history: readonly RemoteHistoryEvent[]
     let truncated: boolean
     let reset = false
-    if (options.afterSeq !== undefined) {
+    let hasOlder = false
+    if (options.beforeSeq !== undefined) {
+      if (!Number.isFinite(options.beforeSeq) || options.beforeSeq < 0) {
+        throw new ReadModelError('invalid-request', 'history cursor is invalid')
+      }
+      const beforeSeq = options.beforeSeq
+      const earlier = view.events.filter((event) => event.seq < beforeSeq)
+      hasOlder = earlier.length > limit
+      truncated = hasOlder
+      history = hasOlder ? earlier.slice(-limit) : earlier
+    } else if (options.afterSeq !== undefined) {
       if (!Number.isFinite(options.afterSeq) || options.afterSeq < 0) {
         throw new ReadModelError('invalid-request', 'history cursor is invalid')
       }
@@ -665,6 +680,7 @@ export class RemoteSessionReadModel {
       }
     } else {
       truncated = view.events.length > limit
+      hasOlder = truncated
       history = truncated ? view.events.slice(-limit) : view.events
     }
     const catalog = await this.catalog()
@@ -692,6 +708,7 @@ export class RemoteSessionReadModel {
         sessionId,
       },
       title: session?.title ?? shortId(sessionId),
+      ...(hasOlder ? { hasOlder: true } : {}),
       session,
       history,
       cursor: history.at(-1)?.seq ?? options.afterSeq ?? 0,

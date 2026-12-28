@@ -173,6 +173,7 @@ export interface SessionOpenResult {
   readonly instanceId?: string
   readonly sessionId: string
   readonly title: string
+  readonly hasOlder?: boolean
   readonly session: CatalogSession | null
   readonly history: readonly HistoryEvent[]
   readonly cursor: number

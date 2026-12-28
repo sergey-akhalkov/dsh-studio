@@ -510,6 +510,7 @@ export function registerRemoteAgentsRoutes(
           throw Object.assign(new Error('sessionId is required'), { code: 'invalid-request' })
         }
         const afterSeq = url.searchParams.get('afterSeq')
+        const beforeSeq = url.searchParams.get('beforeSeq')
         const limit = url.searchParams.get('limit')
         const self = localNodeId()
         const expected = queryAddress(url, nodeId)
@@ -518,6 +519,7 @@ export function registerRemoteAgentsRoutes(
           assertHostAddress(runtime.readModel, expected)
           result = await runtime.readModel.openSession(sessionId, {
             ...(afterSeq !== null ? { afterSeq: Number(afterSeq) } : {}),
+            ...(beforeSeq !== null ? { beforeSeq: Number(beforeSeq) } : {}),
             ...(limit !== null ? { limit: Number(limit) } : {}),
           })
         } else {
@@ -528,6 +530,7 @@ export function registerRemoteAgentsRoutes(
               sessionId,
               ...expected,
               ...(afterSeq !== null ? { afterSeq: Number(afterSeq) } : {}),
+              ...(beforeSeq !== null ? { beforeSeq: Number(beforeSeq) } : {}),
               ...(limit !== null ? { limit: Number(limit) } : {}),
             },
             4000,

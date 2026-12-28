@@ -9,6 +9,7 @@ import {
   markSessionOffline,
   mergeHistory,
   popRemoteReturn,
+  prependHistory,
   promptCommandId,
   pushRemoteReturn,
   remoteAddressKey,
@@ -263,5 +264,21 @@ describe('remote session history and stale responses', () => {
       true,
     )
     expect(reset.map((event) => event.seq)).toEqual([4])
+  })
+
+  it('prepends older history pages without duplicating events at the boundary', () => {
+    const older = prependHistory(
+      [
+        { seq: 4, type: 'user/message', data: 'd' },
+        { seq: 5, type: 'assistant/message', data: 'e' },
+      ],
+      [
+        { seq: 2, type: 'assistant/message', data: 'b' },
+        { seq: 3, type: 'user/message', data: 'c' },
+        { seq: 4, type: 'user/message', data: 'd' },
+      ],
+    )
+    expect(older.map((event) => event.seq)).toEqual([2, 3, 4, 5])
+    expect(prependHistory(older, [{ seq: 4, type: 'user/message', data: 'd' }])).toBe(older)
   })
 })

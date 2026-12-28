@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  createRefreshGate,
   decisionRequestId,
   decisionValueKey,
   isComposerReadOnly,
@@ -31,5 +32,18 @@ describe('remote interaction state', () => {
     expect(drafts.get(key)).toBe('my unsent draft')
     expect(draftKey('pc-a', 'session-1')).not.toBe(key)
     drafts.delete(key)
+  })
+
+  it('does not start a second refresh while a slow response is still in flight', () => {
+    const gate = createRefreshGate()
+    expect(gate.tryBegin(false, false)).toBe(true)
+    expect(gate.tryBegin(false, false)).toBe(false)
+    expect(gate.tryBegin(false, true)).toBe(false)
+    gate.finish()
+    expect(gate.tryBegin(false, false)).toBe(true)
+    gate.finish()
+    expect(gate.tryBegin(true, false)).toBe(false)
+    expect(gate.tryBegin(true, true)).toBe(true)
+    gate.finish()
   })
 })
