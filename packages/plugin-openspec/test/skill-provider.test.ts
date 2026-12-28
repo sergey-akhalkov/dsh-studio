@@ -561,7 +561,7 @@ describe('openspec plugin skills', () => {
       'approved prototype references (present, self-contained, matching approval)',
     )
     expect(text).toContain('reviews/ui/')
-    expect(text).toContain('commit, viewport/theme and scenario')
+    expect(text).toContain('commit, viewport/theme, scenario')
     expect(text).toContain('compares final visual/interaction evidence with the approved reference')
     expect(text).toContain(
       'missing evidence or unexplained differences block PASS unless the user approved the deviation in `design.md` and current spec review covers it',
@@ -571,10 +571,15 @@ describe('openspec plugin skills', () => {
     )
     expect(text).toContain('contradictory added/changed comparison evidence reopens')
     expect(text).toContain(
-      'Checkbox progress, review records and GIF-delivery evidence do not stale spec PASS',
+      'Checkbox progress, review records and GIF-delivery bookkeeping do not stale spec PASS',
     )
     expect(text).toContain(
-      'Material edits to proposal, design, delta specs, tasks or approved reference stale PASS',
+      'any reference/states/flows/UX change needs renewed user approval and new spec review and stales PASS',
+    )
+    expect(text).not.toContain('tasks or approved reference stale PASS')
+    expect(text).toContain('GIF-delivery bookkeeping changes do not stale a record')
+    expect(text).toContain(
+      'or comparison evidence changes, or newly added contradictory evidence, invalidate PASS and reopen the review',
     )
   })
 
