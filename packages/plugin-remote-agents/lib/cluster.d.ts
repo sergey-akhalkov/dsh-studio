@@ -314,6 +314,8 @@ export declare class RemoteAgentsCluster {
     /** Return a completed pairing result to its joining node only. */
     completedPairingFor(invitationId: string, joinerNodeId: string): PairingResult;
     beginJoin(caller: AdminCaller, invitation: PairingInvitation): JoinRequest;
+    hasPendingJoin(invitationId: string): boolean;
+    pendingJoinCode(invitationId: string): string;
     confirmJoin(caller: AdminCaller, invitationId: string, enteredCode: string): JoinerConfirmation;
     acceptPairingCompletion(invitationId: string, credential: NodeCredential): TrustedNode;
     addOwnerDevice(caller: AdminCaller, registration: OwnerDeviceRegistration, proof?: OwnerProof): Promise<AdminStatus>;

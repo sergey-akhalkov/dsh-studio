@@ -794,6 +794,14 @@ export function registerRemoteAgentsRoutes(ctx, runtime, owner) {
                         const trusted = await runtime.finishPairingJoin(inviterNodeId, invitationId);
                         return json(200, { ok: true, trusted });
                     }
+                    case 'pair.join.begin': {
+                        const invitation = body.invitation;
+                        await runtime.joinPairingInvitation(invitation, LOCAL_OWNER_UI);
+                        return json(200, {
+                            ok: true,
+                            code: runtime.cluster.pendingJoinCode(invitation.id),
+                        });
+                    }
                     case 'owner.add': {
                         const registration = body.registration;
                         const status = await runtime.cluster.addOwnerDevice(LOCAL_OWNER_UI, registration, proof);

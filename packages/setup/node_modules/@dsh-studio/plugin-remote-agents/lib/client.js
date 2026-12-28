@@ -212,6 +212,7 @@ window.__ModuleLoader__.load({
       "Configure as an additional member": "\u041D\u0430\u0441\u0442\u0440\u043E\u0438\u0442\u044C \u043A\u0430\u043A \u0434\u043E\u043F\u043E\u043B\u043D\u0438\u0442\u0435\u043B\u044C\u043D\u043E\u0433\u043E \u0443\u0447\u0430\u0441\u0442\u043D\u0438\u043A\u0430",
       "Move section up": "\u041F\u0435\u0440\u0435\u043C\u0435\u0441\u0442\u0438\u0442\u044C \u0441\u0435\u043A\u0446\u0438\u044E \u0432\u0432\u0435\u0440\u0445",
       "Move section down": "\u041F\u0435\u0440\u0435\u043C\u0435\u0441\u0442\u0438\u0442\u044C \u0441\u0435\u043A\u0446\u0438\u044E \u0432\u043D\u0438\u0437",
+      "Matching code: {code}. Enter it on the trusted PC, confirm it there, then click Join PC again.": "\u041A\u043E\u0434 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u044F: {code}. \u0412\u0432\u0435\u0434\u0438\u0442\u0435 \u0435\u0433\u043E \u043D\u0430 \u0434\u043E\u0432\u0435\u0440\u0435\u043D\u043D\u043E\u043C \u041F\u041A, \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u0435 \u0442\u0430\u043C, \u0437\u0430\u0442\u0435\u043C \u0441\u043D\u043E\u0432\u0430 \u043D\u0430\u0436\u043C\u0438\u0442\u0435 \xAB\u041F\u0440\u0438\u0441\u043E\u0435\u0434\u0438\u043D\u0438\u0442\u044C\u0441\u044F \u043A \u041F\u041A\xBB.",
       "This PC joined the cluster as an additional member. Owner trust comes from the replicated cluster.": "\u042D\u0442\u043E\u0442 \u041F\u041A \u043F\u0440\u0438\u0441\u043E\u0435\u0434\u0438\u043D\u0438\u043B\u0441\u044F \u043A \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0443 \u043A\u0430\u043A \u0434\u043E\u043F\u043E\u043B\u043D\u0438\u0442\u0435\u043B\u044C\u043D\u044B\u0439 \u0443\u0447\u0430\u0441\u0442\u043D\u0438\u043A. \u0414\u043E\u0432\u0435\u0440\u0438\u0435 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0435\u0432 \u043F\u043E\u043B\u0443\u0447\u0435\u043D\u043E \u0438\u0437 \u0440\u0435\u043F\u043B\u0438\u0446\u0438\u0440\u043E\u0432\u0430\u043D\u043D\u043E\u0433\u043E \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0430.",
       "Enroll owner device": "\u0417\u0430\u0440\u0435\u0433\u0438\u0441\u0442\u0440\u0438\u0440\u043E\u0432\u0430\u0442\u044C \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u043E \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430",
       "Owner trust is configured but no trusted owner device is available on this PC.": "\u0414\u043E\u0432\u0435\u0440\u0438\u0435 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0435\u0432 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043D\u043E, \u043D\u043E \u043D\u0430 \u044D\u0442\u043E\u043C \u041F\u041A \u043D\u0435\u0442 \u0434\u043E\u0432\u0435\u0440\u0435\u043D\u043D\u043E\u0433\u043E \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0430 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430.",
@@ -1882,6 +1883,22 @@ window.__ModuleLoader__.load({
       };
       const joinPairing = async () => {
         const invitation = JSON.parse(joinInvitation);
+        if (joinCode.trim() === "") {
+          const result = await adminAction({
+            action: "pair.join.begin",
+            invitation,
+            inviterNodeId: joinNode.trim(),
+            invitationId: joinId.trim()
+          });
+          setJoinCode(result.code);
+          setNotice(
+            t(
+              "Matching code: {code}. Enter it on the trusted PC, confirm it there, then click Join PC again.",
+              { code: result.code }
+            )
+          );
+          return;
+        }
         await adminAction({
           action: "pair.join",
           invitation,
@@ -1889,6 +1906,7 @@ window.__ModuleLoader__.load({
           invitationId: joinId.trim(),
           code: joinCode.trim()
         });
+        setJoinCode("");
         setNotice(t("Joined the trusted PC."));
       };
       const revokeNode = async (nodeId) => {

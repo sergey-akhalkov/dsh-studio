@@ -188,6 +188,22 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
 
   const joinPairing = async (): Promise<void> => {
     const invitation = JSON.parse(joinInvitation)
+    if (joinCode.trim() === '') {
+      const result = await adminAction<{ code: string }>({
+        action: 'pair.join.begin',
+        invitation,
+        inviterNodeId: joinNode.trim(),
+        invitationId: joinId.trim(),
+      })
+      setJoinCode(result.code)
+      setNotice(
+        t(
+          'Matching code: {code}. Enter it on the trusted PC, confirm it there, then click Join PC again.',
+          { code: result.code },
+        ),
+      )
+      return
+    }
     await adminAction({
       action: 'pair.join',
       invitation,
@@ -195,6 +211,7 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
       invitationId: joinId.trim(),
       code: joinCode.trim(),
     })
+    setJoinCode('')
     setNotice(t('Joined the trusted PC.'))
   }
 

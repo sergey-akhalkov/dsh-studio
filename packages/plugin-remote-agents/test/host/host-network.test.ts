@@ -402,9 +402,10 @@ describe('remote-agents Host network composition', () => {
       .find((item) => item.invitationId === invitation.id)
     expect(pending?.joinerNodeId).toBe('n2')
     if (pending === undefined) return
+    expect(n2.cluster.pendingJoinCode(invitation.id)).toBe(pending.code)
+    expect(n2.cluster.hasPendingJoin(invitation.id)).toBe(true)
     n1.cluster.confirmPairingOnTrusted(LOCAL_OWNER_UI, invitation.id, pending.code)
     await n2.confirmPairingJoin(invitation.id, pending.code, 'n1', LOCAL_OWNER_UI)
-    n1.cluster.completePairingInvitation(LOCAL_OWNER_UI, invitation.id)
     const paired = await n2.finishPairingJoin('n1', invitation.id)
     expect(paired.nodeId).toBe('n1')
     expect(n2.cluster.trustedNodes(LOCAL_OWNER_UI).some((node) => node.nodeId === 'n1')).toBe(true)

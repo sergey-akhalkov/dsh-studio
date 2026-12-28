@@ -208,6 +208,8 @@ export const RU: Readonly<Record<string, string>> = {
   'Configure as an additional member': 'Настроить как дополнительного участника',
   'Move section up': 'Переместить секцию вверх',
   'Move section down': 'Переместить секцию вниз',
+  'Matching code: {code}. Enter it on the trusted PC, confirm it there, then click Join PC again.':
+    'Код подтверждения: {code}. Введите его на доверенном ПК, подтвердите там, затем снова нажмите «Присоединиться к ПК».',
   'This PC joined the cluster as an additional member. Owner trust comes from the replicated cluster.':
     'Этот ПК присоединился к кластеру как дополнительный участник. Доверие владельцев получено из реплицированного кластера.',
   'Enroll owner device': 'Зарегистрировать устройство владельца',

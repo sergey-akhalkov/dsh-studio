@@ -36,6 +36,7 @@ import {
   type ClusterRuntimeContext,
   type ClusterRuntimeFactory,
   type ClusterServiceHandle,
+  LOCAL_OWNER_UI,
   type OwnerRegistrationVerifier,
   RemoteAgentsCluster,
 } from './cluster.js'
@@ -1184,6 +1185,7 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
           params.invitationId,
           params as unknown as JoinerConfirmation,
         )
+        this.cluster.completePairingInvitation(LOCAL_OWNER_UI, params.invitationId)
         return true
       }),
     )
@@ -1420,12 +1422,14 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
 
   /** Start joining a trusted PC over the configured authenticated peer link. */
   async joinPairingInvitation(invitation: PairingInvitation, caller: AdminCaller): Promise<void> {
-    const request = this.cluster.beginJoin(caller, invitation)
-    await this.requestPairingPeer(
-      invitation.inviterNodeId,
-      REMOTE_AGENTS_RPC_METHODS.pairingJoinRequest,
-      request,
-    )
+    if (!this.cluster.hasPendingJoin(invitation.id)) {
+      const request = this.cluster.beginJoin(caller, invitation)
+      await this.requestPairingPeer(
+        invitation.inviterNodeId,
+        REMOTE_AGENTS_RPC_METHODS.pairingJoinRequest,
+        request,
+      )
+    }
   }
 
   /** Confirm the matching pairing code locally and deliver the signed confirmation to the inviter. */

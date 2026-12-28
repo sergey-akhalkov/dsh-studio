@@ -37,6 +37,7 @@ import {
   type DiscoveredCandidate,
   type DiscoveredMember,
   deriveNodeFingerprint,
+  derivePairingCode,
   emptyOwnerTrustState,
   FileRaftStorage,
   generateNodeIdentity,
@@ -2065,6 +2066,22 @@ export class RemoteAgentsCluster {
     } catch (error) {
       throw toClusterError(error, 'pairing-failed')
     }
+  }
+
+  hasPendingJoin(invitationId: string): boolean {
+    return this.pendingJoins.has(invitationId)
+  }
+
+  pendingJoinCode(invitationId: string): string {
+    const pending = this.pendingJoins.get(invitationId)
+    if (pending === undefined) {
+      throw new ClusterError('invalid-invitation', 'pairing invitation is not known')
+    }
+    return derivePairingCode({
+      invitationId,
+      inviterPublicKey: pending.invitation.inviterPublicKey,
+      joinerPublicKey: pending.request.joinerPublicKey,
+    })
   }
 
   confirmJoin(caller: AdminCaller, invitationId: string, enteredCode: string): JoinerConfirmation {

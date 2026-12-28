@@ -18,7 +18,7 @@
 import { createPrivateKey, createPublicKey, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, } from 'node:fs';
 import { join } from 'node:path';
-import { applyOwnerTrustCommand, bootstrapOwnerTrust, confirmJoiner, consumeOwnerProof, createJoinRequest, deriveNodeFingerprint, emptyOwnerTrustState, FileRaftStorage, generateNodeIdentity, isMembershipChange, isRecord, OwnerAuthorityError, ownerPayloadHash, ownerTrustCommandBinding, PairingError, policyFailure, policyOk, RAFT_STATE_FORMAT, RAFT_STATE_VERSION, RaftError, RaftNode, TrustRegistry, verifyNodeCredential, verifyOwnerProofAtApply, verifyOwnerProofAtIngress, } from '@dsh-studio/mesh-core';
+import { applyOwnerTrustCommand, bootstrapOwnerTrust, confirmJoiner, consumeOwnerProof, createJoinRequest, deriveNodeFingerprint, derivePairingCode, emptyOwnerTrustState, FileRaftStorage, generateNodeIdentity, isMembershipChange, isRecord, OwnerAuthorityError, ownerPayloadHash, ownerTrustCommandBinding, PairingError, policyFailure, policyOk, RAFT_STATE_FORMAT, RAFT_STATE_VERSION, RaftError, RaftNode, TrustRegistry, verifyNodeCredential, verifyOwnerProofAtApply, verifyOwnerProofAtIngress, } from '@dsh-studio/mesh-core';
 const SCHEMA = 1;
 const ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 const CLUSTER_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
@@ -1568,6 +1568,20 @@ export class RemoteAgentsCluster {
         catch (error) {
             throw toClusterError(error, 'pairing-failed');
         }
+    }
+    hasPendingJoin(invitationId) {
+        return this.pendingJoins.has(invitationId);
+    }
+    pendingJoinCode(invitationId) {
+        const pending = this.pendingJoins.get(invitationId);
+        if (pending === undefined) {
+            throw new ClusterError('invalid-invitation', 'pairing invitation is not known');
+        }
+        return derivePairingCode({
+            invitationId,
+            inviterPublicKey: pending.invitation.inviterPublicKey,
+            joinerPublicKey: pending.request.joinerPublicKey,
+        });
     }
     confirmJoin(caller, invitationId, enteredCode) {
         this.assertPairingAvailable();

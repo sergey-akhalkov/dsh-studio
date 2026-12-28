@@ -9,7 +9,7 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { MeshRpcError, RAFT_APPEND_ENTRIES_METHOD, RAFT_REQUEST_VOTE_METHOD, } from '@dsh-studio/mesh-core';
-import { ClusterError, RemoteAgentsCluster, } from './cluster.js';
+import { ClusterError, LOCAL_OWNER_UI, RemoteAgentsCluster, } from './cluster.js';
 import { BridgeError, PendingInteractionBridge } from './interaction-bridge.js';
 import { applyLeadReplicatedCommand, initialLeadReplicatedState, RemoteAgentsLeadService, } from './lead.js';
 import { createDeferredMeshRaftTransport, createHostDiscovery, createHostMeshTransport, parseHostNetworkConfig, REMOTE_AGENTS_RPC_METHODS, } from './network.js';
@@ -830,6 +830,7 @@ export class RemoteAgentsHostRuntime {
                 throw new ClusterError('node-revoked', `node ${from} has been revoked`);
             }
             this.cluster.acceptJoinerConfirmation(params.invitationId, params);
+            this.cluster.completePairingInvitation(LOCAL_OWNER_UI, params.invitationId);
             return true;
         }));
         mesh.register(REMOTE_AGENTS_RPC_METHODS.pairingJoinComplete, guarded((params, from) => {
@@ -1016,8 +1017,10 @@ export class RemoteAgentsHostRuntime {
     }
     /** Start joining a trusted PC over the configured authenticated peer link. */
     async joinPairingInvitation(invitation, caller) {
-        const request = this.cluster.beginJoin(caller, invitation);
-        await this.requestPairingPeer(invitation.inviterNodeId, REMOTE_AGENTS_RPC_METHODS.pairingJoinRequest, request);
+        if (!this.cluster.hasPendingJoin(invitation.id)) {
+            const request = this.cluster.beginJoin(caller, invitation);
+            await this.requestPairingPeer(invitation.inviterNodeId, REMOTE_AGENTS_RPC_METHODS.pairingJoinRequest, request);
+        }
     }
     /** Confirm the matching pairing code locally and deliver the signed confirmation to the inviter. */
     async confirmPairingJoin(invitationId, enteredCode, inviterNodeId, caller) {

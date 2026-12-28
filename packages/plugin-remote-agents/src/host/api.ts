@@ -955,6 +955,16 @@ export function registerRemoteAgentsRoutes(
             const trusted = await runtime.finishPairingJoin(inviterNodeId, invitationId)
             return json(200, { ok: true, trusted })
           }
+          case 'pair.join.begin': {
+            const invitation = body.invitation as Parameters<
+              typeof runtime.joinPairingInvitation
+            >[0]
+            await runtime.joinPairingInvitation(invitation, LOCAL_OWNER_UI)
+            return json(200, {
+              ok: true,
+              code: runtime.cluster.pendingJoinCode(invitation.id),
+            })
+          }
           case 'owner.add': {
             const registration = body.registration as Parameters<
               typeof runtime.cluster.addOwnerDevice
