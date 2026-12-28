@@ -213,10 +213,15 @@ export function createHostRuntime(): HostRuntime {
 }
 
 export function sameRemoteTarget(left: RemoteTarget | null, right: RemoteTarget | null): boolean {
+  const sameOptional = (a: string | undefined, b: string | undefined): boolean =>
+    a === undefined || b === undefined || a === b
   return (
     left !== null &&
     right !== null &&
     left.nodeId === right.nodeId &&
-    left.sessionId === right.sessionId
+    left.sessionId === right.sessionId &&
+    sameOptional(left.clusterId, right.clusterId) &&
+    sameOptional(left.profileId, right.profileId) &&
+    sameOptional(left.instanceId, right.instanceId)
   )
 }

@@ -1,6 +1,8 @@
 import { type ReactNode, useEffect, useState, useSyncExternalStore } from 'react'
 import type { Translate } from './locale.js'
+import { isLocalRowSelected, isRemoteRowSelected, targetFromSession } from './selection.js'
 import { type HostRuntime, localSelection, remoteSelection } from './state.js'
+import { buildCatalogTree, byActivity } from './tree.js'
 import {
   type CatalogSession,
   type CatalogWorkspace,
@@ -45,11 +47,6 @@ function sessionPill(
   return { label: t('Done'), tone: 'done' }
 }
 
-function byActivity(left: CatalogSession, right: CatalogSession): number {
-  const rank = (row: CatalogSession) => (row.attention ? 0 : row.running ? 1 : row.archived ? 3 : 2)
-  return rank(left) - rank(right) || (right.updatedAt ?? 0) - (left.updatedAt ?? 0)
-}
-
 export function useActivePanel(layout: LayoutService | undefined): string | null {
   const [active, setActive] = useState<string | null>(
     () => layout?.panelInfo?.getSnapshot().activePanelId ?? null,
@@ -90,16 +87,7 @@ function RemotePcGroup(props: {
 }): ReactNode {
   const { peer, services, query, t } = props
   const catalog = peer.catalog
-  const matches = (value: string) =>
-    query.trim() === '' || value.toLowerCase().includes(query.trim().toLowerCase())
-  const workspaces: readonly CatalogWorkspace[] = (catalog?.workspaces ?? []).filter(
-    (workspace) =>
-      matches(workspace.title) ||
-      (catalog?.sessions ?? []).some(
-        (session) => session.workspaceId === workspace.id && matches(session.title),
-      ),
-  )
-  const sessions = catalog?.sessions ?? []
+  const tree = buildCatalogTree(catalog, query, peer.nodeId)
   const collapsed = props.collapsedPcs.has(peer.nodeId)
   const lastContact = formatContact(peer.lastContact, t)
   return (
@@ -134,12 +122,8 @@ function RemotePcGroup(props: {
                   : t('Offline · last known tree · {time}', { time: lastContact })}
             </div>
           ) : (
-            workspaces.map((workspace) => {
-              const key = `${peer.nodeId}:${workspace.id}`
+            tree.map(({ key, workspace, sessions: rows }) => {
               const workspaceCollapsed = props.collapsedWorkspaces.has(key)
-              const rows = sessions
-                .filter((session) => session.workspaceId === workspace.id && matches(session.title))
-                .sort(byActivity)
               return (
                 <div key={workspace.id} className="ra-pc-workspace">
                   <button
@@ -160,10 +144,12 @@ function RemotePcGroup(props: {
                   ) : (
                     rows.map((row) => {
                       const pill = sessionPill(row, t, peer.reachable)
-                      const selected =
-                        props.activePanel === REMOTE_PANEL_ID &&
-                        props.selected?.nodeId === row.nodeId &&
-                        props.selected.sessionId === row.sessionId
+                      const selected = isRemoteRowSelected(
+                        props.activePanel,
+                        props.selected,
+                        row,
+                        catalog,
+                      )
                       return (
                         <button
                           key={row.sessionId}
@@ -173,16 +159,7 @@ function RemotePcGroup(props: {
                           }`}
                           aria-current={selected ? 'true' : undefined}
                           onClick={() => {
-                            remoteSelection.set({
-                              nodeId: row.nodeId,
-                              sessionId: row.sessionId,
-                              title: row.title,
-                              ...(row.role === undefined ? {} : { role: row.role }),
-                              ...(row.leadSessionId === undefined
-                                ? {}
-                                : { leadSessionId: row.leadSessionId }),
-                              ...(row.taskId === undefined ? {} : { taskId: row.taskId }),
-                            })
+                            remoteSelection.set(targetFromSession(row, catalog))
                             services.layout?.selectPanel(REMOTE_PANEL_ID)
                           }}
                         >
@@ -446,8 +423,11 @@ export function WorkspacesPanel(props: {
                         rows.map((row) => {
                           const isPinned = pinned.has(row.sessionId)
                           const isArchived = archived.has(row.sessionId) || row.archived
-                          const selectedLocal =
-                            activePanel === null && localSelected === row.sessionId
+                          const selectedLocal = isLocalRowSelected(
+                            activePanel,
+                            localSelected,
+                            row.sessionId,
+                          )
                           const pill = sessionPill(row, t)
                           return (
                             <div

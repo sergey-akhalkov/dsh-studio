@@ -6,6 +6,10 @@ export const PREFERRED_OWNER_KEY = 'dsh.remoteAgents.preferredOwnerCredential'
 export interface RemoteTarget {
   readonly nodeId: string
   readonly sessionId: string
+  readonly clusterId?: string
+  readonly profileId?: string
+  readonly instanceId?: string
+  readonly workspaceId?: string
   readonly title?: string
   readonly role?: 'lead' | 'helper'
   readonly leadSessionId?: string
@@ -42,6 +46,8 @@ export interface CatalogWorkspace {
 export interface CatalogSession {
   readonly nodeId: string
   readonly clusterId?: string
+  readonly profileId?: string
+  readonly instanceId?: string
   readonly sessionId: string
   readonly title: string
   readonly workspaceId?: string
@@ -61,6 +67,9 @@ export interface CatalogSession {
 
 export interface RemoteCatalog {
   readonly nodeId: string
+  readonly clusterId?: string
+  readonly profileId?: string
+  readonly instanceId?: string
   readonly workspaces: readonly CatalogWorkspace[]
   readonly sessions: readonly CatalogSession[]
   readonly subagents: readonly CatalogSession[]
@@ -158,6 +167,8 @@ export interface CatalogSnapshot {
 export interface SessionOpenResult {
   readonly nodeId: string
   readonly clusterId?: string
+  readonly profileId?: string
+  readonly instanceId?: string
   readonly sessionId: string
   readonly title: string
   readonly session: CatalogSession | null

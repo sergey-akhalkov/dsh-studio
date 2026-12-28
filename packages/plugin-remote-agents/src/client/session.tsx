@@ -19,6 +19,7 @@ import {
 } from './api.js'
 import { captureFocusRestorer } from './focus.js'
 import type { Translate } from './locale.js'
+import { targetFromSession } from './selection.js'
 import {
   createLatestRequestGuard,
   draftKey,
@@ -415,14 +416,13 @@ function SessionView(props: {
       services.uiWorkspace?.openSession(row.sessionId)
       return
     }
-    remoteSelection.set({
-      nodeId: row.nodeId,
-      sessionId: row.sessionId,
-      title: row.title,
-      ...(row.role === undefined ? {} : { role: row.role }),
-      ...(row.leadSessionId === undefined ? {} : { leadSessionId: row.leadSessionId }),
-      ...(row.taskId === undefined ? {} : { taskId: row.taskId }),
-    })
+    remoteSelection.set(
+      targetFromSession(row, {
+        ...(result?.clusterId === undefined ? {} : { clusterId: result.clusterId }),
+        ...(result?.profileId === undefined ? {} : { profileId: result.profileId }),
+        ...(result?.instanceId === undefined ? {} : { instanceId: result.instanceId }),
+      }),
+    )
     services.layout?.selectPanel('remote-agents-session')
   }
 
