@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Lets one quorum-selected lead session delegate work to durable helper sessions on paired PCs and lets a person at any paired PC inspect, reach and continue the current leader and helper sessions.
+Lets one quorum-selected lead session delegate work to durable helper sessions on paired PCs, presents each paired PC's real workspaces and sessions inside Workspaces, and lets a person at any paired PC inspect, reach and continue the current leader and helper sessions in a plugin-owned remote session view.
 
 ## ADDED Requirements
 
@@ -20,9 +20,9 @@ At most one lead session SHALL be bound to the active leader lease per term and 
 - **WHEN** the lease moves to a new term or leader
 - **THEN** the previous binding stops authorizing orchestration until a human binds a session for the new term
 
-#### Scenario: Human creates a lead session remotely
+#### Scenario: Human binds a lead session from another PC
 
-- **WHEN** the owner uses a paired PC with a valid owner-device signature to create and bind a lead session on the current leader
+- **WHEN** the owner uses a paired PC with a valid owner-device signature to bind an existing session on the current leader
 - **THEN** that session becomes the only lead session for the current term
 
 #### Scenario: Model, helper or relay node tries to bind
@@ -32,7 +32,7 @@ At most one lead session SHALL be bound to the active leader lease per term and 
 
 ### Requirement: Remote-agents owner-device authority
 
-Remotely relayed approvals and answers that release tools, lead-session binding or replacement, and membership, role or revocation changes SHALL require a signature from an enrolled owner-device authenticator with human user verification. Owner signing authority MUST be opt-in per owner UI device regardless of voter or worker role, separate from node pairing, non-exportable, unreadable or unusable by models and helpers, and absent on headless, unattended or helper-only nodes.
+Remotely relayed approvals and answers that release tools, lead-session binding or replacement, and membership, role or revocation changes SHALL require a signature from an enrolled owner-device authenticator with human user verification. Owner signing authority MUST be opt-in per owner UI device regardless of voter or worker role, separate from node pairing, non-exportable, unusable by models and helpers, and absent on headless or helper-only nodes.
 
 #### Scenario: Owner device is enrolled separately
 
@@ -53,6 +53,30 @@ Remotely relayed approvals and answers that release tools, lead-session binding 
 
 - **WHEN** a relay alters, reuses or omits a signed proof, or a signer is not in the trusted owner set
 - **THEN** the applying node or voter refuses the command and changes nothing
+
+### Requirement: Plugin-owned loopback owner verification
+
+Each owner UI PC SHALL serve a fixed localhost origin (default `http://localhost:47823`, RP ID `localhost`, configurable only before enrollment) from the Host. The Host MUST issue single-use challenge-bound request ids, verify WebAuthn registration and assertion data itself, and store only the public key and credential metadata. No private key may enter the Harness home, Host process or model-accessible files. Unavailable verification or origin mismatch MUST fail closed with an explicit state.
+
+#### Scenario: Fixed loopback origin
+
+- **WHEN** the owner enrolls an authenticator through the plugin's loopback owner page
+- **THEN** the Host verifies the registered credential against the configured fixed origin and stores only its public key and metadata
+
+#### Scenario: Origin changes after enrollment
+
+- **WHEN** a registration or assertion arrives from an origin or RP ID different from the configured fixed origin for an existing credential
+- **THEN** it is refused and requires fresh enrollment rather than creating or accepting a second credential
+
+#### Scenario: Owner page is unavailable
+
+- **WHEN** the configured port is busy, no system browser is available, the authenticator is unsupported, or the owner cancels or times out
+- **THEN** enrollment or the remote action ends with a named unavailable state and changes no trust or action state
+
+#### Scenario: Verification data does not match
+
+- **WHEN** a registration or assertion has a wrong challenge, origin, RP ID hash, a missing user-presence or user-verification flag, or a tampered COSE public key
+- **THEN** the Host refuses it and changes no trust or action state
 
 ### Requirement: Owner-device enrollment and trust updates
 
@@ -80,8 +104,8 @@ The first owner-device public key SHALL be established only by explicit local co
 
 #### Scenario: Stable authenticator origin
 
-- **WHEN** an authenticator registration or assertion comes from a relying-party ID or origin different from the profile's configured DSH owner-authority origin
-- **THEN** it is refused rather than creating or accepting a second credential, and enrollment uses the stable origin shared by desktop, web dev and installed hosts
+- **WHEN** an authenticator registration or assertion comes from a relying-party ID or origin different from the PC's configured plugin loopback owner origin
+- **THEN** it is refused rather than creating or accepting a second credential, and enrollment uses the fixed loopback origin rather than any DSH page origin
 
 ### Requirement: Owner-device loss recovery limit
 
@@ -165,12 +189,12 @@ Before accepting a remotely relayed decision, a worker SHALL verify it against a
 
 ### Requirement: Human access to the current leader
 
-Any paired PC's DSH interface SHALL expose the current leader PC, whether a lead session is bound, and access to that session. An owner MUST be able to open and send to that session; with an enrolled owner-device authenticator, an owner MUST be able to create or bind a lead session on the current leader. Replacing an existing lead binding MUST require explicit confirmation naming it, and access MUST follow a leader change.
+Any paired PC's interface SHALL expose the current leader PC, whether a lead session is bound, and access through the leader PC's Workspaces and session rows. An owner MUST be able to open and send to that session and, with an enrolled owner-device authenticator, bind or replace a lead session. Remote session creation is outside this change. Replacing a binding MUST require explicit confirmation naming it, and access MUST follow a leader change.
 
 #### Scenario: Failover while the owner is on the former leader
 
 - **WHEN** PC-A loses leadership to PC-B
-- **THEN** PC-A shows PC-B as the current leader and lets the owner view PC-B's lead session or, with an enrolled owner device, create and bind one there
+- **THEN** PC-A shows PC-B as the current leader in Workspaces and lets the owner open PC-B's lead session or, with an enrolled owner device, bind one there
 
 #### Scenario: Replacing an existing lead session
 
@@ -184,17 +208,17 @@ Any paired PC's DSH interface SHALL expose the current leader PC, whether a lead
 
 ### Requirement: Remote lead-session view
 
-Opening the current leader from another PC SHALL show a full plugin-owned lead-session view with live history, composer, pending questions or approvals, task-board summary and attention, a Remote agents section and return navigation. On the leader PC the same lead session uses the native Session panel activity; the remote view MUST present the same session identity and data.
+Opening the current leader from another PC SHALL open the real remote session in the plugin-owned keyed `main` panel with live history, composer, pending questions or approvals, Environment, Subagents, the relation section and return navigation. On the leader PC the same lead session uses the native Conversation and Session panel activities; the remote view MUST present the same session identity and data from the remote Host read model.
 
 #### Scenario: Owner opens the leader from another PC
 
 - **WHEN** the owner opens PC-B's lead session from PC-A
 - **THEN** the view shows its history and composer, allows an authorized message, and offers return navigation
 
-#### Scenario: Remote view shows Remote agents
+#### Scenario: Remote view shows the lead relation section
 
 - **WHEN** the leader session viewed from another PC has helpers
-- **THEN** the remote lead-session view includes the Remote agents section with the same helper data as the leader PC
+- **THEN** the remote lead-session view includes the `Remote subordinary agents` section with the same helper data as the leader PC
 
 #### Scenario: Reconnect preserves the view
 
@@ -383,115 +407,247 @@ Every remote task MUST have a maximum run time and cost budget enforced on the w
 - **WHEN** a new leader reconciles a task that hit a worker-side limit
 - **THEN** it observes the terminal outcome and does not restart the task automatically
 
-### Requirement: Remote agents in lead-session views
+### Requirement: Remote lead and helper relation sections
 
-The bound lead session's Session panel and the remote lead-session view on another PC SHALL include Remote agents listing its helpers with PC, task, status and time. It MUST be hidden when no helpers exist or the cluster is not configured, MUST NOT appear for ordinary or helper sessions, and MUST expose pending attention through the row and count or island.
+A lead session's Session panel SHALL include `Remote subordinary agents` after `Subagents`, listing its helpers and their attention. A helper session's panel SHALL include `Lead agent` after `Subagents`. Native local sessions MUST get these sections through two `sessionPanelActivities` sources, and the remote view MUST mirror them from Host data. Default orders are 210 and 211 while remaining user-reorderable. Empty sections MUST hide, and ordinary sessions MUST NOT show either section.
 
-#### Scenario: Bound lead session has helpers
+#### Scenario: Local lead session has remote helpers
 
-- **WHEN** the owner opens the Session panel of the bound lead session on the leader PC
-- **THEN** Remote agents lists each helper with its PC, task, status and time
+- **WHEN** the owner opens the native Session panel of a local lead session that has remote helpers
+- **THEN** `Remote subordinary agents` appears after `Subagents` with each helper's PC, task, status and time
 
-#### Scenario: Remote lead view has helpers
+#### Scenario: Helper session shows its lead
 
-- **WHEN** the owner opens the same lead session from another PC
-- **THEN** its Remote agents section shows the same helper rows and attention state
+- **WHEN** the owner opens a helper session's Session panel on its own PC or through the remote view
+- **THEN** `Lead agent` appears after `Subagents` and opens the related lead session
 
-#### Scenario: Ordinary or helper session
+#### Scenario: Ordinary session
 
-- **WHEN** the owner opens the Session panel of an ordinary local session or a helper session
-- **THEN** no Remote agents section is shown
+- **WHEN** the owner opens an ordinary local or remote session
+- **THEN** neither relation section is shown
 
 #### Scenario: Helpers are empty or cluster unconfigured
 
-- **WHEN** the bound lead session has no helpers or the cluster is unconfigured
-- **THEN** the Remote agents section is hidden
+- **WHEN** a lead session has no helpers or the cluster is not configured
+- **THEN** the relation sections are hidden
+
+#### Scenario: User reorders sections
+
+- **WHEN** the user reorders the Session panel sections
+- **THEN** the relation sections remain available at their user-chosen position rather than forcing the default order
 
 #### Scenario: A helper awaits the human
 
 - **WHEN** a helper has a pending question or approval
 - **THEN** its row shows the attention state and the section and panel count include it
 
-### Requirement: Subagent-like drill-in to helper sessions
+### Requirement: Remote session identity and selection
 
-Activating a Remote agents row SHALL open the helper's durable remote session with its history, pending questions or approvals, composer and a breadcrumb back to the lead. It MAY open in the main area or right sidebar and MUST be the same session shown in Cluster, not a new local subagent.
+Remote rows SHALL open the real session in the plugin's keyed `main` panel by composite identity of cluster, node, DSH profile or instance, and workspace or session id; names and paths are not identity. Local sessions MUST open through `uiWorkspace.openSession` and are highlighted only while the native Conversation is active. Remote rows are highlighted only while that panel is active and the address matches. Remote ids MUST NOT enter local session stores, activities or the Subagents catalog.
 
-#### Scenario: Open a helper from Remote agents
+#### Scenario: Open a helper from the relation section
 
-- **WHEN** the owner activates a helper row in Remote agents
-- **THEN** the helper's remote session view opens with its history and composer
+- **WHEN** the owner activates a helper row in `Remote subordinary agents`
+- **THEN** that helper's real remote session opens in the plugin-owned remote view
 
-#### Scenario: Breadcrumb returns to the lead
+#### Scenario: Return to the lead
 
-- **WHEN** the owner follows the breadcrumb from the helper session
-- **THEN** the lead-session view returns with its current data and Remote agents state
+- **WHEN** the owner returns from the helper to the lead
+- **THEN** the lead session reopens with its current data, restored tree expansion and focus
 
-#### Scenario: Same helper opened from Cluster
+#### Scenario: Same remote session from Workspaces and relation row
 
-- **WHEN** the owner opens the same helper from the Cluster block
-- **THEN** the same remote session view and session identity open
+- **WHEN** the owner opens the same remote session from Workspaces and from a relation row
+- **THEN** both entries resolve to the same composite remote identity and show the same session
 
-#### Scenario: Remote helper is not in Subagents
+#### Scenario: Remote helper is not a local subagent
 
 - **WHEN** a helper session exists on another PC
 - **THEN** it does not appear in the local Subagents catalog or become a local DSH child session
 
-### Requirement: New Session target-PC selection
+### Requirement: Stale selection and relation changes
 
-After Creator mode in the New Session row, a configured cluster's interface SHALL offer a PC selector listing the local and paired PCs with availability, leader role and free capacity. Selecting another PC MUST use target-aware workspace, branch and worktree controls and route creation and first prompt to a new ordinary session there; offline PCs MUST be unavailable and the session MUST NOT gain lead authority.
+Rapid remote selection SHALL cancel or ignore older loads so late responses cannot overwrite the current session. A changed lead or helper relation MUST NOT silently redirect an open session; historical relations MUST resolve by stored ids.
 
-#### Scenario: Create a session on another PC
+#### Scenario: Rapid selection
 
-- **WHEN** the owner selects an online paired PC and submits the New Session form
-- **THEN** a new ordinary session is created and receives the first prompt on that PC
+- **WHEN** the owner selects another remote session before the first one loads
+- **THEN** the older load is cancelled or ignored and cannot overwrite the newly selected session
 
-#### Scenario: Selected PC is offline
+#### Scenario: Relation changes while a session is open
 
-- **WHEN** a paired PC is offline
-- **THEN** its option is disabled and cannot be selected for creation
+- **WHEN** a helper's lead relation changes while that helper session is open
+- **THEN** the open session stays on its composite address and does not silently redirect
 
-#### Scenario: Leader PC is selected
+### Requirement: Remote PC workspace tree in Workspaces
 
-- **WHEN** the owner chooses the current leader PC in the selector
-- **THEN** the new session is ordinary and is not bound as the lead session
+When configured, Workspaces SHALL include every paired remote PC as a top-level presentation group with checking, online or offline reachability and last contact, its real remote workspaces as folder rows, and its active and completed real sessions. A remote PC is a presentation node, not a local workspace-registry record, and MUST NOT be removed when unreachable. Local workspaces MUST stay in the same region, and a PC root MUST NOT expose a create-session action.
 
-#### Scenario: Creation fails
+#### Scenario: Remote PC shows real contents
 
-- **WHEN** the selected PC rejects or cannot complete session creation
-- **THEN** the error names the cause and next action and the typed draft is preserved for retry
+- **WHEN** the owner expands an online paired PC in Workspaces
+- **THEN** it shows that PC's real workspace folders and their active and completed real sessions, with green reachability
 
-#### Scenario: No paired PCs
+#### Scenario: Offline PC stays visible
 
-- **WHEN** the cluster is configured but has no other paired PC
-- **THEN** the selector offers only the local PC and states that no other PCs are paired
+- **WHEN** a paired PC does not answer a fresh authenticated probe
+- **THEN** it remains in Workspaces with gray offline state and last contact instead of disappearing
 
-### Requirement: Cluster block in the left sidebar
+#### Scenario: Local workspaces remain
 
-The left sidebar SHALL provide a Cluster block alongside Workspaces when the cluster is configured. It MUST show the leader PC with the current lead session pinned, other PCs with active and recent sessions and status, allow collapsing, opening sessions, and preselecting a PC in New Session; local Workspaces MUST stay usable.
+- **WHEN** the remote PC tree is shown
+- **THEN** local workspaces and their sessions remain available in the same Workspaces region
 
-#### Scenario: Leader changes
+#### Scenario: Same workspace name on two PCs
 
-- **WHEN** PC-B replaces PC-A as leader
-- **THEN** the pinned lead-session row moves to PC-B and the old lead session remains under PC-A marked as not leading
+- **WHEN** two PCs have workspaces with the same display name
+- **THEN** their rows and sessions stay distinct by composite identity
 
-#### Scenario: Open a session from Cluster
+#### Scenario: Empty PC or workspace
 
-- **WHEN** the owner activates a listed remote session
-- **THEN** the same remote-session view opens as from Remote agents or direct session navigation
+- **WHEN** a remote PC has no workspaces or a workspace has no sessions
+- **THEN** it shows an explicit empty state and no remote session creation action
 
-#### Scenario: Create from a PC row
+#### Scenario: Reference layout order
 
-- **WHEN** the owner activates the add-session control on PC-C
-- **THEN** New Session opens with PC-C preselected
+- **WHEN** remote PCs and local workspaces are both present
+- **THEN** remote PCs appear before Local as presentation state, and the order can change without changing object identity
 
-#### Scenario: Local Workspaces remain
+### Requirement: Workspaces override with native fallback and local parity
 
-- **WHEN** the Cluster block is present
-- **THEN** local Workspaces and their sessions remain available in the sidebar
+While configured, the plugin SHALL shadow only the `sidebar.workspaces` region at lower priority than native behind an explicit feature flag, keep `ui-workspace` loaded, not redeclare its child slots, and release the registration on disable, unload or render failure so native Workspaces returns. The override MUST preserve local Workspaces behavior and MUST NOT become the default Workspaces browser until that parity is verified. Network offline MUST NOT unload the tree.
+
+#### Scenario: Disabled or unconfigured plugin
+
+- **WHEN** the plugin is disabled or cluster setup is not configured
+- **THEN** native Workspaces is shown with no plugin override registration
+
+#### Scenario: Override fails to render
+
+- **WHEN** the plugin's Workspaces component throws during render or unloads
+- **THEN** its registration is released and native Workspaces returns without breaking local sessions
+
+#### Scenario: Local Workspaces actions still work
+
+- **WHEN** the override is active
+- **THEN** opening local sessions through `uiWorkspace.openSession`, local New Session, search, pin/unpin, archive/unarchive, rename, focus and context menu, add/edit/delete workspace, directory picking, collapsed rail, keyboard focus navigation and drag-and-drop behave as in native Workspaces
+
+#### Scenario: Offline PC does not unload the tree
+
+- **WHEN** a remote PC goes offline while the override is active
+- **THEN** the Workspaces tree stays mounted and usable, with the remote PC shown offline
+
+### Requirement: Remote session view
+
+The plugin SHALL register one keyed `main` panel that renders a Conversation-style thread, composer, Session panel with Environment, Subagents and relation section, and return navigation from the real remote Host read model. It MUST send addressed commands with request ids, show stop, queue, attachments, fork or archive only when the remote Host advertises them, and MUST NOT offer remote session creation in this change.
+
+#### Scenario: Open a real remote session
+
+- **WHEN** the owner opens an online remote session from Workspaces
+- **THEN** the plugin-owned panel shows its history, composer and Environment, Subagents and applicable relation section from that Host
+
+#### Scenario: Unsupported operation is hidden
+
+- **WHEN** a remote Host does not advertise stop, queue, attachments, fork or archive for a session
+- **THEN** the corresponding control is not offered as a working action
+
+### Requirement: Remote view state and offline behavior
+
+The remote view SHALL keep per-address drafts, cursors, scroll positions, pending commands and retry state outside the local session store. Offline history MUST be shown as a read-only snapshot with sending disabled and stale running state not presented as current. Reconnect MUST require an explicit retry rather than auto-resending.
+
+#### Scenario: Offline session is read-only
+
+- **WHEN** the owner opens an already loaded remote session while its PC is offline
+- **THEN** the history is shown as a clearly marked read-only snapshot, sending is disabled, and the stale running state is not shown as current
+
+#### Scenario: Reconnect preserves the draft
+
+- **WHEN** connectivity returns while the owner has typed a draft in that remote session
+- **THEN** the draft is preserved and sending requires the owner's explicit retry
+
+#### Scenario: Remote read error
+
+- **WHEN** reading a remote workspace or session fails
+- **THEN** the error names the failed PC, the remote view shows the failure, and the local Workspaces tree stays usable
+
+### Requirement: Owner verification for remote actions
+
+A remote approval, answer or owner administration control SHALL open the plugin's loopback owner page on the current PC in the system browser when owner proof is required, keeping the Workspaces and session layout unchanged. A local worker owner-UI decision keeps local OS/user authority without remote proof. Unavailable or refused verification MUST fail closed with an explicit state.
+
+#### Scenario: Approve a remote action with owner verification
+
+- **WHEN** the owner chooses Allow for a pending remote approval and completes user verification on the loopback owner page
+- **THEN** that request only is approved once the waiting Host confirms it and the helper continues
+
+#### Scenario: Verification is unavailable
+
+- **WHEN** the loopback page, browser, authenticator or required user verification is unavailable, cancelled or timed out
+- **THEN** the action fails closed with an explicit unavailable state and the waiting request remains pending
+
+#### Scenario: Local worker owner decision
+
+- **WHEN** the local owner UI on a worker decides an approval at that worker
+- **THEN** the worker admits the local decision without a remote proof
+
+### Requirement: Remote decision delivery
+
+A remote decision MUST be delivered to the original waiting request, and an approval MUST allow only that request. Denial MUST NOT stop the helper session itself. The UI MUST report a decision as applied only after the original Host confirms it; otherwise the card reflects the pending or unknown outcome.
+
+#### Scenario: Deny a remote action
+
+- **WHEN** the owner chooses Deny for a pending remote approval
+- **THEN** the action is not performed, the request closes, and the helper session itself is not stopped
+
+#### Scenario: Decision is not confirmed
+
+- **WHEN** the waiting Host does not confirm that the decision was applied
+- **THEN** the UI does not report success and the card reflects the unknown or still-pending outcome
+
+### Requirement: Remote workspace and session catalog
+
+Each Host SHALL expose a read model over its session services and workspace registry, separate from Raft and the task board. It MUST include reachability and cluster status, and a catalog of all sessions in permitted workspaces with workspace, title, timestamps, current, completed, archived and attention state, parent/child subagent relationships and lead/helper links.
+
+#### Scenario: Catalog includes non-board sessions
+
+- **WHEN** the owner reads a paired PC's workspace tree
+- **THEN** its catalog includes real sessions that are not remote-agents board tasks, including active and completed sessions
+
+### Requirement: Remote session history and commands
+
+The Host read model SHALL serve paged transcript history with stable cursors and live deltas after reconnect, pending questions and approvals, capabilities and current environment, and addressed prompt, follow-up, stop and decision commands with request ids and accepted, refused or unknown outcomes. Histories MUST stay on the owning PC and MUST NOT enter Raft.
+
+#### Scenario: Unknown delivery outcome
+
+- **WHEN** the Host cannot confirm whether an addressed prompt, stop or decision was accepted
+- **THEN** the outcome is reported as unknown and the UI offers a way to verify or retry rather than reporting success
+
+### Requirement: Pending interaction bridge
+
+The Host MUST bridge the real DSH `user-questions/request` and `approval/request` lifecycles into pending-interaction state and deliver a decision to the original waiting request. The first valid answer MUST win, and timeout or cancellation MUST close the card. Baseline snapshots and subscriptions MUST NOT lose events between them; reconnect MUST resume from the cursor or reset explicitly. A refused owner proof MUST NOT be replaced by a local board-status change.
+
+#### Scenario: Pending approval is bridged
+
+- **WHEN** a real remote DSH session requests an approval or asks a question
+- **THEN** the owning Host records it as a pending interaction and the remote view renders a card bound to that node, session and request id
+
+#### Scenario: First valid answer wins
+
+- **WHEN** a local UI decision and a proven remote decision race for the same waiting request
+- **THEN** the first valid decision is delivered once to the original request and the other is refused as already resolved
+
+#### Scenario: Request times out or is cancelled
+
+- **WHEN** a pending question or approval times out or its waiting request is cancelled
+- **THEN** its card closes with that outcome and no decision is applied
+
+#### Scenario: Reconnect has no lost events
+
+- **WHEN** a remote session view reconnects after a dropped stream
+- **THEN** it resumes from its event cursor or explicitly resets its baseline without losing or duplicating events
 
 ### Requirement: Cluster administration and pairing surface
 
-The Remote agents admin surface SHALL provide cluster enable or disable, this PC's node id and fingerprint, owner-device authenticator enrollment, pending join requests with approve or deny and matching-code confirmation, trusted-node roles, trusted owner devices, and revoke with confirmation. It MUST show expired, failed, unreachable, and authenticator-unavailable, unsupported, cancelled or timed-out states and refuse operations to non-owner peers or model sessions.
+The admin surface SHALL be a `settings.section` page and provide cluster enable or disable, node identity, loopback owner service status and fixed origin, owner-device enrollment, join approve or deny with matching-code confirmation, trusted-node roles, trusted owner devices, and revoke with confirmation. It MUST refuse non-owner peers and model sessions, and show expired, failed, unreachable, busy-port or missing-browser and authenticator-unavailable, unsupported, cancelled or timed-out states.
 
 #### Scenario: Enable cluster setup
 
@@ -501,7 +657,12 @@ The Remote agents admin surface SHALL provide cluster enable or disable, this PC
 #### Scenario: Enroll an owner device
 
 - **WHEN** the owner enrolls an owner device on this UI
-- **THEN** the private key stays non-exportable and node pairing or voter/worker role alone grants no owner authority
+- **THEN** the loopback owner page verifies the WebAuthn registration, only the public key and metadata are stored, and node pairing or voter/worker role alone grants no owner authority
+
+#### Scenario: Owner loopback service is unavailable
+
+- **WHEN** the configured loopback owner port is busy or the owner page cannot start
+- **THEN** the settings section shows the busy-port or unavailable state and owner enrollment and remote actions fail closed
 
 #### Scenario: Authenticator is unavailable
 
@@ -535,53 +696,58 @@ The Remote agents admin surface SHALL provide cluster enable or disable, this PC
 
 ### Requirement: Cluster activation states
 
-The plugin SHALL distinguish disabled, unconfigured and configured states. Disabled: no network listener, discovery, main-shell selector, Cluster block or Remote agents section. Enabled/unconfigured: admin setup page is available, with no network or main-shell cluster UI. Configured: cluster starts and the three main-shell components appear with their empty, loading and offline states.
+The plugin SHALL distinguish disabled, unconfigured and configured states. Disabled: no listener, discovery, pairing, Workspaces override or relation sections. Enabled/unconfigured: only the settings admin page is available. Configured: the cluster service starts and the plugin registers the Workspaces override and two session-panel activity sources. Disabling cluster setup stops the service and releases them. Offline remote PCs do not change the activation state.
 
 #### Scenario: Setup default is disabled
 
 - **WHEN** the remote-agents bundle is installed with its default off state
-- **THEN** it opens no network listener, advertises nothing and adds none of the three main-shell components
+- **THEN** it opens no network listener, advertises nothing, and adds no Workspaces override or session relation sections
 
 #### Scenario: Plugin enabled before cluster setup
 
 - **WHEN** the owner enables the bundle but has not enabled cluster setup
-- **THEN** the admin setup page is available and no network or main-shell cluster components appear
+- **THEN** the settings admin page is available and no network listener, Workspaces override or relation sections appear
 
 #### Scenario: Cluster is configured
 
 - **WHEN** cluster setup is enabled and the PC has its identity
-- **THEN** the cluster service starts and the three UI components become available in their specified states
+- **THEN** the cluster service starts and the Workspaces override and both session-panel activity sources become available in their specified states
 
 #### Scenario: Cluster is disabled again
 
 - **WHEN** the owner disables cluster setup
-- **THEN** the cluster service stops and the three main-shell components are removed
+- **THEN** the cluster service stops, the override registration is released, native Workspaces returns, and the relation sections are removed
+
+#### Scenario: Plugin disabled or absent while configured
+
+- **WHEN** the plugin row is disabled or the Client bundle is absent
+- **THEN** local Workspaces and native Conversation remain functional with no remote tree or relation sections
 
 ### Requirement: Offline and no-quorum human states
 
-When a paired PC cannot reach the cluster or no leader is active, Cluster, target-PC and lead or helper session surfaces SHALL state the unavailable state. They MUST NOT create a local leader or proxy session, and MUST follow the current leader and preserve typed drafts after connectivity returns.
+When a paired PC cannot reach another PC or no leader is active, the Workspaces PC group, remote session view and leader controls SHALL state the unavailable state. They MUST NOT create a local leader or proxy session, MUST follow the current leader, MUST keep the offline PC visible with its last known tree and a read-only snapshot of loaded history, and MUST preserve typed drafts until the owner explicitly retries after connectivity returns.
 
 #### Scenario: No quorum
 
-- **WHEN** no majority exists and a person opens the leader or cluster surfaces
-- **THEN** they report that no leader is reachable and disable leader creation locally
+- **WHEN** no majority exists and a person opens the leader controls or remote session view
+- **THEN** they report that no leader is reachable and refuse leader binding or approval locally
 
 #### Scenario: Disconnected former leader
 
 - **WHEN** a former leader PC is isolated from the rest of the cluster
-- **THEN** it cannot create a local leader or proxy session and shows the disconnected state
+- **THEN** it cannot create a local leader or proxy session, shows the disconnected state, and its already loaded remote histories are read-only
 
 #### Scenario: Connectivity returns
 
 - **WHEN** the former leader reconnects and a new leader is active
-- **THEN** its surfaces update to the new leader and preserve any typed input
+- **THEN** its surfaces update to the new leader, preserve typed input, and wait for an explicit retry before sending
 
-#### Scenario: Target-PC draft loses its PC
+#### Scenario: Remote PC goes offline with a draft open
 
-- **WHEN** the selected target PC becomes offline or no quorum exists while a New Session draft is open
-- **THEN** creation is disabled, the draft is preserved, and the PC is selectable again after reconnect
+- **WHEN** a remote PC becomes offline while a draft is open in one of its sessions
+- **THEN** sending and remote decisions are disabled, the draft is preserved, and the session becomes available again after reconnect without auto-sending
 
 #### Scenario: Helper view loses connection
 
 - **WHEN** a helper-session view loses connection to its PC
-- **THEN** it shows the unavailable state, preserves the typed draft, and resumes from its event cursor after reconnect
+- **THEN** it shows the unavailable state, preserves the typed draft, and resumes from its event cursor after an explicit retry
