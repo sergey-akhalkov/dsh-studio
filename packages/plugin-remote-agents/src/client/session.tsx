@@ -44,6 +44,7 @@ import {
   sessionCache,
   settlePromptCommand,
   settleStopCommand,
+  shouldClearOlderLoading,
   stopCommandId,
 } from './state.js'
 import type {
@@ -502,7 +503,9 @@ function SessionView(props: {
         setNotice(`${target.nodeId}: ${cause instanceof Error ? cause.message : t('read failed')}`)
       }
     } finally {
-      if (mountedRef.current) setLoadingOlder(false)
+      if (shouldClearOlderLoading(mountedRef.current, olderGuardRef.current.isCurrent(request))) {
+        setLoadingOlder(false)
+      }
     }
   }
 

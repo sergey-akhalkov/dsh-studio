@@ -18,6 +18,7 @@ import {
   remoteReturnStack,
   settlePromptCommand,
   settleStopCommand,
+  shouldClearOlderLoading,
   stopCommandId,
 } from '../../src/client/state.js'
 
@@ -329,5 +330,14 @@ describe('remote session history and stale responses', () => {
     expect(canApplyOlderPage(false, true, 10, 10)).toBe(false)
     expect(canApplyOlderPage(true, false, 10, 10)).toBe(false)
     expect(canApplyOlderPage(true, true, 10, 9)).toBe(false)
+  })
+
+  it('does not let an older request clear the loading state of a newer page request', () => {
+    const guard = createLatestRequestGuard()
+    const first = guard.begin()
+    guard.invalidate()
+    const second = guard.begin()
+    expect(shouldClearOlderLoading(true, guard.isCurrent(first))).toBe(false)
+    expect(shouldClearOlderLoading(true, guard.isCurrent(second))).toBe(true)
   })
 })

@@ -206,6 +206,10 @@ export function canApplyOlderPage(
   return mounted && requestIsCurrent && currentFirstSeq === baselineFirstSeq
 }
 
+export function shouldClearOlderLoading(mounted: boolean, requestIsCurrent: boolean): boolean {
+  return mounted && requestIsCurrent
+}
+
 export interface SessionCacheEntry {
   readonly result: Awaited<ReturnType<typeof import('./api.js').fetchSession>>
   readonly history: readonly import('./types.js').HistoryEvent[]

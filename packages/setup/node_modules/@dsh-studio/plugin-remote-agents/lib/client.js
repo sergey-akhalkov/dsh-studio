@@ -656,6 +656,9 @@ window.__ModuleLoader__.load({
     function canApplyOlderPage(mounted, requestIsCurrent, baselineFirstSeq, currentFirstSeq) {
       return mounted && requestIsCurrent && currentFirstSeq === baselineFirstSeq;
     }
+    function shouldClearOlderLoading(mounted, requestIsCurrent) {
+      return mounted && requestIsCurrent;
+    }
     var sessionCache = /* @__PURE__ */ new Map();
     function createHostRuntime() {
       const state = new Store({ loaded: false, configured: false });
@@ -1112,7 +1115,9 @@ window.__ModuleLoader__.load({
             setNotice(`${target.nodeId}: ${cause instanceof Error ? cause.message : t("read failed")}`);
           }
         } finally {
-          if (mountedRef.current) setLoadingOlder(false);
+          if (shouldClearOlderLoading(mountedRef.current, olderGuardRef.current.isCurrent(request))) {
+            setLoadingOlder(false);
+          }
         }
       };
       (0, import_react.useEffect)(() => {
