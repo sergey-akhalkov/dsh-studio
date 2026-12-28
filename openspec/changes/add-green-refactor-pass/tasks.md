@@ -58,11 +58,11 @@
 - [x] 2.4 Full gate — run `pnpm check`, `pnpm gen:check`, `git diff --exit-code` after
   `pnpm build`, `pnpm validate:repo`, `pnpm validate:composition` and `openspec validate
   add-green-refactor-pass --strict` on the integrated tree; record exact results.
-- [ ] 2.5 Integration review — a fresh independent read-only reviewer checks the combined tree,
+- [x] 2.5 Integration review — a fresh independent read-only reviewer checks the combined tree,
   verifies the conformance matrix and records PASS or blockers in
   `openspec/changes/add-green-refactor-pass/reviews/integration-review.md`; new code, merges,
   conflicts or base updates invalidate PASS.
-- [ ] 2.6 GIF — this change has no visible runtime behavior; record that a GIF is not applicable
+- [x] 2.6 GIF — this change has no visible runtime behavior; record that a GIF is not applicable
   in `openspec/changes/add-green-refactor-pass/reviews/gif-evidence.md`.
 - [ ] 2.7 PR — fetch the target branch, merge or rebase it into the working branch, resolve
   conflicts, rerun the full gate and integration review and refresh any affected lane review when
