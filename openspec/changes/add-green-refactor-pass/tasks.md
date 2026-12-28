@@ -41,7 +41,7 @@
 **Owns:** `packages/plugin-openspec/lib/**`, `packages/setup/**`,
 `openspec/changes/add-green-refactor-pass/**`
 
-- [ ] 2.1 Regenerate compiled and setup-vendored outputs with `pnpm build` and `pnpm gen`; verify
+- [x] 2.1 Regenerate compiled and setup-vendored outputs with `pnpm build` and `pnpm gen`; verify
   `pnpm gen:check`, `pnpm validate:repo` and `pnpm exec biome check` on the touched source, test
   and Markdown files pass with no unrelated generated drift.
 - [ ] 2.2 Seam simplification pass — run the bounded behavior-preserving seam pass over the merged
