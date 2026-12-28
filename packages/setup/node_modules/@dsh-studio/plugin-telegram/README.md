@@ -107,9 +107,13 @@ keyboards; the first substantive answer from Telegram or the Web GUI wins.
 arrives and each direct GUI prompt is echoed once as a quoted `You:` message. `/quiet` returns the
 topic to completion-only delivery. The mode is stored per topic in replicated Hub state, survives
 leader changes, restarts, and title refreshes, and never affects another topic. Neither command is
-admitted as a session prompt; outside a session topic they are ignored. Upgrade every Hub candidate
-before using these commands: an old leader keeps streaming by default and may treat an unrecognized
-command in a topic as a prompt.
+admitted as a session prompt; outside a session topic they are ignored. Topic updates, including
+title refreshes and pins, use the new replicated `topic.patch` command, so upgrade every Hub voter
+before any new node becomes leader or emits a patch: update followers first and the old leader
+last, or stop all nodes for a stop-the-world upgrade. Old followers ignore `topic.patch` and
+diverge; an old leader may overwrite fields through a stale `topic.bind`, keeps streaming by
+default, and may treat an unrecognized command in a topic as a prompt. Do not use `/verbose` or
+`/quiet` in a mixed cluster.
 
 Topic text is admitted through `sessionController.prompt` and deduplicated by a stable request id;
 `/stop` cancels only the current turn. `/machines` and `/sessions` list cluster nodes and root

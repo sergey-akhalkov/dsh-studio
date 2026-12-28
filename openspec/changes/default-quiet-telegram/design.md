@@ -80,6 +80,16 @@ mode change) while other commands keep their existing routing. The Hub handles t
 proposing the topic patch and enqueuing one plain notice in the topic:
 `🔊 Verbose streaming enabled ...` / `🔇 Quiet mode enabled ...` (priority 0).
 
+`topic.patch` is a new replicated command: every title refresh, pin update, and verbosity change
+produces it. A mixed-version cluster is therefore unsafe until all Hub voters run the new state
+machine: an old follower silently ignores the unknown command and diverges from the new leader, and
+an old leader (or a replayed old `topic.bind` snapshot) can later overwrite the title, verbosity, or
+pin with stale values. No capability negotiation exists in the mesh protocol, so the supported
+upgrade order is to update followers first and the old leader last (or stop all nodes for a
+stop-the-world upgrade), and not let any new node lead or emit a patch until every voter is
+upgraded. Owners must not use `/verbose` or `/quiet` before that point; an old leader also admits
+those unrecognized commands in a topic as prompts.
+
 ### D3. Artifact guidance
 
 - New constant section `dsh-studio:telegram-bridge`, order `150` (after answer-page `140`),
@@ -113,11 +123,13 @@ proposing the topic patch and enqueuing one plain notice in the topic:
 - [Legacy connector events from a mixed-version cluster have no `final`] -> A quiet turn-end without
   `final` sends one generic fallback completion, never silence; no duplicate or malformed message
   is produced.
-- [Mixed-version Hub leadership] -> An old Hub leader ignores `verbose` and streams by default; it
-  also classifies `/verbose` and `/quiet` in a topic as a prompt because that router predates these
-  commands. Mitigation: document that all Hub candidates should be upgraded before using the new
-  commands, and that the old leader keeps pre-change behavior until upgraded. A version gate is not
-  added because the existing mesh protocol has no capability negotiation for Telegram commands.
+- [Mixed-version Hub leadership and the new `topic.patch` command] -> Old followers ignore the
+  unknown `topic.patch` command and diverge; an old leader ignores `verbose`, streams by default,
+  admits `/verbose` or `/quiet` as prompts, and can overwrite title/pin/verbosity through a stale
+  full `topic.bind`. Mitigation: document the safe upgrade order (followers first, old leader last,
+  or stop the world; no new leader or patch before every voter is upgraded) and the command
+  restriction until then. A capability gate or fallback to `topic.bind` for mixed versions is not
+  added because the existing mesh protocol has no capability negotiation.
 - [Concurrent title refresh, pin update, and `/verbose` proposals] -> Each update is an atomic
   `topic.patch` in the replicated state machine applied to the then-current topic, so apply order
   cannot drop a field; deterministic tests cover both proposal interleavings.
@@ -137,7 +149,10 @@ proposing the topic patch and enqueuing one plain notice in the topic:
 ## Migration Plan
 
 Existing topics have no `verbose` field and become quiet automatically. No state or profile
-migration is required; owners opt in per topic with `/verbose`. Rolling upgrade: upgrade all Hub
-candidates before using `/verbose` or `/quiet`; until then an old leader retains its pre-change
-streaming and command routing. Rolling back the change leaves the extra `verbose` field harmless
-and restores streaming default when the previous code is deployed.
+migration is required; owners opt in per topic with `/verbose`. Rolling upgrade: `topic.patch` is a
+new replicated command sent by title refresh, pin updates, and verbosity changes, so upgrade every
+Hub voter before any new node becomes leader or emits a patch — update followers first and the old
+leader last, or stop all nodes for a stop-the-world upgrade. Until then an old leader retains its
+pre-change streaming and command routing and may overwrite fields with a stale `topic.bind`; do not
+use `/verbose` or `/quiet` in a mixed cluster. Rolling back the change leaves the extra `verbose`
+field harmless and restores streaming default when the previous code is deployed.

@@ -45,18 +45,21 @@ Telegram.
 
 ## Impact
 
-- Package sources: `packages/plugin-telegram/src/host/mesh/{protocol,connector,hub-router,hub}.ts`,
+- Package sources:
+  `packages/plugin-telegram/src/host/mesh/{protocol,model,connector,hub-router,hub}.ts`,
   `packages/plugin-telegram/src/host/{index,file-share-tool,surfaces}.ts`, and
   `packages/plugin-working-principles/assets/working-principles/contract.md`.
 - Tests: Telegram mesh router, Hub, connector, artifact tool and plugin startup coverage; working
   principles prompt and budget assertions.
 - Docs and generated output: Telegram guide, plugin README and locale, `docs/principles.md`,
   `docs/plugins.md`, root `README.md`, rebuilt `lib/**` and regenerated setup bundle outputs.
-- Rolling-upgrade limitation: all Hub candidates should be upgraded before `/verbose` or `/quiet`
-  is used. An old Hub leader keeps streaming by default and, before it is upgraded, admits an
-  unrecognized `/verbose` or `/quiet` in a session topic as a prompt; only the new Hub router
-  classifies those commands safely. A legacy connector's silent turn-end without final text falls
-  back to the generic completion notice.
+- Rolling-upgrade limitation: the new replicated `topic.patch` command is emitted by title refresh,
+  pin updates, and `/verbose` or `/quiet`, so every Hub voter must be upgraded before any new node
+  leads or patches (update followers first and the old leader last, or stop the world). Old
+  followers ignore the command and diverge; an old leader keeps streaming by default, admits an
+  unrecognized `/verbose` or `/quiet` in a session topic as a prompt, and may overwrite fields
+  through a stale `topic.bind`. A legacy connector's silent turn-end without final text falls back
+  to the generic completion notice.
 - Other limitations: quiet mode does not reclassify or drop errors or lifecycle notices; only root
   sessions receive topics. A turn whose final assistant message was already streamed in verbose mode
   is not repeated if the topic is switched to `/quiet` before the turn ends because the completion

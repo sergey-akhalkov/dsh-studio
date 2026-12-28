@@ -437,9 +437,13 @@ rejected as a removed mode.
   tolerate one failure; five tolerate two.
 - The Raft log is durable but unbounded. Back up the mesh state directory and add compaction before
   high-volume long-term use.
-- Rolling upgrade: upgrade every Hub candidate before using `/verbose` or `/quiet`. An old Hub
-  leader keeps the pre-change streaming default and, before it is upgraded, may admit an
-  unrecognized `/verbose` or `/quiet` in a session topic as a prompt. Existing topics have no
-  stored mode and become quiet automatically; `/verbose` opts a topic in after the upgrade.
+- Rolling upgrade: `topic.patch` is a new replicated command sent by title refresh, pin updates,
+  and `/verbose` or `/quiet`. Upgrade every Hub voter before any new node becomes leader or emits a
+  patch: update followers first and the old leader last, or stop all nodes for a stop-the-world
+  upgrade. Old followers ignore `topic.patch` and diverge, and an old leader can overwrite title,
+  pin, or verbosity through a stale `topic.bind`; do not use `/verbose` or `/quiet` in a mixed
+  cluster. An old leader keeps the pre-change streaming default and may admit an unrecognized
+  `/verbose` or `/quiet` in a session topic as a prompt. Existing topics have no stored mode and
+  become quiet automatically; `/verbose` opts a topic in after the upgrade.
 - If the bridge is configured in the setup layer, a profile `cordis.patch.yml` value still wins. Do
   not install the setup bundle and an individual plugin bundle for the same plugin.

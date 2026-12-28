@@ -1,7 +1,8 @@
 # Conformance — default-quiet-telegram
 
-- Code revision checked: `44111c092` (implementation commits `baa361ac4`, `03b8b0587`, `f02a6c18b`,
-  `dd8d6adbc`, `d29c1e2fb`, `44111c092`; later commits in this change are review/plan records only)
+- Code revision checked: `f0952f43e` (implementation commits `baa361ac4`, `03b8b0587`, `f02a6c18b`,
+  `dd8d6adbc`, `d29c1e2fb`, `44111c092`, `f0952f43e`; later commits in this change are
+  review/plan/docs records only)
 - Date: 2026-12-28
 
 ## Proposal goals
@@ -9,7 +10,7 @@
 | Goal | Evidence |
 | --- | --- |
 | Default quiet delivery: intermediate assistant text and GUI prompt echoes are suppressed; final completion, questions/approvals, errors, command replies, and lifecycle notices reach Telegram | `hub.ts` `deliverEvent` assistant/prompt gates and turn-end final branch; `mesh-hub.test.ts` tests: `sends only the final assistant text on turn end in a quiet default topic`, `creates no topic for suppressed quiet assistant text`, `suppresses direct GUI prompt echoes in a quiet topic`, `sends session errors and archive notices immediately in a quiet topic`, `renders a remote question card and returns the first button answer to its node` (topic is quiet by default) |
-| `/verbose` restores streaming and quoted GUI echoes; `/quiet` returns to completion-only; mode is per topic and replicated | `protocol.ts` `HubTopic.verbose`; `hub-router.ts` `verbosity` action; `hub.ts` `handleVerbosity` through `topic.bind`; `mesh-hub.test.ts` `switches a topic to verbose streaming with /verbose and back to quiet with /quiet`, `keeps verbose and quiet topic modes independent`, `keeps the topic verbosity when a title update races with /verbose`; `mesh-hub.test.ts` `renders connector owner prompts as quoted HTML before the reply` (verbose topic) |
+| `/verbose` restores streaming and quoted GUI echoes; `/quiet` returns to completion-only; mode is per topic and replicated | `protocol.ts` `HubTopic.verbose` and `topic.patch`; `model.ts` atomic `topic.patch` merge; `hub-router.ts` `verbosity` action; `hub.ts` `handleVerbosity` through `topic.patch`; `mesh-hub.test.ts` `switches a topic to verbose streaming with /verbose and back to quiet with /quiet`, `keeps verbose and quiet topic modes independent`, `keeps the topic verbosity when a title update races with /verbose`, `emits atomic topic patches that survive both proposal apply orders`; `mesh-model.test.ts` `merges topic patches atomically in either order without losing fields`; `renders connector owner prompts as quoted HTML before the reply` (verbose topic) |
 | Turn-end carries final assistant text; quiet completion is one message; already streamed/failed/uncertain identities are not repeated; never-streamed final is delivered once after switching to verbose | `protocol.ts` `ConnectorEvent.final`; `connector.ts` `observeEvent` turn-end final payload; `hub.ts` `enqueueAssistantText` and `assistantIdentityKnown`; tests in `mesh-connector.test.ts` (`captures streamed assistant text, errors and a fallback only for an empty turn`), `mesh-hub.test.ts` (`falls back to a generic completion for a legacy silent turn-end`, `does not resend an uncertain streamed assistant identity after a quiet turn end`, `uses the fallback completion when final text is empty or whitespace`, `delivers a quiet turn final text after /verbose when it was never streamed`, `does not resend a failed streamed assistant identity after a quiet turn end`, `forwards verbose assistant messages in order without a turn-end duplicate`, `splits a quiet final completion into ordered HTML parts`) |
 | Agent artifact guidance names HTML reports/pages, GIFs, screenshots, images, PDFs and the `present` caveat via a runtime-gated prompt section, the always-present tool description, and the fallback contract rule | `guidance.ts` constants/registration; `index.ts` `wireMeshRuntimeContext`; `surfaces.ts` `SystemPromptLike`; `file-share-tool.ts` description; `packages/plugin-working-principles/assets/working-principles/contract.md`; tests `prompt-guidance.test.ts` (3 content/budget/registration/absence tests), `file-share-tool.test.ts` (`tells the agent to share finished Telegram artifacts including presented pages`), `startup.test.ts` (joinable node registers no section), `packages/plugin-working-principles/test/prompt.test.ts`, `budget.test.ts` |
 
@@ -22,10 +23,12 @@
   The race-safe title merge is covered by `keeps the topic verbosity when a title update races with /
   verbose`.
 - **D2 (replicated per-topic mode, commands, confirmations):** implemented in `protocol.ts`
-  (`HubTopic.verbose`), `hub-router.ts` (`verbosity` action, only in a known session topic),
-  `hub.ts` (`handleVerbosity` spreads the current topic via `topic.bind`, sends a notice to the
-  topic). Tests: router classification test; Hub switch/quiet test (no connector prompt);
-  independence test; title-race test; title-refresh assertion in the switch test. Persisted-state
+  (`HubTopic.verbose`, `topic.patch` command) and `model.ts` (atomic field merge), `hub-router.ts`
+  (`verbosity` action, only in a known session topic), `hub.ts` (`handleVerbosity`,
+  `updateTopicTitle`, `pinTopicMessage` use `topic.patch`, and `handleVerbosity` sends a notice to
+  the topic). Tests: router classification test; Hub switch/quiet test (no connector prompt);
+  independence test; title-race test; both-order atomic patch tests; title-refresh assertion in
+  the switch test. Persisted-state
   restoration is covered by tests that start with pre-populated `verbose: true` topics
   (`renders assistant Markdown as Telegram HTML and splits long messages`, `forwards verbose
   assistant messages in order without a turn-end duplicate`).
@@ -143,7 +146,7 @@ worsened here).
 ## Gate evidence
 
 - `DSH_SKIP_UPDATE=1 pnpm verify:changed` (static typecheck/lint/build/gen:check/validate:repo +
-  affected-module Vitest): passed — 34 test files, 363 tests passed.
+  affected-module Vitest): passed — 115 test files, 1864 tests passed, 3 skipped.
 - `DSH_SKIP_UPDATE=1 pnpm build && git diff --exit-code`: passed (`build-diff-clean`).
 - `DSH_SKIP_UPDATE=1 pnpm gen:check`: `803 generated files match (25 plugin(s))`.
 - `DSH_SKIP_UPDATE=1 pnpm validate:repo`: 1819 files scanned, 25 plugin packages, no problems.
