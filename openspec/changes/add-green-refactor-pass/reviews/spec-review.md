@@ -1,11 +1,13 @@
 # Spec Review
 
 - **Change**: `add-green-refactor-pass`
-- **Reviewers**: fresh read-only `subagent_codex` sessions
-  `spec-reviewer-green-pass` (initial) and `spec-rereviewer-green-pass` (repair check); author
-  is `lead`
+- **Reviewers**: fresh read-only `subagent_codex` sessions `spec-reviewer-green-pass` (initial),
+  `spec-rereviewer-green-pass` (repair check) and `spec-checker-green-pass` (renewal after delta
+  shortening); author is `lead`
 - **Base**: `914b4a005a6ad66f9e101bd7e48a409cfc407108`
-- **Reviewed commit**: `3fcd39d83` (plan repair; initial plan at `038a0cb61`)
+- **Reviewed commit**: `0294ca63c` (plan PASS repaired at `3fcd39d83`; delta spec shortened at
+  `0294ca63c` to move details into scenarios and keep requirement texts under the 500-character
+  validation warning threshold)
 - **Verdict**: PASS
 
 ## Findings and closure
@@ -23,5 +25,12 @@ The "no safe simplification" result is recorded in existing progress and conform
 The fresh read-only re-review at `3fcd39d83` returned PASS with no remaining blocking finding.
 The author ran `openspec validate add-green-refactor-pass --strict`; it reported only long
 requirement warnings, no errors. The reviewer did not run write-producing or validation commands.
+
+Because the delta spec was later materially shortened at `0294ca63c`, a fresh read-only
+`spec-checker-green-pass` review rechecked the changed requirement texts and scenario moves
+against the delivered guidance, rulebook, tests, proposal, design and tasks. It returned PASS with
+no contradiction or traceability gap, confirming that every prior obligation remained in the
+requirement/scenario pair. After that edit, `openspec validate add-green-refactor-pass --strict
+--no-interactive` reported the change valid with exit 0.
 
 Spec review is a precondition for implementation and is not a checkbox in `tasks.md`.
