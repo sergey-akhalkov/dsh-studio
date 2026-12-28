@@ -1,8 +1,10 @@
 # Conformance — default-quiet-telegram
 
-- Code revision checked: `f0952f43e` (implementation commits `baa361ac4`, `03b8b0587`, `f02a6c18b`,
-  `dd8d6adbc`, `d29c1e2fb`, `44111c092`, `f0952f43e`; later commits in this change are
-  review/plan/docs records only)
+- Code revision checked: `0b33b128c` (merge of `origin/main` at `6f26029e9` into the feature
+  branch; feature implementation through `f0952f43e`, then merge resolution adopted main's removal
+  of the root `docs/` folder and code-first contract line, shortened the working-principles rule to
+  fit the 1200-byte cap, adapted the plugin/root READMEs, and regenerated the vendored outputs;
+  later commits in this change are review/plan/docs records only)
 - Date: 2026-12-28
 
 ## Proposal goals
@@ -36,7 +38,8 @@
   literal two-sentence text), wired in `wireMeshRuntimeContext` via `ctx.inject(['systemPrompt'],
   ...)` or direct fallback, structural type in `surfaces.ts`; tool description updated; fallback rule
   added. Section measured 314 UTF-8 bytes (limit 600); the merged contract asset is 1197 bytes
-  (limit 1200) with the main code-first line, and registered with footer stays under 1600. Tests:
+  (limit 1200) with the main code-first line, and registered with footer 1335 bytes (limit 1600).
+  Tests:
   `prompt-guidance.test.ts`, `file-share-tool.test.ts`,
   `startup.test.ts`, working-principles `prompt.test.ts`/`budget.test.ts`.
 - **D4 (unchanged delivery paths):** questions/approvals still enqueued by replicated
@@ -70,7 +73,7 @@ worsened here).
 | --- | --- |
 | Agent is told to share finished artifacts | `prompt-guidance.test.ts` content test and `registers the section when a mesh runtime is wired into the host`; `file-share-tool.test.ts` description test |
 | No bridge runtime adds no prompt section | `startup.test.ts` joinable-node test (`sections` empty); `prompt-guidance.test.ts` absent-service test |
-| Prompt section stays within its budget | `prompt-guidance.test.ts` asserts `Buffer.byteLength(TELEGRAM_PROMPT_TEXT, 'utf8') <= 600` (measured 314); `packages/plugin-telegram/README.md` states the limit |
+| Prompt section stays within its budget | `prompt-guidance.test.ts` asserts `Buffer.byteLength(TELEGRAM_PROMPT_TEXT, 'utf8') <= 600` (measured 314); the delta spec states the limit |
 
 ### A — Fallback contract artifact rule
 
@@ -147,15 +150,15 @@ worsened here).
 ## Gate evidence
 
 - `DSH_SKIP_UPDATE=1 pnpm verify:changed` (static typecheck/lint/build/gen:check/validate:repo +
-  affected-module Vitest): passed — 115 test files, 1864 tests passed, 3 skipped.
+  affected-module Vitest, re-run on the merged tree): passed — 34 test files, 366 tests passed.
 - `DSH_SKIP_UPDATE=1 pnpm build && git diff --exit-code`: passed (`build-diff-clean`).
 - `DSH_SKIP_UPDATE=1 pnpm gen:check`: `803 generated files match (25 plugin(s))`.
-- `DSH_SKIP_UPDATE=1 pnpm validate:repo`: 1819 files scanned, 25 plugin packages, no problems.
+- `DSH_SKIP_UPDATE=1 pnpm validate:repo`: 1799 files scanned, 25 plugin packages, no problems.
 - `DSH_SKIP_UPDATE=1 pnpm validate:composition`: setup bundle composes on DSH 0.4.0-rc.1 (all
   checks ok).
 - `DSH_SKIP_UPDATE=1 pnpm validate:installer`: passed — `install.ps1 enables the setup on DSH
-  0.4.0-rc.1` (all installer checks ok; background process exit code 0, started on the post-
-  `f0952f43e` tree; later edits were documentation wording only).
+  0.4.0-rc.1` (all installer checks ok; background process started after merge commit `0b33b128c`,
+  exit code 0).
 - `openspec validate default-quiet-telegram --strict`: valid.
 
 ## Environment-only limits
