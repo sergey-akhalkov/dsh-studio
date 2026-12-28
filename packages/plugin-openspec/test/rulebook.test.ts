@@ -49,6 +49,8 @@ describe('OpenSpec rulebook', () => {
     const propose = rulebook.workflows.find((workflow) => workflow.id === 'propose')
     expect(propose?.custom).toBe(true)
     expect(propose?.instructions).toContain('delivery guidance')
+    expect(propose?.instructions).toContain('bounded post-GREEN simplification before lane review')
+    expect(propose?.instructions).toContain('change-scoped seam pass before conformance')
     expect(propose?.instructions).toContain(
       'verified feasibility of options and prototypes before user handoff',
     )
@@ -70,6 +72,8 @@ describe('OpenSpec rulebook', () => {
     const apply = rulebook.workflows.find((workflow) => workflow.id === 'apply')
     expect(apply?.custom).toBe(true)
     expect(apply?.instructions).toContain('delivery guidance')
+    expect(apply?.instructions).toContain('bounded post-GREEN simplification before lane review')
+    expect(apply?.instructions).toContain('change-scoped seam pass before conformance')
     expect(apply?.instructions).toContain(
       'final rendered/interaction comparison against the approved prototype',
     )

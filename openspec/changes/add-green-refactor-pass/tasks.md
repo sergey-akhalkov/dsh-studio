@@ -10,7 +10,7 @@
 `packages/plugin-openspec/test/skill-provider.test.ts`,
 `packages/plugin-openspec/test/rulebook.test.ts`
 
-- [ ] 1.1 Test first: extend `packages/plugin-openspec/test/skill-provider.test.ts` with assertions
+- [x] 1.1 Test first: extend `packages/plugin-openspec/test/skill-provider.test.ts` with assertions
   for the bounded post-GREEN simplification pass within task scope before lane review (behavior,
   contracts and tests unchanged; "no safe simplification" accepted; no separate artifact) and for
   the change-scoped seam pass over the merged diff before conformance and the full gate
@@ -23,7 +23,7 @@
   simplification pass over this task's guidance and test changes before lane review; keep
   behavior, contracts and tests green, and record the result or "no safe task-scoped
   simplification" in the task progress note without adding an artifact.
-- [ ] 1.2 Test first: extend `packages/plugin-openspec/test/rulebook.test.ts` with assertions that
+- [x] 1.2 Test first: extend `packages/plugin-openspec/test/rulebook.test.ts` with assertions that
   the Propose and Apply summaries name the bounded post-GREEN simplification before lane review and
   the change-scoped seam pass before conformance. Run `pnpm exec vitest run
   packages/plugin-openspec/test/rulebook.test.ts` and expect RED. Then update both summaries in
