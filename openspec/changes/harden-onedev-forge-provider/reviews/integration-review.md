@@ -10,7 +10,7 @@
 | Paginate head lookup with offset/count 100, raw-page progress, dedupe, short/repeated/malformed handling, 10-page cap, filters | `forge.ts:42-43`, `:617-675`; tests `forge.test.ts:395-512` |
 | Document retries, over-cap zero lines, and lookup bounds | `docs/plugins.md:386-391`, `:558-560` |
 | Regenerate and commit `lib/` and setup-vendored output | Commits `380ba7c11`, `a33efda27`; equal SHA-256 for both `lib/forge.js` copies; `pnpm gen:check` |
-| Deliver through UI acceptance, full gate, independent integration review, sanitized GIF, and PR from current `origin/main` | Full gate passed on the `rc65`-merged tree (2.2); integration review re-run pending after the base update (2.3); tasks 2.4-2.5 pending |
+| Deliver through UI acceptance, full gate, independent integration review, sanitized GIF, and PR from current `origin/main` | Full gate passed on the `rc65`-merged tree (2.2); integration review PASS on `a245d1fe4` (2.3); sanitized GIF attached to PR #79 and released/installed as `v11.0.0-rc66` (2.4-2.5); see `reviews/gif-evidence.md` |
 | Explicit non-goals unchanged | `proposal.md:23-25`, `design.md:52-57`; no changes to DSH contract, optional forge capabilities, multi-server/fork/subpath |
 
 ### Modified Requirement: OneDev pull-request status and checks
