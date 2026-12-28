@@ -540,4 +540,56 @@ describe('RemoteSessionReadModel', () => {
     })
     expect(cancel).toHaveBeenCalledTimes(1)
   })
+
+  it('reads workspace title and session membership through registry getters', async () => {
+    class WorkspaceRow {
+      constructor(
+        readonly id: string,
+        private readonly name: string,
+        private readonly members: readonly string[],
+      ) {}
+      get title(): string {
+        return this.name
+      }
+      get defaultEnvironmentId(): string {
+        return 'env-1'
+      }
+      get sessionIds(): readonly string[] {
+        return this.members
+      }
+    }
+    const model = new RemoteSessionReadModel({
+      nodeId: 'pc-a',
+      controller: {
+        list: vi.fn(async () => ({
+          items: [{ sessionId: 'session-g', running: false, updatedAt: 5 }],
+        })),
+        prompt: vi.fn(async () => ({ accepted: true as const })),
+        cancel: vi.fn(() => ({ accepted: true as const })),
+      },
+      sessionQuery: {
+        readSession: vi.fn(async () => ({ session: {}, events: [] })),
+        readTitle: vi.fn(async () => ({ title: 'Getter session' })),
+      },
+      workspaceRegistry: {
+        list: () => [new WorkspaceRow('ws-1', 'Getter workspace', ['session-g']) as never],
+        archivedSessionIds: [],
+        environments: { mainDirectory: () => '/work/project' },
+      },
+    })
+    const catalog = await model.catalog()
+    expect(catalog.workspaces).toEqual([
+      {
+        id: 'ws-1',
+        title: 'Getter workspace',
+        path: '/work/project',
+        sessionIds: ['session-g'],
+      },
+    ])
+    expect(catalog.sessions[0]).toMatchObject({
+      sessionId: 'session-g',
+      title: 'Getter session',
+      workspaceId: 'ws-1',
+    })
+  })
 })

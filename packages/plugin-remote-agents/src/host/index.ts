@@ -103,51 +103,43 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-function workerServices(
-  ctx: HostContextLike,
-):
-  | Pick<
-      NodeAdapterOptions,
-      | 'controller'
-      | 'sessions'
-      | 'sessionTitle'
-      | 'sessionQuery'
-      | 'workspaceRegistry'
-      | 'agentPresets'
-    >
-  | undefined {
-  const sessions = ctx.get('sessions') as NodeAdapterOptions['sessions']
-  const controller = ctx.get('sessionController') as NodeAdapterOptions['controller']
-  const sessionTitle = ctx.get('sessionTitle') as NodeAdapterOptions['sessionTitle']
-  if (sessions === undefined || controller === undefined || sessionTitle === undefined) {
-    return undefined
-  }
+type HostServices = Pick<
+  NodeAdapterOptions,
+  'controller' | 'sessions' | 'sessionTitle' | 'sessionQuery' | 'workspaceRegistry' | 'agentPresets'
+>
+
+/**
+ * Resolve DSH services on access: plugin apply can run before these services
+ * become active, while workers and reads happen after the cluster starts.
+ */
+function workerServices(ctx: HostContextLike): HostServices {
   return {
-    sessions,
-    controller,
-    sessionTitle,
-    sessionQuery: ctx.get('sessionQuery') as NodeAdapterOptions['sessionQuery'],
-    workspaceRegistry: ctx.get('workspaceRegistry') as NodeAdapterOptions['workspaceRegistry'],
-    agentPresets: ctx.get('agentPresets') as NodeAdapterOptions['agentPresets'],
+    get controller() {
+      return ctx.get('sessionController') as NodeAdapterOptions['controller']
+    },
+    get sessions() {
+      return ctx.get('sessions') as NodeAdapterOptions['sessions']
+    },
+    get sessionTitle() {
+      return ctx.get('sessionTitle') as NodeAdapterOptions['sessionTitle']
+    },
+    get sessionQuery() {
+      return ctx.get('sessionQuery') as NodeAdapterOptions['sessionQuery']
+    },
+    get workspaceRegistry() {
+      return ctx.get('workspaceRegistry') as NodeAdapterOptions['workspaceRegistry']
+    },
+    get agentPresets() {
+      return ctx.get('agentPresets') as NodeAdapterOptions['agentPresets']
+    },
   }
 }
 
 function makeWorkerFactory(
   config: ResolvedRemoteAgentsHostConfig,
   ownerVerification: OwnerVerificationService,
-  services:
-    | Pick<
-        NodeAdapterOptions,
-        | 'controller'
-        | 'sessions'
-        | 'sessionTitle'
-        | 'sessionQuery'
-        | 'workspaceRegistry'
-        | 'agentPresets'
-      >
-    | undefined,
-): ((context: RemoteAgentsWorkerFactoryContext) => WorkerSupervisor | undefined) | undefined {
-  if (services === undefined) return undefined
+  services: HostServices,
+): (context: RemoteAgentsWorkerFactoryContext) => WorkerSupervisor | undefined {
   return (context) => {
     const workerDir = join(context.stateDir, 'worker', context.nodeId)
     const allowedWorkspaceRoots =
@@ -243,24 +235,16 @@ export async function apply(rawCtx: Context, rawConfig?: unknown): Promise<void>
     hasOwnerUi: config.hasOwnerUi,
   })
   const sessionSurfaces: LeadSessionHostSurfaces = {
-    ...(ctx.get('sessions') === undefined
-      ? {}
-      : {
-          sessions: ctx.get('sessions') as LeadSessionHostSurfaces['sessions'],
-        }),
-    ...(ctx.get('sessionController') === undefined
-      ? {}
-      : {
-          controller: ctx.get('sessionController') as LeadSessionHostSurfaces['controller'],
-        }),
-    ...(ctx.get('sessionQuery') === undefined
-      ? {}
-      : {
-          sessionQuery: ctx.get('sessionQuery') as LeadSessionHostSurfaces['sessionQuery'],
-        }),
+    get sessions() {
+      return ctx.get('sessions') as LeadSessionHostSurfaces['sessions']
+    },
+    get controller() {
+      return ctx.get('sessionController') as LeadSessionHostSurfaces['controller']
+    },
+    get sessionQuery() {
+      return ctx.get('sessionQuery') as LeadSessionHostSurfaces['sessionQuery']
+    },
   }
-  const hasSessionAccess =
-    sessionSurfaces.sessions !== undefined || sessionSurfaces.sessionQuery !== undefined
   const services = workerServices(ctx)
   const allowedWorkspaceRoots =
     config.allowedWorkspaceRoots.length > 0
@@ -292,9 +276,9 @@ export async function apply(rawCtx: Context, rawConfig?: unknown): Promise<void>
     ...(config.workers === undefined ? {} : { initialWorkers: config.workers }),
     ownerTrustStalenessMs: config.ownerTrustStalenessMs,
     peerCheckIntervalMs: config.peerCheckIntervalMs,
-    ...(hasSessionAccess ? { leadSessionHost: createLeadSessionHost(sessionSurfaces) } : {}),
-    ...(services === undefined ? {} : { readModelServices: services }),
-    ...(workerFactory === undefined ? {} : { workerFactory }),
+    leadSessionHost: createLeadSessionHost(sessionSurfaces),
+    readModelServices: services,
+    workerFactory,
     localWorkerInfo: {
       os: process.platform,
       labels: [...config.labels],

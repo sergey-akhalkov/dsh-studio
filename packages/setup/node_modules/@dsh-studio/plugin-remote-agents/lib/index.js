@@ -67,25 +67,33 @@ export function createSessionUsageCostMeter(services, costPerToken = 1) {
 function messageOf(error) {
     return error instanceof Error ? error.message : String(error);
 }
+/**
+ * Resolve DSH services on access: plugin apply can run before these services
+ * become active, while workers and reads happen after the cluster starts.
+ */
 function workerServices(ctx) {
-    const sessions = ctx.get('sessions');
-    const controller = ctx.get('sessionController');
-    const sessionTitle = ctx.get('sessionTitle');
-    if (sessions === undefined || controller === undefined || sessionTitle === undefined) {
-        return undefined;
-    }
     return {
-        sessions,
-        controller,
-        sessionTitle,
-        sessionQuery: ctx.get('sessionQuery'),
-        workspaceRegistry: ctx.get('workspaceRegistry'),
-        agentPresets: ctx.get('agentPresets'),
+        get controller() {
+            return ctx.get('sessionController');
+        },
+        get sessions() {
+            return ctx.get('sessions');
+        },
+        get sessionTitle() {
+            return ctx.get('sessionTitle');
+        },
+        get sessionQuery() {
+            return ctx.get('sessionQuery');
+        },
+        get workspaceRegistry() {
+            return ctx.get('workspaceRegistry');
+        },
+        get agentPresets() {
+            return ctx.get('agentPresets');
+        },
     };
 }
 function makeWorkerFactory(config, ownerVerification, services) {
-    if (services === undefined)
-        return undefined;
     return (context) => {
         const workerDir = join(context.stateDir, 'worker', context.nodeId);
         const allowedWorkspaceRoots = config.allowedWorkspaceRoots.length > 0
@@ -176,23 +184,16 @@ export async function apply(rawCtx, rawConfig) {
         hasOwnerUi: config.hasOwnerUi,
     });
     const sessionSurfaces = {
-        ...(ctx.get('sessions') === undefined
-            ? {}
-            : {
-                sessions: ctx.get('sessions'),
-            }),
-        ...(ctx.get('sessionController') === undefined
-            ? {}
-            : {
-                controller: ctx.get('sessionController'),
-            }),
-        ...(ctx.get('sessionQuery') === undefined
-            ? {}
-            : {
-                sessionQuery: ctx.get('sessionQuery'),
-            }),
+        get sessions() {
+            return ctx.get('sessions');
+        },
+        get controller() {
+            return ctx.get('sessionController');
+        },
+        get sessionQuery() {
+            return ctx.get('sessionQuery');
+        },
     };
-    const hasSessionAccess = sessionSurfaces.sessions !== undefined || sessionSurfaces.sessionQuery !== undefined;
     const services = workerServices(ctx);
     const allowedWorkspaceRoots = config.allowedWorkspaceRoots.length > 0
         ? [...config.allowedWorkspaceRoots]
@@ -223,9 +224,9 @@ export async function apply(rawCtx, rawConfig) {
         ...(config.workers === undefined ? {} : { initialWorkers: config.workers }),
         ownerTrustStalenessMs: config.ownerTrustStalenessMs,
         peerCheckIntervalMs: config.peerCheckIntervalMs,
-        ...(hasSessionAccess ? { leadSessionHost: createLeadSessionHost(sessionSurfaces) } : {}),
-        ...(services === undefined ? {} : { readModelServices: services }),
-        ...(workerFactory === undefined ? {} : { workerFactory }),
+        leadSessionHost: createLeadSessionHost(sessionSurfaces),
+        readModelServices: services,
+        workerFactory,
         localWorkerInfo: {
             os: process.platform,
             labels: [...config.labels],

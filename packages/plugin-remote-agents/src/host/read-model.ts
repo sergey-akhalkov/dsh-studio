@@ -355,7 +355,15 @@ export class RemoteSessionReadModel {
           path = undefined
         }
       }
-      return { ...workspace, ...(path === undefined ? {} : { path }) }
+      return {
+        id: workspace.id,
+        title: workspace.title,
+        ...(workspace.defaultEnvironmentId === undefined
+          ? {}
+          : { defaultEnvironmentId: workspace.defaultEnvironmentId }),
+        ...(workspace.sessionIds === undefined ? {} : { sessionIds: [...workspace.sessionIds] }),
+        ...(path === undefined ? {} : { path }),
+      }
     })
   }
 

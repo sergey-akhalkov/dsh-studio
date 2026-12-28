@@ -4,6 +4,7 @@ import {
   type CatalogSession,
   type CatalogWorkspace,
   type LayoutService,
+  type LocalWorkspaceSnapshot,
   type LocalWorkspacesService,
   REMOTE_PANEL_ID,
   type RemoteCatalog,
@@ -16,11 +17,11 @@ export interface ClientServices {
   readonly workspaces?: LocalWorkspacesService
 }
 
-const EMPTY_LOCAL = {
+const EMPTY_LOCAL: LocalWorkspaceSnapshot = {
   items: [],
   pinnedSessionIds: [],
   archivedSessionIds: [],
-} as const
+}
 
 function formatContact(lastContact: number | null): string {
   if (lastContact === null) return 'no contact yet'
@@ -209,9 +210,12 @@ export function WorkspacesPanel(props: {
   const selected = useSyncExternalStore(remoteSelection.subscribe, remoteSelection.getSnapshot)
   const localSelected = useSyncExternalStore(localSelection.subscribe, localSelection.getSnapshot)
   const activePanel = useActivePanel(services.layout)
+  const workspaceList = services.workspaces?.list
   const localSnapshot = useSyncExternalStore(
-    services.workspaces?.list.subscribe ?? (() => () => undefined),
-    services.workspaces?.list.getSnapshot ?? (() => EMPTY_LOCAL),
+    workspaceList === undefined
+      ? () => () => undefined
+      : (listener) => workspaceList.subscribe(listener),
+    workspaceList === undefined ? () => EMPTY_LOCAL : () => workspaceList.getSnapshot(),
   )
   const [query, setQuery] = useState('')
   const [collapsedPcs, setCollapsedPcs] = useState<ReadonlySet<string>>(new Set())

@@ -1745,9 +1745,10 @@ window.__ModuleLoader__.load({
       const selected = (0, import_react3.useSyncExternalStore)(remoteSelection.subscribe, remoteSelection.getSnapshot);
       const localSelected = (0, import_react3.useSyncExternalStore)(localSelection.subscribe, localSelection.getSnapshot);
       const activePanel = useActivePanel(services.layout);
+      const workspaceList = services.workspaces?.list;
       const localSnapshot = (0, import_react3.useSyncExternalStore)(
-        services.workspaces?.list.subscribe ?? (() => () => void 0),
-        services.workspaces?.list.getSnapshot ?? (() => EMPTY_LOCAL)
+        workspaceList === void 0 ? () => () => void 0 : (listener) => workspaceList.subscribe(listener),
+        workspaceList === void 0 ? () => EMPTY_LOCAL : () => workspaceList.getSnapshot()
       );
       const [query, setQuery] = (0, import_react3.useState)("");
       const [collapsedPcs, setCollapsedPcs] = (0, import_react3.useState)(/* @__PURE__ */ new Set());
