@@ -5,7 +5,7 @@ import { assertReportedCapability, capabilitySpecVersion, limitConcurrency, list
 import { archiveWorkspaceChange, changePhase, enrichActiveChanges, enrichArchivedChanges, listWorkspaceCapabilities, listWorkspaceChanges, NO_LOCAL_ROOT_MESSAGE, readActiveWorkspaceRows, readWorkspaceChangeRows, scanArchiveProducers, } from './change-list.js';
 import { currentOpenSpecCli, invalidateOpenSpecCli, withOpenSpecCli } from './cli-context.js';
 import { loadExploreContextGuidance } from './explore-guidance.js';
-import { buildReviewerSettingsView, REVIEWER_IDS, REVIEWER_PROVIDERS, REVIEWER_TOOLS, } from './reviewers.js';
+import { buildReviewerSettingsView, REVIEWER_PROVIDERS, REVIEWER_TOOLS } from './reviewers.js';
 import { buildOpenSpecRulebook } from './rulebook.js';
 import { OpenSpecRuntimeError, OpenSpecRuntimeManager } from './runtime.js';
 import { registerOpenSpecSkills } from './skills.js';
@@ -976,7 +976,6 @@ function registerRoutes(ctx, runtime) {
         }
     }
 }
-const REVIEWER_PROVIDER_BY_TOOL = new Map(REVIEWER_IDS.map((id) => [REVIEWER_TOOLS[id], REVIEWER_PROVIDERS[id]]));
 function rulebookReviewerView(ctx, preferences) {
     const unavailable = () => buildReviewerSettingsView(preferences, undefined);
     try {
@@ -1005,10 +1004,13 @@ function rulebookReviewerView(ctx, preferences) {
         const isRegistered = (tool) => {
             if (registeredTool(tool))
                 return true;
-            const provider = REVIEWER_PROVIDER_BY_TOOL.get(tool);
-            if (provider === undefined || typeof subagents?.getProvider !== 'function')
+            // The native Subagent tool is normally preset-scoped; its Host-registered
+            // spawn provider is the stable availability signal. Codex/Claude stay
+            // tied to their registered reviewer tools.
+            if (tool !== REVIEWER_TOOLS.subagent || typeof subagents?.getProvider !== 'function') {
                 return false;
-            return subagents.getProvider(provider) !== undefined;
+            }
+            return subagents.getProvider(REVIEWER_PROVIDERS.subagent) !== undefined;
         };
         return buildReviewerSettingsView(preferences, isRegistered);
     }
