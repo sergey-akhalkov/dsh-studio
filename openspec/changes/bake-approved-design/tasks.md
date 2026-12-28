@@ -30,7 +30,7 @@
   `pnpm exec vitest run packages/plugin-openspec/test/skill-provider.test.ts packages/plugin-openspec/test/explore-guidance.test.ts packages/plugin-openspec/test/rulebook.test.ts`
   and expect RED. Then update `delivery-guidance.md` (compress existing prose to stay within 10,240
   UTF-8 bytes), `explore-context.md` and `rulebook.ts`; rerun the three suites until PASS.
-- [ ] 1.2 Lane review — an independent read-only reviewer checks task 1.1 against the delta specs
+- [x] 1.2 Lane review — an independent read-only reviewer checks task 1.1 against the delta specs
   and design, confirms guidance delivery, semantic preservation, byte budget, rulebook match and
   test evidence, and records PASS or blockers in
   `openspec/changes/bake-approved-design/reviews/lane-1.md`.
