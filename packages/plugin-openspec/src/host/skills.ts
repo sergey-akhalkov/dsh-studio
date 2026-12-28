@@ -7,6 +7,7 @@ import type { SkillCandidate, SkillProvider } from '@deepseek-ai/dsh-skill'
 import type { PromptSection } from '@deepseek-ai/dsh-system-prompt'
 import { parse } from 'yaml'
 import { type ProcessResult, runProcess } from './process.js'
+import { formatReviewerRouting } from './reviewers.js'
 import { compareVersions, type OpenSpecRuntimeManager, type RuntimeSelection } from './runtime.js'
 
 const PROVIDER_NAME = 'dsh-studio-openspec'
@@ -265,6 +266,7 @@ export class OpenSpecSkills {
   private readonly cacheDir: string
   private readonly guidance: string
   private readonly exploreGuidance: string
+  private readonly reviewers: () => unknown
   private readonly log: (message: string) => void
   private readonly runner: ProcessRunner
 
@@ -272,9 +274,11 @@ export class OpenSpecSkills {
     cacheDir: string
     log: (message: string) => void
     runner?: ProcessRunner
+    reviewers?: () => unknown
   }) {
     this.cacheDir = options.cacheDir
     this.log = options.log
+    this.reviewers = options.reviewers ?? (() => ({}))
     this.runner = options.runner ?? runProcess
     this.guidance = readGuidance({ key: 'delivery', label: 'delivery-guidance.md' })
     this.exploreGuidance = readGuidance({ key: 'explore', label: 'explore-context.md' })
@@ -358,7 +362,9 @@ export class OpenSpecSkills {
             path: dirname(skill.file).replaceAll('\\', '/'),
           },
           content: `${stripFrontmatter(raw)}${
-            GUIDANCE_SKILLS.has(skill.name) ? `\n\n${this.guidance}` : ''
+            GUIDANCE_SKILLS.has(skill.name)
+              ? `\n\n${this.guidance}\n${formatReviewerRouting(this.reviewers())}`
+              : ''
           }${skill.name === EXPLORE_SKILL ? `\n\n${this.exploreGuidance}` : ''}${adapterNote(
             catalog.version,
           )}`,
@@ -415,19 +421,25 @@ export function registerOpenSpecSkills(
   ctx: Context,
   runtime: OpenSpecRuntimeManager,
   log: (message: string) => void,
-  options: { alwaysOn?: boolean; runner?: ProcessRunner } = {},
+  options: {
+    alwaysOn?: boolean
+    runner?: ProcessRunner
+    reviewers?: () => unknown
+  } = {},
 ): OpenSpecSkillsHandle {
   let skills: OpenSpecSkills | undefined
   const registry = resolveService<SkillRegistryService>(ctx, 'skills', 'registerProvider')
   const cacheDir = runtime.status().cacheDir ?? runtime.config?.cacheDir
   if (registry !== undefined && cacheDir !== undefined) {
     try {
-      skills = new OpenSpecSkills({
+      const instance = new OpenSpecSkills({
         cacheDir,
         log,
         ...(options.runner === undefined ? {} : { runner: options.runner }),
+        ...(options.reviewers === undefined ? {} : { reviewers: options.reviewers }),
       })
-      registry.registerProvider(() => skills!.provider())
+      skills = instance
+      registry.registerProvider(() => instance.provider())
     } catch (error: unknown) {
       log(
         `OpenSpec skills were not registered: ${

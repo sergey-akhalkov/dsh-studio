@@ -273,6 +273,12 @@
     writePolicy: allow
     timeoutMs: 120000
     maxOutputBytes: 32768
+- id: dsh-studio-openspec
+  config:
+    reviewers:
+      spec: codex
+      lane: codex
+      integration: codex
 - id: dsh-studio-coordinator
   config:
     quietPressurePercent: 60

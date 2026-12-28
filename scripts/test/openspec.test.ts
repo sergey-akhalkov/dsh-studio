@@ -13,7 +13,21 @@ import {
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, relative, sep } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { parse } from 'yaml'
 import { rootDir } from '../lib/workspace.ts'
+
+describe('setup OpenSpec reviewer defaults', () => {
+  it('selects codex for the spec, lane and integration reviewers', () => {
+    const defaults = parse(
+      readFileSync(join(rootDir, 'packages/setup/defaults.yml'), 'utf8'),
+    ) as Array<{ id: string; config?: unknown }>
+    const rows = defaults.filter((entry) => entry.id === 'dsh-studio-openspec')
+    expect(rows).toHaveLength(1)
+    expect(rows[0]?.config).toEqual({
+      reviewers: { spec: 'codex', lane: 'codex', integration: 'codex' },
+    })
+  })
+})
 
 describe('repository single-source policy guards', () => {
   let workspace = ''

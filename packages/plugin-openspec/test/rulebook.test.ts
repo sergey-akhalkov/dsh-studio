@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { RULES_ROUTE, registerRulebookRoute } from '../src/host/index.ts'
+import { buildReviewerSettingsView } from '../src/host/reviewers.ts'
 import { buildOpenSpecRulebook } from '../src/host/rulebook.ts'
 
 const status = {
@@ -58,6 +59,37 @@ describe('OpenSpec rulebook', () => {
     expect(apply?.notes.join(' ')).toContain('does not consult review records or a whole-spec PASS')
   })
 
+  it('includes the additive Host-backed reviewer view in the rulebook', () => {
+    const reviewers = buildReviewerSettingsView(
+      { spec: 'claude', lane: 'codex', integration: 'subagent' },
+      (tool) => tool === 'subagent_codex' || tool === 'subagent',
+    )
+    const rulebook = buildOpenSpecRulebook('## Policy\nManaged guidance.', status, reviewers)
+    expect(rulebook.reviewers).toMatchObject({
+      status: 'ready',
+      available: ['codex', 'subagent'],
+    })
+    expect(rulebook.reviewers?.routes.spec).toMatchObject({
+      preferred: 'claude',
+      effective: 'codex',
+      fallback: true,
+    })
+    expect(rulebook.reviewers?.routes.integration).toMatchObject({
+      preferred: 'subagent',
+      effective: 'subagent',
+      fallback: false,
+    })
+    expect(rulebook.workflows.map((workflow) => workflow.id)).toEqual([
+      'explore',
+      'propose',
+      'apply',
+      'archive',
+    ])
+    expect(
+      rulebook.workflows.find((workflow) => workflow.id === 'propose')?.notes.join(' '),
+    ).toContain('reviewer tools and fallback order')
+  })
+
   it('serves the rulebook without acquiring or refreshing the runtime', async () => {
     const routes = new Map<string, { fetch(request: Request): Promise<Response> }>()
     const acquire = vi.fn()
@@ -70,6 +102,9 @@ describe('OpenSpec rulebook', () => {
     }
     const ctx = {
       get(name: string) {
+        if (name === 'tools') {
+          return { get: (tool: string) => (tool === 'subagent_codex' ? {} : undefined) }
+        }
         if (name !== 'connection') return undefined
         return {
           fetch: {
@@ -84,21 +119,269 @@ describe('OpenSpec rulebook', () => {
         return callback()
       },
     }
-    registerRulebookRoute(ctx as never, runtime as never, '## Policy\nManaged guidance.')
+    registerRulebookRoute(ctx as never, runtime as never, '## Policy\nManaged guidance.', () => ({
+      spec: 'claude',
+      lane: 'codex',
+      integration: 'subagent',
+    }))
     const route = routes.get(RULES_ROUTE)
     if (route === undefined) throw new Error('rulebook route was not registered')
     const response = await route.fetch(new Request(`http://localhost${RULES_ROUTE}`))
     expect(response.status).toBe(200)
     const body = (await response.json()) as {
-      workflows: Array<{ id: string; instructions: string }>
+      workflows: Array<{ id: string; instructions: string; notes: string[] }>
+      reviewers: {
+        status: string
+        available: string[]
+        routes: Record<string, { preferred: string; effective: string | null; fallback: boolean }>
+      }
     }
     expect('policyRevision' in body).toBe(false)
     expect('sync' in body).toBe(false)
     expect(body.workflows.find((workflow) => workflow.id === 'explore')?.instructions).toContain(
       'Managed guidance.',
     )
+    expect(body.reviewers.status).toBe('ready')
+    expect(body.reviewers.available).toEqual(['codex'])
+    expect(body.reviewers.routes.spec).toMatchObject({
+      preferred: 'claude',
+      effective: 'codex',
+      fallback: true,
+    })
     expect(acquire).not.toHaveBeenCalled()
     expect(refresh).not.toHaveBeenCalled()
+  })
+
+  it('reports native Subagent available through its registered spawn provider', async () => {
+    const routes = new Map<string, { fetch(request: Request): Promise<Response> }>()
+    const runtime = {
+      acquire: vi.fn(),
+      refresh: vi.fn(),
+      status: () => status,
+      onChange: () => () => {},
+    }
+    const ctx = {
+      get(name: string) {
+        if (name === 'tools') {
+          return { get: (tool: string) => (tool === 'subagent_codex' ? {} : undefined) }
+        }
+        if (name === 'subagents') {
+          return { getProvider: (provider: string) => (provider === 'spawn' ? {} : undefined) }
+        }
+        if (name === 'connection') {
+          return {
+            fetch: {
+              register(route: { path: string }) {
+                routes.set(route.path, route as never)
+                return () => routes.delete(route.path)
+              },
+            },
+          }
+        }
+        return undefined
+      },
+      effect(callback: () => () => void) {
+        return callback()
+      },
+    }
+    registerRulebookRoute(ctx as never, runtime as never, '## Policy\nManaged guidance.')
+    const route = routes.get(RULES_ROUTE)
+    if (route === undefined) throw new Error('rulebook route was not registered')
+    const body = (await (
+      await route.fetch(new Request(`http://localhost${RULES_ROUTE}`))
+    ).json()) as { reviewers: { status: string; available: string[] } }
+    expect(body.reviewers.status).toBe('ready')
+    expect(body.reviewers.available).toEqual(['codex', 'subagent'])
+  })
+
+  it('does not treat registered Codex or Claude providers as substitutes for their tools', async () => {
+    for (const providerName of ['codex', 'claude-code']) {
+      const routes = new Map<string, { fetch(request: Request): Promise<Response> }>()
+      const runtime = {
+        acquire: vi.fn(),
+        refresh: vi.fn(),
+        status: () => status,
+        onChange: () => () => {},
+      }
+      const ctx = {
+        get(name: string) {
+          if (name === 'tools') return { get: () => undefined }
+          if (name === 'subagents') {
+            return {
+              getProvider: (provider: string) => (provider === providerName ? {} : undefined),
+            }
+          }
+          if (name === 'connection') {
+            return {
+              fetch: {
+                register(route: { path: string }) {
+                  routes.set(route.path, route as never)
+                  return () => routes.delete(route.path)
+                },
+              },
+            }
+          }
+          return undefined
+        },
+        effect(callback: () => () => void) {
+          return callback()
+        },
+      }
+      registerRulebookRoute(ctx as never, runtime as never, '## Policy\nManaged guidance.')
+      const route = routes.get(RULES_ROUTE)
+      if (route === undefined) throw new Error('rulebook route was not registered')
+      const body = (await (
+        await route.fetch(new Request(`http://localhost${RULES_ROUTE}`))
+      ).json()) as { reviewers: { status: string; available: string[] } }
+      expect(body.reviewers).toMatchObject({ status: 'ready', available: [] })
+    }
+  })
+
+  it('reports unavailable reviewer availability when the tools registry cannot be read', async () => {
+    const routes = new Map<string, { fetch(request: Request): Promise<Response> }>()
+    const runtime = {
+      acquire: vi.fn(),
+      refresh: vi.fn(),
+      status: () => status,
+      onChange: () => () => {},
+    }
+    const ctx = {
+      get(name: string) {
+        if (name === 'connection') {
+          return {
+            fetch: {
+              register(route: { path: string }) {
+                routes.set(route.path, route as never)
+                return () => routes.delete(route.path)
+              },
+            },
+          }
+        }
+        if (name === 'tools') return undefined
+        return undefined
+      },
+      effect(callback: () => () => void) {
+        return callback()
+      },
+    }
+    registerRulebookRoute(ctx as never, runtime as never, '## Policy\nManaged guidance.')
+    const route = routes.get(RULES_ROUTE)
+    if (route === undefined) throw new Error('rulebook route was not registered')
+    const response = await route.fetch(new Request(`http://localhost${RULES_ROUTE}`))
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as {
+      workflows: unknown[]
+      reviewers: {
+        status: string
+        available: string[]
+        routes: Record<string, { effective: string | null }>
+      }
+    }
+    expect(body.workflows).toHaveLength(4)
+    expect(body.reviewers).toMatchObject({
+      status: 'unavailable',
+      available: [],
+      routes: {
+        spec: { effective: null },
+        lane: { effective: null },
+        integration: { effective: null },
+      },
+    })
+    expect(runtime.acquire).not.toHaveBeenCalled()
+    expect(runtime.refresh).not.toHaveBeenCalled()
+  })
+
+  it('reports unavailable reviewer availability when reading the tools registry throws', async () => {
+    const routes = new Map<string, { fetch(request: Request): Promise<Response> }>()
+    const runtime = {
+      acquire: vi.fn(),
+      refresh: vi.fn(),
+      status: () => status,
+      onChange: () => () => {},
+    }
+    const ctx = {
+      get(name: string) {
+        if (name === 'tools') throw new Error('not injected')
+        if (name === 'connection') {
+          return {
+            fetch: {
+              register(route: { path: string }) {
+                routes.set(route.path, route as never)
+                return () => routes.delete(route.path)
+              },
+            },
+          }
+        }
+        return undefined
+      },
+      effect(callback: () => () => void) {
+        return callback()
+      },
+    }
+    registerRulebookRoute(ctx as never, runtime as never, '## Policy\nManaged guidance.')
+    const route = routes.get(RULES_ROUTE)
+    if (route === undefined) throw new Error('rulebook route was not registered')
+    const body = (await (
+      await route.fetch(new Request(`http://localhost${RULES_ROUTE}`))
+    ).json()) as { reviewers: { status: string } }
+    expect(body.reviewers.status).toBe('unavailable')
+  })
+
+  it('keeps the rulebook response when reading registered tools throws', async () => {
+    for (const tools of [
+      {
+        get() {
+          throw new Error('registry read failed')
+        },
+      },
+      {
+        getAll() {
+          throw new Error('registry read failed')
+        },
+      },
+    ]) {
+      const routes = new Map<string, { fetch(request: Request): Promise<Response> }>()
+      const runtime = {
+        acquire: vi.fn(),
+        refresh: vi.fn(),
+        status: () => status,
+        onChange: () => () => {},
+      }
+      const ctx = {
+        get(name: string) {
+          if (name === 'tools') return tools
+          if (name === 'connection') {
+            return {
+              fetch: {
+                register(route: { path: string }) {
+                  routes.set(route.path, route as never)
+                  return () => routes.delete(route.path)
+                },
+              },
+            }
+          }
+          return undefined
+        },
+        effect(callback: () => () => void) {
+          return callback()
+        },
+      }
+      registerRulebookRoute(ctx as never, runtime as never, '## Policy\nManaged guidance.')
+      const route = routes.get(RULES_ROUTE)
+      if (route === undefined) throw new Error('rulebook route was not registered')
+      const response = await route.fetch(new Request(`http://localhost${RULES_ROUTE}`))
+      expect(response.status).toBe(200)
+      const body = (await response.json()) as {
+        runtime: unknown
+        workflows: unknown[]
+        reviewers: { status: string; available: string[] }
+      }
+      expect(body.runtime).not.toBeNull()
+      expect(body.workflows).toHaveLength(4)
+      expect(body.reviewers).toMatchObject({ status: 'unavailable', available: [] })
+      expect(runtime.acquire).not.toHaveBeenCalled()
+      expect(runtime.refresh).not.toHaveBeenCalled()
+    }
   })
 
   it('does not throw when the connection service is unavailable', () => {
