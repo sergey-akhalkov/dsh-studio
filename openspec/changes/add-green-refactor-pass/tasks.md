@@ -55,7 +55,7 @@
   decision to guidance, rulebook, test and check evidence; record the matrix in
   `openspec/changes/add-green-refactor-pass/reviews/conformance.md`, including the seam-pass
   result; fix gaps before the gate.
-- [ ] 2.4 Full gate — run `pnpm check`, `pnpm gen:check`, `git diff --exit-code` after
+- [x] 2.4 Full gate — run `pnpm check`, `pnpm gen:check`, `git diff --exit-code` after
   `pnpm build`, `pnpm validate:repo`, `pnpm validate:composition` and `openspec validate
   add-green-refactor-pass --strict` on the integrated tree; record exact results.
 - [ ] 2.5 Integration review — a fresh independent read-only reviewer checks the combined tree,
