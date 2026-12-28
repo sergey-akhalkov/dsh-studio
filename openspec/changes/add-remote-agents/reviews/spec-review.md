@@ -1,7 +1,7 @@
 # Spec Review — add-remote-agents
 
 - Change: `add-remote-agents`
-- Worktree: `D:\sa-gh\dsh-setup\.agents\worktrees\add-remote-agents`
+- Worktree: repository worktree `add-remote-agents`
 - Branch: `add-remote-agents`
 - Reviewed commit: `292db2c64e747d3cf9a74ba1a7d0db42ad10d196`
 - Reviewer: `spec-reviewer` (independent read-only subagent; the plan author is `lead`)

@@ -4,7 +4,7 @@
 DeepSeek Harness PCs: a quorum elects one active leader, one durable lead session orchestrates work,
 and other PCs run tasks in durable helper sessions. The plugin is the Host and Client bundle; the
 shared transport, Raft, discovery, adapter, event queue and owner-authority primitives live in the
-internal library [`@dsh-studio/mesh-core`](../packages/mesh-core).
+internal library [`@dsh-studio/mesh-core`](packages/mesh-core).
 
 Remote helpers are durable sessions on their own PCs. They are not local DSH subagents, are not
 local child sessions, and never enter the local `Subagents` catalog. The author of this repository
@@ -296,6 +296,12 @@ checkout. In a development workspace, the wrapper
 backup defaults to `<statePath>.pre-compaction-backup.json`. The tool verifies its format, version
 and SHA-256 checksum, refuses missing, corrupt or mismatched backups, and restores the legacy state
 atomically.
+
+Stop every DSH process that may write this state before restoring. Restore atomically replaces the
+state file with the selected pre-compaction backup; it does not merge newer committed entries, so
+every change committed after that backup is discarded. Use it only for the downgrade or rollback
+procedure, then restart the cluster and verify the recovered state. The older binary must not start
+until the verified restore has completed.
 
 ## First-version limits
 

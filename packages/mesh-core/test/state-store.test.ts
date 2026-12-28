@@ -7,8 +7,10 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -546,6 +548,27 @@ describe('restore CLI', () => {
     expect(missing.status).toBe(1)
     expect(missing.stderr.trim()).toBe('a Raft state path is required')
   })
+
+  it.skipIf(!existsSync(cliPath))(
+    'runs the built restore entry point through a package link',
+    () => {
+      const linkRoot = mkdtempSync(join(tmpdir(), 'mesh-core-link-'))
+      try {
+        const linkedPackage = join(linkRoot, 'mesh-core')
+        symlinkSync(packageDir, linkedPackage, process.platform === 'win32' ? 'junction' : 'dir')
+        const help = spawnSync(
+          process.execPath,
+          [join(linkedPackage, 'lib', 'restore-cli.js'), '--help'],
+          { encoding: 'utf8', windowsHide: true },
+        )
+        expect(help.status).toBe(0)
+        expect(help.stdout.trim()).toBe(RESTORE_USAGE)
+        expect(help.stderr).toBe('')
+      } finally {
+        rmSync(linkRoot, { recursive: true, force: true })
+      }
+    },
+  )
 })
 
 describe('mesh-core restore manifest', () => {

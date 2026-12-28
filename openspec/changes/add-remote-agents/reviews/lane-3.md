@@ -1,7 +1,7 @@
 # Lane 3 Review — Remote-agents Host
 
 - Change: `add-remote-agents`
-- Worktree: `D:\sa-gh\dsh-setup\.agents\worktrees\add-remote-agents`
+- Worktree: repository worktree `add-remote-agents`
 - Branch: `add-remote-agents`
 - Reviewed commit: `3acf688c2751e929b105de6a385f9e1b93c5a20c`
 - Reviewer: `lane3-reviewer` (fresh independent read-only subagent; the lane author is `lead`)

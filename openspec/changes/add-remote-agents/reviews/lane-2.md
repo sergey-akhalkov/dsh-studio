@@ -1,7 +1,7 @@
 # Lane 2 Review — shared mesh library and Telegram migration
 
 - Change: `add-remote-agents`
-- Worktree: `D:\sa-gh\dsh-setup\.agents\worktrees\add-remote-agents`
+- Worktree: repository worktree `add-remote-agents`
 - Branch: `add-remote-agents`
 - Reviewed commit: `c7578a472c1a47cfa4ded8def64da2b12e510782`
 - Reviewer: `lane2-reviewer` (fresh independent read-only subagent; the lane author is `lead`)
