@@ -14,6 +14,12 @@ describe('owner page browser opening', () => {
     )
   })
 
+  it('accepts the Desktop bridge that opens the system browser externally and denies the popup', () => {
+    vi.stubGlobal('window', { open: vi.fn(() => null) })
+    vi.stubGlobal('dshDesktop', { protocolVersion: 1 })
+    expect(() => openOwnerPage('http://localhost:47823/', t)).not.toThrow()
+  })
+
   it('treats a blocked popup as missing browser and detaches the opener on success', () => {
     vi.stubGlobal('window', { open: vi.fn(() => null) })
     expect(() => openOwnerPage('http://localhost:47823/', t)).toThrow(

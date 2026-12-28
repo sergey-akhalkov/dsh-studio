@@ -527,6 +527,7 @@ window.__ModuleLoader__.load({
       }
       const opened = window.open(url, "_blank");
       if (opened === null) {
+        if (globalThis.dshDesktop !== void 0) return;
         throw new Error(t("the system browser could not open the owner verification page"));
       }
       try {

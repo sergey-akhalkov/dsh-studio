@@ -47,3 +47,8 @@ Current rc80 status: discovery lists LAN candidates in Settings, but forming/joi
 
 - Date: 2026-12-28. On rc81 the owner opened the new Remote agents settings (both in Settings and on the plugin's detail page) and saw the new console-free cluster creation and LAN join controls. Primary buttons rendered as blank white boxes because `.ra-primary` paired the theme-dependent `--dsw-alias-button-primary-fill` background with the always-white `--dsw-alias-label-on-color` text; hover made the label only barely visible. The fix uses the theme-aware `--dsw-alias-label-primary-foreground` (matching native DSH primary buttons) and is released in the next rc.
 - This is an owner-reported visual smoke finding only; the two-PC physical test and task 4.8 acceptance remain open.
+
+## Live owner test of rc82 (DSH Desktop) — owner page marked inactive
+
+- Date: 2026-12-28. On the first real cluster-creation attempt in DSH Desktop, `window.open` handed the loopback owner page to the system browser and returned `null` (Electron's window-open handler denies the popup after `shell.openExternal`). The client treated `null` as "could not open" and immediately failed the verification request, so the browser tab showed that the request was no longer active.
+- Fixed by accepting a `null` popup result when the Desktop bridge (`dshDesktop`) is present; plain browsers still report a blocked popup. Added a Client regression test. Both cluster creation and join approval/remote approval use this helper. Task 4.8 remains open; this was a blocking live-test bug, not acceptance evidence.
