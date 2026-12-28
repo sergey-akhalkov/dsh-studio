@@ -22,14 +22,17 @@ export type NodeEventEnqueueResult = {
     readonly coalesced: boolean;
 } | {
     readonly accepted: false;
-    readonly code: 'queue-full' | 'attention-pending' | 'task-ended' | 'task-not-active' | 'duplicate-event' | 'invalid-event';
+    readonly code: 'queue-full' | 'attention-pending' | 'task-ended' | 'task-not-active' | 'duplicate-event' | 'event-too-large' | 'invalid-event';
     readonly message: string;
 };
 export interface NodeEventQueueOptions {
     readonly statePath: string;
     readonly maxEntries: number;
     readonly maxBytes: number;
-    /** Bytes reserved for each future attention/terminal record. Default 4096. */
+    /**
+     * Bytes reserved for each future attention/terminal record and the maximum
+     * serialized size of any event record. Default 4096.
+     */
     readonly reserveBytesPerEvent?: number;
     /** Maximum remembered acknowledged event ids. Default 2048. */
     readonly maxSettledIds?: number;

@@ -153,6 +153,69 @@ describe('NodeEventQueue', () => {
       kind: 'progress',
       payload: 'x'.repeat(500),
     })
-    expect(oversized).toMatchObject({ accepted: false, code: 'queue-full' })
+    expect(oversized).toMatchObject({ accepted: false, code: 'event-too-large' })
+  })
+
+  it('returns queue-full when bounded progress records exhaust unreserved bytes', () => {
+    const events = queue('byte-full', {
+      maxEntries: 20,
+      maxBytes: 900,
+      reserveBytesPerEvent: 250,
+    })
+    expect(events.admitTask('t1')).toBe(true)
+    let sawQueueFull = false
+    for (let index = 0; index < 8; index += 1) {
+      const result = events.enqueue({
+        id: `progress-${index}`,
+        taskId: 't1',
+        kind: 'progress',
+        payload: 'x'.repeat(80),
+      })
+      if (!result.accepted) {
+        expect(result.code).toBe('queue-full')
+        sawQueueFull = true
+        break
+      }
+    }
+    expect(sawQueueFull).toBe(true)
+  })
+
+  it('keeps maximum-size attention and terminal records for every task at the byte cap', () => {
+    const reserve = 600
+    const taskIds = ['t1', 't2', 't3']
+    const events = queue('max-records', {
+      maxEntries: 20,
+      maxBytes: taskIds.length * 2 * reserve,
+      reserveBytesPerEvent: reserve,
+    })
+    for (const taskId of taskIds) expect(events.admitTask(taskId)).toBe(true)
+    const payload = { text: 'x'.repeat(400) }
+    for (const taskId of taskIds) {
+      const attention = events.enqueue({
+        id: `attention-${taskId}`,
+        taskId,
+        kind: 'attention',
+        payload,
+        createdAt: 1000,
+      })
+      expect(attention.accepted).toBe(true)
+      if (attention.accepted) {
+        expect(Buffer.byteLength(JSON.stringify(attention.event))).toBeLessThanOrEqual(reserve)
+      }
+      const terminal = events.enqueue({
+        id: `terminal-${taskId}`,
+        taskId,
+        kind: 'terminal',
+        payload,
+        createdAt: 1000,
+      })
+      expect(terminal.accepted).toBe(true)
+      if (terminal.accepted) {
+        expect(Buffer.byteLength(JSON.stringify(terminal.event))).toBeLessThanOrEqual(reserve)
+      }
+    }
+    expect(events.pending()).toHaveLength(6)
+    expect(events.stats().reservedBytes).toBe(0)
+    expect(events.stats().bytes).toBeLessThanOrEqual(events.stats().hardMaxBytes)
   })
 })

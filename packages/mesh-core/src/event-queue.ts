@@ -34,6 +34,7 @@ export type NodeEventEnqueueResult =
         | 'task-ended'
         | 'task-not-active'
         | 'duplicate-event'
+        | 'event-too-large'
         | 'invalid-event'
       readonly message: string
     }
@@ -42,7 +43,10 @@ export interface NodeEventQueueOptions {
   readonly statePath: string
   readonly maxEntries: number
   readonly maxBytes: number
-  /** Bytes reserved for each future attention/terminal record. Default 4096. */
+  /**
+   * Bytes reserved for each future attention/terminal record and the maximum
+   * serialized size of any event record. Default 4096.
+   */
   readonly reserveBytesPerEvent?: number
   /** Maximum remembered acknowledged event ids. Default 2048. */
   readonly maxSettledIds?: number
@@ -243,6 +247,13 @@ export class NodeEventQueue {
           ...(input.payload === undefined ? {} : { payload: input.payload }),
           createdAt,
         }
+        if (eventBytes(updated) > this.reserveBytesPerEvent) {
+          return {
+            accepted: false,
+            code: 'event-too-large',
+            message: `node event exceeds the ${this.reserveBytesPerEvent}-byte record limit`,
+          }
+        }
         const nextState: QueueState = {
           ...this.state,
           events: this.state.events.map((event) =>
@@ -265,6 +276,13 @@ export class NodeEventQueue {
       ...(input.payload === undefined ? {} : { payload: input.payload }),
       createdAt,
       ...(input.coalesceKey === undefined ? {} : { coalesceKey: input.coalesceKey }),
+    }
+    if (eventBytes(event) > this.reserveBytesPerEvent) {
+      return {
+        accepted: false,
+        code: 'event-too-large',
+        message: `node event exceeds the ${this.reserveBytesPerEvent}-byte record limit`,
+      }
     }
     let activeTasks = [...this.state.activeTasks]
     let endedTasks = [...this.state.endedTasks]

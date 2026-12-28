@@ -217,6 +217,112 @@ function buildMembershipChange(kind, nodeId, endpoint, authorization) {
         ...(authorization === undefined ? {} : { authorization }),
     };
 }
+function configWithoutJointOf(config) {
+    return {
+        voters: [...config.voters],
+        workers: [...workersOf(config)],
+        endpoints: Object.fromEntries(Object.entries(config.endpoints).map(([id, endpoint]) => [
+            id,
+            { host: endpoint.host, port: endpoint.port },
+        ])),
+    };
+}
+function clusterConfigsEqual(left, right) {
+    if (left.voters.length !== right.voters.length)
+        return false;
+    if (left.voters.some((voter, index) => right.voters[index] !== voter))
+        return false;
+    const leftWorkers = workersOf(left);
+    const rightWorkers = workersOf(right);
+    if (leftWorkers.length !== rightWorkers.length)
+        return false;
+    if (leftWorkers.some((worker, index) => rightWorkers[index] !== worker))
+        return false;
+    const leftJoint = left.jointWith ?? [];
+    const rightJoint = right.jointWith ?? [];
+    if (leftJoint.length !== rightJoint.length)
+        return false;
+    if (leftJoint.some((voter, index) => rightJoint[index] !== voter))
+        return false;
+    const leftKeys = Object.keys(left.endpoints);
+    const rightKeys = Object.keys(right.endpoints);
+    if (leftKeys.length !== rightKeys.length)
+        return false;
+    return leftKeys.every((id) => {
+        const a = left.endpoints[id];
+        const b = right.endpoints[id];
+        return a !== undefined && b !== undefined && a.host === b.host && a.port === b.port;
+    });
+}
+function expectedMembershipConfig(base, change) {
+    if (base.jointWith !== undefined) {
+        throw new RaftError('invalid-state', 'Raft membership change requires a non-joint base configuration');
+    }
+    const expected = cloneClusterConfig(base);
+    switch (change.kind) {
+        case 'worker.add': {
+            if (!workersOf(expected).includes(change.nodeId)) {
+                expected.workers = [...workersOf(expected), change.nodeId];
+            }
+            if (change.endpoint !== undefined) {
+                expected.endpoints[change.nodeId] = {
+                    host: change.endpoint.host,
+                    port: change.endpoint.port,
+                };
+            }
+            return expected;
+        }
+        case 'worker.remove': {
+            if (!workersOf(expected).includes(change.nodeId)) {
+                throw new RaftError('invalid-state', 'Raft worker removal names an unknown worker');
+            }
+            expected.workers = workersOf(expected).filter((worker) => worker !== change.nodeId);
+            return expected;
+        }
+        case 'voter.add': {
+            if (change.endpoint === undefined) {
+                throw new RaftError('invalid-state', 'Raft voter addition requires an endpoint');
+            }
+            expected.endpoints[change.nodeId] = {
+                host: change.endpoint.host,
+                port: change.endpoint.port,
+            };
+            if (!expected.voters.includes(change.nodeId)) {
+                expected.voters = [...expected.voters, change.nodeId];
+                expected.jointWith = [...base.voters];
+            }
+            return expected;
+        }
+        case 'voter.remove': {
+            if (!base.voters.includes(change.nodeId)) {
+                throw new RaftError('invalid-state', 'Raft voter removal names an unknown voter');
+            }
+            expected.voters = base.voters.filter((voter) => voter !== change.nodeId);
+            expected.jointWith = [...base.voters];
+            return expected;
+        }
+    }
+}
+function assertConfigTransition(base, entry, allowLearnerBootstrap, requireMembershipContext) {
+    if (entry.config === undefined)
+        return;
+    if (allowLearnerBootstrap)
+        return;
+    if (entry.membership !== undefined) {
+        const expected = expectedMembershipConfig(base, entry.membership);
+        if (!clusterConfigsEqual(expected, entry.config)) {
+            throw new RaftError('invalid-state', 'Raft membership configuration does not match its authorization context');
+        }
+        return;
+    }
+    if (base.jointWith !== undefined &&
+        clusterConfigsEqual(configWithoutJointOf(base), entry.config)) {
+        return;
+    }
+    if (!requireMembershipContext)
+        return;
+    throw new RaftError('invalid-state', 'Raft configuration change lacks a matching membership authorization context');
+}
 function cloneEntry(entry) {
     if (entry.config !== undefined) {
         return {
@@ -364,6 +470,7 @@ export class RaftNode {
     initialLearner;
     retiring = new Set();
     clusterConfig;
+    appliedConfigValue;
     learnerValue;
     membershipBusy = false;
     learners = new Set();
@@ -475,6 +582,7 @@ export class RaftNode {
         this.id = id;
         this.initialConfig = { voters: [...voters], workers: [...workers], endpoints };
         this.clusterConfig = cloneClusterConfig(this.initialConfig);
+        this.appliedConfigValue = cloneClusterConfig(this.initialConfig);
         this.initialLearner = learner === true;
         this.learnerValue = learner === true;
         this.transport = transport;
@@ -967,12 +1075,19 @@ export class RaftNode {
         }
         const term = this.currentTerm;
         const index = this.lastLogIndex + 1;
-        this.log.push({
+        const entry = {
             index,
             term,
             config: cloneClusterConfig(config),
             ...(membership === undefined ? {} : { membership: cloneMembershipChange(membership) }),
-        });
+        };
+        try {
+            assertConfigTransition(this.clusterConfig, entry, false, this.membershipPolicy !== undefined);
+        }
+        catch (error) {
+            throw new RaftError('invalid-config', error instanceof Error ? error.message : 'Raft configuration transition is invalid', { cause: error });
+        }
+        this.log.push(entry);
         this.refreshConfigFromLog();
         let resolvePending;
         let rejectPending;
@@ -1111,6 +1226,7 @@ export class RaftNode {
                 config: validateRaftClusterConfig(incoming.config),
                 state: incoming.state,
             };
+            this.appliedConfigValue = cloneClusterConfig(this.snapshotValue.config);
             this.log = this.log.filter((entry) => entry.index > incoming.index);
             this.stateValue = incoming.state;
             this.lastAppliedValue = incoming.index;
@@ -1222,6 +1338,7 @@ export class RaftNode {
             this.log = [];
             this.snapshotValue = null;
             this.clusterConfig = cloneClusterConfig(this.initialConfig);
+            this.appliedConfigValue = cloneClusterConfig(this.initialConfig);
             this.learnerValue = this.initialLearner;
             this.durableLastIndex = 0;
             this.commitIndexValue = 0;
@@ -1292,6 +1409,7 @@ export class RaftNode {
             this.durableLastIndex = lastIndex;
             this.commitIndexValue = commitIndex;
             this.lastAppliedValue = snapshotIndex;
+            this.appliedConfigValue = cloneClusterConfig(snapshotValue?.config ?? this.initialConfig);
             return snapshotValue?.state;
         }
         const { currentTerm, votedFor, log, commitIndex } = loaded;
@@ -1320,6 +1438,7 @@ export class RaftNode {
         this.durableLastIndex = parsedLog.length;
         this.commitIndexValue = commitIndex;
         this.lastAppliedValue = 0;
+        this.appliedConfigValue = cloneClusterConfig(this.initialConfig);
         return undefined;
     }
     persist() {
@@ -1431,6 +1550,13 @@ export class RaftNode {
                 return;
             }
             if (entry.config !== undefined) {
+                try {
+                    assertConfigTransition(this.appliedConfigValue, entry, this.initialLearner && clusterConfigsEqual(this.appliedConfigValue, this.initialConfig), this.membershipPolicy !== undefined);
+                }
+                catch (error) {
+                    this.failFatal('invalid-state', error);
+                    return;
+                }
                 const membership = entry.membership;
                 if (membership !== undefined) {
                     if (this.membershipPolicy !== undefined) {
@@ -1460,6 +1586,7 @@ export class RaftNode {
                         }
                     }
                 }
+                this.appliedConfigValue = cloneClusterConfig(entry.config);
             }
             else if (entry.noop !== true) {
                 try {

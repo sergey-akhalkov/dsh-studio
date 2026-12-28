@@ -9,7 +9,10 @@ import {
   type MembershipAuthorizationPolicy,
   type MembershipChange,
   membershipRoleOf,
+  RAFT_STATE_FORMAT,
+  RAFT_STATE_VERSION,
   type RaftClock,
+  type RaftClusterConfig,
   RaftError,
   RaftNode,
   type RaftOptions,
@@ -929,5 +932,110 @@ describe('membership helper contract', () => {
       kind: 'worker.remove',
       nodeId: 'w1',
     })
+  })
+})
+
+describe('membership authorization binds the actual config delta', () => {
+  it('rejects a tampered replicated config entry during apply', async () => {
+    const baseConfig: RaftClusterConfig = {
+      voters: ['n1'],
+      workers: [],
+      endpoints: { n1: port(1) },
+    }
+    const proof: TestProof = {
+      proofId: 'proof-worker-w1',
+      action: 'worker.add',
+      nodeId: 'w1',
+      issuedAt: 0,
+      expiresAt: 5000,
+    }
+    const tampered: RaftClusterConfig = {
+      ...baseConfig,
+      workers: ['w2'],
+      endpoints: { n1: port(1), w2: port(2) },
+    }
+    const storage = new MemoryStorage({
+      format: RAFT_STATE_FORMAT,
+      version: RAFT_STATE_VERSION,
+      currentTerm: 1,
+      votedFor: null,
+      commitIndex: 1,
+      snapshot: null,
+      entries: [
+        {
+          index: 1,
+          term: 1,
+          config: tampered,
+          membership: {
+            kind: 'worker.add',
+            nodeId: 'w1',
+            endpoint: port(11),
+            authorization: proof,
+          },
+        },
+      ],
+    })
+    const network = new InProcessNetwork()
+    const node = new RaftNode<TestState>({
+      id: 'n1',
+      voters: ['n1'],
+      initialEndpoints: baseConfig.endpoints,
+      transport: network.transportFor('n1'),
+      storage,
+      initialState,
+      onApply: reduce,
+      membershipPolicy: testPolicy(),
+      clock: new ManualClock(),
+      random: () => 0,
+      handoffDelayMs: 0,
+      wallClock: () => 1000,
+    })
+    network.nodes.set('n1', node)
+    await expect(node.start()).rejects.toMatchObject({ code: 'invalid-state' })
+  })
+
+  it('rejects a tampered config delta at leader ingress before appending it', async () => {
+    const cluster = new TestCluster(['n1', 'n2', 'n3'], {
+      endpoints: ENDPOINTS,
+      membershipPolicy: testPolicy(),
+      wallClock: () => 1000,
+    })
+    await cluster.startAll()
+    await cluster.advanceTracked(600)
+    const leader = cluster.node('n1')
+    expect(leader.isActiveLeader()).toBe(true)
+    const before = leader.lastLogIndex
+    const proof: TestProof = {
+      proofId: 'proof-worker-w1',
+      action: 'worker.add',
+      nodeId: 'w1',
+      issuedAt: 0,
+      expiresAt: 2000,
+    }
+    const internal = leader as unknown as {
+      appendConfigEntry(
+        config: RaftClusterConfig,
+        timeoutMs: number,
+        membership?: MembershipChange,
+      ): Promise<unknown>
+    }
+    await expect(
+      internal.appendConfigEntry(
+        {
+          voters: ['n1', 'n2', 'n3'],
+          workers: ['w2'],
+          endpoints: ENDPOINTS,
+        },
+        5000,
+        {
+          kind: 'worker.add',
+          nodeId: 'w1',
+          endpoint: port(11),
+          authorization: proof,
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'invalid-config' })
+    expect(leader.lastLogIndex).toBe(before)
+    await cluster.stopAll()
   })
 })

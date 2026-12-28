@@ -7,12 +7,13 @@ export class SnapshotError extends Error {
         this.code = code;
     }
 }
-const FORBIDDEN_KEY = /^(?:transcript|transcripts|sessionTranscript|helperTranscripts?|attachments?|privateKey|privateKeys|credentials?|sessionLog)$/i;
+const FORBIDDEN_KEY = /^(?:transcript|transcripts|sessionTranscript|helperTranscripts?|sessionMessages|sessionLog|conversationHistory|chatHistory|messages|attachments?|privateKey|privateKeys|signingKey|signingKeys|credentials?|apiKey|apiKeys|accessToken|refreshToken|idToken|authToken|bearerToken|sessionToken|ownerToken|token|tokens|clientSecret|secret|secrets|password|passwords|passphrase|passphrases|authorization|cookie|cookies)$/i;
 const PRIVATE_KEY_PATTERN = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
+const BEARER_PATTERN = /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/i;
 function scan(value, path, seen) {
     if (typeof value === 'string') {
-        if (PRIVATE_KEY_PATTERN.test(value)) {
-            throw new SnapshotError('unsafe-snapshot', `snapshot contains private key material at ${path}`);
+        if (PRIVATE_KEY_PATTERN.test(value) || BEARER_PATTERN.test(value)) {
+            throw new SnapshotError('unsafe-snapshot', `snapshot contains credential material at ${path}`);
         }
         return;
     }

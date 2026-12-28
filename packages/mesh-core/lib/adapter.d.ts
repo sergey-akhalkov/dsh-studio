@@ -332,6 +332,8 @@ export declare class NodeAdapter {
     private authorizeCall;
     private cwdAllowed;
     private assertCwdAllowed;
+    private hasWorkspaceScope;
+    private assertColdCwdAllowed;
     private isArchived;
     private sessionIdFor;
     private sessionExists;

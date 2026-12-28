@@ -488,6 +488,18 @@ export class NodeAdapter {
             throw new MeshRpcError('forbidden', 'session is outside the allowed workspace scope');
         }
     }
+    hasWorkspaceScope(caller) {
+        return ((this.options.allowedWorkspaceRoots?.length ?? 0) > 0 || caller.workspaceIds !== undefined);
+    }
+    assertColdCwdAllowed(caller, cwd) {
+        if (cwd === undefined || !isAbsolute(cwd)) {
+            if (this.hasWorkspaceScope(caller)) {
+                throw new MeshRpcError('forbidden', 'cold session workspace scope cannot be verified');
+            }
+            return;
+        }
+        this.assertCwdAllowed(caller, cwd);
+    }
     isArchived(sessionId) {
         return this.options.workspaceRegistry?.archivedSessionIds.includes(sessionId) === true;
     }
@@ -534,9 +546,29 @@ export class NodeAdapter {
             if (liveTitle !== undefined)
                 return { title: liveTitle };
         }
-        if (this.options.sessionQuery?.readTitle !== undefined) {
+        const query = this.options.sessionQuery;
+        if (query !== undefined) {
+            if (live === undefined) {
+                let snapshot;
+                try {
+                    snapshot = await query.readSession(sessionId);
+                }
+                catch {
+                    snapshot = undefined;
+                }
+                if (snapshot === undefined) {
+                    if (this.hasWorkspaceScope(caller)) {
+                        throw new MeshRpcError('forbidden', 'cold session workspace scope cannot be verified');
+                    }
+                }
+                else {
+                    this.assertColdCwdAllowed(caller, snapshot.session.cwd);
+                }
+            }
+        }
+        if (query?.readTitle !== undefined) {
             try {
-                const title = sessionTitleOf((await this.options.sessionQuery.readTitle(sessionId))?.title);
+                const title = sessionTitleOf((await query.readTitle(sessionId))?.title);
                 if (title !== undefined)
                     return { title };
             }
@@ -610,6 +642,11 @@ export class NodeAdapter {
                 cwd = snapshot.session.cwd;
             }
             else {
+                continue;
+            }
+            if (live === undefined &&
+                (cwd === undefined || !isAbsolute(cwd)) &&
+                this.hasWorkspaceScope(caller)) {
                 continue;
             }
             if (!this.cwdAllowed(caller, cwd))
@@ -751,6 +788,26 @@ export class NodeAdapter {
         const liveSession = sessions.get(request.sessionId);
         if (liveSession !== undefined)
             this.assertCwdAllowed(caller, liveSession.header.cwd);
+        else if (this.options.sessionQuery !== undefined) {
+            let snapshot;
+            try {
+                snapshot = await this.options.sessionQuery.readSession(request.sessionId);
+            }
+            catch {
+                snapshot = undefined;
+            }
+            if (snapshot === undefined) {
+                if (this.hasWorkspaceScope(caller)) {
+                    throw new MeshRpcError('forbidden', 'cold session workspace scope cannot be verified');
+                }
+            }
+            else {
+                this.assertColdCwdAllowed(caller, snapshot.session.cwd);
+            }
+        }
+        else if (this.hasWorkspaceScope(caller)) {
+            throw new MeshRpcError('forbidden', 'cold session workspace scope cannot be verified');
+        }
         if (this.isArchived(request.sessionId)) {
             return promptResult('rejected', 'This session is archived; unarchive it on its machine before sending new prompts.');
         }
@@ -900,7 +957,7 @@ export class NodeAdapter {
                 }
                 throw new MeshRpcError(code ?? 'connector-error', messageOf(error));
             }
-            this.assertCwdAllowed(caller, snapshot.session.cwd);
+            this.assertColdCwdAllowed(caller, snapshot.session.cwd);
             events = snapshot.events;
         }
         else {

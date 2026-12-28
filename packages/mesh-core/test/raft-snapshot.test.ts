@@ -389,10 +389,16 @@ describe('Raft core', () => {
       { attachments: [{ name: 'file.txt' }] },
       { privateKey: 'not-a-key' },
       { credentials: { token: 'x' } },
+      { apiKey: 'test' },
+      { accessToken: 'test' },
+      { token: 'test' },
+      { password: 'test' },
+      { secret: 'test' },
+      { signingKey: 'raw' },
+      { sessionId: 's', messages: ['full transcript'] },
       {
         nested: {
-          secret:
-            ['-----BEGIN', 'PRIVATE KEY-----'].join(' ') + String.fromCharCode(10) + 'abc',
+          secret: ['-----BEGIN', 'PRIVATE KEY-----'].join(' ') + String.fromCharCode(10) + 'abc',
         },
       },
     ]

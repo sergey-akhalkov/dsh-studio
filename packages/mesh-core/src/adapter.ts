@@ -870,6 +870,22 @@ export class NodeAdapter {
     }
   }
 
+  private hasWorkspaceScope(caller: AdapterCaller): boolean {
+    return (
+      (this.options.allowedWorkspaceRoots?.length ?? 0) > 0 || caller.workspaceIds !== undefined
+    )
+  }
+
+  private assertColdCwdAllowed(caller: AdapterCaller, cwd: string | undefined): void {
+    if (cwd === undefined || !isAbsolute(cwd)) {
+      if (this.hasWorkspaceScope(caller)) {
+        throw new MeshRpcError('forbidden', 'cold session workspace scope cannot be verified')
+      }
+      return
+    }
+    this.assertCwdAllowed(caller, cwd)
+  }
+
   private isArchived(sessionId: string): boolean {
     return this.options.workspaceRegistry?.archivedSessionIds.includes(sessionId) === true
   }
@@ -917,9 +933,27 @@ export class NodeAdapter {
       const liveTitle = sessionTitleOf(this.options.sessionTitle?.get(live)?.title)
       if (liveTitle !== undefined) return { title: liveTitle }
     }
-    if (this.options.sessionQuery?.readTitle !== undefined) {
+    const query = this.options.sessionQuery
+    if (query !== undefined) {
+      if (live === undefined) {
+        let snapshot: AdapterColdSessionSnapshot | undefined
+        try {
+          snapshot = await query.readSession(sessionId)
+        } catch {
+          snapshot = undefined
+        }
+        if (snapshot === undefined) {
+          if (this.hasWorkspaceScope(caller)) {
+            throw new MeshRpcError('forbidden', 'cold session workspace scope cannot be verified')
+          }
+        } else {
+          this.assertColdCwdAllowed(caller, snapshot.session.cwd)
+        }
+      }
+    }
+    if (query?.readTitle !== undefined) {
       try {
-        const title = sessionTitleOf((await this.options.sessionQuery.readTitle(sessionId))?.title)
+        const title = sessionTitleOf((await query.readTitle(sessionId))?.title)
         if (title !== undefined) return { title }
       } catch {
         // An unreadable cold title falls back to the caller's short session label.
@@ -986,6 +1020,13 @@ export class NodeAdapter {
         }
         cwd = snapshot.session.cwd
       } else {
+        continue
+      }
+      if (
+        live === undefined &&
+        (cwd === undefined || !isAbsolute(cwd)) &&
+        this.hasWorkspaceScope(caller)
+      ) {
         continue
       }
       if (!this.cwdAllowed(caller, cwd)) continue
@@ -1146,6 +1187,23 @@ export class NodeAdapter {
     }
     const liveSession = sessions.get(request.sessionId)
     if (liveSession !== undefined) this.assertCwdAllowed(caller, liveSession.header.cwd)
+    else if (this.options.sessionQuery !== undefined) {
+      let snapshot: AdapterColdSessionSnapshot | undefined
+      try {
+        snapshot = await this.options.sessionQuery.readSession(request.sessionId)
+      } catch {
+        snapshot = undefined
+      }
+      if (snapshot === undefined) {
+        if (this.hasWorkspaceScope(caller)) {
+          throw new MeshRpcError('forbidden', 'cold session workspace scope cannot be verified')
+        }
+      } else {
+        this.assertColdCwdAllowed(caller, snapshot.session.cwd)
+      }
+    } else if (this.hasWorkspaceScope(caller)) {
+      throw new MeshRpcError('forbidden', 'cold session workspace scope cannot be verified')
+    }
     if (this.isArchived(request.sessionId)) {
       return promptResult(
         'rejected',
@@ -1308,7 +1366,7 @@ export class NodeAdapter {
         }
         throw new MeshRpcError(code ?? 'connector-error', messageOf(error))
       }
-      this.assertCwdAllowed(caller, snapshot.session.cwd)
+      this.assertColdCwdAllowed(caller, snapshot.session.cwd)
       events = snapshot.events
     } else {
       throw new MeshRpcError('session-not-found', 'The session is not available on this machine.')

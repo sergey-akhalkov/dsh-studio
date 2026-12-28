@@ -489,6 +489,86 @@ describe('shared node adapter', () => {
     expect(rows.map((row) => row.sessionId)).not.toContain('outside-1')
   })
 
+  it('refuses cold title and prompt outside allowed roots or caller workspace before controller access', async () => {
+    const { make, controller, dir, titles } = setup()
+    const allowedRoot = join(dir, 'allowed')
+    const otherRoot = join(dir, 'other')
+    mkdirSync(allowedRoot, { recursive: true })
+    mkdirSync(otherRoot, { recursive: true })
+    const workspaces = [
+      { id: 'inside', title: 'Inside', path: join(allowedRoot, 'project') },
+      { id: 'outside', title: 'Outside', path: join(otherRoot, 'project') },
+    ]
+    titles.set('cold-outside', 'Outside cold title')
+    titles.set('cold-no-cwd', 'Unknown cwd title')
+    titles.set('cold-inside', 'Inside cold title')
+    let titleReads = 0
+    const query = {
+      async readSession(sessionId: string) {
+        if (sessionId === 'cold-outside') {
+          return {
+            session: { id: sessionId, isSeeded: false, cwd: join(otherRoot, 'project') },
+            events: [],
+          }
+        }
+        if (sessionId === 'cold-no-cwd') {
+          return { session: { id: sessionId, isSeeded: false }, events: [] }
+        }
+        if (sessionId === 'cold-inside') {
+          return {
+            session: { id: sessionId, isSeeded: false, cwd: join(allowedRoot, 'project') },
+            events: [],
+          }
+        }
+        throw { code: 'SESSION_QUERY_SESSION_NOT_FOUND', message: 'not found' }
+      },
+      async readTitle(sessionId: string) {
+        titleReads += 1
+        const title = titles.get(sessionId)
+        return title === undefined ? undefined : { title }
+      },
+    }
+    const adapter = make({
+      sessionQuery: query,
+      allowedWorkspaceRoots: [allowedRoot],
+      workspaces,
+    })
+    await expect(adapter.sessionTitle(ownerCaller, 'cold-outside')).rejects.toMatchObject({
+      code: 'forbidden',
+    })
+    await expect(
+      adapter.prompt(ownerCaller, {
+        requestId: 'p-outside',
+        sessionId: 'cold-outside',
+        text: 'hi',
+      }),
+    ).rejects.toMatchObject({ code: 'forbidden' })
+    await expect(adapter.sessionTitle(ownerCaller, 'cold-no-cwd')).rejects.toMatchObject({
+      code: 'forbidden',
+    })
+    await expect(
+      adapter.prompt(ownerCaller, { requestId: 'p-no-cwd', sessionId: 'cold-no-cwd', text: 'hi' }),
+    ).rejects.toMatchObject({ code: 'forbidden' })
+    expect(titleReads).toBe(0)
+    expect(controller.promptAttempts).toBe(0)
+
+    titleReads = 0
+    const scopedCaller: AdapterCaller = { peerId: 'leader-1', workspaceIds: ['outside'] }
+    const scopedAdapter = make({ sessionQuery: query, workspaces })
+    await expect(scopedAdapter.sessionTitle(scopedCaller, 'cold-inside')).rejects.toMatchObject({
+      code: 'forbidden',
+    })
+    await expect(
+      scopedAdapter.prompt(scopedCaller, {
+        requestId: 'p-scope',
+        sessionId: 'cold-inside',
+        text: 'hi',
+      }),
+    ).rejects.toMatchObject({ code: 'forbidden' })
+    expect(titleReads).toBe(0)
+    expect(controller.promptAttempts).toBe(0)
+  })
+
   it('advertises only supported operations, configured workspaces, presets, capacity and limits', async () => {
     const { make, dir } = setup()
     const workspacePath = join(dir, 'alpha')

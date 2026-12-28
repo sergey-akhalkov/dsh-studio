@@ -33,7 +33,7 @@ Subagents are local child sessions in a local catalog. The native external `Suba
 
 ### Shared library and package boundaries
 
-Create `packages/mesh-core` as an internal **library** package (`@dsh-studio/mesh-core`), not a mounted plugin row or Cordis service. Both `packages/plugin-telegram` and `packages/plugin-remote-agents` depend on it as a package and import its components directly; each plugin owns its own Cordis service instances. There is no activation dependency on a separate bundle selection, no `mesh-core` row, and no standalone `mesh-core` entry in `bundleDependencies`.
+Create `packages/mesh-core` as an internal **library** package (`@dsh-studio/mesh-core`), not a mounted plugin row or Cordis service. Both `packages/plugin-telegram` and `packages/plugin-remote-agents` depend on it as a package and import its components directly; each plugin owns its own Cordis service instances. There is no activation dependency on a separate DSH bundle selection and no `mesh-core` row. npm's `bundleDependencies` includes `@dsh-studio/mesh-core` solely as tarball packing metadata so the setup tarball contains the already-vendored library; it does not make `mesh-core` a plugin bundle or Cordis service.
 
 Adding a library package touches the repository's plugin-shape assumptions. The change adds `packages/mesh-core` to the pnpm workspace and root TypeScript references, makes release versioning keep it at the same version as the plugins, and extends the setup generator/validator so that:
 

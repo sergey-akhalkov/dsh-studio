@@ -161,6 +161,13 @@ export class NodeEventQueue {
                     ...(input.payload === undefined ? {} : { payload: input.payload }),
                     createdAt,
                 };
+                if (eventBytes(updated) > this.reserveBytesPerEvent) {
+                    return {
+                        accepted: false,
+                        code: 'event-too-large',
+                        message: `node event exceeds the ${this.reserveBytesPerEvent}-byte record limit`,
+                    };
+                }
                 const nextState = {
                     ...this.state,
                     events: this.state.events.map((event) => event.id === coalesced.id ? updated : { ...event }),
@@ -182,6 +189,13 @@ export class NodeEventQueue {
             createdAt,
             ...(input.coalesceKey === undefined ? {} : { coalesceKey: input.coalesceKey }),
         };
+        if (eventBytes(event) > this.reserveBytesPerEvent) {
+            return {
+                accepted: false,
+                code: 'event-too-large',
+                message: `node event exceeds the ${this.reserveBytesPerEvent}-byte record limit`,
+            };
+        }
         let activeTasks = [...this.state.activeTasks];
         let endedTasks = [...this.state.endedTasks];
         if (input.kind === 'terminal') {

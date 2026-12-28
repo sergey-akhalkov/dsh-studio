@@ -198,6 +198,7 @@ export declare class RaftNode<TState> {
     private readonly initialLearner;
     private readonly retiring;
     private clusterConfig;
+    private appliedConfigValue;
     private learnerValue;
     private membershipBusy;
     private readonly learners;
