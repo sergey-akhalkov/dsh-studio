@@ -35,6 +35,21 @@ describe('parseCompositionFragment', () => {
     ])
   })
 
+  it('accepts a module subpath of the owning package', () => {
+    const fragment = parseCompositionFragment(
+      `rows:\n  - id: dsh-studio-example\n    name: '${PACKAGE}/lifecycle'\n    group: true\n    config: []\n`,
+      PACKAGE,
+    )
+    expect(fragment.rows).toEqual([
+      {
+        id: 'dsh-studio-example',
+        name: `${PACKAGE}/lifecycle`,
+        group: true,
+        config: [],
+      },
+    ])
+  })
+
   it('rejects a group row without an entry list', () => {
     expect(() =>
       parseCompositionFragment(

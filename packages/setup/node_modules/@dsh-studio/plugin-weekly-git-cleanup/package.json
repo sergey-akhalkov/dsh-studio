@@ -12,6 +12,10 @@
       "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
     },
+    "./lifecycle": {
+      "types": "./lib/lifecycle.d.ts",
+      "default": "./lib/lifecycle.js"
+    },
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./cordis.fragment.yml": "./cordis.fragment.yml",
     "./locale/*.json": "./locale/*.json",

@@ -310,9 +310,13 @@ export function computeGenerated(
 
   for (const { pkg, rows } of pluginRows) {
     for (const row of rows) {
-      if (row.name !== pkg.manifest.name && !isHarnessRowName(row.name)) {
+      if (
+        row.name !== pkg.manifest.name &&
+        !row.name.startsWith(`${pkg.manifest.name}/`) &&
+        !isHarnessRowName(row.name)
+      ) {
         throw new Error(
-          `${pkg.relativeDir}: adapter row "${row.id}" names "${row.name}", which is not an approved adapter target`,
+          `${pkg.relativeDir}: adapter row "${row.id}" names "${row.name}", which is not an approved adapter target, its package subpath, or a Harness preset declaration`,
         )
       }
     }

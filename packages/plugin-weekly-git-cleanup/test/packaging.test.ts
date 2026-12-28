@@ -21,7 +21,14 @@ describe('weekly-git-cleanup published package', () => {
     }
     expect(manifest.files).toContain('lib/*.js')
     expect(manifest.files).toContain('assets/weekly-cleanup.md')
-    for (const file of ['index.js', 'config.js', 'prompt.js', 'schedule.js', 'state.js']) {
+    for (const file of [
+      'index.js',
+      'config.js',
+      'lifecycle.js',
+      'prompt.js',
+      'schedule.js',
+      'state.js',
+    ]) {
       expect(existsSync(join(packageDir, 'lib', file))).toBe(true)
       expect(existsSync(join(vendored, 'lib', file))).toBe(true)
     }
@@ -42,6 +49,20 @@ describe('weekly-git-cleanup published package', () => {
     expect(plugin.Config?.type).toBe('object')
   })
 
+  it('exports the lifecycle companion without the worker Config schema', async () => {
+    const url = `${pathToFileURL(join(vendored, 'lib', 'lifecycle.js')).href}?t=${String(Date.now())}`
+    const lifecycle = (await import(url)) as {
+      name: string
+      inject: string[]
+      apply: unknown
+      Config?: unknown
+    }
+    expect(lifecycle.name).toBe('@dsh-studio/plugin-weekly-git-cleanup/lifecycle')
+    expect(lifecycle.inject).toEqual(['schedule'])
+    expect(typeof lifecycle.apply).toBe('function')
+    expect(lifecycle.Config).toBeUndefined()
+  })
+
   it('ships the lifecycle companion as a hidden group row', () => {
     for (const dir of [packageDir, vendored]) {
       const patch = parse(readFileSync(join(dir, 'cordis.patch.yml'), 'utf8')) as Array<{
@@ -54,7 +75,7 @@ describe('weekly-git-cleanup published package', () => {
         },
         {
           id: 'dsh-studio-weekly-git-cleanup-lifecycle',
-          name: '@dsh-studio/plugin-weekly-git-cleanup',
+          name: '@dsh-studio/plugin-weekly-git-cleanup/lifecycle',
           group: true,
           config: [],
         },

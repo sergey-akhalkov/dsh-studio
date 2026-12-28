@@ -108,7 +108,7 @@
       name: "@dsh-studio/plugin-weekly-git-cleanup"
       disabled: true
     - id: dsh-studio-weekly-git-cleanup-lifecycle
-      name: "@dsh-studio/plugin-weekly-git-cleanup"
+      name: "@dsh-studio/plugin-weekly-git-cleanup/lifecycle"
       group: true
       config: []
     - id: dsh-studio-working-principles
