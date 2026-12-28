@@ -8,7 +8,7 @@ Lets one quorum-selected lead session delegate work to durable helper sessions o
 
 ### Requirement: One bound lead session per term
 
-At most one lead session SHALL be bound to the active leader lease for a term and epoch. Only that session's orchestration tools may mutate the task board or dispatch work; other sessions on the leader PC and all sessions on other PCs MUST be refused. Only an authenticated human owner may create, bind or replace the lead session.
+At most one lead session SHALL be bound to the active leader lease per term and epoch. Only that session's orchestration tools may mutate the task board or dispatch work; other sessions on the leader PC and all sessions on other PCs MUST be refused. Lead-session creation, binding and replacement MUST require an owner-UI proof from an enrolled human device.
 
 #### Scenario: Two sessions on the leader PC
 
@@ -22,36 +22,55 @@ At most one lead session SHALL be bound to the active leader lease for a term an
 
 #### Scenario: Human creates a lead session remotely
 
-- **WHEN** the owner uses a paired PC to create and bind a lead session on the current leader
+- **WHEN** the owner uses a paired PC with a valid owner-UI proof to create and bind a lead session on the current leader
 - **THEN** that session becomes the only lead session for the current term
 
-#### Scenario: Model tries to bind itself
+#### Scenario: Model, helper or relay node tries to bind
 
-- **WHEN** a lead or helper model attempts to create, replace or bind the lead session
-- **THEN** the attempt is refused because only the human owner interface may perform the binding
+- **WHEN** the lead model, a helper, or a node without a valid owner-UI proof attempts to create, replace or bind the lead session
+- **THEN** the attempt is refused
 
 ### Requirement: Human access to the current leader
 
-Any paired PC's DSH interface SHALL expose the current leader PC, whether a lead session is bound, and access to that session. An authenticated owner MUST be able to open it, send messages and create or bind a lead session on the current leader; after a leader change, access MUST follow the new leader.
+Any paired PC's DSH interface SHALL expose the current leader PC, whether a lead session is bound, and access to that session. An owner MUST be able to open, send to and create or bind a lead session on the current leader; replacing an existing lead binding MUST require an explicit confirmation naming it, and access MUST follow a leader change.
 
 #### Scenario: Failover while the owner is on the former leader
 
 - **WHEN** PC-A loses leadership to PC-B
 - **THEN** PC-A shows PC-B as the current leader and lets the owner view PC-B's lead session or create and bind one there
 
-#### Scenario: Leader changes while a leader session is open
+#### Scenario: Replacing an existing lead session
 
-- **WHEN** leadership changes while the owner is viewing the former leader's session
-- **THEN** the old session is shown as no longer orchestrating and access moves to the new leader
+- **WHEN** a lead binding already exists and the owner chooses to replace it
+- **THEN** the interface names the current leader and session, requires confirmation, and a cancel or missing valid owner proof changes nothing
 
 #### Scenario: New leader continues from the board
 
 - **WHEN** a lead session is created or bound after failover
-- **THEN** it continues from the replicated task board without requiring the old lead conversation
+- **THEN** it receives a board summary and unresolved attention items from replicated state without requiring the old lead conversation
+
+### Requirement: Remote lead-session view
+
+Opening the current leader from another PC SHALL show a full plugin-owned lead-session view with live history, composer, pending questions or approvals, task-board summary and attention, a Remote agents section and return navigation. On the leader PC the same lead session uses the native Session panel activity; the remote view MUST present the same session identity and data.
+
+#### Scenario: Owner opens the leader from another PC
+
+- **WHEN** the owner opens PC-B's lead session from PC-A
+- **THEN** the view shows its history and composer, allows an authorized message, and offers return navigation
+
+#### Scenario: Remote view shows Remote agents
+
+- **WHEN** the leader session viewed from another PC has helpers
+- **THEN** the remote lead-session view includes the Remote agents section with the same helper data as the leader PC
+
+#### Scenario: Reconnect preserves the view
+
+- **WHEN** the connection to the leader drops and returns while the owner views or types in the lead session
+- **THEN** the view resumes from its event cursor and the typed draft is preserved
 
 ### Requirement: Replicated orchestration board and task lifecycle
 
-Orchestration state SHALL be replicated through the committed cluster log as deterministic commands. It MUST contain tasks, dependencies, assignments, attempts, resource reservations, result references and the lead-session binding, and MUST NOT contain helper transcripts. Task state MUST distinguish accepted, assigned, running, waiting-human, done, stopped and unknown outcomes.
+Orchestration state SHALL be replicated through the committed cluster log as deterministic commands. It MUST contain tasks, dependencies, assignments, attempts, resource reservations, result references and the lead-session binding, and MUST NOT contain helper transcripts. Task state MUST distinguish blocked, accepted, assigned, running, waiting-human, done, stopped and unknown outcomes.
 
 #### Scenario: Leader fails after assigning work
 
@@ -67,6 +86,35 @@ Orchestration state SHALL be replicated through the committed cluster log as det
 
 - **WHEN** the worker cannot confirm whether a task finished
 - **THEN** the task remains unknown and is never reported as done without reconciliation
+
+### Requirement: Task dependency graphs
+
+The lead SHALL be able to add and remove dependency edges between tasks. Self, unknown and cyclic edges MUST be rejected; a task with unfinished prerequisites MUST stay blocked and MUST NOT be assigned or started. A stopped or unknown prerequisite MUST keep dependents blocked until reconciled or the edge is removed.
+
+#### Scenario: Cycle is rejected
+
+- **WHEN** adding an edge would make a task depend on itself through a cycle
+- **THEN** the command is rejected and the dependency graph is unchanged
+
+#### Scenario: Dependent task waits for prerequisites
+
+- **WHEN** a task has an unfinished prerequisite
+- **THEN** the task stays blocked and cannot be assigned or started
+
+#### Scenario: Prerequisite finishes
+
+- **WHEN** all prerequisites of a blocked task reach done
+- **THEN** the task becomes ready and may be assigned without running automatically
+
+#### Scenario: Prerequisite stops or is unknown
+
+- **WHEN** a prerequisite is stopped or its outcome is unknown
+- **THEN** dependents remain blocked until the prerequisite is reconciled or the dependency edge is explicitly removed
+
+#### Scenario: Lead inspects graph state
+
+- **WHEN** the lead reads task status
+- **THEN** the result shows dependencies, blocked state and unsatisfied prerequisites
 
 ### Requirement: Durable helper sessions with follow-up
 
@@ -117,7 +165,7 @@ Tasks MUST run in existing workspaces on the worker, and repository tasks MUST u
 
 #### Scenario: Two tasks on one repository
 
-- **WHEN** two repository tasks run for the same worker
+- **WHEN** two repository tasks run on the same worker
 - **THEN** each uses its own checkout or worktree and neither edits the other's working tree
 
 #### Scenario: Requested workspace is unavailable
@@ -132,17 +180,22 @@ Tasks MUST run in existing workspaces on the worker, and repository tasks MUST u
 
 ### Requirement: Human approval and worker authority
 
-Dangerous helper actions SHALL require human approval unless the worker policy explicitly pre-authorizes them. The worker remains the authority; the lead model MUST NOT approve or reject on the owner's behalf, and a pending request MUST be visible to the human.
+Dangerous helper actions SHALL require a decision carrying a valid owner-UI proof unless the worker policy explicitly pre-authorizes them. The worker remains the authority; the lead model, helper and relay nodes MUST NOT approve or reject on the owner's behalf, and a pending request MUST be visible to the human.
 
 #### Scenario: Lead model attempts approval
 
 - **WHEN** the lead model calls an approval endpoint for a helper action
-- **THEN** the call is refused because only the human owner may decide
+- **THEN** the call is refused because it has no valid owner-UI proof
+
+#### Scenario: Relay node forwards an unproven decision
+
+- **WHEN** the leader node relays a decision without a valid owner-UI proof
+- **THEN** the worker refuses it and leaves the request pending
 
 #### Scenario: Human approves inside the helper session
 
-- **WHEN** the owner chooses Allow in the helper's pending approval
-- **THEN** the worker admits that action once and the helper continues
+- **WHEN** the owner chooses Allow in the helper's pending approval using an enrolled owner UI
+- **THEN** the worker verifies the proof, admits that action once and the helper continues
 
 #### Scenario: Request is denied or expires
 
@@ -187,23 +240,28 @@ Every remote task MUST have a maximum run time and cost budget enforced on the w
 - **WHEN** a new leader reconciles a task that hit a worker-side limit
 - **THEN** it observes the terminal outcome and does not restart the task automatically
 
-### Requirement: Remote agents section in the lead session
+### Requirement: Remote agents in lead-session views
 
-The bound lead session's Session panel SHALL include a `Remote agents` section listing its durable helpers with PC, task, status and elapsed time. It MUST be hidden when no helpers exist, MUST NOT appear for ordinary or helper sessions, and MUST expose pending human attention through the row and the panel's count or island.
+The bound lead session's Session panel and the remote lead-session view on another PC SHALL include Remote agents listing its helpers with PC, task, status and time. It MUST be hidden when no helpers exist or the cluster is not configured, MUST NOT appear for ordinary or helper sessions, and MUST expose pending attention through the row and count or island.
 
 #### Scenario: Bound lead session has helpers
 
-- **WHEN** the owner opens the Session panel of the bound lead session
+- **WHEN** the owner opens the Session panel of the bound lead session on the leader PC
 - **THEN** Remote agents lists each helper with its PC, task, status and time
+
+#### Scenario: Remote lead view has helpers
+
+- **WHEN** the owner opens the same lead session from another PC
+- **THEN** its Remote agents section shows the same helper rows and attention state
 
 #### Scenario: Ordinary or helper session
 
 - **WHEN** the owner opens the Session panel of an ordinary local session or a helper session
 - **THEN** no Remote agents section is shown
 
-#### Scenario: Helpers are empty
+#### Scenario: Helpers are empty or cluster unconfigured
 
-- **WHEN** the bound lead session has no helpers
+- **WHEN** the bound lead session has no helpers or the cluster is unconfigured
 - **THEN** the Remote agents section is hidden
 
 #### Scenario: A helper awaits the human
@@ -223,7 +281,7 @@ Activating a Remote agents row SHALL open the helper's durable remote session wi
 #### Scenario: Breadcrumb returns to the lead
 
 - **WHEN** the owner follows the breadcrumb from the helper session
-- **THEN** the lead session view returns with its current session and Remote agents state
+- **THEN** the lead-session view returns with its current data and Remote agents state
 
 #### Scenario: Same helper opened from Cluster
 
@@ -237,7 +295,7 @@ Activating a Remote agents row SHALL open the helper's durable remote session wi
 
 ### Requirement: New Session target-PC selection
 
-After Creator mode in the New Session row, the interface SHALL offer a PC selector listing the local PC and paired PCs with availability, leader role and free capacity. Selecting a PC MUST make workspace, branch and worktree controls operate on that PC and route creation of the first prompt to a new ordinary session there; offline PCs MUST be unavailable and the session MUST NOT gain lead authority.
+After Creator mode in the New Session row, a configured cluster's interface SHALL offer a PC selector listing the local and paired PCs with availability, leader role and free capacity. Selecting another PC MUST use target-aware workspace, branch and worktree controls and route creation and first prompt to a new ordinary session there; offline PCs MUST be unavailable and the session MUST NOT gain lead authority.
 
 #### Scenario: Create a session on another PC
 
@@ -259,9 +317,14 @@ After Creator mode in the New Session row, the interface SHALL offer a PC select
 - **WHEN** the selected PC rejects or cannot complete session creation
 - **THEN** the error names the cause and next action and the typed draft is preserved for retry
 
+#### Scenario: No paired PCs
+
+- **WHEN** the cluster is configured but has no other paired PC
+- **THEN** the selector offers only the local PC and states that no other PCs are paired
+
 ### Requirement: Cluster block in the left sidebar
 
-The left sidebar SHALL provide a `Cluster` block alongside Workspaces. It MUST show the leader PC with the current lead session pinned, other PCs with their active and recent sessions, and online, offline and leader status; it MUST allow collapsing PCs, opening any listed session, and opening New Session with a PC preselected.
+The left sidebar SHALL provide a Cluster block alongside Workspaces when the cluster is configured. It MUST show the leader PC with the current lead session pinned, other PCs with active and recent sessions and status, allow collapsing, opening sessions, and preselecting a PC in New Session; local Workspaces MUST stay usable.
 
 #### Scenario: Leader changes
 
@@ -271,7 +334,7 @@ The left sidebar SHALL provide a `Cluster` block alongside Workspaces. It MUST s
 #### Scenario: Open a session from Cluster
 
 - **WHEN** the owner activates a listed remote session
-- **THEN** the same remote session view opens as from Remote agents or direct session navigation
+- **THEN** the same remote-session view opens as from Remote agents or direct session navigation
 
 #### Scenario: Create from a PC row
 
@@ -283,9 +346,62 @@ The left sidebar SHALL provide a `Cluster` block alongside Workspaces. It MUST s
 - **WHEN** the Cluster block is present
 - **THEN** local Workspaces and their sessions remain available in the sidebar
 
+### Requirement: Cluster administration and pairing surface
+
+The Remote agents admin surface SHALL provide cluster enable or disable, this PC's node id and fingerprint, pending join requests with approve or deny and matching-code confirmation, trusted-node roles, and revoke with confirmation. It MUST show expired, failed and unreachable states and refuse operations to non-owner peers or model sessions.
+
+#### Scenario: Enable cluster setup
+
+- **WHEN** the owner enables cluster setup on an unconfigured PC
+- **THEN** the PC shows its identity fingerprint and starts only the configured local cluster service
+
+#### Scenario: Approve a joining PC
+
+- **WHEN** the owner confirms matching fingerprints on the trusted PC and the joining PC
+- **THEN** the joining PC appears in the trusted roster with the selected role
+
+#### Scenario: Reject or lose a join request
+
+- **WHEN** a request has a mismatched code, is denied, expires or fails mid-exchange
+- **THEN** the request closes with a named outcome and no node is added
+
+#### Scenario: Change role or revoke a node
+
+- **WHEN** the owner changes a node's voter or worker role or revokes it
+- **THEN** the roster changes only after confirmation and the target receives the resulting membership state
+
+#### Scenario: Non-owner tries administration
+
+- **WHEN** a model session, helper or non-owner peer calls the admin surface
+- **THEN** the request is refused without changing cluster configuration
+
+### Requirement: Cluster activation states
+
+The plugin SHALL distinguish disabled, unconfigured and configured states. Disabled: no network listener, discovery, main-shell selector, Cluster block or Remote agents section. Enabled/unconfigured: admin setup page is available, with no network or main-shell cluster UI. Configured: cluster starts and the three main-shell components appear with their empty, loading and offline states.
+
+#### Scenario: Setup default is disabled
+
+- **WHEN** the remote-agents bundle is installed with its default off state
+- **THEN** it opens no network listener, advertises nothing and adds none of the three main-shell components
+
+#### Scenario: Plugin enabled before cluster setup
+
+- **WHEN** the owner enables the bundle but has not enabled cluster setup
+- **THEN** the admin setup page is available and no network or main-shell cluster components appear
+
+#### Scenario: Cluster is configured
+
+- **WHEN** cluster setup is enabled and the PC has its identity
+- **THEN** the cluster service starts and the three UI components become available in their specified states
+
+#### Scenario: Cluster is disabled again
+
+- **WHEN** the owner disables cluster setup
+- **THEN** the cluster service stops and the three main-shell components are removed
+
 ### Requirement: Offline and no-quorum human states
 
-When a PC cannot reach the cluster or no leader is active, Cluster, target-PC and Remote agents surfaces SHALL state that no leader or PC is reachable. They MUST NOT create a local leader or local proxy session, and MUST return to current-leader behavior after connectivity returns without losing typed drafts.
+When a paired PC cannot reach the cluster or no leader is active, Cluster, target-PC and lead or helper session surfaces SHALL state the unavailable state. They MUST NOT create a local leader or proxy session, and MUST follow the current leader and preserve typed drafts after connectivity returns.
 
 #### Scenario: No quorum
 
@@ -300,4 +416,4 @@ When a PC cannot reach the cluster or no leader is active, Cluster, target-PC an
 #### Scenario: Connectivity returns
 
 - **WHEN** the former leader reconnects and a new leader is active
-- **THEN** its surfaces update to the new leader and preserve any draft input
+- **THEN** its surfaces update to the new leader and preserve any typed input

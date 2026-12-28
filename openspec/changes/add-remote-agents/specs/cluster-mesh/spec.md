@@ -8,7 +8,7 @@ Provides the shared secure LAN peer mesh, quorum leadership and DSH node adapter
 
 ### Requirement: Authenticated peer transport
 
-Every peer RPC SHALL use authenticated encrypted transport and bind the authenticated peer identity to the request envelope. Unpaired, revoked or identity-mismatched peers MUST be rejected before a handler runs, and no plaintext LAN mode is allowed.
+Every peer RPC SHALL use authenticated encrypted transport and bind the authenticated node identity to the request envelope. Unpaired, revoked or identity-mismatched peers MUST be rejected before a handler runs, and no plaintext LAN mode is allowed.
 
 #### Scenario: Unknown peer calls a method
 
@@ -27,22 +27,37 @@ Every peer RPC SHALL use authenticated encrypted transport and bind the authenti
 
 ### Requirement: Independent per-PC pairing and revocation
 
-Pairing SHALL establish a distinct identity for each participating PC independent of any Telegram bot token. Joining MUST require human confirmation on the joining PC and on an already-trusted PC; each node MUST be revocable, and a revoked node MUST lose RPC and membership access.
+Pairing SHALL establish a distinct per-PC identity independent of any Telegram bot token and use expiring one-time invitations confirmed by a person on both PCs with matching fingerprints. Revocation MUST remove RPC and membership access, and Telegram-derived credentials MUST NOT enroll or authenticate a remote-agents node.
 
 #### Scenario: Discovery does not enroll a PC
 
 - **WHEN** an unpaired PC announces itself on the LAN
-- **THEN** it is only offered as a candidate and gains no trust, membership or RPC access
+- **THEN** it is only offered as a candidate in the admin surface and gains no trust, membership or RPC access
 
 #### Scenario: Human confirms both sides
 
-- **WHEN** a person confirms a joining PC locally and on an already-trusted PC
+- **WHEN** a person confirms a joining PC locally and on an already-trusted PC using matching fingerprints
 - **THEN** the joining PC receives its own node identity and can authenticate to the cluster
 
-#### Scenario: A node is revoked
+#### Scenario: Invitation is expired, reused or mismatched
+
+- **WHEN** an invitation has expired, was already used, or the two fingerprints do not match
+- **THEN** enrollment is refused and no node credential or roster change is committed
+
+#### Scenario: Join fails after partial exchange
+
+- **WHEN** pairing fails before both sides confirm
+- **THEN** no partial trust or membership is written and a fresh invitation can be retried safely
+
+#### Scenario: A node is revoked and tries to rejoin
 
 - **WHEN** an authorized person revokes a node
-- **THEN** its subsequent RPC calls are rejected and it receives no new work or membership updates
+- **THEN** its subsequent RPC calls are rejected, it receives no new work or membership updates, and rejoining needs fresh human-confirmed pairing
+
+#### Scenario: Telegram credential is presented
+
+- **WHEN** a credential derived from a Telegram bot token is presented to remote agents
+- **THEN** it grants no trust and is not written to remote-agents state or logs
 
 #### Scenario: Pairing needs no Telegram token
 
@@ -51,16 +66,45 @@ Pairing SHALL establish a distinct identity for each participating PC independen
 
 ### Requirement: Discovery is only a hint
 
-LAN discovery SHALL only advertise a PC as a join candidate. Discovery packets MUST NOT add membership, grant trust or change the active leader; all membership changes MUST be committed through the replicated cluster state.
+LAN discovery SHALL only offer a PC as a join candidate in the admin surface. Discovery packets MUST NOT add membership, grant trust or change the active leader; all membership changes MUST be committed through the replicated cluster state.
 
 #### Scenario: Forged or stale announcement
 
 - **WHEN** a discovery packet names an unknown PC or claims a role
 - **THEN** the packet changes no membership and no leader state
 
+### Requirement: Human-origin command proof
+
+Approvals, answers that release tools, lead-session binding or replacement, and membership or role changes SHALL carry a single-use proof minted by an enrolled owner UI device and verified by the node applying them. Relay nodes and models MUST NOT mint, reuse or read that proof, and owner tokens, cookies and private keys MUST NOT be exposed to model sessions or helpers.
+
+#### Scenario: Leader model or helper attempts a human-only action
+
+- **WHEN** the lead model or a helper attempts to approve an action, bind a lead session or change membership
+- **THEN** the target node refuses the request because it has no valid owner-UI proof
+
+#### Scenario: Relay node forwards an unproven decision
+
+- **WHEN** a leader node relays an approval or binding command without a valid owner-UI proof
+- **THEN** the worker or leader refuses it and the action remains pending or unchanged
+
+#### Scenario: Proof is replayed or mismatched
+
+- **WHEN** a proof is reused, expired, or names a different action, target node or request
+- **THEN** the target node refuses it and applies no decision
+
+#### Scenario: Owner UI decision is verified
+
+- **WHEN** an enrolled owner UI device signs an allowed decision for the target node
+- **THEN** the target verifies it and applies it once
+
+#### Scenario: Model or helper seeks owner material
+
+- **WHEN** a model session or helper tries to read or use owner tokens, cookies, signing-key handles or admin RPC handles
+- **THEN** no tool, prompt, helper environment or result exposes them and any direct call is refused
+
 ### Requirement: Quorum leader election and lease fencing
 
-Only a majority of voters SHALL elect an active leader, and every active leader SHALL hold a monotonic lease carrying term and epoch. State mutations, task dispatch and remote session side effects MUST pass a lease fence before and after each external call, and a leader without a current majority lease MUST stop new work. Without quorum there MUST be no active leader.
+Only a majority of voters SHALL elect an active leader, and every active leader SHALL hold a monotonic lease carrying term and epoch. State mutations, task dispatch and remote session side effects MUST pass a lease fence before and after each external call; a leader without a current majority lease MUST stop new work. Without quorum there MUST be no active leader.
 
 #### Scenario: Leader loses quorum
 
@@ -101,24 +145,34 @@ Every cluster node SHALL have a replicated role: voter, worker, or both. Voter m
 - **WHEN** a worker-only node starts an election or claims leadership
 - **THEN** voters reject the claim and it cannot mutate cluster state
 
+#### Scenario: Worker reaches its task capacity
+
+- **WHEN** a worker-only node is saturated with its concurrency limit
+- **THEN** it accepts no further tasks while the voter set and quorum remain unchanged
+
 ### Requirement: Durable replicated state with snapshot compaction
 
-Replicated mesh state SHALL persist term, vote, log and snapshot data and MUST restore from a snapshot plus later log entries. The log MUST be compactable so long-running clusters keep bounded storage and restart cost; snapshots MUST NOT contain session transcripts.
+Replicated mesh state SHALL persist term, vote, log and snapshots and restore from snapshot plus later entries. Snapshots MUST contain the complete opaque reduced state of every participating reducer, including Telegram Hub topics, outbox, interactions and journals, and MUST NOT contain helper or session transcripts, private keys or credentials.
 
 #### Scenario: Restart from snapshot and tail
 
 - **WHEN** a node restarts after entries were compacted
 - **THEN** it restores the snapshot and reapplies only the remaining log entries before serving
 
-#### Scenario: Log compaction runs
+#### Scenario: Compaction preserves Telegram Hub state
 
-- **WHEN** committed entries are covered by a snapshot
-- **THEN** storage and restart replay no longer grow with those old entries while the state remains identical
+- **WHEN** a Telegram mesh state containing topics, outbox items, interactions, actions and drafts is compacted and restored
+- **THEN** the complete Hub state is preserved, not reconstructed from missing log entries
 
-#### Scenario: Snapshot excludes transcripts
+#### Scenario: Snapshot excludes secrets and transcripts
 
-- **WHEN** a snapshot is written for orchestration state
-- **THEN** it contains decisions, task and membership data but no helper session transcript text
+- **WHEN** a snapshot is written for any reducer
+- **THEN** it contains reduced state but no helper or session transcript text, private keys or credentials
+
+#### Scenario: Legacy Telegram state is upgraded with backup
+
+- **WHEN** a node with a legacy Telegram Raft state file first compacts under the shared core
+- **THEN** it writes and verifies a backup before atomically replacing the state and preserves the prior committed Hub state
 
 ### Requirement: Idempotent node session operations
 
@@ -139,18 +193,23 @@ The shared node adapter SHALL expose narrow versioned operations on the local DS
 - **WHEN** a stop retry arrives after the named run ended and a later run started
 - **THEN** the adapter does not stop the later run and reports the recorded outcome
 
-### Requirement: Durable node event queue and interaction authority
+### Requirement: Durable node event queue, backpressure and interaction authority
 
-The node adapter SHALL keep a durable event queue and remain the authority for questions and approvals. Events MUST be removed only after acknowledgement; the first valid answer from local UI or a relayed channel MUST win once; an unanswered approval MUST expire fail-closed.
+The node adapter SHALL keep a bounded durable event queue and remain the authority for questions and approvals. Events MUST be removed only after acknowledgement, backlog MUST apply backpressure without dropping terminal or attention events, and the first valid answer from local UI or a proven remote channel MUST win once; expiry MUST fail closed.
 
 #### Scenario: Event acknowledgement is lost
 
 - **WHEN** the leader does not acknowledge a helper event
 - **THEN** the event stays queued and is replayed after reconnecting without duplication by event id
 
+#### Scenario: Backlog reaches its bound
+
+- **WHEN** unacknowledged events reach the configured entry or byte limit
+- **THEN** the worker stops admitting new remote task work while existing runs may continue, retains terminal and attention events, and resumes admissions after acknowledgement frees space
+
 #### Scenario: Two answers arrive
 
-- **WHEN** a local person and a relayed channel answer the same question concurrently
+- **WHEN** a local person and a proven remote owner channel answer the same question concurrently
 - **THEN** the first valid answer is applied once and the other is ignored
 
 #### Scenario: Approval expires
