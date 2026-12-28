@@ -2,10 +2,11 @@
 
 - **Change**: `add-green-refactor-pass`
 - **Reviewers**: fresh read-only `subagent_codex` sessions
-  `integration-reviewer-green-pass` (initial) and `integration-checker-green-pass` (re-review);
-  author is `lead`
+  `integration-reviewer-green-pass` (initial), `integration-checker-green-pass` (repair
+  re-review) and `integration-checker-merged` (merged-base re-review); author is `lead`
 - **Base**: `914b4a005a6ad66f9e101bd7e48a409cfc407108`
-- **Reviewed commit**: `56d20ce5a` (code tree `80a45489e`; full gate recorded on `2cf329c32`)
+- **Reviewed commit**: `0131bce26` (change files at `80a45489e`, merged with target
+  `origin/main` `e47f48326` at `9454be4b5`; full gate recorded on `9454be4b5`)
 - **Verdict**: PASS
 
 ## Findings and closure
@@ -26,3 +27,15 @@ behavior changes.
 The author and reviewer verified the conformance matrix in `reviews/conformance.md`; the gate
 results are in `reviews/full-gate.md`. No code changes follow this PASS before PR delivery;
 review-record and delivery-evidence bookkeeping does not stale the PASS.
+
+Before PR delivery the branch merged the updated target `origin/main` `e47f48326` (PR #86,
+remote-agents and release `rc78`) at merge commit `9454be4b5` with no conflicts. The full gate
+was rerun on the merged tree: `pnpm check` passed 270 test files / 3599 tests (88.47s),
+`pnpm gen:check` matched 888 generated files, `pnpm validate:repo` scanned 2074 files with no
+problems, `pnpm validate:composition` passed, `openspec validate add-green-refactor-pass
+--strict` passed and `git diff --exit-code` was clean. The fresh read-only
+`integration-checker-merged` review at `0131bce26` returned PASS: every delta requirement and
+scenario, proposal goal and design decision is `met`; the change's files and vendored copies are
+unchanged from `80a45489e` and byte-identical; spec review remains current at `0294ca63c`; no
+conflicts or unintended changes remain; guidance is 10,225 of 10,240 UTF-8 bytes; visual/GIF
+evidence is not applicable. Only review/evidence records changed after that gate.
