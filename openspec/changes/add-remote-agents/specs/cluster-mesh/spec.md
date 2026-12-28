@@ -75,7 +75,7 @@ LAN discovery SHALL only offer a PC as a join candidate in the admin surface. Di
 
 ### Requirement: Console-free LAN join channel
 
-A configured trusted PC SHALL publish a LAN join target and accept signed join requests through a plugin-owned join listener. Discovery SHALL carry only public metadata and grant no trust. Both PCs SHALL confirm the same short code; trusted-owner approval SHALL provision the joiner over an encrypted authenticated channel with cluster id, PSK, peer endpoints, roster and replicated owner trust. Deny, expiry, mismatch and retry MUST be explicit, idempotent and create no trust on failure.
+A configured trusted PC SHALL publish a join target and run the inbound join listener; a fresh PC's opt-in SHALL open only scan discovery and outbound requests. Discovery carries public metadata only and grants no trust. Both PCs confirm the same code; owner approval SHALL persist a resumable admission and provision the joiner over an encrypted channel with cluster id, PSK, endpoints, roster and credential. Retries are idempotent; pending deny, expiry and mismatch commit nothing.
 
 #### Scenario: Trusted PC publishes a join target
 
@@ -99,13 +99,18 @@ A configured trusted PC SHALL publish a LAN join target and accept signed join r
 
 #### Scenario: Deny, expiry or mismatch commits nothing
 
-- **WHEN** a join request is denied, expires, or is confirmed with a mismatched code on either PC
+- **WHEN** a pending join request is denied, expires, or is confirmed with a mismatched code on either PC before approval
 - **THEN** the request closes with a named outcome and neither trust, membership nor joiner cluster configuration is committed
 
 #### Scenario: Retry after a lost response is idempotent
 
-- **WHEN** a confirmation, approval or provisioning response is lost and the same request is retried
-- **THEN** the outcome is the same, the roster keeps a single entry for the joiner and no second credential or membership is created
+- **WHEN** a confirmation, approval or provisioning response is lost and the same request is retried, including after the trusted PC restarts or the original invitation expiry passes
+- **THEN** the approved persisted admission is resumed, the outcome is the same, the roster keeps a single entry for the joiner and no second credential or membership is created
+
+#### Scenario: Approved admission survives expiry and restart
+
+- **WHEN** the trusted owner has approved a join request and the joining PC has not yet fetched or acknowledged the encrypted provisioning payload
+- **THEN** the admission remains recorded and fetchable after the original invitation expiry and trusted restart, and only owner revocation or joiner acknowledgement closes it
 
 #### Scenario: No secrets in discovery, status or logs
 

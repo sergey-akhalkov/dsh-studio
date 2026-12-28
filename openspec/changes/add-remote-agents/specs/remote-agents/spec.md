@@ -745,7 +745,12 @@ The admin surface SHALL provide the console-free cluster flow: create a cluster 
 #### Scenario: Joining PC waiting, success, expiry and retry states
 
 - **WHEN** the joining PC has confirmed the code and waits for trusted approval
-- **THEN** the UI shows a localized waiting state, transitions to success after provisioning without further input, shows explicit denial/expiry/error outcomes with retry, preserves accessible labels and restores focus after each async action
+- **THEN** the UI shows localized waiting and syncing states, transitions to success only after provisioning is applied and replicated membership plus owner trust are observed, shows explicit denial/expiry/error outcomes with retry, preserves accessible labels and restores focus after each async action
+
+#### Scenario: Joining PC recovers an interrupted fetch or sync
+
+- **WHEN** the joining PC loses the provisioning response or fails to catch up its replicated state before restarting
+- **THEN** it reuses the persisted join session and approved admission on retry or restart, does not duplicate enrollment, and does not report success until replicated membership and owner trust are current
 
 ### Requirement: Offline and no-quorum human states
 
