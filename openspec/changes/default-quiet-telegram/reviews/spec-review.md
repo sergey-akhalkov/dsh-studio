@@ -91,3 +91,16 @@ artifact rule (`With telegram_send_file, ... to Telegram before ending the turn`
 1335-byte registered section), and updates conformance to the merged gate (verify:changed 34 files /
 366 tests, build diff clean, gen:check 803, validate:repo 1799, composition/installer passed, strict
 valid). `openspec validate default-quiet-telegram --strict` passes; no blocking findings remain.
+
+## Amendment review — rollback safety after `topic.patch` (commit `75caaf68e`)
+
+- Reviewer: `spec-reviewer`, fresh read-only subagent session (not the author)
+- Reviewed commit: `75caaf68e`
+- Verdict: PASS
+- Date: 2026-12-28
+
+The Migration Plan now states that rolling back to pre-change code is unsafe after any
+`topic.patch` enters the Raft log because the old state machine has no handler and yields no state;
+safe rollback requires stop-the-world restore of pre-change state/log or a compatibility handler.
+The extra `verbose` field is harmless only before any `topic.patch` is committed. The reviewer
+confirmed no other "harmless rollback" claims remain and `openspec validate --strict` passes.
