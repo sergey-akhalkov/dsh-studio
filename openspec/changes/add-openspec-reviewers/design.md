@@ -98,8 +98,8 @@ lead never reviews its own work.
 A fallback is reported with the preferred reviewer, the actual reviewer and the reason when they
 differ. The saved preference is never overwritten by a fallback. A hard enforcement service was
 considered and rejected for this change: it would duplicate the native subagent lifecycle and is not
-needed to fix the missing executor instruction. The limitation stays explicit in the docs and
-settings copy.
+needed to fix the missing executor instruction. The limitation stays explicit in the settings copy
+and generated guidance.
 
 ### D4. Generated routing block is added when a skill body is loaded
 
@@ -150,9 +150,10 @@ existing runtime defaults. The plugin manifest lists publishable files explicitl
 emitted `lib/config.*` and `lib/reviewers.*` modules to `package.json` `files` before generation.
 Regenerate the setup patch and vendored package after the source changes, and never hand-edit
 generated output. Verify both the built plugin and the vendored setup copy contain every emitted
-Host module and that no package import points at a missing file. Document preferences, tool
-mapping, fallback, availability limits and the fact that `subagent` is not a guaranteed DeepSeek
-model.
+Host module and that no package import points at a missing file. Per the repository's code-first
+docs convention, expose preferences, tool mapping, fallback, availability limits and the fact that
+`subagent` is not a guaranteed DeepSeek model through the schema, settings copy, rulebook, generated
+guidance and tests rather than standalone prose docs.
 
 ## Risks / Trade-offs
 
@@ -165,11 +166,11 @@ model.
   tells the agent to use the next tool actually available in its session; the resolver never claims
   per-session availability.
 - **`subagent` does not mean a fixed DeepSeek model.** In this profile its current route is
-  DeepSeek, but route settings can change. Mitigation: the UI and docs label it Subagent, not a
-  model promise; pinning a DeepSeek route stays a separate decision.
+  DeepSeek, but route settings can change. Mitigation: the UI labels it the native Subagent tool
+  route, not a model promise; pinning a DeepSeek route stays a separate decision.
 - **Old loaded skills keep old routing.** A config edit cannot rewrite a skill body already in a
-  conversation. Mitigation: document next-load/new-session application and show current effective
-  routing on the settings page.
+  conversation. Mitigation: state next-load/new-session application in the settings copy and show
+  current effective routing on the settings page.
 - **Config schema additions can affect the existing runtime page.** Mitigation: keep all existing
   config fields optional with their current defaults, use the Host form only for reviewer keys, and
   test the old rulebook route response both with and without reviewer data.

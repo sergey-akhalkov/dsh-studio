@@ -29,8 +29,10 @@ select the reviewer for each review kind.
   available fallback on unavailability or technical failure. A reviewer finding never justifies
   changing the reviewer to seek PASS. Keep the generated block within 2,048 UTF-8 bytes measured on
   the block alone.
-- Add setup-wide defaults that select `codex` for all three review kinds and document the settings,
-  fallback, and limits. The read-only rulebook and runtime summary remain available.
+- Add setup-wide defaults that select `codex` for all three review kinds and expose the settings,
+  fallback, limits and tool-route semantics through the config schema, settings copy, rulebook,
+  generated guidance and tests (the repository's code-first docs convention). The read-only rulebook
+  and runtime summary remain available.
 
 Out of scope: hard technical enforcement of the reviewer's read-only boundary, pinning the fallback
 to one specific DeepSeek model, live rewriting of an already loaded skill, and a new review engine.
@@ -53,7 +55,6 @@ None.
 - Changes `@dsh-studio/plugin-openspec`: config schema and defaults, skill provider, delivery
   guidance asset, rulebook route, client settings page, package metadata and tests.
 - Adds the `@deepseek-ai/schemastery` dependency to the plugin for the exposed config schema.
-- Updates `packages/setup/defaults.yml`, the generated setup patch and vendored plugin copy, and the
-  OpenSpec plugin documentation.
+- Updates `packages/setup/defaults.yml`, the generated setup patch and vendored plugin copy.
 - Does not add a dependency on the Codex or Claude provider bundles, change Explore guidance,
   modify upstream OpenSpec skill bytes, or introduce a new Host service or review engine.

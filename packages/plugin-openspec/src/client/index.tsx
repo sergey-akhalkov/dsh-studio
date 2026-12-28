@@ -261,7 +261,7 @@ const EN: Record<string, string> = {
   'rulebook.error': 'The OpenSpec rules could not be loaded.',
   'reviewers.title': 'Reviewer preferences',
   'reviewers.note':
-    'Choose the reviewer tool for each review kind. Availability reflects tools registered in this profile, not the current session preset. Changes apply when the skill is loaded next.',
+    'Choose the reviewer tool for each review kind. Availability reflects tools registered in this profile, not the current session preset. Subagent selects the native Subagent tool route, not a fixed model. Changes apply when the skill is loaded next.',
   'reviewers.limits':
     'Reviewer routing is guidance to the agent, not technical enforcement: the Host does not intercept a wrong reviewer tool call or enforce a read-only reviewer boundary.',
   'reviewers.spec': 'Spec review',
