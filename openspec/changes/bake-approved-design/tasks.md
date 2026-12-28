@@ -53,8 +53,10 @@
   verifies the conformance matrix; record PASS or blockers in
   `openspec/changes/bake-approved-design/reviews/integration-review.md`.
 - [x] 2.5 GIF — this change has no visible runtime behavior; record that a GIF is not applicable.
-- [ ] 2.6 PR — fetch the target branch, merge or rebase it into the working branch, rerun required
+- [x] 2.6 PR — fetch the target branch, merge or rebase it into the working branch, rerun required
   checks if the base changed, push and open the PR with the change link, review records and gate
   results only after the owner authorizes publication; resolve every conflict, rerun the full gate
   and renew integration review when code or base changed, confirm the PR has no merge conflicts
-  before completion, and leave merging to the owner.
+  before completion, and leave merging to the owner. Opened
+  https://github.com/sergey-akhalkov/dsh-studio/pull/85 against `origin/main` `4cdfe0c64`;
+  mergeable with no conflicts; the owner authorized merge and release.
