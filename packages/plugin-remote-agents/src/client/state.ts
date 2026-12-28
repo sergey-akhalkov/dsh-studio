@@ -1,9 +1,11 @@
 import { fetchCatalog, fetchHostState } from './api.js'
 import {
   type CatalogSnapshot,
+  type HistoryEvent,
   type HostState,
   PREFERRED_OWNER_KEY,
   type RemoteTarget,
+  type SessionOpenResult,
   WORKSPACES_FLAG_KEY,
 } from './types.js'
 
@@ -71,6 +73,63 @@ export const drafts = new Map<string, string>()
 export function draftKey(nodeId: string, sessionId: string): string {
   return `${nodeId}\u0000${sessionId}`
 }
+const pendingPrompts = new Map<string, { readonly text: string; readonly requestId: string }>()
+const pendingStops = new Map<string, string>()
+
+export function promptCommandId(key: string, text: string): string {
+  const existing = pendingPrompts.get(key)
+  if (existing?.text === text) return existing.requestId
+  const requestId = globalThis.crypto.randomUUID()
+  pendingPrompts.set(key, { text, requestId })
+  return requestId
+}
+
+export function settlePromptCommand(key: string, requestId: string, outcome: string): void {
+  if (outcome !== 'accepted' && outcome !== 'refused') return
+  if (pendingPrompts.get(key)?.requestId === requestId) pendingPrompts.delete(key)
+}
+
+export function stopCommandId(key: string): string {
+  const existing = pendingStops.get(key)
+  if (existing !== undefined) return existing
+  const requestId = globalThis.crypto.randomUUID()
+  pendingStops.set(key, requestId)
+  return requestId
+}
+
+export function settleStopCommand(key: string, requestId: string, outcome: string): void {
+  if (outcome !== 'accepted' && outcome !== 'refused') return
+  if (pendingStops.get(key) === requestId) pendingStops.delete(key)
+}
+
+export interface LatestRequestGuard {
+  begin(): number
+  isCurrent(request: number): boolean
+  invalidate(): void
+}
+
+export function createLatestRequestGuard(): LatestRequestGuard {
+  let current = 0
+  return {
+    begin: () => ++current,
+    isCurrent: (request) => request === current,
+    invalidate: () => {
+      current += 1
+    },
+  }
+}
+
+export function mergeHistory(
+  previous: readonly HistoryEvent[],
+  next: SessionOpenResult,
+  append: boolean,
+): readonly HistoryEvent[] {
+  if (!append || next.reset) return next.history
+  const lastSeq = previous.at(-1)?.seq ?? -1
+  const fresh = next.history.filter((event) => event.seq > lastSeq)
+  return fresh.length === 0 ? previous : [...previous, ...fresh]
+}
+
 export interface SessionCacheEntry {
   readonly result: Awaited<ReturnType<typeof import('./api.js').fetchSession>>
   readonly history: readonly import('./types.js').HistoryEvent[]

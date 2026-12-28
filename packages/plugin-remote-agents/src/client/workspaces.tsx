@@ -32,7 +32,11 @@ function formatContact(lastContact: number | null): string {
   }
 }
 
-function sessionPill(row: CatalogSession): { readonly label: string; readonly tone: string } {
+function sessionPill(
+  row: CatalogSession,
+  reachable = true,
+): { readonly label: string; readonly tone: string } {
+  if (!reachable) return { label: 'Offline', tone: 'offline' }
   if (row.attention) return { label: 'Needs you', tone: 'attention' }
   if (row.running) return { label: 'Running', tone: 'running' }
   if (row.archived) return { label: 'Archived', tone: 'done' }
@@ -149,7 +153,7 @@ function RemotePcGroup(props: {
                     <div className="ra-empty">No sessions</div>
                   ) : (
                     rows.map((row) => {
-                      const pill = sessionPill(row)
+                      const pill = sessionPill(row, peer.reachable)
                       const selected =
                         props.activePanel === REMOTE_PANEL_ID &&
                         props.selected?.nodeId === row.nodeId &&

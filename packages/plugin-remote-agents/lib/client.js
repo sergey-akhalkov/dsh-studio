@@ -25,10 +25,15 @@ window.__ModuleLoader__.load({
     // packages/plugin-remote-agents/src/client/index.tsx
     var index_exports = {};
     __export(index_exports, {
+      WorkspacesRenderBoundary: () => WorkspacesRenderBoundary,
       apply: () => apply,
       name: () => name
     });
     module.exports = __toCommonJS(index_exports);
+    var import_react4 = require("react");
+
+    // packages/plugin-remote-agents/src/client/session.tsx
+    var import_react = require("react");
 
     // packages/plugin-remote-agents/src/client/types.ts
     var REMOTE_PANEL_ID = "remote-agents-session";
@@ -248,6 +253,49 @@ window.__ModuleLoader__.load({
     var remoteSelection = new Store(null);
     var localSelection = new Store(null);
     var drafts = /* @__PURE__ */ new Map();
+    function draftKey(nodeId, sessionId) {
+      return `${nodeId}\0${sessionId}`;
+    }
+    var pendingPrompts = /* @__PURE__ */ new Map();
+    var pendingStops = /* @__PURE__ */ new Map();
+    function promptCommandId(key, text) {
+      const existing = pendingPrompts.get(key);
+      if (existing?.text === text) return existing.requestId;
+      const requestId = globalThis.crypto.randomUUID();
+      pendingPrompts.set(key, { text, requestId });
+      return requestId;
+    }
+    function settlePromptCommand(key, requestId, outcome) {
+      if (outcome !== "accepted" && outcome !== "refused") return;
+      if (pendingPrompts.get(key)?.requestId === requestId) pendingPrompts.delete(key);
+    }
+    function stopCommandId(key) {
+      const existing = pendingStops.get(key);
+      if (existing !== void 0) return existing;
+      const requestId = globalThis.crypto.randomUUID();
+      pendingStops.set(key, requestId);
+      return requestId;
+    }
+    function settleStopCommand(key, requestId, outcome) {
+      if (outcome !== "accepted" && outcome !== "refused") return;
+      if (pendingStops.get(key) === requestId) pendingStops.delete(key);
+    }
+    function createLatestRequestGuard() {
+      let current = 0;
+      return {
+        begin: () => ++current,
+        isCurrent: (request) => request === current,
+        invalidate: () => {
+          current += 1;
+        }
+      };
+    }
+    function mergeHistory(previous, next, append) {
+      if (!append || next.reset) return next.history;
+      const lastSeq = previous.at(-1)?.seq ?? -1;
+      const fresh = next.history.filter((event) => event.seq > lastSeq);
+      return fresh.length === 0 ? previous : [...previous, ...fresh];
+    }
     var sessionCache = /* @__PURE__ */ new Map();
     function createHostRuntime() {
       const state = new Store({ loaded: false, configured: false });
@@ -312,119 +360,7 @@ window.__ModuleLoader__.load({
       };
     }
 
-    // packages/plugin-remote-agents/src/client/activities.ts
-    function itemStatus(row) {
-      if (row.attention) return "attention";
-      if (row.running) return "running";
-      if (row.status === "archived") return "canceled";
-      return "done";
-    }
-    function buildSource(kind, services, host) {
-      const sources = /* @__PURE__ */ new Map();
-      return (sessionId) => {
-        const existing = sources.get(sessionId);
-        if (existing !== void 0) return existing;
-        let snapshot = [];
-        let signature = "";
-        let timer;
-        const listeners = /* @__PURE__ */ new Set();
-        let inFlight = false;
-        const load = async () => {
-          if (inFlight) return;
-          inFlight = true;
-          try {
-            const result = await fetchRelations(sessionId);
-            const rows = result.kind === "lead" && kind === "lead" || result.kind === "helper" && kind === "helper" ? result.rows : [];
-            const next = rows.map((row) => {
-              let onClick = () => void 0;
-              onClick = () => {
-                const localNodeId = host.state.getSnapshot().localNodeId;
-                if (row.nodeId === localNodeId) {
-                  remoteSelection.set(null);
-                  services.layout?.selectPanel(null);
-                  services.uiWorkspace?.openSession(row.sessionId);
-                  return;
-                }
-                remoteSelection.set({
-                  nodeId: row.nodeId,
-                  sessionId: row.sessionId,
-                  title: row.title,
-                  ...row.role === void 0 ? {} : { role: row.role },
-                  ...row.leadSessionId === void 0 ? {} : { leadSessionId: row.leadSessionId },
-                  ...row.taskId === void 0 ? {} : { taskId: row.taskId }
-                });
-                services.layout?.selectPanel(REMOTE_PANEL_ID);
-              };
-              return {
-                id: `${row.nodeId}:${row.sessionId}`,
-                status: itemStatus(row),
-                text: `${row.title} \xB7 ${row.nodeId}`,
-                ...row.updatedAt === void 0 ? {} : { time: row.updatedAt },
-                action: { kind: "goto", onClick },
-                details: {
-                  description: [
-                    `PC: ${row.nodeId}`,
-                    ...row.taskId === void 0 ? [] : [`Task: ${row.taskId}`],
-                    ...row.attention ? ["Waiting for owner approval or answer"] : []
-                  ]
-                }
-              };
-            });
-            const nextSignature = JSON.stringify(
-              next.map((item) => [item.id, item.status, item.text, item.time])
-            );
-            if (nextSignature !== signature) {
-              signature = nextSignature;
-              snapshot = next;
-              for (const listener of [...listeners]) listener();
-            }
-          } catch {
-          } finally {
-            inFlight = false;
-          }
-        };
-        const source = {
-          getSnapshot: () => snapshot,
-          subscribe(listener) {
-            listeners.add(listener);
-            if (timer === void 0) {
-              void load();
-              timer = setInterval(() => void load(), 5e3);
-            }
-            return () => {
-              listeners.delete(listener);
-              if (listeners.size === 0 && timer !== void 0) {
-                clearInterval(timer);
-                timer = void 0;
-              }
-            };
-          }
-        };
-        sources.set(sessionId, source);
-        return source;
-      };
-    }
-    function createActivityDefinitions(services, host) {
-      const leadSource = buildSource("lead", services, host);
-      const helperSource = buildSource("helper", services, host);
-      return [
-        {
-          id: "remote-agents",
-          order: 210,
-          title: () => "Remote subordinary agents",
-          observe: (sessionId) => leadSource(sessionId)
-        },
-        {
-          id: "remote-agents-lead",
-          order: 211,
-          title: () => "Lead agent",
-          observe: (sessionId) => helperSource(sessionId)
-        }
-      ];
-    }
-
     // packages/plugin-remote-agents/src/client/session.tsx
-    var import_react = require("react");
     var import_jsx_runtime = require("react/jsx-runtime");
     var scrollPositions = /* @__PURE__ */ new Map();
     function parseQuestions(interaction) {
@@ -578,7 +514,7 @@ window.__ModuleLoader__.load({
     }
     function SessionView(props) {
       const { target, hostState, services } = props;
-      const key = `${target.nodeId}:${target.sessionId}`;
+      const key = draftKey(target.nodeId, target.sessionId);
       const cached = sessionCache.get(key);
       const [result, setResult] = (0, import_react.useState)(cached?.result ?? null);
       const [history, setHistory] = (0, import_react.useState)(cached?.history ?? []);
@@ -594,6 +530,7 @@ window.__ModuleLoader__.load({
       const historyRef = (0, import_react.useRef)(history);
       const draftRef = (0, import_react.useRef)(draft);
       const offlineRef = (0, import_react.useRef)(false);
+      const requestGuardRef = (0, import_react.useRef)(createLatestRequestGuard());
       const threadRef = (0, import_react.useRef)(null);
       resultRef.current = result;
       historyRef.current = history;
@@ -602,20 +539,12 @@ window.__ModuleLoader__.load({
         (next, append) => {
           setResult(next);
           setHistory((previous) => {
-            if (!append || next.reset) return next.history;
-            const lastSeq = previous.at(-1)?.seq ?? -1;
-            const fresh = next.history.filter((event) => event.seq > lastSeq);
-            return fresh.length === 0 ? previous : [...previous, ...fresh];
+            return mergeHistory(previous, next, append);
           });
           setOffline(false);
           offlineRef.current = false;
           setError(null);
-          const mergedHistory = (() => {
-            if (!append || next.reset) return next.history;
-            const lastSeq = historyRef.current.at(-1)?.seq ?? -1;
-            const fresh = next.history.filter((event) => event.seq > lastSeq);
-            return fresh.length === 0 ? historyRef.current : [...historyRef.current, ...fresh];
-          })();
+          const mergedHistory = mergeHistory(historyRef.current, next, append);
           resultRef.current = next;
           historyRef.current = mergedHistory;
           sessionCache.set(key, { result: next, history: mergedHistory });
@@ -625,6 +554,7 @@ window.__ModuleLoader__.load({
       const refresh = (0, import_react.useCallback)(
         async (force = false) => {
           if (offlineRef.current && !force) return;
+          const requestSeq = requestGuardRef.current.begin();
           try {
             const current = resultRef.current;
             const next = await fetchSession(
@@ -632,8 +562,10 @@ window.__ModuleLoader__.load({
               target.sessionId,
               current === null ? void 0 : current.cursor
             );
+            if (!requestGuardRef.current.isCurrent(requestSeq)) return;
             applyResult(next, current !== null);
           } catch (cause) {
+            if (!requestGuardRef.current.isCurrent(requestSeq)) return;
             const code = cause instanceof ApiError ? cause.code : "network";
             const message = cause instanceof Error ? cause.message : "read failed";
             setOffline(true);
@@ -651,7 +583,10 @@ window.__ModuleLoader__.load({
         const timer = setInterval(() => {
           if (!offlineRef.current) void refresh();
         }, 2600);
-        return () => clearInterval(timer);
+        return () => {
+          requestGuardRef.current.invalidate();
+          clearInterval(timer);
+        };
       }, [key, refresh]);
       (0, import_react.useEffect)(() => {
         let disposed = false;
@@ -714,21 +649,23 @@ window.__ModuleLoader__.load({
         if (readOnly || busy || text.trim() === "") return;
         setBusy(true);
         setNotice(null);
+        const requestId = promptCommandId(key, text);
         try {
-          const requestId = crypto.randomUUID();
           const outcome = await promptSession(target.nodeId, target.sessionId, text, requestId);
+          settlePromptCommand(key, requestId, outcome.outcome);
           if (outcome.outcome === "accepted") {
             drafts.delete(key);
             setDraft("");
             draftRef.current = "";
             await refresh();
           } else {
-            setNotice(
-              `Send ${outcome.outcome}${outcome.message === void 0 ? "" : `: ${outcome.message}`}`
-            );
+            const prefix = outcome.outcome === "refused" ? "Send refused" : outcome.outcome === "unknown" ? "Send outcome unknown; retry reuses this request id" : `Send ${outcome.outcome}`;
+            setNotice(`${prefix}${outcome.message === void 0 ? "" : `: ${outcome.message}`}`);
           }
         } catch (cause) {
-          setNotice(cause instanceof Error ? cause.message : "send failed");
+          setNotice(
+            `Send outcome unknown; retry reuses this request id: ${cause instanceof Error ? cause.message : "send failed"}`
+          );
         } finally {
           setBusy(false);
         }
@@ -737,14 +674,18 @@ window.__ModuleLoader__.load({
         if (busy || offline) return;
         setBusy(true);
         setNotice(null);
+        const requestId = stopCommandId(key);
         try {
-          const outcome = await stopSession(target.nodeId, target.sessionId, crypto.randomUUID());
+          const outcome = await stopSession(target.nodeId, target.sessionId, requestId);
+          settleStopCommand(key, requestId, outcome.outcome);
           setNotice(
-            outcome.outcome === "accepted" ? "Stop accepted." : `Stop ${outcome.outcome}${outcome.message === void 0 ? "" : `: ${outcome.message}`}`
+            outcome.outcome === "accepted" ? "Stop accepted." : outcome.outcome === "refused" ? `Stop refused${outcome.message === void 0 ? "" : `: ${outcome.message}`}` : `Stop outcome unknown; retry reuses this request id${outcome.message === void 0 ? "" : `: ${outcome.message}`}`
           );
           await refresh();
         } catch (cause) {
-          setNotice(cause instanceof Error ? cause.message : "stop failed");
+          setNotice(
+            `Stop outcome unknown; retry reuses this request id: ${cause instanceof Error ? cause.message : "stop failed"}`
+          );
         } finally {
           setBusy(false);
         }
@@ -1006,7 +947,7 @@ window.__ModuleLoader__.load({
                     )
                   )
                 ] }),
-                relations.kind === "none" ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-section", children: [
+                relations.kind === "none" || relations.rows.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-section", children: [
                   /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-head", children: [
                     /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: relations.kind === "lead" ? "Remote subordinary agents" : "Lead agent" }),
                     /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-panel-count", children: relations.rows.length })
@@ -1657,6 +1598,7 @@ window.__ModuleLoader__.load({
     .ra-pill.attention{background:rgba(245,166,35,.16);color:#f5b454}
     .ra-pill.running{background:rgba(53,199,119,.14);color:#7fe0a8}
     .ra-pill.done{background:rgba(255,255,255,.06);color:#8f96a6}
+    .ra-pill.offline{background:rgba(255,255,255,.04);color:#7f8797}
     .ra-row-actions{display:inline-flex;gap:1px;opacity:0}
     .ra-session-row:hover .ra-row-actions,.ra-session-row:focus-within .ra-row-actions{opacity:1}
     .ra-row-actions .ra-icon-btn{min-width:20px;height:20px;font-size:11px}
@@ -1719,6 +1661,239 @@ window.__ModuleLoader__.load({
     .ra-muted{color:var(--dsw-alias-label-tertiary,#8f96a6);font-size:11px}
     `;
 
+    // packages/plugin-remote-agents/src/client/activities.ts
+    function itemStatus(row) {
+      if (row.attention) return "attention";
+      if (row.running) return "running";
+      if (row.status === "archived") return "canceled";
+      return "done";
+    }
+    function buildSource(kind, services, host) {
+      const sources = /* @__PURE__ */ new Map();
+      return (sessionId) => {
+        const existing = sources.get(sessionId);
+        if (existing !== void 0) return existing;
+        let snapshot = [];
+        let signature = "";
+        let timer;
+        const listeners = /* @__PURE__ */ new Set();
+        let inFlight = false;
+        const load = async () => {
+          if (inFlight) return;
+          inFlight = true;
+          try {
+            const result = await fetchRelations(sessionId);
+            const rows = result.kind === "lead" && kind === "lead" || result.kind === "helper" && kind === "helper" ? result.rows : [];
+            const next = rows.map((row) => {
+              let onClick = () => void 0;
+              onClick = () => {
+                const localNodeId = host.state.getSnapshot().localNodeId;
+                if (row.nodeId === localNodeId) {
+                  remoteSelection.set(null);
+                  services.layout?.selectPanel(null);
+                  services.uiWorkspace?.openSession(row.sessionId);
+                  return;
+                }
+                remoteSelection.set({
+                  nodeId: row.nodeId,
+                  sessionId: row.sessionId,
+                  title: row.title,
+                  ...row.role === void 0 ? {} : { role: row.role },
+                  ...row.leadSessionId === void 0 ? {} : { leadSessionId: row.leadSessionId },
+                  ...row.taskId === void 0 ? {} : { taskId: row.taskId }
+                });
+                services.layout?.selectPanel(REMOTE_PANEL_ID);
+              };
+              return {
+                id: `${row.nodeId}:${row.sessionId}`,
+                status: itemStatus(row),
+                text: `${row.title} \xB7 ${row.nodeId}`,
+                ...row.updatedAt === void 0 ? {} : { time: row.updatedAt },
+                action: { kind: "goto", onClick },
+                details: {
+                  description: [
+                    `PC: ${row.nodeId}`,
+                    ...row.taskId === void 0 ? [] : [`Task: ${row.taskId}`],
+                    ...row.attention ? ["Waiting for owner approval or answer"] : []
+                  ]
+                }
+              };
+            });
+            const nextSignature = JSON.stringify(
+              next.map((item) => [item.id, item.status, item.text, item.time])
+            );
+            if (nextSignature !== signature) {
+              signature = nextSignature;
+              snapshot = next;
+              for (const listener of [...listeners]) listener();
+            }
+          } catch {
+          } finally {
+            inFlight = false;
+          }
+        };
+        const source = {
+          getSnapshot: () => snapshot,
+          subscribe(listener) {
+            listeners.add(listener);
+            if (timer === void 0) {
+              void load();
+              timer = setInterval(() => void load(), 5e3);
+            }
+            return () => {
+              listeners.delete(listener);
+              if (listeners.size === 0 && timer !== void 0) {
+                clearInterval(timer);
+                timer = void 0;
+              }
+            };
+          }
+        };
+        sources.set(sessionId, source);
+        return source;
+      };
+    }
+    function createActivityDefinitions(services, host) {
+      const leadSource = buildSource("lead", services, host);
+      const helperSource = buildSource("helper", services, host);
+      return [
+        {
+          id: "remote-agents",
+          order: 210,
+          title: () => "Remote subordinary agents",
+          observe: (sessionId) => leadSource(sessionId)
+        },
+        {
+          id: "remote-agents-lead",
+          order: 211,
+          title: () => "Lead agent",
+          observe: (sessionId) => helperSource(sessionId)
+        }
+      ];
+    }
+
+    // packages/plugin-remote-agents/src/client/override.ts
+    function createWorkspacesOverride(options) {
+      let release;
+      let failed = false;
+      let stopped = false;
+      const releaseRegistration = () => {
+        const dispose = release;
+        release = void 0;
+        dispose?.();
+      };
+      return {
+        sync() {
+          if (stopped) return;
+          if (!options.wanted()) {
+            failed = false;
+            releaseRegistration();
+            return;
+          }
+          if (failed || release !== void 0) return;
+          release = options.slots.inject(
+            "sidebar.workspaces",
+            () => options.slots.register({ name: "sidebar.workspaces", priority: -100 }, options.component)
+          );
+        },
+        fail() {
+          failed = true;
+          releaseRegistration();
+        },
+        dispose() {
+          stopped = true;
+          releaseRegistration();
+        }
+      };
+    }
+
+    // packages/plugin-remote-agents/src/client/surfaces.ts
+    var name = "@dsh-studio/plugin-remote-agents";
+    function service(scope, name2) {
+      try {
+        return scope.get(name2);
+      } catch {
+        return void 0;
+      }
+    }
+    function registerClientSurfaces(ctx, host, components) {
+      ctx.inject(["slots", "layout", "uiWorkspace", "workspaces"], (scope) => {
+        const slots = service(scope, "slots");
+        const layout = service(scope, "layout");
+        if (slots === void 0 || layout === void 0) return;
+        const services = {
+          layout,
+          uiWorkspace: service(scope, "uiWorkspace"),
+          workspaces: service(scope, "workspaces")
+        };
+        let failOverride = () => void 0;
+        const WorkspacesComponent = (props) => components.workspaces(props, services, () => failOverride());
+        const controller = createWorkspacesOverride({
+          slots,
+          component: WorkspacesComponent,
+          wanted: () => workspacesFlag.getSnapshot() && host.state.getSnapshot().configured
+        });
+        failOverride = () => controller.fail();
+        scope.effect(() => {
+          const sync = () => controller.sync();
+          const offFlag = workspacesFlag.subscribe(sync);
+          const offState = host.state.subscribe(sync);
+          sync();
+          return () => {
+            offFlag();
+            offState();
+            controller.dispose();
+          };
+        }, "remote agents workspaces override");
+      });
+      ctx.inject(["slots", "layout"], (scope) => {
+        const slots = service(scope, "slots");
+        const layout = service(scope, "layout");
+        if (slots === void 0 || layout === void 0) return;
+        const Panel = () => components.remotePanel({ layout });
+        scope.effect(
+          () => slots.inject(
+            "main",
+            () => slots.register(
+              { name: "main", key: REMOTE_PANEL_ID },
+              Panel
+            )
+          ),
+          "remote agents main panel"
+        );
+      });
+      ctx.inject(["sessionPanelActivities", "slots", "layout", "uiWorkspace"], (scope) => {
+        const activities = service(scope, "sessionPanelActivities");
+        if (activities === void 0) return;
+        const layout = service(scope, "layout");
+        const uiWorkspace = service(scope, "uiWorkspace");
+        const definitions = createActivityDefinitions({ layout, uiWorkspace }, host);
+        for (const definition of definitions) {
+          scope.effect(() => activities.register(definition), `remote agents activity ${definition.id}`);
+        }
+      });
+      ctx.inject(["slots"], (scope) => {
+        const slots = service(scope, "slots");
+        if (slots === void 0) return;
+        const SettingsComponent = () => components.settings();
+        scope.effect(
+          () => slots.inject(
+            "settings.section",
+            () => slots.register(
+              {
+                name: "settings.section",
+                id: "remote-agents",
+                order: 210,
+                label: () => "Remote agents"
+              },
+              SettingsComponent
+            )
+          ),
+          "remote agents settings section"
+        );
+      });
+    }
+
     // packages/plugin-remote-agents/src/client/workspaces.tsx
     var import_react3 = require("react");
     var import_jsx_runtime3 = require("react/jsx-runtime");
@@ -1735,7 +1910,8 @@ window.__ModuleLoader__.load({
         return new Date(lastContact).toISOString();
       }
     }
-    function sessionPill(row) {
+    function sessionPill(row, reachable = true) {
+      if (!reachable) return { label: "Offline", tone: "offline" };
       if (row.attention) return { label: "Needs you", tone: "attention" };
       if (row.running) return { label: "Running", tone: "running" };
       if (row.archived) return { label: "Archived", tone: "done" };
@@ -1814,7 +1990,7 @@ window.__ModuleLoader__.load({
               }
             ),
             workspaceCollapsed ? null : rows.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-empty", children: "No sessions" }) : rows.map((row) => {
-              const pill = sessionPill(row);
+              const pill = sessionPill(row, peer.reachable);
               const selected = props.activePanel === REMOTE_PANEL_ID && props.selected?.nodeId === row.nodeId && props.selected.sessionId === row.sessionId;
               return /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
                 "button",
@@ -2139,14 +2315,18 @@ window.__ModuleLoader__.load({
 
     // packages/plugin-remote-agents/src/client/index.tsx
     var import_jsx_runtime4 = require("react/jsx-runtime");
-    var name = "@dsh-studio/plugin-remote-agents";
-    function service(scope, name2) {
-      try {
-        return scope.get(name2);
-      } catch {
-        return void 0;
+    var WorkspacesRenderBoundary = class extends import_react4.Component {
+      state = { failed: false };
+      static getDerivedStateFromError() {
+        return { failed: true };
       }
-    }
+      componentDidCatch() {
+        this.props.onFailure();
+      }
+      render() {
+        return this.state.failed ? null : this.props.children ?? null;
+      }
+    };
     function installStyles(ctx) {
       if (typeof document === "undefined") return;
       ctx.effect(() => {
@@ -2169,16 +2349,8 @@ window.__ModuleLoader__.load({
         },
         "remote agents host polling"
       );
-      ctx.inject(["slots", "layout", "uiWorkspace", "workspaces"], (scope) => {
-        const slots = service(scope, "slots");
-        const layout = service(scope, "layout");
-        if (slots === void 0 || layout === void 0) return;
-        const services = {
-          layout,
-          uiWorkspace: service(scope, "uiWorkspace"),
-          workspaces: service(scope, "workspaces")
-        };
-        const WorkspacesComponent = (props) => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(
+      registerClientSurfaces(ctx, host, {
+        workspaces: (props, services, onFailure) => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(WorkspacesRenderBoundary, { onFailure, children: /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(
           WorkspacesPanel,
           {
             host,
@@ -2187,82 +2359,9 @@ window.__ModuleLoader__.load({
             wide: props.wide,
             expandSidebar: props.expandSidebar
           }
-        );
-        let release;
-        const sync = () => {
-          const wanted = workspacesFlag.getSnapshot() && host.state.getSnapshot().configured;
-          if (wanted && release === void 0) {
-            release = slots.inject(
-              "sidebar.workspaces",
-              () => slots.register(
-                { name: "sidebar.workspaces", priority: -100 },
-                WorkspacesComponent
-              )
-            );
-          } else if (!wanted && release !== void 0) {
-            const dispose = release;
-            release = void 0;
-            dispose();
-          }
-        };
-        scope.effect(() => {
-          const offFlag = workspacesFlag.subscribe(sync);
-          const offState = host.state.subscribe(sync);
-          sync();
-          return () => {
-            offFlag();
-            offState();
-            const dispose = release;
-            release = void 0;
-            dispose?.();
-          };
-        }, "remote agents workspaces override");
-      });
-      ctx.inject(["slots", "layout"], (scope) => {
-        const slots = service(scope, "slots");
-        const layout = service(scope, "layout");
-        if (slots === void 0 || layout === void 0) return;
-        const Panel = () => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(RemoteSessionPanel, { host, services: { layout } });
-        scope.effect(
-          () => slots.inject(
-            "main",
-            () => slots.register(
-              { name: "main", key: REMOTE_PANEL_ID },
-              Panel
-            )
-          ),
-          "remote agents main panel"
-        );
-      });
-      ctx.inject(["sessionPanelActivities", "slots", "layout", "uiWorkspace"], (scope) => {
-        const activities = service(scope, "sessionPanelActivities");
-        if (activities === void 0) return;
-        const layout = service(scope, "layout");
-        const uiWorkspace = service(scope, "uiWorkspace");
-        const definitions = createActivityDefinitions({ layout, uiWorkspace }, host);
-        for (const definition of definitions) {
-          scope.effect(() => activities.register(definition), `remote agents activity ${definition.id}`);
-        }
-      });
-      ctx.inject(["slots"], (scope) => {
-        const slots = service(scope, "slots");
-        if (slots === void 0) return;
-        const SettingsComponent = () => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(RemoteSettings, { host });
-        scope.effect(
-          () => slots.inject(
-            "settings.section",
-            () => slots.register(
-              {
-                name: "settings.section",
-                id: "remote-agents",
-                order: 210,
-                label: () => "Remote agents"
-              },
-              SettingsComponent
-            )
-          ),
-          "remote agents settings section"
-        );
+        ) }),
+        remotePanel: (services) => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(RemoteSessionPanel, { host, services }),
+        settings: () => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(RemoteSettings, { host })
       });
     }
     return module.exports;

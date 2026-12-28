@@ -17,7 +17,19 @@ import {
   stopSession,
   waitForOwnerRequest,
 } from './api.js'
-import { drafts, preferredOwnerCredential, remoteSelection, sessionCache } from './state.js'
+import {
+  createLatestRequestGuard,
+  draftKey,
+  drafts,
+  mergeHistory,
+  preferredOwnerCredential,
+  promptCommandId,
+  remoteSelection,
+  sessionCache,
+  settlePromptCommand,
+  settleStopCommand,
+  stopCommandId,
+} from './state.js'
 import type {
   BridgeInteraction,
   CatalogSession,
@@ -249,7 +261,7 @@ function SessionView(props: {
   readonly services: SessionPanelProps['services']
 }): ReactNode {
   const { target, hostState, services } = props
-  const key = `${target.nodeId}:${target.sessionId}`
+  const key = draftKey(target.nodeId, target.sessionId)
   const cached = sessionCache.get(key)
   const [result, setResult] = useState<SessionOpenResult | null>(cached?.result ?? null)
   const [history, setHistory] = useState<readonly HistoryEvent[]>(cached?.history ?? [])
@@ -273,6 +285,7 @@ function SessionView(props: {
   const historyRef = useRef(history)
   const draftRef = useRef(draft)
   const offlineRef = useRef(false)
+  const requestGuardRef = useRef(createLatestRequestGuard())
   const threadRef = useRef<HTMLDivElement | null>(null)
   resultRef.current = result
   historyRef.current = history
@@ -282,20 +295,12 @@ function SessionView(props: {
     (next: SessionOpenResult, append: boolean): void => {
       setResult(next)
       setHistory((previous) => {
-        if (!append || next.reset) return next.history
-        const lastSeq = previous.at(-1)?.seq ?? -1
-        const fresh = next.history.filter((event) => event.seq > lastSeq)
-        return fresh.length === 0 ? previous : [...previous, ...fresh]
+        return mergeHistory(previous, next, append)
       })
       setOffline(false)
       offlineRef.current = false
       setError(null)
-      const mergedHistory = (() => {
-        if (!append || next.reset) return next.history
-        const lastSeq = historyRef.current.at(-1)?.seq ?? -1
-        const fresh = next.history.filter((event) => event.seq > lastSeq)
-        return fresh.length === 0 ? historyRef.current : [...historyRef.current, ...fresh]
-      })()
+      const mergedHistory = mergeHistory(historyRef.current, next, append)
       resultRef.current = next
       historyRef.current = mergedHistory
       sessionCache.set(key, { result: next, history: mergedHistory })
@@ -306,6 +311,7 @@ function SessionView(props: {
   const refresh = useCallback(
     async (force = false): Promise<void> => {
       if (offlineRef.current && !force) return
+      const requestSeq = requestGuardRef.current.begin()
       try {
         const current = resultRef.current
         const next = await fetchSession(
@@ -313,8 +319,10 @@ function SessionView(props: {
           target.sessionId,
           current === null ? undefined : current.cursor,
         )
+        if (!requestGuardRef.current.isCurrent(requestSeq)) return
         applyResult(next, current !== null)
       } catch (cause) {
+        if (!requestGuardRef.current.isCurrent(requestSeq)) return
         const code = cause instanceof ApiError ? cause.code : 'network'
         const message = cause instanceof Error ? cause.message : 'read failed'
         setOffline(true)
@@ -333,7 +341,10 @@ function SessionView(props: {
     const timer = setInterval(() => {
       if (!offlineRef.current) void refresh()
     }, 2600)
-    return () => clearInterval(timer)
+    return () => {
+      requestGuardRef.current.invalidate()
+      clearInterval(timer)
+    }
   }, [key, refresh])
 
   useEffect(() => {
@@ -403,21 +414,28 @@ function SessionView(props: {
     if (readOnly || busy || text.trim() === '') return
     setBusy(true)
     setNotice(null)
+    const requestId = promptCommandId(key, text)
     try {
-      const requestId = crypto.randomUUID()
       const outcome = await promptSession(target.nodeId, target.sessionId, text, requestId)
+      settlePromptCommand(key, requestId, outcome.outcome)
       if (outcome.outcome === 'accepted') {
         drafts.delete(key)
         setDraft('')
         draftRef.current = ''
         await refresh()
       } else {
-        setNotice(
-          `Send ${outcome.outcome}${outcome.message === undefined ? '' : `: ${outcome.message}`}`,
-        )
+        const prefix =
+          outcome.outcome === 'refused'
+            ? 'Send refused'
+            : outcome.outcome === 'unknown'
+              ? 'Send outcome unknown; retry reuses this request id'
+              : `Send ${outcome.outcome}`
+        setNotice(`${prefix}${outcome.message === undefined ? '' : `: ${outcome.message}`}`)
       }
     } catch (cause) {
-      setNotice(cause instanceof Error ? cause.message : 'send failed')
+      setNotice(
+        `Send outcome unknown; retry reuses this request id: ${cause instanceof Error ? cause.message : 'send failed'}`,
+      )
     } finally {
       setBusy(false)
     }
@@ -427,16 +445,22 @@ function SessionView(props: {
     if (busy || offline) return
     setBusy(true)
     setNotice(null)
+    const requestId = stopCommandId(key)
     try {
-      const outcome = await stopSession(target.nodeId, target.sessionId, crypto.randomUUID())
+      const outcome = await stopSession(target.nodeId, target.sessionId, requestId)
+      settleStopCommand(key, requestId, outcome.outcome)
       setNotice(
         outcome.outcome === 'accepted'
           ? 'Stop accepted.'
-          : `Stop ${outcome.outcome}${outcome.message === undefined ? '' : `: ${outcome.message}`}`,
+          : outcome.outcome === 'refused'
+            ? `Stop refused${outcome.message === undefined ? '' : `: ${outcome.message}`}`
+            : `Stop outcome unknown; retry reuses this request id${outcome.message === undefined ? '' : `: ${outcome.message}`}`,
       )
       await refresh()
     } catch (cause) {
-      setNotice(cause instanceof Error ? cause.message : 'stop failed')
+      setNotice(
+        `Stop outcome unknown; retry reuses this request id: ${cause instanceof Error ? cause.message : 'stop failed'}`,
+      )
     } finally {
       setBusy(false)
     }
@@ -729,7 +753,7 @@ function SessionView(props: {
                 )}
               </div>
             )}
-            {relations.kind === 'none' ? null : (
+            {relations.kind === 'none' || relations.rows.length === 0 ? null : (
               <div className="ra-panel-section">
                 <div className="ra-panel-head">
                   <span>

@@ -37,6 +37,7 @@ export const CLIENT_CSS = `
 .ra-pill.attention{background:rgba(245,166,35,.16);color:#f5b454}
 .ra-pill.running{background:rgba(53,199,119,.14);color:#7fe0a8}
 .ra-pill.done{background:rgba(255,255,255,.06);color:#8f96a6}
+.ra-pill.offline{background:rgba(255,255,255,.04);color:#7f8797}
 .ra-row-actions{display:inline-flex;gap:1px;opacity:0}
 .ra-session-row:hover .ra-row-actions,.ra-session-row:focus-within .ra-row-actions{opacity:1}
 .ra-row-actions .ra-icon-btn{min-width:20px;height:20px;font-size:11px}
