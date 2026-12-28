@@ -23,6 +23,7 @@ import {
   SETUP_PATCH_FILE,
   validateDefaultsTargets,
   validateSetupManifest,
+  validateVendoredLibraries,
   writeGenerated,
 } from '../lib/generate.ts'
 import { HINDSIGHT_PACKAGE } from '../lib/hindsight.ts'
@@ -61,6 +62,25 @@ function plugin(
     exports: { './client': './lib/client.js' },
     ...(dependencies === undefined ? {} : { dependencies }),
     dsh: { bundle: { patch: './cordis.patch.yml' }, client: { platform: 'web' } },
+  }
+}
+
+function library(
+  name = '@dsh-studio/mesh-core',
+  version = '0.1.0',
+  dependencies?: Record<string, string>,
+): PackageManifest {
+  return {
+    name,
+    version,
+    engines: { dsh: VERSIONS.enginesDsh },
+    files: ['lib/*.js', 'lib/*.d.ts'],
+    bin: { 'dsh-mesh-restore': './lib/restore-cli.js' },
+    exports: {
+      '.': { types: './lib/index.d.ts', default: './lib/index.js' },
+      './restore': { types: './lib/restore.d.ts', default: './lib/restore.js' },
+    },
+    ...(dependencies === undefined ? {} : { dependencies }),
   }
 }
 
@@ -431,6 +451,152 @@ describe('setup manifest', () => {
       'missing dependency @dsh-studio/plugin-b',
       'missing bundleDependency @dsh-studio/plugin-b',
     ])
+  })
+})
+
+describe('shared libraries', () => {
+  it('lists a library as an exact dependency without bundling or runtime hoisting', () => {
+    const mesh = library('@dsh-studio/mesh-core', '0.2.0')
+    const owner = plugin('@dsh-studio/plugin-a', '0.1.0', {
+      '@dsh-studio/mesh-core': '0.2.0',
+      '@openai/codex': '0.164.0',
+    })
+    const manifest = buildSetupManifest([owner], '0.1.0', VERSIONS, [mesh])
+    expect(manifest.dependencies).toEqual({
+      '@dsh-studio/mesh-core': '0.2.0',
+      '@dsh-studio/plugin-a': '0.1.0',
+      '@openai/codex': '0.164.0',
+    })
+    expect(manifest.bundleDependencies).toEqual(['@dsh-studio/plugin-a'])
+    expect(validateSetupManifest(manifest, [owner], [mesh])).toEqual([])
+  })
+
+  it('reports missing, version-mismatched and bundled library declarations', () => {
+    const mesh = library('@dsh-studio/mesh-core', '0.2.0')
+    const owner = plugin('@dsh-studio/plugin-a', '0.1.0', {
+      '@dsh-studio/mesh-core': '0.2.0',
+    })
+    const manifest = buildSetupManifest([owner], '0.1.0', VERSIONS, [mesh])
+    const stripped = {
+      ...manifest,
+      dependencies: { '@dsh-studio/plugin-a': '0.1.0' },
+    }
+    expect(validateSetupManifest(stripped, [owner], [mesh])).toEqual([
+      'missing dependency @dsh-studio/mesh-core',
+    ])
+    const mismatched = {
+      ...manifest,
+      dependencies: { ...manifest.dependencies, '@dsh-studio/mesh-core': '0.3.0' },
+    }
+    expect(validateSetupManifest(mismatched, [owner], [mesh])).toEqual([
+      'dependency @dsh-studio/mesh-core is "0.3.0", expected exact "0.2.0"',
+    ])
+    const bundled = {
+      ...manifest,
+      bundleDependencies: [...(manifest.bundleDependencies ?? []), '@dsh-studio/mesh-core'],
+    }
+    expect(validateSetupManifest(bundled, [owner], [mesh])).toEqual([
+      'unexpected bundleDependency @dsh-studio/mesh-core',
+    ])
+  })
+
+  it('vendors only declared library files once, including the restore entry point', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-generate-library-'))
+    try {
+      writeFileSync(join(dir, 'package.json'), '{"name":"@dsh-studio/mesh-core"}\n')
+      mkdirSync(join(dir, 'lib'), { recursive: true })
+      writeFileSync(join(dir, 'lib', 'index.js'), 'export const index = true\n')
+      writeFileSync(join(dir, 'lib', 'index.d.ts'), 'export declare const index: true\n')
+      writeFileSync(join(dir, 'lib', 'restore-cli.js'), '#!/usr/bin/env node\n')
+      writeFileSync(join(dir, 'secret.txt'), 'undeclared\n')
+      const mesh: WorkspacePackage = {
+        dir,
+        relativeDir: 'packages/mesh-core',
+        manifest: library('@dsh-studio/mesh-core', '0.2.0'),
+      }
+      const owner = plugin('@dsh-studio/plugin-a', '0.1.0', {
+        '@dsh-studio/mesh-core': '0.2.0',
+      })
+      const files = computeGenerated(
+        [{ pkg: workspacePackage(owner.name), rows: [{ id: 'dsh-studio-a', name: owner.name }] }],
+        [],
+        '0.1.0',
+        VERSIONS,
+        [mesh],
+      )
+      const meshPaths = [...files.keys()]
+        .map((path) => path.replaceAll('\\', '/'))
+        .filter((path) => path.includes('@dsh-studio/mesh-core/'))
+      expect(meshPaths).toHaveLength(4)
+      expect(meshPaths.filter((path) => path.endsWith('/lib/restore-cli.js'))).toHaveLength(1)
+      expect(meshPaths.some((path) => path.endsWith('/secret.txt'))).toBe(false)
+      const manifest = JSON.parse(
+        files.get(SETUP_MANIFEST_FILE)?.toString() ?? '{}',
+      ) as PackageManifest
+      expect(manifest.dependencies?.['@dsh-studio/mesh-core']).toBe('0.2.0')
+      expect(manifest.bundleDependencies).not.toContain('@dsh-studio/mesh-core')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects missing, duplicate, stale, version-mismatched and undeclared vendored files', () => {
+    const source = mkdtempSync(join(tmpdir(), 'dsh-library-source-'))
+    const vendor = mkdtempSync(join(tmpdir(), 'dsh-library-vendor-'))
+    try {
+      mkdirSync(join(source, 'lib'), { recursive: true })
+      writeFileSync(join(source, 'lib', 'index.js'), 'index\n')
+      writeFileSync(join(source, 'lib', 'index.d.ts'), 'types\n')
+      const mesh: WorkspacePackage = {
+        dir: source,
+        relativeDir: 'packages/mesh-core',
+        manifest: library('@dsh-studio/mesh-core', '0.2.0'),
+      }
+      const canonical = join(vendor, '@dsh-studio', 'mesh-core')
+      mkdirSync(join(canonical, 'lib'), { recursive: true })
+      writeFileSync(
+        join(canonical, 'package.json'),
+        `${JSON.stringify({ name: '@dsh-studio/mesh-core', version: '0.2.0' })}\n`,
+      )
+      writeFileSync(join(canonical, 'lib', 'index.js'), 'index\n')
+      writeFileSync(join(canonical, 'lib', 'index.d.ts'), 'types\n')
+      expect(validateVendoredLibraries([mesh], vendor)).toEqual([])
+
+      writeFileSync(join(canonical, 'lib', 'index.d.ts'), 'stale\n')
+      expect(validateVendoredLibraries([mesh], vendor)).toEqual([
+        'vendored library @dsh-studio/mesh-core has stale file lib/index.d.ts',
+      ])
+      writeFileSync(join(canonical, 'lib', 'index.d.ts'), 'types\n')
+      writeFileSync(join(canonical, 'extra.js'), 'extra\n')
+      expect(validateVendoredLibraries([mesh], vendor)).toEqual([
+        'vendored library @dsh-studio/mesh-core has undeclared file extra.js',
+      ])
+      rmSync(join(canonical, 'extra.js'))
+      rmSync(join(canonical, 'lib', 'index.d.ts'))
+      expect(validateVendoredLibraries([mesh], vendor)).toEqual([
+        'vendored library @dsh-studio/mesh-core is missing declared file lib/index.d.ts',
+      ])
+      writeFileSync(join(canonical, 'lib', 'index.d.ts'), 'types\n')
+      writeFileSync(
+        join(canonical, 'package.json'),
+        `${JSON.stringify({ name: '@dsh-studio/mesh-core', version: '0.3.0' })}\n`,
+      )
+      expect(validateVendoredLibraries([mesh], vendor)).toEqual([
+        'vendored library @dsh-studio/mesh-core has version "0.3.0", expected "0.2.0"',
+      ])
+      const duplicate = join(vendor, 'nested', 'node_modules', '@dsh-studio', 'mesh-core')
+      mkdirSync(duplicate, { recursive: true })
+      writeFileSync(
+        join(duplicate, 'package.json'),
+        `${JSON.stringify({ name: '@dsh-studio/mesh-core', version: '0.2.0' })}\n`,
+      )
+      expect(validateVendoredLibraries([mesh], vendor)).toEqual([
+        'duplicate vendored library @dsh-studio/mesh-core',
+      ])
+    } finally {
+      rmSync(source, { recursive: true, force: true })
+      rmSync(vendor, { recursive: true, force: true })
+    }
   })
 })
 

@@ -408,6 +408,9 @@ importers:
       '@deepseek-ai/schemastery':
         specifier: ~3.18.5
         version: 3.18.5
+      '@dsh-studio/mesh-core':
+        specifier: 11.0.0-rc67
+        version: link:../mesh-core
       ogg-opus-decoder:
         specifier: 1.6.0
         version: 1.6.0

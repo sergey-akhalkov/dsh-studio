@@ -20,6 +20,7 @@ import {
   writeGenerated,
 } from './lib/generate.ts'
 import {
+  listLibraryPackages,
   listPluginPackages,
   type PackageManifest,
   readDshVersions,
@@ -57,6 +58,7 @@ function setupVersion(): string {
 function main(): number {
   const versions = readDshVersions()
   const pluginPackages = listPluginPackages()
+  const libraryPackages = listLibraryPackages()
   if (pluginPackages.length === 0)
     throw new Error('no plugin packages found under packages/plugin-*')
 
@@ -73,7 +75,7 @@ function main(): number {
   })
 
   const defaults = parseDefaults(readFileSync(join(setupDir, 'defaults.yml'), 'utf8'))
-  const expected = computeGenerated(pluginRows, defaults, setupVersion(), versions)
+  const expected = computeGenerated(pluginRows, defaults, setupVersion(), versions, libraryPackages)
   // The dependency inventory is the one source of the Host's embedded rows; a
   // malformed document fails generation instead of shipping a wrong page.
   const inventory = loadInventory(readFileSync(join(rootDir, INVENTORY_PATH), 'utf8'))
@@ -99,7 +101,7 @@ function main(): number {
       return 1
     }
     console.log(
-      `gen:check: ${expected.size} generated files match (${pluginPackages.length} plugin(s))`,
+      `gen:check: ${expected.size} generated files match (${pluginPackages.length} plugin(s), ${libraryPackages.length} library(ies))`,
     )
     return 0
   }
@@ -109,7 +111,7 @@ function main(): number {
     : writeGenerated(expected)
   const vendored = [...expected.keys()].filter((path) => path.startsWith(SETUP_VENDOR_DIR)).length
   console.log(
-    `gen: wrote ${count} files for ${pluginPackages.length} plugin(s), ${defaults.length} default(s), ${vendored} vendored file(s)`,
+    `gen: wrote ${count} files for ${pluginPackages.length} plugin(s), ${libraryPackages.length} library(ies), ${defaults.length} default(s), ${vendored} vendored file(s)`,
   )
   return 0
 }

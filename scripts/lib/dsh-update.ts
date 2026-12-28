@@ -176,7 +176,7 @@ export function applyDshUpdate(root: string, target: DshUpdateTarget): string[] 
   const packagesDir = join(root, 'packages')
   if (existsSync(packagesDir)) {
     for (const entry of readdirSync(packagesDir, { withFileTypes: true })) {
-      if (entry.isDirectory() && entry.name.startsWith('plugin-')) {
+      if (entry.isDirectory() && (entry.name.startsWith('plugin-') || entry.name === 'mesh-core')) {
         const relativePath = `packages/${entry.name}/package.json`
         if (existsSync(join(root, relativePath))) manifests.push(relativePath)
       }

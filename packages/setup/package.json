@@ -14,6 +14,7 @@
     "dsh": ">=0.4.0-rc.1"
   },
   "dependencies": {
+    "@dsh-studio/mesh-core": "11.0.0-rc67",
     "@dsh-studio/plugin-admin-indicator": "11.0.0-rc67",
     "@dsh-studio/plugin-answer-page": "11.0.0-rc67",
     "@dsh-studio/plugin-computer-use-recorder": "11.0.0-rc67",

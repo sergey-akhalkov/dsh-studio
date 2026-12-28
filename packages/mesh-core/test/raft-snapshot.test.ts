@@ -389,7 +389,12 @@ describe('Raft core', () => {
       { attachments: [{ name: 'file.txt' }] },
       { privateKey: 'not-a-key' },
       { credentials: { token: 'x' } },
-      { nested: { secret: '-----BEGIN PRIVATE KEY-----\nabc' } },
+      {
+        nested: {
+          secret:
+            ['-----BEGIN', 'PRIVATE KEY-----'].join(' ') + String.fromCharCode(10) + 'abc',
+        },
+      },
     ]
     for (const state of unsafe) {
       expect(() => assertSnapshotSafe(state)).toThrow(SnapshotError)

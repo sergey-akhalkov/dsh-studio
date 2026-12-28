@@ -144,3 +144,10 @@ export function listPluginPackages(): WorkspacePackage[] {
     (pkg) => pkg.dir !== setupDir && pkg.manifest.dsh?.bundle !== undefined,
   )
 }
+
+/** Library packages: non-plugin workspace packages shipped alongside the plugins. */
+export function listLibraryPackages(): WorkspacePackage[] {
+  return listPackages().filter(
+    (pkg) => pkg.dir !== setupDir && pkg.manifest.dsh?.bundle === undefined,
+  )
+}
