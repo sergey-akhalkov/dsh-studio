@@ -99,7 +99,7 @@
 - [x] 4.4 GIF evidence: visible behaviour is Telegram chat delivery; record in
   `reviews/gif-evidence.md` either a sanitized GIF captured on the final tree or the concrete reason
   no live capture is available (no real bot token/chat in this environment).
-- [ ] 4.5 PR delivery: fetch `origin/main`, merge or rebase it into the working branch, resolve
+- [x] 4.5 PR delivery: fetch `origin/main`, merge or rebase it into the working branch, resolve
   conflicts, rerun affected checks and integration review if code or the base changed, push the
   branch, confirm the PR is mergeable with no conflicts, and open it with the change link, review
   records, gate results, and GIF or its not-applicable note. Do not merge or enable auto-merge.
