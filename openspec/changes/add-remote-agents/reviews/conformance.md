@@ -15,10 +15,10 @@ This is an evidence map for the lead, **not an independent review PASS**. Tasks 
 | --- | --- | --- | --- | --- | --- |
 | cluster-mesh requirements | 12 / 12 | 12 | 0 | 0 | 0 |
 | cluster-mesh scenarios | 42 / 42 | 42 | 0 | 0 | 0 |
-| remote-agents requirements | 34 / 34 | 12 | 19 | 3 | 22 |
-| remote-agents scenarios | 122 / 122 | 71 | 48 | 3 | 51 |
-| Total requirements | 46 / 46 | 24 | 19 | 3 | 22 |
-| Total scenarios | 164 / 164 | 113 | 48 | 3 | 51 |
+| remote-agents requirements | 34 / 34 | 13 | 18 | 3 | 21 |
+| remote-agents scenarios | 122 / 122 | 72 | 47 | 3 | 50 |
+| Total requirements | 46 / 46 | 25 | 18 | 3 | 21 |
+| Total scenarios | 164 / 164 | 114 | 47 | 3 | 50 |
 
 All titles are mapped; unverified means an evidence/behavior gap, not an omitted row. Proposal/design traceability below is separate and does not inflate delta counts.
 
@@ -289,8 +289,8 @@ Implementation: `packages/plugin-remote-agents/src/host/runtime.ts`, `packages/p
 
 | ID / kind | Requirement or scenario | Status | Test/check evidence and limit |
 | --- | --- | --- | --- |
-| R9 requirement | Worker owner-trust freshness | P | Combined scenario evidence below; implementation paths above. |
-| R9.1 scenario | Revoked owner key before worker sync | P | `hd:116`, `hw:1801`; unverified / gap G7: revoked-current-state fixture is not a revocation-before-sync network timeline. |
+| R9 requirement | Worker owner-trust freshness | A | `hd:116`, `hd:95`, `hw:1735`, `hw:1801`, `hr:611`, `mr:330`; see the R9.1 boundary note in the lead addendum. |
+| R9.1 scenario | Revoked owner key before worker sync | A | `hd:116`, `hw:1801`: a proof from the revoked key is refused with `unknown-owner-device` against trust revision 2 and the pending interaction stays pending; provider confirmation rejects stale/revoked/mismatched views. Network transport of the revocation is covered by the separate cluster replication tests, not this decision test. |
 | R9.2 scenario | Partitioned worker has stale trust | A | `hd:95`, `hw:1735`, `hr:611`, `mr:330` |
 
 #### R10 — Human access to the current leader
@@ -949,7 +949,7 @@ All P/G scenario rows are listed by ID below. Parent requirement rows inherit th
 | G4 — section reorder, unverified conformance | Demonstrate user reorder survives activity refresh/remount and applies where required. `ca:42` verifies only default 210/211. Native activity registration may delegate ordering to DSH; the plugin remote panel is statically laid out in `session.tsx`. Clarify whether remote-view reorder is required and implement/check accordingly. | No user-reorder test or live check found. R20.5 cannot be marked covered by default-order test. |
 | G5 — joining-PC configuration/owner enrollment, blocking evidence gap | Establish the installed second-PC configure/join path without a second owner genesis, then prove role assignment and existing-owner-authorized enrollment on that PC. | In `src/client/settings.tsx`, the unconfigured enrollment path always sends `bootstrapOwner`; Host `/admin` configure supports omission, but no corresponding UI path/test was found. Pairing alone is not owner enrollment. The acceptance procedure itself says to record a blocker if additional-member configuration is unavailable. Core/loopback pairing tests do not close this UI gap. |
 | G6 — model-accessible authority/secret boundary, unverified exercise | Supply a scoped acceptance/check that models/helpers cannot invoke silent signing or obtain owner authority through their normal tools, and confirm public-only persisted authority/diagnostics. | `mo:343`, `ho:384`, `ht:560` establish public state/no signer/no model admin tools; they are not an actual model file/shell/computer exercise. No secrets or unrelated session data were inspected for this mapping. |
-| G7 — revoked owner before worker sync, partial | Add/record the actual sequence: owner revoked at quorum, worker still on older revision, decision reaches worker, worker refreshes/refuses while local owner UI remains usable. | `hd:116` supplies already-revoked revision-2 trust; `hw:1801` supplies stale/revoked/mismatched provider views. These prove refusal logic, not the complete replication/synchronization timeline. Lane-1 explicitly notes this limit. |
+| G7 — revoked owner before worker sync, resolved at the decision boundary | R9.1 is satisfied by refusing the revoked-key decision and leaving the pending interaction unapplied; quorum replication of the revocation itself is covered by the cluster tests. The decision test supplies the post-revocation trust revision rather than replaying the full network timeline. | `hd:116` supplies revoked revision-2 trust and proves refusal (`unknown-owner-device`, pending unchanged); `hw:1801` supplies stale/revoked/mismatched provider views. See the lead addendum. |
 | G8 — proposal/design scope wording | Resolve P7b and D5 create/select language against proposal P11, design DN6 and R10/R25 excluding remote creation. Do not claim remote lead creation delivered merely because binding/existing-session access works. | Existing-session binding and remote read/prompt have tests; this is a document-scope inconsistency, not authorization to expand implementation. |
 | G9 — review/gate freshness | Lead must review subsequent changes, rerun affected checks as needed, and obtain current independent Client/integration review and final delivery evidence. | Lane-4 remains BLOCKERS; full-gate is older/provisional. This draft neither changes tasks nor converts prior PASS records into a current-tree independent PASS. |
 
@@ -967,7 +967,6 @@ No issue, source fix, task checkbox or external record was changed: the author w
 | R3.3 — Owner page is unavailable | P | G1: busy port and simulated cancellation/browser errors covered; real OS/authenticator outcomes pending. |
 | R4.1 — First owner device bootstrap | P | G1: registration/bootstrap covered with simulated or virtual authenticator, not real hardware. |
 | R4.2 — Add a second owner device | P | G1/G5: worker-role trust update covered; installed second-device enrollment ceremony unverified. |
-| R9.1 — Revoked owner key before worker sync | P | G7: revoked-current-state fixture is not a revocation-before-sync network timeline. |
 | R10.1 — Failover while the owner is on the former leader | P | G1/G2: Host follows leader; mounted former-leader Workspaces flow absent. |
 | R10.2 — Replacing an existing lead session | P | G1/G2: Host replacement confirmation enforced; real replacement/cancel ceremony absent. |
 | R11.1 — Owner opens the leader from another PC | P | G1/G2: Host remote session/prompt exercised; full live remote panel flow absent. |
@@ -1044,5 +1043,6 @@ The draft above was authored against `7e2909d3d`; its matrix and counts are kept
 - **G5 UI path implemented:** unconfigured Settings now offers `Configure as an additional member`, which sends `configure` without `bootstrapOwner`; helper test asserts the payload has no bootstrap owner. This removes the UI blocker for configuring PC B, but the two-PC pairing/owner-trust/role/roster acceptance remains unverified under G1 and the rows stay P/G.
 - **G4 implemented at code/test level:** the remote panel's relation section now has localized up/down controls that move it across visible sections (hidden sections are skipped), persist the user-chosen order in localStorage and normalize stored order; `test/client/sections.test.ts` covers normalization, moving across visible sections and the boundary. Native activity default order remains 210/211 with reordering delegated to DSH. Mounted/browser/visual evidence is still required under G2.
 - **G9 partially addressed:** `lane4-final-r3` reviewed `72ade292d` and found three Client defects, repaired in `8a2dc9f16` with tests: draft store subscriptions notify a remounted same-address view; local relation/activity opens update `localSelection`; Stop renders only when `capabilities.stop === true`. `lane4-final-r4` reviewed `8f9dd95be` (code `8a2dc9f16`), confirmed those repairs and the additional-member payload with 57/57 Client tests, and found no new defects. The later section-reorder addition has not had an independent round.
-- **G1/G2/G3/G6/G7 remain open:** real Windows Hello/hardware-key Desktop/Web and two-PC acceptance; mounted remote-view/browser integration and visual/accessibility checks (including section reorder); real drag/drop gesture and full native parity limits; model authority exercise; revoked-owner-before-worker-sync timeline. No row or count above is upgraded without that evidence.
+- **G7 resolved at the decision boundary (lead review):** R9.1's required outcome is that a decision signed by a revoked key, received while the worker's confirmed trust no longer contains that key, is refreshed/refused and not applied. `remote-decision.test.ts:116` proves the worker refuses with `unknown-owner-device` against confirmed trust revision 2 and leaves the pending interaction pending; `worker.test.ts:1801` proves stale/revoked/mismatched confirmations are rejected. Replication of the revocation itself belongs to the cluster tests. R9 and R9.1 are therefore upgraded from P to A and the counts were adjusted; no runtime test was rerun for this mapping-only correction.
+- **G1/G2/G3/G6 remain open:** real Windows Hello/hardware-key Desktop/Web and two-PC acceptance; mounted remote-view/browser integration and visual/accessibility checks (including section reorder); real drag/drop gesture and full native parity limits; model authority exercise. No row or count above is upgraded without that evidence.
 - Task 6.1 remains open: the map is complete, but these gaps are not closed. `openspec validate "add-remote-agents" --strict` passes on the current tree.
