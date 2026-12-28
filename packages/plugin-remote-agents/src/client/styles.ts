@@ -74,7 +74,7 @@ export const CLIENT_CSS = `
 .ra-primary{background:var(--dsw-alias-button-primary-fill,#3d6df2);border-color:var(--dsw-alias-button-primary-fill,#3d6df2);color:var(--dsw-alias-label-on-color,#fff)}
 .ra-primary:hover{background:var(--dsw-alias-button-primary-hover,#4d7cff);border-color:var(--dsw-alias-button-primary-hover,#4d7cff)}
 .ra-danger{color:var(--dsw-alias-state-error-primary,#f0a8a8);border-color:rgba(240,100,100,.3)}
-.ra-panel-side{width:280px;flex:none;border-left:1px solid var(--dsw-alias-border-l2,#2b2e36);overflow:auto;padding:10px 0}
+.ra-panel-side{width:280px;flex:none;border-left:1px solid var(--dsw-alias-border-l2,#2b2e36);overflow:auto;padding:10px 0;display:flex;flex-direction:column}
 .ra-panel-section{margin:0 0 10px}
 .ra-panel-head{display:flex;align-items:center;gap:6px;width:100%;border:0;background:transparent;color:inherit;font:inherit;text-align:left;padding:5px 12px;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:var(--dsw-alias-label-secondary,#a9afbd)}
 .ra-panel-count{margin-left:auto;color:var(--dsw-alias-label-tertiary,#8f96a6);font-weight:400}

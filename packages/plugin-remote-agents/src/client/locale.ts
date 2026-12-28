@@ -206,6 +206,8 @@ export const RU: Readonly<Record<string, string>> = {
   'Change role': 'Изменить роль',
   'Configure cluster with this owner device': 'Настроить кластер с этим устройством владельца',
   'Configure as an additional member': 'Настроить как дополнительного участника',
+  'Move section up': 'Переместить секцию вверх',
+  'Move section down': 'Переместить секцию вниз',
   'This PC joined the cluster as an additional member. Owner trust comes from the replicated cluster.':
     'Этот ПК присоединился к кластеру как дополнительный участник. Доверие владельцев получено из реплицированного кластера.',
   'Enroll owner device': 'Зарегистрировать устройство владельца',

@@ -210,6 +210,8 @@ window.__ModuleLoader__.load({
       "Change role": "\u0418\u0437\u043C\u0435\u043D\u0438\u0442\u044C \u0440\u043E\u043B\u044C",
       "Configure cluster with this owner device": "\u041D\u0430\u0441\u0442\u0440\u043E\u0438\u0442\u044C \u043A\u043B\u0430\u0441\u0442\u0435\u0440 \u0441 \u044D\u0442\u0438\u043C \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u043E\u043C \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430",
       "Configure as an additional member": "\u041D\u0430\u0441\u0442\u0440\u043E\u0438\u0442\u044C \u043A\u0430\u043A \u0434\u043E\u043F\u043E\u043B\u043D\u0438\u0442\u0435\u043B\u044C\u043D\u043E\u0433\u043E \u0443\u0447\u0430\u0441\u0442\u043D\u0438\u043A\u0430",
+      "Move section up": "\u041F\u0435\u0440\u0435\u043C\u0435\u0441\u0442\u0438\u0442\u044C \u0441\u0435\u043A\u0446\u0438\u044E \u0432\u0432\u0435\u0440\u0445",
+      "Move section down": "\u041F\u0435\u0440\u0435\u043C\u0435\u0441\u0442\u0438\u0442\u044C \u0441\u0435\u043A\u0446\u0438\u044E \u0432\u043D\u0438\u0437",
       "This PC joined the cluster as an additional member. Owner trust comes from the replicated cluster.": "\u042D\u0442\u043E\u0442 \u041F\u041A \u043F\u0440\u0438\u0441\u043E\u0435\u0434\u0438\u043D\u0438\u043B\u0441\u044F \u043A \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0443 \u043A\u0430\u043A \u0434\u043E\u043F\u043E\u043B\u043D\u0438\u0442\u0435\u043B\u044C\u043D\u044B\u0439 \u0443\u0447\u0430\u0441\u0442\u043D\u0438\u043A. \u0414\u043E\u0432\u0435\u0440\u0438\u0435 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0435\u0432 \u043F\u043E\u043B\u0443\u0447\u0435\u043D\u043E \u0438\u0437 \u0440\u0435\u043F\u043B\u0438\u0446\u0438\u0440\u043E\u0432\u0430\u043D\u043D\u043E\u0433\u043E \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0430.",
       "Enroll owner device": "\u0417\u0430\u0440\u0435\u0433\u0438\u0441\u0442\u0440\u0438\u0440\u043E\u0432\u0430\u0442\u044C \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u043E \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430",
       "Owner trust is configured but no trusted owner device is available on this PC.": "\u0414\u043E\u0432\u0435\u0440\u0438\u0435 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0435\u0432 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043D\u043E, \u043D\u043E \u043D\u0430 \u044D\u0442\u043E\u043C \u041F\u041A \u043D\u0435\u0442 \u0434\u043E\u0432\u0435\u0440\u0435\u043D\u043D\u043E\u0433\u043E \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0430 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430.",
@@ -796,6 +798,71 @@ window.__ModuleLoader__.load({
       return { action: "configure", role };
     }
 
+    // packages/plugin-remote-agents/src/client/sections.ts
+    var DEFAULT_REMOTE_SECTIONS = [
+      "environment",
+      "subagents",
+      "waiting",
+      "relation"
+    ];
+    var SECTION_ORDER_KEY = "dsh-studio.remote-agents.section-order";
+    function normalizeSectionOrder(value) {
+      const known = new Set(DEFAULT_REMOTE_SECTIONS);
+      const result = [];
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          if (typeof item === "string" && known.has(item)) {
+            const id = item;
+            if (!result.includes(id)) result.push(id);
+          }
+        }
+      }
+      for (const id of DEFAULT_REMOTE_SECTIONS) {
+        if (!result.includes(id)) result.push(id);
+      }
+      return result;
+    }
+    function visibleSectionIds(order, visible) {
+      return normalizeSectionOrder(order).filter(
+        (id) => id === "environment" || id === "subagents" || id === "waiting" && visible.waiting || id === "relation" && visible.relation
+      );
+    }
+    function moveSectionAmong(order, id, direction, visible) {
+      const next = normalizeSectionOrder(order);
+      const from = next.indexOf(id);
+      if (from < 0) return next;
+      let target = from + direction;
+      while (target >= 0 && target < next.length) {
+        const candidate = next[target];
+        if (candidate === void 0 || visible.includes(candidate)) break;
+        target += direction;
+      }
+      if (target < 0 || target >= next.length) return next;
+      const moved = next[from];
+      const crossed = next[target];
+      if (moved === void 0 || crossed === void 0) return next;
+      next[from] = crossed;
+      next[target] = moved;
+      return next;
+    }
+    function readSectionOrder() {
+      try {
+        if (typeof window === "undefined") return [...DEFAULT_REMOTE_SECTIONS];
+        const raw = window.localStorage.getItem(SECTION_ORDER_KEY);
+        return normalizeSectionOrder(raw === null ? null : JSON.parse(raw));
+      } catch {
+        return [...DEFAULT_REMOTE_SECTIONS];
+      }
+    }
+    function writeSectionOrder(order) {
+      try {
+        if (typeof window !== "undefined") {
+          window.localStorage.setItem(SECTION_ORDER_KEY, JSON.stringify(normalizeSectionOrder(order)));
+        }
+      } catch {
+      }
+    }
+
     // packages/plugin-remote-agents/src/client/selection.ts
     function targetFromSession(row, catalog) {
       return {
@@ -992,6 +1059,7 @@ window.__ModuleLoader__.load({
       const [relations, setRelations] = (0, import_react.useState)({ kind: "none", rows: [] });
       const [verification, setVerification] = (0, import_react.useState)(null);
       const [verificationError, setVerificationError] = (0, import_react.useState)(null);
+      const [sectionOrder, setSectionOrder] = (0, import_react.useState)(readSectionOrder);
       const resultRef = (0, import_react.useRef)(result);
       const historyRef = (0, import_react.useRef)(history);
       const draftRef = (0, import_react.useRef)(draft);
@@ -1190,6 +1258,20 @@ window.__ModuleLoader__.load({
       const title = result?.title ?? target.title ?? target.sessionId;
       const role = session?.role ?? target.role ?? (relations.kind === "none" ? void 0 : relations.kind);
       const pending = (result?.pendingInteractions ?? []).filter((item) => item.status === "pending");
+      const relationVisible = relations.kind !== "none" && relations.rows.length > 0;
+      const visibleSections = visibleSectionIds(sectionOrder, {
+        waiting: pending.length > 0,
+        relation: relationVisible
+      });
+      const sectionOrderStyle = (id) => ({
+        order: visibleSections.indexOf(id)
+      });
+      const moveRelation = (direction) => {
+        const next = moveSectionAmong(sectionOrder, "relation", direction, visibleSections);
+        if (next.join("|") === sectionOrder.join("|")) return;
+        setSectionOrder(next);
+        writeSectionOrder(next);
+      };
       const openRelated = (row) => {
         if (row.nodeId === localNodeId) {
           remoteSelection.set(null);
@@ -1461,7 +1543,7 @@ window.__ModuleLoader__.load({
                 ] })
               ] }),
               /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("aside", { className: "ra-panel-side", "aria-label": t("Session panel"), children: [
-                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-section", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-section", style: sectionOrderStyle("environment"), children: [
                   /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-panel-head", children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: t("Environment") }) }),
                   /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-value", children: [
                     t("PC: {node}", { node: target.nodeId }),
@@ -1475,7 +1557,7 @@ window.__ModuleLoader__.load({
                     ] })
                   ] })
                 ] }),
-                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-section", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-section", style: sectionOrderStyle("subagents"), children: [
                   /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-head", children: [
                     /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: t("Subagents") }),
                     /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-panel-count", children: result?.subagents.length ?? 0 })
@@ -1494,7 +1576,7 @@ window.__ModuleLoader__.load({
                     row.sessionId
                   ))
                 ] }),
-                pending.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-section", children: [
+                pending.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-section", style: sectionOrderStyle("waiting"), children: [
                   /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-head", children: [
                     /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: t("Waiting for you") }),
                     /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-panel-count", children: pending.length })
@@ -1540,8 +1622,32 @@ window.__ModuleLoader__.load({
                     )
                   )
                 ] }),
-                relations.kind === "none" || relations.rows.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-section", children: [
+                relationVisible ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-section", style: sectionOrderStyle("relation"), children: [
                   /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-panel-head", children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                      "button",
+                      {
+                        type: "button",
+                        className: "ra-icon-btn",
+                        title: t("Move section up"),
+                        "aria-label": t("Move section up"),
+                        disabled: visibleSections[0] === "relation",
+                        onClick: () => moveRelation(-1),
+                        children: "\u2191"
+                      }
+                    ),
+                    /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                      "button",
+                      {
+                        type: "button",
+                        className: "ra-icon-btn",
+                        title: t("Move section down"),
+                        "aria-label": t("Move section down"),
+                        disabled: visibleSections[visibleSections.length - 1] === "relation",
+                        onClick: () => moveRelation(1),
+                        children: "\u2193"
+                      }
+                    ),
                     /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: relations.kind === "lead" ? t("Remote subordinary agents") : t("Lead agent") }),
                     /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "ra-panel-count", children: relations.rows.length })
                   ] }),
@@ -1565,7 +1671,7 @@ window.__ModuleLoader__.load({
                     },
                     remoteAddressKey(row)
                   ))
-                ] })
+                ] }) : null
               ] })
             ] })
           ] })
@@ -2277,7 +2383,7 @@ window.__ModuleLoader__.load({
     .ra-primary{background:var(--dsw-alias-button-primary-fill,#3d6df2);border-color:var(--dsw-alias-button-primary-fill,#3d6df2);color:var(--dsw-alias-label-on-color,#fff)}
     .ra-primary:hover{background:var(--dsw-alias-button-primary-hover,#4d7cff);border-color:var(--dsw-alias-button-primary-hover,#4d7cff)}
     .ra-danger{color:var(--dsw-alias-state-error-primary,#f0a8a8);border-color:rgba(240,100,100,.3)}
-    .ra-panel-side{width:280px;flex:none;border-left:1px solid var(--dsw-alias-border-l2,#2b2e36);overflow:auto;padding:10px 0}
+    .ra-panel-side{width:280px;flex:none;border-left:1px solid var(--dsw-alias-border-l2,#2b2e36);overflow:auto;padding:10px 0;display:flex;flex-direction:column}
     .ra-panel-section{margin:0 0 10px}
     .ra-panel-head{display:flex;align-items:center;gap:6px;width:100%;border:0;background:transparent;color:inherit;font:inherit;text-align:left;padding:5px 12px;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:var(--dsw-alias-label-secondary,#a9afbd)}
     .ra-panel-count{margin-left:auto;color:var(--dsw-alias-label-tertiary,#8f96a6);font-weight:400}

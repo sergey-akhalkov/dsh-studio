@@ -28,6 +28,12 @@ import {
   stopControlVisible,
 } from './interaction.js'
 import type { Translate } from './locale.js'
+import {
+  moveSectionAmong,
+  readSectionOrder,
+  visibleSectionIds,
+  writeSectionOrder,
+} from './sections.js'
 import { resultMatchesTarget, targetFromSession } from './selection.js'
 import {
   canApplyOlderPage,
@@ -318,6 +324,7 @@ function SessionView(props: {
     readonly label: string
   } | null>(null)
   const [verificationError, setVerificationError] = useState<string | null>(null)
+  const [sectionOrder, setSectionOrder] = useState(readSectionOrder)
   const resultRef = useRef(result)
   const historyRef = useRef(history)
   const draftRef = useRef(draft)
@@ -530,6 +537,20 @@ function SessionView(props: {
   const role =
     session?.role ?? target.role ?? (relations.kind === 'none' ? undefined : relations.kind)
   const pending = (result?.pendingInteractions ?? []).filter((item) => item.status === 'pending')
+  const relationVisible = relations.kind !== 'none' && relations.rows.length > 0
+  const visibleSections = visibleSectionIds(sectionOrder, {
+    waiting: pending.length > 0,
+    relation: relationVisible,
+  })
+  const sectionOrderStyle = (id: (typeof visibleSections)[number]): { order: number } => ({
+    order: visibleSections.indexOf(id),
+  })
+  const moveRelation = (direction: -1 | 1): void => {
+    const next = moveSectionAmong(sectionOrder, 'relation', direction, visibleSections)
+    if (next.join('|') === sectionOrder.join('|')) return
+    setSectionOrder(next)
+    writeSectionOrder(next)
+  }
 
   const openRelated = (row: CatalogSession): void => {
     if (row.nodeId === localNodeId) {
@@ -847,7 +868,7 @@ function SessionView(props: {
             </div>
           </div>
           <aside className="ra-panel-side" aria-label={t('Session panel')}>
-            <div className="ra-panel-section">
+            <div className="ra-panel-section" style={sectionOrderStyle('environment')}>
               <div className="ra-panel-head">
                 <span>{t('Environment')}</span>
               </div>
@@ -865,7 +886,7 @@ function SessionView(props: {
                 )}
               </div>
             </div>
-            <div className="ra-panel-section">
+            <div className="ra-panel-section" style={sectionOrderStyle('subagents')}>
               <div className="ra-panel-head">
                 <span>{t('Subagents')}</span>
                 <span className="ra-panel-count">{result?.subagents.length ?? 0}</span>
@@ -895,7 +916,7 @@ function SessionView(props: {
               )}
             </div>
             {pending.length === 0 ? null : (
-              <div className="ra-panel-section">
+              <div className="ra-panel-section" style={sectionOrderStyle('waiting')}>
                 <div className="ra-panel-head">
                   <span>{t('Waiting for you')}</span>
                   <span className="ra-panel-count">{pending.length}</span>
@@ -947,9 +968,29 @@ function SessionView(props: {
                 )}
               </div>
             )}
-            {relations.kind === 'none' || relations.rows.length === 0 ? null : (
-              <div className="ra-panel-section">
+            {relationVisible ? (
+              <div className="ra-panel-section" style={sectionOrderStyle('relation')}>
                 <div className="ra-panel-head">
+                  <button
+                    type="button"
+                    className="ra-icon-btn"
+                    title={t('Move section up')}
+                    aria-label={t('Move section up')}
+                    disabled={visibleSections[0] === 'relation'}
+                    onClick={() => moveRelation(-1)}
+                  >
+                    ↑
+                  </button>
+                  <button
+                    type="button"
+                    className="ra-icon-btn"
+                    title={t('Move section down')}
+                    aria-label={t('Move section down')}
+                    disabled={visibleSections[visibleSections.length - 1] === 'relation'}
+                    onClick={() => moveRelation(1)}
+                  >
+                    ↓
+                  </button>
                   <span>
                     {relations.kind === 'lead' ? t('Remote subordinary agents') : t('Lead agent')}
                   </span>
@@ -984,7 +1025,7 @@ function SessionView(props: {
                   ))
                 )}
               </div>
-            )}
+            ) : null}
           </aside>
         </div>
       </div>
