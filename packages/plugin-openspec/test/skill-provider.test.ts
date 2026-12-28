@@ -510,6 +510,10 @@ describe('openspec plugin skills', () => {
     expect(text).toContain('Agents MUST NOT merge the PR')
     expect(text).toContain('enable auto-merge')
     expect(text).toContain('report the PR link to the user')
+    expect(text).toContain('disjoint paths, state and environment')
+    expect(text).toContain(
+      'Use Git diffs against reviewed commit, not external services/JSON/portable approvals.',
+    )
   })
 
   it('requires bounded simplification after GREEN and before conformance', () => {

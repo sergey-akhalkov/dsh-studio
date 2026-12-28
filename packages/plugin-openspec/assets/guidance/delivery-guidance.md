@@ -2,19 +2,19 @@
 
 ## OpenSpec delivery guidance (dsh-studio)
 
-Single source for OpenSpec flow; config holds repo facts and local checks.
+Single source for OpenSpec flow; config holds repo facts/checks.
 
 ### Scope and consent
 
-- Explore and Propose clarify outcome/boundaries/non-goals; on real alternatives ask one
+- Explore/Propose clarify outcome/boundaries/non-goals; on real alternatives ask one
   question with the recommended option first and each option's cost.
 - Approved `tasks.md` authorizes only its tasks, not new scope, destructive actions, external
-  publication or changed contract; update the plan instead.
+  publication or changed contract; update the plan.
 - Before any code work, including research/worktree creation, fetch the latest `main` from
   `origin` and work only from that fresh `main`, never from a stale `main`.
 - Enter change worktree before first edit; keep code, generated output, checks and commits
-  there, never in the main checkout.
-- The code is the only source of truth: concise, clear code; no docs/comments restating it;
+  there, never main checkout.
+- The code is the only source of truth: concise, clear code; no restating docs/comments;
   comment only why.
 
 ### Interface criteria and feasibility
@@ -39,14 +39,13 @@ approves neither plan nor elaboration. Reference/UX changes need renewed user ap
 
 ### Author and reviewer independence
 
-- Lead authors/repairs the plan unless user names another author. Reviewer is fresh read-only,
-  never plan author; if Codex authored it, lead or another fresh context reviews. Codex may
-  research/review.
+- Lead authors/repairs plan unless user names another author. Reviewer is fresh read-only, never
+  plan author; a Codex plan gets lead or another fresh context review. Codex may research/review.
 - Before any Codex call and before every reviewer call, including Claude, Subagent, a fallback and
   a repeated round, replace credentials, tokens, keys and secret values with synthetic markers and
   name the redacted categories without exposing values.
 - A reviewer never edits files or writes PASS for unreviewed/failed work; failed/unavailable review
-  is not approval.
+  isn't approval.
 
 ### Model spec review before the human
 
@@ -62,25 +61,25 @@ approves neither plan nor elaboration. Reference/UX changes need renewed user ap
 3. Blocking findings name location, concrete failure and required repair. Conformance gaps,
    approved-result contradictions and supported-behavior risks block regardless of P0/P1; style
    comments don't.
-4. The author repairs the cause. Reviewers get changed inputs/prior findings; reuse context when
-   supported or a fresh non-author session; never re-review unchanged inputs. Two same-class
+4. Author repairs cause. Reviewers get changed inputs/prior findings; reuse context when supported,
+   else fresh non-author session; never re-review unchanged inputs. Two same-class
    blocker rounds return to design or user; no cap grants PASS.
-5. Present the plan only after PASS. Material edits to proposal/design/delta specs/tasks stale
+5. Present plan only after PASS. Material edits to proposal/design/delta specs/tasks stale
    PASS; any reference/states/flows/UX change needs renewed user approval and new spec review and
    stales PASS; `apply` refuses code edits while record is missing/stale/not PASS. Checkbox
    progress, review records and GIF-delivery bookkeeping do not stale spec PASS;
    consistent supplementary comparison evidence leaving inputs unchanged does not; contradictory
    added/changed comparison evidence reopens.
 6. Record in `reviews/spec-review.md`: reviewer/session, commit, verdict, blocking findings,
-   closure; a precondition, not checkbox.
+   closure; precondition, not checkbox.
 
 ### Task shape and lanes
 
 - Every lane is top-level `## N.` with owned paths; independent lanes name paths in headings, else
   one constraint (hot file, generated output, serial gate). Shared files, generated
   output, full gates and contracts stay in serial tail. Parallel lanes use separate worktrees
-  with disjoint paths/state; commit frozen shared contracts first. Workers get only task, owned
-  paths, interface, constraints and verification command, never author conversation.
+  with disjoint paths, state and environment; commit frozen shared contracts first. Workers get
+  only task, owned paths, interface, constraints, verification command; never author conversation.
 - Each lane ends with tracked `N.x Lane review` for its implementation tasks; check it only after
   independent PASS covers all (a one-task lane's review is its task review). It verifies tasks,
   revert-failing tests, surrounding contracts, error paths and boundaries. Reviewer gets lane
@@ -92,7 +91,7 @@ approves neither plan nor elaboration. Reference/UX changes need renewed user ap
   regression. The pass removes removable paths/state/duplicate rules within the task and direct
   dependencies, keeps behavior/contracts/tests, may report "no safe simplification", and adds no
   separate artifact, checkbox or review. Refactors green before/after; docs/config/generated
-  output name lint/build/schema check. No checkboxes for writing/running tests/commits; TDD isn't
+  name lint/build/schema check. No checkboxes for test/commit work; TDD isn't
   ritual for non-behavioral work.
 
 ### Review records and validity
@@ -104,7 +103,8 @@ approves neither plan nor elaboration. Reference/UX changes need renewed user ap
 - Checkbox, review-record and GIF-delivery bookkeeping changes do not stale a record. Reviewed
   code/requirements/design/tasks/tests or comparison evidence changes, or newly added contradictory
   evidence, invalidate PASS and reopen the review; consistent supplementary evidence leaving inputs
-  unchanged does not. A changed pinned/installed platform
+  unchanged does not. Use Git diffs against reviewed commit, not external services/JSON/portable
+  approvals. A changed pinned/installed platform
   base, allowed scope or approved prototype/UX invalidates feasibility review.
 
 ### Final conformance, integration review, GIF and PR
@@ -124,7 +124,7 @@ Neither pass starts repo-wide or architectural restructuring; use a separate cha
    commit, viewport/theme, scenario; missing evidence or unavailable visual inspection blocks
    visual PASS, not source-inferred.
 2. **Full gate.** Run integrated build, generated-file check, affected tests, repo validation,
-   typecheck, lint and release validators on pinned tree; fix failures and rerun checks; no repeat
+   typecheck, lint and release validators on pinned tree; fix failures, rerun checks; no repeat
    gate between review rounds.
 3. **Integration review.** An independent reviewer checks the combined tree after lane reviews,
    merges and full gate pass, returning `met`/`gap`
@@ -143,6 +143,6 @@ Neither pass starts repo-wide or architectural restructuring; use a separate cha
    if code/base changed, push, and confirm the PR is mergeable with no merge conflicts before
    user merge. Every change's `tasks.md` final serial group MUST include this
    branch-update and mergeability task. Open with change link, review records, gate results, GIF,
-   and deferred findings; keep worktree. Opening ends delivery; merging is the human owner's
+   deferred findings; keep worktree. Opening ends delivery; merging is the human owner's
    task. Agents MUST NOT merge the PR, enable auto-merge or otherwise land it; report the PR link
    to the user. Spec sync and archive stay human-owned.
