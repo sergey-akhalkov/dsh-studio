@@ -268,9 +268,11 @@ export function WorkspacesPanel(props: {
   const [dragging, setDragging] = useState<LocalDragSource | null>(null)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
+  const renameTriggerRef = useRef<HTMLElement | null>(null)
 
   useEffect(() => {
     if (menu === null) return
+    menuRef.current?.querySelector<HTMLElement>('button[role="menuitem"]')?.focus()
     const close = (event: MouseEvent): void => {
       if (menuRef.current?.contains(event.target as Node) === true) return
       const trigger = menu.trigger
@@ -349,15 +351,19 @@ export function WorkspacesPanel(props: {
     services.uiWorkspace?.openSession(sessionId)
   }
 
-  const beginRename = (next: RenameState): void => {
+  const beginRename = (next: RenameState, trigger?: HTMLElement | null): void => {
+    renameTriggerRef.current = trigger ?? null
     setMenu(null)
     setRenaming(next)
     setRenameDraft(next.currentTitle)
   }
 
   const cancelRename = (): void => {
+    const trigger = renameTriggerRef.current
+    renameTriggerRef.current = null
     setRenaming(null)
     setRenameDraft('')
+    if (trigger?.isConnected === true) requestAnimationFrame(() => trigger.focus())
   }
 
   const saveRename = async (): Promise<void> => {
@@ -431,7 +437,12 @@ export function WorkspacesPanel(props: {
   ): void => {
     event.preventDefault()
     event.stopPropagation()
-    openMenuAt(event.clientX, event.clientY, data, event.currentTarget as HTMLElement)
+    const current = event.currentTarget as HTMLElement
+    const trigger =
+      current.matches('[data-ra-nav]') === true
+        ? current
+        : (current.querySelector<HTMLElement>('[data-ra-nav]') ?? current)
+    openMenuAt(event.clientX, event.clientY, data, trigger)
   }
 
   const openKeyboardMenu = (
@@ -475,6 +486,7 @@ export function WorkspacesPanel(props: {
     source: LocalDragSource,
     blockedSelector: string,
   ): void => {
+    event.stopPropagation()
     if ((event.target as HTMLElement).closest(blockedSelector) !== null) {
       event.preventDefault()
       return
@@ -752,6 +764,28 @@ export function WorkspacesPanel(props: {
                           aria-label={t('Toggle workspace {title}', { title: workspace.title })}
                           aria-expanded={!workspaceCollapsed}
                           onClick={() => toggle(setCollapsedWorkspaces, key)}
+                          onKeyDown={(event) => {
+                            if (event.key === 'F2') {
+                              event.preventDefault()
+                              event.stopPropagation()
+                              beginRename(
+                                {
+                                  kind: 'workspace',
+                                  id: workspace.id,
+                                  currentTitle: workspace.title,
+                                },
+                                event.currentTarget,
+                              )
+                              return
+                            }
+                            openKeyboardMenu(event, {
+                              kind: 'workspace',
+                              id: workspace.id,
+                              title: workspace.title,
+                              pinned: false,
+                              archived: false,
+                            })
+                          }}
                         >
                           {workspaceCollapsed ? '▸' : '▾'}
                         </button>
@@ -856,12 +890,15 @@ export function WorkspacesPanel(props: {
                                   onKeyDown={(event) => {
                                     if (event.key === 'F2') {
                                       event.preventDefault()
-                                      beginRename({
-                                        kind: 'session',
-                                        id: row.sessionId,
-                                        workspaceId: workspace.id,
-                                        currentTitle: row.title,
-                                      })
+                                      beginRename(
+                                        {
+                                          kind: 'session',
+                                          id: row.sessionId,
+                                          workspaceId: workspace.id,
+                                          currentTitle: row.title,
+                                        },
+                                        event.currentTarget,
+                                      )
                                       return
                                     }
                                     openKeyboardMenu(event, {
@@ -877,7 +914,7 @@ export function WorkspacesPanel(props: {
                                   <span className="ra-session-main">
                                     <span className="ra-session-title">{row.title}</span>
                                     <span className="ra-session-meta">
-                                      <span className={`ra-pill $pill.tone`}>{pill.label}</span>
+                                      <span className={`ra-pill ${pill.tone}`}>{pill.label}</span>
                                       <span>{t('Local')}</span>
                                     </span>
                                   </span>
@@ -965,11 +1002,14 @@ export function WorkspacesPanel(props: {
                 type="button"
                 role="menuitem"
                 onClick={() =>
-                  beginRename({
-                    kind: 'workspace',
-                    id: menu.id,
-                    currentTitle: menu.title,
-                  })
+                  beginRename(
+                    {
+                      kind: 'workspace',
+                      id: menu.id,
+                      currentTitle: menu.title,
+                    },
+                    menu.trigger,
+                  )
                 }
               >
                 {t('Rename')}
@@ -1015,12 +1055,15 @@ export function WorkspacesPanel(props: {
                 type="button"
                 role="menuitem"
                 onClick={() =>
-                  beginRename({
-                    kind: 'session',
-                    id: menu.id,
-                    ...(menu.workspaceId === undefined ? {} : { workspaceId: menu.workspaceId }),
-                    currentTitle: menu.title,
-                  })
+                  beginRename(
+                    {
+                      kind: 'session',
+                      id: menu.id,
+                      ...(menu.workspaceId === undefined ? {} : { workspaceId: menu.workspaceId }),
+                      currentTitle: menu.title,
+                    },
+                    menu.trigger,
+                  )
                 }
               >
                 {t('Rename')}

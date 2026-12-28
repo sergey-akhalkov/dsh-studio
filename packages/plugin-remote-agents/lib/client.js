@@ -2740,8 +2740,10 @@ window.__ModuleLoader__.load({
       const [dragging, setDragging] = (0, import_react3.useState)(null);
       const scrollRef = (0, import_react3.useRef)(null);
       const menuRef = (0, import_react3.useRef)(null);
+      const renameTriggerRef = (0, import_react3.useRef)(null);
       (0, import_react3.useEffect)(() => {
         if (menu === null) return;
+        menuRef.current?.querySelector('button[role="menuitem"]')?.focus();
         const close = (event) => {
           if (menuRef.current?.contains(event.target) === true) return;
           const trigger = menu.trigger;
@@ -2810,14 +2812,18 @@ window.__ModuleLoader__.load({
         localSelection.set(sessionId);
         services.uiWorkspace?.openSession(sessionId);
       };
-      const beginRename = (next) => {
+      const beginRename = (next, trigger) => {
+        renameTriggerRef.current = trigger ?? null;
         setMenu(null);
         setRenaming(next);
         setRenameDraft(next.currentTitle);
       };
       const cancelRename = () => {
+        const trigger = renameTriggerRef.current;
+        renameTriggerRef.current = null;
         setRenaming(null);
         setRenameDraft("");
+        if (trigger?.isConnected === true) requestAnimationFrame(() => trigger.focus());
       };
       const saveRename = async () => {
         const active = renaming;
@@ -2868,7 +2874,9 @@ window.__ModuleLoader__.load({
       const openContextMenu = (event, data) => {
         event.preventDefault();
         event.stopPropagation();
-        openMenuAt(event.clientX, event.clientY, data, event.currentTarget);
+        const current = event.currentTarget;
+        const trigger = current.matches("[data-ra-nav]") === true ? current : current.querySelector("[data-ra-nav]") ?? current;
+        openMenuAt(event.clientX, event.clientY, data, trigger);
       };
       const openKeyboardMenu = (event, data) => {
         if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
@@ -2901,6 +2909,7 @@ window.__ModuleLoader__.load({
         buttons[next]?.focus();
       };
       const startDrag = (event, source, blockedSelector) => {
+        event.stopPropagation();
         if (event.target.closest(blockedSelector) !== null) {
           event.preventDefault();
           return;
@@ -3147,6 +3156,28 @@ window.__ModuleLoader__.load({
                             "aria-label": t("Toggle workspace {title}", { title: workspace.title }),
                             "aria-expanded": !workspaceCollapsed,
                             onClick: () => toggle(setCollapsedWorkspaces, key),
+                            onKeyDown: (event) => {
+                              if (event.key === "F2") {
+                                event.preventDefault();
+                                event.stopPropagation();
+                                beginRename(
+                                  {
+                                    kind: "workspace",
+                                    id: workspace.id,
+                                    currentTitle: workspace.title
+                                  },
+                                  event.currentTarget
+                                );
+                                return;
+                              }
+                              openKeyboardMenu(event, {
+                                kind: "workspace",
+                                id: workspace.id,
+                                title: workspace.title,
+                                pinned: false,
+                                archived: false
+                              });
+                            },
                             children: workspaceCollapsed ? "\u25B8" : "\u25BE"
                           }
                         ),
@@ -3240,12 +3271,15 @@ window.__ModuleLoader__.load({
                                     onKeyDown: (event) => {
                                       if (event.key === "F2") {
                                         event.preventDefault();
-                                        beginRename({
-                                          kind: "session",
-                                          id: row.sessionId,
-                                          workspaceId: workspace.id,
-                                          currentTitle: row.title
-                                        });
+                                        beginRename(
+                                          {
+                                            kind: "session",
+                                            id: row.sessionId,
+                                            workspaceId: workspace.id,
+                                            currentTitle: row.title
+                                          },
+                                          event.currentTarget
+                                        );
                                         return;
                                       }
                                       openKeyboardMenu(event, {
@@ -3260,7 +3294,7 @@ window.__ModuleLoader__.load({
                                     children: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("span", { className: "ra-session-main", children: [
                                       /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-session-title", children: row.title }),
                                       /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("span", { className: "ra-session-meta", children: [
-                                        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: `ra-pill $pill.tone`, children: pill.label }),
+                                        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: `ra-pill ${pill.tone}`, children: pill.label }),
                                         /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { children: t("Local") })
                                       ] })
                                     ] })
@@ -3351,11 +3385,14 @@ window.__ModuleLoader__.load({
                 {
                   type: "button",
                   role: "menuitem",
-                  onClick: () => beginRename({
-                    kind: "workspace",
-                    id: menu.id,
-                    currentTitle: menu.title
-                  }),
+                  onClick: () => beginRename(
+                    {
+                      kind: "workspace",
+                      id: menu.id,
+                      currentTitle: menu.title
+                    },
+                    menu.trigger
+                  ),
                   children: t("Rename")
                 }
               ),
@@ -3405,12 +3442,15 @@ window.__ModuleLoader__.load({
                 {
                   type: "button",
                   role: "menuitem",
-                  onClick: () => beginRename({
-                    kind: "session",
-                    id: menu.id,
-                    ...menu.workspaceId === void 0 ? {} : { workspaceId: menu.workspaceId },
-                    currentTitle: menu.title
-                  }),
+                  onClick: () => beginRename(
+                    {
+                      kind: "session",
+                      id: menu.id,
+                      ...menu.workspaceId === void 0 ? {} : { workspaceId: menu.workspaceId },
+                      currentTitle: menu.title
+                    },
+                    menu.trigger
+                  ),
                   children: t("Rename")
                 }
               ),
