@@ -46,7 +46,7 @@
 - [x] 2.2 Conformance — map every delta requirement and scenario, proposal goal and design decision
   to guidance, rulebook, test and check evidence; record the matrix in
   `openspec/changes/bake-approved-design/reviews/conformance.md`.
-- [ ] 2.3 Full gate — run the integrated affected checks (`pnpm exec vitest run
+- [x] 2.3 Full gate — run the integrated affected checks (`pnpm exec vitest run
   packages/plugin-openspec/test`, `pnpm exec tsc -p tsconfig.check.json`, `pnpm exec biome check .`,
   `node scripts/generate.ts --check`, `pnpm validate:repo`) and record results.
 - [ ] 2.4 Integration review — an independent read-only reviewer checks the combined tree and
