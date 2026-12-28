@@ -28,4 +28,9 @@ describe('working-principles fallback prompt', () => {
     expect(contract).toContain('fetch the latest main from origin')
     expect(contract).toContain('never from a stale main')
   })
+
+  it('states the code-first rule', () => {
+    expect(contract).toContain('The code is the only source of truth')
+    expect(contract).toContain('comment only the why')
+  })
 })

@@ -32,6 +32,13 @@ stable or rc. Toolchain ranges live in `package.json`.
 Repo package version: one version for all packages; `pnpm release:prepare` sets it and
 `package.json` is authoritative.
 
+## Code is the source of truth
+
+Write code and tests as short and clear as possible; prefer deletion over addition. Comments explain
+only why the code cannot show, never restate it. Do not add prose docs or comments that restate
+behavior: source, tests, schemas and command help are the reference. Keep this file within its byte
+budget by deleting stale detail and pointing to code, not by moving it into docs.
+
 ## 2. First commands
 
 ```sh
