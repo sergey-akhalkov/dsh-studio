@@ -42,6 +42,10 @@ describe('OpenSpec rulebook', () => {
     expect(explore?.notes.join('\n')).toContain(
       'Options and prototypes are verified against actual contracts of the pinned/installed target version and allowed repositories before they are offered.',
     )
+    expect(explore?.notes.join('\n')).toContain(
+      'approved states/flows and decision are handed off to Propose/Update for tracked capture',
+    )
+    expect(explore?.notes.join('\n')).toContain('Explore writes no OpenSpec artifacts')
     const propose = rulebook.workflows.find((workflow) => workflow.id === 'propose')
     expect(propose?.custom).toBe(true)
     expect(propose?.instructions).toContain('delivery guidance')
@@ -51,15 +55,24 @@ describe('OpenSpec rulebook', () => {
     expect(propose?.instructions).toContain(
       'independent feasibility checks against real contracts and allowed scope',
     )
+    expect(propose?.instructions).toContain(
+      'verification of the tracked approved prototype reference',
+    )
+    expect(propose?.instructions).toContain(
+      'final rendered/interaction comparison against the approved prototype',
+    )
     expect(propose?.instructions).toContain('current target branch')
     expect(propose?.instructions).toContain('verifying no merge conflicts')
     expect(propose?.instructions).toContain('never merged by an agent')
     const apply = rulebook.workflows.find((workflow) => workflow.id === 'apply')
     expect(apply?.custom).toBe(true)
     expect(apply?.instructions).toContain('delivery guidance')
+    expect(apply?.instructions).toContain(
+      'final rendered/interaction comparison against the approved prototype',
+    )
     expect(apply?.instructions).toContain('never merged by an agent')
     expect(apply?.notes.join('\n')).toContain(
-      'If the platform base, allowed scope or approved UX changes, update the plan and its review instead of applying stale feasibility assumptions.',
+      'If the platform base, allowed scope, approved prototype reference or approved UX changes, update the plan and its review instead of applying stale feasibility assumptions.',
     )
     for (const workflow of rulebook.workflows.filter((entry) => entry.id === 'archive')) {
       expect(workflow.custom).toBe(false)

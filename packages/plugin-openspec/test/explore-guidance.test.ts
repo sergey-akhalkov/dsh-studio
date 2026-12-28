@@ -164,4 +164,14 @@ describe('managed Explore guidance asset', () => {
     )
     expect(guidance).toContain('Explore never implements')
   })
+
+  it('hands an approved prototype to Propose/Update without writing OpenSpec artifacts', () => {
+    expect(guidance).toContain('Approved design handoff')
+    expect(guidance).toContain(
+      'report the selected prototype path, approved states/flows and user decision for Propose/Update',
+    )
+    expect(guidance).toContain('tracked change reference')
+    expect(guidance).toContain('keep scratch files under `<workspace>/.tmp/answers/`')
+    expect(guidance).toContain('write no OpenSpec artifacts or project files')
+  })
 })

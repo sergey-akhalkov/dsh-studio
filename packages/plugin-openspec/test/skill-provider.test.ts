@@ -547,6 +547,37 @@ describe('openspec plugin skills', () => {
     )
   })
 
+  it('requires a tracked approved prototype reference and final comparison', () => {
+    const text = guidance.replace(/\s+/gu, ' ')
+    expect(text).toContain('openspec/changes/<name>/design/approved/')
+    expect(text).toContain('`index.html`')
+    expect(text).toContain('required local assets and state captures')
+    expect(text).toContain('approved states/flows, revision and approval')
+    expect(text).toContain('Scratch/ignored paths never suffice.')
+    expect(text).toContain('Direction choice approves neither plan nor elaboration.')
+    expect(text).toContain('Reference/UX changes need renewed user approval and stale spec PASS')
+    expect(text).toContain('user-approved deviation')
+    expect(text).toContain(
+      'approved prototype references (present, self-contained, matching approval)',
+    )
+    expect(text).toContain('reviews/ui/')
+    expect(text).toContain('commit, viewport/theme and scenario')
+    expect(text).toContain('compares final visual/interaction evidence with the approved reference')
+    expect(text).toContain(
+      'missing evidence or unexplained differences block PASS unless the user approved the deviation in `design.md` and current spec review covers it',
+    )
+    expect(text).toContain(
+      'consistent supplementary comparison evidence leaving inputs unchanged does not',
+    )
+    expect(text).toContain('contradictory added/changed comparison evidence reopens')
+    expect(text).toContain(
+      'Checkbox progress, review records and GIF-delivery evidence do not stale spec PASS',
+    )
+    expect(text).toContain(
+      'Material edits to proposal, design, delta specs, tasks or approved reference stale PASS',
+    )
+  })
+
   it('keeps guidance assets in the package and returns nothing for unknown names', async () => {
     const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8')) as {
       files: string[]

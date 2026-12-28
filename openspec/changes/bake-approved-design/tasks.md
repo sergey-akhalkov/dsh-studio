@@ -11,7 +11,7 @@
 `packages/plugin-openspec/test/skill-provider.test.ts`,
 `packages/plugin-openspec/test/rulebook.test.ts`
 
-- [ ] 1.1 Add the tracked approved-prototype rule, spec-review check, conformance visual evidence,
+- [x] 1.1 Add the tracked approved-prototype rule, spec-review check, conformance visual evidence,
   integration comparison/evidence-currentness rules and Explore handoff. Test first: extend
   `packages/plugin-openspec/test/skill-provider.test.ts` with assertions for
   `openspec/changes/<name>/design/approved/`, `index.html`, required local assets and state captures,
