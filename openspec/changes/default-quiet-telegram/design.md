@@ -46,14 +46,16 @@ of that turn (`assistantTextMessageOfTurn`), while keeping `id`, `turn`, `seq`, 
   without sending a message and without `ensureTopic`, so quiet intermediate steps create no new
   topic; if a topic already exists and the event carries a changed real title, still run the
   existing quiet title update (`updateTopicTitle`) so title adoption keeps working.
-- `turn-end` with `notify: false` (turn had assistant text): in a quiet topic, send `final.text` as
-  HTML-split parts through the same item ids as streaming (`message:${nodeId}:${sessionId}:seq:
-  ${final.seq}:assistant:${index}`). `outbox.enqueue` already skips an id that is pending or in
-  `completedOutboxIds`, so a final message already queued, streamed, failed, refused, or left
-  uncertain in verbose mode is never repeated, even when the owner runs `/quiet` mid-turn or a new
-  leader handles the turn end. In a verbose topic the turn-end only settles the prompt reaction. A
-  legacy silent turn-end (`notify: false`) without `final` falls back to the established generic
-  completion notice instead of silence.
+- `turn-end` with `notify: false` (turn had assistant text): when `final.text` is non-empty, send it
+  as HTML-split parts through the same item ids as streaming (`message:${nodeId}:${sessionId}:seq:
+  ${final.seq}:assistant:${index}`) only if that identity is not already pending in `outbox` or in
+  `completedOutboxIds`. This identity-based dedup applies in both modes: a final message already
+  queued, streamed, failed, refused, or left uncertain is never repeated, even when the owner runs
+  `/quiet` mid-turn or a new leader handles the turn end; a quiet turn whose text was suppressed and
+  then switched to `/verbose` before turn-end still delivers its never-streamed final text once. In
+  a normal verbose turn the final identity was already streamed, so the turn-end only settles the
+  prompt reaction. A missing, empty, or whitespace-only `final` falls back to the established
+  generic completion notice instead of silence.
 - `turn-end` without `notify: false` keeps the existing fallback notice and its anti-flood window.
 - `error` events, interaction cards, command replies, `session-archived`, and `session-created`
   topic creation stay immediate and unchanged. Question and approval cards are enqueued by the
@@ -71,10 +73,11 @@ sets `false`; both are rewritten through the existing `topic.bind` command after
 current topic, so `title`, `threadId`, `pinnedMessageId`, and `createdAt` stay intact, and title
 updates (`updateTopicTitle`) already spread the stored topic, preserving the flag. The router
 gains one action `{ kind: 'verbosity', nodeId, sessionId, threadId, verbose }` for a session-topic
-command addressed to the owner/bot; commands outside a known topiced session are ignored (no prompt,
-no mode change). The Hub handles the action by proposing the topic update and enqueuing one plain
-notice in the topic: `🔊 Verbose streaming enabled ...` / `🔇 Quiet mode enabled ...` (priority 0).
-No new `HubCommand` type is needed.
+command addressed to the owner/bot; `/verbose` and `/quiet` outside a known topiced session are
+ignored (no prompt, no mode change) while other commands keep their existing routing. The Hub
+handles the action by proposing the topic update and enqueuing one plain notice in the topic:
+`🔊 Verbose streaming enabled ...` / `🔇 Quiet mode enabled ...` (priority 0). No new `HubCommand`
+type is needed.
 
 ### D3. Artifact guidance
 

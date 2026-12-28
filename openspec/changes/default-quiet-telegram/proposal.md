@@ -21,8 +21,9 @@ Telegram.
   default. The choice is stored per topic in replicated Hub state, is never admitted as a session
   prompt, and survives a leader change, restart, or title refresh.
 - Carry the turn's final assistant message on the connector's turn-end event so the Hub can deliver
-  exactly one quiet completion and never repeat an assistant identity that was already streamed in
-  verbose mode.
+  exactly one quiet completion, deliver a never-streamed final text once even if the topic is
+  switched to `/verbose` before turn-end, and never repeat an assistant identity that was already
+  queued, streamed, failed, refused, or left uncertain.
 - Advertise artifact delivery to agents: while the bridge runtime is active, register a short
   Telegram prompt section telling the agent to send finished HTML reports or pages, GIFs,
   screenshots, images, and PDFs with `telegram_send_file` before ending the turn because `present`

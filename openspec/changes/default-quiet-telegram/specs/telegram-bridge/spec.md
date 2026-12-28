@@ -125,6 +125,12 @@ fallback. One error message names the session; paired `agent/error` and turn-end
   turn ends, and then the turn ends
 - **THEN** the completion sends no second copy of that assistant identity
 
+#### Scenario: Unstreamed final text is delivered after switching to verbose
+
+- **WHEN** a quiet topic suppresses the turn's assistant text, the owner sends `/verbose` before the
+  turn ends, and then the turn ends
+- **THEN** the completion sends the never-streamed final assistant text once
+
 #### Scenario: Legacy silent turn-end without final text still completes
 
 - **WHEN** a turn-end reports `notify: false` but carries no final assistant text (an older
