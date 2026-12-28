@@ -42,3 +42,10 @@ These did not block PASS and are recorded as implementation follow-ups; the revi
 - Add or rename a scenario for an owner key revoked after the worker's last confirmed trust sync; the current scenario covers revocation before the last sync.
 - Add an explicit negative test in task 3.2 for zero trusted owner devices: remote enrollment and administration must remain impossible until the local reset and re-bootstrap path is followed.
 - Task 4.8 should name the isolated throwaway profile or DSH home and the owner-run procedure for Desktop acceptance, consistent with the repository session-safety rule, and record where sanitized evidence lives.
+
+## Design clarification re-review
+
+- Reviewed commit: `c7578a472c1a47cfa4ded8def64da2b12e510782`
+- Reviewer: `spec-reviewer` (independent, read-only)
+- Verdict: **PASS** — the prior spec-review PASS remains valid.
+- Change: `design.md` line 36 now distinguishes npm `bundleDependencies`, used only as tarball-packing metadata so the setup tarball contains the already-vendored `@dsh-studio/mesh-core` files, from a DSH bundle row, profile bundle selection or Cordis service. No requirement changed; tasks 5.1, 5.3 and 5.6 remain consistent with this clarification.
