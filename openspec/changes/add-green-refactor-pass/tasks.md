@@ -64,7 +64,7 @@
   conflicts or base updates invalidate PASS.
 - [x] 2.6 GIF — this change has no visible runtime behavior; record that a GIF is not applicable
   in `openspec/changes/add-green-refactor-pass/reviews/gif-evidence.md`.
-- [ ] 2.7 PR — fetch the target branch, merge or rebase it into the working branch, resolve
+- [x] 2.7 PR — fetch the target branch, merge or rebase it into the working branch, resolve
   conflicts, rerun the full gate and integration review and refresh any affected lane review when
   code or the base changed, push and open the PR with the change link, review records and gate
   results; confirm it is mergeable with no conflicts and leave merging to the owner. No release or
