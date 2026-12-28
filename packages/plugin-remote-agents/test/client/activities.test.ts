@@ -151,4 +151,17 @@ describe('remote-agents Session panel activities', () => {
     expect(source.getSnapshot()).toEqual([])
     dispose()
   })
+
+  it('hides an empty lead section even when the session is the bound lead', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => relationsResponse('lead', [])),
+    )
+    const definitions = createActivityDefinitions({}, host('pc-a'))
+    const source = definitions[0].observe('lead-without-helpers')
+    const dispose = source.subscribe(() => undefined)
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(source.getSnapshot()).toEqual([])
+    dispose()
+  })
 })
