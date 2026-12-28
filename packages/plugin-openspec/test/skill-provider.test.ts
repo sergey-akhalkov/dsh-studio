@@ -512,6 +512,41 @@ describe('openspec plugin skills', () => {
     expect(text).toContain('report the PR link to the user')
   })
 
+  it('requires feasible design options and independent feasibility review', () => {
+    const text = guidance.replace(/\s+/gu, ' ')
+    expect(text).toContain(
+      "Before offering options or prototypes (including direct Propose/Update), verify each essential mechanism in the pinned target's source/contracts and allowed repositories.",
+    )
+    expect(text).toContain('Only implementable options are selectable')
+    expect(text).toContain(
+      "ask one question with the recommended option first and each option's cost",
+    )
+    expect(text).toContain(
+      'missing capability, assumed/future API, unavailable source, critical assumption or unapproved external change (e.g. upstream DSH) blocks',
+    )
+    expect(text).toContain(
+      'Approval grants no out-of-scope work; in-scope tasks need verified feasibility.',
+    )
+    expect(text).toContain(
+      'Prototypes show only verified mechanisms, never impossible flows behind a label',
+    )
+    expect(text).toContain(
+      '`design.md` records base, boundaries, mechanisms, evidence, dependencies, unresolved prerequisites and assumptions; reassess on base, scope or UX changes.',
+    )
+    expect(text).toContain(
+      "platform feasibility in the pinned target's source/contracts within allowed scope",
+    )
+    expect(text).toContain(
+      'It does not require runtime reproduction of not-yet-built behavior, but inspects existing contracts',
+    )
+    expect(text).toContain(
+      'blocks on missing capability, unresolved mandatory prerequisite or unapproved/unavailable external change even when recorded upstream',
+    )
+    expect(text).toContain(
+      'A changed pinned/installed platform base, allowed scope or approved prototype/UX invalidates feasibility review.',
+    )
+  })
+
   it('keeps guidance assets in the package and returns nothing for unknown names', async () => {
     const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8')) as {
       files: string[]
