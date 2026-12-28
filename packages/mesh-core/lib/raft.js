@@ -4,9 +4,10 @@
  * Safety and timing contract:
  * - Quorum is a strict majority. A 2-node cluster never fails over while one
  *   node is down (quorum 2), a 3-node cluster does (quorum 2), and a single-node
- *   cluster elects itself immediately (handoff is skipped). Optional cluster
- *   membership changes use catch-up through a learning follower and joint
- *   consensus; voters are never removed by this core.
+ *   cluster elects itself immediately (handoff is skipped). Voter changes use
+ *   catch-up through a learning follower and joint consensus for both additions
+ *   and removals. Worker membership is replicated beside voters and never
+ *   changes the voter set or quorum; worker-only nodes cannot campaign or lead.
  * - `electionTimeoutMs` is the minimum randomized election timeout (the actual
  *   delay is in [electionTimeoutMs, 2 * electionTimeoutMs)). It must be at least
  *   `leaseDurationMs`, so no follower can start a new election before the old
@@ -49,12 +50,21 @@
  *   committed by a majority in its own term.
  * - `currentTerm`, `votedFor`, the log and `commitIndex` are saved before they
  *   are used to grant a vote, accept entries or acknowledge a proposal.
- * - Snapshots carry the complete opaque reducer state and current configuration;
- *   compaction drops applied entries while retaining the tail after the snapshot.
+ * - Snapshots carry the complete opaque reducer state and current configuration
+ *   (including worker roles); compaction drops applied entries while retaining
+ *   the tail after the snapshot.
+ * - Membership config entries may carry a plugin authorization context. The
+ *   leader runs `membershipPolicy.authorizeIngress(command, state, wallClock())`
+ *   before admitting the entry; every applying node runs
+ *   `authorizeApply(command, state)` with no wall-clock input. When the entry
+ *   carries authorization, the reducer also receives it through `onApply` so it
+ *   can consume proof ids atomically with the roster change.
  */
 import { performance } from 'node:perf_hooks';
 import { isRecord } from './guards.js';
+import { cloneMembershipChange, isMembershipChange, membershipRoleOf, workersOf, } from './membership.js';
 import { assertSnapshotSafe } from './snapshot.js';
+export * from './membership.js';
 export class RaftError extends Error {
     code;
     name = 'RaftError';
@@ -92,6 +102,7 @@ function isPositiveNumber(value) {
 function cloneClusterConfig(config) {
     return {
         voters: [...config.voters],
+        workers: [...workersOf(config)],
         ...(config.jointWith === undefined ? {} : { jointWith: [...config.jointWith] }),
         endpoints: Object.fromEntries(Object.entries(config.endpoints).map(([id, endpoint]) => [
             id,
@@ -104,6 +115,7 @@ export function validateRaftClusterConfig(value) {
         throw new RaftError('invalid-state', 'Raft cluster configuration must be an object');
     }
     const voters = value.voters;
+    const workers = value.workers;
     const jointWith = value.jointWith;
     const endpoints = value.endpoints;
     if (!Array.isArray(voters) || voters.length === 0) {
@@ -115,6 +127,17 @@ export function validateRaftClusterConfig(value) {
     if (new Set(voters).size !== voters.length) {
         throw new RaftError('invalid-state', 'Raft cluster voters must be unique');
     }
+    if (workers !== undefined) {
+        if (!Array.isArray(workers)) {
+            throw new RaftError('invalid-state', 'Raft cluster workers must be an array');
+        }
+        if (workers.some((worker) => typeof worker !== 'string' || worker.length === 0)) {
+            throw new RaftError('invalid-state', 'Raft cluster worker ids must be non-empty strings');
+        }
+        if (new Set(workers).size !== workers.length) {
+            throw new RaftError('invalid-state', 'Raft cluster workers must be unique');
+        }
+    }
     if (jointWith !== undefined) {
         if (!Array.isArray(jointWith) || jointWith.length === 0) {
             throw new RaftError('invalid-state', 'Raft joint voters must be a non-empty array');
@@ -124,9 +147,6 @@ export function validateRaftClusterConfig(value) {
         }
         if (new Set(jointWith).size !== jointWith.length) {
             throw new RaftError('invalid-state', 'Raft joint voters must be unique');
-        }
-        if (jointWith.some((voter) => !voters.includes(voter))) {
-            throw new RaftError('invalid-state', 'Raft only supports adding voters, so joint voters must be a subset of voters');
         }
     }
     if (!isRecord(endpoints)) {
@@ -149,13 +169,64 @@ export function validateRaftClusterConfig(value) {
     }
     return {
         voters: [...voters],
+        workers: workers === undefined ? [] : [...workers],
         ...(jointWith === undefined ? {} : { jointWith: [...jointWith] }),
         endpoints: parsedEndpoints,
     };
 }
+function validateMembershipChange(value) {
+    if (!isMembershipChange(value)) {
+        throw new RaftError('invalid-state', 'Raft membership change is invalid');
+    }
+    return cloneMembershipChange(value);
+}
+function validatePeerEndpoint(value, label) {
+    if (!isRecord(value) || typeof value.host !== 'string' || value.host.length === 0) {
+        throw new RaftError('invalid-config', `Raft ${label} endpoint host is required`);
+    }
+    if (!isInteger(value.port, 1) || value.port > 65535) {
+        throw new RaftError('invalid-config', `Raft ${label} endpoint port is invalid`);
+    }
+    return { host: value.host, port: value.port };
+}
+function parseMembershipOptions(value) {
+    if (value === undefined)
+        return { timeoutMs: DEFAULT_MEMBERSHIP_TIMEOUT_MS };
+    if (typeof value === 'number') {
+        if (!isPositiveNumber(value)) {
+            throw new RaftError('invalid-config', 'Raft membership timeout must be positive');
+        }
+        return { timeoutMs: value };
+    }
+    if (!isRecord(value)) {
+        throw new RaftError('invalid-config', 'Raft membership options are invalid');
+    }
+    const timeoutMs = value.timeoutMs ?? DEFAULT_MEMBERSHIP_TIMEOUT_MS;
+    if (!isPositiveNumber(timeoutMs)) {
+        throw new RaftError('invalid-config', 'Raft membership timeout must be positive');
+    }
+    return value.authorization === undefined
+        ? { timeoutMs }
+        : { timeoutMs, authorization: value.authorization };
+}
+function buildMembershipChange(kind, nodeId, endpoint, authorization) {
+    return {
+        kind,
+        nodeId,
+        ...(endpoint === undefined ? {} : { endpoint: { host: endpoint.host, port: endpoint.port } }),
+        ...(authorization === undefined ? {} : { authorization }),
+    };
+}
 function cloneEntry(entry) {
     if (entry.config !== undefined) {
-        return { index: entry.index, term: entry.term, config: cloneClusterConfig(entry.config) };
+        return {
+            index: entry.index,
+            term: entry.term,
+            config: cloneClusterConfig(entry.config),
+            ...(entry.membership === undefined
+                ? {}
+                : { membership: cloneMembershipChange(entry.membership) }),
+        };
     }
     return entry.noop === true
         ? { index: entry.index, term: entry.term, command: entry.command, noop: true }
@@ -178,7 +249,14 @@ function validateEntry(value, expectedIndex) {
         if (value.noop === true) {
             throw new RaftError('invalid-state', 'Raft log entry cannot be both noop and a config change');
         }
-        return { index, term, config: validateRaftClusterConfig(value.config) };
+        const config = validateRaftClusterConfig(value.config);
+        if (value.membership !== undefined) {
+            return { index, term, config, membership: validateMembershipChange(value.membership) };
+        }
+        return { index, term, config };
+    }
+    if (value.membership !== undefined) {
+        throw new RaftError('invalid-state', 'Raft membership change requires a configuration entry');
     }
     return value.noop === true ? { index, term, command, noop: true } : { index, term, command };
 }
@@ -280,8 +358,11 @@ export class RaftNode {
     snapshotThreshold;
     onError;
     onConfigChange;
+    membershipPolicy;
+    wallClock;
     initialConfig;
     initialLearner;
+    retiring = new Set();
     clusterConfig;
     learnerValue;
     membershipBusy = false;
@@ -320,7 +401,7 @@ export class RaftNode {
     pending = new Map();
     rpcCancels = new Set();
     constructor(options) {
-        const { id, voters, initialEndpoints, learner = false, transport, storage, initialState, onApply, clock = systemRaftClock, random = Math.random, heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS, electionTimeoutMs = DEFAULT_ELECTION_TIMEOUT_MS, leaseDurationMs = DEFAULT_LEASE_DURATION_MS, handoffDelayMs = DEFAULT_HANDOFF_DELAY_MS, rpcTimeoutMs = DEFAULT_RPC_TIMEOUT_MS, maxEntriesPerAppend = DEFAULT_MAX_ENTRIES_PER_APPEND, snapshotThreshold = DEFAULT_SNAPSHOT_THRESHOLD_ENTRIES, onError, onConfigChange, } = options;
+        const { id, voters, workers = [], initialEndpoints, learner = false, transport, storage, initialState, onApply, clock = systemRaftClock, random = Math.random, heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS, electionTimeoutMs = DEFAULT_ELECTION_TIMEOUT_MS, leaseDurationMs = DEFAULT_LEASE_DURATION_MS, handoffDelayMs = DEFAULT_HANDOFF_DELAY_MS, rpcTimeoutMs = DEFAULT_RPC_TIMEOUT_MS, maxEntriesPerAppend = DEFAULT_MAX_ENTRIES_PER_APPEND, snapshotThreshold = DEFAULT_SNAPSHOT_THRESHOLD_ENTRIES, onError, onConfigChange, membershipPolicy, wallClock = () => Date.now(), } = options;
         if (typeof id !== 'string' || id.length === 0)
             throw new RaftError('invalid-config', 'Raft node id is required');
         if (!Array.isArray(voters) || voters.length === 0) {
@@ -331,8 +412,25 @@ export class RaftNode {
         if (voters.some((voter) => typeof voter !== 'string' || voter.length === 0)) {
             throw new RaftError('invalid-config', 'Raft voter ids must be non-empty strings');
         }
-        if (!voters.includes(id))
-            throw new RaftError('invalid-config', 'Raft node id must be one of the voters');
+        if (!Array.isArray(workers)) {
+            throw new RaftError('invalid-config', 'Raft workers must be an array');
+        }
+        if (new Set(workers).size !== workers.length)
+            throw new RaftError('invalid-config', 'Raft workers must be unique');
+        if (workers.some((worker) => typeof worker !== 'string' || worker.length === 0)) {
+            throw new RaftError('invalid-config', 'Raft worker ids must be non-empty strings');
+        }
+        if (!voters.includes(id) && !workers.includes(id) && learner !== true) {
+            throw new RaftError('invalid-config', 'Raft node id must be a configured voter or worker');
+        }
+        if (typeof wallClock !== 'function') {
+            throw new RaftError('invalid-config', 'Raft wallClock must be a function');
+        }
+        if (membershipPolicy !== undefined &&
+            (typeof membershipPolicy.authorizeIngress !== 'function' ||
+                typeof membershipPolicy.authorizeApply !== 'function')) {
+            throw new RaftError('invalid-config', 'Raft membershipPolicy is invalid');
+        }
         if (!isPositiveNumber(heartbeatIntervalMs) || !isPositiveNumber(electionTimeoutMs)) {
             throw new RaftError('invalid-config', 'Raft heartbeat and election timeouts must be positive numbers');
         }
@@ -375,7 +473,7 @@ export class RaftNode {
             endpoints[peerId] = { host: raw.host, port: raw.port };
         }
         this.id = id;
-        this.initialConfig = { voters: [...voters], endpoints };
+        this.initialConfig = { voters: [...voters], workers: [...workers], endpoints };
         this.clusterConfig = cloneClusterConfig(this.initialConfig);
         this.initialLearner = learner === true;
         this.learnerValue = learner === true;
@@ -394,9 +492,20 @@ export class RaftNode {
         this.snapshotThreshold = snapshotThreshold;
         this.onError = onError;
         this.onConfigChange = onConfigChange;
+        this.membershipPolicy = membershipPolicy;
+        this.wallClock = wallClock;
     }
     get voters() {
         return [...this.clusterConfig.voters];
+    }
+    get workers() {
+        return [...workersOf(this.clusterConfig)];
+    }
+    get membershipRole() {
+        return membershipRoleOf(this.clusterConfig, this.id);
+    }
+    roleOf(nodeId) {
+        return membershipRoleOf(this.clusterConfig, nodeId);
     }
     get quorum() {
         return Math.floor(this.clusterConfig.voters.length / 2) + 1;
@@ -461,6 +570,7 @@ export class RaftNode {
         this.active = false;
         this.roleValue = 'follower';
         this.leaderIdValue = null;
+        this.retiring.clear();
         this.rejectAllPending(new RaftError('stopped', `Raft node ${this.id} stopped`));
         this.rejectMatchWaiters(new RaftError('stopped', `Raft node ${this.id} stopped`));
         this.stopPromise = Promise.resolve();
@@ -588,6 +698,8 @@ export class RaftNode {
             term: this.currentTerm,
             leaderId: this.leaderIdValue,
             voters: [...this.voters],
+            workers: [...this.workers],
+            membershipRole: this.membershipRole,
             quorum: this.quorum,
             ...(this.jointWith === undefined ? {} : { jointWith: this.jointWith }),
             commitIndex: this.commitIndexValue,
@@ -605,50 +717,41 @@ export class RaftNode {
     }
     /**
      * Add one voter with a learner catch-up phase followed by joint consensus.
-     * Only an active leader may call this; voters are never removed.
+     * `timeoutOrOptions` accepts either the legacy timeout in milliseconds or
+     * options carrying a plugin authorization context.
      */
-    async addVoter(voterId, endpoint, timeoutMs = DEFAULT_MEMBERSHIP_TIMEOUT_MS) {
+    async addVoter(voterId, endpoint, timeoutOrOptions = DEFAULT_MEMBERSHIP_TIMEOUT_MS) {
+        const options = parseMembershipOptions(timeoutOrOptions);
         if (this.stopped)
             throw new RaftError('stopped', `Raft node ${this.id} is stopped`);
         this.assertActiveLeader();
         if (typeof voterId !== 'string' || voterId.length === 0 || voterId === this.id) {
             throw new RaftError('invalid-config', 'Raft voter id is invalid');
         }
-        if (typeof endpoint.host !== 'string' || endpoint.host.length === 0) {
-            throw new RaftError('invalid-config', 'Raft voter endpoint host is required');
-        }
-        if (!isInteger(endpoint.port, 1) || endpoint.port > 65535) {
-            throw new RaftError('invalid-config', 'Raft voter endpoint port is invalid');
-        }
-        if (!isPositiveNumber(timeoutMs)) {
-            throw new RaftError('invalid-config', 'Raft membership timeout must be positive');
-        }
-        if (!this.clusterConfig.voters.includes(this.id)) {
-            throw new RaftError('invalid-config', 'Only a voting member can add voters');
-        }
-        if (this.membershipBusy) {
-            throw new RaftError('invalid-config', 'A Raft membership change is already in progress');
-        }
+        const targetEndpoint = validatePeerEndpoint(endpoint, 'voter');
+        this.assertMembershipLeader();
+        const command = buildMembershipChange('voter.add', voterId, targetEndpoint, options.authorization);
         this.membershipBusy = true;
         try {
+            await this.authorizeMembershipIngress(command);
+            this.assertActiveLeader();
             if (this.clusterConfig.jointWith !== undefined) {
-                await this.appendConfigEntry({
-                    voters: [...this.clusterConfig.voters],
-                    endpoints: { ...this.clusterConfig.endpoints },
-                }, timeoutMs);
+                await this.appendConfigEntry(this.configWithoutJoint(), options.timeoutMs);
             }
-            const targetEndpoint = { host: endpoint.host, port: endpoint.port };
+            const metadata = this.membershipMetadata(command);
             if (this.clusterConfig.voters.includes(voterId)) {
                 const existing = this.clusterConfig.endpoints[voterId];
                 if (existing?.host === targetEndpoint.host && existing.port === targetEndpoint.port)
                     return;
                 await this.appendConfigEntry({
                     voters: [...this.clusterConfig.voters],
+                    workers: [...workersOf(this.clusterConfig)],
                     endpoints: { ...this.clusterConfig.endpoints, [voterId]: targetEndpoint },
-                }, timeoutMs);
+                }, options.timeoutMs, metadata);
                 return;
             }
             const oldVoters = [...this.clusterConfig.voters];
+            const workers = [...workersOf(this.clusterConfig)];
             const endpoints = { ...this.clusterConfig.endpoints, [voterId]: targetEndpoint };
             this.learners.add(voterId);
             if (!this.peerState.has(voterId)) {
@@ -665,18 +768,183 @@ export class RaftNode {
                     state.dirty = true;
             }
             this.kickPeer(voterId);
-            await this.waitForMatch(voterId, this.lastLogIndex, timeoutMs);
+            await this.waitForMatch(voterId, this.lastLogIndex, options.timeoutMs);
             await this.appendConfigEntry({
                 voters: [...oldVoters, voterId],
                 jointWith: oldVoters,
+                workers,
                 endpoints,
-            }, timeoutMs);
-            await this.appendConfigEntry({ voters: [...oldVoters, voterId], endpoints }, timeoutMs);
+            }, options.timeoutMs, metadata);
+            await this.appendConfigEntry({ voters: [...oldVoters, voterId], workers, endpoints }, options.timeoutMs);
             this.learners.delete(voterId);
+            this.syncPeerState();
         }
         finally {
             this.membershipBusy = false;
         }
+    }
+    /** Remove one voter through a joint consensus transition. */
+    async removeVoter(voterId, timeoutOrOptions = DEFAULT_MEMBERSHIP_TIMEOUT_MS) {
+        const options = parseMembershipOptions(timeoutOrOptions);
+        if (this.stopped)
+            throw new RaftError('stopped', `Raft node ${this.id} is stopped`);
+        this.assertActiveLeader();
+        if (typeof voterId !== 'string' || voterId.length === 0) {
+            throw new RaftError('invalid-config', 'Raft voter id is invalid');
+        }
+        this.assertMembershipLeader();
+        const command = buildMembershipChange('voter.remove', voterId, undefined, options.authorization);
+        this.membershipBusy = true;
+        try {
+            await this.authorizeMembershipIngress(command);
+            this.assertActiveLeader();
+            if (this.clusterConfig.jointWith !== undefined) {
+                await this.appendConfigEntry(this.configWithoutJoint(), options.timeoutMs);
+            }
+            const oldVoters = [...this.clusterConfig.voters];
+            if (!oldVoters.includes(voterId))
+                return;
+            const newVoters = oldVoters.filter((voter) => voter !== voterId);
+            if (newVoters.length === 0) {
+                throw new RaftError('invalid-config', 'Raft cluster must retain at least one voter');
+            }
+            const workers = [...workersOf(this.clusterConfig)];
+            const endpoints = { ...this.clusterConfig.endpoints };
+            const metadata = this.membershipMetadata(command);
+            await this.appendConfigEntry({ voters: newVoters, jointWith: oldVoters, workers, endpoints }, options.timeoutMs, metadata);
+            this.retiring.add(voterId);
+            try {
+                await this.appendConfigEntry({ voters: newVoters, workers, endpoints }, options.timeoutMs);
+            }
+            finally {
+                this.retiring.delete(voterId);
+                this.syncPeerState();
+            }
+        }
+        finally {
+            this.membershipBusy = false;
+        }
+    }
+    /** Add a worker to the replicated roster without changing voters or quorum. */
+    async addWorker(workerId, endpoint, timeoutOrOptions = DEFAULT_MEMBERSHIP_TIMEOUT_MS) {
+        const options = parseMembershipOptions(timeoutOrOptions);
+        if (this.stopped)
+            throw new RaftError('stopped', `Raft node ${this.id} is stopped`);
+        this.assertActiveLeader();
+        if (typeof workerId !== 'string' || workerId.length === 0 || workerId === this.id) {
+            throw new RaftError('invalid-config', 'Raft worker id is invalid');
+        }
+        const targetEndpoint = endpoint === undefined ? undefined : validatePeerEndpoint(endpoint, 'worker');
+        this.assertMembershipLeader();
+        const command = buildMembershipChange('worker.add', workerId, targetEndpoint, options.authorization);
+        this.membershipBusy = true;
+        try {
+            await this.authorizeMembershipIngress(command);
+            this.assertActiveLeader();
+            if (this.clusterConfig.jointWith !== undefined) {
+                await this.appendConfigEntry(this.configWithoutJoint(), options.timeoutMs);
+            }
+            const workers = workersOf(this.clusterConfig);
+            const existingEndpoint = this.clusterConfig.endpoints[workerId];
+            const endpointChanged = targetEndpoint !== undefined &&
+                (existingEndpoint?.host !== targetEndpoint.host ||
+                    existingEndpoint.port !== targetEndpoint.port);
+            if (workers.includes(workerId)) {
+                if (!endpointChanged || targetEndpoint === undefined)
+                    return;
+                await this.appendConfigEntry({
+                    voters: [...this.clusterConfig.voters],
+                    workers: [...workers],
+                    endpoints: { ...this.clusterConfig.endpoints, [workerId]: targetEndpoint },
+                }, options.timeoutMs, this.membershipMetadata(command));
+                return;
+            }
+            await this.appendConfigEntry({
+                voters: [...this.clusterConfig.voters],
+                workers: [...workers, workerId],
+                endpoints: {
+                    ...this.clusterConfig.endpoints,
+                    ...(targetEndpoint === undefined ? {} : { [workerId]: targetEndpoint }),
+                },
+            }, options.timeoutMs, this.membershipMetadata(command));
+        }
+        finally {
+            this.membershipBusy = false;
+        }
+    }
+    /** Remove a worker from the replicated roster without changing voters or quorum. */
+    async removeWorker(workerId, timeoutOrOptions = DEFAULT_MEMBERSHIP_TIMEOUT_MS) {
+        const options = parseMembershipOptions(timeoutOrOptions);
+        if (this.stopped)
+            throw new RaftError('stopped', `Raft node ${this.id} is stopped`);
+        this.assertActiveLeader();
+        if (typeof workerId !== 'string' || workerId.length === 0) {
+            throw new RaftError('invalid-config', 'Raft worker id is invalid');
+        }
+        this.assertMembershipLeader();
+        const command = buildMembershipChange('worker.remove', workerId, undefined, options.authorization);
+        this.membershipBusy = true;
+        try {
+            await this.authorizeMembershipIngress(command);
+            this.assertActiveLeader();
+            if (this.clusterConfig.jointWith !== undefined) {
+                await this.appendConfigEntry(this.configWithoutJoint(), options.timeoutMs);
+            }
+            const workers = workersOf(this.clusterConfig);
+            if (!workers.includes(workerId))
+                return;
+            this.retiring.add(workerId);
+            try {
+                await this.appendConfigEntry({
+                    voters: [...this.clusterConfig.voters],
+                    workers: workers.filter((worker) => worker !== workerId),
+                    endpoints: { ...this.clusterConfig.endpoints },
+                }, options.timeoutMs, this.membershipMetadata(command));
+            }
+            finally {
+                this.retiring.delete(workerId);
+                this.syncPeerState();
+            }
+        }
+        finally {
+            this.membershipBusy = false;
+        }
+    }
+    assertMembershipLeader() {
+        if (!this.isQuorumMember(this.id)) {
+            throw new RaftError('invalid-config', 'Only a voting member can change cluster membership');
+        }
+        if (this.membershipBusy) {
+            throw new RaftError('invalid-config', 'A Raft membership change is already in progress');
+        }
+    }
+    membershipMetadata(command) {
+        if (command.authorization === undefined && this.membershipPolicy === undefined)
+            return undefined;
+        return command;
+    }
+    async authorizeMembershipIngress(command) {
+        if (this.membershipPolicy === undefined)
+            return;
+        let result;
+        try {
+            result = await this.membershipPolicy.authorizeIngress(command, this.stateValue, this.wallClock());
+        }
+        catch (error) {
+            throw new RaftError('unauthorized', 'Raft membership authorization failed', {
+                cause: error,
+            });
+        }
+        if (!result.ok) {
+            throw new RaftError('unauthorized', `Raft membership rejected (${result.code}): ${result.message}`);
+        }
+    }
+    configWithoutJoint() {
+        return {
+            voters: [...this.clusterConfig.voters],
+            workers: [...workersOf(this.clusterConfig)],
+            endpoints: { ...this.clusterConfig.endpoints },
+        };
     }
     waitForMatch(peerId, targetIndex, timeoutMs) {
         if ((this.peerState.get(peerId)?.matchIndex ?? 0) >= targetIndex)
@@ -692,14 +960,19 @@ export class RaftNode {
             this.matchWaiters.set(peerId, { targetIndex, resolve, reject, timer });
         });
     }
-    async appendConfigEntry(config, timeoutMs) {
+    async appendConfigEntry(config, timeoutMs, membership) {
         this.assertActiveLeader();
-        if (!this.clusterConfig.voters.includes(this.id)) {
+        if (!this.isQuorumMember(this.id)) {
             throw new RaftError('invalid-config', 'Only a voting member can change the configuration');
         }
         const term = this.currentTerm;
         const index = this.lastLogIndex + 1;
-        this.log.push({ index, term, config: cloneClusterConfig(config) });
+        this.log.push({
+            index,
+            term,
+            config: cloneClusterConfig(config),
+            ...(membership === undefined ? {} : { membership: cloneMembershipChange(membership) }),
+        });
         this.refreshConfigFromLog();
         let resolvePending;
         let rejectPending;
@@ -751,8 +1024,11 @@ export class RaftNode {
         const request = validateVoteRequest(input);
         if (this.stopped)
             throw new RaftError('stopped', `Raft node ${this.id} is stopped`);
+        const config = this.clusterConfig;
+        const selfIsQuorumMember = config.voters.includes(this.id) || (config.jointWith?.includes(this.id) ?? false);
         if (this.learnerValue ||
-            !this.clusterConfig.voters.includes(request.candidateId) ||
+            !selfIsQuorumMember ||
+            !config.voters.includes(request.candidateId) ||
             request.candidateId === this.id) {
             return { term: this.currentTerm, voteGranted: false };
         }
@@ -796,8 +1072,9 @@ export class RaftNode {
         const request = validateAppendEntriesRequest(input);
         if (this.stopped)
             throw new RaftError('stopped', `Raft node ${this.id} is stopped`);
-        if (request.leaderId === this.id ||
-            (!this.learnerValue && !this.clusterConfig.voters.includes(request.leaderId))) {
+        const leaderIsMember = this.clusterConfig.voters.includes(request.leaderId) ||
+            (this.clusterConfig.jointWith?.includes(request.leaderId) ?? false);
+        if (request.leaderId === this.id || (!this.learnerValue && !leaderIsMember)) {
             return { term: this.currentTerm, success: false };
         }
         if (request.term < this.currentTerm)
@@ -1008,9 +1285,8 @@ export class RaftNode {
             this.snapshotValue = snapshotValue;
             this.log = parsedEntries;
             this.refreshConfigFromLog();
-            if (votedFor !== null &&
-                (typeof votedFor !== 'string' || !this.clusterConfig.voters.includes(votedFor))) {
-                throw new RaftError('invalid-state', 'Persisted Raft votedFor is not a configured voter');
+            if (votedFor !== null && (typeof votedFor !== 'string' || votedFor.length === 0)) {
+                throw new RaftError('invalid-state', 'Persisted Raft votedFor is invalid');
             }
             this.votedForValue = votedFor;
             this.durableLastIndex = lastIndex;
@@ -1037,9 +1313,8 @@ export class RaftNode {
         this.snapshotValue = null;
         this.log = parsedLog;
         this.refreshConfigFromLog();
-        if (votedFor !== null &&
-            (typeof votedFor !== 'string' || !this.clusterConfig.voters.includes(votedFor))) {
-            throw new RaftError('invalid-state', 'Persisted Raft votedFor is not a configured voter');
+        if (votedFor !== null && (typeof votedFor !== 'string' || votedFor.length === 0)) {
+            throw new RaftError('invalid-state', 'Persisted Raft votedFor is invalid');
         }
         this.votedForValue = votedFor;
         this.durableLastIndex = parsedLog.length;
@@ -1112,6 +1387,7 @@ export class RaftNode {
         this.active = false;
         this.roleValue = 'follower';
         this.leaderIdValue = null;
+        this.retiring.clear();
         this.rejectAllPending(wrapped);
         this.rejectMatchWaiters(wrapped);
         this.membershipBusy = false;
@@ -1154,7 +1430,38 @@ export class RaftNode {
                 this.failFatal('invalid-state', new RaftError('invalid-state', 'Committed Raft log entry is missing'));
                 return;
             }
-            if (entry.noop !== true && entry.config === undefined) {
+            if (entry.config !== undefined) {
+                const membership = entry.membership;
+                if (membership !== undefined) {
+                    if (this.membershipPolicy !== undefined) {
+                        let result;
+                        try {
+                            result = await this.membershipPolicy.authorizeApply(membership, this.stateValue);
+                        }
+                        catch (error) {
+                            this.failFatal('apply', error);
+                            return;
+                        }
+                        if (!result.ok) {
+                            this.failFatal('apply', new RaftError('apply', `Raft membership authorization failed (${result.code}): ${result.message}`));
+                            return;
+                        }
+                    }
+                    if (membership.authorization !== undefined) {
+                        try {
+                            this.stateValue = await this.onApply(this.stateValue, {
+                                ...entry,
+                                command: membership,
+                            });
+                        }
+                        catch (error) {
+                            this.failFatal('apply', error);
+                            return;
+                        }
+                    }
+                }
+            }
+            else if (entry.noop !== true) {
                 try {
                     const nextState = await this.onApply(this.stateValue, entry);
                     this.stateValue = nextState;
@@ -1166,20 +1473,65 @@ export class RaftNode {
             }
             this.lastAppliedValue = nextIndex;
             this.resolveApplied(nextIndex, entry.term);
+            if (entry.config !== undefined &&
+                entry.config.jointWith === undefined &&
+                this.roleValue === 'leader' &&
+                !this.clusterConfig.voters.includes(this.id)) {
+                await this.stepDown(this.currentTerm, null);
+            }
         }
         if (!this.stopped && this.log.length >= this.snapshotThreshold) {
             await this.compactLog();
         }
     }
-    otherVoters() {
-        return this.clusterConfig.voters.filter((voter) => voter !== this.id);
+    quorumMembers() {
+        const config = this.clusterConfig;
+        return [...new Set([...config.voters, ...(config.jointWith ?? [])])];
+    }
+    isQuorumMember(nodeId) {
+        return (this.clusterConfig.voters.includes(nodeId) ||
+            (this.clusterConfig.jointWith?.includes(nodeId) ?? false));
+    }
+    otherQuorumMembers() {
+        return this.quorumMembers().filter((member) => member !== this.id);
+    }
+    /** Voters, joint voters, workers, learners and retiring nodes receive replication. */
+    replicationTargets() {
+        const config = this.clusterConfig;
+        return [
+            ...new Set([
+                ...config.voters,
+                ...(config.jointWith ?? []),
+                ...workersOf(config),
+                ...this.learners,
+                ...this.retiring,
+            ]),
+        ];
     }
     replicationPeers() {
-        const peers = new Set(this.otherVoters());
-        for (const learner of this.learners)
-            if (learner !== this.id)
-                peers.add(learner);
-        return [...peers];
+        return this.replicationTargets().filter((peer) => peer !== this.id);
+    }
+    syncPeerState() {
+        if (this.stopped || this.roleValue !== 'leader')
+            return;
+        const targets = new Set(this.replicationTargets());
+        for (const peer of [...this.peerState.keys()]) {
+            if (!targets.has(peer)) {
+                this.peerState.delete(peer);
+                this.contacts.delete(peer);
+            }
+        }
+        for (const peer of targets) {
+            if (peer === this.id || this.peerState.has(peer))
+                continue;
+            this.peerState.set(peer, {
+                nextIndex: this.lastLogIndex + 1,
+                matchIndex: 0,
+                dirty: true,
+                busy: false,
+            });
+            this.kickPeer(peer);
+        }
     }
     termAt(index) {
         if (index <= 0)
@@ -1247,9 +1599,11 @@ export class RaftNode {
         let limit = Number.POSITIVE_INFINITY;
         for (const voters of this.quorumSets()) {
             const needed = Math.floor(voters.length / 2) + 1;
-            const times = [now];
+            const times = [];
             for (const voter of voters) {
-                if (voter !== this.id)
+                if (voter === this.id)
+                    times.push(now);
+                else
                     times.push(this.contacts.get(voter) ?? Number.NEGATIVE_INFINITY);
             }
             times.sort((left, right) => right - left);
@@ -1283,6 +1637,12 @@ export class RaftNode {
             return false;
         if (left.voters.some((voter, index) => right.voters[index] !== voter))
             return false;
+        const leftWorkers = workersOf(left);
+        const rightWorkers = workersOf(right);
+        if (leftWorkers.length !== rightWorkers.length)
+            return false;
+        if (leftWorkers.some((worker, index) => rightWorkers[index] !== worker))
+            return false;
         const leftJoint = left.jointWith ?? [];
         const rightJoint = right.jointWith ?? [];
         if (leftJoint.length !== rightJoint.length)
@@ -1308,15 +1668,18 @@ export class RaftNode {
                 break;
             }
         }
+        const includesSelf = (config) => config.voters.includes(this.id) || workersOf(config).includes(this.id);
         const wasVoter = !this.learnerValue && this.canCampaign();
         this.learnerValue =
             this.initialLearner &&
-                !(this.snapshotValue?.config.voters.includes(this.id) ?? false) &&
-                !this.log.some((entry) => entry.config?.voters.includes(this.id));
+                !(this.snapshotValue !== null && includesSelf(this.snapshotValue.config)) &&
+                !this.log.some((entry) => entry.config !== undefined && includesSelf(entry.config));
         const changed = !this.configEquals(this.clusterConfig, next);
         this.clusterConfig = next;
         if (changed)
             this.onConfigChange?.(cloneClusterConfig(next));
+        if (this.roleValue === 'leader')
+            this.syncPeerState();
         if (wasVoter !== this.canCampaign()) {
             if (this.canCampaign())
                 this.resetElectionTimer();
@@ -1503,13 +1866,13 @@ export class RaftNode {
             return;
         }
         this.resetElectionTimer();
-        if (this.quorum === 1) {
+        if (this.hasQuorum(this.electionVotes)) {
             await this.becomeLeader(term, token);
             return;
         }
         const lastLogIndex = this.lastLogIndex;
         const lastLogTerm = this.termAt(lastLogIndex);
-        for (const peer of this.otherVoters()) {
+        for (const peer of this.otherQuorumMembers()) {
             void this.callWithTimeout((signal) => this.transport.requestVote(peer, { term, candidateId: this.id, lastLogIndex, lastLogTerm }, signal))
                 .then((response) => this.onRequestVoteResponse(peer, term, token, response))
                 .catch(() => undefined);
@@ -1548,16 +1911,20 @@ export class RaftNode {
         this.active = false;
         this.electedAt = this.clock.now();
         this.handoffUntilValue =
-            this.electedAt + (this.clusterConfig.voters.length === 1 ? 0 : this.handoffDelayMs);
+            this.electedAt +
+                (this.clusterConfig.voters.length === 1 && this.clusterConfig.jointWith === undefined
+                    ? 0
+                    : this.handoffDelayMs);
         this.peerState.clear();
         this.learners.clear();
+        this.retiring.clear();
         this.rejectMatchWaiters(new RaftError('leadership-lost', `Raft node ${this.id} lost leadership`));
         this.membershipBusy = false;
         this.contacts.clear();
-        for (const voter of this.voters) {
-            if (voter === this.id)
+        for (const peer of this.replicationTargets()) {
+            if (peer === this.id)
                 continue;
-            this.peerState.set(voter, {
+            this.peerState.set(peer, {
                 nextIndex: this.lastLogIndex + 1,
                 matchIndex: 0,
                 dirty: false,
@@ -1584,6 +1951,7 @@ export class RaftNode {
                 term,
                 config: {
                     voters: [...this.clusterConfig.voters],
+                    workers: [...workersOf(this.clusterConfig)],
                     endpoints: { ...this.clusterConfig.endpoints },
                 },
             });
@@ -1623,6 +1991,7 @@ export class RaftNode {
         this.leaderIdValue = newLeaderId;
         this.peerState.clear();
         this.learners.clear();
+        this.retiring.clear();
         this.rejectMatchWaiters(new RaftError('leadership-lost', `Raft node ${this.id} lost leadership`));
         this.membershipBusy = false;
         this.contacts.clear();
@@ -1648,8 +2017,8 @@ export class RaftNode {
             const replicas = new Set();
             if (index <= this.durableLastIndex)
                 replicas.add(this.id);
-            for (const peer of this.otherVoters()) {
-                if ((this.peerState.get(peer)?.matchIndex ?? 0) >= index)
+            for (const [peer, state] of this.peerState) {
+                if (state.matchIndex >= index)
                     replicas.add(peer);
             }
             if (this.hasQuorum(replicas)) {
@@ -1667,8 +2036,12 @@ export class RaftNode {
     }
     kickPeer(peer) {
         const state = this.peerState.get(peer);
-        if (state === undefined || this.stopped || this.roleValue !== 'leader')
+        if (state === undefined ||
+            this.stopped ||
+            this.roleValue !== 'leader' ||
+            !this.replicationTargets().includes(peer)) {
             return;
+        }
         state.dirty = true;
         if (state.busy)
             return;
@@ -1680,7 +2053,11 @@ export class RaftNode {
         });
     }
     async pumpPeer(peer, state) {
-        while (!this.stopped && this.roleValue === 'leader' && state.dirty) {
+        while (!this.stopped &&
+            this.roleValue === 'leader' &&
+            state.dirty &&
+            this.peerState.get(peer) === state &&
+            this.replicationTargets().includes(peer)) {
             state.dirty = false;
             const term = this.currentTerm;
             const durableLimit = Math.min(this.lastLogIndex, this.durableLastIndex);

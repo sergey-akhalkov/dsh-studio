@@ -1,5 +1,7 @@
+import { type MembershipAuthorizationPolicy, type MembershipChange, type MembershipChangeOptions, type MembershipRole } from './membership.js';
+export * from './membership.js';
 export type RaftRole = 'follower' | 'candidate' | 'leader';
-export type RaftErrorCode = 'invalid-config' | 'invalid-state' | 'invalid-rpc' | 'storage' | 'apply' | 'not-leader' | 'handoff' | 'lease-expired' | 'leadership-lost' | 'stopped' | 'timeout';
+export type RaftErrorCode = 'invalid-config' | 'invalid-state' | 'invalid-rpc' | 'storage' | 'apply' | 'not-leader' | 'handoff' | 'lease-expired' | 'leadership-lost' | 'stopped' | 'timeout' | 'unauthorized';
 export declare class RaftError extends Error {
     readonly code: RaftErrorCode;
     readonly name = "RaftError";
@@ -11,9 +13,15 @@ export interface RaftPeerEndpoint {
     readonly host: string;
     readonly port: number;
 }
-/** Voter set and peer endpoints; `jointWith` marks an in-progress joint consensus change. */
+/**
+ * Voter set, worker roster and peer endpoints. Voters alone define quorum;
+ * `workers` are non-voting replicas that can still be voters (role `both`).
+ * `jointWith` marks an in-progress joint consensus change whose second voter
+ * set is required to agree alongside `voters`.
+ */
 export interface RaftClusterConfig {
     readonly voters: readonly string[];
+    readonly workers?: readonly string[];
     readonly jointWith?: readonly string[];
     readonly endpoints: Readonly<Record<string, RaftPeerEndpoint>>;
 }
@@ -23,6 +31,8 @@ export interface LogEntry {
     readonly command?: unknown;
     readonly noop?: true;
     readonly config?: RaftClusterConfig;
+    /** Membership change context replicated only on config entries. */
+    readonly membership?: MembershipChange;
 }
 export interface ProposalResult {
     readonly index: number;
@@ -83,6 +93,8 @@ export interface RaftStatus {
     readonly term: number;
     readonly leaderId: string | null;
     readonly voters: readonly string[];
+    readonly workers: readonly string[];
+    readonly membershipRole: MembershipRole | undefined;
     readonly quorum: number;
     readonly jointWith?: readonly string[];
     readonly commitIndex: number;
@@ -98,6 +110,8 @@ export interface RaftStatus {
 export interface RaftOptions<TState> {
     readonly id: string;
     readonly voters: readonly string[];
+    /** Initial worker roster; a node may be voter-only, worker-only, or both. */
+    readonly workers?: readonly string[];
     /** Initial endpoints for the constructor voters; static mTLS mode may omit them. */
     readonly initialEndpoints?: Readonly<Record<string, RaftPeerEndpoint>>;
     /** A new node that must receive a configuration entry containing itself before campaigning. */
@@ -122,6 +136,13 @@ export interface RaftOptions<TState> {
     readonly onError?: (error: unknown) => void;
     /** Observes the active or joint configuration after it changes in the log. */
     readonly onConfigChange?: (config: RaftClusterConfig) => void;
+    /**
+     * Optional plugin policy for membership changes. Omitted keeps the no-policy
+     * path (for example Telegram) free of authorization proofs.
+     */
+    readonly membershipPolicy?: MembershipAuthorizationPolicy<TState>;
+    /** Wall clock used only for leader ingress freshness checks; defaults to Date.now. */
+    readonly wallClock?: () => number;
 }
 export declare const RAFT_STATE_FORMAT = "dsh-mesh-raft-state";
 export declare const RAFT_STATE_VERSION = 2;
@@ -171,8 +192,11 @@ export declare class RaftNode<TState> {
     private readonly snapshotThreshold;
     private readonly onError;
     private readonly onConfigChange;
+    private readonly membershipPolicy;
+    private readonly wallClock;
     private readonly initialConfig;
     private readonly initialLearner;
+    private readonly retiring;
     private clusterConfig;
     private learnerValue;
     private membershipBusy;
@@ -212,6 +236,9 @@ export declare class RaftNode<TState> {
     private readonly rpcCancels;
     constructor(options: RaftOptions<TState>);
     get voters(): readonly string[];
+    get workers(): readonly string[];
+    get membershipRole(): MembershipRole | undefined;
+    roleOf(nodeId: string): MembershipRole | undefined;
     get quorum(): number;
     get jointWith(): readonly string[] | undefined;
     get clusterEndpoints(): Readonly<Record<string, RaftPeerEndpoint>>;
@@ -249,9 +276,20 @@ export declare class RaftNode<TState> {
     get isLearner(): boolean;
     /**
      * Add one voter with a learner catch-up phase followed by joint consensus.
-     * Only an active leader may call this; voters are never removed.
+     * `timeoutOrOptions` accepts either the legacy timeout in milliseconds or
+     * options carrying a plugin authorization context.
      */
-    addVoter(voterId: string, endpoint: RaftPeerEndpoint, timeoutMs?: number): Promise<void>;
+    addVoter(voterId: string, endpoint: RaftPeerEndpoint, timeoutOrOptions?: number | MembershipChangeOptions): Promise<void>;
+    /** Remove one voter through a joint consensus transition. */
+    removeVoter(voterId: string, timeoutOrOptions?: number | MembershipChangeOptions): Promise<void>;
+    /** Add a worker to the replicated roster without changing voters or quorum. */
+    addWorker(workerId: string, endpoint?: RaftPeerEndpoint, timeoutOrOptions?: number | MembershipChangeOptions): Promise<void>;
+    /** Remove a worker from the replicated roster without changing voters or quorum. */
+    removeWorker(workerId: string, timeoutOrOptions?: number | MembershipChangeOptions): Promise<void>;
+    private assertMembershipLeader;
+    private membershipMetadata;
+    private authorizeMembershipIngress;
+    private configWithoutJoint;
     private waitForMatch;
     private appendConfigEntry;
     /** Inbound authenticated RequestVote handler for Raft peers. */
@@ -267,8 +305,13 @@ export declare class RaftNode<TState> {
     private resolveApplied;
     private kickApply;
     private applyLoop;
-    private otherVoters;
+    private quorumMembers;
+    private isQuorumMember;
+    private otherQuorumMembers;
+    /** Voters, joint voters, workers, learners and retiring nodes receive replication. */
+    private replicationTargets;
     private replicationPeers;
+    private syncPeerState;
     private termAt;
     private entryAt;
     private configAt;
