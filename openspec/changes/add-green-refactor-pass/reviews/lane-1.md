@@ -2,11 +2,12 @@
 
 - **Change**: `add-green-refactor-pass`
 - **Lane**: 1 (tasks 1.1–1.2)
-- **Reviewers**: fresh read-only `subagent_codex` sessions
-  `lane-reviewer-green-pass` (initial) and `lane-rereviewer-green-pass` (repair check); author
-  is `lead`
+- **Reviewers**: fresh read-only `subagent_codex` sessions `lane-reviewer-green-pass` (initial),
+  `lane-rereviewer-green-pass` (first repair), `lane-checker-green-pass` (post-integration
+  repair) and `lane-checker-green-pass-2` (final check); author is `lead`
 - **Base**: `914b4a005a6ad66f9e101bd7e48a409cfc407108`
-- **Reviewed commit**: `788446ecc` (initial lane commit at `1ae7170ea`)
+- **Reviewed commit**: `80a45489e` (initial lane commit `1ae7170ea`; first PASS `788446ecc`;
+  integration repair `81d4e4bfd`; vendor sync `80a45489e`)
 - **Verdict**: PASS
 
 ## Findings and closure
@@ -28,3 +29,13 @@ Vitest because the tests write files.
 The author also ran the bounded task-scoped simplification pass after GREEN and recorded that no
 further safe task-scoped simplification remained in the guidance, rulebook summaries or test
 assertions.
+
+Later, the integration review at `9bc3276b7` found two semantic losses from the guidance
+compression: parallel-lane environment isolation and the reviewed-commit Git-diff currentness
+rule. Commit `81d4e4bfd` restored both obligations and added guarding tests (test-first RED
+observed), keeping guidance at 10,225 of 10,240 UTF-8 bytes. The next lane check found the
+setup-vendored copy still stale; commit `80a45489e` regenerated it. The final fresh read-only
+review returned PASS, confirming source and vendored copies are byte-identical, both prior
+findings stay closed, assertions fail on rollback, tasks 1.1–1.2 remain complete and the
+guidance uses LF with a final newline. The author ran the narrow suites (25/25 passed); the
+reviewer did not rerun Vitest and only fetched Git refs, changing no files.
