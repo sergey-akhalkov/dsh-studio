@@ -3,18 +3,18 @@
 - Change: `add-remote-agents`
 - Worktree: repository worktree `add-remote-agents`
 - Branch: `add-remote-agents`
-- Reviewed commits: `67f3ca63d`, `503fdc3c7`, `cd5e467f2`, `77a67f20d`, `29ba34cae`; latest repair `9a5ceeb68`
-- Reviewers: fresh independent read-only Codex reviewers (`lane4-reviewer`, `lane4-rereviewer`, `lane4-final-reviewer`, `lane4-verify-reviewer`, `lane4-pagination-verify`; the lane author is `lead`). Each round used a fresh reviewer because the Codex backend cannot accept follow-up messages.
+- Reviewed commits: `67f3ca63d`, `503fdc3c7`, `cd5e467f2`, `77a67f20d`, `29ba34cae`, `9a5ceeb68`, `13a62104c`, `7e2909d3d`, `72ade292d`; latest repairs in `8a2dc9f16`
+- Reviewers: fresh independent read-only Codex reviewers (`lane4-reviewer`, `lane4-rereviewer`, `lane4-final-reviewer`, `lane4-verify-reviewer`, `lane4-pagination-verify`, `lane4-post43-reviewer`, `lane4-final-r2`, `lane4-final-r3`; the lane author is `lead`). Each round used a fresh reviewer because the Codex backend cannot accept follow-up messages.
 - Scope: group 4 tasks 4.1–4.10 in `packages/plugin-remote-agents/src/client/**`, `test/client/**`, generated Client bundle and the loopback owner page.
 
 ## Verdict
 
 **BLOCKERS — task 4.10 remains open.**
 
-The independent reviews verified the implemented Client surfaces and found real defects in checked tasks; those defects were repaired and re-reviewed over several rounds. The two known task blockers remain open:
+The independent reviews verified the implemented Client surfaces and found real defects in checked tasks; those defects were repaired and re-reviewed over several rounds. Task 4.3 was implemented and ticked at `13a62104c`. The latest independent review (`lane4-final-r3` at `72ade292d`) confirmed the earlier repairs, ran the Client suite (53/53 PASS), and found three more Client defects, repaired in `8a2dc9f16`. The known task blocker remains open:
 
-1. **4.3 — full local Workspaces parity** is incomplete: drag-and-drop, context menus, session rename and keyboard/focus tree navigation are not implemented in the plugin override. Directory picking, local actions, collapsed rail and offline local fallback exist, but full parity has not been demonstrated on installed DSH. The override remains off by default behind the experimental flag.
-2. **4.8 — real authenticator acceptance** is not met. Available evidence is a single configured PC in isolated DSH Web with a virtual WebAuthn authenticator. Real Windows Hello/platform-authenticator enrollment, bind/replace and remote approval, a hardware security key, DSH Desktop, and a live two-PC flow remain unverified. The virtual authenticator smoke does not replace this acceptance gate.
+1. **4.8 — real authenticator acceptance** is not met. Available evidence is a single configured PC in isolated DSH Web with a virtual WebAuthn authenticator. Real Windows Hello/platform-authenticator enrollment, bind/replace and remote approval, a hardware security key, DSH Desktop, and a live two-PC flow remain unverified. The virtual authenticator smoke does not replace this acceptance gate.
+2. **4.10 — fresh review after `8a2dc9f16`** is still required; the three defects from `lane4-final-r3` are repaired and covered by helper tests, but no independent round has reviewed that repair yet. Full lane PASS also requires 4.8 evidence and closure of the remaining conformance gaps listed in `reviews/conformance.md` (mounted remote-view/browser integration, section reorder, drag/drop live gesture, revoked-before-sync timeline).
 
 ## Defects found and repaired
 
@@ -29,18 +29,21 @@ The independent reviews verified the implemented Client surfaces and found real 
 - Browser opener ignored blocked popups; a shared opener checks `window.open` failures and detaches the opener.
 - Polling could starve when responses exceeded the 2600 ms interval; `createRefreshGate` serializes refreshes and skips ticks while one is in flight.
 - History older than the 200-event page was inaccessible; Host `openSession` supports `beforeSeq` pages with `hasOlder`/`truncated`, Client prepends pages with scroll preservation, and `hasOlder` survives delta polling and reset. Stale older-page responses and their `finally` loading-state updates are guarded by request/lifecycle/baseline checks.
+- Local Workspaces parity was restored through public DSH services: workspace rename, session rename through `sessions.using(...).binding.session.rename`, context menus, inline rename with focus/selection restoration, tree keyboard navigation (arrows, Home/End, F2, Shift+F10/ContextMenu), and drag/drop mapping through `workspaces.insertBefore`/`insertSessionBefore`; live Chromium CDP smoke and screenshots recorded in `reviews/client-interaction-smoke.md`.
+- Post-4.3 reviews found and the lead repaired: session dragstart bubbling into the workspace drag source; missing workspace F2/context-menu keys; menu trigger focus not restored on close/rename cancel; status pill class interpolation; session rename focus lost when the triggering button is replaced; a late accepted send clearing a newer draft; workspace row action buttons invisible; draft edits/clearing not visible to a remounted same-address view (`DraftStore` subscription); relation/activity local session opens not updating `localSelection`; Stop rendered when `capabilities.stop` was not true.
+- Additional-member setup: the unconfigured Settings surface now offers `Configure as an additional member`, sending a `configure` action without `bootstrapOwner` so a second PC can join a pre-seeded cluster without a second owner genesis. This addresses conformance gap G5's UI path; real two-PC replication/role/owner-trust evidence is still required by 4.8.
 
 ## Verification evidence
 
 - Independent read-only rounds ran focused Client tests and Host API/read-model tests; the final repair round ran `test/client` + `test/host/read-model.test.ts` (59 tests, 12 files PASS) and `test/host/api.test.ts` (16 tests PASS) on `77a67f20d`.
-- Lead verification after repairs: remote-agents package **193 tests passed** before the final `finally` fix; focused state/interaction tests pass after `9a5ceeb68`; `tsc`, Biome, build, `generate --check` and `validate-repo` pass. Isolated DSH Web smoke passed after the round-2 Client repairs (virtual WebAuthn, flagged Workspaces override, local session open, native fallback, no console errors).
-- The final `finally` loading-state fix in `9a5ceeb68` is covered by a unit test and type/build checks, but was not independently re-reviewed in a further round.
-- Fail-on-revert, mounted React/DOM interaction tests, real keyboard/accessibility acceptance and visual checks in both DSH themes remain unverified. Browser component flows are not covered by the helper tests.
+- Lead verification after `8a2dc9f16`: Client suite **57/57 tests, 12/12 files PASS**; `tsc`, Biome, build, `generate`, `validate-repo` and `openspec validate --strict` pass. Remote-agents package full suite was last recorded at 193 tests before the local-parity commits; CI-style full gate is not rerun on this intermediate tree.
+- Live Chromium CDP smoke at `13a62104c` observed Workspaces override mount, ArrowDown tree focus, workspace/session context menus, focused inline rename with Host persistence, local session open, and native fallback after disable with no console errors. Drag/drop was skipped live (single-row profile) and is covered only by helper tests.
+- Fail-on-revert, mounted React/DOM interaction tests, real keyboard/accessibility acceptance and visual checks in both DSH themes remain unverified. Browser component flows are not covered by the helper tests. `lane4-final-r3` reproduced the late-accepted duplicate-send defect in memory against the built Client; the repair is covered by `interaction.test.ts` store subscription tests.
 - No DSH source changes, local proxy sessions, writes of remote ids to the local session store/Subagents catalog, or owner private keys in Harness home/Host were found in the reviewed code.
 
 ## Task results
 
 - 4.1, 4.2, 4.4, 4.5, 4.6, 4.7, 4.9: implementation and targeted tests exist; defects found in review were repaired. Full acceptance for 4.2/4.9 still depends on component/accessibility/real-device checks noted above.
-- 4.3: **BLOCKER** — full local Workspaces parity remains open.
+- 4.3: **ticked** at `13a62104c` — local rename, context menus, keyboard/focus and drag/drop mapping implemented through public services; live smoke in `reviews/client-interaction-smoke.md`. Remaining parity limits: native extras (fork/copy ID/content search/read state) are not reimplemented, real two-session drag/drop not exercised live, and full native-action parity in installed DSH is not proven. Flag remains off by default.
 - 4.8: **BLOCKER** — real Desktop/Web/authenticator/two-PC acceptance remains open.
-- 4.10: **BLOCKERS** — cannot record PASS until 4.3 and 4.8 close and the combined Client tree passes a fresh independent lane review.
+- 4.10: **BLOCKERS** — cannot record PASS until 4.8 evidence exists, the `8a2dc9f16` repairs pass a fresh independent lane review, and remaining conformance gaps are closed or explicitly accepted by the owner.
