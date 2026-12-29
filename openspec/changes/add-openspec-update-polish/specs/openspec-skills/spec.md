@@ -58,10 +58,10 @@ change without editing accepted specs. The audit SHALL report each obligation as
 
 ### Requirement: Plan-only update polish and handoff
 
-After user confirmation, update polish SHALL edit planning artifacts one at a time, may create
+After user confirmation, update polish SHALL edit planning artifacts one at a time. It may create
 missing required planning artifacts, an already-approved tracked reference and the spec-review
-record when the active schema allows, and MUST NOT edit code, run implementation, perform lane or
-integration reviews, capture GIF or fabricate PASS or evidence. It SHALL require a fresh
+record when the schema allows. It MUST NOT edit code, run implementation or lane/integration
+reviews, capture GIF or fabricate PASS or evidence. It SHALL obtain and truthfully record a fresh
 independent spec review after material edits and leave execution work to Apply.
 
 #### Scenario: Missing execution work is not fabricated
@@ -69,8 +69,10 @@ independent spec review after material edits and leave execution work to Apply.
 - **WHEN** the audit finds missing lane reviews, integration review, GIF evidence or code changes
 - **THEN** the guidance requires recording them as unchecked tasks or findings and handing them to
   Apply or a verification pass
-- **AND** it forbids editing code, running implementation, marking PASS or capturing evidence
-  during Update
+- **AND** it forbids editing code, running implementation, marking lane or integration PASS or
+  capturing GIF during Update
+- **AND** only the actual verdict of the independent spec review required after material plan edits
+  may be recorded
 
 #### Scenario: Missing plan artifact or review record
 

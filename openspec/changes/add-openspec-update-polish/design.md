@@ -62,10 +62,10 @@ create missing required planning artifacts, copy an already-approved tracked ref
 the spec-review record; it must not invent approval, create `skipped` artifacts, alter accepted
 specs, reset checked implementation history or mark a task complete without its real result. It
 never edits code, runs implementation, performs lane or integration reviews, captures GIF, or
-writes fabricated PASS or evidence. Missing execution work becomes unchecked tasks or findings
-with a handoff to `openspec-apply-change` or a verification pass. After material edits it obtains
-a fresh independent spec review and records the true verdict; findings require repair and
-re-review.
+writes fabricated execution, lane, integration or GIF PASS/evidence. Missing execution work
+becomes unchecked tasks or findings with a handoff to `openspec-apply-change` or a verification
+pass. After material edits it obtains a fresh independent spec review and records that review's
+true verdict; findings require repair and re-review.
 
 ### D4. Wiring, manifest and delivery tests
 
@@ -75,7 +75,8 @@ Extend the `ASSET_CANDIDATES` map, constructor and `provider.get()` composition 
 guidance and routing and before the adapter note; other skills do not contain it; the asset stays
 within 4,096 bytes and LF-only; the manifest lists it; key audit, plan-only and handoff clauses are
 delivered. Run `node scripts/build.ts` and `node scripts/generate.ts` to refresh committed outputs
-and setup copies.
+and setup copies; the final gate runs `pnpm verify:changed` so affected plugin and setup suites
+are covered before integration review and release.
 
 ## Risks / Trade-offs
 
