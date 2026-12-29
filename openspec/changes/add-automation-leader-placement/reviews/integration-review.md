@@ -91,9 +91,9 @@ Result after the review repairs: 3 test files passed, 53 tests passed.
 | Ordinary tasks, user Messages, mixed batches, `Run now`, `submit()`, queued continuation, later listeners remain correct | Gate/unit/real integration matrix rows above; lifecycle test covers two Sessions and busy queueing | Met |
 | Durable local registry is atomic, local-only, corrupt-registry loud failure, and no task replication | `PlacementRegistry` temp-write + rename; local mark file per PC; corrupt registry test; design non-goal for replication; no cluster code path changed | Met |
 | `createLeaderTask` defaults `new_once`, rejects `session`, supports compensation and stable error codes | Service implementation and `automationPlacement service` tests; README documents `schedule-unavailable`, `task-not-found`, `session-target-unsupported`, `invalid-request`, `registry-failed` | Met |
-| Test-only canary exported separately, flat `every_seconds`, not in shipped setup/defaults | `src/host/canary.ts`, package `./canary` export; unit canary tests; real schedule contract inspected for flat `every_seconds`; setup/defaults unchanged; `validate:repo` passed | Met |
-| Host-only change; no DSH, Schedule, Automation editor, Git cleanup, or Client UI changes; additive migration and rollback | Combined diff touches only `packages/plugin-remote-agents`, its setup vendored copies, OpenSpec change files, and `pnpm-lock.yaml`; `dsh.json`, root `package.json`, `pnpm-workspace.yaml` unchanged from base; rollback removes the new Host module/export/wiring and leaves Schedule data/ordinary task behavior intact | Met |
-| Pinned DSH `0.4.0-rc.1` discipline | All gate commands ran with `DSH_SKIP_UPDATE=1`; `dsh.json` runtime remains `0.4.0-rc.1`; root pin files unchanged; new plugin test devDependencies all `0.4.0-rc.1` (existing `@deepseek-ai/cordis` `4.3.0`) | Met |
+| Test-only canary exported separately, flat `every_seconds`, not in shipped setup/defaults | `src/host/canary.ts`, package `./canary` export; unit canary tests; real schedule contract inspected for flat `every_seconds`; the feature diff adds no canary row/default (the merged upstream release only version-bumps the setup package); `validate:repo` passed | Met |
+| Host-only change; no DSH, Schedule, Automation editor, Git cleanup, or Client UI changes; additive migration and rollback | Feature diff against the original base `1e18da3a9` touches only `packages/plugin-remote-agents`, its setup vendored copies, OpenSpec change files, and `pnpm-lock.yaml`; the merge of target branch `origin/main` at `01fa6d2ab` adds only upstream release `v11.0.0-rc117` version bumps and worktree-guidance/AGENTS documentation (including root `package.json` version `11.0.0-rc117`), not DSH pins or feature code. `dsh.json` and `pnpm-workspace.yaml` remain unchanged from the original base, no DSH core/Client/UI/setup-default behavior changed, and rollback removes the new Host module/export/wiring while leaving Schedule data/ordinary task behavior intact | Met |
+| Pinned DSH `0.4.0-rc.1` discipline | All gate commands ran with `DSH_SKIP_UPDATE=1`; `dsh.json` runtime remains `0.4.0-rc.1` and no DSH dependency pin moved; the merged upstream release changes only package versions to `11.0.0-rc117`; new plugin test devDependencies are all `0.4.0-rc.1` (existing `@deepseek-ai/cordis` `4.3.0`) | Met |
 | Full-lifecycle multi-session load scenario from proposal | Real `runs the full two-session lifecycle across leader, follower, unload/reload, and lease regain` covers two live Sessions, busy held model call, queued ordinary input, one-shot, recurring, mixed batch, `submit()`, leader/follower/lease loss/regain, pending unload and reload, and Schedule receipts/next occurrences; unit lifecycle covers the fake multi-session queue/failover/reload scenario | Met |
 
 ## Full gate (task 2.3)
@@ -146,8 +146,14 @@ gate result was verified from this record; the round-2 reviewer did not rerun th
 After that PASS, `origin/main` advanced to `01fa6d2ab` (release `v11.0.0-rc117` and a worktree
 guidance change). Merging it in `a930cf6c6` changed the base and package versions, so task 2.6
 required the full gate rerun above and a fresh integration review round on the merged tree. No
-feature source or test changed in the merge; the conformance matrix remains applicable. Round 3 is
-pending.
+feature source or test changed in the merge; the conformance matrix remains applicable.
+
+Round 3 at the merged tree was **BLOCKED** only for a documentation evidence error: the host-only
+scope row still said the combined diff left root `package.json` unchanged relative to the original
+base, which became false after the upstream release/guidance merge. The code/merge had no
+regressions, both earlier blockers remained closed, pins/scope/rollback/failure/GIF records were
+confirmed. The row now separates the original-base feature diff from the merged target-branch
+update explicitly. Round 4 is pending on the corrected record.
 
 ### Review history
 
@@ -160,6 +166,9 @@ pending.
   cause with meaningful regressions, updated matrix accurate, no new blockers.
 - `a930cf6c6` — merge of `origin/main` `01fa6d2ab`; base/package version changed, so integration
   PASS at `d7efb7d02` is stale and round 3 is required after the merged full gate.
+- `e013f5f77` — **BLOCKED** by `integration-rereview2-placement` only for the host-only matrix row
+  claiming root `package.json` was unchanged relative to the original base after the merged
+  upstream release; no code regressions found. Record wording corrected.
 
 ### Closed findings
 
