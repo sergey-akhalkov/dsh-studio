@@ -101,26 +101,26 @@ render no derived status tag while archived headers keep the archived tag and da
 ### Requirement: Change card gutter
 
 A change card SHALL render a fixed-width completion gutter separated from the body by a hairline.
-The gutter SHALL state the floored percentage of completed tasks over a `tasks` label, or a dash
-when no tasks are written; it SHALL expose exact completed/total counts to hover and assistive
-technology, with the visible percentage and label hidden from assistive technology. It MUST NOT
+The gutter SHALL state the floored percentage of completed tasks without a visible label, or a
+dash when no tasks are written; it SHALL expose exact completed/total counts to hover and
+assistive technology, with the visible percentage hidden from assistive technology. It MUST NOT
 render a review count, badge, status dot or tracking bar; it states task completion, not archive
 eligibility.
 
 #### Scenario: Counts lead the row
 
 - **WHEN** an active change reports 3 of 12 tasks done
-- **THEN** its gutter states `25%` over `tasks`, its title and screen-reader text name `3/12 tasks`, and the body states the name, purpose and navigation
+- **THEN** its gutter states `25%` without a visible label, its title and screen-reader text name `3/12 tasks`, and the body states the name, purpose and navigation
 
 #### Scenario: No tasks written
 
 - **WHEN** an active change has a proposal but no tasks file
-- **THEN** the gutter states a dash over `tasks` and the facts row states that no tasks are written beside `Finish plan`
+- **THEN** the gutter states a dash and the facts row states that no tasks are written beside `Finish plan`
 
 #### Scenario: Readiness from two counts
 
 - **WHEN** an active change has 9 tasks and 6 are checked
-- **THEN** the gutter reads `66%` over `tasks` with `6/9 tasks` in its title and shows no review count
+- **THEN** the gutter reads `66%` with `6/9 tasks` in its title and shows no review count
 
 #### Scenario: Rounding never reports completion
 
@@ -130,7 +130,7 @@ eligibility.
 #### Scenario: Fully implemented and reviewed
 
 - **WHEN** every task in a 9-task change is checked
-- **THEN** the gutter states `100%` over `tasks` in the success colour and shows no reviewed-by-AI line
+- **THEN** the gutter states `100%` in the success colour and shows no reviewed-by-AI line
 
 #### Scenario: Readiness is not archive eligibility
 
@@ -140,7 +140,7 @@ eligibility.
 #### Scenario: No task-review state
 
 - **WHEN** no Workflows review state exists for the change
-- **THEN** the gutter always shows the completion percentage over `tasks`
+- **THEN** the gutter always shows the completion percentage without a review status
 
 #### Scenario: Uniform facts spacing
 
@@ -162,8 +162,9 @@ eligibility.
 The body of an active change card SHALL state, in order, the name with its last-modified time, the
 proposal's Why purpose clamped to two lines, an optional repair row only while tasks are not
 written, and one navigation row with artifact entries beside the actions. It MUST NOT render a
-status row or dot, and the `tasks` entry MUST omit the repeated total. An archived card SHALL state
-the name, time, purpose, artifacts and last commit, with no status row and no actions.
+status row or dot, and the `tasks` entry SHALL show the total task count when tasks exist. An
+archived card SHALL state the name, time, purpose, artifacts and last commit, with no status row
+and no actions.
 
 #### Scenario: Purpose stays short
 
@@ -173,7 +174,7 @@ the name, time, purpose, artifacts and last commit, with no status row and no ac
 #### Scenario: Navigation row
 
 - **WHEN** an active change carries a proposal, a design, delta spec requirements and tasks
-- **THEN** one navigation row lists those artifacts beside the card's actions, the tasks entry has no repeated total, and choosing an entry opens that artifact
+- **THEN** one navigation row lists those artifacts beside the card's actions, the tasks entry shows `tasks N`, and choosing an entry opens that artifact
 
 #### Scenario: Archived row keeps its history layout
 

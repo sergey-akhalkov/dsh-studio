@@ -3938,9 +3938,6 @@ function ChangeGutter(props: { readonly row: ChangeRow; readonly t: Translate })
       >
         {percent === null ? '—' : `${String(percent)}%`}
       </span>
-      <span className="dsh-openspec-change-gutter-label" aria-hidden="true">
-        {t('change.tasks')}
-      </span>
       {counts === undefined ? null : <span className="dsh-openspec-visually-hidden">{counts}</span>}
     </span>
   )
@@ -4129,7 +4126,9 @@ function changeNav(props: {
     })
   }
   if (presence.tasks) {
-    facts.push({ kind: 'tasks', label: props.t('presence.tasks') })
+    const tasks = props.t('presence.tasks')
+    const total = props.row.totalTasks
+    facts.push({ kind: 'tasks', label: total > 0 ? `${tasks} ${String(total)}` : tasks })
   }
   return facts.map((fact) => (
     <button
@@ -5223,7 +5222,6 @@ export const PANEL_CSS = `
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 2px;
   min-width: 0;
   padding: 12px 8px;
   text-align: center;
@@ -5242,12 +5240,6 @@ export const PANEL_CSS = `
 }
 .dsh-openspec-change-percent[data-state='complete'] {
   color: var(--dsw-alias-state-success-primary);
-}
-.dsh-openspec-change-gutter-label {
-  font: var(--dsw-font-xxxs-strong-11);
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--dsw-alias-label-tertiary);
 }
 .dsh-openspec-visually-hidden {
   position: absolute;

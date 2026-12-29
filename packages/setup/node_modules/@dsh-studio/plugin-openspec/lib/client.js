@@ -4052,7 +4052,6 @@ window.__ModuleLoader__.load({
             children: percent === null ? "\u2014" : `${String(percent)}%`
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-gutter-label", "aria-hidden": "true", children: t("change.tasks") }),
         counts === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-visually-hidden", children: counts })
       ] });
     }
@@ -4216,7 +4215,9 @@ window.__ModuleLoader__.load({
         });
       }
       if (presence.tasks) {
-        facts.push({ kind: "tasks", label: props.t("presence.tasks") });
+        const tasks = props.t("presence.tasks");
+        const total = props.row.totalTasks;
+        facts.push({ kind: "tasks", label: total > 0 ? `${tasks} ${String(total)}` : tasks });
       }
       return facts.map((fact) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
         "button",
@@ -5002,7 +5003,6 @@ window.__ModuleLoader__.load({
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      gap: 2px;
       min-width: 0;
       padding: 12px 8px;
       text-align: center;
@@ -5021,12 +5021,6 @@ window.__ModuleLoader__.load({
     }
     .dsh-openspec-change-percent[data-state='complete'] {
       color: var(--dsw-alias-state-success-primary);
-    }
-    .dsh-openspec-change-gutter-label {
-      font: var(--dsw-font-xxxs-strong-11);
-      letter-spacing: 0.04em;
-      text-transform: uppercase;
-      color: var(--dsw-alias-label-tertiary);
     }
     .dsh-openspec-visually-hidden {
       position: absolute;

@@ -2855,6 +2855,7 @@ describe('OpenSpec root view', () => {
     expect(text).toContain('proposal')
     expect(text).toContain('design')
     expect(text).toContain('specs')
+    expect(text).toContain('tasks 12')
     // The head states the relative time alone, as the design mock does.
     expect(text).toContain('2h ago')
     expect(text).not.toContain('updated 2h ago')
@@ -2866,7 +2867,9 @@ describe('OpenSpec root view', () => {
     expect(text).not.toContain('2026-10-27')
     const gutter = nodes(card).find((node) => node.props.className === 'dsh-openspec-change-gutter')
     expect(textOf(gutter)).toContain('33%')
-    expect(textOf(gutter)).toContain('tasks')
+    expect(
+      nodes(gutter).some((node) => node.props.className === 'dsh-openspec-change-gutter-label'),
+    ).toBe(false)
     const percent = nodes(gutter).find(
       (node) => node.props.className === 'dsh-openspec-change-percent',
     )
@@ -2991,7 +2994,7 @@ describe('OpenSpec root view', () => {
       ['proposal', 'proposal'],
       ['design', 'design'],
       ['specs', 'specs'],
-      ['tasks', 'tasks'],
+      ['tasks 12', 'tasks'],
     ] as const) {
       const link = rowButton(card, label)
       const stop = vi.fn()
@@ -3153,6 +3156,9 @@ describe('OpenSpec root view', () => {
     expect(textOf(gutter)).toContain('66%')
     expect(textOf(gutter)).toContain('tasks')
     expect(textOf(gutter)).toContain('6/9 tasks')
+    expect(
+      nodes(gutter).some((node) => node.props.className === 'dsh-openspec-change-gutter-label'),
+    ).toBe(false)
     const percent = nodes(gutter).find(
       (node) => node.props.className === 'dsh-openspec-change-percent',
     )
@@ -3196,7 +3202,7 @@ describe('OpenSpec root view', () => {
     const card = cardButtons(tree)[0]
     if (card === undefined) throw new Error('card missing')
     const buttons = nodes(card).filter((node) => node.type === 'button')
-    expect(buttons.map((node) => textOf(node))).toEqual(['proposal', 'design', 'specs', 'tasks'])
+    expect(buttons.map((node) => textOf(node))).toEqual(['proposal', 'design', 'specs', 'tasks 5'])
     const stop = vi.fn()
     const first = buttons[0]
     if (first === undefined) throw new Error('artifact button missing')
@@ -10197,6 +10203,9 @@ describe('OpenSpec panel visual contract', () => {
     expect(textOf(gutter)).toContain('66%')
     expect(textOf(gutter)).toContain('tasks')
     expect(textOf(gutter)).toContain('6/9 tasks')
+    expect(
+      nodes(gutter).some((node) => node.props.className === 'dsh-openspec-change-gutter-label'),
+    ).toBe(false)
     const percent = nodes(gutter).find(
       (node) => node.props.className === 'dsh-openspec-change-percent',
     )
@@ -10216,7 +10225,7 @@ describe('OpenSpec panel visual contract', () => {
       nodes(nav)
         .filter(isButtonNode)
         .map((node) => textOf(node)),
-    ).toEqual(['proposal', 'design', 'specs 2', 'tasks', 'Apply', 'Archive'])
+    ).toEqual(['proposal', 'design', 'specs 2', 'tasks 9', 'Apply', 'Archive'])
     expect(rowButton(card, 'Archive').props.title).toBe(
       'every task must be complete before archiving',
     )
@@ -10232,6 +10241,7 @@ describe('OpenSpec panel visual contract', () => {
     const gutterCss = /\.dsh-openspec-change-gutter \{([^}]*)\}/.exec(PANEL_CSS)?.[1] ?? ''
     expect(gutterCss).toContain('align-items: center')
     expect(PANEL_CSS).toContain('.dsh-openspec-visually-hidden')
+    expect(PANEL_CSS).not.toContain('.dsh-openspec-change-gutter-label')
     expect(PANEL_CSS).not.toContain('.dsh-openspec-change-dot')
     expect(PANEL_CSS).not.toContain('.dsh-openspec-change-phase')
     expect(PANEL_CSS).not.toContain('.dsh-openspec-change-verdict')
@@ -10291,7 +10301,9 @@ describe('OpenSpec panel visual contract', () => {
       )
       if (gutter === undefined) throw new Error('gutter missing')
       expect(textOf(gutter)).toContain(entry.text)
-      expect(textOf(gutter)).toContain('tasks')
+      expect(
+        nodes(gutter).some((node) => node.props.className === 'dsh-openspec-change-gutter-label'),
+      ).toBe(false)
       const percent = nodes(gutter).find(
         (node) => node.props.className === 'dsh-openspec-change-percent',
       )

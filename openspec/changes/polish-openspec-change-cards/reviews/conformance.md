@@ -15,14 +15,19 @@
   and archived cards with no status rows. The fixture embeds the reviewed `PANEL_CSS`, exact
   installed host theme tokens/focus rule, and exact shipped Button CSS; the owner-managed live
   profile was not restarted or modified.
+- **Follow-up tweak**: after `11.0.0-rc100` the owner asked to remove the visible `TASKS` caption
+  under percentages and restore total task counts in the `tasks` navigation entry. `ChangeGutter`
+  now renders no caption, `changeNav` shows `tasks N`, tests/evidence were refreshed, and the
+  integrated tree passed `pnpm check` with 277 passed / 1 skipped files and 3648 passed / 5 skipped
+  tests.
 
 ## Delta requirement and scenario matrix
 
 | Requirement | Scenario | Evidence |
 | --- | --- | --- |
-| Change list is the default view | Default view lists changes | Existing `panel.test.ts` root view tests pass (3632 tests total). |
+| Change list is the default view | Default view lists changes | Existing `panel.test.ts` root view tests pass (3648 tests total). |
 | Change list is the default view | Header offers the next step | Existing Explore/Propose action tests pass. |
-| Change list is the default view | Row carries the decision facts | Updated `renders the change card decision facts` asserts `33%` gutter, name, purpose, artifacts, updated time, no commit/status label; `card-states-dark.png`. |
+| Change list is the default view | Row carries the decision facts | Updated `renders the change card decision facts` asserts `33%` gutter without a caption, `tasks 12` navigation, name, purpose, artifacts, updated time, no commit/status label; `card-states-dark.png`. |
 | Change list is the default view | Unfinished first | Existing `groups unfinished changes before complete ones` passes. |
 | Change list is the default view | Empty change list still answers | Existing empty-state and recent-archive tests pass. |
 | Change list is the default view | Counted segments | Existing segment-count tests pass. |
@@ -35,7 +40,7 @@
 | Change status, summary, and provenance | Complete and archived | Percentage cases assert `100%` success state; archived layout test asserts no archived row/status and keeps date/commit; archived detail test keeps archived tag/date. |
 | Change status, summary, and provenance | Provenance lives in the detail header | Existing active-row/commit tests pass; changed card keeps commit absent and detail keeps commit. |
 | Change status, summary, and provenance | Narrow panel keeps the facts | `keeps the row focusable and wraps facts...` asserts wrap/min-width CSS rules; `card-states-narrow-360.png` and `narrow-layout-check.json` at 360px show `innerWidth`/`clientWidth`/`scrollWidth` 360, five rows, zero offscreen buttons, all gutters and planning facts present. |
-| Change card gutter | Counts lead the row | `renders a completion-percentage gutter...` asserts `66%`, `6/9 tasks` title + hidden count; `card-states-dark.png`. |
+| Change card gutter | Counts lead the row | `renders a completion-percentage gutter...` asserts `66%` with no gutter-label element, `6/9 tasks` title + hidden count, and `tasks 9` navigation; `card-states-dark.png`. |
 | Change card gutter | No tasks written | Percentage cases assert dash/empty state; planning repair test asserts note + Finish plan. |
 | Change card gutter | Readiness from two counts | Decision-facts and percentage tests assert 33%, 66%, exact titles and no review count. |
 | Change card gutter | Rounding never reports completion | `floors task percentages and caps counts at the total` asserts integer floor regressions (including 29/50→58, 29/100→29, 57/100→57, 58/100→58) and 199/200→99. |
@@ -46,7 +51,7 @@
 | Change card gutter | Counts track task changes | Live observation/snapshot tests now assert visible `100%`, `0%`, `66%` updates and that a stale `33%` reply cannot replace the newer row. |
 | Change card gutter | No review state | Archived and active legacy review tests assert no review UI and completion percentage only. |
 | Change card body | Purpose stays short | Existing two-line purpose clamp test passes; card fixture shows clamped purpose. |
-| Change card body | Navigation row | Navigation test asserts artifacts, the tasks entry without repeated total, stop propagation, and callbacks; visual contract test asserts ordered button list and disabled-action titles. |
+| Change card body | Navigation row | Navigation tests assert artifacts, the tasks entry with its total (`tasks 12`, `tasks 5`), stop propagation, and callbacks; visual contract test asserts ordered button list (`tasks 9`) and disabled-action titles. |
 | Change card body | Archived row keeps its history layout | Archived layout/link tests assert shared gutter/navigation, commit tail, no status row, no actions; light/dark fixtures show archived card. |
 | Visual hierarchy and theme conformance | Status colours carry meaning | Percentage cases assert `data-state` empty/progress/complete; CSS uses business/success/tertiary tokens; token-only CSS test passes. |
 | Visual hierarchy and theme conformance | Cards separate dense content | Existing card surface/CSS tests pass; rendered fixtures show hairline cards and section labels. |
@@ -63,8 +68,8 @@
 - D3 active detail header drops derived tag, archived keeps tag/date: detail test and existing
   archived detail test.
 - D4 `Finish plan` repairs planning without a status word: planning repair test and fixture.
-- D5 token-only polish, 72px centred gutter, shipped `--dsw-font-m-18` token (16px/28px in the
-  installed host), shipped Buttons, no task total in nav:
+- D5 token-only polish, 72px centred gutter without a visible caption, shipped `--dsw-font-m-18`
+  token (16px/28px in the installed host), shipped Buttons, tasks navigation keeping its total:
   CSS contract, navigation/action tests, fixtures.
 - D6 shared gutter helper and removed phase helpers/labels: seams pass and static checks.
 
@@ -72,8 +77,8 @@
 
 Run on the integrated tree after the seam pass:
 
-- `pnpm check` — exit 0 (`typecheck → lint → build → test`; 275 passed, 1 skipped test files;
-  3632 passed, 5 skipped tests).
+- `pnpm check` — exit 0 (`typecheck → lint → build → test`; 277 passed, 1 skipped test files;
+  3648 passed, 5 skipped tests).
 - `pnpm exec tsc -p tsconfig.check.json --noEmit` — exit 0.
 - `pnpm exec biome check .` — exit 0 (806 files checked; existing warnings/information diagnostics
   only, no errors).
@@ -81,7 +86,7 @@ Run on the integrated tree after the seam pass:
 - `node scripts/generate.ts --check` — exit 0 (`893 generated files match`).
 - `pnpm gen:check` — exit 0 (`893 generated files match`).
 - `node scripts/validate-repo.ts` — exit 0 (2095 files, 26 plugin packages, no problems).
-- `pnpm exec vitest run --reporter=dot` — exit 0 (275 passed, 1 skipped test files; 3632 passed,
+- `pnpm exec vitest run --reporter=dot` — exit 0 (277 passed, 1 skipped test files; 3648 passed,
   5 skipped tests).
 - `openspec validate polish-openspec-change-cards --strict --no-interactive` — exit 0, valid.
 - `git diff --exit-code` after the rebuild — exit 0 (no generated drift).

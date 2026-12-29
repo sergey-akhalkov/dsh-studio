@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>OpenSpec change cards — rendered evidence</title>
-<!-- Sanitized fixture rendered from PANEL_CSS at commit 2cc42fa3d with exact installed host theme tokens and Button/focus rules; scenario: active applying, planning, complete, archived cards; viewports 692px and 360px; dark and light themes. -->
+<!-- Sanitized fixture rendered from the reviewed PANEL_CSS with exact installed host theme tokens and Button/focus rules; scenario: active applying, planning, complete, archived cards; percentage gutter without caption, tasks navigation with total; viewports 692px and 360px; dark and light themes. -->
 <style>
 
 :root {
@@ -336,7 +336,6 @@ body[data-theme="light"] {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 2px;
   min-width: 0;
   padding: 12px 8px;
   text-align: center;
@@ -355,12 +354,6 @@ body[data-theme="light"] {
 }
 .dsh-openspec-change-percent[data-state='complete'] {
   color: var(--dsw-alias-state-success-primary);
-}
-.dsh-openspec-change-gutter-label {
-  font: var(--dsw-font-xxxs-strong-11);
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--dsw-alias-label-tertiary);
 }
 .dsh-openspec-visually-hidden {
   position: absolute;
@@ -896,14 +889,13 @@ body[data-theme="light"] {
   <div role="button" tabindex="0" class="dsh-openspec-change-row">
     <span class="dsh-openspec-change-gutter">
       <span class="dsh-openspec-change-percent" data-state="progress" title="33/53 tasks" aria-hidden="true">62%</span>
-      <span class="dsh-openspec-change-gutter-label" aria-hidden="true">tasks</span>
       <span class="dsh-openspec-visually-hidden">33/53 tasks</span>
     </span>
     <span class="dsh-openspec-change-body">
       <span class="dsh-openspec-card-head"><span class="dsh-openspec-card-title">add-remote-agents</span><span class="dsh-openspec-card-count">25m ago</span></span>
       <span class="dsh-openspec-purpose dsh-openspec-purpose-clamp dsh-openspec-purpose-two" title="DSH runs independent sessions on each PC, and the Telegram mesh already provides authenticated LAN transport.">DSH runs independent sessions on each PC, and the Telegram mesh already provides authenticated LAN transport.</span>
       <span class="dsh-openspec-change-nav">
-        <button type="button" class="dsh-openspec-change-nav-item">proposal</button><button type="button" class="dsh-openspec-change-nav-item">design</button><button type="button" class="dsh-openspec-change-nav-item" title="53 requirements">specs 53</button><button type="button" class="dsh-openspec-change-nav-item">tasks</button>
+        <button type="button" class="dsh-openspec-change-nav-item">proposal</button><button type="button" class="dsh-openspec-change-nav-item">design</button><button type="button" class="dsh-openspec-change-nav-item" title="53 requirements">specs 53</button><button type="button" class="dsh-openspec-change-nav-item">tasks 53</button>
         <span class="dsh-openspec-change-actions"><button type="button" class="button outline sm">Apply</button><button type="button" class="button ghost sm" disabled title="every task must be complete before archiving">Archive</button></span>
       </span>
     </span>
@@ -911,14 +903,13 @@ body[data-theme="light"] {
   <div role="button" tabindex="0" class="dsh-openspec-change-row">
     <span class="dsh-openspec-change-gutter">
       <span class="dsh-openspec-change-percent" data-state="progress" title="8/9 tasks" aria-hidden="true">88%</span>
-      <span class="dsh-openspec-change-gutter-label" aria-hidden="true">tasks</span>
       <span class="dsh-openspec-visually-hidden">8/9 tasks</span>
     </span>
     <span class="dsh-openspec-change-body">
       <span class="dsh-openspec-card-head"><span class="dsh-openspec-card-title">add-openspec-update-polish</span><span class="dsh-openspec-card-count">25m ago</span></span>
       <span class="dsh-openspec-purpose dsh-openspec-purpose-clamp dsh-openspec-purpose-two" title="openspec-update-change already loads the plugin-owned delivery guidance and reviewer routing, but the upstream skill only revises existing planning artifacts for coherence.">openspec-update-change already loads the plugin-owned delivery guidance and reviewer routing, but the upstream skill only revises existing planning artifacts for coherence.</span>
       <span class="dsh-openspec-change-nav">
-        <button type="button" class="dsh-openspec-change-nav-item">proposal</button><button type="button" class="dsh-openspec-change-nav-item">design</button><button type="button" class="dsh-openspec-change-nav-item" title="3 requirements">specs 3</button><button type="button" class="dsh-openspec-change-nav-item">tasks</button>
+        <button type="button" class="dsh-openspec-change-nav-item">proposal</button><button type="button" class="dsh-openspec-change-nav-item">design</button><button type="button" class="dsh-openspec-change-nav-item" title="3 requirements">specs 3</button><button type="button" class="dsh-openspec-change-nav-item">tasks 9</button>
         <span class="dsh-openspec-change-actions"><button type="button" class="button outline sm">Apply</button><button type="button" class="button ghost sm" disabled title="every task must be complete before archiving">Archive</button></span>
       </span>
     </span>
@@ -926,7 +917,6 @@ body[data-theme="light"] {
   <div role="button" tabindex="0" class="dsh-openspec-change-row">
     <span class="dsh-openspec-change-gutter">
       <span class="dsh-openspec-change-percent" data-state="empty" aria-hidden="true">—</span>
-      <span class="dsh-openspec-change-gutter-label" aria-hidden="true">tasks</span>
     </span>
     <span class="dsh-openspec-change-body">
       <span class="dsh-openspec-card-head"><span class="dsh-openspec-card-title">new-idea</span><span class="dsh-openspec-card-count">1h ago</span></span>
@@ -946,14 +936,13 @@ body[data-theme="light"] {
   <div role="button" tabindex="0" class="dsh-openspec-change-row">
     <span class="dsh-openspec-change-gutter">
       <span class="dsh-openspec-change-percent" data-state="complete" title="10/10 tasks" aria-hidden="true">100%</span>
-      <span class="dsh-openspec-change-gutter-label" aria-hidden="true">tasks</span>
       <span class="dsh-openspec-visually-hidden">10/10 tasks</span>
     </span>
     <span class="dsh-openspec-change-body">
       <span class="dsh-openspec-card-head"><span class="dsh-openspec-card-title">add-green-refactor-pass</span><span class="dsh-openspec-card-count">17h ago</span></span>
       <span class="dsh-openspec-purpose dsh-openspec-purpose-clamp dsh-openspec-purpose-two" title="The delivery flow requires RED then GREEN, but never requires the refactor step of TDD: simplifying the working solution.">The delivery flow requires RED then GREEN, but never requires the refactor step of TDD: simplifying the working solution.</span>
       <span class="dsh-openspec-change-nav">
-        <button type="button" class="dsh-openspec-change-nav-item">proposal</button><button type="button" class="dsh-openspec-change-nav-item">design</button><button type="button" class="dsh-openspec-change-nav-item" title="3 requirements">specs 3</button><button type="button" class="dsh-openspec-change-nav-item">tasks</button>
+        <button type="button" class="dsh-openspec-change-nav-item">proposal</button><button type="button" class="dsh-openspec-change-nav-item">design</button><button type="button" class="dsh-openspec-change-nav-item" title="3 requirements">specs 3</button><button type="button" class="dsh-openspec-change-nav-item">tasks 10</button>
         <span class="dsh-openspec-change-actions"><button type="button" class="button ghost sm" disabled title="the change is complete">Apply</button><button type="button" class="button outline sm">Archive</button></span>
       </span>
     </span>
@@ -966,14 +955,13 @@ body[data-theme="light"] {
   <div role="button" tabindex="0" class="dsh-openspec-change-row dsh-openspec-card-archived">
     <span class="dsh-openspec-change-gutter">
       <span class="dsh-openspec-change-percent" data-state="complete" title="5/5 tasks" aria-hidden="true">100%</span>
-      <span class="dsh-openspec-change-gutter-label" aria-hidden="true">tasks</span>
       <span class="dsh-openspec-visually-hidden">5/5 tasks</span>
     </span>
     <span class="dsh-openspec-change-body">
       <span class="dsh-openspec-card-head"><span class="dsh-openspec-card-title">2026-10-27-add-admin-indicator</span><span class="dsh-openspec-card-count">updated 9d ago</span></span>
       <span class="dsh-openspec-purpose dsh-openspec-purpose-clamp dsh-openspec-purpose-two" title="Add the admin indicator to the app.">Add the admin indicator to the app.</span>
       <span class="dsh-openspec-change-nav">
-        <button type="button" class="dsh-openspec-change-nav-item">proposal</button><button type="button" class="dsh-openspec-change-nav-item">design</button><button type="button" class="dsh-openspec-change-nav-item">specs</button><button type="button" class="dsh-openspec-change-nav-item">tasks</button>
+        <button type="button" class="dsh-openspec-change-nav-item">proposal</button><button type="button" class="dsh-openspec-change-nav-item">design</button><button type="button" class="dsh-openspec-change-nav-item">specs</button><button type="button" class="dsh-openspec-change-nav-item">tasks 5</button>
         <span class="dsh-openspec-card-tail"><span class="dsh-openspec-commit"><span class="dsh-openspec-commit-ref"><span aria-hidden="true">⑂</span><span title="fix: add admin indicator">7e87448</span></span><span class="dsh-openspec-meta">2026-10-27</span></span></span>
       </span>
     </span>

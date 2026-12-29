@@ -12,15 +12,16 @@ on the left and for the `applying`/`complete` statuses to be removed.
 
 - Replace the task fraction in active and archived change-card gutters with the percentage of
   completed tasks, rounded down so partial work never reads as 100%, and keep the exact
-  completed/total counts in the gutter title.
+  completed/total counts in the gutter title and assistive text without a visible label under the
+  percentage.
 - Remove derived status labels and status dots from change cards and remove the derived status tag
   from active change detail headers; archived detail headers keep their archived tag and date.
 - Keep the planning repair action as an explicit `Finish plan` button beside `tasks not written
   yet`, without a planning status label or dot.
 - Polish the card with existing tokens and controls: a narrow centred percentage gutter, semantic
   progress colour, calmer spacing, a compact navigation row, and one emphasized enabled action.
-- Stop repeating the task total in the `tasks` navigation entry; the percentage gutter now carries
-  task progress.
+- Restore the task total in the `tasks` navigation entry so the total remains visible after the
+  gutter label is removed.
 
 ## Capabilities
 

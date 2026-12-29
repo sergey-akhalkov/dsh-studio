@@ -29,12 +29,12 @@ existing card silhouette and house tokens.
 ## Decisions
 
 **D1 — Percentage in the existing gutter, floored.** The gutter shows `Math.floor(done / total *
-100)%` over the `tasks` label, or a dash for no tasks. It keeps `completed/total tasks` in the
+100)%` without a visible label, or a dash for no tasks. It keeps `completed/total tasks` in the
 visible gutter's native title and in a visually hidden span inside the same gutter, while the
-visible percentage and `tasks` label are `aria-hidden`; a focused row therefore announces the exact
-counts through its accessible name as well as showing the percentage. *Why:* the owner asked for
-the percentage on the left; flooring guarantees that work in progress never reads as 100%, while
-100% appears only when every task is done. Percentages use
+visible percentage is `aria-hidden`; a focused row therefore announces the exact counts through
+its accessible name as well as showing the percentage. *Why:* the owner asked for the percentage
+on the left and later asked to drop the `TASKS` caption; flooring guarantees that work in progress
+never reads as 100%, while 100% appears only when every task is done. Percentages use
 `--dsw-alias-state-business-primary` while in progress,
 `--dsw-alias-state-success-primary` at 100%, and `--dsw-alias-label-tertiary` for the dash.
 
@@ -54,12 +54,13 @@ archived tag and date remain useful provenance in a read-only tab.
 warning tone. *Why:* the repair path stays discoverable without inventing another status label.
 
 **D5 — Token-only polish.** The gutter becomes a centred 72px column with the shipped
-`--dsw-font-m-18` token (16px/28px in the installed DSH host), an 11px uppercase `tasks` label,
-and the existing hairline divider. Card body
+`--dsw-font-m-18` token (16px/28px in the installed DSH host), no visible caption, and the
+existing hairline divider. Card body
 spacing stays on the existing padding/gap scale. Apply and Archive use the shipped `Button` with
 `outline` for the enabled action and `ghost` for the disabled action. The `tasks` navigation entry
-drops its repeated total. *Why:* aligns the card with the rest of the host, emphasizes the next
-action, and removes the duplicate number visible in the screenshot.
+keeps its total count (`tasks N`) so the total remains visible after the caption is removed.
+*Why:* aligns the card with the rest of the host, emphasizes the next action, and keeps the task
+count discoverable without a caption under the percentage.
 
 **D6 — Shared percentage gutter helper.** Active and archived cards call one helper for the
 percentage markup and title; `phaseTone`/`phaseDot` stop being used and are removed with their
