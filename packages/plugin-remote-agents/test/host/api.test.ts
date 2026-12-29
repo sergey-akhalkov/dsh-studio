@@ -215,7 +215,7 @@ describe('remote agents Host HTTP routes', () => {
       'pc-b',
       REMOTE_AGENTS_RPC_METHODS.remoteCatalog,
       {},
-      1500,
+      15_000,
     )
 
     h.requestPeer.mockRejectedValueOnce(new Error('timeout'))

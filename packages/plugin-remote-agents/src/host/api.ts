@@ -324,7 +324,7 @@ export function registerRemoteAgentsRoutes(
               nodeId,
               REMOTE_AGENTS_RPC_METHODS.remoteCatalog,
               {},
-              1500,
+              15_000,
             )
             const contact = now()
             lastContact.set(nodeId, contact)
@@ -404,7 +404,7 @@ export function registerRemoteAgentsRoutes(
                     node.nodeId,
                     REMOTE_AGENTS_RPC_METHODS.remoteCatalog,
                     {},
-                    1500,
+                    15_000,
                   ),
                 )
               } catch {

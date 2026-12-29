@@ -248,7 +248,7 @@ export function registerRemoteAgentsRoutes(ctx, runtime, owner) {
                     };
                 }
                 try {
-                    const catalog = await runtime.requestPeer(nodeId, REMOTE_AGENTS_RPC_METHODS.remoteCatalog, {}, 1500);
+                    const catalog = await runtime.requestPeer(nodeId, REMOTE_AGENTS_RPC_METHODS.remoteCatalog, {}, 15_000);
                     const contact = now();
                     lastContact.set(nodeId, contact);
                     catalogCache.set(nodeId, { catalog, lastContact: contact });
@@ -318,7 +318,7 @@ export function registerRemoteAgentsRoutes(ctx, runtime, owner) {
                     !runtime.cluster.isNodeRevoked(node.nodeId))
                     .map(async (node) => {
                     try {
-                        catalogs.push(await runtime.requestPeer(node.nodeId, REMOTE_AGENTS_RPC_METHODS.remoteCatalog, {}, 1500));
+                        catalogs.push(await runtime.requestPeer(node.nodeId, REMOTE_AGENTS_RPC_METHODS.remoteCatalog, {}, 15_000));
                     }
                     catch {
                         // An offline PC contributes no rows but does not break the section.
