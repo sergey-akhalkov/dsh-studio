@@ -33,8 +33,8 @@ The setup ships the row disabled by default:
   session relation sections. The bundle is off.
 - **enabled/unconfigured** — the bundle is enabled but cluster setup has not been started. The
   **Settings → Remote agents** administration page is reachable; no cluster listener, discovery,
-  native remote workspace/session bridge or relation sections run. Choosing **Find clusters on this LAN** is an
-  explicit opt-in that opens only a scan-only discovery socket and grants no trust.
+  native remote workspace/session bridge or relation sections run. Choosing **Connect this PC**
+  is an explicit opt-in that opens only a scan-only discovery socket and grants no trust.
 - **configured** — the PC has an identity and cluster setup is enabled. The cluster service starts
   (including its authenticated mesh listener, LAN join target and plugin-owned join listener) and
   the native bridge exposes remote sessions in stock Workspaces/Conversation and the two Session
@@ -47,15 +47,18 @@ Enable the row in **Plugins → dsh-studio → Components → Remote agents**, o
   disabled: false
 ```
 
-Open **Settings → Remote agents**. On the first PC choose **Create cluster with this owner device**
-to create the identity and start the configured service. On another LAN PC open the same page,
-choose **Find clusters on this LAN**, request to join the discovered trusted PC and confirm the
-matching code shown on both PCs; after the trusted owner approves the PC with owner verification,
-the joiner receives the cluster id, generated network PSK, peer endpoints and roster over the
-encrypted pairing channel and syncs replicated membership and owner trust automatically. No console,
-script, pasted JSON, manual IP, PSK entry or config edit is needed. Disabling cluster setup stops
-the service, removes the remote rows from the native Workspaces bridge and removes the relation
-sections. Local Workspaces remain untouched throughout.
+Open **Settings → Remote agents**. On the first PC choose **Create a new network** and then
+**Create network with confirmation key** to create the identity and start the configured service;
+the browser opens the loopback owner page for WebAuthn confirmation. On another LAN PC open the same
+page, choose **Connect this PC** under **Join a network**, pick the discovered trusted PC and confirm
+the matching code shown on both PCs. On the trusted PC, choose **Connect PC** and follow the
+four-step wizard (new PC, code, owner confirmation, done); the same pending request is also listed
+in **Computers** with **Approve PC** and **Deny**. After the trusted owner approves the PC with owner
+verification, the joiner receives the cluster id, generated network PSK, peer endpoints and roster
+over the encrypted pairing channel and syncs replicated membership and owner trust automatically.
+No console, script, pasted JSON, manual IP, PSK entry or config edit is needed. Disabling cluster
+setup stops the service, removes the remote rows from the native Workspaces bridge and removes the
+relation sections. Local Workspaces remain untouched throughout.
 
 ### Host configuration
 
@@ -120,12 +123,16 @@ the voter set or quorum. A revoked node is removed from trust, receives no furth
 work, and gets only a terminal rejection on its next contact. Rejoining requires fresh
 human-confirmed pairing.
 
-The administration surface lives in **Settings → Remote agents** and shows this PC's node id and
-fingerprint, loopback owner service status and fixed origin, discovered candidates, pending
-confirmations, trusted nodes and their roles, trusted owner devices, cluster setup enable/disable,
-revocation with confirmation, and expired, failed, unreachable, busy-port, missing-browser and
-authenticator-unavailable/unsupported/cancelled/timed-out states. It refuses non-owner peers, model
-sessions and helpers.
+The administration surface lives in **Settings → Remote agents** and is organised into four
+sections: **Overview** (setup checklist, network status, Workspaces toggle and action-confirmation
+summary), **Computers** (this PC, trusted PCs with friendly names, statuses and roles, pending join
+requests with approve/deny, role changes and revocation with confirmation), **Keys and access**
+(trusted owner devices, primary-key selection, enrollment, removal with confirmation and the
+last-key loss warning), and **Advanced** (this PC's node id, cluster id, fingerprint, loopback
+owner service status and fixed origin, manual pairing invitation, discovered candidates, cluster
+setup disable and local trust reset). It shows expired, failed, unreachable, busy-port,
+missing-browser and authenticator-unavailable/unsupported/cancelled/timed-out states. It refuses
+non-owner peers, model sessions and helpers.
 
 ## Owner-device authority
 

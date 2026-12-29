@@ -16,8 +16,8 @@ export function roleOfNode(
 }
 
 export function roleLabel(role: NodeRoleState): string {
-  if (role === 'both') return 'Voter and worker'
-  if (role === 'voter') return 'Voter'
+  if (role === 'both') return 'Participant and worker'
+  if (role === 'voter') return 'Participant'
   if (role === 'worker') return 'Worker'
   return 'Paired only'
 }
