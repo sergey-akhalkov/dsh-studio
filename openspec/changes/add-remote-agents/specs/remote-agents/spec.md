@@ -443,12 +443,12 @@ A lead session's Session panel SHALL include `Remote subordinary agents` after `
 
 ### Requirement: Remote session identity and selection
 
-Remote rows SHALL open the real session in the plugin's keyed `main` panel by composite identity of cluster, node, DSH profile or instance, and workspace or session id; names and paths are not identity. Local sessions MUST open through `uiWorkspace.openSession` and are highlighted only while the native Conversation is active. Remote rows are highlighted only while that panel is active and the address matches. Remote ids MUST NOT enter local session stores, activities or the Subagents catalog.
+Remote rows SHALL open the real session in the native Conversation (the stock Chat view and composer) through the plugin's remote session bridge, keyed by composite identity of cluster, node, DSH profile or instance, and workspace or session id; names and paths are not identity. Local sessions MUST open through `uiWorkspace.openSession` and are highlighted only while the native Conversation is active. Remote rows are highlighted only while that bridged Conversation is active and the address matches. Remote ids MUST NOT become durable local sessions, activities or the Subagents catalog.
 
 #### Scenario: Open a helper from the relation section
 
 - **WHEN** the owner activates a helper row in `Remote subordinary agents`
-- **THEN** that helper's real remote session opens in the plugin-owned remote view
+- **THEN** that helper's real remote session opens in the native Conversation through the remote session bridge
 
 #### Scenario: Return to the lead
 
@@ -530,7 +530,7 @@ While configured and enabled by the Workspaces integration flag, the plugin SHAL
 #### Scenario: Remote PC group opens remote sessions
 
 - **WHEN** the owner expands a paired PC's row, its workspace and clicks a remote session
-- **THEN** the remote session opens in the plugin's remote session panel while the native Local tree stays mounted
+- **THEN** the remote session opens in the native Conversation through the remote session bridge while the native Local tree stays mounted
 
 #### Scenario: Offline PC keeps the native tree usable
 

@@ -1,7 +1,8 @@
 import { createActivityDefinitions } from './activities.js'
 import type { Translate } from './locale.js'
+import { installRemoteSessionBridge, type RemoteSessionBridge } from './remote-session-bridge.js'
 import type { HostRuntime } from './state.js'
-import { workspacesFlag } from './state.js'
+import { Store, workspacesFlag } from './state.js'
 import {
   type ClientContext,
   type ClientScope,
@@ -17,11 +18,13 @@ export const name = '@dsh-studio/plugin-remote-agents'
 export interface IndicatorServices {
   readonly layout?: LayoutService
   readonly uiWorkspace?: UiWorkspaceLike
+  readonly bridge: Store<RemoteSessionBridge | null>
 }
 
 export interface PanelServices {
   readonly layout?: LayoutService
   readonly uiWorkspace?: UiWorkspaceLike
+  readonly bridge: Store<RemoteSessionBridge | null>
 }
 
 export interface SurfaceComponents {
@@ -44,13 +47,26 @@ export function registerClientSurfaces(
   t: Translate,
   components: SurfaceComponents,
 ): void {
+  const bridge = new Store<RemoteSessionBridge | null>(null)
+  ctx.inject(['sessions'], (scope) => {
+    const instance = installRemoteSessionBridge(scope, host)
+    if (instance === null) return
+    bridge.set(instance)
+    scope.effect(
+      () => () => {
+        if (bridge.getSnapshot() === instance) bridge.set(null)
+      },
+      'remote agents native session bridge holder',
+    )
+  })
+
   // Creates the injected remote-PC group area above the untouched native Workspaces tree.
   ctx.inject(['slots', 'layout', 'uiWorkspace'], (scope) => {
     const slots = service<SlotsService>(scope, 'slots')
     const layout = service<LayoutService>(scope, 'layout')
     if (slots === undefined || layout === undefined) return
     const uiWorkspace = service<UiWorkspaceLike>(scope, 'uiWorkspace')
-    const services: IndicatorServices = { layout, uiWorkspace }
+    const services: IndicatorServices = { layout, uiWorkspace, bridge }
     let release: (() => void) | undefined
     const sync = (): void => {
       const wanted = workspacesFlag.getSnapshot() && host.state.getSnapshot().configured
@@ -85,7 +101,7 @@ export function registerClientSurfaces(
     const layout = service<LayoutService>(scope, 'layout')
     if (slots === undefined || layout === undefined) return
     const uiWorkspace = service<UiWorkspaceLike>(scope, 'uiWorkspace')
-    const Panel = () => components.remotePanel({ layout, uiWorkspace })
+    const Panel = () => components.remotePanel({ layout, uiWorkspace, bridge })
     scope.effect(
       () =>
         slots.inject('main', () =>

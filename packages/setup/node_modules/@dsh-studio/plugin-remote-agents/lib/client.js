@@ -802,6 +802,9 @@ window.__ModuleLoader__.load({
         }
       };
     }
+    function sameRemoteTarget(left, right) {
+      return left !== null && right !== null && left.nodeId === right.nodeId && left.sessionId === right.sessionId && left.clusterId === right.clusterId && left.profileId === right.profileId && left.instanceId === right.instanceId;
+    }
 
     // packages/plugin-remote-agents/src/client/interaction.ts
     function decisionValueKey(value) {
@@ -2662,53 +2665,44 @@ window.__ModuleLoader__.load({
     .ra-dot.offline{background:var(--dsw-alias-label-dimmed,#6b7280)}
     .ra-dot.checking,.ra-dot.attention{background:var(--dsw-alias-state-warn-primary,#c9a227)}
     .ra-rg-root{display:block}
-    .ra-rg{margin:0 0 3px;color:#e7e9ee;font-family:'Segoe UI Variable Text','Segoe UI',var(--dsw-font-sans,system-ui),sans-serif;-webkit-font-smoothing:antialiased}
-    .ra-rg button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
-    .ra-rg button:focus-visible{outline:2px solid #7aaaff;outline-offset:-2px}
-    .ra-rg-pc{margin-bottom:3px}
-    .ra-rg-pc-head{width:100%;height:34px;display:flex;align-items:center;gap:5px;padding:0 7px;border-radius:8px;text-align:left}
-    .ra-rg-pc-head:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.06))}
-    .ra-rg-chev{width:11px;height:11px;color:#727b88;transition:transform .15s ease;flex:none}
-    .ra-rg-pc-head[aria-expanded=false]>.ra-rg-chev,.ra-rg-ws-row[aria-expanded=false]>.ra-rg-chev{transform:rotate(-90deg)}
-    .ra-rg-pc-icon{color:#4ed17e;flex:none}
-    .ra-rg-pc-head.offline .ra-rg-pc-icon{color:#737b86}
-    .ra-rg-pc-name{font-size:13px;font-weight:650;letter-spacing:-.01em;color:#f0f3f7;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
-    .ra-rg-pc-head.offline .ra-rg-pc-name{color:#8d949f}
-    .ra-rg-role{flex:none;padding:2px 4px;border:1px solid rgba(255,255,255,.09);border-radius:4px;color:#9ba5b3;font:700 8px/1 ui-monospace,Consolas,monospace;letter-spacing:.045em;text-transform:uppercase}
-    .ra-rg-pc-status{margin-left:auto;flex:none;display:inline-flex;align-items:center;gap:5px;color:#4ed17e;font-size:10px;font-weight:600;white-space:nowrap}
-    .ra-rg-pc-head.offline .ra-rg-pc-status{color:#7e858f}
+    .ra-rg{display:flex;flex-direction:column;color:var(--dsw-alias-label-primary,#e7e9ee);font-family:inherit}
+    .ra-rg button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer;text-align:left}
+    .ra-rg button:focus-visible{outline:2px solid var(--dsw-alias-border-focus,#4d7cff);outline-offset:-2px}
+    .ra-rg-pc{display:flex;flex-direction:column}
+    .ra-rg-pc-head{width:100%;height:32px;box-sizing:border-box;display:flex;align-items:center;gap:var(--dsh-sidebar-label-gap,6px);border-inline:var(--dsh-sidebar-paint-inset,3px) solid transparent;background-clip:padding-box;padding:0 8px;padding-inline-start:calc(var(--dsh-sidebar-row-padding,12px) - var(--dsh-sidebar-paint-inset,3px));border-radius:var(--dsw-radius-md,8px)}
+    .ra-rg-pc-head:hover{background-color:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.06))}
+    .ra-rg-chev{color:var(--dsw-alias-label-tertiary,#8f96a6);flex:none;transition:transform .15s var(--ds-ease-in-out,ease);width:16px;height:20px;display:inline-flex;align-items:center;justify-content:center}
+    .ra-rg-pc-head[aria-expanded=false]>.ra-rg-chev{transform:rotate(-90deg)}
+    .ra-rg-pc-icon{color:var(--dsw-alias-label-tertiary,#8f96a6);flex:none}
+    .ra-rg-pc-head.offline .ra-rg-pc-icon{color:var(--dsw-alias-label-caption,#6f7782)}
+    .ra-rg-pc-name{font-size:14px;line-height:20px;font-weight:600;color:var(--dsw-alias-label-primary,#e7e9ee);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+    .ra-rg-pc-head.offline .ra-rg-pc-name{color:var(--dsw-alias-label-secondary,#a9afbd)}
+    .ra-rg-role{flex:none;padding:2px 4px;border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.09));border-radius:4px;color:var(--dsw-alias-label-tertiary,#9ba5b3);font:700 8px/1 ui-monospace,Consolas,monospace;letter-spacing:.045em;text-transform:uppercase}
+    .ra-rg-pc-status{margin-left:auto;flex:none;display:inline-flex;align-items:center;gap:5px;color:var(--dsw-alias-state-business-primary,#4ed17e);font-size:10px;line-height:16px;font-weight:600;white-space:nowrap}
+    .ra-rg-pc-head.offline .ra-rg-pc-status{color:var(--dsw-alias-label-tertiary,#7e858f)}
     .ra-rg-dot{display:inline-block;width:6px;height:6px;border-radius:50%;flex:none}
-    .ra-rg-dot.online{background:#4ed17e}
-    .ra-rg-dot.offline{background:#6f7782}
-    .ra-rg-dot.attention,.ra-rg-dot.checking{background:#f5a623}
-    .ra-rg-ws-row{width:100%;height:29px;display:flex;align-items:center;gap:4px;padding:0 7px 0 22px;border-radius:7px;text-align:left;color:#c7ced7;font-size:12.5px}
-    .ra-rg-ws-row:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.06));color:#fff}
-    .ra-rg-folder{color:#8d98a7;flex:none}
-    .ra-rg-ws-name{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-    .ra-rg-count{margin-left:auto;flex:none;font-size:10px;color:#7a8390}
-    .ra-rg-pc.offline .ra-rg-ws-row{color:#8d949f}
-    .ra-rg-pc.offline .ra-rg-folder,.ra-rg-pc.offline .ra-rg-chev{color:#6f7782}
-    .ra-rg-sess-row{width:calc(100% - 8px);margin-left:8px;height:31px;display:flex;align-items:center;gap:7px;padding:0 7px 0 36px;border-radius:7px;text-align:left;color:#cdd3db;font-size:12.5px}
-    .ra-rg-sess-row:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.06));color:#fff}
-    .ra-rg-sess-row.selected{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.075));color:#fff;box-shadow:inset 0 0 0 1px rgba(255,255,255,.025)}
-    .ra-rg-state{width:13px;height:13px;flex:none;display:inline-flex;align-items:center;justify-content:center}
-    .ra-rg-check{width:13px;height:13px;display:inline-flex;align-items:center;justify-content:center;border:1px solid rgba(78,209,126,.42);border-radius:50%;background:rgba(78,209,126,.075);color:#4ed17e}
-    .ra-rg-attn{width:7px;height:7px;border-radius:50%;background:#f5a623;box-shadow:0 0 0 3px rgba(245,166,35,.11)}
-    .ra-rg-canceled{width:7px;height:7px;border-radius:50%;background:#6f7782}
-    .ra-rg-spinner{width:9px;height:9px;border:1.5px solid rgba(255,255,255,.16);border-top-color:#7aaaff;border-radius:50%;animation:ra-rg-spin .8s linear infinite}
-    @keyframes ra-rg-spin{to{transform:rotate(360deg)}}
-    .ra-rg-sess-title{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;flex:1;min-width:0}
-    .ra-rg-sess-time{margin-left:auto;flex:none;color:#7e8794;font-size:10px}
-    .ra-rg-sess-row.selected .ra-rg-sess-time{color:#a5aebb}
-    .ra-rg-sess-row.offline .ra-rg-sess-title{color:#8d949f}
-    .ra-rg-sess-row.offline .ra-rg-sess-time{color:#6f7782}
-    .ra-rg-sess-row.offline.selected{background:#292b30}
-    .ra-rg-sess-row.offline .ra-rg-check{border-color:rgba(255,255,255,.16);background:transparent;color:#8e96a1}
-    .ra-rg-sess-row.offline .ra-rg-attn{box-shadow:none;opacity:.7}
-    .ra-rg-empty{padding:2px 8px 6px 36px;color:#7e8794;font-size:11px}
-    .ra-rg-local-head{display:flex;align-items:center;gap:8px;padding:12px 8px 5px;color:#707d8e;font:700 9px/1 ui-monospace,'SF Mono',Consolas,monospace;letter-spacing:.1em;text-transform:uppercase}
-    .ra-rg-local-head::after{content:'';flex:1;height:1px;background:rgba(255,255,255,.06)}
-    .ra-rg-local-spacer{flex:0 0 6px;min-height:6px}
+    .ra-rg-dot.online{background:var(--dsw-alias-state-business-primary,#4ed17e)}
+    .ra-rg-dot.offline{background:var(--dsw-alias-label-dimmed,#6f7782)}
+    .ra-rg-dot.attention{background:var(--dsw-alias-state-warn-primary,#f5a623)}
+    .ra-rg-workspace{display:flex;flex-direction:column}
+    .ra-rg-ws-row{width:100%;height:32px;box-sizing:border-box;display:flex;align-items:center;gap:var(--dsh-sidebar-label-gap,6px);border-inline:var(--dsh-sidebar-paint-inset,3px) solid transparent;background-clip:padding-box;padding:0 8px;padding-inline-start:calc(var(--dsh-sidebar-row-padding,12px) - var(--dsh-sidebar-paint-inset,3px));border-radius:var(--dsw-radius-md,8px);color:var(--dsw-alias-label-primary,#e7e9ee);font-size:14px;line-height:20px}
+    .ra-rg-ws-row:hover{background-color:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.06))}
+    .ra-rg-slot{flex:none;width:16px;height:20px;display:inline-flex;align-items:center;justify-content:center;color:var(--dsw-alias-label-tertiary,#8f96a6)}
+    .ra-rg-folder.active{color:var(--dsw-alias-state-business-primary,#4d7cff)}
+    .ra-rg-ws-row .ra-rg-chev{display:none}
+    @media (hover:hover){.ra-rg-ws-row:hover .ra-rg-folder{display:none}.ra-rg-ws-row:hover .ra-rg-chev{display:inline-flex}}
+    .ra-rg-arrow{transition:transform 150ms var(--ds-ease-in-out,ease)}
+    .ra-rg-arrow.open{transform:rotate(90deg)}
+    .ra-rg-ws-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .ra-rg-pc.offline .ra-rg-ws-row{color:var(--dsw-alias-label-secondary,#a9afbd)}
+    .ra-rg-pc.offline .ra-rg-slot{color:var(--dsw-alias-label-caption,#6f7782)}
+    .ra-rg-sess-row{width:100%;height:32px;box-sizing:border-box;display:flex;align-items:center;gap:0;border-inline:var(--dsh-sidebar-paint-inset,3px) solid transparent;background-clip:padding-box;padding:0 8px;padding-inline-start:calc(var(--dsh-sidebar-row-padding,12px) - var(--dsh-sidebar-paint-inset,3px));border-radius:var(--dsw-radius-md,8px);color:var(--dsw-alias-label-primary,#e7e9ee);font-size:14px;line-height:20px}
+    .ra-rg-sess-row:hover,.ra-rg-sess-row.selected{background-color:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.06))}
+    .ra-rg-sess-title{flex:1;min-width:0;margin:0 12px 0 var(--dsh-sidebar-label-gap,6px);overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+    .ra-rg-sess-time{flex:none;font-size:10px;line-height:16px;color:var(--dsw-alias-label-tertiary,#8f96a6);margin-inline-end:-1px}
+    .ra-rg-sess-row.offline .ra-rg-sess-title{color:var(--dsw-alias-label-secondary,#a9afbd)}
+    .ra-rg-sess-row.offline .ra-rg-sess-time{color:var(--dsw-alias-label-caption,#6f7782)}
+    .ra-rg-empty{padding:2px 8px 6px calc(var(--dsh-sidebar-row-padding,12px) + 24px);color:var(--dsw-alias-label-tertiary,#7e8794);font-size:12px;line-height:18px}
     .ra-badge{font-size:9px;line-height:1;padding:2px 4px;border-radius:4px;background:var(--dsw-alias-interactive-bg-hover,rgba(77,124,255,.16));color:var(--dsw-alias-link,#a9c1ff);text-transform:uppercase;letter-spacing:.04em}
     .ra-folder-row{padding-left:14px;color:var(--dsw-alias-label-secondary,#b6bdca);font-size:12px}
     .ra-folder-icon{opacity:.65;font-size:11px}
@@ -2942,6 +2936,818 @@ window.__ModuleLoader__.load({
       ];
     }
 
+    // packages/plugin-remote-agents/src/client/remote-session-bridge.ts
+    var REMOTE_ID_PREFIX = "ra-";
+    function failure(code, message) {
+      return { ok: false, error: { code, message } };
+    }
+    var RemoteEventSource = class {
+      entries = [];
+      hasMore = false;
+      revision = 0;
+      snapshot = {
+        entries: [],
+        hasMore: false,
+        revision: 0,
+        change: { kind: "replace", entries: [] }
+      };
+      listeners = /* @__PURE__ */ new Set();
+      getSnapshot = () => this.snapshot;
+      subscribe = (listener) => {
+        this.listeners.add(listener);
+        return () => {
+          this.listeners.delete(listener);
+        };
+      };
+      replace(entries, hasMore) {
+        this.entries = [...entries];
+        this.hasMore = hasMore;
+        this.publish({ kind: "replace", entries });
+      }
+      prepend(entries, hasMore) {
+        this.entries = [...entries, ...this.entries];
+        this.hasMore = hasMore;
+        this.publish({ kind: "prepend", entries });
+      }
+      append(entries) {
+        if (entries.length === 0) return;
+        this.entries = [...this.entries, ...entries];
+        this.publish({ kind: "append", entries });
+      }
+      firstSeq() {
+        return this.entries[0]?.event.seq;
+      }
+      lastSeq() {
+        return this.entries.at(-1)?.event.seq;
+      }
+      publish(change) {
+        this.revision += 1;
+        this.snapshot = {
+          entries: this.entries,
+          hasMore: this.hasMore,
+          revision: this.revision,
+          change
+        };
+        for (const listener of [...this.listeners]) listener();
+      }
+    };
+    var Cell = class {
+      value;
+      listeners = /* @__PURE__ */ new Set();
+      constructor(initial) {
+        this.value = initial;
+      }
+      getSnapshot = () => this.value;
+      subscribe = (listener) => {
+        this.listeners.add(listener);
+        return () => {
+          this.listeners.delete(listener);
+        };
+      };
+      set(next) {
+        if (Object.is(this.value, next)) return;
+        this.value = next;
+        for (const listener of [...this.listeners]) listener();
+      }
+    };
+    function toEntry(event) {
+      return {
+        type: "event",
+        event: { ...event, time: event.time ?? 0 }
+      };
+    }
+    var RemoteSession = class {
+      constructor(sessionId, target, bridge) {
+        this.bridge = bridge;
+        this.sessionId = sessionId;
+        this.target = target;
+        this.title = target.title ?? target.sessionId;
+        this.snapshot = {
+          sessionId,
+          pendingSubmissions: [],
+          running: false,
+          subagent: null,
+          removed: false,
+          openState: "cold",
+          openError: null,
+          hasMore: false,
+          historyWasPartial: false,
+          loadingOlder: false,
+          historyLoadStatus: "idle",
+          promptError: null,
+          blank: false,
+          lastAgentError: null,
+          promptAttempted: false,
+          awaitingFirstTurn: false,
+          ...this.bridge.catalogCwd(target) === void 0 ? {} : { cwd: this.bridge.catalogCwd(target) }
+        };
+      }
+      bridge;
+      sessionId;
+      eventSource = new RemoteEventSource();
+      projections = {
+        faceOf: (key) => {
+          let cell = this.projectionCells.get(key);
+          if (cell === void 0) {
+            cell = new Cell(
+              key === "title" ? this.title : key === "sessionListMetadata" ? { blank: false } : void 0
+            );
+            this.projectionCells.set(key, cell);
+          }
+          return cell;
+        }
+      };
+      projectionCells = /* @__PURE__ */ new Map();
+      listeners = /* @__PURE__ */ new Set();
+      submissions = /* @__PURE__ */ new Map();
+      snapshot;
+      target;
+      title;
+      openPromise = null;
+      pollTimer;
+      polling = false;
+      disposed = false;
+      loadedOnce = false;
+      pendingConsume = false;
+      olderInFlight = null;
+      cursor = 0;
+      getSnapshot = () => this.snapshot;
+      subscribe = (listener) => {
+        this.listeners.add(listener);
+        return () => {
+          this.listeners.delete(listener);
+        };
+      };
+      workingDirectory() {
+        return this.snapshot.cwd;
+      }
+      executionWorkingDirectory() {
+        return this.snapshot.cwd;
+      }
+      bindScope(_ctx) {
+      }
+      unbindScope() {
+      }
+      handleDirectory(cwd) {
+        if (cwd !== void 0 && cwd !== this.snapshot.cwd) this.publish({ cwd });
+      }
+      bufferOlder() {
+      }
+      disconnect() {
+        this.stopPolling();
+        if (this.snapshot.openState === "open") this.publish({ openState: "cold" });
+      }
+      dispose() {
+        this.disposed = true;
+        this.stopPolling();
+        for (const record of this.submissions.values()) {
+          if (!record.accepted) record.onRetire?.({ reason: "failed" });
+        }
+        this.submissions.clear();
+      }
+      open() {
+        if (this.openStateIsOpen() || this.disposed) return Promise.resolve();
+        if (this.openPromise !== null) return this.openPromise;
+        const promise = this.loadInitial().finally(() => {
+          if (this.openPromise === promise) this.openPromise = null;
+        });
+        this.openPromise = promise;
+        return promise;
+      }
+      openStateIsOpen() {
+        return this.snapshot.openState === "open";
+      }
+      async loadInitial() {
+        this.publish({ openState: "loading", openError: null });
+        const afterSeq = this.loadedOnce ? this.cursor : void 0;
+        try {
+          const result = await fetchSession(
+            this.target.nodeId,
+            this.target.sessionId,
+            afterSeq,
+            this.address()
+          );
+          if (this.disposed) return;
+          this.applyResult(result, afterSeq !== void 0, true);
+          this.publish({ openState: "open", openError: null });
+          this.loadedOnce = true;
+          this.startPolling();
+        } catch (error) {
+          if (this.disposed) return;
+          const failure2 = error;
+          this.publish({
+            openState: "error",
+            openError: {
+              code: typeof failure2.code === "string" ? failure2.code : "network",
+              message: typeof failure2.message === "string" ? failure2.message : "remote session failed to load"
+            }
+          });
+        }
+      }
+      applyResult(result, incremental, first) {
+        const incoming = result.history;
+        const hasMore = result.hasOlder === true || result.reset === true && result.truncated === true;
+        if (incremental && !result.reset) {
+          const last = this.cursor;
+          const fresh = incoming.filter((event) => event.seq > last);
+          if (fresh.length > 0) {
+            this.eventSource.append(fresh.map(toEntry));
+            this.cursor = Math.max(this.cursor, ...fresh.map((event) => event.seq));
+          }
+        } else {
+          this.eventSource.replace(
+            incoming.map(toEntry),
+            first || result.reset ? hasMore : this.eventSource.getSnapshot().hasMore
+          );
+          this.cursor = incoming.at(-1)?.seq ?? result.cursor ?? 0;
+        }
+        const title = result.title || this.title;
+        if (title !== this.title) {
+          this.title = title;
+          this.projections.faceOf("title").set(title);
+        }
+        this.publish({
+          running: result.session?.running === true,
+          ...result.session?.cwd === void 0 ? {} : { cwd: result.session.cwd },
+          ...first || result.reset ? { hasMore } : {}
+        });
+        this.bridge.updateActiveRow(this.sessionId, {
+          title,
+          ...result.session?.cwd === void 0 ? {} : { cwd: result.session.cwd },
+          running: result.session?.running === true,
+          ...result.session?.updatedAt === void 0 ? {} : { updatedAt: result.session.updatedAt }
+        });
+      }
+      publish(patch) {
+        this.snapshot = { ...this.snapshot, ...patch, sessionId: this.sessionId };
+        for (const listener of [...this.listeners]) listener();
+      }
+      address() {
+        return {
+          ...this.target.clusterId === void 0 ? {} : { clusterId: this.target.clusterId },
+          ...this.target.profileId === void 0 ? {} : { profileId: this.target.profileId },
+          ...this.target.instanceId === void 0 ? {} : { instanceId: this.target.instanceId }
+        };
+      }
+      startPolling() {
+        if (this.polling || this.disposed) return;
+        this.polling = true;
+        this.schedulePoll(700);
+      }
+      stopPolling() {
+        this.polling = false;
+        if (this.pollTimer !== void 0) {
+          clearTimeout(this.pollTimer);
+          this.pollTimer = void 0;
+        }
+      }
+      schedulePoll(delay) {
+        if (!this.polling || this.disposed) return;
+        if (this.pollTimer !== void 0) clearTimeout(this.pollTimer);
+        this.pollTimer = setTimeout(() => {
+          this.pollTimer = void 0;
+          void this.pollNow();
+        }, delay);
+      }
+      async pollNow(immediate = false) {
+        if (!this.polling || this.disposed) {
+          if (immediate) void this.refreshOnce();
+          return;
+        }
+        if (this.pollTimer !== void 0) {
+          clearTimeout(this.pollTimer);
+          this.pollTimer = void 0;
+        }
+        await this.refreshOnce();
+        if (this.polling && !this.disposed) this.schedulePoll(1e3);
+      }
+      async refreshOnce() {
+        if (this.disposed) return;
+        try {
+          for (let hop = 0; hop < 5; hop += 1) {
+            const result = await fetchSession(
+              this.target.nodeId,
+              this.target.sessionId,
+              this.cursor,
+              this.address()
+            );
+            if (this.disposed) return;
+            this.applyResult(result, true, false);
+            if (result.truncated !== true) break;
+          }
+        } catch {
+        }
+      }
+      async loadOlder(options) {
+        if (this.olderInFlight !== null) return this.olderInFlight;
+        if (!this.snapshot.hasMore || this.snapshot.loadingOlder) return;
+        const beforeSeq = this.eventSource.firstSeq();
+        if (beforeSeq === void 0) return;
+        this.publish({ loadingOlder: true, historyLoadStatus: "loading" });
+        const run = (async () => {
+          try {
+            const result = await fetchSession(
+              this.target.nodeId,
+              this.target.sessionId,
+              void 0,
+              this.address(),
+              beforeSeq
+            );
+            if (this.disposed) return;
+            const older = result.history.filter((event) => event.seq < beforeSeq);
+            const hasMore = result.hasOlder === true;
+            if (older.length > 0) this.eventSource.prepend(older.map(toEntry), hasMore);
+            else this.eventSource.replace(this.eventSource.getSnapshot().entries, hasMore);
+            this.pendingConsume = true;
+            this.publish({
+              hasMore,
+              historyLoadStatus: options?.deferConsumption === true ? "pendingConsumption" : "idle"
+            });
+          } catch {
+            if (!this.disposed) this.publish({ historyLoadStatus: "error" });
+          } finally {
+            if (!this.disposed) this.publish({ loadingOlder: false });
+          }
+        })();
+        this.olderInFlight = run;
+        try {
+          await run;
+        } finally {
+          if (this.olderInFlight === run) this.olderInFlight = null;
+        }
+      }
+      consumeOlder() {
+        if (!this.pendingConsume) return false;
+        this.pendingConsume = false;
+        if (this.snapshot.historyLoadStatus === "pendingConsumption") {
+          this.publish({ historyLoadStatus: "idle" });
+        }
+        return true;
+      }
+      async loadThrough(seq) {
+        for (let page = 0; page < 50; page += 1) {
+          this.consumeOlder();
+          const first = this.eventSource.firstSeq();
+          if (first === void 0 || first <= seq || !this.snapshot.hasMore) return;
+          await this.loadOlder();
+        }
+      }
+      beginSubmission(input) {
+        const requestId = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `ra-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        const placement = this.snapshot.running ? input.mode === "steer" ? "steering" : "queued" : "transcript";
+        const record = {
+          requestId,
+          placement,
+          time: Date.now(),
+          text: input.text,
+          attachments: input.attachments,
+          accepted: false,
+          ...input.onAccept === void 0 ? {} : { onAccept: input.onAccept },
+          ...input.onRetire === void 0 ? {} : { onRetire: input.onRetire }
+        };
+        this.submissions.set(requestId, record);
+        this.publish({
+          pendingSubmissions: [
+            ...this.snapshot.pendingSubmissions,
+            {
+              requestId,
+              placement,
+              time: record.time,
+              text: record.text,
+              attachments: record.attachments
+            }
+          ]
+        });
+        return {
+          requestId,
+          abandon: () => {
+            this.retireSubmission(requestId, false);
+          }
+        };
+      }
+      retireSubmission(requestId, observed) {
+        const record = this.submissions.get(requestId);
+        if (record === void 0) return;
+        this.submissions.delete(requestId);
+        this.publish({
+          pendingSubmissions: this.snapshot.pendingSubmissions.filter(
+            (item) => item.requestId !== requestId
+          )
+        });
+        record.onRetire?.(observed ? { reason: "observed", attachments: [] } : { reason: "failed" });
+      }
+      async prompt(content, _mode, _signal, requestId) {
+        const text = content.flatMap((part) => {
+          if (typeof part !== "object" || part === null) return [];
+          const record = part;
+          return record.type === "text" && typeof record.text === "string" ? [record.text] : [];
+        }).join("\n");
+        if (content.some(
+          (part) => typeof part === "object" && part !== null && part.type !== "text"
+        )) {
+          return failure("attachments-unsupported", "Remote sessions do not accept attachments yet");
+        }
+        if (text.trim() === "") return failure("empty-prompt", "Prompt text is required");
+        const id = requestId ?? (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `ra-${Date.now()}`);
+        try {
+          const outcome = await promptSession(
+            this.target.nodeId,
+            this.target.sessionId,
+            text,
+            id,
+            this.address()
+          );
+          if (outcome.outcome !== "accepted") {
+            this.publish({
+              promptError: {
+                op: "send",
+                error: {
+                  code: outcome.code ?? (outcome.outcome === "refused" ? "prompt-refused" : "delivery-unknown"),
+                  message: outcome.message ?? `prompt ${outcome.outcome}`
+                }
+              }
+            });
+            this.retireSubmission(id, false);
+            return failure(
+              outcome.code ?? (outcome.outcome === "refused" ? "prompt-refused" : "delivery-unknown"),
+              outcome.message ?? `prompt ${outcome.outcome}`
+            );
+          }
+          const record = this.submissions.get(id);
+          if (record !== void 0) {
+            record.accepted = true;
+            record.onAccept?.();
+            this.retireSubmission(id, true);
+          }
+          this.publish({ running: true, promptAttempted: true, blank: false, promptError: null });
+          void this.pollNow(true);
+          return { ok: true, value: { accepted: true } };
+        } catch (error) {
+          const cause = error;
+          const code = typeof cause.code === "string" ? cause.code : "delivery-unknown";
+          const message = typeof cause.message === "string" ? cause.message : "prompt failed";
+          this.publish({ promptError: { op: "send", error: { code, message } } });
+          this.retireSubmission(id, false);
+          return failure(code, message);
+        }
+      }
+      async cancel() {
+        const requestId = `ra-stop-${Date.now()}`;
+        try {
+          const outcome = await stopSession(
+            this.target.nodeId,
+            this.target.sessionId,
+            requestId,
+            this.address()
+          );
+          if (outcome.outcome !== "accepted") {
+            const error = {
+              code: outcome.code ?? (outcome.outcome === "refused" ? "stop-refused" : "delivery-unknown"),
+              message: outcome.message ?? `stop ${outcome.outcome}`
+            };
+            this.publish({ promptError: { op: "stop", error } });
+            return { ok: false, error };
+          }
+          void this.pollNow(true);
+          return { ok: true, value: { accepted: true } };
+        } catch (error) {
+          const failure2 = error;
+          const mapped = {
+            code: typeof failure2.code === "string" ? failure2.code : "delivery-unknown",
+            message: typeof failure2.message === "string" ? failure2.message : "stop failed"
+          };
+          this.publish({ promptError: { op: "stop", error: mapped } });
+          return { ok: false, error: mapped };
+        }
+      }
+      async updateQueue() {
+        return failure("not-supported", "Queue steering is not available for remote sessions");
+      }
+      async resumeQueue() {
+        return failure("not-supported", "Queue resume is not available for remote sessions");
+      }
+      async rename() {
+        return failure("not-supported", "Renaming remote sessions is not available yet");
+      }
+      async command() {
+        return failure("not-supported", "Slash commands are not available for remote sessions yet");
+      }
+      async readAttachment() {
+        return failure("not-supported", "Attachments are not available for remote sessions yet");
+      }
+    };
+    function encodeTarget(target) {
+      const payload = JSON.stringify([target.nodeId, target.sessionId]);
+      const encoded = btoa(payload).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/u, "");
+      return `${REMOTE_ID_PREFIX}${encoded}`;
+    }
+    function decodeTarget(id) {
+      if (!id.startsWith(REMOTE_ID_PREFIX)) return null;
+      try {
+        let encoded = id.slice(REMOTE_ID_PREFIX.length).replace(/-/g, "+").replace(/_/g, "/");
+        while (encoded.length % 4 !== 0) encoded += "=";
+        const parsed = JSON.parse(atob(encoded));
+        if (Array.isArray(parsed) && parsed.length === 2 && typeof parsed[0] === "string" && typeof parsed[1] === "string" && parsed[0] !== "" && parsed[1] !== "") {
+          return { nodeId: parsed[0], sessionId: parsed[1] };
+        }
+      } catch {
+        return null;
+      }
+      return null;
+    }
+    var RemoteSessionBridge = class {
+      constructor(nativeSessions, host) {
+        this.host = host;
+        const sessions = nativeSessions;
+        if (sessions === void 0 || sessions === null || sessions.list === void 0 || typeof sessions.list.set !== "function" || sessions.manager === void 0 || typeof sessions.manager.get !== "function" || typeof sessions.manager.resolveTarget !== "function" || typeof sessions.manager.drop !== "function") {
+          throw new Error("native sessions service shape is not supported");
+        }
+        this.native = sessions;
+        this.store = sessions.list;
+        this.localBase = this.stripRemote(this.store.getSnapshot());
+        this.originalSet = this.store.set.bind(this.store);
+        this.rawSet = (snapshot) => {
+          this.originalSet(snapshot);
+        };
+        this.store.set = (next) => {
+          this.localBase = this.stripRemote(next);
+          this.rawSet(this.mergeList());
+        };
+        this.uninstall.push(() => {
+          this.store.set = this.originalSet;
+          this.rawSet(this.localBase);
+        });
+        const manager = sessions.manager;
+        const originalResolve = manager.resolveTarget.bind(manager);
+        manager.resolveTarget = (target) => {
+          if (typeof target === "string" && decodeTarget(target) !== null) {
+            this.seedRow(target);
+            return target;
+          }
+          return originalResolve(target);
+        };
+        this.uninstall.push(() => {
+          manager.resolveTarget = originalResolve;
+        });
+        const originalGet = manager.get.bind(manager);
+        manager.get = (id) => {
+          if (decodeTarget(id) !== null) return this.ensureSession(id);
+          return originalGet(id);
+        };
+        this.uninstall.push(() => {
+          manager.get = originalGet;
+        });
+        const originalDrop = manager.drop.bind(manager);
+        manager.drop = (id, expected) => {
+          if (decodeTarget(id) !== null && this.sessions.get(id) === expected) {
+            ;
+            expected.dispose();
+            this.sessions.delete(id);
+            this.active.set(null);
+            return Promise.resolve();
+          }
+          return originalDrop(id, expected);
+        };
+        this.uninstall.push(() => {
+          manager.drop = originalDrop;
+        });
+        const originalRefreshProjections = manager.refreshProjections?.bind(manager);
+        if (typeof manager.refreshProjections === "function" && originalRefreshProjections !== void 0) {
+          manager.refreshProjections = (id) => {
+            if (decodeTarget(id) !== null) return Promise.resolve();
+            return originalRefreshProjections(id);
+          };
+          this.uninstall.push(() => {
+            manager.refreshProjections = originalRefreshProjections;
+          });
+        }
+        this.offCatalog = this.host.catalog.subscribe(() => {
+          this.refreshRowsFromCatalog();
+        });
+        this.refreshRowsFromCatalog();
+      }
+      host;
+      active = new Store(null);
+      sessions = /* @__PURE__ */ new Map();
+      targets = /* @__PURE__ */ new Map();
+      rows = /* @__PURE__ */ new Map();
+      native;
+      store;
+      rawSet;
+      localBase;
+      originalSet;
+      uninstall = [];
+      offCatalog;
+      get available() {
+        return true;
+      }
+      /** Open a remote session through the stock ui-workspace navigation path. */
+      openTarget(target) {
+        const id = encodeTarget(target);
+        this.targets.set(id, target);
+        this.rows.set(id, {
+          target,
+          title: target.title ?? target.sessionId,
+          running: false
+        });
+        this.seedRow(id);
+        return id;
+      }
+      isRemoteSessionId(id) {
+        return decodeTarget(id) !== null;
+      }
+      targetOf(id) {
+        return this.resolveTarget(id);
+      }
+      catalogCwd(target) {
+        const row = this.findCatalogSession(target.nodeId, target.sessionId);
+        return row?.cwd;
+      }
+      updateActiveRow(id, patch) {
+        const row = this.rows.get(id);
+        if (row === void 0) return;
+        const next = {
+          ...row,
+          ...patch.title === void 0 ? {} : { title: patch.title },
+          ...patch.cwd === void 0 ? {} : { cwd: patch.cwd },
+          ...patch.running === void 0 ? {} : { running: patch.running },
+          ...patch.updatedAt === void 0 ? {} : { updatedAt: patch.updatedAt }
+        };
+        if (next.title === row.title && next.cwd === row.cwd && next.running === row.running && next.updatedAt === row.updatedAt) {
+          return;
+        }
+        this.rows.set(id, next);
+        this.publishList();
+      }
+      seedRow(id) {
+        const target = this.resolveTarget(id);
+        if (target === null) return;
+        this.targets.set(id, target);
+        const catalogSession = this.findCatalogSession(target.nodeId, target.sessionId);
+        const existing = this.rows.get(id);
+        const title = existing?.title !== void 0 && existing.title !== target.sessionId ? existing.title : catalogSession?.title ?? target.title ?? target.sessionId;
+        this.rows.set(id, {
+          target,
+          title,
+          running: catalogSession?.running ?? existing?.running ?? false,
+          ...(catalogSession?.cwd ?? existing?.cwd) === void 0 ? {} : { cwd: catalogSession?.cwd ?? existing?.cwd },
+          ...(catalogSession?.updatedAt ?? existing?.updatedAt) === void 0 ? {} : { updatedAt: catalogSession?.updatedAt ?? existing?.updatedAt }
+        });
+        this.publishList();
+      }
+      refreshRowsFromCatalog() {
+        let changed = false;
+        for (const [id, row] of this.rows) {
+          const target = this.resolveTarget(id);
+          if (target === null) continue;
+          const catalogSession = this.findCatalogSession(target.nodeId, target.sessionId);
+          if (catalogSession === void 0) continue;
+          const nextTitle = catalogSession.title || row.title;
+          const nextRunning = catalogSession.running;
+          const nextCwd = catalogSession.cwd ?? row.cwd;
+          const nextUpdated = catalogSession.updatedAt ?? row.updatedAt;
+          if (nextTitle !== row.title || nextRunning !== row.running || nextCwd !== row.cwd || nextUpdated !== row.updatedAt) {
+            this.rows.set(id, {
+              ...row,
+              target: { ...target, title: nextTitle },
+              title: nextTitle,
+              running: nextRunning,
+              ...nextCwd === void 0 ? {} : { cwd: nextCwd },
+              ...nextUpdated === void 0 ? {} : { updatedAt: nextUpdated }
+            });
+            changed = true;
+          }
+          const session = this.sessions.get(id);
+          if (session !== void 0) {
+            session.handleDirectory(nextCwd);
+          }
+        }
+        if (changed) this.publishList();
+      }
+      findCatalogSession(nodeId, sessionId) {
+        const snapshot = this.host.catalog.getSnapshot();
+        const catalogs = [
+          snapshot.local,
+          ...snapshot.peers.map((peer) => peer.catalog)
+        ];
+        for (const catalog of catalogs) {
+          if (catalog === void 0 || catalog.nodeId !== nodeId) continue;
+          const row = catalog.sessions.find((item) => item.sessionId === sessionId) ?? catalog.subagents.find((item) => item.sessionId === sessionId);
+          if (row !== void 0) return row;
+        }
+        return void 0;
+      }
+      resolveTarget(id) {
+        const decoded = decodeTarget(id);
+        if (decoded === null) return null;
+        const known = this.targets.get(id);
+        if (known !== void 0) return known;
+        const snapshot = this.host.catalog.getSnapshot();
+        const catalogs = [
+          snapshot.local,
+          ...snapshot.peers.map((peer) => peer.catalog)
+        ];
+        for (const catalog of catalogs) {
+          if (catalog === void 0 || catalog.nodeId !== decoded.nodeId) continue;
+          const row = catalog.sessions.find((item) => item.sessionId === decoded.sessionId) ?? catalog.subagents.find((item) => item.sessionId === decoded.sessionId);
+          if (row !== void 0) return targetFromSession(row, catalog);
+        }
+        return decoded;
+      }
+      ensureSession(id) {
+        const existing = this.sessions.get(id);
+        if (existing !== void 0) return existing;
+        const target = this.resolveTarget(id) ?? { nodeId: "", sessionId: "" };
+        const session = new RemoteSession(id, target, this);
+        this.sessions.set(id, session);
+        return session;
+      }
+      stripRemote(state) {
+        let touched = false;
+        const byId = {};
+        for (const [id, row] of Object.entries(state.byId ?? {})) {
+          if (decodeTarget(id) !== null) {
+            touched = true;
+            continue;
+          }
+          byId[id] = row;
+        }
+        const ids = (state.ids ?? []).filter((id) => decodeTarget(id) === null);
+        if (ids.length !== (state.ids ?? []).length) touched = true;
+        let projectionsBySession = state.projectionsBySession;
+        if (projectionsBySession !== void 0) {
+          const kept = {};
+          let removed = false;
+          for (const [id, value] of Object.entries(projectionsBySession)) {
+            if (decodeTarget(id) !== null) {
+              removed = true;
+              continue;
+            }
+            kept[id] = value;
+          }
+          if (removed) {
+            projectionsBySession = kept;
+            touched = true;
+          }
+        }
+        return touched ? {
+          ...state,
+          ids,
+          byId,
+          ...projectionsBySession === void 0 ? {} : { projectionsBySession }
+        } : state;
+      }
+      mergeList() {
+        const base = this.localBase;
+        if (this.rows.size === 0) return base;
+        const byId = { ...base.byId };
+        for (const [id, row] of this.rows) {
+          const info = this.native.retainInfo(id)?.getSnapshot() ?? { retainedBy: {} };
+          byId[id] = {
+            id,
+            displayTitle: row.title,
+            title: row.title,
+            running: row.running,
+            blank: false,
+            updatedAt: row.updatedAt ?? 0,
+            retainedBy: info.retainedBy,
+            ...row.cwd === void 0 ? {} : { cwd: row.cwd }
+          };
+        }
+        return { ...base, byId };
+      }
+      publishList() {
+        this.rawSet(this.mergeList());
+      }
+      /** Publish the active remote target when the native UI selects one. */
+      markActive(target) {
+        this.active.set(target);
+      }
+      dispose() {
+        this.offCatalog();
+        for (const session of this.sessions.values()) session.dispose();
+        this.sessions.clear();
+        for (const undo of this.uninstall.splice(0).reverse()) undo();
+        this.rows.clear();
+        this.active.set(null);
+      }
+    };
+    function installRemoteSessionBridge(scope, host) {
+      try {
+        const native = scope.get("sessions");
+        if (native === void 0 || native === null) return null;
+        const bridge = new RemoteSessionBridge(native, host);
+        scope.effect(() => () => bridge.dispose(), "remote agents native session bridge");
+        return bridge;
+      } catch (error) {
+        console.warn(
+          "[remote-agents] native session bridge unavailable:",
+          error instanceof Error ? error.message : error
+        );
+        return null;
+      }
+    }
+
     // packages/plugin-remote-agents/src/client/surfaces.ts
     var name = "@dsh-studio/plugin-remote-agents";
     function service(scope, name2) {
@@ -2952,12 +3758,24 @@ window.__ModuleLoader__.load({
       }
     }
     function registerClientSurfaces(ctx, host, t, components) {
+      const bridge = new Store(null);
+      ctx.inject(["sessions"], (scope) => {
+        const instance = installRemoteSessionBridge(scope, host);
+        if (instance === null) return;
+        bridge.set(instance);
+        scope.effect(
+          () => () => {
+            if (bridge.getSnapshot() === instance) bridge.set(null);
+          },
+          "remote agents native session bridge holder"
+        );
+      });
       ctx.inject(["slots", "layout", "uiWorkspace"], (scope) => {
         const slots = service(scope, "slots");
         const layout = service(scope, "layout");
         if (slots === void 0 || layout === void 0) return;
         const uiWorkspace = service(scope, "uiWorkspace");
-        const services = { layout, uiWorkspace };
+        const services = { layout, uiWorkspace, bridge };
         let release;
         const sync = () => {
           const wanted = workspacesFlag.getSnapshot() && host.state.getSnapshot().configured;
@@ -2991,7 +3809,7 @@ window.__ModuleLoader__.load({
         const layout = service(scope, "layout");
         if (slots === void 0 || layout === void 0) return;
         const uiWorkspace = service(scope, "uiWorkspace");
-        const Panel = () => components.remotePanel({ layout, uiWorkspace });
+        const Panel = () => components.remotePanel({ layout, uiWorkspace, bridge });
         scope.effect(
           () => slots.inject(
             "main",
@@ -3056,6 +3874,7 @@ window.__ModuleLoader__.load({
     }
 
     // packages/plugin-remote-agents/src/client/workspace-indicator.tsx
+    var import_client = require("@deepseek-ai/dsh-client-ui-primitives/client");
     var import_react3 = require("react");
     var import_react_dom = require("react-dom");
 
@@ -3085,14 +3904,14 @@ window.__ModuleLoader__.load({
 
     // packages/plugin-remote-agents/src/client/workspace-indicator.tsx
     var import_jsx_runtime3 = require("react/jsx-runtime");
+    var noopSubscribe = () => () => {
+    };
+    var noTarget = () => null;
     var ICON_PATHS = {
-      check: "m5 12.5 4.4 4.5L19 6.8",
       chevron: "m5 9.5 7 7 7-7",
-      folder: "M3 7.2a2 2 0 0 1 2-2h4.7l1.8 2h7.5a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7.2Z",
       monitor: "M3 6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Zm5 14h8M12 16v4"
     };
     function RgIcon(props) {
-      const fill = props.name === "folder";
       return /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
         "svg",
         {
@@ -3100,8 +3919,8 @@ window.__ModuleLoader__.load({
           width: props.size ?? 13,
           height: props.size ?? 13,
           viewBox: "0 0 24 24",
-          fill: fill ? "currentColor" : "none",
-          stroke: fill ? "none" : "currentColor",
+          fill: "none",
+          stroke: "currentColor",
           strokeWidth: "1.8",
           strokeLinecap: "round",
           strokeLinejoin: "round",
@@ -3126,29 +3945,16 @@ window.__ModuleLoader__.load({
         return new Date(lastContact).toISOString();
       }
     }
-    function sessionStatus(row, reachable, checking, t) {
-      if (checking) return t("Checking\u2026");
-      if (!reachable) return t("Offline");
-      if (row.attention) return t("Needs you");
-      if (row.running) return t("Running");
-      if (row.archived) return t("Archived");
-      return t("Done");
-    }
     function SessionState(props) {
-      const { row, reachable, checking } = props;
-      if (checking || !reachable && row.attention) {
-        return /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-state", children: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-attn" }) });
-      }
-      if (!reachable || row.archived) {
-        return /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-state", children: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-canceled" }) });
-      }
+      const { row, reachable } = props;
+      if (row.archived) return /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-slot" });
       if (row.attention) {
-        return /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-state", children: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-attn" }) });
+        return /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-slot", children: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(import_client.StateDot, { state: "warning" }) });
       }
-      if (row.running) {
-        return /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-state", children: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-spinner" }) });
+      if (reachable && row.running) {
+        return /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-slot", children: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(import_client.StateDot, { state: "ongoing" }) });
       }
-      return /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-state", children: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-check", children: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(RgIcon, { name: "check", size: 8 }) }) });
+      return /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-slot" });
     }
     function useSidebarListArea() {
       const [target, setTarget] = (0, import_react3.useState)(null);
@@ -3171,6 +3977,11 @@ window.__ModuleLoader__.load({
       const state = (0, import_react3.useSyncExternalStore)(host.state.subscribe, host.state.getSnapshot);
       const catalog = (0, import_react3.useSyncExternalStore)(host.catalog.subscribe, host.catalog.getSnapshot);
       const selected = (0, import_react3.useSyncExternalStore)(remoteSelection.subscribe, remoteSelection.getSnapshot);
+      const bridge = (0, import_react3.useSyncExternalStore)(services.bridge.subscribe, services.bridge.getSnapshot);
+      const activeRemote = (0, import_react3.useSyncExternalStore)(
+        bridge?.active.subscribe ?? noopSubscribe,
+        bridge?.active.getSnapshot ?? noTarget
+      );
       const target = useSidebarListArea();
       const [mount, setMount] = (0, import_react3.useState)(null);
       const [collapsedPcs, setCollapsedPcs] = (0, import_react3.useState)(/* @__PURE__ */ new Set());
@@ -3204,111 +4015,111 @@ window.__ModuleLoader__.load({
           return next;
         });
       };
-      const content = /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-rg", children: [
-        catalog.loaded && catalog.peers.length === 0 ? null : catalog.peers.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-rg-empty", children: state.configured ? t("Loading PCs\u2026") : null }) : catalog.peers.map((peer) => {
-          const checking = peer.checking === true;
-          const attention = peer.reachable && [...peer.catalog?.sessions ?? [], ...peer.catalog?.subagents ?? []].some(
-            (row) => row.attention
-          );
-          const tone = checking ? "checking" : !peer.reachable ? "offline" : attention ? "attention" : "online";
-          const status = checking ? t("Checking") : peer.reachable ? t("Online") : t("Offline");
-          const label = peer.catalog?.hostName?.trim() || peer.label || peer.nodeId;
-          const lastContact = contactText(peer.lastContact, t);
-          const collapsed = collapsedPcs.has(peer.nodeId);
-          const tree = buildCatalogTree(peer.catalog, "", peer.nodeId);
-          const role = peer.nodeId === leaderId ? t("leader") : peer.roles?.worker ? t("worker") : peer.roles?.voter ? t("voter") : "";
-          return /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
-            "div",
-            {
-              className: `ra-rg-pc${peer.reachable ? "" : " offline"}`,
-              "data-ra-pc": peer.nodeId,
-              children: [
-                /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
-                  "button",
-                  {
-                    type: "button",
-                    className: `ra-rg-pc-head${peer.reachable ? "" : " offline"}`,
-                    "aria-expanded": !collapsed,
-                    title: t("{label}: {status} \xB7 last contact {time}", {
-                      label,
-                      status,
-                      time: lastContact
-                    }),
-                    onClick: () => {
-                      toggle(setCollapsedPcs, peer.nodeId);
-                    },
-                    children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(RgIcon, { name: "chevron", className: "ra-rg-chev", size: 12 }),
-                      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(RgIcon, { name: "monitor", className: "ra-rg-pc-icon", size: 14 }),
-                      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-pc-name", children: label }),
-                      role === "" ? null : /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-role", children: role }),
-                      /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("span", { className: "ra-rg-pc-status", children: [
-                        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: `ra-rg-dot ${tone}`, "aria-hidden": "true" }),
-                        status.toLowerCase()
-                      ] })
-                    ]
-                  }
-                ),
-                collapsed ? null : tree.length === 0 ? peer.reachable ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-rg-empty", children: t("No workspaces reported") }) : null : tree.map(({ key, workspace, sessions }) => {
-                  const workspaceCollapsed = collapsedWorkspaces.has(key);
-                  return /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-rg-workspace", children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
+      const content = /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-rg", children: catalog.loaded && catalog.peers.length === 0 ? null : catalog.peers.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-rg-empty", children: state.configured ? t("Loading PCs\u2026") : null }) : catalog.peers.map((peer) => {
+        const attention = peer.reachable && [...peer.catalog?.sessions ?? [], ...peer.catalog?.subagents ?? []].some(
+          (row) => row.attention
+        );
+        const tone = !peer.reachable ? "offline" : attention ? "attention" : "online";
+        const status = peer.reachable ? t("Online") : t("Offline");
+        const label = peer.catalog?.hostName?.trim() || peer.label || peer.nodeId;
+        const lastContact = contactText(peer.lastContact, t);
+        const collapsed = collapsedPcs.has(peer.nodeId);
+        const tree = buildCatalogTree(peer.catalog, "", peer.nodeId);
+        const role = peer.nodeId === leaderId ? t("leader") : peer.roles?.worker ? t("worker") : peer.roles?.voter ? t("voter") : "";
+        return /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
+          "div",
+          {
+            className: `ra-rg-pc${peer.reachable ? "" : " offline"}`,
+            "data-ra-pc": peer.nodeId,
+            children: [
+              /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
+                "button",
+                {
+                  type: "button",
+                  className: `ra-rg-pc-head${peer.reachable ? "" : " offline"}`,
+                  "aria-expanded": !collapsed,
+                  title: t("{label}: {status} \xB7 last contact {time}", {
+                    label,
+                    status,
+                    time: lastContact
+                  }),
+                  onClick: () => {
+                    toggle(setCollapsedPcs, peer.nodeId);
+                  },
+                  children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(RgIcon, { name: "chevron", className: "ra-rg-chev", size: 12 }),
+                    /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(RgIcon, { name: "monitor", className: "ra-rg-pc-icon", size: 14 }),
+                    /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-pc-name", children: label }),
+                    role === "" ? null : /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-role", children: role }),
+                    /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("span", { className: "ra-rg-pc-status", children: [
+                      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: `ra-rg-dot ${tone}`, "aria-hidden": "true" }),
+                      status.toLowerCase()
+                    ] })
+                  ]
+                }
+              ),
+              collapsed ? null : tree.length === 0 ? peer.reachable ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-rg-empty", children: t("No workspaces reported") }) : null : tree.map(({ key, workspace, sessions }) => {
+                const workspaceCollapsed = collapsedWorkspaces.has(key);
+                const folderActive = sessions.some(
+                  (row) => activeRemote !== null && sameRemoteTarget(activeRemote, targetFromSession(row, peer.catalog))
+                );
+                return /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-rg-workspace", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
+                    "button",
+                    {
+                      type: "button",
+                      className: "ra-rg-ws-row",
+                      "aria-expanded": !workspaceCollapsed,
+                      title: workspace.path,
+                      onClick: () => toggle(setCollapsedWorkspaces, key),
+                      children: [
+                        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: `ra-rg-slot ra-rg-folder${folderActive ? " active" : ""}`, children: workspaceCollapsed ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(import_client.IconFolderCloseRegular, { size: 16 }) : /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(import_client.IconFolderOpenRegular, { size: 16 }) }),
+                        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-slot ra-rg-chev", children: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+                          import_client.IconTriangleRightFillRegular,
+                          {
+                            className: `ra-rg-arrow${workspaceCollapsed ? "" : " open"}`,
+                            size: 14
+                          }
+                        ) }),
+                        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-ws-name", children: workspace.title })
+                      ]
+                    }
+                  ),
+                  workspaceCollapsed ? null : sessions.map((row) => {
+                    const target2 = targetFromSession(row, peer.catalog);
+                    const isSelected = bridge !== null && activeRemote !== null ? sameRemoteTarget(activeRemote, target2) : bridge === null && selected?.nodeId === row.nodeId && selected.sessionId === row.sessionId;
+                    return /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
                       "button",
                       {
                         type: "button",
-                        className: "ra-rg-ws-row",
-                        "aria-expanded": !workspaceCollapsed,
-                        title: workspace.path,
-                        onClick: () => toggle(setCollapsedWorkspaces, key),
-                        children: [
-                          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(RgIcon, { name: "chevron", className: "ra-rg-chev", size: 12 }),
-                          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(RgIcon, { name: "folder", className: "ra-rg-folder", size: 14 }),
-                          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-ws-name", children: workspace.title }),
-                          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-count", children: sessions.length })
-                        ]
-                      }
-                    ),
-                    workspaceCollapsed ? null : sessions.map((row) => {
-                      const isSelected = selected?.nodeId === row.nodeId && selected.sessionId === row.sessionId;
-                      return /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
-                        "button",
-                        {
-                          type: "button",
-                          className: `ra-rg-sess-row${peer.reachable ? "" : " offline"}${isSelected ? " selected" : ""}`,
-                          title: `${row.title} \xB7 ${sessionStatus(row, peer.reachable, checking, t)}`,
-                          onClick: () => {
-                            clearRemoteReturn();
-                            remoteSelection.set(targetFromSession(row, peer.catalog));
+                        className: `ra-rg-sess-row${peer.reachable ? "" : " offline"}${isSelected ? " selected" : ""}`,
+                        title: row.title,
+                        onClick: () => {
+                          clearRemoteReturn();
+                          remoteSelection.set(target2);
+                          if (bridge !== null && services.uiWorkspace?.openSession !== void 0) {
+                            bridge.markActive(target2);
+                            services.uiWorkspace.openSession(bridge.openTarget(target2));
+                          } else {
                             services.layout?.selectPanel(REMOTE_PANEL_ID);
-                          },
-                          children: [
-                            /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
-                              SessionState,
-                              {
-                                row,
-                                reachable: peer.reachable,
-                                checking
-                              }
-                            ),
-                            /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-sess-title", children: row.title }),
-                            /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-sess-time", children: relativeTime(row.updatedAt) })
-                          ]
+                          }
                         },
-                        row.sessionId
-                      );
-                    })
-                  ] }, key);
-                })
-              ]
-            },
-            peer.nodeId
-          );
-        }),
-        catalog.peers.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-rg-local-head", children: t("Local") }),
-          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-rg-local-spacer" })
-        ] }) : null
-      ] });
+                        children: [
+                          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(SessionState, { row, reachable: peer.reachable }),
+                          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-sess-title", children: row.title }),
+                          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-sess-time", children: relativeTime(row.updatedAt) })
+                        ]
+                      },
+                      row.sessionId
+                    );
+                  })
+                ] }, key);
+              })
+            ]
+          },
+          peer.nodeId
+        );
+      }) });
       return (0, import_react_dom.createPortal)(content, mount);
     }
 

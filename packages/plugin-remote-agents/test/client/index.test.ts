@@ -21,7 +21,7 @@ describe('remote-agents Client bundle', () => {
     expect(manifest.dsh.client).toMatchObject({
       platform: 'web',
       immediately: true,
-      external: [],
+      external: ['@deepseek-ai/dsh-client-ui-primitives/client'],
     })
     const registrations: {
       options: Record<string, unknown>
@@ -122,7 +122,7 @@ describe('remote-agents Client bundle', () => {
     registerClientSurfaces(ctx as never, host as never, translateEn, {
       groups: () => null,
       remotePanel: (panel) => {
-        panelServices = panel as Record<string, unknown>
+        panelServices = panel as unknown as Record<string, unknown>
         return null
       },
       settings: () => null,
