@@ -128,7 +128,7 @@ describe('huashu-design catalog precedence in the shipped registry', () => {
     )
     plugin.apply({
       skills: registry,
-      systemPrompt: { section: (section) => void sections.push(section) },
+      systemPrompt: { section: (section: unknown) => void sections.push(section) },
     } as never)
 
     expect((await registry.get('huashu-design'))?.content).toBe('# local body\n')
