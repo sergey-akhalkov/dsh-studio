@@ -96,6 +96,21 @@ function withoutTextBlock(message, blockIndex) {
         content: message.content.filter((_, index) => index !== blockIndex),
     };
 }
+function warnUnrecognizedScheduleMessage(messageId, warn) {
+    try {
+        warn(`automation placement: unrecognized Schedule reminder "${messageId}" was left unchanged`);
+    }
+    catch {
+        // Logging must never block the agent step.
+    }
+}
+function warnUnrecognizedScheduleMessages(messages, warn) {
+    for (const message of messages) {
+        if (message.source.kind === 'schedule' && locateScheduleMessage(message) === undefined) {
+            warnUnrecognizedScheduleMessage(message.id, warn);
+        }
+    }
+}
 export function filterScheduleMessages(messages, isLeaderOnly, warn) {
     const kept = [];
     const droppedIds = new Set();
@@ -108,12 +123,7 @@ export function filterScheduleMessages(messages, isLeaderOnly, warn) {
         }
         const located = locateScheduleMessage(message);
         if (located === undefined) {
-            try {
-                warn(`automation placement: unrecognized Schedule reminder "${message.id}" was left unchanged`);
-            }
-            catch {
-                // Logging must never block the agent step.
-            }
+            warnUnrecognizedScheduleMessage(message.id, warn);
             kept.push(message);
             continue;
         }
@@ -360,7 +370,7 @@ export function createAutomationPlacement(options) {
             if (disposed)
                 return await next();
             const claimed = payload.messages;
-            if (claimed.length === 0 || !registry.hasAny() || isLeader())
+            if (claimed.length === 0)
                 return await next();
             const warned = new Set();
             const warnOnce = (message) => {
@@ -369,9 +379,15 @@ export function createAutomationPlacement(options) {
                 warned.add(message);
                 warn(message);
             };
+            const leaderOnly = new Set(registry.list());
+            if (isLeader() || leaderOnly.size === 0) {
+                warnUnrecognizedScheduleMessages(claimed, warnOnce);
+                return await next();
+            }
+            const isMarked = (taskId) => leaderOnly.has(taskId);
             let claimedFilter;
             try {
-                claimedFilter = filterScheduleMessages(claimed, (taskId) => registry.has(taskId), warnOnce);
+                claimedFilter = filterScheduleMessages(claimed, isMarked, warnOnce);
             }
             catch (error) {
                 warn(`automation placement: reminder filtering failed; messages left unchanged: ${messageOf(error)}`);
@@ -389,7 +405,7 @@ export function createAutomationPlacement(options) {
                 return decision;
             let actual;
             try {
-                actual = filterScheduleMessages(decision.messages, (taskId) => registry.has(taskId), warnOnce);
+                actual = filterScheduleMessages(decision.messages, isMarked, warnOnce);
             }
             catch (error) {
                 warn(`automation placement: reminder filtering failed; messages left unchanged: ${messageOf(error)}`);

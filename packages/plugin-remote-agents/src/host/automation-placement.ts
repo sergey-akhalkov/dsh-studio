@@ -249,6 +249,25 @@ function withoutTextBlock<M extends MessageLike>(message: M, blockIndex: number)
   } as M
 }
 
+function warnUnrecognizedScheduleMessage(messageId: string, warn: (message: string) => void): void {
+  try {
+    warn(`automation placement: unrecognized Schedule reminder "${messageId}" was left unchanged`)
+  } catch {
+    // Logging must never block the agent step.
+  }
+}
+
+function warnUnrecognizedScheduleMessages(
+  messages: readonly MessageLike[],
+  warn: (message: string) => void,
+): void {
+  for (const message of messages) {
+    if (message.source.kind === 'schedule' && locateScheduleMessage(message) === undefined) {
+      warnUnrecognizedScheduleMessage(message.id, warn)
+    }
+  }
+}
+
 export function filterScheduleMessages<M extends MessageLike>(
   messages: readonly M[],
   isLeaderOnly: (taskId: string) => boolean,
@@ -266,13 +285,7 @@ export function filterScheduleMessages<M extends MessageLike>(
     }
     const located = locateScheduleMessage(message)
     if (located === undefined) {
-      try {
-        warn(
-          `automation placement: unrecognized Schedule reminder "${message.id}" was left unchanged`,
-        )
-      } catch {
-        // Logging must never block the agent step.
-      }
+      warnUnrecognizedScheduleMessage(message.id, warn)
       kept.push(message)
       continue
     }
@@ -587,16 +600,22 @@ export function createAutomationPlacement(
     async onPreStep(payload, next) {
       if (disposed) return await next()
       const claimed = payload.messages
-      if (claimed.length === 0 || !registry.hasAny() || isLeader()) return await next()
+      if (claimed.length === 0) return await next()
       const warned = new Set<string>()
       const warnOnce = (message: string): void => {
         if (warned.has(message)) return
         warned.add(message)
         warn(message)
       }
+      const leaderOnly = new Set(registry.list())
+      if (isLeader() || leaderOnly.size === 0) {
+        warnUnrecognizedScheduleMessages(claimed, warnOnce)
+        return await next()
+      }
+      const isMarked = (taskId: string): boolean => leaderOnly.has(taskId)
       let claimedFilter: FilteredScheduleMessages<MessageLike>
       try {
-        claimedFilter = filterScheduleMessages(claimed, (taskId) => registry.has(taskId), warnOnce)
+        claimedFilter = filterScheduleMessages(claimed, isMarked, warnOnce)
       } catch (error: unknown) {
         warn(
           `automation placement: reminder filtering failed; messages left unchanged: ${messageOf(error)}`,
@@ -612,11 +631,7 @@ export function createAutomationPlacement(
       if (decision.kind === 'reject') return decision
       let actual: FilteredScheduleMessages<MessageLike>
       try {
-        actual = filterScheduleMessages(
-          decision.messages,
-          (taskId) => registry.has(taskId),
-          warnOnce,
-        )
+        actual = filterScheduleMessages(decision.messages, isMarked, warnOnce)
       } catch (error: unknown) {
         warn(
           `automation placement: reminder filtering failed; messages left unchanged: ${messageOf(error)}`,

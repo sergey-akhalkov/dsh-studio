@@ -594,6 +594,64 @@ describe('automationPlacement pre-step gate', () => {
     expect(JSON.stringify([...tasks.values()])).toBe(before)
   })
 
+  it('warns about an unrecognized Schedule message on the leader', async () => {
+    const dir = tempDir()
+    const warnings: string[] = []
+    const { schedule } = harness([{ id: 'leader-task' }])
+    const { ctx, runtime } = installOnContext(schedule, dir, () => true, warnings)
+    await runtime.service.setLeaderOnly('leader-task')
+    const malformed = scheduleMessage('bad-leader', 'unrecognized Schedule framing')
+    const decision = await runPreStep(ctx, testAgent('a'), [malformed])
+    expect(decision).toEqual({ kind: 'enter', messages: [malformed] })
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toContain('bad-leader')
+  })
+
+  it('warns about an unrecognized Schedule message when the registry is empty on a follower', async () => {
+    const dir = tempDir()
+    const warnings: string[] = []
+    const { schedule } = harness()
+    const { ctx } = installOnContext(schedule, dir, () => false, warnings)
+    const malformed = scheduleMessage('bad-empty', 'unrecognized Schedule framing')
+    const decision = await runPreStep(ctx, testAgent('a'), [malformed])
+    expect(decision).toEqual({ kind: 'enter', messages: [malformed] })
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toContain('bad-empty')
+  })
+
+  it('uses one registry snapshot across next() and applies concurrent clears to later steps', async () => {
+    const dir = tempDir()
+    const { schedule } = harness([{ id: 'leader-task' }])
+    const { ctx, runtime } = installOnContext(schedule, dir, () => false)
+    await runtime.service.setLeaderOnly('leader-task')
+    ;(
+      ctx as unknown as {
+        on(
+          name: string,
+          listener: (
+            payload: unknown,
+            next: () => Promise<PreStepDecisionLike>,
+          ) => Promise<PreStepDecisionLike>,
+        ): unknown
+      }
+    ).on('agent/pre-step', async (_payload, next) => {
+      const decision = await next()
+      await runtime.service.clear('leader-task')
+      return decision
+    })
+    const leaderMessage = oneShot('m-leader', 'leader-task')
+    const ordinaryMessage: MessageLike = {
+      id: 'm-user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'ordinary' }],
+    }
+    const decision = await runPreStep(ctx, testAgent('a'), [leaderMessage, ordinaryMessage])
+    expect(decision).toEqual({ kind: 'enter', messages: [ordinaryMessage] })
+    expect(runtime.service.isLeaderOnly('leader-task')).toBe(false)
+    const laterDecision = await runPreStep(ctx, testAgent('a'), [leaderMessage])
+    expect(laterDecision).toEqual({ kind: 'enter', messages: [leaderMessage] })
+  })
+
   it('suppresses a leader-only reminder on a follower without calling next()', async () => {
     const dir = tempDir()
     const { schedule } = harness([{ id: 'leader-task' }])
