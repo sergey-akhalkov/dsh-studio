@@ -1,0 +1,970 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenSpec change cards — rendered evidence</title>
+<!-- Sanitized fixture rendered from PANEL_CSS at commit 2cc42fa3d; scenario: active applying, planning, complete, archived cards; viewport 692px; dark and light themes. -->
+<style>
+:root { color-scheme: dark; }
+body[data-theme="light"] { color-scheme: light; }
+body {
+  margin: 0; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+}
+body[data-theme="dark"] {
+  --dsw-alias-bg-base: #141413; --dsw-alias-bg-layer-1: #1b1b1a; --dsw-alias-bg-layer-2: #242422;
+  --dsw-alias-bg-module-platform: #232321; --dsw-alias-border-l1: #2c2c2a; --dsw-alias-border-l2: #363633;
+  --dsw-alias-border-l3: #44443f; --dsw-alias-label-primary: #f1f1ee; --dsw-alias-label-secondary: #a9a9a2;
+  --dsw-alias-label-tertiary: #888881; --dsw-alias-label-caption: #6e6e68;
+  --dsw-alias-label-primary-foreground: #ffffff; --dsw-alias-interactive-bg-hover: #262624;
+  --dsw-alias-state-business-primary: #6aa8ff; --dsw-alias-state-success-primary: #62c980;
+  --dsw-alias-state-warn-primary: #e6ac4a; --dsw-alias-state-warn-label: #e6ac4a;
+  --dsw-alias-state-error-primary: #ff6b6b; --dsw-radius-sm: 6px; --dsw-radius-md: 10px; --dsw-radius-lg: 14px;
+  --dsw-font-m-18: 500 18px/26px -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --dsw-font-s-strong-14: 600 14px/22px -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --dsw-font-xs-13: 400 13px/20px -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --dsw-font-xxs-12: 400 12px/18px -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --dsw-font-xxs-strong-12: 600 12px/18px -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --dsw-font-xxxs-strong-11: 600 11px/16px -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+}
+body[data-theme="light"] {
+  --dsw-alias-bg-base: #f6f6f4; --dsw-alias-bg-layer-1: #ffffff; --dsw-alias-bg-layer-2: #f4f4f1;
+  --dsw-alias-bg-module-platform: #f1f1ee; --dsw-alias-border-l1: #ecece8; --dsw-alias-border-l2: #deded8;
+  --dsw-alias-border-l3: #c9c9c2; --dsw-alias-label-primary: #1f1f1d; --dsw-alias-label-secondary: #5d5d57;
+  --dsw-alias-label-tertiary: #7d7d76; --dsw-alias-label-caption: #9a9a92;
+  --dsw-alias-label-primary-foreground: #ffffff; --dsw-alias-interactive-bg-hover: #f4f4f1;
+  --dsw-alias-state-business-primary: #2b6fe0; --dsw-alias-state-success-primary: #1d8f4b;
+  --dsw-alias-state-warn-primary: #a66b00; --dsw-alias-state-warn-label: #9a6500;
+  --dsw-alias-state-error-primary: #c93d3d; --dsw-radius-sm: 6px; --dsw-radius-md: 10px; --dsw-radius-lg: 14px;
+  --dsw-font-m-18: 500 18px/26px -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --dsw-font-s-strong-14: 600 14px/22px -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --dsw-font-xs-13: 400 13px/20px -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --dsw-font-xxs-12: 400 12px/18px -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --dsw-font-xxs-strong-12: 600 12px/18px -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --dsw-font-xxxs-strong-11: 600 11px/16px -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+}
+/* Shipped Button primitive (Button.module.css) used by the card actions. */
+.button { box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; gap: 4px; border: none; border-radius: var(--dsw-radius-md); cursor: pointer; font: var(--dsw-font-s-strong-14); color: var(--dsw-alias-label-primary); background: transparent; padding: 0 14px; }
+.button:disabled { cursor: not-allowed; opacity: 0.4; }
+.button.sm { height: 28px; font: var(--dsw-font-xxs-strong-12); padding: 0 10px; border-radius: var(--dsw-radius-sm); }
+.button.ghost:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
+.button.outline { border: 0.5px solid transparent; background: transparent; box-shadow: inset 0 0 0 0.5px var(--dsw-alias-border-l3); }
+.button.outline:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
+.preview { width: 692px; padding: 0; }
+.preview .dsh-openspec-panel { width: 692px; height: auto; }
+.preview .dsh-openspec-scroll { overflow: visible; }
+body[data-theme="light"] .button.outline { box-shadow: inset 0 0 0 0.5px var(--dsw-alias-border-l3); }
+.dsh-openspec-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  padding: 12px;
+  overflow: hidden;
+  color: var(--dsw-alias-label-primary);
+}
+.dsh-openspec-root-header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.dsh-openspec-detail-title {
+  margin: 0;
+  font: var(--dsw-font-m-18);
+  overflow-wrap: anywhere;
+}
+.dsh-openspec-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.dsh-openspec-segments {
+  min-width: 0;
+}
+.dsh-openspec-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+.dsh-openspec-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.dsh-openspec-group-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font: var(--dsw-font-xxxs-strong-11);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-refreshing {
+  display: inline-flex;
+  align-items: center;
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-spinner {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  animation: dsh-openspec-spin 900ms linear infinite;
+}
+@keyframes dsh-openspec-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.dsh-openspec-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.dsh-openspec-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.dsh-openspec-card:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+.dsh-openspec-card-archived {
+  opacity: 0.8;
+}
+.dsh-openspec-card-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.dsh-openspec-card-title {
+  font: var(--dsw-font-s-strong-14);
+  overflow-wrap: anywhere;
+}
+.dsh-openspec-card-count {
+  margin-left: auto;
+  font: var(--dsw-font-xxs-12);
+  color: var(--dsw-alias-label-tertiary);
+  white-space: nowrap;
+}
+.dsh-openspec-card-tail {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  margin-left: auto;
+}
+.dsh-openspec-card-tail .dsh-openspec-card-count {
+  margin-left: 0;
+}
+.dsh-openspec-purpose {
+  margin: 0;
+  font: var(--dsw-font-xs-13);
+  color: var(--dsw-alias-label-secondary);
+  overflow-wrap: anywhere;
+}
+/* Cards clamp to three lines; detail headers keep the full purpose. */
+.dsh-openspec-purpose-clamp {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+.dsh-openspec-purpose-one {
+  -webkit-line-clamp: 1;
+}
+.dsh-openspec-purpose-two {
+  -webkit-line-clamp: 2;
+}
+.dsh-openspec-producer {
+  max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.dsh-openspec-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  font: var(--dsw-font-xxs-12);
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  min-width: 0;
+}
+.dsh-openspec-card-labels {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  font: var(--dsw-font-xxs-12);
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-artifact-link {
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+}
+.dsh-openspec-artifact-tag {
+  gap: 4px;
+}
+.dsh-openspec-artifact-link:hover {
+  filter: brightness(1.2);
+}
+.dsh-openspec-artifact-count {
+  font: var(--dsw-font-xxs-12);
+  color: var(--dsw-alias-label-tertiary);
+  white-space: nowrap;
+}
+.dsh-openspec-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+/* Two bars side by side; each label stays under its own track and wraps alone. */
+.dsh-openspec-card-progress {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  min-width: 0;
+}
+.dsh-openspec-card-progress .dsh-openspec-progress {
+  flex: 1 1 120px;
+}
+.dsh-openspec-progress-row .dsh-openspec-progress {
+  flex: 1 1 120px;
+}
+.dsh-openspec-progress-track {
+  display: block;
+  height: 4px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-module-platform);
+  overflow: hidden;
+}
+.dsh-openspec-progress-fill {
+  display: block;
+  height: 100%;
+  background: var(--dsw-alias-state-business-primary);
+}
+.dsh-openspec-progress-label {
+  font: var(--dsw-font-xxs-12);
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-progress-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.dsh-openspec-change-row {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr);
+  position: relative;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  color: inherit;
+  cursor: pointer;
+  overflow: hidden;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.dsh-openspec-change-row:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+/* The numeric margin: one completion percentage per row, aligned down the list. */
+.dsh-openspec-change-gutter {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-width: 0;
+  padding: 12px 8px;
+  text-align: center;
+}
+.dsh-openspec-change-percent {
+  display: inline-flex;
+  align-items: center;
+  font: var(--dsw-font-m-18);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  color: var(--dsw-alias-state-business-primary);
+  white-space: nowrap;
+}
+.dsh-openspec-change-percent[data-state='empty'] {
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-change-percent[data-state='complete'] {
+  color: var(--dsw-alias-state-success-primary);
+}
+.dsh-openspec-change-gutter-label {
+  font: var(--dsw-font-xxxs-strong-11);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.dsh-openspec-change-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 12px;
+  border-left: 1px solid var(--dsw-alias-border-l1);
+}
+.dsh-openspec-change-facts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  min-width: 0;
+  font: var(--dsw-font-xxs-12);
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-tertiary);
+}
+/* The planning repair is one text action beside its note. */
+.dsh-openspec-change-repair-action {
+  padding: 0 5px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: none;
+  color: var(--dsw-alias-state-warn-label);
+  font: inherit;
+  cursor: pointer;
+}
+.dsh-openspec-change-repair-action:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+/* Artifact entries and actions share one navigation row. */
+.dsh-openspec-change-nav {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  min-width: 0;
+}
+.dsh-openspec-change-nav-item {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 5px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: none;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxs-12);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.dsh-openspec-change-nav-item:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+.dsh-openspec-change-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  min-width: 0;
+}
+.dsh-openspec-change-body .dsh-openspec-action-refusal {
+  flex: none;
+}
+.dsh-openspec-action-refusal {
+  flex: 1 1 160px;
+  min-width: 0;
+  margin: 0;
+  font: var(--dsw-font-xxs-12);
+  color: var(--dsw-alias-state-error-primary);
+  overflow-wrap: anywhere;
+}
+.dsh-openspec-commit {
+  display: inline-flex;
+  align-items: center;
+  /* The date is a peer fact: two 8px tag paddings plus the tag row's 10px gap. */
+  gap: 26px;
+  min-width: 0;
+  font: var(--dsw-font-xxs-12);
+}
+.dsh-openspec-commit-ref {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.dsh-openspec-commit-ref > span,
+.dsh-openspec-commit-ref > a {
+  overflow-wrap: anywhere;
+}
+.dsh-openspec-commit-link {
+  color: inherit;
+  text-decoration: none;
+}
+.dsh-openspec-commit-link:hover {
+  text-decoration: underline;
+}
+.dsh-openspec-state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 12px;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xs-13);
+}
+.dsh-openspec-error {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-state-error-primary);
+}
+.dsh-openspec-error p {
+  flex: 1 1 160px;
+  margin: 0;
+  color: var(--dsw-alias-label-primary);
+  font: var(--dsw-font-xs-13);
+}
+.dsh-openspec-diagnostics {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.dsh-openspec-diagnostics-line {
+  margin: 0;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxs-12);
+  overflow-wrap: anywhere;
+}
+.dsh-openspec-empty-title {
+  margin: 0;
+  font: var(--dsw-font-s-strong-14);
+}
+.dsh-openspec-action-card {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 160px;
+  gap: 4px;
+  box-sizing: border-box;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.dsh-openspec-action-card:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+.dsh-openspec-action-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.dsh-openspec-action-title {
+  font: var(--dsw-font-s-strong-14);
+}
+.dsh-openspec-action-body {
+  font: var(--dsw-font-xs-13);
+  color: var(--dsw-alias-label-secondary);
+}
+.dsh-openspec-filter {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.dsh-openspec-filter-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  min-width: 0;
+}
+.dsh-openspec-filter-row .dsh-openspec-filter {
+  flex: 1;
+}
+.dsh-openspec-filter-label {
+  font: var(--dsw-font-xxs-12);
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-detail-header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.dsh-openspec-body {
+  box-sizing: border-box;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  overflow-x: auto;
+}
+.dsh-openspec-deltas {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.dsh-openspec-delta-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.dsh-openspec-rename {
+  margin: 0;
+  font: var(--dsw-font-xs-13);
+  color: var(--dsw-alias-label-secondary);
+  overflow-wrap: anywhere;
+}
+.dsh-openspec-requirement {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-sizing: border-box;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+}
+.dsh-openspec-requirement-title {
+  margin: 0;
+  font: var(--dsw-font-s-strong-14);
+  overflow-wrap: anywhere;
+}
+.dsh-openspec-requirement-text {
+  margin: 0;
+  font: var(--dsw-font-xs-13);
+  color: var(--dsw-alias-label-secondary);
+  overflow-wrap: anywhere;
+}
+.dsh-openspec-keyword {
+  color: var(--dsw-alias-state-business-primary);
+}
+.dsh-openspec-code {
+  font: var(--dsw-font-markdown-code);
+  padding: 0 4px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-module-platform);
+}
+.dsh-openspec-scenario {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px 0 4px 8px;
+  border-left: 2px solid var(--dsw-alias-state-business-primary);
+}
+.dsh-openspec-scenario-name {
+  font: var(--dsw-font-xxs-12);
+  color: var(--dsw-alias-label-secondary);
+}
+.dsh-openspec-step {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font: var(--dsw-font-xs-13);
+  color: var(--dsw-alias-label-secondary);
+  overflow-wrap: anywhere;
+}
+.dsh-openspec-step-tag {
+  flex: none;
+  font: var(--dsw-font-xxxs-strong-11);
+  letter-spacing: 0.04em;
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-task-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.dsh-openspec-task-group-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.dsh-openspec-task {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font: var(--dsw-font-xs-13);
+  overflow-wrap: anywhere;
+}
+.dsh-openspec-task-dot {
+  margin-top: 2px;
+}
+.dsh-openspec-task-done {
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-history-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+.dsh-openspec-history-row:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+.dsh-openspec-history-date {
+  flex: none;
+  min-width: 84px;
+  font: var(--dsw-font-xxs-12);
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-reviewers-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+}
+.dsh-openspec-reviewers-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  font: var(--dsw-font-xs-13);
+}
+.dsh-openspec-reviewers-field > span {
+  color: var(--dsw-alias-label-primary);
+  font: var(--dsw-font-xxs-strong-12);
+}
+.dsh-openspec-reviewers-field select {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+}
+.dsh-openspec-reviewers-field select:disabled {
+  opacity: .6;
+}
+.dsh-openspec-reviewers-field small {
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxs-12);
+}
+.dsh-openspec-reviewers-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.dsh-openspec-reviewers-facts {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding-left: 18px;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+}
+.dsh-openspec-reviewers-unavailable {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.dsh-openspec-rulebook {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+.dsh-openspec-rulebook-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.dsh-openspec-rulebook-header h3 {
+  margin: 0 0 4px;
+  font: var(--dsw-font-s-strong-14);
+}
+.dsh-openspec-rulebook-header p {
+  margin: 0;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xs-13);
+}
+.dsh-openspec-rule-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-sizing: border-box;
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+}
+.dsh-openspec-rule-card h4 {
+  margin: 0;
+  font: var(--dsw-font-s-strong-14);
+}
+.dsh-openspec-rule-card h5 {
+  margin: 4px 0 0;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xxs-strong-12);
+}
+.dsh-openspec-rule-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.dsh-openspec-rule-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 999px;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xxxs-strong-11);
+}
+.dsh-openspec-rule-badge[data-custom='true'] {
+  border-color: var(--dsw-alias-state-business-primary);
+  color: var(--dsw-alias-state-business-primary);
+}
+.dsh-openspec-rule-facts {
+  display: grid;
+  grid-template-columns: minmax(120px, max-content) minmax(0, 1fr);
+  gap: 4px 12px;
+  margin: 0;
+  font: var(--dsw-font-xs-13);
+}
+.dsh-openspec-rule-facts dt {
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-rule-facts dd {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.dsh-openspec-rule-code {
+  box-sizing: border-box;
+  max-height: 420px;
+  margin: 0;
+  padding: 12px;
+  overflow: auto;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-module-platform);
+  color: var(--dsw-alias-label-primary);
+  font: var(--dsw-font-markdown-code);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.dsh-openspec-rule-text {
+  margin: 0;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+}
+.dsh-openspec-rule-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding-left: 18px;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+}
+@media (max-width: 600px) {
+  .dsh-openspec-rule-facts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dsh-openspec-card,
+  .dsh-openspec-change-row,
+  .dsh-openspec-action-card,
+  .dsh-openspec-history-row {
+    transition: none;
+  }
+  .dsh-openspec-spinner {
+    animation: none;
+  }
+}
+</style>
+</head>
+<body data-theme="dark">
+<div class="preview"><div class="dsh-openspec-panel"><div class="dsh-openspec-scroll">
+<section class="dsh-openspec-section">
+<span class="dsh-openspec-group-label">In progress</span>
+<div class="dsh-openspec-list">
+  <div role="button" tabindex="0" class="dsh-openspec-change-row">
+    <span class="dsh-openspec-change-gutter">
+      <span class="dsh-openspec-change-percent" data-state="progress" title="33/53 tasks" aria-hidden="true">62%</span>
+      <span class="dsh-openspec-change-gutter-label" aria-hidden="true">tasks</span>
+      <span class="dsh-openspec-visually-hidden">33/53 tasks</span>
+    </span>
+    <span class="dsh-openspec-change-body">
+      <span class="dsh-openspec-card-head"><span class="dsh-openspec-card-title">add-remote-agents</span><span class="dsh-openspec-card-count">25m ago</span></span>
+      <span class="dsh-openspec-purpose dsh-openspec-purpose-clamp dsh-openspec-purpose-two" title="DSH runs independent sessions on each PC, and the Telegram mesh already provides authenticated LAN transport.">DSH runs independent sessions on each PC, and the Telegram mesh already provides authenticated LAN transport.</span>
+      <span class="dsh-openspec-change-nav">
+        <button type="button" class="dsh-openspec-change-nav-item">proposal</button><button type="button" class="dsh-openspec-change-nav-item">design</button><button type="button" class="dsh-openspec-change-nav-item" title="53 requirements">specs 53</button><button type="button" class="dsh-openspec-change-nav-item">tasks</button>
+        <span class="dsh-openspec-change-actions"><button type="button" class="button outline sm">Apply</button><button type="button" class="button ghost sm" disabled title="every task must be complete before archiving">Archive</button></span>
+      </span>
+    </span>
+  </div>
+  <div role="button" tabindex="0" class="dsh-openspec-change-row">
+    <span class="dsh-openspec-change-gutter">
+      <span class="dsh-openspec-change-percent" data-state="progress" title="8/9 tasks" aria-hidden="true">88%</span>
+      <span class="dsh-openspec-change-gutter-label" aria-hidden="true">tasks</span>
+      <span class="dsh-openspec-visually-hidden">8/9 tasks</span>
+    </span>
+    <span class="dsh-openspec-change-body">
+      <span class="dsh-openspec-card-head"><span class="dsh-openspec-card-title">add-openspec-update-polish</span><span class="dsh-openspec-card-count">25m ago</span></span>
+      <span class="dsh-openspec-purpose dsh-openspec-purpose-clamp dsh-openspec-purpose-two" title="openspec-update-change already loads the plugin-owned delivery guidance and reviewer routing, but the upstream skill only revises existing planning artifacts for coherence.">openspec-update-change already loads the plugin-owned delivery guidance and reviewer routing, but the upstream skill only revises existing planning artifacts for coherence.</span>
+      <span class="dsh-openspec-change-nav">
+        <button type="button" class="dsh-openspec-change-nav-item">proposal</button><button type="button" class="dsh-openspec-change-nav-item">design</button><button type="button" class="dsh-openspec-change-nav-item" title="3 requirements">specs 3</button><button type="button" class="dsh-openspec-change-nav-item">tasks</button>
+        <span class="dsh-openspec-change-actions"><button type="button" class="button outline sm">Apply</button><button type="button" class="button ghost sm" disabled title="every task must be complete before archiving">Archive</button></span>
+      </span>
+    </span>
+  </div>
+  <div role="button" tabindex="0" class="dsh-openspec-change-row">
+    <span class="dsh-openspec-change-gutter">
+      <span class="dsh-openspec-change-percent" data-state="empty" aria-hidden="true">—</span>
+      <span class="dsh-openspec-change-gutter-label" aria-hidden="true">tasks</span>
+    </span>
+    <span class="dsh-openspec-change-body">
+      <span class="dsh-openspec-card-head"><span class="dsh-openspec-card-title">new-idea</span><span class="dsh-openspec-card-count">1h ago</span></span>
+      <span class="dsh-openspec-purpose dsh-openspec-purpose-clamp dsh-openspec-purpose-two" title="An idea that still needs a plan.">An idea that still needs a plan.</span>
+      <span class="dsh-openspec-change-facts"><span>tasks not written yet</span><button type="button" class="dsh-openspec-change-repair-action" title="Click to ask the agent to finish the plan">Finish plan</button></span>
+      <span class="dsh-openspec-change-nav">
+        <button type="button" class="dsh-openspec-change-nav-item">proposal</button>
+        <span class="dsh-openspec-change-actions"><button type="button" class="button outline sm">Apply</button><button type="button" class="button ghost sm" disabled title="every task must be complete before archiving">Archive</button></span>
+      </span>
+    </span>
+  </div>
+</div>
+</section>
+<section class="dsh-openspec-section">
+<span class="dsh-openspec-group-label">Complete</span>
+<div class="dsh-openspec-list">
+  <div role="button" tabindex="0" class="dsh-openspec-change-row">
+    <span class="dsh-openspec-change-gutter">
+      <span class="dsh-openspec-change-percent" data-state="complete" title="10/10 tasks" aria-hidden="true">100%</span>
+      <span class="dsh-openspec-change-gutter-label" aria-hidden="true">tasks</span>
+      <span class="dsh-openspec-visually-hidden">10/10 tasks</span>
+    </span>
+    <span class="dsh-openspec-change-body">
+      <span class="dsh-openspec-card-head"><span class="dsh-openspec-card-title">add-green-refactor-pass</span><span class="dsh-openspec-card-count">17h ago</span></span>
+      <span class="dsh-openspec-purpose dsh-openspec-purpose-clamp dsh-openspec-purpose-two" title="The delivery flow requires RED then GREEN, but never requires the refactor step of TDD: simplifying the working solution.">The delivery flow requires RED then GREEN, but never requires the refactor step of TDD: simplifying the working solution.</span>
+      <span class="dsh-openspec-change-nav">
+        <button type="button" class="dsh-openspec-change-nav-item">proposal</button><button type="button" class="dsh-openspec-change-nav-item">design</button><button type="button" class="dsh-openspec-change-nav-item" title="3 requirements">specs 3</button><button type="button" class="dsh-openspec-change-nav-item">tasks</button>
+        <span class="dsh-openspec-change-actions"><button type="button" class="button ghost sm" disabled title="the change is complete">Apply</button><button type="button" class="button outline sm">Archive</button></span>
+      </span>
+    </span>
+  </div>
+</div>
+</section>
+<section class="dsh-openspec-section">
+<span class="dsh-openspec-group-label">Recently archived</span>
+<div class="dsh-openspec-list">
+  <div role="button" tabindex="0" class="dsh-openspec-change-row dsh-openspec-card-archived">
+    <span class="dsh-openspec-change-gutter">
+      <span class="dsh-openspec-change-percent" data-state="complete" title="5/5 tasks" aria-hidden="true">100%</span>
+      <span class="dsh-openspec-change-gutter-label" aria-hidden="true">tasks</span>
+      <span class="dsh-openspec-visually-hidden">5/5 tasks</span>
+    </span>
+    <span class="dsh-openspec-change-body">
+      <span class="dsh-openspec-card-head"><span class="dsh-openspec-card-title">2026-10-27-add-admin-indicator</span><span class="dsh-openspec-card-count">updated 9d ago</span></span>
+      <span class="dsh-openspec-purpose dsh-openspec-purpose-clamp dsh-openspec-purpose-two" title="Add the admin indicator to the app.">Add the admin indicator to the app.</span>
+      <span class="dsh-openspec-change-nav">
+        <button type="button" class="dsh-openspec-change-nav-item">proposal</button><button type="button" class="dsh-openspec-change-nav-item">design</button><button type="button" class="dsh-openspec-change-nav-item">specs</button><button type="button" class="dsh-openspec-change-nav-item">tasks</button>
+        <span class="dsh-openspec-card-tail"><span class="dsh-openspec-commit"><span class="dsh-openspec-commit-ref"><span aria-hidden="true">⑂</span><span title="fix: add admin indicator">7e87448</span></span><span class="dsh-openspec-meta">2026-10-27</span></span></span>
+      </span>
+    </span>
+  </div>
+</div>
+</section>
+</div></div></div>
+<script>
+const theme = new URLSearchParams(location.search).get('theme')
+if (theme === 'light') document.body.dataset.theme = 'light'
+</script>
+</body>
+</html>

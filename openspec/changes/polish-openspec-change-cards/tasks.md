@@ -20,7 +20,7 @@ tests; generated output and the final gate follow.
   on the narrow panel and CSS contract tests. Then run the bounded behavior-preserving
   simplification pass over the changed helper, markup, CSS and label map and record RED/GREEN and
   the simplification result in the task progress note.
-- [ ] 1.2 Lane review — a fresh independent read-only reviewer checks task 1.1 against the
+- [x] 1.2 Lane review — a fresh independent read-only reviewer checks task 1.1 against the
   delta spec and design, the changed code and tests, and records PASS or blockers in
   `openspec/changes/polish-openspec-change-cards/reviews/lane-1.md`.
 
@@ -29,7 +29,7 @@ tests; generated output and the final gate follow.
 **Owns:** `packages/plugin-openspec/lib/**`, `packages/setup/**`,
 `openspec/changes/polish-openspec-change-cards/**`
 
-- [ ] 2.1 Regenerate compiled and setup-vendored outputs with `pnpm build` and `pnpm gen`; verify
+- [x] 2.1 Regenerate compiled and setup-vendored outputs with `pnpm build` and `pnpm gen`; verify
   `pnpm gen:check`, `pnpm validate:repo`, and Biome on touched files pass with no unrelated generated
   drift.
 - [ ] 2.2 Seam simplification pass — run the bounded behavior-preserving seam pass over the change

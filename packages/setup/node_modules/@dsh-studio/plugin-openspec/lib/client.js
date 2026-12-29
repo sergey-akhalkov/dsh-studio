@@ -254,11 +254,10 @@ window.__ModuleLoader__.load({
       if (change.totalTasks > 0) return change.completedTasks >= change.totalTasks;
       return change.phase === "complete";
     }
-    function phaseTone(phase) {
-      if (phase === "planning") return "warning";
-      if (phase === "complete") return "success";
-      if (phase === "archived") return "quiet";
-      return "info";
+    function taskPercent(row) {
+      if (row.totalTasks <= 0) return null;
+      const done = Math.min(Math.max(row.completedTasks, 0), row.totalTasks);
+      return Math.floor(done * 100 / row.totalTasks);
     }
     function relativeLabel(modified, now = /* @__PURE__ */ new Date()) {
       if (modified === null || modified === void 0) return null;
@@ -1547,12 +1546,7 @@ window.__ModuleLoader__.load({
       "presence.spec": "spec",
       "presence.specs": "specs",
       "presence.tasks": "tasks",
-      "phase.planning": "planning",
-      "phase.ready-to-apply": "ready to apply",
-      "phase.applying": "applying",
-      "phase.complete": "complete",
       "phase.archived": "archived",
-      "phase.planningHint": "Click to ask the agent to finish the plan",
       "change.apply": "Apply change",
       "change.applyShort": "Apply",
       "change.archive": "Archive",
@@ -1561,6 +1555,8 @@ window.__ModuleLoader__.load({
       "change.applyComplete": "the change is complete",
       "change.archiveIncomplete": "every task must be complete before archiving",
       "change.tasks": "tasks",
+      "change.finishPlan": "Finish plan",
+      "change.finishPlanHint": "Click to ask the agent to finish the plan",
       "change.artifactLabel": "Change artifacts",
       "change.deltas": "delta specs",
       "change.updated": "updated",
@@ -4040,9 +4036,28 @@ window.__ModuleLoader__.load({
       if (props.archived === true || props.row.archived === true) return archivedChangeCard(props);
       return activeChangeCard(props);
     }
+    function ChangeGutter(props) {
+      const { row, t } = props;
+      const percent = taskPercent(row);
+      const counts = percent === null ? void 0 : `${String(row.completedTasks)}/${String(row.totalTasks)} ${t("change.tasks")}`;
+      const state = percent === null ? "empty" : percent === 100 ? "complete" : "progress";
+      return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-gutter", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          "span",
+          {
+            className: "dsh-openspec-change-percent",
+            "data-state": state,
+            ...counts === void 0 ? {} : { title: counts },
+            "aria-hidden": "true",
+            children: percent === null ? "\u2014" : `${String(percent)}%`
+          }
+        ),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-gutter-label", "aria-hidden": "true", children: t("change.tasks") }),
+        counts === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-visually-hidden", children: counts })
+      ] });
+    }
     function activeChangeCard(props) {
       const { row, t } = props;
-      const phase = phaseOf(row);
       const complete = isComplete(row);
       const updated = relativeLabel(row.modified, props.now);
       const purpose = summaryText(row.why ?? row.summary) === null ? null : row.why ?? row.summary;
@@ -4058,36 +4073,31 @@ window.__ModuleLoader__.load({
           children: purpose
         }
       );
-      const facts = /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-        phase === "planning" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+      const facts = row.totalTasks > 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-facts", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: t("change.tasksNotWritten") }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
           "button",
           {
             type: "button",
-            className: "dsh-openspec-change-phase dsh-openspec-change-repair-action",
-            title: `${t(`phase.${phase}`)} - ${t("phase.planningHint")}`,
+            className: "dsh-openspec-change-repair-action",
+            title: t("change.finishPlanHint"),
             onClick: (event) => {
               event.stopPropagation();
               props.onRepair?.("finish-planning");
             },
-            children: [
-              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-dot", "data-phase": phase, "aria-hidden": "true" }),
-              t(`phase.${phase}`)
-            ]
+            children: t("change.finishPlan")
           }
-        ) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-phase", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-dot", "data-phase": phase, "aria-hidden": "true" }),
-          t(`phase.${phase}`)
-        ] }),
-        row.totalTasks > 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: t("change.tasksNotWritten") })
+        )
       ] });
       const nav = /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-nav", children: [
         changeNav({ row, t, onOpenArtifact: props.onOpenArtifact }),
         /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-actions", children: [
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-            "button",
+            import_dsh_client_ui_primitives.Button,
             {
               type: "button",
-              className: "dsh-openspec-change-action",
+              variant: complete ? "ghost" : "outline",
+              size: "sm",
               disabled: complete || props.onApply === void 0,
               ...complete ? { title: t("change.applyComplete") } : {},
               onClick: (event) => {
@@ -4098,10 +4108,11 @@ window.__ModuleLoader__.load({
             }
           ),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-            "button",
+            import_dsh_client_ui_primitives.Button,
             {
               type: "button",
-              className: "dsh-openspec-change-action",
+              variant: complete ? "outline" : "ghost",
+              size: "sm",
               disabled: !complete || props.archiving === true,
               ...complete ? {} : { title: t("change.archiveIncomplete") },
               onClick: (event) => {
@@ -4130,33 +4141,11 @@ window.__ModuleLoader__.load({
               props.onOpen(row.name);
             },
             children: [
-              /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-gutter", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-                  "span",
-                  {
-                    className: `dsh-openspec-change-count${row.totalTasks > 0 ? "" : " dsh-openspec-change-count-none"}`,
-                    children: row.totalTasks > 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [
-                        String(row.completedTasks),
-                        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-count-total", children: `/${String(row.totalTasks)}` })
-                      ] }),
-                      complete ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-                        "span",
-                        {
-                          className: "dsh-openspec-change-dot",
-                          "data-phase": "complete",
-                          "aria-hidden": "true"
-                        }
-                      ) : null
-                    ] }) : "\u2014"
-                  }
-                ),
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-gutter-label", children: t("change.tasks") })
-              ] }),
+              ChangeGutter({ row, t }),
               /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-body", children: [
                 head,
                 purposeNode,
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-facts", children: facts }),
+                facts,
                 nav,
                 refusal
               ] })
@@ -4181,10 +4170,6 @@ window.__ModuleLoader__.load({
           children: purpose
         }
       );
-      const facts = /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-phase", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-dot", "data-phase": "archived", "aria-hidden": "true" }),
-        t("phase.archived")
-      ] });
       const nav = /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-nav", children: [
         changeNav({ row, t, onOpenArtifact: props.onOpenArtifact }),
         row.commit === void 0 || row.commit === null ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-card-tail", children: CommitFactView({ commit: row.commit }) })
@@ -4205,23 +4190,10 @@ window.__ModuleLoader__.load({
               props.onOpen(row.name);
             },
             children: [
-              /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-gutter", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-                  "span",
-                  {
-                    className: `dsh-openspec-change-count${row.totalTasks > 0 ? "" : " dsh-openspec-change-count-none"}`,
-                    children: row.totalTasks > 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-                      String(row.completedTasks),
-                      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-count-total", children: `/${String(row.totalTasks)}` })
-                    ] }) : "\u2014"
-                  }
-                ),
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-gutter-label", children: t("change.tasks") })
-              ] }),
+              ChangeGutter({ row, t }),
               /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-body", children: [
                 head,
                 purposeNode,
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-facts", children: facts }),
                 nav
               ] })
             ]
@@ -4244,9 +4216,7 @@ window.__ModuleLoader__.load({
         });
       }
       if (presence.tasks) {
-        const tasks = props.t("presence.tasks");
-        const total = props.row.totalTasks;
-        facts.push({ kind: "tasks", label: total > 0 ? `${tasks} ${String(total)}` : tasks });
+        facts.push({ kind: "tasks", label: props.t("presence.tasks") });
       }
       return facts.map((fact) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
         "button",
@@ -4329,7 +4299,6 @@ window.__ModuleLoader__.load({
     function ChangeView(props) {
       const { change, artifact, delta, t, labels } = props;
       const archived = change.archived === true;
-      const phase = archived ? "archived" : phaseOf(change);
       const complete = !archived && isComplete(change);
       const deltas = change.deltas ?? [];
       const baseId = `dsh-openspec-artifacts-${archived ? "archived" : "active"}-${encodeURIComponent(change.name)}`;
@@ -4349,7 +4318,7 @@ window.__ModuleLoader__.load({
         /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("header", { className: "dsh-openspec-detail-header", children: [
           /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-openspec-card-head", children: [
             /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", { className: "dsh-openspec-detail-title", children: change.name }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_dsh_client_ui_primitives.Tag, { tone: phaseTone(phase), children: t(`phase.${phase}`) }),
+            archived ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_dsh_client_ui_primitives.Tag, { tone: "quiet", children: t("phase.archived") }) : null,
             archivedOn === null ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_dsh_client_ui_primitives.Tag, { tone: "quiet", children: archivedOn }),
             props.refreshing === true ? refreshingSpinner(t) : null
           ] }),
@@ -5011,7 +4980,8 @@ window.__ModuleLoader__.load({
     }
     .dsh-openspec-change-row {
       display: grid;
-      grid-template-columns: 84px minmax(0, 1fr);
+      grid-template-columns: 72px minmax(0, 1fr);
+      position: relative;
       box-sizing: border-box;
       width: 100%;
       min-width: 0;
@@ -5026,59 +4996,57 @@ window.__ModuleLoader__.load({
     .dsh-openspec-change-row:hover {
       background: var(--dsw-alias-interactive-bg-hover);
     }
-    /* The numeric margin: one count per row, aligned down the whole list. */
+    /* The numeric margin: one completion percentage per row, aligned down the list. */
     .dsh-openspec-change-gutter {
       display: flex;
       flex-direction: column;
-      align-items: flex-start;
+      align-items: center;
       justify-content: center;
-      gap: 4px;
+      gap: 2px;
       min-width: 0;
-      padding: 10px;
+      padding: 12px 8px;
+      text-align: center;
     }
-    .dsh-openspec-change-count {
+    .dsh-openspec-change-percent {
       display: inline-flex;
       align-items: center;
-      gap: 4px;
-      font: var(--dsw-font-s-strong-14);
+      font: var(--dsw-font-m-18);
       font-variant-numeric: tabular-nums;
-      color: var(--dsw-alias-label-primary);
+      line-height: 1;
+      color: var(--dsw-alias-state-business-primary);
       white-space: nowrap;
     }
-    .dsh-openspec-change-count-total,
-    .dsh-openspec-change-count-none {
-      font-weight: 400;
+    .dsh-openspec-change-percent[data-state='empty'] {
       color: var(--dsw-alias-label-tertiary);
     }
+    .dsh-openspec-change-percent[data-state='complete'] {
+      color: var(--dsw-alias-state-success-primary);
+    }
     .dsh-openspec-change-gutter-label {
-      font: var(--dsw-font-xxs-12);
+      font: var(--dsw-font-xxxs-strong-11);
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
       color: var(--dsw-alias-label-tertiary);
+    }
+    .dsh-openspec-visually-hidden {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      margin: -1px;
+      padding: 0;
+      border: 0;
+      overflow: hidden;
+      clip: rect(0 0 0 0);
+      clip-path: inset(50%);
+      white-space: nowrap;
     }
     .dsh-openspec-change-body {
       display: flex;
       flex-direction: column;
-      gap: 4px;
+      gap: 6px;
       min-width: 0;
-      padding: 8px 12px;
+      padding: 12px;
       border-left: 1px solid var(--dsw-alias-border-l1);
-    }
-    /* A static dot: the phase is a state, not an activity, so it never animates. */
-    .dsh-openspec-change-dot {
-      flex: none;
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: var(--dsw-alias-label-tertiary);
-    }
-    .dsh-openspec-change-dot[data-phase='planning'] {
-      background: var(--dsw-alias-state-warn-primary);
-    }
-    .dsh-openspec-change-dot[data-phase='ready-to-apply'],
-    .dsh-openspec-change-dot[data-phase='applying'] {
-      background: var(--dsw-alias-state-business-primary);
-    }
-    .dsh-openspec-change-dot[data-phase='complete'] {
-      background: var(--dsw-alias-state-success-primary);
     }
     .dsh-openspec-change-facts {
       display: flex;
@@ -5090,19 +5058,13 @@ window.__ModuleLoader__.load({
       font-variant-numeric: tabular-nums;
       color: var(--dsw-alias-label-tertiary);
     }
-    .dsh-openspec-change-phase {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      white-space: nowrap;
-    }
-    /* Every repair state is one text button: the same hover fill as the actions. */
+    /* The planning repair is one text action beside its note. */
     .dsh-openspec-change-repair-action {
       padding: 0 5px;
       border: 0;
       border-radius: var(--dsw-radius-sm);
       background: none;
-      color: inherit;
+      color: var(--dsw-alias-state-warn-label);
       font: inherit;
       cursor: pointer;
     }
@@ -5110,7 +5072,7 @@ window.__ModuleLoader__.load({
       background: var(--dsw-alias-interactive-bg-hover);
       color: var(--dsw-alias-label-primary);
     }
-    /* Artifact entries and actions are one navigation row: text buttons, hover fill. */
+    /* Artifact entries and actions share one navigation row. */
     .dsh-openspec-change-nav {
       display: flex;
       align-items: center;
@@ -5118,8 +5080,7 @@ window.__ModuleLoader__.load({
       gap: 2px;
       min-width: 0;
     }
-    .dsh-openspec-change-nav-item,
-    .dsh-openspec-change-action {
+    .dsh-openspec-change-nav-item {
       box-sizing: border-box;
       display: inline-flex;
       align-items: center;
@@ -5133,25 +5094,16 @@ window.__ModuleLoader__.load({
       white-space: nowrap;
       cursor: pointer;
     }
-    .dsh-openspec-change-nav-item:hover,
-    .dsh-openspec-change-action:not(:disabled):hover {
+    .dsh-openspec-change-nav-item:hover {
       background: var(--dsw-alias-interactive-bg-hover);
       color: var(--dsw-alias-label-primary);
     }
     .dsh-openspec-change-actions {
       display: flex;
       align-items: center;
-      gap: 2px;
+      gap: 4px;
       margin-left: auto;
       min-width: 0;
-    }
-    .dsh-openspec-change-action {
-      font: var(--dsw-font-xxs-strong-12);
-      color: var(--dsw-alias-label-secondary);
-    }
-    .dsh-openspec-change-action:disabled {
-      color: var(--dsw-alias-label-caption);
-      cursor: not-allowed;
     }
     .dsh-openspec-change-body .dsh-openspec-action-refusal {
       flex: none;
