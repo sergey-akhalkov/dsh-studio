@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-computer-use-recorder",
-  "version": "11.0.0-rc96",
+  "version": "11.0.0-rc99",
   "description": "Windows-only Computer Use recorder: captures the DSH Desktop window natively through Windows Graphics Capture and saves a smooth, size-bounded GIF",
   "license": "MIT",
   "icon": "./icon.svg",

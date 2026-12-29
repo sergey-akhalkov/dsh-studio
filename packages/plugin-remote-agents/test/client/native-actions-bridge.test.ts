@@ -1,0 +1,787 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import {
+  installRemoteSessionBridge,
+  RemoteSessionBridge,
+} from '../../src/client/remote-session-bridge.js'
+import type { HostRuntime } from '../../src/client/state.js'
+import { Store } from '../../src/client/state.js'
+
+function encode(prefix: string, nodeId: string, value: string): string {
+  const payload = btoa(JSON.stringify([nodeId, value]))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/u, '')
+  return `${prefix}${payload}`
+}
+
+const encodedWorkspace = encode('rw-', 'pc-b', 'ws-b')
+const encodedSession = encode('ra-', 'pc-b', 's-1')
+const encodedBlank = encode('ra-', 'pc-b', 's-blank')
+const encodedEnvironment = encode('re-', 'pc-b', 'env-b')
+
+interface ActionCall {
+  readonly action: string
+  readonly requestId: string
+  readonly [key: string]: unknown
+}
+
+function makeHarness() {
+  let localSnapshot = {
+    ids: ['local-1'],
+    byId: {
+      'local-1': {
+        id: 'local-1',
+        displayTitle: 'Local session',
+        running: false,
+        blank: false,
+        retainedBy: {},
+        updatedAt: 1,
+      },
+    },
+    phase: 'ready',
+    projectionsBySession: {},
+  }
+  const listListeners = new Set<() => void>()
+  const list = {
+    getSnapshot: () => localSnapshot,
+    subscribe: (listener: () => void) => {
+      listListeners.add(listener)
+      return () => listListeners.delete(listener)
+    },
+    set: (next: typeof localSnapshot) => {
+      localSnapshot = next
+      for (const listener of [...listListeners]) listener()
+    },
+  }
+  const manager = {
+    resolveTarget: (target: unknown) => {
+      if (typeof target === 'string') return target
+      throw new Error('unknown target')
+    },
+    get: () => {
+      throw new Error('not materialized')
+    },
+    drop: async () => undefined,
+    refreshProjections: async () => undefined,
+  }
+  const native = {
+    list,
+    manager,
+    retainInfo: () => ({
+      getSnapshot: () => ({ retainedBy: {} }),
+      subscribe: () => () => undefined,
+    }),
+  }
+
+  const catalog = {
+    loaded: true,
+    local: {
+      nodeId: 'pc-a',
+      clusterId: 'cluster-1',
+      profileId: 'default',
+      instanceId: 'default',
+      workspaces: [],
+      sessions: [],
+      subagents: [],
+      generatedAt: 50,
+    },
+    peers: [
+      {
+        nodeId: 'pc-b',
+        label: 'NEURO',
+        reachable: true,
+        lastContact: 90,
+        catalog: {
+          nodeId: 'pc-b',
+          hostName: 'NEURO',
+          clusterId: 'cluster-1',
+          profileId: 'default',
+          instanceId: 'default',
+          workspaces: [
+            {
+              id: 'ws-b',
+              title: 'Remote Work',
+              path: '/remote/work',
+              defaultEnvironmentId: 'env-b',
+              environment: {
+                id: 'env-b',
+                resources: [{ kind: 'dir', path: '/remote/work' }],
+              },
+              sessionIds: ['s-1', 's-blank'],
+            },
+          ],
+          environments: [{ id: 'env-b', resources: [{ kind: 'dir', path: '/remote/work' }] }],
+          presets: [{ id: 'standard', name: 'Standard' }],
+          models: [{ provider: 'deepseek', id: 'remote-chat', name: 'Remote Chat' }],
+          capabilities: {
+            create: true,
+            prompt: true,
+            steer: true,
+            stop: true,
+            rename: true,
+            fork: true,
+            archive: true,
+            unarchive: true,
+            pin: true,
+            unpin: true,
+            reorder: true,
+            search: true,
+            queue: true,
+            steerQueue: true,
+            selectModel: true,
+            command: true,
+            attachment: true,
+            workspaceMutation: false,
+          },
+          sessions: [
+            {
+              nodeId: 'pc-b',
+              profileId: 'default',
+              instanceId: 'default',
+              sessionId: 's-1',
+              title: 'Remote task',
+              workspaceId: 'ws-b',
+              running: false,
+              archived: false,
+              status: 'completed',
+              cwd: '/remote/work',
+              attention: false,
+              attentionCount: 0,
+              blank: false,
+            },
+            {
+              nodeId: 'pc-b',
+              profileId: 'default',
+              instanceId: 'default',
+              sessionId: 's-blank',
+              title: 'New session',
+              workspaceId: 'ws-b',
+              running: false,
+              archived: false,
+              status: 'completed',
+              cwd: '/remote/work',
+              attention: false,
+              attentionCount: 0,
+              blank: true,
+            },
+          ],
+          subagents: [],
+          generatedAt: 90,
+        },
+      },
+    ],
+  }
+
+  const workspaceSnapshot = {
+    items: [
+      {
+        workspaceId: 'local-ws',
+        title: 'Local',
+        path: '/local/work',
+        defaultEnvironmentId: 'local-env',
+        sessionIds: ['local-1'],
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    ],
+    archivedSessionIds: [],
+    pinnedSessionIds: [],
+    state: 'idle',
+    phase: 'ready',
+    error: null,
+  }
+  const environmentSnapshot = [
+    {
+      environmentId: 'local-env',
+      resources: [{ kind: 'dir', path: '/local/work' }],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    },
+  ]
+  const workspaceListeners = new Set<() => void>()
+  const workspaces = {
+    list: {
+      getSnapshot: () => workspaceSnapshot,
+      subscribe: (listener: () => void) => {
+        workspaceListeners.add(listener)
+        return () => workspaceListeners.delete(listener)
+      },
+    },
+    environments: {
+      getSnapshot: () => environmentSnapshot,
+      subscribe: (listener: () => void) => {
+        workspaceListeners.add(listener)
+        return () => workspaceListeners.delete(listener)
+      },
+    },
+    checkResources: vi.fn(async () => true),
+  }
+
+  const calls: ActionCall[] = []
+  const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (!url.endsWith('/action')) throw new Error(`unexpected fetch ${url}`)
+    const body = JSON.parse(String(init?.body ?? '{}')) as ActionCall
+    calls.push(body)
+    const accepted = (result?: unknown) => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        outcome: {
+          requestId: body.requestId,
+          sessionId: String(body.sessionId ?? ''),
+          outcome: 'accepted',
+          ...(result === undefined ? {} : { result }),
+        },
+      }),
+    })
+    const refused = (code: string, message = code) => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        outcome: {
+          requestId: body.requestId,
+          sessionId: String(body.sessionId ?? ''),
+          outcome: 'refused',
+          code,
+          message,
+        },
+      }),
+    })
+    switch (body.action) {
+      case 'create':
+        return accepted({ sessionId: body.sessionId ?? 'new-session-1' })
+      case 'fork':
+        return accepted({ sessionId: 'fork-1' })
+      case 'rename':
+        return accepted({ title: String(body.title ?? ''), seq: 9 })
+      case 'selectModel':
+        return accepted({
+          selected: {
+            provider: body.provider,
+            model: body.model,
+            ...(body.reasoningEffort === undefined
+              ? {}
+              : { reasoningEffort: body.reasoningEffort }),
+          },
+        })
+      case 'selectPreset':
+        return accepted(body.agentPreset)
+      case 'presetComposed':
+        return accepted('standard')
+      case 'presetLabel':
+        return accepted({ id: 'standard', name: 'Standard' })
+      case 'archive':
+      case 'unarchive':
+      case 'pin':
+      case 'unpin':
+      case 'reorder':
+      case 'updateQueue':
+      case 'resumeQueue':
+      case 'command':
+        return accepted({ ok: true })
+      case 'stop':
+      case 'attachment':
+        return accepted({ accepted: true })
+      case 'search':
+        return accepted({
+          items: [
+            {
+              sessionId: 's-1',
+              title: 'Remote task',
+              field: 'title',
+              snippet: 'Remote',
+              highlights: [],
+            },
+          ],
+          done: { type: 'done', hasMore: false, available: true, complete: true },
+        })
+      default:
+        return refused('unsupported-action')
+    }
+  })
+  vi.stubGlobal('fetch', fetchMock)
+
+  const remote = {
+    session: {
+      create: vi.fn(async (request: Record<string, unknown>) => ({
+        ok: true,
+        value: { sessionId: request.sessionId ?? 'local-new' },
+      })),
+      rename: vi.fn(async (_request: unknown) => ({ ok: true, value: { title: 'local', seq: 1 } })),
+      selectModel: vi.fn(async (_request: unknown) => ({ ok: true, value: { selected: {} } })),
+      fork: vi.fn(async (_request: unknown) => ({ ok: true, value: { sessionId: 'local-fork' } })),
+      attachments: vi.fn(),
+      searchStream: (..._args: unknown[]) =>
+        (async function* () {
+          yield {
+            type: 'matches',
+            items: [
+              {
+                sessionId: 'local-1',
+                title: 'Local session',
+                field: 'title',
+                snippet: 'Local',
+                highlights: [],
+              },
+            ],
+          }
+          yield { type: 'done', hasMore: false, available: true, complete: true }
+        })(),
+    },
+    workspace: {
+      follow: vi.fn((..._args: unknown[]) =>
+        (async function* () {
+          yield {
+            type: 'baseline',
+            items: [],
+            environments: [],
+            archivedSessionIds: [],
+            pinnedSessionIds: [],
+          }
+        })(),
+      ),
+      create: vi.fn(async (_request: unknown) => ({
+        ok: true,
+        value: { workspace: {}, created: true },
+      })),
+      rename: vi.fn(async (_request: unknown) => ({ ok: true, value: { workspace: {} } })),
+      delete: vi.fn(async (_request: unknown) => ({ ok: true, value: { deleted: true } })),
+      insertBefore: vi.fn(async (_request: unknown) => ({ ok: true, value: { workspaceIds: [] } })),
+      archiveSession: vi.fn(async (request: { sessionId: string }) => ({
+        ok: true,
+        value: { archivedSessionIds: [request.sessionId] },
+      })),
+      unarchiveSession: vi.fn(async (_request: unknown) => ({
+        ok: true,
+        value: { archivedSessionIds: [] },
+      })),
+      pinSession: vi.fn(async (request: { sessionId: string }) => ({
+        ok: true,
+        value: { pinnedSessionIds: [request.sessionId] },
+      })),
+      unpinSession: vi.fn(async (_request: unknown) => ({
+        ok: true,
+        value: { pinnedSessionIds: [] },
+      })),
+      insertSessionBefore: vi.fn(async (_request: unknown) => ({
+        ok: true,
+        value: { workspace: {} },
+      })),
+      archiveAllSessions: vi.fn(async (_request: unknown) => ({
+        ok: true,
+        value: { archivedSessionIds: [], newlyArchivedSessionIds: [] },
+      })),
+      checkResources: vi.fn(async (_request: unknown) => ({
+        ok: true,
+        value: { unavailable: [] },
+      })),
+    },
+    agentPresets: {
+      list: vi.fn(async () => ({
+        ok: true,
+        value: { presets: [{ id: 'local', name: 'Local' }] },
+      })),
+      select: vi.fn(async (_sessionId: string, _preset: string) => ({ ok: true, value: 'local' })),
+      composed: vi.fn(async (_sessionId: string) => ({ ok: true, value: 'local' })),
+      label: vi.fn(async (_sessionId: string) => ({ ok: true, value: null })),
+    },
+    models: {
+      catalog: vi.fn(async () => ({
+        ok: true,
+        value: {
+          default: { provider: 'local', model: 'local-model' },
+          routableProviders: ['local'],
+          groups: [
+            {
+              id: 'local',
+              name: 'Local',
+              models: [{ id: 'local-model', name: 'Local Model' }],
+            },
+          ],
+          failures: [],
+        },
+      })),
+    },
+  }
+
+  const host = {
+    state: new Store({ loaded: true, configured: true, localNodeId: 'pc-a' }),
+    catalog: new Store(catalog),
+    refresh: vi.fn(async () => undefined),
+    start: () => undefined,
+    stop: () => undefined,
+  } as unknown as HostRuntime & {
+    state: Store<Record<string, unknown>>
+    catalog: Store<Record<string, unknown>>
+  }
+  const scope = {
+    get: (name: string) =>
+      name === 'workspaces'
+        ? {
+            list: workspaces.list,
+            environments: workspaces.environments,
+            checkResources: workspaces.checkResources,
+          }
+        : {
+            sessions: native,
+            remote,
+          }[name as 'sessions' | 'remote'],
+    effect: () => () => undefined,
+  }
+  const spies = {
+    sessionCreate: remote.session.create,
+    sessionRename: remote.session.rename,
+    workspaceFollow: remote.workspace.follow,
+    workspaceCreate: remote.workspace.create,
+    workspaceRename: remote.workspace.rename,
+    workspaceDelete: remote.workspace.delete,
+    workspaceArchive: remote.workspace.archiveSession,
+    workspaceCheck: remote.workspace.checkResources,
+  }
+  const bridge = new RemoteSessionBridge(native, host, scope)
+  return {
+    bridge,
+    host,
+    list,
+    workspaces,
+    remote,
+    calls,
+    fetchMock,
+    spies,
+    setPeerReachable: (reachable: boolean) => {
+      const snapshot = host.catalog.getSnapshot() as typeof catalog
+      host.catalog.set({
+        ...snapshot,
+        peers: snapshot.peers.map((peer) => ({ ...peer, reachable })),
+      } as never)
+    },
+  }
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
+
+describe('native remote actions and workspaces bridge', () => {
+  it('merges remote workspaces, environments, blank sessions and cloud cue into native sources', () => {
+    const h = makeHarness()
+    try {
+      const snapshot = h.workspaces.list.getSnapshot() as {
+        items: { workspaceId: string; title: string; sessionIds: string[]; path: string }[]
+      }
+      expect(snapshot.items.map((item) => item.workspaceId)).toEqual(['local-ws', encodedWorkspace])
+      const remoteWorkspace = snapshot.items.find((item) => item.workspaceId === encodedWorkspace)
+      expect(remoteWorkspace).toMatchObject({
+        title: '☁ Remote Work · NEURO',
+        path: '/remote/work',
+        sessionIds: [encodedSession, encodedBlank],
+      })
+      const environments = h.workspaces.environments.getSnapshot() as {
+        environmentId: string
+      }[]
+      expect(environments.map((env) => env.environmentId)).toContain(encodedEnvironment)
+      const list = h.list.getSnapshot()
+      expect(list.ids).toContain(encodedSession)
+      expect(list.ids).toContain(encodedBlank)
+      const byId = list.byId as Record<string, Record<string, unknown>>
+      expect(byId[encodedSession]).toMatchObject({
+        displayTitle: 'Remote task',
+        cwd: '/remote/work',
+        blank: false,
+        workspaceId: encodedWorkspace,
+      })
+      expect(byId[encodedBlank]).toMatchObject({
+        blank: true,
+        cwd: '/remote/work',
+      })
+      // Local source remains intact.
+      expect(list.byId['local-1']).toMatchObject({ displayTitle: 'Local session' })
+    } finally {
+      h.bridge.dispose()
+    }
+  })
+
+  it('keeps local workspace follow as a synchronous async iterable after wrapping the namespace', async () => {
+    const h = makeHarness()
+    try {
+      const stream = h.remote.workspace.follow({}) as AsyncIterable<unknown>
+      expect(typeof (stream as { then?: unknown }).then).not.toBe('function')
+      expect(typeof stream[Symbol.asyncIterator]).toBe('function')
+      const frames: unknown[] = []
+      for await (const frame of stream) frames.push(frame)
+      expect(frames).toEqual([
+        {
+          type: 'baseline',
+          items: [],
+          environments: [],
+          archivedSessionIds: [],
+          pinnedSessionIds: [],
+        },
+      ])
+      expect(h.spies.workspaceFollow).toHaveBeenCalledWith({})
+    } finally {
+      h.bridge.dispose()
+    }
+  })
+
+  it('does not stack source or namespace wrappers when the service proxy identity changes', () => {
+    const h = makeHarness()
+    try {
+      const sync = (h.bridge as unknown as { syncNativeAdapters(): void }).syncNativeAdapters
+      sync.call(h.bridge)
+      sync.call(h.bridge)
+      const first = h.workspaces.list.getSnapshot()
+      const second = h.workspaces.list.getSnapshot()
+      expect(second).toBe(first)
+      const same = h.workspaces.environments.getSnapshot()
+      expect(h.workspaces.environments.getSnapshot()).toBe(same)
+      expect(h.calls).toHaveLength(0)
+    } finally {
+      h.bridge.dispose()
+    }
+  })
+
+  it('routes native create, blank reuse, fork, model and preset calls to the owning Host only', async () => {
+    const h = makeHarness()
+    try {
+      const created = (await h.remote.session.create({
+        workspaceId: encodedWorkspace,
+      })) as { ok: boolean; value: { sessionId: string } }
+      expect(created).toEqual({
+        ok: true,
+        value: { sessionId: encode('ra-', 'pc-b', 'new-session-1') },
+      })
+      expect(h.calls.at(-1)).toMatchObject({
+        action: 'create',
+        workspaceId: 'ws-b',
+        node: 'pc-b',
+      })
+      expect(h.calls.at(-1)?.sessionId).toBeUndefined()
+
+      const reused = (await h.remote.session.create({
+        workspaceId: encodedWorkspace,
+        sessionId: encodedBlank,
+        agentPreset: 'standard',
+      })) as { ok: boolean; value: { sessionId: string } }
+      expect(reused).toEqual({ ok: true, value: { sessionId: encodedBlank } })
+      expect(h.calls.at(-1)).toMatchObject({
+        action: 'create',
+        workspaceId: 'ws-b',
+        sessionId: 's-blank',
+        agentPreset: 'standard',
+      })
+
+      const forked = await h.remote.session.fork({ sessionId: encodedSession, atSeq: 3 })
+      expect(forked).toEqual({
+        ok: true,
+        value: { sessionId: encode('ra-', 'pc-b', 'fork-1') },
+      })
+      expect(h.calls.at(-1)).toMatchObject({
+        action: 'fork',
+        node: 'pc-b',
+        sessionId: 's-1',
+        atSeq: 3,
+      })
+
+      const model = await h.remote.session.selectModel({
+        sessionId: encodedSession,
+        provider: 'deepseek',
+        model: 'remote-chat',
+        reasoningEffort: 'high',
+      })
+      expect(model).toMatchObject({
+        ok: true,
+        value: {
+          selected: { provider: 'deepseek', model: 'remote-chat', reasoningEffort: 'high' },
+        },
+      })
+      expect(h.calls.at(-1)).toMatchObject({
+        action: 'selectModel',
+        sessionId: 's-1',
+        provider: 'deepseek',
+        model: 'remote-chat',
+      })
+
+      const selected = await h.remote.agentPresets.select(encodedSession, 'standard')
+      expect(selected).toEqual({ ok: true, value: 'standard' })
+      expect(h.calls.at(-1)).toMatchObject({
+        action: 'selectPreset',
+        sessionId: 's-1',
+        agentPreset: 'standard',
+      })
+      const composed = await h.remote.agentPresets.composed(encodedSession)
+      expect(composed).toEqual({ ok: true, value: 'standard' })
+      const label = await h.remote.agentPresets.label(encodedSession)
+      expect(label).toEqual({ ok: true, value: { id: 'standard', name: 'Standard' } })
+
+      // Local ids still take the original transport.
+      await h.remote.session.create({ workspaceId: 'local-ws', cwd: '/local/work' })
+      expect(h.spies.sessionCreate).toHaveBeenCalledWith({
+        workspaceId: 'local-ws',
+        cwd: '/local/work',
+      })
+      await h.remote.session.rename({ sessionId: 'local-1', title: 'Local' })
+      expect(h.spies.sessionRename).toHaveBeenCalledWith({ sessionId: 'local-1', title: 'Local' })
+      expect(h.calls.some((call) => call.sessionId === 'local-1')).toBe(false)
+      await h.remote.workspace.create({ path: '/local/new' })
+      expect(h.spies.workspaceCreate).toHaveBeenCalledWith({ path: '/local/new' })
+
+      const roster = await h.remote.agentPresets.list()
+      expect(roster.value.presets.map((preset: { id: string }) => preset.id)).toEqual([
+        'local',
+        'standard',
+      ])
+      const catalog = await h.remote.models.catalog()
+      expect(catalog.value.groups.map((group: { id: string }) => group.id)).toEqual([
+        'local',
+        'deepseek',
+      ])
+      expect(catalog.value?.groups[0]?.models).toHaveLength(1)
+    } finally {
+      h.bridge.dispose()
+    }
+  })
+
+  it('routes archive, unarchive, pin, unpin, reorder and search while refusing manual remote workspace mutations', async () => {
+    const h = makeHarness()
+    try {
+      const archived = (await h.remote.workspace.archiveSession({
+        sessionId: encodedSession,
+      })) as { ok: boolean; value: { archivedSessionIds: string[] } }
+      expect(archived.ok).toBe(true)
+      expect(archived.value.archivedSessionIds).toContain(encodedSession)
+      expect(h.calls.at(-1)).toMatchObject({ action: 'archive', sessionId: 's-1' })
+      expect(h.spies.workspaceArchive).not.toHaveBeenCalled()
+      const merged = h.workspaces.list.getSnapshot() as { archivedSessionIds: string[] }
+      expect(merged.archivedSessionIds).toContain(encodedSession)
+
+      await h.remote.workspace.unarchiveSession({ sessionId: encodedSession })
+      expect(h.calls.at(-1)).toMatchObject({ action: 'unarchive', sessionId: 's-1' })
+      const unarchived = h.workspaces.list.getSnapshot() as { archivedSessionIds: string[] }
+      expect(unarchived.archivedSessionIds).not.toContain(encodedSession)
+
+      const pinned = (await h.remote.workspace.pinSession({
+        sessionId: encodedSession,
+      })) as { ok: boolean; value: { pinnedSessionIds: string[] } }
+      expect(pinned.value.pinnedSessionIds).toContain(encodedSession)
+      expect(h.calls.at(-1)).toMatchObject({ action: 'pin', sessionId: 's-1' })
+      await h.remote.workspace.unpinSession({ sessionId: encodedSession })
+      expect(h.calls.at(-1)).toMatchObject({ action: 'unpin', sessionId: 's-1' })
+
+      const reordered = (await h.remote.workspace.insertSessionBefore({
+        workspaceId: encodedWorkspace,
+        sessionId: encodedSession,
+        beforeSessionId: encodedBlank,
+      })) as { ok: boolean; value: { workspace: { workspaceId: string } } }
+      expect(reordered).toMatchObject({
+        ok: true,
+        value: { workspace: { workspaceId: encodedWorkspace } },
+      })
+      expect(h.calls.at(-1)).toMatchObject({
+        action: 'reorder',
+        workspaceId: 'ws-b',
+        sessionId: 's-1',
+        beforeSessionId: 's-blank',
+      })
+
+      // Remote workspace mutations never reach the local workspace controller.
+      const rename = (await h.remote.workspace.rename({
+        workspaceId: encodedWorkspace,
+        title: 'Hacked',
+      })) as { ok: boolean; error?: { code: string } }
+      expect(rename).toMatchObject({
+        ok: false,
+        error: { code: 'workspace/remote-workspace-readonly' },
+      })
+      const del = await h.remote.workspace.delete({ workspaceId: encodedWorkspace })
+      expect(del).toMatchObject({ ok: false })
+      const add = await h.remote.workspace.create({ path: '/remote/work' })
+      expect(add).toMatchObject({
+        ok: false,
+        error: { code: 'workspace/remote-workspace-readonly' },
+      })
+      expect(h.spies.workspaceRename).not.toHaveBeenCalled()
+      expect(h.spies.workspaceDelete).not.toHaveBeenCalled()
+      expect(h.spies.workspaceCreate).not.toHaveBeenCalled()
+
+      const checked = await h.remote.workspace.checkResources({
+        resources: [{ kind: 'dir', path: '/remote/work' }],
+      })
+      expect(checked).toEqual({ ok: true, value: { unavailable: [] } })
+      expect(h.spies.workspaceCheck).not.toHaveBeenCalled()
+
+      const items: unknown[] = []
+      let done: unknown
+      for await (const frame of h.remote.session.searchStream(
+        { query: 'remote' },
+        new AbortController().signal,
+      ) as AsyncIterable<Record<string, unknown>>) {
+        if (frame.type === 'matches' && Array.isArray(frame.items)) items.push(...frame.items)
+        else if (frame.type === 'done') done = frame
+      }
+      expect(items).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ sessionId: 'local-1' }),
+          expect.objectContaining({ sessionId: encodedSession, nodeId: 'pc-b' }),
+        ]),
+      )
+      expect(items).toHaveLength(2)
+      expect(done).toMatchObject({ type: 'done', available: true, complete: true })
+      expect(h.calls.at(-1)).toMatchObject({
+        action: 'search',
+        query: 'remote',
+        node: 'pc-b',
+      })
+    } finally {
+      h.bridge.dispose()
+    }
+  })
+
+  it('falls back without claiming unsupported native services and keeps local calls during an offline peer', async () => {
+    const h = makeHarness()
+    try {
+      h.setPeerReachable(false)
+      const snapshot = h.workspaces.list.getSnapshot() as {
+        items: { workspaceId: string }[]
+      }
+      // Cached catalog still gives a read-only view of the offline PC.
+      expect(snapshot.items.map((item) => item.workspaceId)).toContain(encodedWorkspace)
+
+      // A refused action maps to a RemoteResult failure without touching local transport.
+      h.fetchMock.mockImplementationOnce(async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          outcome: {
+            requestId: 'x',
+            sessionId: 's-1',
+            outcome: 'refused',
+            code: 'node-offline',
+            message: 'node pc-b is offline',
+          },
+        }),
+      }))
+      const renamed = await h.remote.session.rename({
+        sessionId: encodedSession,
+        title: 'No',
+      })
+      expect(renamed).toMatchObject({
+        ok: false,
+        error: { code: 'node-offline', message: 'node pc-b is offline' },
+      })
+      expect(h.spies.sessionRename).not.toHaveBeenCalled()
+
+      const native = await import('node:fs')
+      expect(native.existsSync).toBeTypeOf('function')
+      expect(
+        installRemoteSessionBridge({ get: () => ({}), effect: () => () => undefined }, h.host),
+      ).toBeNull()
+    } finally {
+      h.bridge.dispose()
+    }
+  })
+})

@@ -41,7 +41,7 @@
     "dsh-studio-ponytail": true,
     "dsh-studio-question-timeout": true,
     "dsh-studio-refactoring": false,
-    "dsh-studio-remote-agents": true,
+    "dsh-studio-remote-agents": false,
     "dsh-studio-rtk": true,
     "dsh-studio-rust": true,
     "dsh-studio-selection-sync": true,

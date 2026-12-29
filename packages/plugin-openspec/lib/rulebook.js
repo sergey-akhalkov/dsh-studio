@@ -1,8 +1,8 @@
 /**
  * The single read-only description of every business rule the plugin applies
- * to each OpenSpec workflow. Explore, propose, and apply use the official
- * skills with plugin-owned guidance appended at load time; archive uses the
- * official skill unchanged.
+ * to each OpenSpec workflow. Explore, propose, update and apply use the
+ * official skills with plugin-owned guidance appended at load time; archive
+ * uses the official skill unchanged.
  */
 export function buildOpenSpecRulebook(guidance, runtime, reviewers) {
     return {
@@ -49,6 +49,20 @@ export function buildOpenSpecRulebook(guidance, runtime, reviewers) {
                     'Spec, lane and integration reviewers follow the configured reviewer tools and fallback order in the generated routing block.',
                     'Local user/project skills keep normal precedence; missing or overridden skills are reported, and local files are never overwritten.',
                     'The panel draft keeps its literal trailing space and is never submitted.',
+                ],
+            },
+            {
+                id: 'update',
+                label: 'Update',
+                skill: 'openspec-update-change',
+                draft: '/openspec-update-change <name>',
+                custom: true,
+                instructions: 'The official openspec-update-change skill is loaded with the plugin-owned delivery guidance, generated reviewer routing and update-polish procedure: when run for a selected change, including /openspec-update-change <name>, it audits the change against the current loaded customizations, reports met, missing, stale, not applicable or blocked gaps, and after user confirmation polishes planning artifacts one at a time. It may create missing required planning artifacts, an already-approved tracked reference and the spec-review record when the current customizations and schema allow. It never edits code, runs implementation or execution reviews, captures evidence or fabricates verdicts; remaining work is handed to Apply. Material edits require a fresh independent spec review with its true verdict recorded.',
+                notes: [
+                    'Update polish guidance is appended to the delivered openspec-update-change skill body after the delivery guidance and reviewer routing and before the adapter note; cached upstream SKILL.md and workspace files are never modified.',
+                    'The audit checklist comes from the current loaded customizations rather than a duplicated policy list; local user/project skills keep normal precedence.',
+                    'There is no panel button for Update; enter /openspec-update-change <name> in chat. A named accepted spec resolves to its related active change without editing accepted specs.',
+                    'Update polish is plan-only: implementation code, execution reviews, GIF evidence, archive and spec sync remain outside it, and missing execution work is recorded for Apply or a verification pass.',
                 ],
             },
             {

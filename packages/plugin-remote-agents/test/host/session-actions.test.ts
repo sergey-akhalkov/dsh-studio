@@ -1,0 +1,523 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import {
+  ReadModelError,
+  type RemoteReadModelOptions,
+  RemoteSessionReadModel,
+} from '../../src/host/read-model.js'
+
+interface Harness {
+  readonly model: RemoteSessionReadModel
+  readonly controller: Record<string, ReturnType<typeof vi.fn>>
+  readonly registry: Record<string, unknown>
+  readonly workspaces: {
+    id: string
+    title: string
+    sessionIds: string[]
+    defaultEnvironmentId?: string
+  }[]
+  readonly items: { sessionId: string; blank?: boolean; running?: boolean; origin?: 'subagent' }[]
+  readonly sessions: Map<string, { id: string; header: Record<string, unknown>; events: unknown[] }>
+  readonly createOptions: () => RemoteReadModelOptions
+}
+
+function makeHarness(overrides: Partial<RemoteReadModelOptions> = {}): Harness {
+  const workspaces = [
+    {
+      id: 'ws-1',
+      title: 'Work',
+      defaultEnvironmentId: 'env-1',
+      sessionIds: ['s-1', 's-blank'],
+    },
+  ]
+  const items: Harness['items'] = [
+    { sessionId: 's-1', running: false },
+    { sessionId: 's-blank', blank: true },
+    { sessionId: 'sub-1', origin: 'subagent' },
+  ]
+  const sessions = new Map<
+    string,
+    { id: string; header: Record<string, unknown>; events: unknown[] }
+  >()
+  const live = (id: string, events: unknown[] = []) => {
+    const session = { id, header: {}, events, snapshotEvents: () => session.events }
+    sessions.set(id, session)
+    return session
+  }
+  live('s-1')
+  live('s-blank')
+  let createCount = 0
+  const controller = {
+    list: vi.fn(async () => ({ items })),
+    prompt: vi.fn(async () => ({ accepted: true as const })),
+    cancel: vi.fn(() => ({ accepted: true as const })),
+    create: vi.fn(async (request: { sessionId?: string; workspaceId?: string }) => {
+      createCount += 1
+      const sessionId = request.sessionId ?? `created-${String(createCount)}`
+      if (!items.some((item) => item.sessionId === sessionId)) {
+        items.push({ sessionId, blank: true })
+        workspaces[0]?.sessionIds.push(sessionId)
+      }
+      return { sessionId }
+    }),
+    rename: vi.fn(async ({ title }: { title: string }) => ({ title: title.trim(), seq: 7 })),
+    fork: vi.fn(async () => ({ sessionId: 'fork-1' })),
+    selectModel: vi.fn(async (request: unknown) => ({ selected: request })),
+    updateQueue: vi.fn(async () => ({ accepted: true as const })),
+    resumeQueue: vi.fn(async () => ({ accepted: true as const })),
+    attachment: vi.fn(async ({ attachment }: { attachment: unknown }) => ({
+      attachment,
+      data: Buffer.from('image-bytes').toString('base64'),
+    })),
+    searchStream: vi.fn(async function* () {
+      yield {
+        type: 'matches',
+        items: [
+          { sessionId: 's-1', title: 'Work', field: 'title', snippet: 'Work', highlights: [] },
+          { sessionId: 'sub-1', title: 'Sub', field: 'title', snippet: 'Sub', highlights: [] },
+        ],
+      }
+      yield { type: 'done', hasMore: false, available: true, complete: true }
+    }),
+    resolveAgent: vi.fn(async (sessionId: string) => ({ agent: { id: sessionId } })),
+  }
+  const registry: Record<string, unknown> = {
+    list: () => workspaces,
+    archivedSessionIds: [],
+    pinnedSessionIds: [],
+    resolveBySession: (sessionId: string) =>
+      workspaces.find((workspace) => workspace.sessionIds.includes(sessionId)),
+    environments: {
+      mainDirectory: (id: string) => (id === 'env-1' ? '/remote/work' : '/other'),
+      get: (id: string) =>
+        id === 'env-1' ? { id, resources: [{ kind: 'dir', path: '/remote/work' }] } : undefined,
+    },
+    archiveSession: vi.fn(async () => undefined),
+    unarchiveSession: vi.fn(async () => undefined),
+    pinSession: vi.fn(async () => undefined),
+    unpinSession: vi.fn(async () => undefined),
+    insertSessionBefore: vi.fn(async () => ({ id: 'ws-1' })),
+  }
+  const base: RemoteReadModelOptions = {
+    nodeId: 'pc-a',
+    controller: controller as never,
+    sessions: { get: (id) => sessions.get(id) as never, flush: async () => true },
+    workspaceRegistry: registry as never,
+    agentPresets: {
+      list: vi.fn(async () => [
+        { id: 'standard', name: 'Standard', description: 'Default preset', isDefault: true },
+        { id: 'broken', broken: 'invalid definition' },
+      ]),
+      select: vi.fn(async (_agent: unknown, id: string) => id),
+      composed: vi.fn(async () => 'standard'),
+      label: vi.fn(async () => ({ id: 'standard', name: 'Standard' })),
+    } as never,
+    llm: {
+      listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }],
+      listModels: async () => [
+        { provider: 'deepseek', id: 'chat', name: 'Chat', inputModalities: ['text', 'image'] },
+      ],
+    },
+    sessionCommands: { execute: vi.fn(async () => ({ matched: true })) },
+    ...overrides,
+  }
+  const model = new RemoteSessionReadModel(base)
+  return { model, controller, registry, workspaces, items, sessions, createOptions: () => base }
+}
+
+function mockOf(h: Harness, name: string): ReturnType<typeof vi.fn> {
+  const mock = h.controller[name]
+  if (mock === undefined) throw new Error(`missing controller mock ${name}`)
+  return mock
+}
+
+const tempDirs: string[] = []
+
+function tempStatePath(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'ra-session-actions-'))
+  tempDirs.push(dir)
+  return join(dir, 'state.json')
+}
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+describe('general remote session Host API', () => {
+  it('advertises environments, presets, safe model descriptors, blank sessions and capabilities', async () => {
+    const h = makeHarness()
+    const catalog = await h.model.catalog()
+    expect(catalog.workspaces[0]).toMatchObject({
+      id: 'ws-1',
+      defaultEnvironmentId: 'env-1',
+      environment: { id: 'env-1', resources: [{ kind: 'dir', path: '/remote/work' }] },
+    })
+    expect(catalog.environments).toEqual([
+      { id: 'env-1', resources: [{ kind: 'dir', path: '/remote/work' }] },
+    ])
+    expect(catalog.presets).toEqual([
+      { id: 'standard', name: 'Standard', description: 'Default preset', isDefault: true },
+      { id: 'broken', broken: 'invalid definition' },
+    ])
+    expect(catalog.models).toEqual([
+      {
+        provider: 'deepseek',
+        id: 'chat',
+        name: 'Chat',
+        inputModalities: ['text', 'image'],
+      },
+    ])
+    expect(catalog.sessions.find((row) => row.sessionId === 's-blank')?.blank).toBe(true)
+    expect(catalog.sessions.find((row) => row.sessionId === 's-blank')?.running).toBe(false)
+    expect(catalog.capabilities).toMatchObject({
+      create: true,
+      prompt: true,
+      steer: true,
+      rename: true,
+      fork: true,
+      archive: true,
+      pin: true,
+      reorder: true,
+      search: true,
+      queue: true,
+      selectModel: true,
+      command: true,
+      attachment: true,
+      workspaceMutation: false,
+    })
+  })
+
+  it('creates ordinary sessions by workspace id only, reuses candidates and refuses manual cwd or workspace mutation', async () => {
+    const h = makeHarness()
+    await expect(
+      h.model.action({
+        action: 'create',
+        requestId: 'create-cwd',
+        workspaceId: 'ws-1',
+        cwd: '/etc',
+      }),
+    ).rejects.toMatchObject({ code: 'invalid-request' })
+    await expect(
+      h.model.action({ action: 'create', requestId: 'create-missing', workspaceId: 'ws-x' }),
+    ).resolves.toMatchObject({ outcome: 'refused', code: 'workspace-not-found' })
+
+    const created = await h.model.action({
+      action: 'create',
+      requestId: 'create-1',
+      workspaceId: 'ws-1',
+      agentPreset: 'standard',
+    })
+    expect(created).toMatchObject({
+      outcome: 'accepted',
+      result: { sessionId: expect.any(String) },
+    })
+    const createdId = (created.result as { sessionId: string }).sessionId
+    expect(createdId).toMatch(/^ra-/u)
+    expect(h.controller.create).toHaveBeenCalledWith({
+      workspaceId: 'ws-1',
+      sessionId: createdId,
+      agentPreset: 'standard',
+    })
+
+    await expect(
+      h.model.action({
+        action: 'create',
+        requestId: 'create-1',
+        workspaceId: 'ws-1',
+        agentPreset: 'standard',
+      }),
+    ).resolves.toEqual(created)
+    expect(h.controller.create).toHaveBeenCalledTimes(1)
+    await expect(
+      h.model.action({ action: 'create', requestId: 'create-1', workspaceId: 'ws-1' }),
+    ).rejects.toMatchObject({ code: 'request-id-conflict' })
+
+    const reused = await h.model.action({
+      action: 'create',
+      requestId: 'create-blank',
+      workspaceId: 'ws-1',
+      sessionId: 's-blank',
+    })
+    expect(reused).toMatchObject({ outcome: 'accepted', result: { sessionId: 's-blank' } })
+
+    const restricted = makeHarness({
+      allowedWorkspaceRoots: ['/remote/work'],
+      allowedWorkspaceIds: [],
+    })
+    restricted.workspaces.push({
+      id: 'ws-2',
+      title: 'Other',
+      sessionIds: [],
+      defaultEnvironmentId: 'env-x',
+    })
+    await expect(
+      restricted.model.action({
+        action: 'create',
+        requestId: 'create-forbidden',
+        workspaceId: 'ws-2',
+      }),
+    ).rejects.toMatchObject({ code: 'forbidden' })
+  })
+
+  it('persists attempts and done records, returns done across restart and reconciles an unknown create', async () => {
+    const statePath = tempStatePath()
+    const first = makeHarness({ statePath })
+    const candidate = `ra-${(await import('node:crypto'))
+      .createHash('sha256')
+      .update('remote-agents:session:create-unknown')
+      .digest('hex')
+      .slice(0, 24)}`
+    mockOf(first, 'create').mockImplementationOnce(async () => {
+      first.items.push({ sessionId: candidate, blank: true })
+      first.workspaces[0]?.sessionIds.push(candidate)
+      throw Object.assign(new Error('create timed out'), { name: 'TimeoutError' })
+    })
+    await expect(
+      first.model.action({ action: 'create', requestId: 'create-unknown', workspaceId: 'ws-1' }),
+    ).resolves.toMatchObject({ outcome: 'unknown', code: 'delivery-unknown' })
+    expect(first.controller.create).toHaveBeenCalledTimes(1)
+
+    // A restarted Host reconciles by finding the candidate that the uncertain call created.
+    const second = makeHarness({ statePath })
+    second.items.push({ sessionId: candidate, blank: true })
+    second.workspaces[0]?.sessionIds.push(candidate)
+    await expect(
+      second.model.action({ action: 'create', requestId: 'create-unknown', workspaceId: 'ws-1' }),
+    ).resolves.toMatchObject({ outcome: 'accepted', result: { sessionId: candidate } })
+    expect(second.controller.create).not.toHaveBeenCalled()
+
+    const third = makeHarness({ statePath })
+    third.items.push({ sessionId: candidate, blank: true })
+    third.workspaces[0]?.sessionIds.push(candidate)
+    await expect(
+      third.model.action({ action: 'create', requestId: 'create-unknown', workspaceId: 'ws-1' }),
+    ).resolves.toMatchObject({ outcome: 'accepted', result: { sessionId: candidate } })
+  })
+
+  it('executes rename, fork, model, queue, attachment, command, archive/pin/reorder and search actions idempotently', async () => {
+    const h = makeHarness()
+    await expect(
+      h.model.action({
+        action: 'rename',
+        requestId: 'r-rename',
+        sessionId: 's-1',
+        title: '  New  ',
+      }),
+    ).resolves.toMatchObject({ outcome: 'accepted', result: { title: 'New', seq: 7 } })
+    await expect(
+      h.model.action({ action: 'fork', requestId: 'r-fork', sessionId: 's-1', atSeq: 4 }),
+    ).resolves.toMatchObject({ outcome: 'accepted', result: { sessionId: 'fork-1' } })
+    expect(h.controller.fork).toHaveBeenCalledWith({ sessionId: 's-1', atSeq: 4 })
+    await expect(
+      h.model.action({
+        action: 'selectModel',
+        requestId: 'r-model',
+        sessionId: 's-1',
+        provider: 'deepseek',
+        model: 'chat',
+        reasoningEffort: 'high',
+      }),
+    ).resolves.toMatchObject({
+      outcome: 'accepted',
+      result: {
+        selected: {
+          sessionId: 's-1',
+          provider: 'deepseek',
+          model: 'chat',
+          reasoningEffort: 'high',
+        },
+      },
+    })
+    await expect(
+      h.model.action({
+        action: 'updateQueue',
+        requestId: 'r-q1',
+        sessionId: 's-1',
+        itemId: 'm-1',
+        queueAction: { kind: 'steer' },
+      }),
+    ).resolves.toMatchObject({ outcome: 'accepted' })
+    expect(h.controller.updateQueue).toHaveBeenCalledWith({
+      sessionId: 's-1',
+      itemId: 'm-1',
+      action: { kind: 'steer' },
+    })
+    await expect(
+      h.model.action({ action: 'resumeQueue', requestId: 'r-q2', sessionId: 's-1' }),
+    ).resolves.toMatchObject({ outcome: 'accepted' })
+    await expect(
+      h.model.action({
+        action: 'attachment',
+        requestId: 'r-att',
+        sessionId: 's-1',
+        attachment: { id: 'img-1' },
+      }),
+    ).resolves.toMatchObject({
+      outcome: 'accepted',
+      result: { attachment: { id: 'img-1' }, data: expect.any(String) },
+    })
+    await expect(
+      h.model.action({
+        action: 'command',
+        requestId: 'r-cmd',
+        sessionId: 's-1',
+        line: '/compact',
+      }),
+    ).resolves.toMatchObject({ outcome: 'accepted', result: { matched: true } })
+    await expect(
+      h.model.action({ action: 'archive', requestId: 'r-arch', sessionId: 's-1' }),
+    ).resolves.toMatchObject({ outcome: 'accepted' })
+    expect(h.registry.archiveSession).toHaveBeenCalledWith('s-1', {})
+    await expect(
+      h.model.action({ action: 'unarchive', requestId: 'r-unarch', sessionId: 's-1' }),
+    ).resolves.toMatchObject({ outcome: 'accepted' })
+    await expect(
+      h.model.action({ action: 'pin', requestId: 'r-pin', sessionId: 's-1' }),
+    ).resolves.toMatchObject({ outcome: 'accepted' })
+    await expect(
+      h.model.action({ action: 'unpin', requestId: 'r-unpin', sessionId: 's-1' }),
+    ).resolves.toMatchObject({ outcome: 'accepted' })
+    await expect(
+      h.model.action({
+        action: 'reorder',
+        requestId: 'r-order',
+        sessionId: 's-1',
+        workspaceId: 'ws-1',
+        beforeSessionId: 's-blank',
+      }),
+    ).resolves.toMatchObject({ outcome: 'accepted' })
+    expect(h.registry.insertSessionBefore).toHaveBeenCalledWith('ws-1', 's-1', 's-blank')
+    await expect(
+      h.model.action({
+        action: 'search',
+        requestId: 'r-search',
+        query: 'work',
+      }),
+    ).resolves.toMatchObject({
+      outcome: 'accepted',
+      result: {
+        items: [{ sessionId: 's-1' }, { sessionId: 'sub-1' }],
+        done: { type: 'done', available: true },
+      },
+    })
+    await expect(
+      h.model.action({
+        action: 'selectPreset',
+        requestId: 'r-preset',
+        sessionId: 's-1',
+        agentPreset: 'standard',
+      }),
+    ).resolves.toMatchObject({ outcome: 'accepted', result: 'standard' })
+    await expect(
+      h.model.action({ action: 'presetComposed', requestId: 'r-preset-c', sessionId: 's-1' }),
+    ).resolves.toMatchObject({ outcome: 'accepted', result: 'standard' })
+    await expect(
+      h.model.action({ action: 'presetLabel', requestId: 'r-preset-l', sessionId: 's-1' }),
+    ).resolves.toMatchObject({ outcome: 'accepted', result: { id: 'standard' } })
+  })
+
+  it('refuses disallowed sessions, maps controller refusals and preserves unknown outcomes after restart', async () => {
+    const restricted = makeHarness({
+      allowedWorkspaceRoots: ['/elsewhere'],
+      allowedWorkspaceIds: [],
+    })
+    await expect(
+      restricted.model.action({ action: 'rename', requestId: 'x', sessionId: 's-1', title: 't' }),
+    ).rejects.toBeInstanceOf(ReadModelError)
+    const filtered = makeHarness({ allowedWorkspaceIds: ['ws-1'], allowedWorkspaceRoots: [] })
+    await expect(
+      filtered.model.action({ action: 'search', requestId: 'filtered-search', query: 'work' }),
+    ).resolves.toMatchObject({
+      outcome: 'accepted',
+      result: { items: [{ sessionId: 's-1' }] },
+    })
+
+    const statePath = tempStatePath()
+    const first = makeHarness({ statePath })
+    mockOf(first, 'rename').mockRejectedValueOnce(
+      Object.assign(new Error('rename timed out'), { name: 'TimeoutError' }),
+    )
+    await expect(
+      first.model.action({
+        action: 'rename',
+        requestId: 'r-unknown',
+        sessionId: 's-1',
+        title: 'X',
+      }),
+    ).resolves.toMatchObject({ outcome: 'unknown', code: 'delivery-unknown' })
+    expect(first.controller.rename).toHaveBeenCalledTimes(1)
+
+    const second = makeHarness({ statePath })
+    await expect(
+      second.model.action({
+        action: 'rename',
+        requestId: 'r-unknown',
+        sessionId: 's-1',
+        title: 'X',
+      }),
+    ).resolves.toMatchObject({ outcome: 'unknown', code: 'delivery-unknown' })
+    expect(second.controller.rename).not.toHaveBeenCalled()
+
+    mockOf(second, 'fork').mockRejectedValueOnce(new Error('fork refused'))
+    await expect(
+      second.model.action({ action: 'fork', requestId: 'r-refused', sessionId: 's-1' }),
+    ).resolves.toMatchObject({ outcome: 'refused', code: 'fork-refused' })
+  })
+
+  it('routes prompt and stop through the persistent action record', async () => {
+    const statePath = tempStatePath()
+    const h = makeHarness({ statePath })
+    await expect(h.model.prompt('s-1', 'hello', 'req-p')).resolves.toMatchObject({
+      outcome: 'accepted',
+    })
+    await expect(
+      h.model.action({
+        action: 'prompt',
+        requestId: 'req-steer',
+        sessionId: 's-1',
+        mode: 'steer',
+        content: [{ type: 'text', text: 'redirect' }],
+      }),
+    ).resolves.toMatchObject({ outcome: 'accepted' })
+    expect(h.controller.prompt).toHaveBeenLastCalledWith(
+      {
+        requestId: 'req-steer',
+        sessionId: 's-1',
+        mode: 'steer',
+        content: [{ type: 'text', text: 'redirect' }],
+      },
+      expect.any(AbortSignal),
+    )
+    await expect(h.model.stop('s-1', 'req-stop')).resolves.toMatchObject({ outcome: 'accepted' })
+    expect(h.controller.cancel).toHaveBeenCalledWith({ sessionId: 's-1' })
+  })
+
+  it('coalesces concurrent identical creates and creates distinct candidates for distinct requests', async () => {
+    const h = makeHarness()
+    let release: ((value: { sessionId: string }) => void) | undefined
+    mockOf(h, 'create').mockImplementationOnce(
+      (request: { sessionId?: string }) =>
+        new Promise<{ sessionId: string }>((resolve) => {
+          release = resolve
+          h.items.push({ sessionId: request.sessionId ?? 'x', blank: true })
+        }),
+    )
+    const first = h.model.action({ action: 'create', requestId: 'same', workspaceId: 'ws-1' })
+    const second = h.model.action({ action: 'create', requestId: 'same', workspaceId: 'ws-1' })
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'))
+    release?.({ sessionId: 'same-result' })
+    await expect(Promise.all([first, second])).resolves.toMatchObject([
+      { outcome: 'accepted', result: { sessionId: 'same-result' } },
+      { outcome: 'accepted', result: { sessionId: 'same-result' } },
+    ])
+    expect(mockOf(h, 'create')).toHaveBeenCalledTimes(1)
+    await expect(
+      h.model.action({ action: 'create', requestId: 'other', workspaceId: 'ws-1' }),
+    ).resolves.toMatchObject({ outcome: 'accepted' })
+    expect(mockOf(h, 'create')).toHaveBeenCalledTimes(2)
+  })
+})

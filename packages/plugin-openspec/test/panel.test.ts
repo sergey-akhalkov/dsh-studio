@@ -237,7 +237,7 @@ const COPY: Record<string, string> = {
   'workflow.explore': 'Explore',
   'workflow.propose': 'Propose',
   'workflow.applyChange': 'Apply',
-  'rulebook.summary': 'Managed rules for Explore, Propose, Apply, and Archive · read-only',
+  'rulebook.summary': 'Managed rules for Explore, Propose, Update, Apply, and Archive · read-only',
   'rulebook.title': 'OpenSpec rules',
   'rulebook.readOnly': 'Read-only preview of the exact rules the plugin applies.',
   'rulebook.policy': 'Policy revision',
@@ -2312,6 +2312,15 @@ describe('OpenSpec root view', () => {
             notes: [],
           },
           {
+            id: 'update',
+            label: 'Update',
+            skill: 'openspec-update-change',
+            draft: '/openspec-update-change <name>',
+            custom: true,
+            instructions: 'Audit against current customizations.',
+            notes: ['No panel button for Update; enter the command in chat.'],
+          },
+          {
             id: 'apply',
             label: 'Apply',
             skill: 'openspec-apply-change',
@@ -2344,8 +2353,18 @@ describe('OpenSpec root view', () => {
     expect(text).toContain('Appended to the delivered skill body at load time.')
     expect(text).toContain('Official skill only')
     expect(text).toContain('No plugin-owned instructions for Propose.')
+    expect(text).toContain('Update')
+    expect(text).toContain('/openspec-update-change <name>')
+    expect(text).toContain('Audit against current customizations.')
+    expect(text).toContain('No panel button for Update; enter the command in chat.')
     expect(text).toContain('/openspec-apply-change <name>')
     expect(text).toContain('Panel Archive is the only panel-initiated project write.')
+  })
+
+  it('names Update in the rulebook row summary', () => {
+    const body = mount(RulebookSettings as never, { view: 'summary', t })
+    body.render()
+    expect(textOf(body.tree)).toContain('Explore, Propose, Update, Apply, and Archive')
   })
 
   it('shows a retryable error when the rulebook route is unavailable', async () => {

@@ -5,6 +5,7 @@ import {
   type OwnerRequestView,
   type OwnerVerificationHandle,
   type PeerState,
+  type RemoteActionOutcome,
   type RemoteCatalog,
   type SessionOpenResult,
   type SessionUiSnapshot,
@@ -61,6 +62,14 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 const get = <T>(path: string): Promise<T> => requestJson<T>(`${API_BASE}${path}`)
 const post = <T>(path: string, body: unknown): Promise<T> =>
   requestJson<T>(`${API_BASE}${path}`, { method: 'POST', body: JSON.stringify(body) })
+
+async function postWithSignal<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
+  return await requestJson<T>(`${API_BASE}${path}`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+    ...(signal === undefined ? {} : { signal }),
+  })
+}
 
 export async function fetchHostState(): Promise<HostState> {
   const data = await get<{
@@ -165,6 +174,30 @@ export async function stopSession(
     ...(address?.profileId === undefined ? {} : { profileId: address.profileId }),
     ...(address?.instanceId === undefined ? {} : { instanceId: address.instanceId }),
   })
+  return data.outcome
+}
+
+export async function sessionAction(
+  nodeId: string,
+  body: Record<string, unknown>,
+  address?: {
+    readonly clusterId?: string
+    readonly profileId?: string
+    readonly instanceId?: string
+  },
+  signal?: AbortSignal,
+): Promise<RemoteActionOutcome> {
+  const data = await postWithSignal<{ outcome: RemoteActionOutcome }>(
+    '/action',
+    {
+      node: nodeId,
+      ...body,
+      ...(address?.clusterId === undefined ? {} : { clusterId: address.clusterId }),
+      ...(address?.profileId === undefined ? {} : { profileId: address.profileId }),
+      ...(address?.instanceId === undefined ? {} : { instanceId: address.instanceId }),
+    },
+    signal,
+  )
   return data.outcome
 }
 

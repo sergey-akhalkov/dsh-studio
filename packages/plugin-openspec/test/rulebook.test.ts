@@ -18,7 +18,7 @@ const status = {
 }
 
 describe('OpenSpec rulebook', () => {
-  it('shows the delivered Explore guidance and the delivery guidance on propose and apply', () => {
+  it('shows the delivered Explore guidance and the delivery guidance on propose, update and apply', () => {
     const guidance = '## DSH Explore collaboration\nUse two independent drafts.'
     const rulebook = buildOpenSpecRulebook(guidance, status)
     expect(rulebook.runtime).toMatchObject({
@@ -30,6 +30,7 @@ describe('OpenSpec rulebook', () => {
     expect(rulebook.workflows.map((workflow) => workflow.id)).toEqual([
       'explore',
       'propose',
+      'update',
       'apply',
       'archive',
     ])
@@ -69,6 +70,31 @@ describe('OpenSpec rulebook', () => {
     expect(propose?.instructions).toContain('current target branch')
     expect(propose?.instructions).toContain('verifying no merge conflicts')
     expect(propose?.instructions).toContain('never merged by an agent')
+    const update = rulebook.workflows.find((workflow) => workflow.id === 'update')
+    expect(update?.label).toBe('Update')
+    expect(update?.skill).toBe('openspec-update-change')
+    expect(update?.draft).toBe('/openspec-update-change <name>')
+    expect(update?.custom).toBe(true)
+    expect(update?.instructions).toContain('update-polish procedure')
+    expect(update?.instructions).toContain('current loaded customizations')
+    expect(update?.instructions).toContain('met, missing, stale, not applicable or blocked')
+    expect(update?.instructions).toContain('polishes planning artifacts one at a time')
+    expect(update?.instructions).toContain('already-approved tracked reference')
+    expect(update?.instructions).toContain('never edits code')
+    expect(update?.instructions).toContain('fresh independent spec review')
+    expect(update?.notes.join('\n')).toContain(
+      'after the delivery guidance and reviewer routing and before the adapter note',
+    )
+    expect(update?.notes.join('\n')).toContain(
+      'current loaded customizations rather than a duplicated policy list',
+    )
+    expect(update?.notes.join('\n')).toContain('no panel button for Update')
+    expect(update?.notes.join('\n')).toContain('enter /openspec-update-change <name> in chat')
+    expect(update?.notes.join('\n')).toContain(
+      'accepted spec resolves to its related active change without editing accepted specs',
+    )
+    expect(update?.notes.join('\n')).toContain('plan-only')
+    expect(update?.notes.join('\n')).toContain('recorded for Apply or a verification pass')
     const apply = rulebook.workflows.find((workflow) => workflow.id === 'apply')
     expect(apply?.custom).toBe(true)
     expect(apply?.instructions).toContain('delivery guidance')
@@ -114,6 +140,7 @@ describe('OpenSpec rulebook', () => {
     expect(rulebook.workflows.map((workflow) => workflow.id)).toEqual([
       'explore',
       'propose',
+      'update',
       'apply',
       'archive',
     ])
@@ -309,7 +336,7 @@ describe('OpenSpec rulebook', () => {
         routes: Record<string, { effective: string | null }>
       }
     }
-    expect(body.workflows).toHaveLength(4)
+    expect(body.workflows).toHaveLength(5)
     expect(body.reviewers).toMatchObject({
       status: 'unavailable',
       available: [],
@@ -409,7 +436,7 @@ describe('OpenSpec rulebook', () => {
         reviewers: { status: string; available: string[] }
       }
       expect(body.runtime).not.toBeNull()
-      expect(body.workflows).toHaveLength(4)
+      expect(body.workflows).toHaveLength(5)
       expect(body.reviewers).toMatchObject({ status: 'unavailable', available: [] })
       expect(runtime.acquire).not.toHaveBeenCalled()
       expect(runtime.refresh).not.toHaveBeenCalled()

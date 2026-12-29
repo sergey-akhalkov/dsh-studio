@@ -185,7 +185,7 @@ export interface RulebookRuntimeInfo {
 }
 
 export interface RulebookWorkflowInfo {
-  readonly id: 'explore' | 'propose' | 'apply' | 'archive'
+  readonly id: 'explore' | 'propose' | 'update' | 'apply' | 'archive'
   readonly label: string
   readonly skill: string
   readonly draft: string | null

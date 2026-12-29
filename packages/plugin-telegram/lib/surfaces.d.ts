@@ -94,7 +94,7 @@ export interface SessionControllerLike {
     prompt(request: {
         readonly requestId: string;
         readonly sessionId: string;
-        readonly mode: 'queue';
+        readonly mode: 'queue' | 'steer';
         readonly content: readonly PromptContentPartLike[];
     }, signal: AbortSignal): Promise<{
         readonly accepted: true;

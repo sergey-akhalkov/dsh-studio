@@ -235,7 +235,7 @@ const EN: Record<string, string> = {
   'workflow.explore': 'Explore',
   'workflow.propose': 'Propose',
   'workflow.applyChange': 'Apply',
-  'rulebook.summary': 'Managed rules for Explore, Propose, Apply, and Archive · read-only',
+  'rulebook.summary': 'Managed rules for Explore, Propose, Update, Apply, and Archive · read-only',
   'rulebook.title': 'OpenSpec rules',
   'rulebook.readOnly': 'Read-only preview of the exact rules the plugin applies.',
   'rulebook.runtime': 'Runtime configuration',

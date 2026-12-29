@@ -97,6 +97,7 @@ export interface AdapterSessionSummary {
   readonly origin?: 'subagent'
   readonly parentSessionId?: string
   readonly running?: boolean
+  readonly blank?: boolean
   readonly updatedAt?: number
   readonly projections?: unknown
 }
@@ -126,7 +127,7 @@ export interface AdapterSessionController {
     request: {
       readonly requestId: string
       readonly sessionId: string
-      readonly mode: 'queue'
+      readonly mode: 'queue' | 'steer'
       readonly content: readonly AdapterPromptContentPart[]
     },
     signal: AbortSignal,
@@ -135,6 +136,33 @@ export interface AdapterSessionController {
   create?(
     request: AdapterSessionCreateRequest,
   ): Promise<{ readonly sessionId: string; readonly agentPreset?: string }>
+  selectModel?(request: {
+    readonly sessionId: string
+    readonly provider: string
+    readonly model: string
+    readonly reasoningEffort?: string
+  }): Promise<unknown>
+  rename?(request: {
+    readonly sessionId: string
+    readonly title: string
+  }): Promise<{ readonly title: string; readonly seq: number }>
+  fork?(request: {
+    readonly sessionId: string
+    readonly atSeq?: number
+    readonly allowMigration?: boolean
+  }): Promise<{ readonly sessionId: string }>
+  updateQueue?(request: {
+    readonly sessionId: string
+    readonly itemId: string
+    readonly action: unknown
+  }): Promise<{ readonly accepted: true }>
+  resumeQueue?(request: { readonly sessionId: string }): Promise<{ readonly accepted: true }>
+  attachment?(request: {
+    readonly sessionId: string
+    readonly attachment: unknown
+  }): Promise<{ readonly attachment: unknown; readonly data: string }>
+  searchStream?(request: unknown, signal: AbortSignal): AsyncIterable<unknown>
+  resolveAgent?(sessionId: string): Promise<{ readonly agent?: unknown; readonly error?: unknown }>
 }
 
 /** The subset of the Host session store used by the adapter. */
@@ -166,7 +194,18 @@ export interface AdapterWorkspaceRegistry {
 
 /** Agent-preset registry surface used by the adapter. */
 export interface AdapterPresetRegistry {
-  list(): Promise<readonly { readonly id: string; readonly broken?: string }[]>
+  list(): Promise<
+    readonly {
+      readonly id: string
+      readonly broken?: string
+      readonly name?: string
+      readonly description?: string
+      readonly isDefault?: boolean
+    }[]
+  >
+  select?(agent: unknown, agentPreset: string): Promise<string>
+  composed?(agent: unknown): Promise<string | null>
+  label?(agent: unknown): unknown
 }
 
 /** Logger facade accepted by the adapter. */

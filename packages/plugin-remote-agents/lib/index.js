@@ -94,6 +94,12 @@ function workerServices(ctx) {
         get agentPresets() {
             return ctx.get('agentPresets');
         },
+        get llm() {
+            return ctx.get('llm');
+        },
+        get sessionCommands() {
+            return ctx.get('commands');
+        },
     };
 }
 function makeWorkerFactory(config, ownerVerification, services) {

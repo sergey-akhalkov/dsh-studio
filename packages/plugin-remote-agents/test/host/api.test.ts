@@ -100,6 +100,12 @@ function harness() {
     })),
     prompt: vi.fn(async () => ({ requestId: 'r1', sessionId: 's1', outcome: 'accepted' as const })),
     stop: vi.fn(async () => ({ requestId: 'r2', sessionId: 's1', outcome: 'accepted' as const })),
+    action: vi.fn(async (request: { requestId: string; sessionId?: string }) => ({
+      requestId: request.requestId,
+      sessionId: request.sessionId ?? '',
+      outcome: 'accepted' as const,
+      result: { sessionId: 'created-1' },
+    })),
     decide: vi.fn((interactionId: string, value: unknown) => ({
       id: interactionId,
       kind: 'approval',
@@ -299,6 +305,75 @@ describe('remote agents Host HTTP routes', () => {
     expect(offline.status).toBe(503)
     await expect(offline.json()).resolves.toMatchObject({
       error: { code: 'node-offline', nodeId: 'pc-b' },
+    })
+  })
+
+  it('routes general session actions locally or to the owning PC and maps transport failures to unknown', async () => {
+    const h = harness()
+    const local = await call(h.routes, ROUTES.action, {
+      method: 'POST',
+      body: JSON.stringify({
+        node: 'local',
+        action: 'create',
+        requestId: 'a1',
+        workspaceId: 'ws-1',
+      }),
+    })
+    expect(local.status).toBe(200)
+    expect(h.readModel.action).toHaveBeenCalledWith(
+      expect.objectContaining({
+        node: 'local',
+        action: 'create',
+        requestId: 'a1',
+        workspaceId: 'ws-1',
+      }),
+    )
+
+    h.requestPeer.mockResolvedValueOnce({
+      requestId: 'a2',
+      sessionId: 's2',
+      outcome: 'accepted',
+      result: { title: 'Renamed', seq: 4 },
+    })
+    const remote = await call(h.routes, ROUTES.action, {
+      method: 'POST',
+      body: JSON.stringify({
+        node: 'pc-b',
+        action: 'rename',
+        requestId: 'a2',
+        sessionId: 's2',
+        title: 'Renamed',
+      }),
+    })
+    expect(remote.status).toBe(200)
+    expect(h.requestPeer).toHaveBeenCalledWith(
+      'pc-b',
+      REMOTE_AGENTS_RPC_METHODS.remoteSessionAction,
+      expect.objectContaining({
+        node: 'pc-b',
+        action: 'rename',
+        requestId: 'a2',
+        sessionId: 's2',
+        title: 'Renamed',
+      }),
+      30_000,
+    )
+
+    h.requestPeer.mockRejectedValueOnce(new Error('connection reset'))
+    const unknown = await call(h.routes, ROUTES.action, {
+      method: 'POST',
+      body: JSON.stringify({
+        node: 'pc-b',
+        action: 'rename',
+        requestId: 'a3',
+        sessionId: 's2',
+        title: 'Again',
+      }),
+    })
+    expect(unknown.status).toBe(200)
+    await expect(unknown.json()).resolves.toMatchObject({
+      ok: true,
+      outcome: { requestId: 'a3', sessionId: 's2', outcome: 'unknown' },
     })
   })
 

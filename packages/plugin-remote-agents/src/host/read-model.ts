@@ -5,11 +5,13 @@
  * catalog, paged history with cursors, pending interactions and addressed
  * commands. Nothing here is replicated through Raft; histories stay local.
  */
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { hostname } from 'node:os'
-import { isAbsolute, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, relative, resolve } from 'node:path'
 import type {
   AdapterColdSessionSnapshot,
+  AdapterPresetRegistry,
   AdapterPromptContentPart,
   AdapterSession,
   AdapterSessionController,
@@ -39,10 +41,67 @@ export interface ReadModelWorkspaceLike {
 export interface ReadModelWorkspaceRegistry {
   list?(): readonly ReadModelWorkspaceLike[]
   readonly archivedSessionIds?: readonly string[]
+  readonly pinnedSessionIds?: readonly string[]
   resolveBySession?(sessionId: string): ReadModelWorkspaceLike | undefined
   readonly environments?: {
     mainDirectory(id: string): string
+    get?(id: string): {
+      readonly id: string
+      readonly resources: readonly { readonly kind: 'dir'; readonly path: string }[]
+    }
   }
+  archiveSession?(sessionId: string, options?: { readonly stopActivity?: boolean }): Promise<void>
+  unarchiveSession?(sessionId: string): Promise<void>
+  pinSession?(sessionId: string): Promise<void>
+  unpinSession?(sessionId: string): Promise<void>
+  insertSessionBefore?(
+    workspaceId: string,
+    sessionId: string,
+    beforeSessionId?: string,
+  ): Promise<unknown>
+}
+
+export interface RemoteEnvironmentView {
+  readonly id: string
+  readonly resources: readonly { readonly kind: 'dir'; readonly path: string }[]
+}
+
+export interface RemotePresetDescriptor {
+  readonly id: string
+  readonly name?: string
+  readonly description?: string
+  readonly broken?: string
+  readonly isDefault?: boolean
+}
+
+export interface RemoteModelDescriptor {
+  readonly provider: string
+  readonly id: string
+  readonly name?: string
+  readonly description?: string
+  readonly inputModalities?: readonly string[]
+  readonly badge?: unknown
+}
+
+export interface RemoteCatalogCapabilities {
+  readonly create: boolean
+  readonly prompt: boolean
+  readonly steer: boolean
+  readonly stop: boolean
+  readonly rename: boolean
+  readonly fork: boolean
+  readonly archive: boolean
+  readonly unarchive: boolean
+  readonly pin: boolean
+  readonly unpin: boolean
+  readonly reorder: boolean
+  readonly search: boolean
+  readonly queue: boolean
+  readonly steerQueue: boolean
+  readonly selectModel: boolean
+  readonly command: boolean
+  readonly attachment: boolean
+  readonly workspaceMutation: false
 }
 
 export interface RemoteRelationLinks {
@@ -87,6 +146,15 @@ export interface RemoteReadModelOptions {
       readonly values: Readonly<Record<string, unknown>>
     }
   }
+  readonly statePath?: string
+  readonly agentPresets?: AdapterPresetRegistry
+  readonly llm?: {
+    listProviders(): readonly { readonly id: string; readonly name: string }[]
+    listModels(provider: string): Promise<readonly RemoteModelDescriptor[]>
+  }
+  readonly sessionCommands?: {
+    execute(sessionId: string, line: string, args?: readonly unknown[]): Promise<unknown>
+  }
   readonly workspaceRegistry?: ReadModelWorkspaceRegistry
   readonly interactions?: PendingInteractionBridge
   readonly relations?: () => RemoteRelationLinks
@@ -107,6 +175,8 @@ export interface RemoteWorkspaceRow {
   readonly id: string
   readonly title: string
   readonly path?: string
+  readonly defaultEnvironmentId?: string
+  readonly environment?: RemoteEnvironmentView
   readonly sessionIds: readonly string[]
 }
 
@@ -121,7 +191,9 @@ export interface RemoteSessionRow {
   readonly parentSessionId?: string
   readonly origin?: 'subagent' | 'side' | 'rewind'
   readonly running: boolean
+  readonly blank?: boolean
   readonly archived: boolean
+  readonly pinned?: boolean
   readonly status: 'active' | 'completed' | 'archived'
   readonly updatedAt?: number
   readonly cwd?: string
@@ -156,6 +228,10 @@ export interface RemoteCatalog {
   readonly profileId: string
   readonly instanceId: string
   readonly workspaces: readonly RemoteWorkspaceRow[]
+  readonly environments?: readonly RemoteEnvironmentView[]
+  readonly presets?: readonly RemotePresetDescriptor[]
+  readonly models?: readonly RemoteModelDescriptor[]
+  readonly capabilities?: RemoteCatalogCapabilities
   readonly sessions: readonly RemoteSessionRow[]
   readonly subagents: readonly RemoteSessionRow[]
   readonly generatedAt: number
@@ -233,6 +309,91 @@ export interface RemoteCommandOutcome {
   readonly outcome: 'accepted' | 'refused' | 'unknown'
   readonly code?: string
   readonly message?: string
+  readonly result?: unknown
+}
+
+export const REMOTE_SESSION_ACTIONS = [
+  'create',
+  'prompt',
+  'stop',
+  'rename',
+  'fork',
+  'updateQueue',
+  'resumeQueue',
+  'selectModel',
+  'command',
+  'attachment',
+  'search',
+  'archive',
+  'unarchive',
+  'pin',
+  'unpin',
+  'reorder',
+  'selectPreset',
+  'presetComposed',
+  'presetLabel',
+] as const
+
+export type RemoteSessionActionKind = (typeof REMOTE_SESSION_ACTIONS)[number]
+
+export interface RemoteSessionActionRequest {
+  readonly action: RemoteSessionActionKind
+  readonly requestId: string
+  readonly sessionId?: string
+  readonly workspaceId?: string
+  readonly agentPreset?: string
+  readonly cwd?: string
+  readonly text?: string
+  readonly content?: readonly AdapterPromptContentPart[]
+  readonly mode?: 'queue' | 'steer'
+  readonly title?: string
+  readonly provider?: string
+  readonly model?: string
+  readonly reasoningEffort?: string
+  readonly atSeq?: number
+  readonly allowMigration?: boolean
+  readonly itemId?: string
+  readonly queueAction?: unknown
+  readonly line?: string
+  readonly args?: readonly unknown[]
+  readonly attachment?: unknown
+  readonly query?: string
+  readonly archived?: string
+  readonly expanded?: boolean
+  readonly seen?: readonly string[]
+  readonly continuation?: boolean
+  readonly beforeSessionId?: string
+  readonly stopActivity?: boolean
+  readonly nodeId?: string
+  readonly clusterId?: string
+  readonly profileId?: string
+  readonly instanceId?: string
+}
+
+interface StoredCommandRecord {
+  readonly fingerprint: string
+  readonly status: 'attempted' | 'done' | 'unknown'
+  readonly result?: RemoteCommandOutcome
+}
+
+const ACTION_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/
+const MAX_SEARCH_ITEMS = 200
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null'
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, entry]) => entry !== undefined)
+    .sort(([left], [right]) => left.localeCompare(right))
+  return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${canonicalJson(entry)}`).join(',')}}`
+}
+
+function errorCode(error: unknown, fallback: string): string {
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    const code = (error as { readonly code?: unknown }).code
+    if (typeof code === 'string' && code.length > 0 && code.length <= 80) return code
+  }
+  return fallback
 }
 
 export class ReadModelError extends Error {
@@ -477,6 +638,8 @@ export class RemoteSessionReadModel {
       promise?: Promise<RemoteCommandOutcome>
     }
   >()
+  private readonly storedCommands = new Map<string, StoredCommandRecord>()
+  private readonly loadedUnknown = new Set<string>()
   private readonly stopTurns = new Map<
     string,
     { readonly fingerprint: string; readonly turn: number | null }
@@ -502,6 +665,73 @@ export class RemoteSessionReadModel {
     this.allowedRoots = (options.allowedWorkspaceRoots ?? []).map((root) => resolve(root))
     this.allowedWorkspaceIds = new Set(options.allowedWorkspaceIds ?? [])
     this.unrestricted = this.allowedRoots.length === 0 && this.allowedWorkspaceIds.size === 0
+    this.loadState()
+  }
+
+  private loadState(): void {
+    const path = this.options.statePath
+    if (path === undefined || !existsSync(path)) return
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'))
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return
+      const state = parsed as { readonly schema?: unknown; readonly records?: unknown }
+      if (state.schema !== 1 || typeof state.records !== 'object' || state.records === null) return
+      for (const [requestId, raw] of Object.entries(state.records as Record<string, unknown>)) {
+        if (typeof raw !== 'object' || raw === null) continue
+        const record = raw as Record<string, unknown>
+        if (
+          (record.status !== 'attempted' &&
+            record.status !== 'done' &&
+            record.status !== 'unknown') ||
+          typeof record.fingerprint !== 'string'
+        ) {
+          continue
+        }
+        const stored: StoredCommandRecord = {
+          fingerprint: record.fingerprint,
+          status: record.status,
+          ...(record.result === undefined ? {} : { result: record.result as RemoteCommandOutcome }),
+        }
+        this.storedCommands.set(requestId, stored)
+        if (stored.status === 'done' && stored.result !== undefined) {
+          this.commandResults.set(requestId, {
+            fingerprint: stored.fingerprint,
+            result: stored.result,
+          })
+        } else {
+          this.commandResults.set(requestId, { fingerprint: stored.fingerprint })
+          if (stored.result !== undefined) this.loadedUnknown.add(requestId)
+        }
+      }
+      this.trimStoredCommands()
+    } catch {
+      // A corrupt state file is ignored; operations remain in-memory idempotent.
+    }
+  }
+
+  private persistState(): void {
+    const path = this.options.statePath
+    if (path === undefined) return
+    try {
+      mkdirSync(dirname(path), { recursive: true })
+      const temp = `${path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
+      const records: Record<string, StoredCommandRecord> = {}
+      for (const [requestId, record] of this.storedCommands) records[requestId] = record
+      writeFileSync(temp, JSON.stringify({ schema: 1, records }), 'utf8')
+      renameSync(temp, path)
+    } catch {
+      // Persistence is best-effort; the in-memory record still prevents duplicates.
+    }
+  }
+
+  private trimStoredCommands(): void {
+    if (this.storedCommands.size <= 512) return
+    for (const [requestId, record] of this.storedCommands) {
+      if (record.status === 'done' && this.commandResults.get(requestId)?.promise === undefined) {
+        this.storedCommands.delete(requestId)
+        if (this.storedCommands.size <= 512) break
+      }
+    }
   }
 
   /** Watch a session so the bridge claims its real DSH question/approval requests. */
@@ -608,15 +838,43 @@ export class RemoteSessionReadModel {
   async catalog(): Promise<RemoteCatalog> {
     const registry = this.options.workspaceRegistry
     const listed = this.registryWorkspaces()
-    const allWorkspaces: RemoteWorkspaceRow[] = listed.map((workspace) => ({
-      id: workspace.id,
-      title: workspace.title,
-      ...(workspace.path === undefined ? {} : { path: workspace.path }),
-      sessionIds: [...(workspace.sessionIds ?? [])],
-    }))
+    const environmentsById = new Map<string, RemoteEnvironmentView>()
+    const allWorkspaces: RemoteWorkspaceRow[] = listed.map((workspace) => {
+      let environment: RemoteEnvironmentView | undefined
+      if (
+        workspace.defaultEnvironmentId !== undefined &&
+        registry?.environments?.get !== undefined
+      ) {
+        try {
+          const raw = registry.environments.get(workspace.defaultEnvironmentId)
+          if (raw !== undefined) {
+            environment = {
+              id: raw.id,
+              resources: raw.resources
+                .filter((resource) => resource.kind === 'dir' && typeof resource.path === 'string')
+                .map((resource) => ({ kind: 'dir' as const, path: resource.path })),
+            }
+            environmentsById.set(environment.id, environment)
+          }
+        } catch {
+          environment = undefined
+        }
+      }
+      return {
+        id: workspace.id,
+        title: workspace.title,
+        ...(workspace.path === undefined ? {} : { path: workspace.path }),
+        ...(workspace.defaultEnvironmentId === undefined
+          ? {}
+          : { defaultEnvironmentId: workspace.defaultEnvironmentId }),
+        ...(environment === undefined ? {} : { environment }),
+        sessionIds: [...(workspace.sessionIds ?? [])],
+      }
+    })
     const workspaces = allWorkspaces.filter((workspace) => this.workspaceAllowed(workspace))
     const workspaceById = new Map(allWorkspaces.map((workspace) => [workspace.id, workspace]))
     const archived = new Set(registry?.archivedSessionIds ?? [])
+    const pinned = new Set(registry?.pinnedSessionIds ?? [])
     const relations = this.options.relations?.() ?? {}
     const lead = relations.lead
     const helpers = new Map((relations.helpers ?? []).map((item) => [item.sessionId, item]))
@@ -626,6 +884,7 @@ export class RemoteSessionReadModel {
       readonly origin?: 'subagent'
       readonly parentSessionId?: string
       readonly running?: boolean
+      readonly blank?: boolean
       readonly updatedAt?: number
       readonly projections?: unknown
     }[] = []
@@ -707,6 +966,7 @@ export class RemoteSessionReadModel {
         ...(origin === undefined ? {} : { origin }),
         running: item.running === true,
         archived: archived.has(item.sessionId),
+        ...(pinned.has(item.sessionId) ? { pinned: true } : {}),
         status:
           item.running === true
             ? 'active'
@@ -733,6 +993,7 @@ export class RemoteSessionReadModel {
                   ? {}
                   : { leadInstanceId: helper.leadInstanceId }),
               }),
+        ...(item.blank === true ? { blank: true } : {}),
         environment: {
           nodeId: this.nodeId,
           profileId: this.profileId,
@@ -784,6 +1045,76 @@ export class RemoteSessionReadModel {
         else sessions.push(row)
       }
     }
+    const presets: RemotePresetDescriptor[] = []
+    if (this.options.agentPresets !== undefined) {
+      try {
+        for (const preset of await this.options.agentPresets.list()) {
+          if (!isNonEmptyString(preset.id)) continue
+          presets.push({
+            id: preset.id,
+            ...(preset.name === undefined ? {} : { name: preset.name }),
+            ...(preset.description === undefined ? {} : { description: preset.description }),
+            ...(preset.broken === undefined ? {} : { broken: preset.broken }),
+            ...(preset.isDefault === undefined ? {} : { isDefault: preset.isDefault }),
+          })
+        }
+      } catch {
+        // Preset discovery is optional; session operations still work without it.
+      }
+    }
+    const models: RemoteModelDescriptor[] = []
+    if (this.options.llm !== undefined) {
+      try {
+        for (const provider of this.options.llm.listProviders().slice(0, 50)) {
+          if (!isNonEmptyString(provider.id)) continue
+          try {
+            for (const model of (await this.options.llm.listModels(provider.id)).slice(0, 200)) {
+              if (!isNonEmptyString(model.id)) continue
+              models.push({
+                provider: provider.id,
+                id: model.id,
+                ...(model.name === undefined ? {} : { name: model.name }),
+                ...(model.description === undefined ? {} : { description: model.description }),
+                ...(Array.isArray(model.inputModalities)
+                  ? {
+                      inputModalities: model.inputModalities.filter(
+                        (item): item is string => typeof item === 'string',
+                      ),
+                    }
+                  : {}),
+                ...(model.badge === undefined ? {} : { badge: model.badge }),
+              })
+            }
+          } catch {
+            // One failing provider does not hide the remaining model catalog.
+          }
+        }
+      } catch {
+        // Model discovery is optional.
+      }
+    }
+    const controller = this.options.controller
+    const capabilities: RemoteCatalogCapabilities = {
+      create:
+        controller?.create !== undefined && this.options.workspaceRegistry?.list !== undefined,
+      prompt: controller?.prompt !== undefined,
+      steer: controller?.prompt !== undefined,
+      stop: controller?.cancel !== undefined,
+      rename: controller?.rename !== undefined,
+      fork: controller?.fork !== undefined,
+      archive: registry?.archiveSession !== undefined,
+      unarchive: registry?.unarchiveSession !== undefined,
+      pin: registry?.pinSession !== undefined,
+      unpin: registry?.unpinSession !== undefined,
+      reorder: registry?.insertSessionBefore !== undefined,
+      search: controller?.searchStream !== undefined,
+      queue: controller?.updateQueue !== undefined,
+      steerQueue: controller?.updateQueue !== undefined,
+      selectModel: controller?.selectModel !== undefined && this.options.llm !== undefined,
+      command: this.options.sessionCommands !== undefined,
+      attachment: controller?.attachment !== undefined,
+      workspaceMutation: false,
+    }
     return {
       nodeId: this.nodeId,
       hostName: process.env.COMPUTERNAME?.trim() || hostname(),
@@ -795,6 +1126,10 @@ export class RemoteSessionReadModel {
       profileId: this.profileId,
       instanceId: this.instanceId,
       workspaces,
+      ...(environmentsById.size === 0 ? {} : { environments: [...environmentsById.values()] }),
+      ...(this.options.agentPresets === undefined ? {} : { presets }),
+      ...(this.options.llm === undefined ? {} : { models }),
+      capabilities,
       sessions,
       subagents,
       generatedAt: this.now(),
@@ -984,55 +1319,241 @@ export class RemoteSessionReadModel {
 
   /** Deliver a prompt to the real DSH session with request-id idempotence. */
   async prompt(sessionId: string, text: string, requestId: string): Promise<RemoteCommandOutcome> {
-    this.assertSessionId(sessionId)
-    await this.assertSessionAllowed(sessionId)
     if (!isNonEmptyString(text)) {
       throw new ReadModelError('invalid-request', 'prompt text is required')
     }
+    return await this.action({ action: 'prompt', sessionId, text, requestId, mode: 'queue' })
+  }
+
+  /** Stop the current run of a real DSH session. */
+  async stop(sessionId: string, requestId: string): Promise<RemoteCommandOutcome> {
+    return await this.action({ action: 'stop', sessionId, requestId })
+  }
+
+  /** Execute one addressed ordinary-session action with durable request-id idempotence. */
+  async action(raw: unknown): Promise<RemoteCommandOutcome> {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      throw new ReadModelError('invalid-request', 'session action must be an object')
+    }
+    const request = raw as RemoteSessionActionRequest
+    const action = request.action
+    if (!(REMOTE_SESSION_ACTIONS as readonly string[]).includes(action)) {
+      throw new ReadModelError('invalid-request', 'unsupported session action')
+    }
+    const requestId = request.requestId
     if (!isNonEmptyString(requestId)) {
       throw new ReadModelError('invalid-request', 'request id is required')
     }
-    const fingerprint = `prompt\u0000${sessionId}\u0000${requestId}\u0000${text}`
-    return await this.runCommand(requestId, fingerprint, async () => {
-      if (this.options.controller === undefined) {
-        return {
-          requestId,
-          sessionId,
-          outcome: 'refused' as const,
-          code: 'session-service-unavailable',
-          message: 'the session controller is not available',
+    if (action === 'create') return await this.createAction(request)
+    const sessionId = request.sessionId
+    if (action !== 'search') {
+      if (!isNonEmptyString(sessionId)) {
+        throw new ReadModelError('invalid-request', 'session id is required')
+      }
+      this.assertSessionId(sessionId)
+      await this.assertSessionAllowed(sessionId)
+    }
+    const fingerprint = this.fingerprintOf(request)
+    const retryLoadedUnknown = action === 'prompt' || action === 'search' || action === 'stop'
+    return await this.runCommand(
+      requestId,
+      fingerprint,
+      async () => await this.performAction(request),
+      retryLoadedUnknown,
+    )
+  }
+
+  private fingerprintOf(request: RemoteSessionActionRequest): string {
+    const { action, requestId, nodeId, clusterId, profileId, instanceId, ...payload } =
+      request as RemoteSessionActionRequest & { readonly node?: unknown }
+    void nodeId
+    void clusterId
+    void profileId
+    void instanceId
+    if (action === 'stop') return `stop\u0000${payload.sessionId ?? ''}\u0000${requestId}`
+    if (action === 'prompt') {
+      return `prompt\u0000${payload.sessionId ?? ''}\u0000${requestId}\u0000${canonicalJson({
+        mode: payload.mode ?? 'queue',
+        content: payload.content ?? [{ type: 'text', text: payload.text ?? '' }],
+        text: payload.content === undefined ? (payload.text ?? '') : undefined,
+      })}`
+    }
+    return `${action}\u0000${canonicalJson(payload)}`
+  }
+
+  private async createAction(request: RemoteSessionActionRequest): Promise<RemoteCommandOutcome> {
+    const requestId = request.requestId
+    if (request.cwd !== undefined) {
+      throw new ReadModelError(
+        'invalid-request',
+        'arbitrary remote cwd is forbidden; name a registered workspace',
+      )
+    }
+    const workspaceId = request.workspaceId
+    if (!isNonEmptyString(workspaceId)) {
+      throw new ReadModelError('invalid-request', 'workspace id is required to create a session')
+    }
+    const candidate =
+      request.sessionId ??
+      `ra-${createHash('sha256').update(`remote-agents:session:${requestId}`).digest('hex').slice(0, 24)}`
+    if (!ACTION_ID_PATTERN.test(candidate)) {
+      throw new ReadModelError('invalid-request', 'candidate session id is invalid')
+    }
+    const fingerprint = `create\u0000${canonicalJson({ workspaceId, candidate, agentPreset: request.agentPreset })}`
+    const listed = this.registryWorkspaces()
+    const workspace = listed.find((item) => item.id === workspaceId)
+    if (workspace === undefined) {
+      return await this.runCommand(requestId, fingerprint, async () => ({
+        requestId,
+        sessionId: candidate,
+        outcome: 'refused' as const,
+        code: 'workspace-not-found',
+        message: 'the requested workspace is not registered on this Host',
+      }))
+    }
+    if (!this.workspaceAllowed(workspace)) {
+      throw new ReadModelError('forbidden', 'workspace is outside the permitted scope')
+    }
+    return await this.runCommand(
+      requestId,
+      fingerprint,
+      async () => {
+        const controller = this.options.controller
+        if (controller?.create === undefined) {
+          return {
+            requestId,
+            sessionId: candidate,
+            outcome: 'refused' as const,
+            code: 'session-service-unavailable',
+            message: 'the session controller cannot create sessions',
+          }
         }
+        try {
+          const existing = (await controller.list({})).items.some(
+            (item) => item.sessionId === candidate,
+          )
+          if (existing) {
+            const ownsCandidate =
+              workspace.sessionIds?.includes(candidate) === true ||
+              this.workspaceForSession(candidate)?.id === workspaceId ||
+              (!this.unrestricted && (await this.safeSessionAllowed(candidate)))
+            if (!ownsCandidate) {
+              return {
+                requestId,
+                sessionId: candidate,
+                outcome: 'refused' as const,
+                code: 'session-id-conflict',
+                message: 'the candidate session id already belongs to another workspace',
+              }
+            }
+            return {
+              requestId,
+              sessionId: candidate,
+              outcome: 'accepted' as const,
+              result: { sessionId: candidate },
+            }
+          }
+          const created = await controller.create({
+            workspaceId,
+            sessionId: candidate,
+            ...(request.agentPreset === undefined ? {} : { agentPreset: request.agentPreset }),
+          })
+          return {
+            requestId,
+            sessionId: created.sessionId,
+            outcome: 'accepted' as const,
+            result: {
+              sessionId: created.sessionId,
+              ...(created.agentPreset === undefined
+                ? request.agentPreset === undefined
+                  ? {}
+                  : { agentPreset: request.agentPreset }
+                : { agentPreset: created.agentPreset }),
+            },
+          }
+        } catch (error) {
+          if (error instanceof ReadModelError) throw error
+          const uncertain =
+            error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')
+          return {
+            requestId,
+            sessionId: candidate,
+            outcome: uncertain ? ('unknown' as const) : ('refused' as const),
+            code: uncertain ? 'delivery-unknown' : 'create-refused',
+            message: error instanceof Error ? error.message : 'session creation failed',
+          }
+        }
+      },
+      true,
+    )
+  }
+
+  private async safeSessionAllowed(sessionId: string): Promise<boolean> {
+    try {
+      await this.assertSessionAllowed(sessionId)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  private async performAction(request: RemoteSessionActionRequest): Promise<RemoteCommandOutcome> {
+    const action = request.action
+    const requestId = request.requestId
+    const sessionId = request.sessionId ?? ''
+    const refused = (code: string, message: string): RemoteCommandOutcome => ({
+      requestId,
+      sessionId,
+      outcome: 'refused',
+      code,
+      message,
+    })
+    const unknown = (code: string, message: string): RemoteCommandOutcome => ({
+      requestId,
+      sessionId,
+      outcome: 'unknown',
+      code,
+      message,
+    })
+    if (action === 'prompt') {
+      if (request.mode !== undefined && request.mode !== 'queue' && request.mode !== 'steer') {
+        throw new ReadModelError('invalid-request', 'prompt mode must be queue or steer')
+      }
+      let content: readonly AdapterPromptContentPart[]
+      if (request.content !== undefined) {
+        if (!Array.isArray(request.content)) {
+          throw new ReadModelError('invalid-request', 'prompt content must be an array')
+        }
+        content = request.content
+      } else {
+        if (!isNonEmptyString(request.text)) {
+          throw new ReadModelError('invalid-request', 'prompt text is required')
+        }
+        content = [{ type: 'text', text: request.text }]
+      }
+      const controller = this.options.controller
+      if (controller === undefined) {
+        return refused('session-service-unavailable', 'the session controller is not available')
       }
       try {
-        await this.options.controller.prompt(
-          {
-            requestId,
-            sessionId,
-            mode: 'queue',
-            content: [{ type: 'text', text }] as readonly AdapterPromptContentPart[],
-          },
+        await controller.prompt(
+          { requestId, sessionId, mode: request.mode ?? 'queue', content },
           AbortSignal.timeout(170_000),
         )
       } catch (error) {
+        if (error instanceof ReadModelError) throw error
         const uncertain =
           error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')
-        return {
-          requestId,
-          sessionId,
-          outcome: uncertain ? ('unknown' as const) : ('refused' as const),
-          code: uncertain ? 'delivery-unknown' : 'prompt-refused',
-          message: error instanceof Error ? error.message : 'prompt delivery failed',
-        }
+        return uncertain
+          ? unknown('delivery-unknown', error.message)
+          : refused(
+              'prompt-refused',
+              error instanceof Error ? error.message : 'prompt delivery failed',
+            )
       }
       const live = this.options.sessions?.get(sessionId)
       if (live === undefined) {
-        return {
-          requestId,
-          sessionId,
-          outcome: 'unknown' as const,
-          code: 'session-not-live',
-          message: 'the session is not live after prompt admission',
-        }
+        return unknown('session-not-live', 'the session is not live after prompt admission')
       }
       if (this.options.sessions?.flush !== undefined) {
         let flushed = false
@@ -1041,81 +1562,332 @@ export class RemoteSessionReadModel {
         } catch {
           flushed = false
         }
-        if (!flushed) {
-          return {
-            requestId,
-            sessionId,
-            outcome: 'unknown' as const,
-            code: 'flush-unconfirmed',
-            message: 'the session flush did not commit',
-          }
-        }
+        if (!flushed) return unknown('flush-unconfirmed', 'the session flush did not commit')
       }
-      return { requestId, sessionId, outcome: 'accepted' as const }
-    })
-  }
-
-  /** Stop the current run of a real DSH session. */
-  async stop(sessionId: string, requestId: string): Promise<RemoteCommandOutcome> {
-    this.assertSessionId(sessionId)
-    await this.assertSessionAllowed(sessionId)
-    if (!isNonEmptyString(requestId)) {
-      throw new ReadModelError('invalid-request', 'request id is required')
+      return { requestId, sessionId, outcome: 'accepted' }
     }
-    const fingerprint = `stop\u0000${sessionId}\u0000${requestId}`
-    return await this.runCommand(requestId, fingerprint, async () => {
+    if (action === 'stop') {
       const live = this.options.sessions?.get(sessionId)
       const currentTurn = live === undefined ? null : openTurnOf(live.snapshotEvents())
+      const fingerprint = this.fingerprintOf(request)
       const previousStop = this.stopTurns.get(requestId)
       if (
         previousStop !== undefined &&
         previousStop.fingerprint === fingerprint &&
         previousStop.turn !== currentTurn
       ) {
-        return {
-          requestId,
-          sessionId,
-          outcome: 'unknown' as const,
-          code: 'stop-reconciled-unknown',
-          message:
-            'The original turn is no longer current; the later run was not cancelled and the original stop outcome is unconfirmed.',
-        }
+        return unknown(
+          'stop-reconciled-unknown',
+          'The original turn is no longer current; the later run was not cancelled and the original stop outcome is unconfirmed.',
+        )
       }
       if (previousStop === undefined || previousStop.fingerprint !== fingerprint) {
         this.stopTurns.set(requestId, { fingerprint, turn: currentTurn })
       }
-      if (this.options.controller === undefined) {
-        return {
-          requestId,
-          sessionId,
-          outcome: 'refused' as const,
-          code: 'session-service-unavailable',
-          message: 'the session controller is not available',
-        }
+      const controller = this.options.controller
+      if (controller === undefined) {
+        return refused('session-service-unavailable', 'the session controller is not available')
       }
       try {
-        const result = this.options.controller.cancel({ sessionId })
-        if (result.accepted === true) {
-          return { requestId, sessionId, outcome: 'accepted' as const }
-        }
-        return {
-          requestId,
-          sessionId,
-          outcome: 'refused' as const,
-          code: 'stop-refused',
-          message: 'the stop request was not accepted',
-        }
+        const result = controller.cancel({ sessionId })
+        if (result.accepted === true) return { requestId, sessionId, outcome: 'accepted' }
+        return refused('stop-refused', 'the stop request was not accepted')
       } catch (error) {
         const uncertain = error instanceof Error && error.name === 'TimeoutError'
+        return uncertain
+          ? unknown(
+              'delivery-unknown',
+              error instanceof Error ? error.message : 'stop request failed',
+            )
+          : refused('stop-refused', error instanceof Error ? error.message : 'stop request failed')
+      }
+    }
+    const controller = this.options.controller
+    if (action === 'rename') {
+      if (controller?.rename === undefined) {
+        return refused('session-service-unavailable', 'rename is not available')
+      }
+      if (!isNonEmptyString(request.title)) {
+        throw new ReadModelError('invalid-request', 'title is required')
+      }
+      try {
+        const result = await controller.rename({ sessionId, title: request.title })
+        return { requestId, sessionId, outcome: 'accepted', result }
+      } catch (error) {
+        return this.actionFailure(error, requestId, sessionId, 'rename-refused')
+      }
+    }
+    if (action === 'fork') {
+      if (controller?.fork === undefined) {
+        return refused('session-service-unavailable', 'fork is not available')
+      }
+      if (
+        request.atSeq !== undefined &&
+        (!Number.isSafeInteger(request.atSeq) || request.atSeq < 0)
+      ) {
+        throw new ReadModelError('invalid-request', 'fork sequence is invalid')
+      }
+      try {
+        const result = await controller.fork({
+          sessionId,
+          ...(request.atSeq === undefined ? {} : { atSeq: request.atSeq }),
+          ...(request.allowMigration === undefined
+            ? {}
+            : { allowMigration: request.allowMigration }),
+        })
+        return { requestId, sessionId, outcome: 'accepted', result }
+      } catch (error) {
+        return this.actionFailure(error, requestId, sessionId, 'fork-refused')
+      }
+    }
+    if (action === 'selectModel') {
+      if (controller?.selectModel === undefined || this.options.llm === undefined) {
+        return refused('session-service-unavailable', 'model selection is not available')
+      }
+      if (!isNonEmptyString(request.provider) || !isNonEmptyString(request.model)) {
+        throw new ReadModelError('invalid-request', 'provider and model are required')
+      }
+      try {
+        const result = await controller.selectModel({
+          sessionId,
+          provider: request.provider,
+          model: request.model,
+          ...(request.reasoningEffort === undefined
+            ? {}
+            : { reasoningEffort: request.reasoningEffort }),
+        })
+        return { requestId, sessionId, outcome: 'accepted', result }
+      } catch (error) {
+        return this.actionFailure(error, requestId, sessionId, 'model-refused')
+      }
+    }
+    if (action === 'selectPreset' || action === 'presetComposed' || action === 'presetLabel') {
+      if (
+        action === 'selectPreset' &&
+        (this.options.agentPresets?.select === undefined || controller?.resolveAgent === undefined)
+      ) {
+        return refused('session-service-unavailable', 'agent preset selection is not available')
+      }
+      if (!isNonEmptyString(request.agentPreset) && action === 'selectPreset') {
+        throw new ReadModelError('invalid-request', 'agent preset id is required')
+      }
+      try {
+        const resolved = await controller?.resolveAgent?.(sessionId)
+        const agent = resolved?.agent
+        if (resolved === undefined || agent === undefined) {
+          return refused('session-not-found', 'the session agent is not available')
+        }
+        if (action === 'selectPreset') {
+          const result = await this.options.agentPresets?.select?.(agent, request.agentPreset ?? '')
+          return { requestId, sessionId, outcome: 'accepted', result }
+        }
+        if (action === 'presetComposed') {
+          const result = await this.options.agentPresets?.composed?.(agent)
+          return { requestId, sessionId, outcome: 'accepted', result: result ?? null }
+        }
+        const result = await this.options.agentPresets?.label?.(agent)
+        return { requestId, sessionId, outcome: 'accepted', result: result ?? null }
+      } catch (error) {
+        return this.actionFailure(error, requestId, sessionId, 'preset-refused')
+      }
+    }
+    if (action === 'updateQueue') {
+      if (controller?.updateQueue === undefined) {
+        return refused('session-service-unavailable', 'queue updates are not available')
+      }
+      if (!isNonEmptyString(request.itemId) || request.queueAction === undefined) {
+        throw new ReadModelError('invalid-request', 'itemId and queue action are required')
+      }
+      try {
+        const result = await controller.updateQueue({
+          sessionId,
+          itemId: request.itemId,
+          action: request.queueAction,
+        })
+        return { requestId, sessionId, outcome: 'accepted', result }
+      } catch (error) {
+        return this.actionFailure(error, requestId, sessionId, 'queue-refused')
+      }
+    }
+    if (action === 'resumeQueue') {
+      if (controller?.resumeQueue === undefined) {
+        return refused('session-service-unavailable', 'queue resume is not available')
+      }
+      try {
+        const result = await controller.resumeQueue({ sessionId })
+        return { requestId, sessionId, outcome: 'accepted', result }
+      } catch (error) {
+        return this.actionFailure(error, requestId, sessionId, 'queue-refused')
+      }
+    }
+    if (action === 'command') {
+      if (this.options.sessionCommands === undefined) {
+        return refused('session-service-unavailable', 'slash commands are not available')
+      }
+      if (!isNonEmptyString(request.line)) {
+        throw new ReadModelError('invalid-request', 'command line is required')
+      }
+      try {
+        const result = await this.options.sessionCommands.execute(
+          sessionId,
+          request.line,
+          request.args ?? [],
+        )
+        return { requestId, sessionId, outcome: 'accepted', result }
+      } catch (error) {
+        return this.actionFailure(error, requestId, sessionId, 'command-refused')
+      }
+    }
+    if (action === 'attachment') {
+      if (controller?.attachment === undefined) {
+        return refused('session-service-unavailable', 'attachments are not available')
+      }
+      if (typeof request.attachment !== 'object' || request.attachment === null) {
+        throw new ReadModelError('invalid-request', 'attachment reference is required')
+      }
+      try {
+        const result = await controller.attachment({
+          sessionId,
+          attachment: request.attachment,
+        })
+        return { requestId, sessionId, outcome: 'accepted', result }
+      } catch (error) {
+        return this.actionFailure(error, requestId, sessionId, 'attachment-refused')
+      }
+    }
+    if (action === 'search') {
+      if (controller?.searchStream === undefined) {
+        return refused('session-service-unavailable', 'session search is not available')
+      }
+      if (!isNonEmptyString(request.query)) {
+        throw new ReadModelError('invalid-request', 'search query is required')
+      }
+      const items: unknown[] = []
+      let done: unknown
+      try {
+        const stream = controller.searchStream(
+          {
+            query: request.query,
+            ...(request.archived === undefined ? {} : { archived: request.archived }),
+            ...(request.expanded === undefined ? {} : { expanded: request.expanded }),
+            ...(request.seen === undefined ? {} : { seen: request.seen }),
+            ...(request.continuation === undefined ? {} : { continuation: request.continuation }),
+          },
+          AbortSignal.timeout(30_000),
+        )
+        for await (const frame of stream) {
+          if (
+            typeof frame === 'object' &&
+            frame !== null &&
+            (frame as { type?: unknown }).type === 'matches'
+          ) {
+            const matches = (frame as { items?: unknown }).items
+            if (Array.isArray(matches)) {
+              for (const item of matches) {
+                if (items.length >= MAX_SEARCH_ITEMS) break
+                const itemSessionId =
+                  typeof item === 'object' && item !== null
+                    ? (item as { sessionId?: unknown }).sessionId
+                    : undefined
+                if (typeof itemSessionId !== 'string') continue
+                if (!(await this.safeSessionAllowed(itemSessionId))) continue
+                items.push(item)
+              }
+            }
+          } else {
+            done = frame
+          }
+        }
         return {
           requestId,
           sessionId,
-          outcome: uncertain ? ('unknown' as const) : ('refused' as const),
-          code: uncertain ? 'delivery-unknown' : 'stop-refused',
-          message: error instanceof Error ? error.message : 'stop request failed',
+          outcome: 'accepted',
+          result: { items, ...(done === undefined ? {} : { done }) },
         }
+      } catch (error) {
+        return this.actionFailure(error, requestId, sessionId, 'search-refused')
       }
-    })
+    }
+    if (action === 'archive' || action === 'unarchive' || action === 'pin' || action === 'unpin') {
+      const registry = this.options.workspaceRegistry
+      const method =
+        action === 'archive'
+          ? registry?.archiveSession
+          : action === 'unarchive'
+            ? registry?.unarchiveSession
+            : action === 'pin'
+              ? registry?.pinSession
+              : registry?.unpinSession
+      if (method === undefined) {
+        return refused('session-service-unavailable', `${action} is not available`)
+      }
+      try {
+        if (action === 'archive') {
+          await method.call(registry, sessionId, {
+            ...(request.stopActivity === undefined ? {} : { stopActivity: request.stopActivity }),
+          })
+        } else {
+          await method.call(registry, sessionId)
+        }
+        return { requestId, sessionId, outcome: 'accepted', result: { ok: true } }
+      } catch (error) {
+        return this.actionFailure(error, requestId, sessionId, `${action}-refused`)
+      }
+    }
+    if (action === 'reorder') {
+      const registry = this.options.workspaceRegistry
+      if (registry?.insertSessionBefore === undefined) {
+        return refused('session-service-unavailable', 'reorder is not available')
+      }
+      const workspaceId = request.workspaceId
+      if (!isNonEmptyString(workspaceId)) {
+        throw new ReadModelError('invalid-request', 'workspace id is required for reorder')
+      }
+      const listed = this.registryWorkspaces()
+      const workspace = listed.find((item) => item.id === workspaceId)
+      if (workspace === undefined) {
+        return refused('workspace-not-found', 'the requested workspace is not registered')
+      }
+      if (!this.workspaceAllowed(workspace)) {
+        throw new ReadModelError('forbidden', 'workspace is outside the permitted scope')
+      }
+      if (
+        workspace.sessionIds !== undefined &&
+        !workspace.sessionIds.includes(sessionId) &&
+        !this.unrestricted
+      ) {
+        return refused('session-not-in-workspace', 'session does not belong to this workspace')
+      }
+      try {
+        const result = await registry.insertSessionBefore.call(
+          registry,
+          workspaceId,
+          sessionId,
+          request.beforeSessionId,
+        )
+        return { requestId, sessionId, outcome: 'accepted', result }
+      } catch (error) {
+        return this.actionFailure(error, requestId, sessionId, 'reorder-refused')
+      }
+    }
+    return refused('invalid-request', 'unsupported session action')
+  }
+
+  private actionFailure(
+    error: unknown,
+    requestId: string,
+    sessionId: string,
+    fallbackCode: string,
+  ): RemoteCommandOutcome {
+    const uncertain =
+      error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')
+    return {
+      requestId,
+      sessionId,
+      outcome: uncertain ? 'unknown' : 'refused',
+      code: uncertain ? 'delivery-unknown' : errorCode(error, fallbackCode),
+      message: error instanceof Error ? error.message : `${fallbackCode}`,
+    }
   }
 
   /** Answer a bridged interaction once; later answers are refused by the bridge. */
@@ -1148,6 +1920,7 @@ export class RemoteSessionReadModel {
     requestId: string,
     fingerprint: string,
     run: () => Promise<RemoteCommandOutcome>,
+    retryLoadedUnknown = false,
   ): Promise<RemoteCommandOutcome> {
     const existing = this.commandResults.get(requestId)
     if (existing !== undefined) {
@@ -1161,6 +1934,36 @@ export class RemoteSessionReadModel {
       }
       if (existing.result !== undefined) return Promise.resolve(existing.result)
       if (existing.promise !== undefined) return existing.promise
+      const stored = this.storedCommands.get(requestId)
+      if (stored !== undefined && stored.status === 'unknown' && stored.result !== undefined) {
+        if (this.loadedUnknown.has(requestId) && !retryLoadedUnknown) {
+          return Promise.resolve(stored.result)
+        }
+        this.loadedUnknown.delete(requestId)
+      }
+    } else {
+      const stored = this.storedCommands.get(requestId)
+      if (stored !== undefined) {
+        if (stored.fingerprint !== fingerprint) {
+          return Promise.reject(
+            new ReadModelError(
+              'request-id-conflict',
+              'request id was already used for another command',
+            ),
+          )
+        }
+        if (stored.status === 'done' && stored.result !== undefined) {
+          this.commandResults.set(requestId, {
+            fingerprint,
+            result: stored.result,
+          })
+          return Promise.resolve(stored.result)
+        }
+        if (stored.status === 'unknown' && stored.result !== undefined && !retryLoadedUnknown) {
+          this.commandResults.set(requestId, { fingerprint })
+          return Promise.resolve(stored.result)
+        }
+      }
     }
     const entry =
       existing ??
@@ -1173,27 +1976,43 @@ export class RemoteSessionReadModel {
         this.commandResults.set(requestId, created)
         return created
       })()
+    if (!this.storedCommands.has(requestId)) {
+      this.storedCommands.set(requestId, { fingerprint, status: 'attempted' })
+      this.persistState()
+    }
     const promise = run().then(
       (result) => {
         if (entry.promise === promise) entry.promise = undefined
-        if (result.outcome !== 'unknown') entry.result = result
+        if (result.outcome === 'unknown') {
+          this.storedCommands.set(requestId, { fingerprint, status: 'unknown', result })
+        } else {
+          entry.result = result
+          this.storedCommands.set(requestId, { fingerprint, status: 'done', result })
+        }
+        this.loadedUnknown.delete(requestId)
+        this.persistState()
+        this.trimStoredCommands()
         return result
       },
       (error: unknown) => {
         if (entry.promise === promise) entry.promise = undefined
+        this.loadedUnknown.delete(requestId)
         throw error
       },
     )
     entry.promise = promise
-    if (this.commandResults.size > 512) {
-      for (const [key, item] of this.commandResults) {
-        if (item.promise === undefined && item.result !== undefined) {
-          this.commandResults.delete(key)
-          break
-        }
+    this.trimCommandResults()
+    return promise
+  }
+
+  private trimCommandResults(): void {
+    if (this.commandResults.size <= 512) return
+    for (const [key, item] of this.commandResults) {
+      if (item.promise === undefined && item.result !== undefined) {
+        this.commandResults.delete(key)
+        if (this.commandResults.size <= 512) break
       }
     }
-    return promise
   }
 
   private async readEvents(sessionId: string): Promise<{
