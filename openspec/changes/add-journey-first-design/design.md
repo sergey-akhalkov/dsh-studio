@@ -10,7 +10,8 @@ See [proposal.md](proposal.md) for motivation. Current guidance is split across 
 - The OpenSpec delivery guidance (same package) already has a first-use check, approved-prototype
   reference and integration comparison. It has no journey contract, no explicit three-variant gate
   and no GIF-stage quality loop. It is 10,225 UTF-8 bytes against a 10,240-byte limit enforced by
-  `packages/plugin-openspec/test/skill-provider.test.ts`.
+  `packages/plugin-openspec/test/skill-provider.test.ts`; this change raises that ceiling to
+  11,264 bytes because required existing policy cannot be dropped to make room for the new rules.
 - The pinned third-party `huashu-design` body is installed outside this repository. The
   `plugin-huashu-design` wrapper only replaces its catalog description and language directive;
   upstream three-direction behavior is not a general rule for non-design work. A local skill with
@@ -173,10 +174,11 @@ the GIF task leaves integration review checking conformance but not product usab
 `session-guidance` documents the 800-byte/200-token budget for the always-on interface rule and
 applies its existing opt-out and suspension requirements to it. The plugin test renders the
 section and fails above the documented budget with the owner and measured size. The delivery
-guidance must remain at or below 10,240 UTF-8 bytes by replacing and compressing existing text,
-preserving all currently asserted policy clauses plus the new journey, DMMT, variant and final
-audit rules. Explore guidance has no hard byte test but stays concise and keeps its existing
-feasibility, reporting, confinement and scratch rules.
+guidance ceiling rises from 10,240 to 11,264 UTF-8 bytes in `openspec-skills` and its enforcing
+test. The complete existing policy plus the new journey, DMMT, variant and final audit rules must
+fit that ceiling; no existing clause is dropped for space, and tests reject a larger asset.
+Explore guidance has no hard byte test but stays concise and keeps its existing feasibility,
+reporting, confinement and scratch rules.
 
 The huashu package needs the already-available `@deepseek-ai/dsh-system-prompt` type package as a
 dev dependency, matching `plugin-answer-page`; no new runtime dependency or external service is
@@ -205,8 +207,9 @@ happen once in the serial tail.
   metadata, the top-level README plugin row and generated copies. The only added declaration is a
   dev-only dependency on an already installed DSH package. Upstream `huashu-design`, the
   Remote agents package/change/demos and the project-level OpenSpec config are untouched.
-- **Unresolved prerequisites:** none critical. The exact final wording must fit both documented
-  byte budgets; implementation verifies this with tests, and no unverified mechanism is promised.
+- **Unresolved prerequisites:** none critical. The final wording must fit the 800-byte always-on
+  rule and the raised 11,264-byte delivery guidance ceiling; implementation verifies both with
+  tests, and no unverified mechanism is promised.
   The two active design changes already present on the branch must be preserved; if either is
   archived first, the apply branch is refreshed and the delta requirements are reconciled.
 
@@ -221,8 +224,9 @@ happen once in the serial tail.
 - **Mandatory three variants can become ceremonial or expensive** → one shared journey, scope
   variants to the affected fragment, require structural difference, and do not demand new variants
   for polish inside the chosen variant.
-- **The delivery guidance is close to its byte ceiling** → replace/compress existing prose while
-  preserving its asserted clauses; fail a test rather than silently exceeding 10,240 bytes.
+- **Delivery guidance already used 10,225 of 10,240 bytes** → raise its documented ceiling to
+  11,264 bytes, restore the complete existing policy and new rules, and fail a test above the new
+  ceiling; the asset loads only with the three task skills.
 - **A defect found during GIF recording invalidates an earlier PASS** → treat that as the intended
   loop: repair, rerun checks, obtain a fresh integration PASS and re-record the final GIF before
   PR; never publish a known defect or stale recording.

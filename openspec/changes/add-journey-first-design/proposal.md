@@ -28,8 +28,9 @@ recording before PR publication.
   the final UI and whole journey at integration review and during GIF recording, and to fix
   concrete UI defects and justified simplifications before the final GIF and PR. Fixes rerun
   affected checks and review; material changes to approved UX still need renewed user
-  approval and spec review. Keep the delivery guidance within its existing 10,240-byte
-  budget.
+  approval and spec review. Raise the delivery guidance ceiling from 10,240 to 11,264
+  UTF-8 bytes so the complete existing policy and new journey/UI rules fit without
+  losing required clauses to compression.
 - Update the rulebook descriptions, generated outputs, tests, package metadata and docs so
   the new rules are delivered and discoverable without adding a new plugin, skill, row or
   manual artifact.
@@ -52,6 +53,8 @@ None.
 - `openspec-delivery-flow`: delivery requirements cover the approved journey and variant,
   Don't Make Me Think and product-consistent visual quality, final integration-review and
   GIF-stage UI/user-journey audits, and the repair/re-review/re-record loop before PR.
+- `openspec-skills`: the delivery guidance asset ceiling rises from 10,240 to 11,264 UTF-8
+  bytes while its loading, separation and manifest rules stay unchanged.
 
 ## Impact
 
