@@ -9,13 +9,16 @@
 `packages/plugin-openspec/src/host/skills.ts`, `packages/plugin-openspec/package.json`,
 `packages/plugin-openspec/test/skill-provider.test.ts`
 
-- [x] 1.1 Test first, then implement and simplify: add failing assertions in
+- [ ] 1.1 Test first, then implement and simplify: add failing assertions in
   `packages/plugin-openspec/test/skill-provider.test.ts` for update-change loading the polish asset
   after delivery guidance and reviewer routing and before the adapter note; only update-change
-  loading it; the asset being LF-only and at most 4,096 UTF-8 bytes; the manifest listing it; and
-  the delivered text requiring a delivery-policy audit, gap matrix, accepted-spec-to-change
-  resolution, plan-only boundaries, missing plan-artifact permission, truthful implementation
-  history and fresh spec review after material edits. Run
+  loading it; the asset being LF-only and at most 4,096 UTF-8 bytes; the manifest listing it; the
+  delivered procedure covering the default `/openspec-update-change <name>` audit, accepted-spec
+  mapping without editing accepted specs, deriving the checklist from the currently loaded
+  customization guidance, explicit non-duplication of policy, gap statuses, plan-only repair and
+  missing plan-artifact permission, truthful implementation history, no fabricated verdicts or
+  evidence, and fresh spec review after material edits. Assert the asset does not copy concrete
+  current policy requirements such as lane tasks, the final serial group or GIF evidence. Run
   `pnpm exec vitest run packages/plugin-openspec/test/skill-provider.test.ts` and expect RED. Then
   add `assets/guidance/update-polish.md`, wire it in `src/host/skills.ts` and add it to the
   `package.json` `files` list without changing `delivery-guidance.md`; rerun the suite until PASS.
@@ -23,8 +26,8 @@
   paths, state, duplication or unnecessary adapters, keep behavior, contracts and tests, record
   `no safe simplification` if none exists, and rerun the suite after any simplification.
 - [ ] 1.2 Lane review — a fresh read-only reviewer checks task 1.1 against the delta spec and
-  design, confirms load order, exclusions, budget, manifest and test coverage, and records PASS or
-  blockers in `openspec/changes/add-openspec-update-polish/reviews/lane-1.md`.
+  design, confirms load order, exclusions, budget, manifest, non-duplication and test coverage, and
+  records PASS or blockers in `openspec/changes/add-openspec-update-polish/reviews/lane-1.md`.
 
 ## 2. Generated output, verification and release
 
