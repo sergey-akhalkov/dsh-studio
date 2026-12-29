@@ -1,0 +1,58 @@
+/* PC group header uses stock row height/indent tokens; colors only from house palette variables. */
+.pcRow {
+  user-select: none;
+  color: var(--dsw-alias-label-primary);
+}
+
+.pcRow:focus-visible {
+  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -2px;
+}
+
+.pcIcon {
+  color: var(--dsw-alias-label-secondary);
+}
+
+.pcChevron {
+  color: var(--dsw-alias-label-caption);
+}
+
+.status {
+  margin-left: auto;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-inline-end: 2px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 10px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--dsw-alias-state-business-primary);
+  flex: none;
+}
+
+.dotOffline {
+  background: var(--dsw-alias-label-caption);
+}
+
+.role {
+  flex: none;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 10px;
+  line-height: 16px;
+  padding-inline-start: 4px;
+}
+
+.empty {
+  color: var(--dsw-alias-label-tertiary);
+  padding: 4px 8px 4px calc(var(--dsh-sidebar-row-padding) - var(--dsh-sidebar-paint-inset) + 16px + var(--dsh-sidebar-label-gap));
+  font-size: 12px;
+  line-height: 18px;
+}

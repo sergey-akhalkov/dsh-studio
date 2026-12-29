@@ -499,9 +499,14 @@ class RemoteSession {
     const initialProjections = this.bridge.catalogProjections(target)
     if (initialProjections !== undefined) {
       if (initialProjections.kind === 'cached') {
-        this.projections.applyCached(initialProjections.values)
+        this.projections.applyCached(
+          encodeProjectionValues(target.nodeId, initialProjections.values),
+        )
       } else {
-        this.projections.seed(initialProjections)
+        this.projections.seed({
+          ...initialProjections,
+          values: encodeProjectionValues(target.nodeId, initialProjections.values),
+        })
       }
     }
     this.snapshot = {
@@ -546,8 +551,9 @@ class RemoteSession {
   applyHostProjections(
     baseline: ProjectionBaseline & { readonly kind?: 'cached' | 'sequenced' },
   ): void {
-    if (baseline.kind === 'cached') this.projections.applyCached(baseline.values)
-    else this.projections.seed(baseline)
+    const values = encodeProjectionValues(this.target.nodeId, baseline.values)
+    if (baseline.kind === 'cached') this.projections.applyCached(values)
+    else this.projections.seed({ ...baseline, values })
     const projectedTitle = this.projections.get('title')
     if (typeof projectedTitle === 'string' && projectedTitle.trim() !== '') {
       this.title = projectedTitle
@@ -647,7 +653,10 @@ class RemoteSession {
       this.cursor = incoming.at(-1)?.seq ?? result.cursor ?? 0
     }
     if (result.projections !== undefined) {
-      this.projections.seed(result.projections)
+      this.projections.seed({
+        ...result.projections,
+        values: encodeProjectionValues(this.target.nodeId, result.projections.values),
+      })
     }
     const projectedTitle = this.projections.get('title')
     const title =
@@ -1383,6 +1392,7 @@ export class RemoteSessionBridge {
   private readonly workspaceListeners = new Set<() => void>()
   private readonly blockedOffline = new Set<string>()
   private fileUploadWrapped = false
+  private remoteAccessWrapped = false
   private composerBlocks:
     | { set(sessionId: string, block: { readonly reason: string } | undefined): void }
     | undefined
@@ -1599,7 +1609,7 @@ export class RemoteSessionBridge {
     return {
       kind: hints.kind,
       asOfSeq: hints.asOfSeq,
-      values: hints.values,
+      values: encodeProjectionValues(target.nodeId, hints.values),
     }
   }
 
@@ -1690,10 +1700,15 @@ export class RemoteSessionBridge {
       ...((catalogSession?.role ?? existing?.role) === undefined
         ? {}
         : { role: catalogSession?.role ?? existing?.role }),
-      ...((catalogSession?.projections?.values ?? existing?.projectionValues) === undefined
+      ...((catalogSession?.projections === undefined
+        ? existing?.projectionValues
+        : encodeProjectionValues(target.nodeId, catalogSession.projections.values)) === undefined
         ? {}
         : {
-            projectionValues: catalogSession?.projections?.values ?? existing?.projectionValues,
+            projectionValues:
+              catalogSession?.projections === undefined
+                ? existing?.projectionValues
+                : encodeProjectionValues(target.nodeId, catalogSession.projections.values),
           }),
       ...(typeof catalogSession?.projections?.values.sessionListMetadata === 'object' &&
       catalogSession.projections.values.sessionListMetadata !== null &&
@@ -1731,7 +1746,10 @@ export class RemoteSessionBridge {
         const existing = this.rows.get(id)
         if (existing === undefined) changed = true
         this.targets.set(id, target)
-        const projectionValues = row.projections?.values ?? existing?.projectionValues
+        const projectionValues =
+          row.projections === undefined
+            ? existing?.projectionValues
+            : encodeProjectionValues(catalog.nodeId, row.projections.values)
         const metadata = projectionValues?.sessionListMetadata as
           | { readonly blank?: unknown }
           | undefined
@@ -1780,7 +1798,10 @@ export class RemoteSessionBridge {
       const nextRunning = catalogSession.running
       const nextCwd = catalogSession.cwd ?? row.cwd
       const nextUpdated = catalogSession.updatedAt ?? row.updatedAt
-      const catalogProjectionValues = catalogSession.projections?.values
+      const catalogProjectionValues =
+        catalogSession.projections === undefined
+          ? undefined
+          : encodeProjectionValues(target.nodeId, catalogSession.projections.values)
       const nextProjectionValues = catalogProjectionValues ?? row.projectionValues
       const metadata = catalogProjectionValues?.sessionListMetadata as
         | { readonly blank?: unknown }
@@ -2069,6 +2090,11 @@ export class RemoteSessionBridge {
       }
     } catch {
       // Without the conversation service offline sessions stay runnable with an explicit error.
+    }
+    try {
+      this.wrapRemoteAccessService(scope.get('remoteAccess'))
+    } catch {
+      // A composition without remote access keeps the native answers.
     }
     try {
       if (!this.fileUploadWrapped) {
@@ -2651,6 +2677,41 @@ export class RemoteSessionBridge {
       ...(catalog?.profileId === undefined ? {} : { profileId: catalog.profileId }),
       ...(catalog?.instanceId === undefined ? {} : { instanceId: catalog.instanceId }),
     }
+  }
+
+  private wrapRemoteAccessService(service: unknown): void {
+    if (this.remoteAccessWrapped) return
+    if (typeof service !== 'object' || service === null) return
+    const record = service as Record<string, unknown>
+    if (typeof record.source !== 'function') return
+    this.remoteAccessWrapped = true
+    const original = (record.source as (...args: unknown[]) => unknown).bind(service)
+    const wrapped = (...args: unknown[]): unknown => {
+      const [kind, id, action] = args
+      if (kind === 'workspace' && typeof id === 'string') {
+        const decoded = decodeWorkspace(id)
+        if (decoded !== null) {
+          return this.remoteWorkspaceAccess(decoded.nodeId, decoded.workspaceId, String(action))
+        }
+      }
+      return original(...args)
+    }
+    this.replaceNamespaceMethod(record, 'source', wrapped)
+  }
+
+  private remoteWorkspaceAccess(
+    nodeId: string,
+    workspaceId: string,
+    action: string,
+  ): { getSnapshot(): boolean; subscribe(listener: () => void): () => void } {
+    const read = (): boolean => {
+      const peer = this.host.catalog.getSnapshot().peers.find((item) => item.nodeId === nodeId)
+      if (peer === undefined || peer.reachable !== true || peer.catalog === undefined) return false
+      if (!peer.catalog.workspaces.some((workspace) => workspace.id === workspaceId)) return false
+      if (action === 'session/create') return peer.catalog.capabilities?.create !== false
+      return false
+    }
+    return { getSnapshot: read, subscribe: (listener) => this.host.catalog.subscribe(listener) }
   }
 
   capabilityRefusal(
@@ -3438,7 +3499,7 @@ export class RemoteSessionBridge {
         value: {
           kind: 'sequenced',
           asOfSeq: row.projections.asOfSeq,
-          values: row.projections.values,
+          values: encodeProjectionValues(nodeId, row.projections.values),
         },
       }
     }
@@ -3846,6 +3907,29 @@ export class RemoteSessionBridge {
     this.rows.clear()
     this.active.set(null)
   }
+}
+
+function encodeProjectionValues(
+  nodeId: string,
+  values: Readonly<Record<string, unknown>>,
+): Readonly<Record<string, unknown>> {
+  const catalog = values.subagentCatalog
+  if (!Array.isArray(catalog)) return values
+  let changed = false
+  const entries = catalog.map((entry) => {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return entry
+    const record = entry as Record<string, unknown>
+    if (
+      record.mode === 'external' ||
+      typeof record.id !== 'string' ||
+      record.id.startsWith(REMOTE_ID_PREFIX)
+    ) {
+      return entry
+    }
+    changed = true
+    return { ...record, id: encodeTarget({ nodeId, sessionId: record.id }) }
+  })
+  return changed ? { ...values, subagentCatalog: entries } : values
 }
 
 /** Install the bridge when the native sessions service becomes reachable. */

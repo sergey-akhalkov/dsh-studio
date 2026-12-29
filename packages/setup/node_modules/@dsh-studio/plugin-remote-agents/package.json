@@ -51,7 +51,8 @@
       "immediately": true,
       "inject": [],
       "external": [
-        "@deepseek-ai/dsh-client-ui-primitives/client"
+        "@deepseek-ai/dsh-client-ui-primitives/client",
+        "@deepseek-ai/dsh-client-store"
       ]
     }
   }

@@ -12,6 +12,8 @@
       "!packages/*/assets",
       "!packages/*/ponytail.lock.json",
       "!packages/*/openspec.lock.json",
+      "!packages/plugin-remote-agents/src/client/native-workspaces/stock",
+      "!packages/plugin-remote-agents/src/client/native-workspaces/adapted",
       "!market",
       "!openspec",
       "!.tmp",

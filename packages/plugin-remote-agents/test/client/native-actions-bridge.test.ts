@@ -464,6 +464,12 @@ function makeHarness(options: { readonly accessors?: boolean } = {}) {
       value: { receiptId: 'local', image: {} },
     })),
   }
+  const remoteAccess = {
+    source: vi.fn((_kind: string, _id: string, _action: string) => ({
+      getSnapshot: () => true,
+      subscribe: () => () => undefined,
+    })),
+  }
   const scope = {
     get: (name: string) =>
       name.startsWith('remote:')
@@ -472,16 +478,18 @@ function makeHarness(options: { readonly accessors?: boolean } = {}) {
           ? { blocks: conversationBlocks }
           : name === 'fileUpload'
             ? fileUpload
-            : name === 'workspaces'
-              ? {
-                  list: workspaces.list,
-                  environments: workspaces.environments,
-                  checkResources: workspaces.checkResources,
-                }
-              : {
-                  sessions: native,
-                  remote,
-                }[name as 'sessions' | 'remote'],
+            : name === 'remoteAccess'
+              ? remoteAccess
+              : name === 'workspaces'
+                ? {
+                    list: workspaces.list,
+                    environments: workspaces.environments,
+                    checkResources: workspaces.checkResources,
+                  }
+                : {
+                    sessions: native,
+                    remote,
+                  }[name as 'sessions' | 'remote'],
     effect: () => () => undefined,
   }
   const spies = {
@@ -505,6 +513,7 @@ function makeHarness(options: { readonly accessors?: boolean } = {}) {
     manager,
     conversationBlocks,
     fileUpload,
+    remoteAccess,
     workspaces,
     remote,
     calls,
@@ -1280,6 +1289,35 @@ describe('native remote actions and workspaces bridge', () => {
       ).resolves.toMatchObject({ ok: true })
       expect(h.calls).toHaveLength(1)
       expect(h.calls[0]).toMatchObject({ action: 'rename', sessionId: 's-1' })
+    } finally {
+      h.bridge.dispose()
+    }
+  })
+
+  it('answers remote workspace access from the owning PC catalog and keeps local answers', () => {
+    const h = makeHarness()
+    try {
+      const remoteCreate = h.remoteAccess.source(
+        'workspace',
+        encodedWorkspace,
+        'session/create',
+      ) as {
+        getSnapshot(): boolean
+      }
+      expect(remoteCreate.getSnapshot()).toBe(true)
+      h.setPeerReachable(false)
+      expect(remoteCreate.getSnapshot()).toBe(false)
+      const local = h.remoteAccess.source('workspace', 'local-ws', 'session/create') as {
+        getSnapshot(): boolean
+      }
+      expect(local.getSnapshot()).toBe(true)
+      expect(
+        (
+          h.remoteAccess.source('workspace', encodedWorkspace, 'workspace/delete') as {
+            getSnapshot(): boolean
+          }
+        ).getSnapshot(),
+      ).toBe(false)
     } finally {
       h.bridge.dispose()
     }

@@ -1,5 +1,6 @@
 /** Remote-agents Client: Workspaces-first remote PCs, remote session view and settings. */
 import { type LocaleFace, registerLocale } from './locale.js'
+import { installNativeWorkspacesAdapter } from './native-workspaces/register.js'
 import { RemoteSessionPanel } from './session.js'
 import { RemoteSettings } from './settings.js'
 import { createHostRuntime } from './state.js'
@@ -39,4 +40,12 @@ export function apply(ctx: ClientContext): void {
     remotePanel: (services) => <RemoteSessionPanel host={host} services={services} t={t} />,
     settings: () => <RemoteSettings host={host} t={t} />,
   })
+  // Version-pinned native Workspaces adapter: shadows the stock occupant only
+  // while configured and compatible, and releases it on disable/unload/mismatch.
+  ctx.inject(
+    ['slots', 'uiWorkspace', 'workspaces', 'sessions', 'shortcuts', 'contextMenus', 'remote'],
+    (scope) => {
+      installNativeWorkspacesAdapter({ ctx, scope, host, t })
+    },
+  )
 }

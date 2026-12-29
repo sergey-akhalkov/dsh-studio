@@ -9,6 +9,7 @@ import {
 import { openOwnerPage } from './browser.js'
 import { captureFocusRestorer } from './focus.js'
 import type { Translate } from './locale.js'
+import { nativeWorkspacesStatus } from './native-workspaces/controller.js'
 import {
   joinPresentation,
   joinProgressVisible,
@@ -37,6 +38,10 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
   const t = props.t
   const state = useSyncExternalStore(props.host.state.subscribe, props.host.state.getSnapshot)
   const flag = useSyncExternalStore(workspacesFlag.subscribe, workspacesFlag.getSnapshot)
+  const nativeAdapter = useSyncExternalStore(
+    nativeWorkspacesStatus.subscribe,
+    nativeWorkspacesStatus.getSnapshot,
+  )
   const preferred = useSyncExternalStore(
     preferredOwnerCredential.subscribe,
     preferredOwnerCredential.getSnapshot,
@@ -619,6 +624,21 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
         />
         <span>{t('Enable Workspaces integration (experimental)')}</span>
       </label>
+      {state.configured && nativeAdapter.state === 'incompatible' ? (
+        <div className="ra-settings-notice" role="status">
+          {t(
+            'Native Workspaces adapter is incompatible with this DSH version; local Workspaces remain available.',
+          )}
+          {nativeAdapter.reasons.length > 0 ? (
+            <span className="ra-muted"> ({nativeAdapter.reasons.join(', ')})</span>
+          ) : null}
+        </div>
+      ) : null}
+      {state.configured && nativeAdapter.state === 'error' ? (
+        <div className="ra-settings-notice" role="status">
+          {t('Native Workspaces adapter failed to register; local Workspaces remain available.')}
+        </div>
+      ) : null}
 
       <h3>{t('Owner devices')}</h3>
       <p>

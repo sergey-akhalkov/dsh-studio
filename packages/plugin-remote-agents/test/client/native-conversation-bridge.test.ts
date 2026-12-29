@@ -365,7 +365,21 @@ describe('native Conversation bridge contract (DSH 0.4.0-rc.1)', () => {
 
     await session.pollNow(true)
     expect(session.projections.faceOf('title').getSnapshot()).toBe('Renamed remotely')
-    expect(session.projections.faceOf('subagentCatalog').getSnapshot()).toHaveLength(1)
+    const catalog = session.projections.faceOf('subagentCatalog').getSnapshot() as {
+      readonly id: string
+    }[]
+    expect(catalog).toHaveLength(1)
+    const childId = catalog[0]?.id
+    expect(childId).toBeTypeOf('string')
+    if (childId === undefined) throw new Error('missing remote child id')
+    expect(childId).not.toBe('child-1')
+    expect(bridge.isRemoteSessionId(childId)).toBe(true)
+    expect(bridge.targetOf(childId)).toMatchObject({ nodeId: 'pc-b', sessionId: 'child-1' })
+    expect(() => fake.manager.get('child-1')).toThrowError('not materialized')
+    expect(fake.manager.get(childId)).toBeDefined()
+    expect(
+      (fake.getList() as typeof list).projectionsBySession[encoded]?.values.subagentCatalog,
+    ).toMatchObject([{ id: childId }])
     expect((fake.getList() as typeof list).byId[encoded]?.projectionValues).toMatchObject({
       title: 'Renamed remotely',
     })

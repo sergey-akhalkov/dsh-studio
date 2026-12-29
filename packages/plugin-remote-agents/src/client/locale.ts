@@ -339,6 +339,17 @@ export const RU: Readonly<Record<string, string>> = {
   'Prompt text is required': 'Введите текст сообщения',
   'The owning PC does not advertise {capability} for this session.':
     'Удалённый ПК не поддерживает {capability} для этой сессии.',
+  'Cloud workspace on {pc}: {workspace}': 'Облачная рабочая область на {pc}: {workspace}',
+  'Remote workspace {workspace} on {pc}': 'Удалённая рабочая область {workspace} на {pc}',
+  'Reorder {label} with Alt+Arrow Up or Down':
+    'Переместить {label} сочетанием Alt+Стрелка вверх или вниз',
+  'Native Workspaces adapter is incompatible with this DSH version; local Workspaces remain available.':
+    'Нативный адаптер Workspaces несовместим с этой версией DSH; локальные Workspaces остаются доступны.',
+  'Native Workspaces adapter failed to register; local Workspaces remain available.':
+    'Не удалось зарегистрировать нативный адаптер Workspaces; локальные Workspaces остаются доступны.',
+  'Native Workspaces adapter: {state}': 'Нативный адаптер Workspaces: {state}',
+  'Cloud workspace on {pc}: {workspace} (offline last contact {time})':
+    'Облачная рабочая область на {pc}: {workspace} (офлайн, последний контакт {time})',
 }
 
 export const EN: Readonly<Record<string, string>> = Object.fromEntries(

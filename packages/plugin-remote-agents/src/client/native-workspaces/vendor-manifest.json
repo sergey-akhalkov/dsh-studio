@@ -1,0 +1,72 @@
+{
+  "package": "@deepseek-ai/dsh-client-ui-workspace",
+  "version": "0.4.0-rc.1",
+  "source": "src/client",
+  "files": {
+    "contract/slots.ts": {
+      "upstreamSha256": "00e82312757e5ac321c14eb116300277e4fbf2e725ca566ddab1d7880daa6796",
+      "vendoredSha256": "6321efc603e5e4a7b3594387b761be8b09c02c31452d6bed881e273dd094114e",
+      "bytes": 32657
+    },
+    "path-suffix.ts": {
+      "upstreamSha256": "31b29940b1ef5a2a223d83d5b354d63cc7dbfd54853315cc3535d689a7ac6a21",
+      "vendoredSha256": "28c09df9becb365fa4d3e5939ee5d884779fb9688c86f7d86927b0076a83e556",
+      "bytes": 1478
+    },
+    "shortcuts.ts": {
+      "upstreamSha256": "c61b6c38f2b6f08757bd8dd808a005cad7e1a9f07c09ebdda57f80cff68943a9",
+      "vendoredSha256": "b11458f900b0aeead949dac6d31b560683a206cd7cdd05ca79850bce295f4c18",
+      "bytes": 8536
+    },
+    "stores.ts": {
+      "upstreamSha256": "8e1ec2c75e18d3ccf756e8bbf2de5187cfd9b4af2af624678e8ea902217f9f71",
+      "vendoredSha256": "5ec6a66f955350d1e2df637983ea6afb2cafae991084199b2c9dbfe9dedb8efa",
+      "bytes": 6870
+    },
+    "tree.ts": {
+      "upstreamSha256": "9a47b8eb06c8d8d54c2189ba304498553ce5a3d0e26d7c2177cef878e976a95a",
+      "vendoredSha256": "c1fd2b0c822bb2d289e26d73625b1cde0d283d98f4979b53696e60f2198ac646",
+      "bytes": 30242
+    },
+    "WorkspacePicker.module.css": {
+      "upstreamSha256": "bd1fea15e55afbfacdae5f97c98bb831b080996bf4d920430f1fd31e304abd14",
+      "vendoredSha256": "bd1fea15e55afbfacdae5f97c98bb831b080996bf4d920430f1fd31e304abd14",
+      "bytes": 767
+    },
+    "WorkspacePicker.tsx": {
+      "upstreamSha256": "e7a04a4011031c9da218760c47d5c87c7a449bb420d83955ce470049598ac3a1",
+      "vendoredSha256": "8cc3f86e3a97adb45350d8151f377432e82e9c1a3e096f29f1f3019723904ef8",
+      "bytes": 14357
+    },
+    "rows/Rows.module.css": {
+      "upstreamSha256": "672f775f2ab09494cb6490de88733c2ef2f266a939c4ab7e3093e2ce8ff373ef",
+      "vendoredSha256": "672f775f2ab09494cb6490de88733c2ef2f266a939c4ab7e3093e2ce8ff373ef",
+      "bytes": 12051
+    },
+    "rows/Rows.tsx": {
+      "upstreamSha256": "1a9d0650e623da8fab7510ea13fc93aec05479acb63f2279f9e0fbb909d6d04f",
+      "vendoredSha256": "debadbd0fb5d3126b33195ce8064931ca45b88052463aee7b93270d08a11baee",
+      "bytes": 27275
+    },
+    "rows/SearchResultItem.tsx": {
+      "upstreamSha256": "409f7e4e6859b316afbe9486c392b6187d4bebadeacbc79828a17d5eaa382e3a",
+      "vendoredSha256": "4d6a74e9ee436056c6e6bc0e956daaa99179af8c9b0bb83b2ec5a5b312eba348",
+      "bytes": 13268
+    },
+    "rows/WorkspaceBrowser.module.css": {
+      "upstreamSha256": "6bfce94a01865da2eb9f933bcfd0fdb0143ef86258af83fc5d8235366d265714",
+      "vendoredSha256": "6bfce94a01865da2eb9f933bcfd0fdb0143ef86258af83fc5d8235366d265714",
+      "bytes": 17341
+    },
+    "rows/WorkspaceBrowser.tsx": {
+      "upstreamSha256": "01206d2b2fd20c9e5e469bd71bad94a9488e3af342507539536997edd347a4e4",
+      "vendoredSha256": "a8f5c138e134922750f809ba981b013f64862c715ac4dd27e56c4621f0a8c312",
+      "bytes": 70771
+    },
+    "rows/WorkspaceDialogs.tsx": {
+      "upstreamSha256": "aaf7af703963a972a283e9c946644e569e93e4705bfb1ef3ff5047fe49be59e4",
+      "vendoredSha256": "044e93af765db2181a9e99e0ac4eb654368c88f8dc4dca9c0bb076869a968e7e",
+      "bytes": 3051
+    }
+  }
+}
