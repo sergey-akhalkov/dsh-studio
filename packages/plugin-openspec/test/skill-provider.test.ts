@@ -11,6 +11,8 @@ const guidancePath = join(packageDir, 'assets', 'guidance', 'delivery-guidance.m
 const guidance = readFileSync(guidancePath, 'utf8')
 const exploreGuidancePath = join(packageDir, 'assets', 'guidance', 'explore-context.md')
 const exploreGuidance = readFileSync(exploreGuidancePath, 'utf8')
+const updateGuidancePath = join(packageDir, 'assets', 'guidance', 'update-polish.md')
+const updateGuidance = readFileSync(updateGuidancePath, 'utf8')
 const guidanceSkills = new Set([
   'openspec-apply-change',
   'openspec-propose',
@@ -361,6 +363,35 @@ describe('openspec plugin skills', () => {
     expect(first.content).toContain('**Integration review**: preferred Codex (`subagent_codex`)')
   })
 
+  it('appends update polish guidance only to update-change after routing and before the adapter note', async () => {
+    const skills = new OpenSpecSkills({
+      cacheDir: tempCache(),
+      log: () => {},
+      runner: makeRunner([]),
+    })
+    await skills.sync(selection('2.4.2'))
+    const provider = skills.provider()
+    const candidates = (await provider.list({} as never)) as unknown as CandidateShape[]
+    for (const candidate of candidates) {
+      const definition = (await provider.get(candidate as never, {})) as DefinitionShape
+      if (candidate.name === 'openspec-update-change') {
+        const upstream = definition.content.indexOf('Body for openspec-update-change at 2.4.2.')
+        const delivery = definition.content.indexOf('## OpenSpec delivery guidance (dsh-studio)')
+        const routing = definition.content.indexOf('### Reviewer routing (dsh-studio)')
+        const polish = definition.content.indexOf('## OpenSpec update polish (dsh-studio)')
+        const adapter = definition.content.indexOf('DeepSeek Harness adapter:')
+        expect(upstream).toBeGreaterThan(-1)
+        expect(delivery).toBeGreaterThan(upstream)
+        expect(routing).toBeGreaterThan(delivery)
+        expect(polish).toBeGreaterThan(routing)
+        expect(adapter).toBeGreaterThan(polish)
+        expect(definition.content).toContain(updateGuidance.trim())
+      } else {
+        expect(definition.content).not.toContain('## OpenSpec update polish (dsh-studio)')
+      }
+    }
+  })
+
   it('keeps every generated routing block within 2,048 UTF-8 bytes', () => {
     for (const spec of REVIEWER_IDS) {
       for (const lane of REVIEWER_IDS) {
@@ -516,6 +547,39 @@ describe('openspec plugin skills', () => {
     )
   })
 
+  it('keeps update polish guidance within budget and delivers the audit and plan-only contract', () => {
+    expect(Buffer.byteLength(updateGuidance, 'utf8')).toBeLessThanOrEqual(4096)
+    expect(updateGuidance).not.toContain('\r')
+    expect(updateGuidance.endsWith('\n')).toBe(true)
+    const text = updateGuidance.replace(/\s+/gu, ' ')
+    expect(text).toContain('applies only to `openspec-update-change`')
+    expect(text).toContain('The generic delivery guidance stays the single policy source')
+    expect(text).toContain(
+      'including `/openspec-update-change <name>`, audit before proposing edits',
+    )
+    expect(text).toContain(
+      'map a named accepted spec under `openspec/specs/` to its related change without editing accepted specs',
+    )
+    expect(text).toContain(
+      'Report a gap matrix with status `met`, `missing`, `stale`, `not applicable` or `blocked`',
+    )
+    expect(text).toContain('`N.x Lane review` for each implementation lane')
+    expect(text).toContain('Show the matrix and proposed edits before writing')
+    expect(text).toContain(
+      'For polish you may create missing required planning artifacts, copy an already-approved tracked reference and write the independent spec-review record when the schema allows',
+    )
+    expect(text).toContain(
+      'Never edit code, run implementation or lane/integration reviews, capture GIF, mark lane/integration PASS or fabricate verdicts or evidence',
+    )
+    expect(text).toContain(
+      'Record missing execution work as unchecked tasks or findings and hand it to `openspec-apply-change` or a verification pass',
+    )
+    expect(text).toContain(
+      'obtain a fresh independent spec review and record its true verdict in `reviews/spec-review.md`',
+    )
+    expect(text).toContain('End with changes made, remaining gaps and next action')
+  })
+
   it('requires bounded simplification after GREEN and before conformance', () => {
     const text = guidance.replace(/\s+/gu, ' ')
     expect(text).toContain('bounded simplification after GREEN before lane review')
@@ -611,6 +675,7 @@ describe('openspec plugin skills', () => {
     }
     expect(manifest.files).toContain('assets/guidance/delivery-guidance.md')
     expect(manifest.files).toContain('assets/guidance/change-delegation.md')
+    expect(manifest.files).toContain('assets/guidance/update-polish.md')
     expect(manifest.files.some((file) => file.startsWith('assets/openspec/'))).toBe(false)
 
     const skills = new OpenSpecSkills({

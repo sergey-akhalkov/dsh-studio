@@ -28,10 +28,11 @@ export const OPENSPEC_SKILL_NAMES = [
   'openspec-archive-change',
 ] as const
 
+const UPDATE_SKILL = 'openspec-update-change'
 const GUIDANCE_SKILLS: ReadonlySet<string> = new Set([
   'openspec-apply-change',
   'openspec-propose',
-  'openspec-update-change',
+  UPDATE_SKILL,
 ])
 const EXPLORE_SKILL = 'openspec-explore'
 const ASSET_CANDIDATES = {
@@ -42,6 +43,10 @@ const ASSET_CANDIDATES = {
   explore: [
     new URL('../assets/guidance/explore-context.md', import.meta.url),
     new URL('../../assets/guidance/explore-context.md', import.meta.url),
+  ],
+  update: [
+    new URL('../assets/guidance/update-polish.md', import.meta.url),
+    new URL('../../assets/guidance/update-polish.md', import.meta.url),
   ],
   delegation: [
     new URL('../assets/guidance/change-delegation.md', import.meta.url),
@@ -266,6 +271,7 @@ export class OpenSpecSkills {
   private readonly cacheDir: string
   private readonly guidance: string
   private readonly exploreGuidance: string
+  private readonly updateGuidance: string
   private readonly reviewers: () => unknown
   private readonly log: (message: string) => void
   private readonly runner: ProcessRunner
@@ -282,6 +288,7 @@ export class OpenSpecSkills {
     this.runner = options.runner ?? runProcess
     this.guidance = readGuidance({ key: 'delivery', label: 'delivery-guidance.md' })
     this.exploreGuidance = readGuidance({ key: 'explore', label: 'explore-context.md' })
+    this.updateGuidance = readGuidance({ key: 'update', label: 'update-polish.md' })
     this.catalog = loadCachedCatalog(options.cacheDir)
   }
 
@@ -365,9 +372,9 @@ export class OpenSpecSkills {
             GUIDANCE_SKILLS.has(skill.name)
               ? `\n\n${this.guidance}\n${formatReviewerRouting(this.reviewers())}`
               : ''
-          }${skill.name === EXPLORE_SKILL ? `\n\n${this.exploreGuidance}` : ''}${adapterNote(
-            catalog.version,
-          )}`,
+          }${skill.name === EXPLORE_SKILL ? `\n\n${this.exploreGuidance}` : ''}${
+            skill.name === UPDATE_SKILL ? `\n\n${this.updateGuidance}` : ''
+          }${adapterNote(catalog.version)}`,
         }
       },
     }
