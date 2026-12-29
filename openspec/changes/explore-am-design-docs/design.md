@@ -115,20 +115,27 @@ Alternatives rejected:
 ### D3. Keep the theme warning-token collision visible
 
 `design-diff` maps the existing `--warn` token to blue. That makes `changed` blue but
-also colors warning callouts and notes blue. The guidance warns that a blue warning
-callout in this theme is not a change marker and authors should not rely on warning
-color for severity in a marker report. A separate warning palette would require an
-upstream token change, which is out of scope. The example `uml.html` keeps the blue
-callout as visible evidence of the limitation.
+also colors warning callouts and notes blue. The delta spec and guidance require the
+lead to explain that a blue warning callout in this theme is not a change marker and
+not to rely on warning color for severity in a marker report. A separate warning
+palette would require an upstream token change, which is out of scope. The example
+`uml.html` keeps the blue callout as visible evidence of the limitation.
 
 ### D4. Tests prove delivery and asset integrity, not model compliance
 
 Tests will assert the guidance clauses, the runtime theme path in the delivered Explore
 skill only, the asset's presence in the published file list and its green/blue/red role
-tokens. The plan does not add a renderer dependency or a visual regression runner:
-guidance tests cannot prove a future model follows the conventions. The approved
-reference and ordinary spec/lane/integration reviews cover the guidance and generated
-HTML, as with the existing Explore guidance.
+tokens. The plan does not add a renderer dependency or an automated visual regression
+runner: guidance tests cannot prove a future model follows the conventions.
+
+Implementation therefore adds one bounded final rendered-evidence step from the built
+tree. Using the final shipped theme copy and AM 0.6.6, the implementer renders a small
+verification report in scratch and captures HTML plus screenshots under `reviews/ui/`,
+with commit, viewport, theme and scenario recorded. It exercises explorer levels and
+the return path, Before / Changes / After, neutral class/sequence, marker-capable
+state/er and the blue warning callout. The independent integration reviewer compares
+that evidence with the approved reference; missing or unexplained visual differences
+block PASS. This is manual evidence, not a new product surface or renderer.
 
 ## Risks / Trade-offs
 

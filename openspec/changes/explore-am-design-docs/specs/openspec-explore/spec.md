@@ -50,7 +50,7 @@ The guidance SHALL assign green `+` to new, blue `~` to changed and red `-` to r
 
 ### Requirement: Design diff theme delivery and installation
 
-The plugin SHALL ship the approved `design-diff` theme asset and append its runtime path to delivered Explore guidance. For a report using change markers, the lead SHALL copy the asset to `<workspace>/.tmp/answers/.am/themes/design-diff.json` within the confined renderer home and select `theme: design-diff`. If the theme cannot be installed, the report SHALL disclose the default palette instead of claiming the approved colors.
+The plugin SHALL ship the approved `design-diff` theme asset and append its runtime path to delivered Explore guidance. For a report using change markers, the lead SHALL copy the asset to `<workspace>/.tmp/answers/.am/themes/design-diff.json` within the confined renderer home and select `theme: design-diff`. The guidance SHALL state that this theme also colors warnings blue. If the theme cannot be installed, the report SHALL disclose the default palette instead of claiming the approved colors.
 
 #### Scenario: Delivered guidance names the theme asset
 
@@ -63,6 +63,12 @@ The plugin SHALL ship the approved `design-diff` theme asset and append its runt
 - **WHEN** the lead renders an Explore report with `+`, `~` or `-` markers
 - **THEN** it copies the shipped asset into `<workspace>/.tmp/answers/.am/themes/design-diff.json` after confirming that destination stays in the renderer home
 - **AND** the draft selects `theme: design-diff` so the self-contained report carries the approved colors
+
+#### Scenario: Blue warnings are not change markers
+
+- **WHEN** a marker report uses the `design-diff` theme and contains a warning callout or note
+- **THEN** the guidance explains that the shared `--warn` token makes warnings blue as well as changed elements
+- **AND** it does not treat a blue warning as a change marker or rely on color alone for severity
 
 #### Scenario: Theme installation is unavailable
 
