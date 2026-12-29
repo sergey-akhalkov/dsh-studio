@@ -11,7 +11,7 @@
 `packages/plugin-openspec/test/rulebook.test.ts`,
 `packages/plugin-openspec/test/panel.test.ts`
 
-- [ ] 1.1 Test first, then implement and simplify: extend
+- [x] 1.1 Test first, then implement and simplify: extend
   `packages/plugin-openspec/test/rulebook.test.ts` to expect workflows in lifecycle order
   `explore, propose, update, apply, archive`, assert the Update `custom: true`, skill
   `openspec-update-change`, command `/openspec-update-change <name>`, instructions summary and
