@@ -3,7 +3,8 @@
 - **Change**: `polish-openspec-change-cards`
 - **Reviewer**: fresh read-only `subagent` session `spec-reviewer-polish-cards` (author is `lead`)
 - **Base**: `53dfb32e0`
-- **Reviewed commit**: `f97b8a5bc` (initial plan `77d64c9ee`, repaired at `f97b8a5bc`)
+- **Reviewed commit**: `2366af19d` (initial plan `77d64c9ee`, repaired at `f97b8a5bc`,
+  wording refreshed at `2366af19d`)
 - **Verdict**: PASS
 
 ## Findings and closure
@@ -27,5 +28,10 @@ The initial review at `77d64c9ee` returned three blocking findings:
 The fresh re-review at `f97b8a5bc` returned PASS with no remaining blockers and confirmed
 `openspec validate polish-openspec-change-cards --strict --json` reported `valid: true`. The
 reviewer did not modify files.
+
+At `2366af19d` the same fresh reviewer checked the plan-wording refresh: design D5 and task 1.1
+now name `--dsw-font-m-18` and its actual installed-host value `16px/28px` instead of calling it
+18px; the delta spec was unchanged. The reviewer confirmed PASS remains valid at `2366af19d`
+and `openspec validate --strict --json` reported `valid: true`.
 
 Spec review is a precondition for implementation and is not a checkbox in `tasks.md`.

@@ -1,8 +1,8 @@
 # Conformance
 
 - **Change**: `polish-openspec-change-cards`
-- **Reviewed tree**: `2cc42fa3d` (UI source) and `f73cc36d6` (generated bundle) plus the test
-  and evidence repair commit recorded in `git log`
+- **Reviewed tree**: `2366af19d` (UI source `2cc42fa3d`, generated bundle `f73cc36d6`, test and
+  evidence repairs `2366af19d`) plus this review-record update
 - **UI source commit**: `2cc42fa3d`
 - **Seam pass**: completed before this record; the shared `ChangeGutter` helper removed duplicated
   active/archived gutter markup, unused `phaseTone`/`phaseDot` helpers and unused status label
