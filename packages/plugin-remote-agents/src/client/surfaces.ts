@@ -48,7 +48,7 @@ export function registerClientSurfaces(
 ): void {
   const bridge = new Store<RemoteSessionBridge | null>(null)
   ctx.inject(['sessions'], (scope) => {
-    const instance = installRemoteSessionBridge(scope, host)
+    const instance = installRemoteSessionBridge(scope, host, t)
     if (instance === null) return
     bridge.set(instance)
     scope.effect(

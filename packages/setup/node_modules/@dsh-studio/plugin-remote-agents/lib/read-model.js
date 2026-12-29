@@ -33,6 +33,8 @@ export const REMOTE_SESSION_ACTIONS = [
     'selectPreset',
     'presetComposed',
     'presetLabel',
+    'upload',
+    'uploadImage',
 ];
 const ACTION_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 const MAX_SEARCH_ITEMS = 200;
@@ -762,6 +764,8 @@ export class RemoteSessionReadModel {
             selectModel: controller?.selectModel !== undefined && this.options.llm !== undefined,
             command: this.options.sessionCommands !== undefined,
             attachment: controller?.attachment !== undefined,
+            upload: this.options.fileUploads !== undefined,
+            uploadImage: this.options.fileUploads?.uploadImageStream !== undefined,
             workspaceMutation: false,
         };
         return {
@@ -994,6 +998,14 @@ export class RemoteSessionReadModel {
                 mode: payload.mode ?? 'queue',
                 content: payload.content ?? [{ type: 'text', text: payload.text ?? '' }],
                 text: payload.content === undefined ? (payload.text ?? '') : undefined,
+            })}`;
+        }
+        if (action === 'upload' || action === 'uploadImage') {
+            return `${action}\u0000${canonicalJson({
+                ...payload,
+                data: createHash('sha256')
+                    .update(String(payload.data ?? ''))
+                    .digest('hex'),
             })}`;
         }
         return `${action}\u0000${canonicalJson(payload)}`;
@@ -1350,6 +1362,41 @@ export class RemoteSessionReadModel {
             }
             catch (error) {
                 return this.actionFailure(error, requestId, sessionId, 'attachment-refused');
+            }
+        }
+        if (action === 'upload' || action === 'uploadImage') {
+            if (this.options.fileUploads === undefined ||
+                (action === 'uploadImage' && this.options.fileUploads.uploadImageStream === undefined)) {
+                return refused('session-service-unavailable', 'file uploads are not available');
+            }
+            if (typeof request.data !== 'string') {
+                throw new ReadModelError('invalid-request', 'upload data is required');
+            }
+            if (action === 'uploadImage' && !isNonEmptyString(request.mediaType)) {
+                throw new ReadModelError('invalid-request', 'image media type is required');
+            }
+            const bytes = Buffer.from(request.data, 'base64');
+            const data = async function* () {
+                if (bytes.byteLength > 0)
+                    yield new Uint8Array(bytes);
+            };
+            try {
+                const result = action === 'uploadImage'
+                    ? await this.options.fileUploads.uploadImageStream?.({
+                        sessionId,
+                        data: data(),
+                        mediaType: request.mediaType ?? '',
+                        ...(request.name === undefined ? {} : { name: request.name }),
+                    })
+                    : await this.options.fileUploads.uploadStream({
+                        sessionId,
+                        data: data(),
+                        ...(request.name === undefined ? {} : { name: request.name }),
+                    });
+                return { requestId, sessionId, outcome: 'accepted', result };
+            }
+            catch (error) {
+                return this.actionFailure(error, requestId, sessionId, 'upload-refused');
             }
         }
         if (action === 'search') {

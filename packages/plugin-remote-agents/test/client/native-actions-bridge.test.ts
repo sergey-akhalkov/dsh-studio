@@ -58,7 +58,7 @@ function makeHarness(options: { readonly accessors?: boolean } = {}) {
       if (typeof target === 'string') return target
       throw new Error('unknown target')
     },
-    get: () => {
+    get: (_id: string) => {
       throw new Error('not materialized')
     },
     drop: async () => undefined,
@@ -298,6 +298,16 @@ function makeHarness(options: { readonly accessors?: boolean } = {}) {
           ],
           done: { type: 'done', hasMore: false, available: true, complete: true },
         })
+      case 'upload':
+        return accepted({
+          receiptId: 'file-receipt-1',
+          file: { name: String(body.name ?? 'file') },
+        })
+      case 'uploadImage':
+        return accepted({
+          receiptId: 'image-receipt-1',
+          image: { mediaType: String(body.mediaType ?? '') },
+        })
       default:
         return refused('unsupported-action')
     }
@@ -428,20 +438,35 @@ function makeHarness(options: { readonly accessors?: boolean } = {}) {
     state: Store<Record<string, unknown>>
     catalog: Store<Record<string, unknown>>
   }
+  const conversationBlocks = { set: vi.fn() }
+  const fileUpload = {
+    upload: vi.fn(async (..._args: unknown[]) => ({
+      ok: true,
+      value: { receiptId: 'local', file: {} },
+    })),
+    uploadImage: vi.fn(async (..._args: unknown[]) => ({
+      ok: true,
+      value: { receiptId: 'local', image: {} },
+    })),
+  }
   const scope = {
     get: (name: string) =>
       name.startsWith('remote:')
         ? remote[name.slice('remote:'.length) as keyof typeof remote]
-        : name === 'workspaces'
-          ? {
-              list: workspaces.list,
-              environments: workspaces.environments,
-              checkResources: workspaces.checkResources,
-            }
-          : {
-              sessions: native,
-              remote,
-            }[name as 'sessions' | 'remote'],
+        : name === 'conversation'
+          ? { blocks: conversationBlocks }
+          : name === 'fileUpload'
+            ? fileUpload
+            : name === 'workspaces'
+              ? {
+                  list: workspaces.list,
+                  environments: workspaces.environments,
+                  checkResources: workspaces.checkResources,
+                }
+              : {
+                  sessions: native,
+                  remote,
+                }[name as 'sessions' | 'remote'],
     effect: () => () => undefined,
   }
   const spies = {
@@ -453,19 +478,23 @@ function makeHarness(options: { readonly accessors?: boolean } = {}) {
     workspaceDelete: remote.workspace.delete,
     workspaceArchive: remote.workspace.archiveSession,
     workspaceCheck: remote.workspace.checkResources,
+    fileUploadUpload: fileUpload.upload,
   }
   const bridge = new RemoteSessionBridge(native, host, scope)
   return {
     bridge,
     host,
     list,
+    manager,
+    conversationBlocks,
+    fileUpload,
     workspaces,
     remote,
     calls,
     fetchMock,
     spies,
     setPeerReachable: (reachable: boolean) => {
-      const snapshot = host.catalog.getSnapshot() as typeof catalog
+      const snapshot = host.catalog.getSnapshot() as unknown as typeof catalog
       host.catalog.set({
         ...snapshot,
         peers: snapshot.peers.map((peer) => ({ ...peer, reachable })),
@@ -535,6 +564,74 @@ describe('native remote actions and workspaces bridge', () => {
         },
       ])
       expect(h.spies.workspaceFollow).toHaveBeenCalledWith({})
+    } finally {
+      h.bridge.dispose()
+    }
+  })
+
+  it('blocks the native composer while the owning PC is offline and clears the block on return', () => {
+    const h = makeHarness()
+    try {
+      const id = h.bridge.openTarget({ nodeId: 'pc-b', sessionId: 's-1', title: 'Remote task' })
+      h.manager.get(id)
+      h.setPeerReachable(false)
+      expect(h.conversationBlocks.set).toHaveBeenLastCalledWith(id, {
+        reason: 'Remote PC is offline; history is read-only. Reconnect to continue.',
+      })
+      h.setPeerReachable(true)
+      expect(h.conversationBlocks.set).toHaveBeenLastCalledWith(id, undefined)
+      const session = h.manager.get(id) as unknown as {
+        getSnapshot(): { readonly running: boolean }
+      }
+      expect(session.getSnapshot().running).toBe(false)
+    } finally {
+      h.bridge.dispose()
+    }
+  })
+
+  it('routes file and image uploads for remote sessions to the owning Host and keeps local uploads', async () => {
+    const h = makeHarness()
+    try {
+      const id = h.bridge.openTarget({ nodeId: 'pc-b', sessionId: 's-1', title: 'Remote task' })
+      const uploaded = (await h.fileUpload.upload(id, new Uint8Array([1, 2, 3]), 'note.txt')) as {
+        ok: boolean
+        value: { receiptId: string }
+      }
+      expect(uploaded).toEqual({
+        ok: true,
+        value: { receiptId: 'file-receipt-1', file: { name: 'note.txt' } },
+      })
+      expect(h.calls.at(-1)).toMatchObject({
+        action: 'upload',
+        node: 'pc-b',
+        sessionId: 's-1',
+        data: 'AQID',
+        name: 'note.txt',
+      })
+      const image = (await h.fileUpload.uploadImage(
+        id,
+        new Blob([new Uint8Array([4, 5])], { type: 'image/png' }),
+        'image/png',
+        'shot.png',
+      )) as { ok: boolean; value: { receiptId: string } }
+      expect(image).toEqual({
+        ok: true,
+        value: { receiptId: 'image-receipt-1', image: { mediaType: 'image/png' } },
+      })
+      expect(h.calls.at(-1)).toMatchObject({
+        action: 'uploadImage',
+        node: 'pc-b',
+        sessionId: 's-1',
+        data: 'BAU=',
+        mediaType: 'image/png',
+        name: 'shot.png',
+      })
+      await h.fileUpload.upload('local-session', new Uint8Array([1]), 'local.txt')
+      expect(h.spies.fileUploadUpload).toHaveBeenCalledWith(
+        'local-session',
+        new Uint8Array([1]),
+        'local.txt',
+      )
     } finally {
       h.bridge.dispose()
     }

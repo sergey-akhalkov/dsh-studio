@@ -545,4 +545,79 @@ describe('general remote session Host API', () => {
     await h.model.openSession('s-1')
     expect(modelCalls).toBe(1)
   })
+
+  it('stages file and image uploads on the owning Host with request-id idempotence', async () => {
+    const uploads: { sessionId: string; name?: string; bytes: number }[] = []
+    const images: { sessionId: string; name?: string; mediaType: string; bytes: number }[] = []
+    const h = makeHarness({
+      fileUploads: {
+        uploadStream: async (request) => {
+          let bytes = 0
+          for await (const chunk of request.data) bytes += chunk.byteLength
+          uploads.push({
+            sessionId: request.sessionId,
+            ...(request.name === undefined ? {} : { name: request.name }),
+            bytes,
+          })
+          return { receiptId: 'file-receipt-1', file: { name: request.name ?? 'file', bytes } }
+        },
+        uploadImageStream: async (request) => {
+          let bytes = 0
+          for await (const chunk of request.data) bytes += chunk.byteLength
+          images.push({
+            sessionId: request.sessionId,
+            ...(request.name === undefined ? {} : { name: request.name }),
+            mediaType: request.mediaType,
+            bytes,
+          })
+          return {
+            receiptId: 'image-receipt-1',
+            image: { mediaType: request.mediaType, bytes },
+          }
+        },
+      },
+    })
+    const data = Buffer.from('hello').toString('base64')
+    const uploaded = await h.model.action({
+      action: 'upload',
+      requestId: 'up-1',
+      sessionId: 's-1',
+      data,
+      name: 'notes.txt',
+    })
+    expect(uploaded).toMatchObject({
+      outcome: 'accepted',
+      result: { receiptId: 'file-receipt-1', file: { name: 'notes.txt', bytes: 5 } },
+    })
+    expect(uploads).toEqual([{ sessionId: 's-1', name: 'notes.txt', bytes: 5 }])
+    await expect(
+      h.model.action({
+        action: 'upload',
+        requestId: 'up-1',
+        sessionId: 's-1',
+        data,
+        name: 'notes.txt',
+      }),
+    ).resolves.toEqual(uploaded)
+    expect(uploads).toHaveLength(1)
+    const image = await h.model.action({
+      action: 'uploadImage',
+      requestId: 'up-2',
+      sessionId: 's-1',
+      data: Buffer.from([1, 2, 3]).toString('base64'),
+      mediaType: 'image/png',
+      name: 'shot.png',
+    })
+    expect(image).toMatchObject({
+      outcome: 'accepted',
+      result: { receiptId: 'image-receipt-1', image: { mediaType: 'image/png', bytes: 3 } },
+    })
+    expect(images).toEqual([
+      { sessionId: 's-1', name: 'shot.png', mediaType: 'image/png', bytes: 3 },
+    ])
+    const unavailable = makeHarness()
+    await expect(
+      unavailable.model.action({ action: 'upload', requestId: 'up-3', sessionId: 's-1', data }),
+    ).resolves.toMatchObject({ outcome: 'refused', code: 'session-service-unavailable' })
+  })
 })

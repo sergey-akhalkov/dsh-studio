@@ -100,6 +100,9 @@ function workerServices(ctx) {
         get sessionCommands() {
             return ctx.get('commands');
         },
+        get fileUploads() {
+            return ctx.get('fileUploads');
+        },
     };
 }
 function makeWorkerFactory(config, ownerVerification, services) {

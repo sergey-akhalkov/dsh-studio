@@ -85,6 +85,8 @@ export interface RemoteCatalogCapabilities {
   readonly selectModel: boolean
   readonly command: boolean
   readonly attachment: boolean
+  readonly upload: boolean
+  readonly uploadImage: boolean
   readonly workspaceMutation: false
 }
 

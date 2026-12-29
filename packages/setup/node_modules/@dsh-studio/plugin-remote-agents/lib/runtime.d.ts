@@ -126,7 +126,7 @@ export interface RemoteAgentsHostOptions {
     readonly peerCheckIntervalMs?: number;
     readonly leadSessionHost?: LeadSessionHost;
     /** Real DSH session/workspace services for the Host remote read model. */
-    readonly readModelServices?: Pick<RemoteReadModelOptions, 'controller' | 'sessions' | 'sessionTitle' | 'sessionQuery' | 'sessionProjections' | 'workspaceRegistry' | 'agentPresets' | 'llm' | 'sessionCommands'>;
+    readonly readModelServices?: Pick<RemoteReadModelOptions, 'controller' | 'sessions' | 'sessionTitle' | 'sessionQuery' | 'sessionProjections' | 'workspaceRegistry' | 'agentPresets' | 'llm' | 'sessionCommands' | 'fileUploads'>;
     /** Lazy owning-Host Forge/worktree services used for remote Session panel status. */
     readonly sessionUiServices?: SessionUiHostSurfaces;
     /** Workspace allowlist enforced by the remotely reachable read model. */

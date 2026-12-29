@@ -71,6 +71,8 @@ export interface RemoteCatalogCapabilities {
     readonly selectModel: boolean;
     readonly command: boolean;
     readonly attachment: boolean;
+    readonly upload: boolean;
+    readonly uploadImage: boolean;
     readonly workspaceMutation: false;
 }
 export interface RemoteRelationLinks {
@@ -122,6 +124,19 @@ export interface RemoteReadModelOptions {
     };
     readonly sessionCommands?: {
         execute(sessionId: string, line: string, args?: readonly unknown[]): Promise<unknown>;
+    };
+    readonly fileUploads?: {
+        uploadStream(request: {
+            readonly sessionId: string;
+            readonly data: AsyncIterable<Uint8Array>;
+            readonly name?: string;
+        }): Promise<unknown>;
+        uploadImageStream?(request: {
+            readonly sessionId: string;
+            readonly data: AsyncIterable<Uint8Array>;
+            readonly mediaType: string;
+            readonly name?: string;
+        }): Promise<unknown>;
     };
     readonly workspaceRegistry?: ReadModelWorkspaceRegistry;
     readonly interactions?: PendingInteractionBridge;
@@ -269,7 +284,7 @@ export interface RemoteCommandOutcome {
     readonly message?: string;
     readonly result?: unknown;
 }
-export declare const REMOTE_SESSION_ACTIONS: readonly ["create", "prompt", "stop", "rename", "fork", "updateQueue", "resumeQueue", "selectModel", "command", "attachment", "search", "archive", "unarchive", "pin", "unpin", "reorder", "selectPreset", "presetComposed", "presetLabel"];
+export declare const REMOTE_SESSION_ACTIONS: readonly ["create", "prompt", "stop", "rename", "fork", "updateQueue", "resumeQueue", "selectModel", "command", "attachment", "search", "archive", "unarchive", "pin", "unpin", "reorder", "selectPreset", "presetComposed", "presetLabel", "upload", "uploadImage"];
 export type RemoteSessionActionKind = (typeof REMOTE_SESSION_ACTIONS)[number];
 export interface RemoteSessionActionRequest {
     readonly action: RemoteSessionActionKind;
@@ -299,6 +314,9 @@ export interface RemoteSessionActionRequest {
     readonly continuation?: boolean;
     readonly beforeSessionId?: string;
     readonly stopActivity?: boolean;
+    readonly data?: string;
+    readonly name?: string;
+    readonly mediaType?: string;
     readonly nodeId?: string;
     readonly clusterId?: string;
     readonly profileId?: string;

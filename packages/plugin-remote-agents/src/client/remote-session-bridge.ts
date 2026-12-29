@@ -543,6 +543,10 @@ class RemoteSession {
     if (cwd !== undefined && cwd !== this.snapshot.cwd) this.publish({ cwd })
   }
 
+  markOffline(): void {
+    if (this.snapshot.running) this.publish({ running: false })
+  }
+
   bufferOlder(): void {}
   disconnect(): void {
     this.stopPolling()
@@ -1190,6 +1194,53 @@ export function decodeRemoteSessionId(
 const REMOTE_WORKSPACE_PREFIX = 'rw-'
 const REMOTE_ENVIRONMENT_PREFIX = 're-'
 
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = ''
+  const chunk = 0x8000
+  for (let offset = 0; offset < bytes.length; offset += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunk))
+  }
+  return btoa(binary)
+}
+
+async function uploadBytesOf(data: unknown): Promise<Uint8Array | null> {
+  if (data instanceof Uint8Array) return data
+  if (typeof data !== 'object' || data === null) return null
+  const candidate = data as {
+    arrayBuffer?: () => Promise<ArrayBuffer>
+    getReader?: () => {
+      read(): Promise<{ readonly done: boolean; readonly value?: unknown }>
+    }
+    [Symbol.asyncIterator]?: () => AsyncIterator<unknown>
+  }
+  if (typeof candidate.arrayBuffer === 'function') {
+    return new Uint8Array(await candidate.arrayBuffer())
+  }
+  const chunks: Uint8Array[] = []
+  if (typeof candidate.getReader === 'function') {
+    const reader = candidate.getReader()
+    while (true) {
+      const next = await reader.read()
+      if (next.done) break
+      if (next.value instanceof Uint8Array) chunks.push(next.value)
+    }
+  } else if (typeof candidate[Symbol.asyncIterator] === 'function') {
+    for await (const chunk of data as AsyncIterable<unknown>) {
+      if (chunk instanceof Uint8Array) chunks.push(chunk)
+    }
+  } else {
+    return null
+  }
+  const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0)
+  const bytes = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return bytes
+}
+
 function encodeComposite(prefix: string, nodeId: string, value: string): string {
   const encoded = btoa(JSON.stringify([nodeId, value]))
     .replace(/\+/g, '-')
@@ -1253,6 +1304,11 @@ export class RemoteSessionBridge {
   private readonly offCatalog: () => void
   private readonly wrappedNamespaceFlags = new Set<string>()
   private readonly workspaceListeners = new Set<() => void>()
+  private readonly blockedOffline = new Set<string>()
+  private fileUploadWrapped = false
+  private composerBlocks:
+    | { set(sessionId: string, block: { readonly reason: string } | undefined): void }
+    | undefined
   private readonly archivedOverrides = new Map<string, boolean>()
   private readonly pinnedOverrides = new Map<string, boolean>()
   private readonly pendingInteractions = new Map<string, readonly BridgeInteraction[]>()
@@ -1273,6 +1329,8 @@ export class RemoteSessionBridge {
     private readonly scope?: {
       get(name: string): unknown
     },
+    private readonly translate: (key: string, params?: Record<string, unknown>) => string = (key) =>
+      key,
   ) {
     const sessions = nativeSessions as NativeSessions
     if (
@@ -1357,6 +1415,7 @@ export class RemoteSessionBridge {
       this.refreshRowsFromCatalog()
       this.invalidateWorkspaceCache()
       this.notifyWorkspaces()
+      this.syncOfflineBlocks()
     })
     this.refreshRowsFromCatalog()
     this.syncNativeAdapters()
@@ -1844,6 +1903,98 @@ export class RemoteSessionBridge {
       }
     } catch {
       // The workspace controller is optional in headless compositions.
+    }
+    try {
+      const conversation = scope.get('conversation') as
+        | {
+            blocks?: {
+              set(sessionId: string, block: { readonly reason: string } | undefined): void
+            }
+          }
+        | undefined
+      if (conversation?.blocks !== undefined) {
+        this.composerBlocks = conversation.blocks
+        this.syncOfflineBlocks()
+      }
+    } catch {
+      // Without the conversation service offline sessions stay runnable with an explicit error.
+    }
+    try {
+      if (!this.fileUploadWrapped) {
+        const fileUpload = scope.get('fileUpload') as Record<string, unknown> | undefined
+        if (fileUpload !== undefined && fileUpload !== null && typeof fileUpload === 'object') {
+          this.fileUploadWrapped = true
+          for (const key of ['upload', 'uploadImage'] as const) {
+            const value = fileUpload[key]
+            if (typeof value !== 'function') continue
+            const original = (value as (...args: unknown[]) => unknown).bind(fileUpload)
+            const wrapped = (...args: unknown[]): unknown =>
+              this.routeFileUpload(key, original, args)
+            this.replaceNamespaceMethod(fileUpload, key, wrapped)
+          }
+        }
+      }
+    } catch {
+      // Without the file-upload service native uploads keep their local behavior.
+    }
+  }
+
+  private async routeFileUpload(
+    method: 'upload' | 'uploadImage',
+    original: (...args: unknown[]) => unknown,
+    args: readonly unknown[],
+  ): Promise<unknown> {
+    const sessionId = typeof args[0] === 'string' ? args[0] : undefined
+    const decoded = sessionId === undefined ? null : decodeTarget(sessionId)
+    if (decoded === null) return original(...args)
+    const bytes = await uploadBytesOf(args[1])
+    if (bytes === null) {
+      return this.errorResult('invalid-request', 'upload data is not readable')
+    }
+    const name = method === 'uploadImage' ? args[3] : args[2]
+    const mediaType = method === 'uploadImage' ? args[2] : undefined
+    const signal = method === 'uploadImage' ? args[4] : args[3]
+    const response = await this.performRemoteAction(
+      decoded.nodeId,
+      {
+        action: method === 'uploadImage' ? 'uploadImage' : 'upload',
+        sessionId: decoded.sessionId,
+        data: bytesToBase64(bytes),
+        ...(typeof name === 'string' ? { name } : {}),
+        ...(typeof mediaType === 'string' ? { mediaType } : {}),
+      },
+      typeof signal === 'object' &&
+        signal !== null &&
+        typeof (signal as { readonly aborted?: unknown }).aborted === 'boolean'
+        ? (signal as AbortSignal)
+        : undefined,
+    )
+    if (!response.ok) return response
+    return { ok: true, value: response.result }
+  }
+
+  private syncOfflineBlocks(): void {
+    if (this.composerBlocks === undefined) return
+    const snapshot = this.host.catalog.getSnapshot()
+    const peers = new Map(snapshot.peers.map((peer) => [peer.nodeId, peer]))
+    for (const [id, session] of this.sessions) {
+      const target = this.targets.get(id)
+      if (target === undefined) continue
+      const peer = peers.get(target.nodeId)
+      const offline = peer !== undefined && peer.reachable === false
+      if (offline) {
+        session.markOffline()
+        if (!this.blockedOffline.has(id)) {
+          this.blockedOffline.add(id)
+          this.composerBlocks.set(id, {
+            reason: this.translate(
+              'Remote PC is offline; history is read-only. Reconnect to continue.',
+            ),
+          })
+        }
+      } else if (this.blockedOffline.delete(id)) {
+        this.composerBlocks.set(id, undefined)
+      }
     }
   }
 
@@ -3276,6 +3427,8 @@ export class RemoteSessionBridge {
   dispose(): void {
     if (this.adapterTimer !== undefined) clearInterval(this.adapterTimer)
     this.adapterTimer = undefined
+    for (const id of this.blockedOffline) this.composerBlocks?.set(id, undefined)
+    this.blockedOffline.clear()
     for (const undo of this.adapterUndo.splice(0).reverse()) undo()
     this.offCatalog()
     for (const session of this.sessions.values()) session.dispose()
@@ -3290,11 +3443,12 @@ export class RemoteSessionBridge {
 export function installRemoteSessionBridge(
   scope: { get(name: string): unknown; effect(callback: () => unknown, label?: string): unknown },
   host: HostRuntime,
+  translate?: (key: string, params?: Record<string, unknown>) => string,
 ): RemoteSessionBridge | null {
   try {
     const native = scope.get('sessions')
     if (native === undefined || native === null) return null
-    const bridge = new RemoteSessionBridge(native, host, scope)
+    const bridge = new RemoteSessionBridge(native, host, scope, translate)
     scope.effect(() => () => bridge.dispose(), 'remote agents native session bridge')
     return bridge
   } catch (error) {

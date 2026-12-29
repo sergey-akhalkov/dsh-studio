@@ -307,7 +307,8 @@ window.__ModuleLoader__.load({
       "This PC joined the cluster.": "\u042D\u0442\u043E\u0442 \u041F\u041A \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u043B\u0441\u044F \u043A \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0443.",
       "This PC was revoked from the cluster.": "\u042D\u0442\u043E\u0442 \u041F\u041A \u0431\u044B\u043B \u043E\u0442\u043E\u0437\u0432\u0430\u043D \u0438\u0437 \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0430.",
       "Retry join": "\u041F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u044C \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u0435",
-      "Retrying join provisioning\u2026": "\u041F\u043E\u0432\u0442\u043E\u0440\u043D\u043E\u0435 \u043F\u043E\u043B\u0443\u0447\u0435\u043D\u0438\u0435 \u043F\u0430\u0440\u0430\u043C\u0435\u0442\u0440\u043E\u0432 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u044F\u2026"
+      "Retrying join provisioning\u2026": "\u041F\u043E\u0432\u0442\u043E\u0440\u043D\u043E\u0435 \u043F\u043E\u043B\u0443\u0447\u0435\u043D\u0438\u0435 \u043F\u0430\u0440\u0430\u043C\u0435\u0442\u0440\u043E\u0432 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u044F\u2026",
+      "Remote PC is offline; history is read-only. Reconnect to continue.": "\u0423\u0434\u0430\u043B\u0451\u043D\u043D\u044B\u0439 \u041F\u041A \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D; \u0438\u0441\u0442\u043E\u0440\u0438\u044F \u0442\u043E\u043B\u044C\u043A\u043E \u0434\u043B\u044F \u0447\u0442\u0435\u043D\u0438\u044F. \u041F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u0442\u0435\u0441\u044C, \u0447\u0442\u043E\u0431\u044B \u043F\u0440\u043E\u0434\u043E\u043B\u0436\u0438\u0442\u044C."
     };
     var EN = Object.fromEntries(
       Object.keys(RU).map((key) => [key, key])
@@ -3150,6 +3151,9 @@ window.__ModuleLoader__.load({
       handleDirectory(cwd) {
         if (cwd !== void 0 && cwd !== this.snapshot.cwd) this.publish({ cwd });
       }
+      markOffline() {
+        if (this.snapshot.running) this.publish({ running: false });
+      }
       bufferOlder() {
       }
       disconnect() {
@@ -3624,6 +3628,45 @@ window.__ModuleLoader__.load({
     }
     var REMOTE_WORKSPACE_PREFIX = "rw-";
     var REMOTE_ENVIRONMENT_PREFIX = "re-";
+    function bytesToBase64(bytes) {
+      let binary = "";
+      const chunk = 32768;
+      for (let offset = 0; offset < bytes.length; offset += chunk) {
+        binary += String.fromCharCode(...bytes.subarray(offset, offset + chunk));
+      }
+      return btoa(binary);
+    }
+    async function uploadBytesOf(data) {
+      if (data instanceof Uint8Array) return data;
+      if (typeof data !== "object" || data === null) return null;
+      const candidate = data;
+      if (typeof candidate.arrayBuffer === "function") {
+        return new Uint8Array(await candidate.arrayBuffer());
+      }
+      const chunks = [];
+      if (typeof candidate.getReader === "function") {
+        const reader = candidate.getReader();
+        while (true) {
+          const next = await reader.read();
+          if (next.done) break;
+          if (next.value instanceof Uint8Array) chunks.push(next.value);
+        }
+      } else if (typeof candidate[Symbol.asyncIterator] === "function") {
+        for await (const chunk of data) {
+          if (chunk instanceof Uint8Array) chunks.push(chunk);
+        }
+      } else {
+        return null;
+      }
+      const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+      const bytes = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return bytes;
+    }
     function encodeComposite(prefix, nodeId, value) {
       const encoded = btoa(JSON.stringify([nodeId, value])).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/u, "");
       return `${prefix}${encoded}`;
@@ -3657,9 +3700,10 @@ window.__ModuleLoader__.load({
       return decoded === null ? null : { nodeId: decoded.nodeId, environmentId: decoded.value };
     }
     var RemoteSessionBridge = class {
-      constructor(nativeSessions, host, scope) {
+      constructor(nativeSessions, host, scope, translate = (key) => key) {
         this.host = host;
         this.scope = scope;
+        this.translate = translate;
         const sessions = nativeSessions;
         if (sessions === void 0 || sessions === null || sessions.list === void 0 || typeof sessions.list.set !== "function" || sessions.manager === void 0 || typeof sessions.manager.get !== "function" || typeof sessions.manager.resolveTarget !== "function" || typeof sessions.manager.drop !== "function") {
           throw new Error("native sessions service shape is not supported");
@@ -3727,6 +3771,7 @@ window.__ModuleLoader__.load({
           this.refreshRowsFromCatalog();
           this.invalidateWorkspaceCache();
           this.notifyWorkspaces();
+          this.syncOfflineBlocks();
         });
         this.refreshRowsFromCatalog();
         this.syncNativeAdapters();
@@ -3737,6 +3782,7 @@ window.__ModuleLoader__.load({
       }
       host;
       scope;
+      translate;
       active = new Store(null);
       sessions = /* @__PURE__ */ new Map();
       targets = /* @__PURE__ */ new Map();
@@ -3750,6 +3796,9 @@ window.__ModuleLoader__.load({
       offCatalog;
       wrappedNamespaceFlags = /* @__PURE__ */ new Set();
       workspaceListeners = /* @__PURE__ */ new Set();
+      blockedOffline = /* @__PURE__ */ new Set();
+      fileUploadWrapped = false;
+      composerBlocks;
       archivedOverrides = /* @__PURE__ */ new Map();
       pinnedOverrides = /* @__PURE__ */ new Map();
       pendingInteractions = /* @__PURE__ */ new Map();
@@ -4098,6 +4147,79 @@ window.__ModuleLoader__.load({
             this.wrapWorkspaces(workspaces);
           }
         } catch {
+        }
+        try {
+          const conversation = scope.get("conversation");
+          if (conversation?.blocks !== void 0) {
+            this.composerBlocks = conversation.blocks;
+            this.syncOfflineBlocks();
+          }
+        } catch {
+        }
+        try {
+          if (!this.fileUploadWrapped) {
+            const fileUpload = scope.get("fileUpload");
+            if (fileUpload !== void 0 && fileUpload !== null && typeof fileUpload === "object") {
+              this.fileUploadWrapped = true;
+              for (const key of ["upload", "uploadImage"]) {
+                const value = fileUpload[key];
+                if (typeof value !== "function") continue;
+                const original = value.bind(fileUpload);
+                const wrapped = (...args) => this.routeFileUpload(key, original, args);
+                this.replaceNamespaceMethod(fileUpload, key, wrapped);
+              }
+            }
+          }
+        } catch {
+        }
+      }
+      async routeFileUpload(method, original, args) {
+        const sessionId = typeof args[0] === "string" ? args[0] : void 0;
+        const decoded = sessionId === void 0 ? null : decodeTarget(sessionId);
+        if (decoded === null) return original(...args);
+        const bytes = await uploadBytesOf(args[1]);
+        if (bytes === null) {
+          return this.errorResult("invalid-request", "upload data is not readable");
+        }
+        const name2 = method === "uploadImage" ? args[3] : args[2];
+        const mediaType = method === "uploadImage" ? args[2] : void 0;
+        const signal = method === "uploadImage" ? args[4] : args[3];
+        const response = await this.performRemoteAction(
+          decoded.nodeId,
+          {
+            action: method === "uploadImage" ? "uploadImage" : "upload",
+            sessionId: decoded.sessionId,
+            data: bytesToBase64(bytes),
+            ...typeof name2 === "string" ? { name: name2 } : {},
+            ...typeof mediaType === "string" ? { mediaType } : {}
+          },
+          typeof signal === "object" && signal !== null && typeof signal.aborted === "boolean" ? signal : void 0
+        );
+        if (!response.ok) return response;
+        return { ok: true, value: response.result };
+      }
+      syncOfflineBlocks() {
+        if (this.composerBlocks === void 0) return;
+        const snapshot = this.host.catalog.getSnapshot();
+        const peers = new Map(snapshot.peers.map((peer) => [peer.nodeId, peer]));
+        for (const [id, session] of this.sessions) {
+          const target = this.targets.get(id);
+          if (target === void 0) continue;
+          const peer = peers.get(target.nodeId);
+          const offline = peer !== void 0 && peer.reachable === false;
+          if (offline) {
+            session.markOffline();
+            if (!this.blockedOffline.has(id)) {
+              this.blockedOffline.add(id);
+              this.composerBlocks.set(id, {
+                reason: this.translate(
+                  "Remote PC is offline; history is read-only. Reconnect to continue."
+                )
+              });
+            }
+          } else if (this.blockedOffline.delete(id)) {
+            this.composerBlocks.set(id, void 0);
+          }
         }
       }
       claimNamespace(key) {
@@ -5247,6 +5369,8 @@ window.__ModuleLoader__.load({
       dispose() {
         if (this.adapterTimer !== void 0) clearInterval(this.adapterTimer);
         this.adapterTimer = void 0;
+        for (const id of this.blockedOffline) this.composerBlocks?.set(id, void 0);
+        this.blockedOffline.clear();
         for (const undo of this.adapterUndo.splice(0).reverse()) undo();
         this.offCatalog();
         for (const session of this.sessions.values()) session.dispose();
@@ -5256,11 +5380,11 @@ window.__ModuleLoader__.load({
         this.active.set(null);
       }
     };
-    function installRemoteSessionBridge(scope, host) {
+    function installRemoteSessionBridge(scope, host, translate) {
       try {
         const native = scope.get("sessions");
         if (native === void 0 || native === null) return null;
-        const bridge = new RemoteSessionBridge(native, host, scope);
+        const bridge = new RemoteSessionBridge(native, host, scope, translate);
         scope.effect(() => () => bridge.dispose(), "remote agents native session bridge");
         return bridge;
       } catch (error) {
@@ -5435,7 +5559,7 @@ window.__ModuleLoader__.load({
     function registerClientSurfaces(ctx, host, t, components) {
       const bridge = new Store(null);
       ctx.inject(["sessions"], (scope) => {
-        const instance = installRemoteSessionBridge(scope, host);
+        const instance = installRemoteSessionBridge(scope, host, t);
         if (instance === null) return;
         bridge.set(instance);
         scope.effect(

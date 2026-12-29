@@ -111,6 +111,7 @@ type HostServices = Pick<
   readonly sessionProjections?: RemoteReadModelOptions['sessionProjections']
   readonly llm?: RemoteReadModelOptions['llm']
   readonly sessionCommands?: RemoteReadModelOptions['sessionCommands']
+  readonly fileUploads?: RemoteReadModelOptions['fileUploads']
 }
 
 /**
@@ -145,6 +146,9 @@ function workerServices(ctx: HostContextLike): HostServices {
     },
     get sessionCommands() {
       return ctx.get('commands') as RemoteReadModelOptions['sessionCommands']
+    },
+    get fileUploads() {
+      return ctx.get('fileUploads') as RemoteReadModelOptions['fileUploads']
     },
   }
 }

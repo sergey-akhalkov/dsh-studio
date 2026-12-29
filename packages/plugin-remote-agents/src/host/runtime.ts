@@ -421,6 +421,7 @@ export interface RemoteAgentsHostOptions {
     | 'agentPresets'
     | 'llm'
     | 'sessionCommands'
+    | 'fileUploads'
   >
   /** Lazy owning-Host Forge/worktree services used for remote Session panel status. */
   readonly sessionUiServices?: SessionUiHostSurfaces

@@ -334,6 +334,8 @@ export const RU: Readonly<Record<string, string>> = {
   'This PC was revoked from the cluster.': 'Этот ПК был отозван из кластера.',
   'Retry join': 'Повторить подключение',
   'Retrying join provisioning…': 'Повторное получение параметров подключения…',
+  'Remote PC is offline; history is read-only. Reconnect to continue.':
+    'Удалённый ПК недоступен; история только для чтения. Подключитесь, чтобы продолжить.',
 }
 
 export const EN: Readonly<Record<string, string>> = Object.fromEntries(

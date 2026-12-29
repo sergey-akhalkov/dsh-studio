@@ -101,6 +101,8 @@ export interface RemoteCatalogCapabilities {
   readonly selectModel: boolean
   readonly command: boolean
   readonly attachment: boolean
+  readonly upload: boolean
+  readonly uploadImage: boolean
   readonly workspaceMutation: false
 }
 
@@ -154,6 +156,19 @@ export interface RemoteReadModelOptions {
   }
   readonly sessionCommands?: {
     execute(sessionId: string, line: string, args?: readonly unknown[]): Promise<unknown>
+  }
+  readonly fileUploads?: {
+    uploadStream(request: {
+      readonly sessionId: string
+      readonly data: AsyncIterable<Uint8Array>
+      readonly name?: string
+    }): Promise<unknown>
+    uploadImageStream?(request: {
+      readonly sessionId: string
+      readonly data: AsyncIterable<Uint8Array>
+      readonly mediaType: string
+      readonly name?: string
+    }): Promise<unknown>
   }
   readonly workspaceRegistry?: ReadModelWorkspaceRegistry
   readonly interactions?: PendingInteractionBridge
@@ -332,6 +347,8 @@ export const REMOTE_SESSION_ACTIONS = [
   'selectPreset',
   'presetComposed',
   'presetLabel',
+  'upload',
+  'uploadImage',
 ] as const
 
 export type RemoteSessionActionKind = (typeof REMOTE_SESSION_ACTIONS)[number]
@@ -364,6 +381,9 @@ export interface RemoteSessionActionRequest {
   readonly continuation?: boolean
   readonly beforeSessionId?: string
   readonly stopActivity?: boolean
+  readonly data?: string
+  readonly name?: string
+  readonly mediaType?: string
   readonly nodeId?: string
   readonly clusterId?: string
   readonly profileId?: string
@@ -1176,6 +1196,8 @@ export class RemoteSessionReadModel {
       selectModel: controller?.selectModel !== undefined && this.options.llm !== undefined,
       command: this.options.sessionCommands !== undefined,
       attachment: controller?.attachment !== undefined,
+      upload: this.options.fileUploads !== undefined,
+      uploadImage: this.options.fileUploads?.uploadImageStream !== undefined,
       workspaceMutation: false,
     }
     return {
@@ -1439,6 +1461,14 @@ export class RemoteSessionReadModel {
         mode: payload.mode ?? 'queue',
         content: payload.content ?? [{ type: 'text', text: payload.text ?? '' }],
         text: payload.content === undefined ? (payload.text ?? '') : undefined,
+      })}`
+    }
+    if (action === 'upload' || action === 'uploadImage') {
+      return `${action}\u0000${canonicalJson({
+        ...payload,
+        data: createHash('sha256')
+          .update(String(payload.data ?? ''))
+          .digest('hex'),
       })}`
     }
     return `${action}\u0000${canonicalJson(payload)}`
@@ -1816,6 +1846,42 @@ export class RemoteSessionReadModel {
         return { requestId, sessionId, outcome: 'accepted', result }
       } catch (error) {
         return this.actionFailure(error, requestId, sessionId, 'attachment-refused')
+      }
+    }
+    if (action === 'upload' || action === 'uploadImage') {
+      if (
+        this.options.fileUploads === undefined ||
+        (action === 'uploadImage' && this.options.fileUploads.uploadImageStream === undefined)
+      ) {
+        return refused('session-service-unavailable', 'file uploads are not available')
+      }
+      if (typeof request.data !== 'string') {
+        throw new ReadModelError('invalid-request', 'upload data is required')
+      }
+      if (action === 'uploadImage' && !isNonEmptyString(request.mediaType)) {
+        throw new ReadModelError('invalid-request', 'image media type is required')
+      }
+      const bytes = Buffer.from(request.data, 'base64')
+      const data = async function* (): AsyncIterable<Uint8Array> {
+        if (bytes.byteLength > 0) yield new Uint8Array(bytes)
+      }
+      try {
+        const result =
+          action === 'uploadImage'
+            ? await this.options.fileUploads.uploadImageStream?.({
+                sessionId,
+                data: data(),
+                mediaType: request.mediaType ?? '',
+                ...(request.name === undefined ? {} : { name: request.name }),
+              })
+            : await this.options.fileUploads.uploadStream({
+                sessionId,
+                data: data(),
+                ...(request.name === undefined ? {} : { name: request.name }),
+              })
+        return { requestId, sessionId, outcome: 'accepted', result }
+      } catch (error) {
+        return this.actionFailure(error, requestId, sessionId, 'upload-refused')
       }
     }
     if (action === 'search') {
