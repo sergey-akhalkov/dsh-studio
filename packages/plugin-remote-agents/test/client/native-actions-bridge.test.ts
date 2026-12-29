@@ -67,6 +67,7 @@ function makeHarness(options: { readonly accessors?: boolean } = {}) {
   const native = {
     list,
     manager,
+    retain: vi.fn((_target: unknown, _options?: unknown) => ({})),
     retainInfo: () => ({
       getSnapshot: () => ({ retainedBy: {} }),
       subscribe: () => () => undefined,
@@ -485,6 +486,7 @@ function makeHarness(options: { readonly accessors?: boolean } = {}) {
     bridge,
     host,
     list,
+    native,
     manager,
     conversationBlocks,
     fileUpload,
@@ -637,6 +639,51 @@ describe('native remote actions and workspaces bridge', () => {
     }
   })
 
+  it('reuses the request id for native action retries after an unknown outcome', async () => {
+    const h = makeHarness()
+    try {
+      h.fetchMock.mockImplementationOnce(async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as ActionCall
+        h.calls.push(body)
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            outcome: {
+              requestId: body.requestId,
+              sessionId: 's-1',
+              outcome: 'unknown',
+              code: 'delivery-unknown',
+              message: 'fork timed out',
+            },
+          }),
+        }
+      })
+      const first = await h.remote.session.fork({ sessionId: encodedSession, atSeq: 2 })
+      expect(first).toMatchObject({ ok: false, error: { code: 'delivery-unknown' } })
+      const firstCall = h.calls.at(-1)
+      const second = await h.remote.session.fork({ sessionId: encodedSession, atSeq: 2 })
+      expect(second).toMatchObject({
+        ok: true,
+        value: { sessionId: encode('ra-', 'pc-b', 'fork-1') },
+      })
+      const secondCall = h.calls.at(-1)
+      expect(secondCall?.requestId).toBe(firstCall?.requestId)
+      await h.remote.session.fork({ sessionId: encodedSession, atSeq: 2 })
+      expect(h.calls.at(-1)?.requestId).not.toBe(firstCall?.requestId)
+
+      const id = h.bridge.openTarget({ nodeId: 'pc-b', sessionId: 's-1', title: 'Remote task' })
+      const session = h.manager.get(id) as unknown as {
+        command(line: string): Promise<unknown>
+      }
+      await session.command('/compact')
+      expect(h.calls.at(-1)).toMatchObject({ action: 'command', sessionId: 's-1' })
+    } finally {
+      h.bridge.dispose()
+    }
+  })
+
   it('does not stack source or namespace wrappers when the service proxy identity changes', () => {
     const h = makeHarness()
     try {
@@ -771,16 +818,29 @@ describe('native remote actions and workspaces bridge', () => {
       expect(h.spies.workspaceCreate).toHaveBeenCalledWith({ path: '/local/new' })
 
       const roster = await h.remote.agentPresets.list()
-      expect(roster.value.presets.map((preset: { id: string }) => preset.id)).toEqual([
-        'local',
+      expect(roster.value.presets.map((preset: { id: string }) => preset.id)).toEqual(['local'])
+      const catalog = await h.remote.models.catalog()
+      expect(catalog.value.groups.map((group: { id: string }) => group.id)).toEqual(['local'])
+      expect(catalog.value?.groups[0]?.models).toHaveLength(1)
+      h.native.retain(encodedSession, { source: 'mainView' })
+      expect(h.bridge.active.getSnapshot()).toMatchObject({
+        nodeId: 'pc-b',
+        sessionId: 's-1',
+      })
+      const remoteRoster = await h.remote.agentPresets.list()
+      expect(remoteRoster.value.presets.map((preset: { id: string }) => preset.id)).toEqual([
         'standard',
       ])
-      const catalog = await h.remote.models.catalog()
-      expect(catalog.value.groups.map((group: { id: string }) => group.id)).toEqual([
-        'local',
+      const remoteCatalog = await h.remote.models.catalog()
+      expect(remoteCatalog.value.groups.map((group: { id: string }) => group.id)).toEqual([
         'deepseek',
       ])
-      expect(catalog.value?.groups[0]?.models).toHaveLength(1)
+      expect(remoteCatalog.value.groups[0]?.models[0]).toMatchObject({
+        id: 'remote-chat',
+        name: 'Remote Chat',
+      })
+      h.native.retain('local-1', { source: 'mainView' })
+      expect(h.bridge.active.getSnapshot()).toBeNull()
     } finally {
       h.bridge.dispose()
     }

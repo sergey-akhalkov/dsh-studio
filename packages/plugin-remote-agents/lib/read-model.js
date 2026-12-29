@@ -292,6 +292,9 @@ export class RemoteSessionReadModel {
                     fingerprint: record.fingerprint,
                     status: record.status,
                     ...(record.result === undefined ? {} : { result: record.result }),
+                    ...(record.stopTurn === null || typeof record.stopTurn === 'number'
+                        ? { stopTurn: record.stopTurn }
+                        : {}),
                 };
                 this.storedCommands.set(requestId, stored);
                 if (stored.status === 'done' && stored.result !== undefined) {
@@ -325,8 +328,8 @@ export class RemoteSessionReadModel {
             writeFileSync(temp, JSON.stringify({ schema: 1, records }), 'utf8');
             renameSync(temp, path);
         }
-        catch {
-            // Persistence is best-effort; the in-memory record still prevents duplicates.
+        catch (error) {
+            throw new ReadModelError('state-persist-failed', error instanceof Error ? error.message : 'command state could not be persisted');
         }
     }
     trimStoredCommands() {
@@ -982,8 +985,30 @@ export class RemoteSessionReadModel {
             await this.assertSessionAllowed(sessionId);
         }
         const fingerprint = this.fingerprintOf(request);
-        const retryLoadedUnknown = action === 'prompt' || action === 'search' || action === 'stop';
-        return await this.runCommand(requestId, fingerprint, async () => await this.performAction(request), retryLoadedUnknown);
+        const retryUnknown = action === 'prompt' || action === 'search' || action === 'stop';
+        if (action === 'stop') {
+            if (!isNonEmptyString(sessionId)) {
+                throw new ReadModelError('invalid-request', 'session id is required');
+            }
+            const live = this.options.sessions?.get(sessionId);
+            const stopTurn = live === undefined ? null : openTurnOf(live.snapshotEvents());
+            return await this.runCommand(requestId, fingerprint, async () => await this.performAction(request), {
+                retryUnknown: true,
+                stopTurn,
+                reconcile: async (stored) => {
+                    if (stored.stopTurn === undefined || stored.stopTurn === stopTurn)
+                        return undefined;
+                    return {
+                        requestId,
+                        sessionId,
+                        outcome: 'unknown',
+                        code: 'stop-reconciled-unknown',
+                        message: 'The original turn is no longer current; the later run was not cancelled and the original stop outcome is unconfirmed.',
+                    };
+                },
+            });
+        }
+        return await this.runCommand(requestId, fingerprint, async () => await this.performAction(request), { retryUnknown });
     }
     fingerprintOf(request) {
         const { action, requestId, nodeId, clusterId, profileId, instanceId, ...payload } = request;
@@ -1103,7 +1128,7 @@ export class RemoteSessionReadModel {
                     message: error instanceof Error ? error.message : 'session creation failed',
                 };
             }
-        }, true);
+        }, { retryUnknown: true });
     }
     async safeSessionAllowed(sessionId) {
         try {
@@ -1539,8 +1564,9 @@ export class RemoteSessionReadModel {
             throw new ReadModelError('invalid-request', 'session id is required');
         }
     }
-    runCommand(requestId, fingerprint, run, retryLoadedUnknown = false) {
+    runCommand(requestId, fingerprint, run, options = {}) {
         const existing = this.commandResults.get(requestId);
+        const stored = this.storedCommands.get(requestId);
         if (existing !== undefined) {
             if (existing.fingerprint !== fingerprint) {
                 return Promise.reject(new ReadModelError('request-id-conflict', 'request id was already used for another command'));
@@ -1549,16 +1575,8 @@ export class RemoteSessionReadModel {
                 return Promise.resolve(existing.result);
             if (existing.promise !== undefined)
                 return existing.promise;
-            const stored = this.storedCommands.get(requestId);
-            if (stored !== undefined && stored.status === 'unknown' && stored.result !== undefined) {
-                if (this.loadedUnknown.has(requestId) && !retryLoadedUnknown) {
-                    return Promise.resolve(stored.result);
-                }
-                this.loadedUnknown.delete(requestId);
-            }
         }
         else {
-            const stored = this.storedCommands.get(requestId);
             if (stored !== undefined) {
                 if (stored.fingerprint !== fingerprint) {
                     return Promise.reject(new ReadModelError('request-id-conflict', 'request id was already used for another command'));
@@ -1570,11 +1588,17 @@ export class RemoteSessionReadModel {
                     });
                     return Promise.resolve(stored.result);
                 }
-                if (stored.status === 'unknown' && stored.result !== undefined && !retryLoadedUnknown) {
-                    this.commandResults.set(requestId, { fingerprint });
-                    return Promise.resolve(stored.result);
-                }
             }
+        }
+        if (stored !== undefined &&
+            stored.status === 'unknown' &&
+            stored.result !== undefined &&
+            options.retryUnknown !== true) {
+            this.commandResults.set(requestId, { fingerprint });
+            return Promise.resolve(stored.result);
+        }
+        if (stored !== undefined && stored.status === 'unknown' && stored.result !== undefined) {
+            this.loadedUnknown.delete(requestId);
         }
         const entry = existing ??
             (() => {
@@ -1583,21 +1607,66 @@ export class RemoteSessionReadModel {
                 return created;
             })();
         if (!this.storedCommands.has(requestId)) {
-            this.storedCommands.set(requestId, { fingerprint, status: 'attempted' });
-            this.persistState();
+            this.storedCommands.set(requestId, {
+                fingerprint,
+                status: 'attempted',
+                ...(options.stopTurn === undefined ? {} : { stopTurn: options.stopTurn }),
+            });
+            try {
+                this.persistState();
+            }
+            catch (error) {
+                this.storedCommands.delete(requestId);
+                this.commandResults.delete(requestId);
+                return Promise.reject(error);
+            }
         }
-        const promise = run().then((result) => {
+        const recordedStopTurn = this.storedCommands.get(requestId)?.stopTurn ?? options.stopTurn;
+        const execute = async () => {
+            if (stored !== undefined &&
+                stored.status === 'unknown' &&
+                stored.result !== undefined &&
+                options.reconcile !== undefined) {
+                const reconciled = await options.reconcile(stored);
+                if (reconciled !== undefined)
+                    return reconciled;
+            }
+            return await run();
+        };
+        const promise = execute().then((result) => {
             if (entry.promise === promise)
                 entry.promise = undefined;
+            const base = {
+                fingerprint,
+                ...(recordedStopTurn === undefined ? {} : { stopTurn: recordedStopTurn }),
+            };
             if (result.outcome === 'unknown') {
-                this.storedCommands.set(requestId, { fingerprint, status: 'unknown', result });
+                this.storedCommands.set(requestId, { ...base, status: 'unknown', result });
             }
             else {
                 entry.result = result;
-                this.storedCommands.set(requestId, { fingerprint, status: 'done', result });
+                this.storedCommands.set(requestId, { ...base, status: 'done', result });
             }
             this.loadedUnknown.delete(requestId);
-            this.persistState();
+            try {
+                this.persistState();
+            }
+            catch (error) {
+                entry.result = undefined;
+                const uncertain = {
+                    requestId,
+                    sessionId: result.sessionId,
+                    outcome: 'unknown',
+                    code: 'state-persist-failed',
+                    message: error instanceof Error ? error.message : 'command state could not be persisted',
+                };
+                this.storedCommands.set(requestId, {
+                    ...base,
+                    status: 'unknown',
+                    result: uncertain,
+                });
+                return uncertain;
+            }
             this.trimStoredCommands();
             return result;
         }, (error) => {

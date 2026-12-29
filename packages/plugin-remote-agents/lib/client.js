@@ -3530,15 +3530,17 @@ window.__ModuleLoader__.load({
         return { ok: true, value: { accepted: true } };
       }
       async act(body, signal) {
-        const requestId = typeof body.requestId === "string" && body.requestId !== "" ? body.requestId : typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `ra-${Date.now()}`;
+        const payload = { sessionId: this.target.sessionId, ...body };
+        const { requestId, signature } = this.bridge.requestIdFor(this.target.nodeId, payload);
         try {
           const outcome = await sessionAction(
             this.target.nodeId,
-            { ...body, requestId },
+            { ...payload, requestId },
             this.address(),
             signal
           );
           if (outcome.outcome !== "accepted") {
+            this.bridge.trackActionOutcome(signature, requestId, outcome.outcome === "unknown");
             return {
               ok: false,
               error: {
@@ -3547,11 +3549,13 @@ window.__ModuleLoader__.load({
               }
             };
           }
+          this.bridge.trackActionOutcome(signature, requestId, false);
           return { ok: true, result: outcome.result };
         } catch (error) {
           const cause = error;
           const code = typeof cause.code === "string" ? cause.code : cause.name === "AbortError" ? "aborted" : "delivery-unknown";
           const message = typeof cause.message === "string" ? cause.message : "remote action failed";
+          this.bridge.trackActionOutcome(signature, requestId, !DEFINITE_ACTION_CODES.has(code));
           return { ok: false, error: { code, message } };
         }
       }
@@ -3636,6 +3640,35 @@ window.__ModuleLoader__.load({
       }
       return btoa(binary);
     }
+    function canonicalActionValue(value) {
+      if (Array.isArray(value)) return value.map((item) => canonicalActionValue(item));
+      if (typeof value === "object" && value !== null) {
+        return Object.fromEntries(
+          Object.entries(value).filter(([, entry]) => entry !== void 0).sort(([left], [right]) => left.localeCompare(right)).map(([key, entry]) => [key, canonicalActionValue(entry)])
+        );
+      }
+      return value;
+    }
+    function actionSignature(nodeId, body) {
+      const { requestId: _requestId, ...rest } = body;
+      return `${nodeId}\0${JSON.stringify(canonicalActionValue(rest))}`;
+    }
+    var DEFINITE_ACTION_CODES = /* @__PURE__ */ new Set([
+      "invalid-request",
+      "forbidden",
+      "not-trusted",
+      "node-revoked",
+      "node-offline",
+      "owner-proof-required",
+      "invalid-proof",
+      "interaction-not-found",
+      "interaction-closed",
+      "request-id-conflict",
+      "unconfigured",
+      "address-mismatch",
+      "payload-too-large",
+      "workspace/remote-workspace-readonly"
+    ]);
     async function uploadBytesOf(data) {
       if (data instanceof Uint8Array) return data;
       if (typeof data !== "object" || data === null) return null;
@@ -3757,6 +3790,44 @@ window.__ModuleLoader__.load({
         this.uninstall.push(() => {
           manager.drop = originalDrop;
         });
+        const sessionsRecord = sessions;
+        const originalRetain = typeof sessionsRecord.retain === "function" ? sessionsRecord.retain.bind(sessions) : void 0;
+        const retainDescriptor = Object.getOwnPropertyDescriptor(sessionsRecord, "retain");
+        if (originalRetain !== void 0) {
+          const wrappedRetain = (target, options) => {
+            if (typeof options === "object" && options !== null && options.source === "mainView") {
+              if (typeof target === "string") {
+                const decoded = decodeTarget(target);
+                if (decoded !== null) {
+                  this.markActive(
+                    this.resolveTarget(target) ?? {
+                      nodeId: decoded.nodeId,
+                      sessionId: decoded.sessionId
+                    }
+                  );
+                } else if (this.active.getSnapshot() !== null) {
+                  this.markActive(null);
+                }
+              } else if (this.active.getSnapshot() !== null) {
+                this.markActive(null);
+              }
+            }
+            return originalRetain(target, options);
+          };
+          try {
+            Object.defineProperty(sessionsRecord, "retain", {
+              configurable: true,
+              enumerable: true,
+              writable: true,
+              value: wrappedRetain
+            });
+            this.uninstall.push(() => {
+              if (retainDescriptor === void 0) Reflect.deleteProperty(sessionsRecord, "retain");
+              else Object.defineProperty(sessionsRecord, "retain", retainDescriptor);
+            });
+          } catch {
+          }
+        }
         const originalRefreshProjections = manager.refreshProjections?.bind(manager);
         if (typeof manager.refreshProjections === "function" && originalRefreshProjections !== void 0) {
           manager.refreshProjections = (id) => {
@@ -3802,6 +3873,7 @@ window.__ModuleLoader__.load({
       archivedOverrides = /* @__PURE__ */ new Map();
       pinnedOverrides = /* @__PURE__ */ new Map();
       pendingInteractions = /* @__PURE__ */ new Map();
+      unknownRequestIds = /* @__PURE__ */ new Map();
       workspacesWrapped = false;
       lastWorkspaceView;
       lastEnvironmentView;
@@ -4085,7 +4157,17 @@ window.__ModuleLoader__.load({
       }
       /** Publish the active remote target when the native UI selects one. */
       markActive(target) {
+        const previous = this.active.getSnapshot();
         this.active.set(target);
+        const previousKey = previous === null ? null : `${previous.nodeId}\0${previous.instanceId ?? ""}`;
+        const nextKey = target === null ? null : `${target.nodeId}\0${target.instanceId ?? ""}`;
+        if (previousKey !== nextKey) {
+          try {
+            const directories = this.scope?.get("modelDirectories");
+            void directories?.refreshCatalog?.().catch(() => void 0);
+          } catch {
+          }
+        }
       }
       syncNativeAdapters() {
         const scope = this.scope;
@@ -4627,8 +4709,26 @@ window.__ModuleLoader__.load({
           ...catalog?.instanceId === void 0 ? {} : { instanceId: catalog.instanceId }
         };
       }
+      requestIdFor(nodeId, body) {
+        if (typeof body.requestId === "string" && body.requestId !== "") {
+          return { requestId: body.requestId };
+        }
+        const signature = actionSignature(nodeId, body);
+        const existing = this.unknownRequestIds.get(signature);
+        if (existing !== void 0) return { requestId: existing, signature };
+        const requestId = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `ra-${Date.now()}`;
+        return { requestId, signature };
+      }
+      trackActionOutcome(signature, requestId, uncertain) {
+        if (signature === void 0) return;
+        if (uncertain) {
+          this.unknownRequestIds.set(signature, requestId);
+        } else if (this.unknownRequestIds.get(signature) === requestId) {
+          this.unknownRequestIds.delete(signature);
+        }
+      }
       async performRemoteAction(nodeId, body, signal) {
-        const requestId = typeof body.requestId === "string" && body.requestId !== "" ? body.requestId : typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `ra-${Date.now()}`;
+        const { requestId, signature } = this.requestIdFor(nodeId, body);
         try {
           const outcome = await sessionAction(
             nodeId,
@@ -4637,16 +4737,20 @@ window.__ModuleLoader__.load({
             signal
           );
           if (outcome.outcome !== "accepted") {
+            this.trackActionOutcome(signature, requestId, outcome.outcome === "unknown");
             return this.errorResult(
               outcome.code ?? (outcome.outcome === "refused" ? "remote-action-refused" : "delivery-unknown"),
               outcome.message ?? `remote action ${outcome.outcome}`
             );
           }
+          this.trackActionOutcome(signature, requestId, false);
           return { ok: true, result: outcome.result };
         } catch (error) {
           const cause = error;
+          const code = typeof cause.code === "string" ? cause.code : cause.name === "AbortError" ? "aborted" : "delivery-unknown";
+          this.trackActionOutcome(signature, requestId, !DEFINITE_ACTION_CODES.has(code));
           return this.errorResult(
-            typeof cause.code === "string" ? cause.code : cause.name === "AbortError" ? "aborted" : "delivery-unknown",
+            code,
             typeof cause.message === "string" ? cause.message : "remote action failed"
           );
         }
@@ -4796,22 +4900,17 @@ window.__ModuleLoader__.load({
               return (async () => {
                 const result = await original(...args);
                 if (result?.ok !== true || result.value === void 0) return result;
-                const presets = [...result.value.presets ?? []];
-                const seen = new Set(presets.map((preset) => String(preset.id)));
-                for (const catalog of this.remoteCatalogs()) {
-                  for (const preset of catalog.presets ?? []) {
-                    if (seen.has(preset.id)) continue;
-                    seen.add(preset.id);
-                    presets.push({
-                      id: preset.id,
-                      ...preset.name === void 0 ? {} : { name: preset.name },
-                      ...preset.description === void 0 ? {} : { description: preset.description },
-                      ...preset.broken === void 0 ? {} : { broken: preset.broken },
-                      ...preset.isDefault === void 0 ? {} : { isDefault: preset.isDefault },
-                      source: catalog.hostName ?? catalog.nodeId
-                    });
-                  }
-                }
+                const active = this.active.getSnapshot();
+                if (active === null) return result;
+                const catalog = this.remoteCatalogs().find((item) => item.nodeId === active.nodeId);
+                const presets = (catalog?.presets ?? []).map((preset) => ({
+                  id: preset.id,
+                  ...preset.name === void 0 ? {} : { name: preset.name },
+                  ...preset.description === void 0 ? {} : { description: preset.description },
+                  ...preset.broken === void 0 ? {} : { broken: preset.broken },
+                  ...preset.isDefault === void 0 ? {} : { isDefault: preset.isDefault },
+                  source: catalog?.hostName ?? active.nodeId
+                }));
                 return { ...result, value: { ...result.value, presets } };
               })();
             }
@@ -4833,30 +4932,36 @@ window.__ModuleLoader__.load({
           const wrapped = (...args) => {
             return (async () => {
               const result = await original(...args);
-              if (result?.ok !== true || result.value === void 0 || this.remoteCatalogs().length === 0) {
+              if (result?.ok !== true || result.value === void 0) {
                 return result;
               }
-              const groups = (result.value.groups ?? []).map((group) => ({
-                ...group,
-                models: [...group.models]
-              }));
-              for (const catalog of this.remoteCatalogs()) {
-                for (const model of catalog.models ?? []) {
-                  let group = groups.find((item) => item.id === model.provider);
-                  if (group === void 0) {
-                    group = { id: model.provider, name: model.provider, models: [] };
-                    groups.push(group);
-                  }
-                  if (group.models.some((item) => item.id === model.id)) continue;
-                  group.models.push({
-                    id: model.id,
-                    name: model.name ?? model.id,
-                    ...model.description === void 0 ? {} : { description: model.description },
-                    ...model.badge === void 0 ? {} : { badge: model.badge }
-                  });
+              const active = this.active.getSnapshot();
+              if (active === null) return result;
+              const catalog = this.remoteCatalogs().find((item) => item.nodeId === active.nodeId);
+              const groups = [];
+              for (const model of catalog?.models ?? []) {
+                let group = groups.find((item) => item.id === model.provider);
+                if (group === void 0) {
+                  group = { id: model.provider, name: model.provider, models: [] };
+                  groups.push(group);
                 }
+                if (group.models.some((item) => item.id === model.id)) continue;
+                group.models.push({
+                  id: model.id,
+                  name: model.name ?? model.id,
+                  ...model.description === void 0 ? {} : { description: model.description },
+                  ...model.badge === void 0 ? {} : { badge: model.badge }
+                });
               }
-              return { ...result, value: { ...result.value, groups } };
+              return {
+                ...result,
+                value: {
+                  ...result.value,
+                  groups,
+                  routableProviders: groups.map((group) => group.id),
+                  failures: []
+                }
+              };
             })();
           };
           this.replaceNamespaceMethod(record, key, wrapped);

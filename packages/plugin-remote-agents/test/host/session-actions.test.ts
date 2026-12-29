@@ -620,4 +620,74 @@ describe('general remote session Host API', () => {
       unavailable.model.action({ action: 'upload', requestId: 'up-3', sessionId: 's-1', data }),
     ).resolves.toMatchObject({ outcome: 'refused', code: 'session-service-unavailable' })
   })
+
+  it('does not repeat unknown non-idempotent actions in the same process', async () => {
+    const h = makeHarness()
+    mockOf(h, 'fork').mockRejectedValueOnce(
+      Object.assign(new Error('fork timed out'), { name: 'TimeoutError' }),
+    )
+    const first = await h.model.action({
+      action: 'fork',
+      requestId: 'fork-unknown',
+      sessionId: 's-1',
+    })
+    expect(first).toMatchObject({ outcome: 'unknown', code: 'delivery-unknown' })
+    await expect(
+      h.model.action({ action: 'fork', requestId: 'fork-unknown', sessionId: 's-1' }),
+    ).resolves.toEqual(first)
+    expect(h.controller.fork).toHaveBeenCalledTimes(1)
+  })
+
+  it('persists the original stop turn and refuses to cancel a later run after restart', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ra-stop-turn-'))
+    tempDirs.push(dir)
+    const statePath = join(dir, 'state.json')
+    let liveEvents = [{ type: 'turn/start', seq: 1, time: 1, data: { turn: 1 } }]
+    const cancel = vi.fn(() => {
+      throw Object.assign(new Error('stop timed out'), { name: 'TimeoutError' })
+    })
+    const controller = {
+      list: vi.fn(async () => ({ items: [] })),
+      prompt: vi.fn(async () => ({ accepted: true as const })),
+      cancel,
+    }
+    const sessions = {
+      get: (id: string) =>
+        id === 's-1' ? { id, header: {}, snapshotEvents: () => liveEvents } : undefined,
+      flush: async () => true,
+    }
+    const first = new RemoteSessionReadModel({
+      nodeId: 'pc-a',
+      controller: controller as never,
+      sessions: sessions as never,
+      statePath,
+    })
+    await expect(first.stop('s-1', 'stop-persisted')).resolves.toMatchObject({
+      outcome: 'unknown',
+      code: 'delivery-unknown',
+    })
+    expect(cancel).toHaveBeenCalledTimes(1)
+    liveEvents = [{ type: 'turn/start', seq: 3, time: 3, data: { turn: 2 } }]
+    const second = new RemoteSessionReadModel({
+      nodeId: 'pc-a',
+      controller: controller as never,
+      sessions: sessions as never,
+      statePath,
+    })
+    await expect(second.stop('s-1', 'stop-persisted')).resolves.toMatchObject({
+      outcome: 'unknown',
+      code: 'stop-reconciled-unknown',
+    })
+    expect(cancel).toHaveBeenCalledTimes(1)
+  })
+
+  it('refuses to execute when command state cannot be persisted', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ra-persist-fail-'))
+    tempDirs.push(dir)
+    const h = makeHarness({ statePath: dir })
+    await expect(
+      h.model.action({ action: 'rename', requestId: 'persist-fail', sessionId: 's-1', title: 'X' }),
+    ).rejects.toMatchObject({ code: 'state-persist-failed' })
+    expect(h.controller.rename).not.toHaveBeenCalled()
+  })
 })

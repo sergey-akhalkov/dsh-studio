@@ -100,6 +100,7 @@ const DEFINITE_COMMAND_REFUSALS = new Set([
   'unknown-owner-device',
   'origin-mismatch',
   'address-mismatch',
+  'payload-too-large',
 ])
 
 function transportOutcome(

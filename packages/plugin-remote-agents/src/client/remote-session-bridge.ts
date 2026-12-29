@@ -999,20 +999,17 @@ class RemoteSession {
     | { readonly ok: true; readonly result: unknown }
     | { readonly ok: false; readonly error: { readonly code: string; readonly message: string } }
   > {
-    const requestId =
-      typeof body.requestId === 'string' && body.requestId !== ''
-        ? body.requestId
-        : typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-          ? crypto.randomUUID()
-          : `ra-${Date.now()}`
+    const payload = { sessionId: this.target.sessionId, ...body }
+    const { requestId, signature } = this.bridge.requestIdFor(this.target.nodeId, payload)
     try {
       const outcome = await sessionAction(
         this.target.nodeId,
-        { ...body, requestId },
+        { ...payload, requestId },
         this.address(),
         signal,
       )
       if (outcome.outcome !== 'accepted') {
+        this.bridge.trackActionOutcome(signature, requestId, outcome.outcome === 'unknown')
         return {
           ok: false,
           error: {
@@ -1023,6 +1020,7 @@ class RemoteSession {
           },
         }
       }
+      this.bridge.trackActionOutcome(signature, requestId, false)
       return { ok: true, result: outcome.result }
     } catch (error) {
       const cause = error as { code?: unknown; message?: unknown; name?: unknown }
@@ -1033,6 +1031,7 @@ class RemoteSession {
             ? 'aborted'
             : 'delivery-unknown'
       const message = typeof cause.message === 'string' ? cause.message : 'remote action failed'
+      this.bridge.trackActionOutcome(signature, requestId, !DEFINITE_ACTION_CODES.has(code))
       return { ok: false, error: { code, message } }
     }
   }
@@ -1121,6 +1120,7 @@ interface NativeSessionManager {
 interface NativeSessions {
   readonly list: NativeStore
   readonly manager: NativeSessionManager
+  retain?(target: unknown, options?: unknown): unknown
   create?(opts?: Record<string, unknown>): Promise<unknown>
   refresh?(): Promise<void>
   refreshProjections?(sessionId: string): Promise<void>
@@ -1202,6 +1202,41 @@ function bytesToBase64(bytes: Uint8Array): string {
   }
   return btoa(binary)
 }
+
+function canonicalActionValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((item) => canonicalActionValue(item))
+  if (typeof value === 'object' && value !== null) {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .filter(([, entry]) => entry !== undefined)
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([key, entry]) => [key, canonicalActionValue(entry)]),
+    )
+  }
+  return value
+}
+
+function actionSignature(nodeId: string, body: Record<string, unknown>): string {
+  const { requestId: _requestId, ...rest } = body
+  return `${nodeId}\u0000${JSON.stringify(canonicalActionValue(rest))}`
+}
+
+const DEFINITE_ACTION_CODES = new Set([
+  'invalid-request',
+  'forbidden',
+  'not-trusted',
+  'node-revoked',
+  'node-offline',
+  'owner-proof-required',
+  'invalid-proof',
+  'interaction-not-found',
+  'interaction-closed',
+  'request-id-conflict',
+  'unconfigured',
+  'address-mismatch',
+  'payload-too-large',
+  'workspace/remote-workspace-readonly',
+])
 
 async function uploadBytesOf(data: unknown): Promise<Uint8Array | null> {
   if (data instanceof Uint8Array) return data
@@ -1312,6 +1347,7 @@ export class RemoteSessionBridge {
   private readonly archivedOverrides = new Map<string, boolean>()
   private readonly pinnedOverrides = new Map<string, boolean>()
   private readonly pendingInteractions = new Map<string, readonly BridgeInteraction[]>()
+  private readonly unknownRequestIds = new Map<string, string>()
   private workspacesWrapped = false
   private lastWorkspaceView:
     | { readonly local: unknown; readonly catalog: unknown; readonly merged: unknown }
@@ -1396,6 +1432,53 @@ export class RemoteSessionBridge {
     this.uninstall.push(() => {
       manager.drop = originalDrop
     })
+
+    const sessionsRecord = sessions as unknown as Record<string, unknown>
+    const originalRetain =
+      typeof sessionsRecord.retain === 'function'
+        ? (sessionsRecord.retain as (...args: unknown[]) => unknown).bind(sessions)
+        : undefined
+    const retainDescriptor = Object.getOwnPropertyDescriptor(sessionsRecord, 'retain')
+    if (originalRetain !== undefined) {
+      const wrappedRetain = (target: unknown, options?: unknown): unknown => {
+        if (
+          typeof options === 'object' &&
+          options !== null &&
+          (options as { readonly source?: unknown }).source === 'mainView'
+        ) {
+          if (typeof target === 'string') {
+            const decoded = decodeTarget(target)
+            if (decoded !== null) {
+              this.markActive(
+                this.resolveTarget(target) ?? {
+                  nodeId: decoded.nodeId,
+                  sessionId: decoded.sessionId,
+                },
+              )
+            } else if (this.active.getSnapshot() !== null) {
+              this.markActive(null)
+            }
+          } else if (this.active.getSnapshot() !== null) {
+            this.markActive(null)
+          }
+        }
+        return originalRetain(target, options)
+      }
+      try {
+        Object.defineProperty(sessionsRecord, 'retain', {
+          configurable: true,
+          enumerable: true,
+          writable: true,
+          value: wrappedRetain,
+        })
+        this.uninstall.push(() => {
+          if (retainDescriptor === undefined) Reflect.deleteProperty(sessionsRecord, 'retain')
+          else Object.defineProperty(sessionsRecord, 'retain', retainDescriptor)
+        })
+      } catch {
+        // A frozen service keeps its native active-selection behavior.
+      }
+    }
 
     const originalRefreshProjections = manager.refreshProjections?.bind(manager)
     if (
@@ -1813,7 +1896,21 @@ export class RemoteSessionBridge {
 
   /** Publish the active remote target when the native UI selects one. */
   markActive(target: RemoteTarget | null): void {
+    const previous = this.active.getSnapshot()
     this.active.set(target)
+    const previousKey =
+      previous === null ? null : `${previous.nodeId}\u0000${previous.instanceId ?? ''}`
+    const nextKey = target === null ? null : `${target.nodeId}\u0000${target.instanceId ?? ''}`
+    if (previousKey !== nextKey) {
+      try {
+        const directories = this.scope?.get('modelDirectories') as
+          | { refreshCatalog?: () => Promise<void> }
+          | undefined
+        void directories?.refreshCatalog?.().catch(() => undefined)
+      } catch {
+        // Model selection refresh is optional for this composition.
+      }
+    }
   }
 
   private syncNativeAdapters(): void {
@@ -2509,6 +2606,32 @@ export class RemoteSessionBridge {
     }
   }
 
+  requestIdFor(
+    nodeId: string,
+    body: Record<string, unknown>,
+  ): { readonly requestId: string; readonly signature?: string } {
+    if (typeof body.requestId === 'string' && body.requestId !== '') {
+      return { requestId: body.requestId }
+    }
+    const signature = actionSignature(nodeId, body)
+    const existing = this.unknownRequestIds.get(signature)
+    if (existing !== undefined) return { requestId: existing, signature }
+    const requestId =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `ra-${Date.now()}`
+    return { requestId, signature }
+  }
+
+  trackActionOutcome(signature: string | undefined, requestId: string, uncertain: boolean): void {
+    if (signature === undefined) return
+    if (uncertain) {
+      this.unknownRequestIds.set(signature, requestId)
+    } else if (this.unknownRequestIds.get(signature) === requestId) {
+      this.unknownRequestIds.delete(signature)
+    }
+  }
+
   private async performRemoteAction(
     nodeId: string,
     body: Record<string, unknown>,
@@ -2517,12 +2640,7 @@ export class RemoteSessionBridge {
     | { readonly ok: true; readonly result: unknown }
     | { readonly ok: false; readonly error: { readonly code: string; readonly message: string } }
   > {
-    const requestId =
-      typeof body.requestId === 'string' && body.requestId !== ''
-        ? body.requestId
-        : typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-          ? crypto.randomUUID()
-          : `ra-${Date.now()}`
+    const { requestId, signature } = this.requestIdFor(nodeId, body)
     try {
       const outcome = await sessionAction(
         nodeId,
@@ -2531,21 +2649,26 @@ export class RemoteSessionBridge {
         signal,
       )
       if (outcome.outcome !== 'accepted') {
+        this.trackActionOutcome(signature, requestId, outcome.outcome === 'unknown')
         return this.errorResult(
           outcome.code ??
             (outcome.outcome === 'refused' ? 'remote-action-refused' : 'delivery-unknown'),
           outcome.message ?? `remote action ${outcome.outcome}`,
         )
       }
+      this.trackActionOutcome(signature, requestId, false)
       return { ok: true, result: outcome.result }
     } catch (error) {
       const cause = error as { code?: unknown; message?: unknown; name?: unknown }
-      return this.errorResult(
+      const code =
         typeof cause.code === 'string'
           ? cause.code
           : cause.name === 'AbortError'
             ? 'aborted'
-            : 'delivery-unknown',
+            : 'delivery-unknown'
+      this.trackActionOutcome(signature, requestId, !DEFINITE_ACTION_CODES.has(code))
+      return this.errorResult(
+        code,
         typeof cause.message === 'string' ? cause.message : 'remote action failed',
       )
     }
@@ -2727,22 +2850,17 @@ export class RemoteSessionBridge {
               readonly value?: { readonly presets?: readonly Record<string, unknown>[] }
             }
             if (result?.ok !== true || result.value === undefined) return result
-            const presets = [...(result.value.presets ?? [])]
-            const seen = new Set(presets.map((preset) => String(preset.id)))
-            for (const catalog of this.remoteCatalogs()) {
-              for (const preset of catalog.presets ?? []) {
-                if (seen.has(preset.id)) continue
-                seen.add(preset.id)
-                presets.push({
-                  id: preset.id,
-                  ...(preset.name === undefined ? {} : { name: preset.name }),
-                  ...(preset.description === undefined ? {} : { description: preset.description }),
-                  ...(preset.broken === undefined ? {} : { broken: preset.broken }),
-                  ...(preset.isDefault === undefined ? {} : { isDefault: preset.isDefault }),
-                  source: catalog.hostName ?? catalog.nodeId,
-                })
-              }
-            }
+            const active = this.active.getSnapshot()
+            if (active === null) return result
+            const catalog = this.remoteCatalogs().find((item) => item.nodeId === active.nodeId)
+            const presets = (catalog?.presets ?? []).map((preset) => ({
+              id: preset.id,
+              ...(preset.name === undefined ? {} : { name: preset.name }),
+              ...(preset.description === undefined ? {} : { description: preset.description }),
+              ...(preset.broken === undefined ? {} : { broken: preset.broken }),
+              ...(preset.isDefault === undefined ? {} : { isDefault: preset.isDefault }),
+              source: catalog?.hostName ?? active.nodeId,
+            }))
             return { ...result, value: { ...result.value, presets } }
           })()
         }
@@ -2774,34 +2892,40 @@ export class RemoteSessionBridge {
               }[]
             }
           }
-          if (
-            result?.ok !== true ||
-            result.value === undefined ||
-            this.remoteCatalogs().length === 0
-          ) {
+          if (result?.ok !== true || result.value === undefined) {
             return result
           }
-          const groups = (result.value.groups ?? []).map((group) => ({
-            ...group,
-            models: [...group.models],
-          }))
-          for (const catalog of this.remoteCatalogs()) {
-            for (const model of catalog.models ?? []) {
-              let group = groups.find((item) => item.id === model.provider)
-              if (group === undefined) {
-                group = { id: model.provider, name: model.provider, models: [] }
-                groups.push(group)
-              }
-              if (group.models.some((item) => item.id === model.id)) continue
-              group.models.push({
-                id: model.id,
-                name: model.name ?? model.id,
-                ...(model.description === undefined ? {} : { description: model.description }),
-                ...(model.badge === undefined ? {} : { badge: model.badge }),
-              })
+          const active = this.active.getSnapshot()
+          if (active === null) return result
+          const catalog = this.remoteCatalogs().find((item) => item.nodeId === active.nodeId)
+          const groups: {
+            id: string
+            name: string
+            models: Record<string, unknown>[]
+          }[] = []
+          for (const model of catalog?.models ?? []) {
+            let group = groups.find((item) => item.id === model.provider)
+            if (group === undefined) {
+              group = { id: model.provider, name: model.provider, models: [] }
+              groups.push(group)
             }
+            if (group.models.some((item) => item.id === model.id)) continue
+            group.models.push({
+              id: model.id,
+              name: model.name ?? model.id,
+              ...(model.description === undefined ? {} : { description: model.description }),
+              ...(model.badge === undefined ? {} : { badge: model.badge }),
+            })
           }
-          return { ...result, value: { ...result.value, groups } }
+          return {
+            ...result,
+            value: {
+              ...result.value,
+              groups,
+              routableProviders: groups.map((group) => group.id),
+              failures: [],
+            },
+          }
         })()
       }
       this.replaceNamespaceMethod(record, key, wrapped)

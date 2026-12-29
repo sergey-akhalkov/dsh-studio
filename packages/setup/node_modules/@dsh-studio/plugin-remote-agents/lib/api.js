@@ -70,6 +70,7 @@ const DEFINITE_COMMAND_REFUSALS = new Set([
     'unknown-owner-device',
     'origin-mismatch',
     'address-mismatch',
+    'payload-too-large',
 ]);
 function transportOutcome(error, requestId, sessionId) {
     const code = typeof error === 'object' && error !== null && 'code' in error

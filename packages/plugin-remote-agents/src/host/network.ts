@@ -276,7 +276,9 @@ export function createHostMeshTransport(
     ...(config?.requestTimeoutMs === undefined
       ? {}
       : { requestTimeoutMs: config.requestTimeoutMs }),
-    ...(config?.maxBodyBytes === undefined ? {} : { maxBodyBytes: config.maxBodyBytes }),
+    // Uploads and large prompts are base64 JSON actions; keep the request bound
+    // aligned with the response bound instead of MeshTransport's 1 MiB default.
+    maxBodyBytes: config?.maxBodyBytes ?? MAX_RESPONSE_BYTES,
     maxResponseBytes: MAX_RESPONSE_BYTES,
   })
 }
@@ -295,7 +297,7 @@ export function createManagedMeshTransport(
     ...(network.requestTimeoutMs === undefined
       ? {}
       : { requestTimeoutMs: network.requestTimeoutMs }),
-    ...(network.maxBodyBytes === undefined ? {} : { maxBodyBytes: network.maxBodyBytes }),
+    maxBodyBytes: network.maxBodyBytes ?? MAX_RESPONSE_BYTES,
     maxResponseBytes: MAX_RESPONSE_BYTES,
   })
 }
