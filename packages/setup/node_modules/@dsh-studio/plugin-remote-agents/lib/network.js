@@ -28,6 +28,8 @@ export const REMOTE_AGENTS_RPC_METHODS = {
     remoteDecision: 'remote-agents.remote.decision',
 };
 const ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+// Session catalogs grow with history and easily exceed MeshTransport's 1 MiB default.
+const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -205,6 +207,7 @@ export function createHostMeshTransport(config, nodeId) {
             ? {}
             : { requestTimeoutMs: config.requestTimeoutMs }),
         ...(config?.maxBodyBytes === undefined ? {} : { maxBodyBytes: config.maxBodyBytes }),
+        maxResponseBytes: MAX_RESPONSE_BYTES,
     });
 }
 /** Authenticated mesh transport backed by plugin-generated managed network material. */
@@ -219,6 +222,7 @@ export function createManagedMeshTransport(network, nodeId) {
             ? {}
             : { requestTimeoutMs: network.requestTimeoutMs }),
         ...(network.maxBodyBytes === undefined ? {} : { maxBodyBytes: network.maxBodyBytes }),
+        maxResponseBytes: MAX_RESPONSE_BYTES,
     });
 }
 /** Optional UDP discovery, advertising this node only as a join candidate. */

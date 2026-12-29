@@ -75,6 +75,9 @@ export interface HostNetworkConfig {
 
 const ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/
 
+// Session catalogs grow with history and easily exceed MeshTransport's 1 MiB default.
+const MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
@@ -272,6 +275,7 @@ export function createHostMeshTransport(
       ? {}
       : { requestTimeoutMs: config.requestTimeoutMs }),
     ...(config?.maxBodyBytes === undefined ? {} : { maxBodyBytes: config.maxBodyBytes }),
+    maxResponseBytes: MAX_RESPONSE_BYTES,
   })
 }
 
@@ -290,6 +294,7 @@ export function createManagedMeshTransport(
       ? {}
       : { requestTimeoutMs: network.requestTimeoutMs }),
     ...(network.maxBodyBytes === undefined ? {} : { maxBodyBytes: network.maxBodyBytes }),
+    maxResponseBytes: MAX_RESPONSE_BYTES,
   })
 }
 
