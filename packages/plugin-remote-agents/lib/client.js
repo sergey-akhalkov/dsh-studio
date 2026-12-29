@@ -4067,6 +4067,25 @@ window.__ModuleLoader__.load({
         this.wrappedNamespaceFlags.add(key);
         return true;
       }
+      replaceNamespaceMethod(record, key, wrapped) {
+        const descriptor = Object.getOwnPropertyDescriptor(record, key);
+        try {
+          Object.defineProperty(record, key, {
+            configurable: true,
+            enumerable: true,
+            writable: true,
+            value: wrapped
+          });
+        } catch {
+          return;
+        }
+        this.adapterUndo.push(() => {
+          const current = Object.getOwnPropertyDescriptor(record, key);
+          if (current === void 0 || current.value !== wrapped) return;
+          if (descriptor !== void 0) Object.defineProperty(record, key, descriptor);
+          else delete record[key];
+        });
+      }
       wrapSessionUiNamespace(namespace, kind) {
         if (typeof namespace !== "object" || namespace === null || !this.claimNamespace(`session-ui:${kind}`)) {
           return;
@@ -4576,13 +4595,7 @@ window.__ModuleLoader__.load({
               )
             );
           };
-          try {
-            record[key] = wrapped;
-            this.adapterUndo.push(() => {
-              if (record[key] === wrapped) record[key] = value;
-            });
-          } catch {
-          }
+          this.replaceNamespaceMethod(record, key, wrapped);
         }
       }
       wrapSessionNamespace(namespace) {
@@ -4644,13 +4657,7 @@ window.__ModuleLoader__.load({
             }
             return original(...args);
           };
-          try {
-            record[key] = wrapped;
-            this.adapterUndo.push(() => {
-              if (record[key] === wrapped) record[key] = value;
-            });
-          } catch {
-          }
+          this.replaceNamespaceMethod(record, key, wrapped);
         }
       }
       wrapModelsNamespace(namespace) {
@@ -4692,13 +4699,7 @@ window.__ModuleLoader__.load({
               return { ...result, value: { ...result.value, groups } };
             })();
           };
-          try {
-            record[key] = wrapped;
-            this.adapterUndo.push(() => {
-              if (record[key] === wrapped) record[key] = value;
-            });
-          } catch {
-          }
+          this.replaceNamespaceMethod(record, key, wrapped);
         }
       }
       wrapSessionNamespaceInner(namespace) {
@@ -4713,14 +4714,12 @@ window.__ModuleLoader__.load({
           const original = value.bind(namespace);
           originalMethods.set(key, original);
           if (key === "searchStream") {
-            const wrapped2 = (request, signal) => this.searchSessions(original, request, signal);
-            try {
-              record[key] = wrapped2;
-              this.adapterUndo.push(() => {
-                if (record[key] === wrapped2) record[key] = value;
-              });
-            } catch {
-            }
+            const wrapped2 = (...args) => this.searchSessions(
+              original,
+              args[0] ?? {},
+              args[1]
+            );
+            this.replaceNamespaceMethod(record, key, wrapped2);
             continue;
           }
           const wrapped = (...args) => {
@@ -4748,13 +4747,7 @@ window.__ModuleLoader__.load({
               signal
             );
           };
-          try {
-            record[key] = wrapped;
-            this.adapterUndo.push(() => {
-              if (record[key] === wrapped) record[key] = value;
-            });
-          } catch {
-          }
+          this.replaceNamespaceMethod(record, key, wrapped);
         }
       }
       async routeSessionNamespace(key, nodeId, rawSessionId, rawWorkspaceId, request, signal) {
@@ -5038,13 +5031,7 @@ window.__ModuleLoader__.load({
             if (!remote) return original(...args);
             return this.routeWorkspaceNamespace(key, request, original, args);
           };
-          try {
-            record[key] = wrapped;
-            this.adapterUndo.push(() => {
-              if (record[key] === wrapped) record[key] = value;
-            });
-          } catch {
-          }
+          this.replaceNamespaceMethod(record, key, wrapped);
         }
       }
       async routeWorkspaceNamespace(key, request, original, args) {

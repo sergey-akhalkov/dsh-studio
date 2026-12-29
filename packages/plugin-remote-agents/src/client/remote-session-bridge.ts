@@ -1806,6 +1806,32 @@ export class RemoteSessionBridge {
     return true
   }
 
+  private replaceNamespaceMethod(
+    record: Record<string, unknown>,
+    key: string,
+    wrapped: (...args: unknown[]) => unknown,
+  ): void {
+    const descriptor = Object.getOwnPropertyDescriptor(record, key)
+    try {
+      // Typert installs namespace methods as getter-only accessors, so plain
+      // assignment throws; replace the descriptor and restore it on dispose.
+      Object.defineProperty(record, key, {
+        configurable: true,
+        enumerable: true,
+        writable: true,
+        value: wrapped,
+      })
+    } catch {
+      return
+    }
+    this.adapterUndo.push(() => {
+      const current = Object.getOwnPropertyDescriptor(record, key)
+      if (current === undefined || current.value !== wrapped) return
+      if (descriptor !== undefined) Object.defineProperty(record, key, descriptor)
+      else delete record[key]
+    })
+  }
+
   private wrapSessionUiNamespace(namespace: unknown, kind: 'forge' | 'worktree'): void {
     if (
       typeof namespace !== 'object' ||
@@ -2453,14 +2479,7 @@ export class RemoteSessionBridge {
           ),
         )
       }
-      try {
-        record[key] = wrapped
-        this.adapterUndo.push(() => {
-          if (record[key] === wrapped) record[key] = value
-        })
-      } catch {
-        // Frozen namespace keeps its native behavior.
-      }
+      this.replaceNamespaceMethod(record, key, wrapped)
     }
   }
 
@@ -2531,14 +2550,7 @@ export class RemoteSessionBridge {
         }
         return original(...args)
       }
-      try {
-        record[key] = wrapped
-        this.adapterUndo.push(() => {
-          if (record[key] === wrapped) record[key] = value
-        })
-      } catch {
-        // Frozen namespace keeps its native behavior.
-      }
+      this.replaceNamespaceMethod(record, key, wrapped)
     }
   }
 
@@ -2594,14 +2606,7 @@ export class RemoteSessionBridge {
           return { ...result, value: { ...result.value, groups } }
         })()
       }
-      try {
-        record[key] = wrapped
-        this.adapterUndo.push(() => {
-          if (record[key] === wrapped) record[key] = value
-        })
-      } catch {
-        // Frozen namespace keeps its native behavior.
-      }
+      this.replaceNamespaceMethod(record, key, wrapped)
     }
   }
 
@@ -2617,18 +2622,13 @@ export class RemoteSessionBridge {
       const original = (value as (...args: unknown[]) => unknown).bind(namespace)
       originalMethods.set(key, original)
       if (key === 'searchStream') {
-        const wrapped = (
-          request: Record<string, unknown>,
-          signal: AbortSignal,
-        ): AsyncIterable<unknown> => this.searchSessions(original, request, signal)
-        try {
-          record[key] = wrapped
-          this.adapterUndo.push(() => {
-            if (record[key] === wrapped) record[key] = value
-          })
-        } catch {
-          // Frozen namespace keeps its native behavior.
-        }
+        const wrapped = (...args: unknown[]): unknown =>
+          this.searchSessions(
+            original,
+            (args[0] ?? {}) as Record<string, unknown>,
+            args[1] as AbortSignal,
+          )
+        this.replaceNamespaceMethod(record, key, wrapped)
         continue
       }
       const wrapped = (...args: unknown[]): unknown => {
@@ -2663,14 +2663,7 @@ export class RemoteSessionBridge {
           signal,
         )
       }
-      try {
-        record[key] = wrapped
-        this.adapterUndo.push(() => {
-          if (record[key] === wrapped) record[key] = value
-        })
-      } catch {
-        // Frozen namespace keeps its native behavior.
-      }
+      this.replaceNamespaceMethod(record, key, wrapped)
     }
   }
 
@@ -3024,14 +3017,7 @@ export class RemoteSessionBridge {
         if (!remote) return original(...args)
         return this.routeWorkspaceNamespace(key, request, original, args)
       }
-      try {
-        record[key] = wrapped
-        this.adapterUndo.push(() => {
-          if (record[key] === wrapped) record[key] = value
-        })
-      } catch {
-        // Frozen namespace keeps its native behavior.
-      }
+      this.replaceNamespaceMethod(record, key, wrapped)
     }
   }
 
