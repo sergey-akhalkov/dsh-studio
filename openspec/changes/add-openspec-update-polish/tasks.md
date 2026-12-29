@@ -45,7 +45,7 @@
 - [x] 2.3 Conformance — map every delta requirement and scenario, proposal goal and design
   decision to guidance, source, tests and check evidence; record the matrix in
   `openspec/changes/add-openspec-update-polish/reviews/conformance.md`.
-- [ ] 2.4 Full gate — run `pnpm verify:changed` (static checks plus affected package tests,
+- [x] 2.4 Full gate — run `pnpm verify:changed` (static checks plus affected package tests,
   including the setup suite selected by the plugin manifest change); if hooks change code or the
   platform base, rerun affected checks and review; record results in
   `openspec/changes/add-openspec-update-polish/reviews/full-gate.md`.
