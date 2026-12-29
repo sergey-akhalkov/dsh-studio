@@ -109,6 +109,8 @@ type HostServices = Pick<
   'controller' | 'sessions' | 'sessionTitle' | 'sessionQuery' | 'workspaceRegistry' | 'agentPresets'
 > & {
   readonly sessionProjections?: RemoteReadModelOptions['sessionProjections']
+  readonly llm?: RemoteReadModelOptions['llm']
+  readonly sessionCommands?: RemoteReadModelOptions['sessionCommands']
 }
 
 /**
@@ -137,6 +139,12 @@ function workerServices(ctx: HostContextLike): HostServices {
     },
     get agentPresets() {
       return ctx.get('agentPresets') as NodeAdapterOptions['agentPresets']
+    },
+    get llm() {
+      return ctx.get('llm') as RemoteReadModelOptions['llm']
+    },
+    get sessionCommands() {
+      return ctx.get('commands') as RemoteReadModelOptions['sessionCommands']
     },
   }
 }

@@ -23,6 +23,7 @@ export declare const REMOTE_AGENTS_RPC_METHODS: {
     readonly remoteStop: "remote-agents.remote.stop";
     readonly remoteDecision: "remote-agents.remote.decision";
     readonly remoteSessionUi: "remote-agents.remote.sessionUi";
+    readonly remoteSessionAction: "remote-agents.remote.sessionAction";
 };
 export interface HostNetworkTlsConfig {
     readonly caPath: string;

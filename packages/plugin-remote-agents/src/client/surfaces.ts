@@ -3,14 +3,13 @@ import type { Translate } from './locale.js'
 import { installRemoteSessionBridge, type RemoteSessionBridge } from './remote-session-bridge.js'
 import type { HostRuntime } from './state.js'
 import { Store, workspacesFlag } from './state.js'
-import {
-  type ClientContext,
-  type ClientScope,
-  type LayoutService,
-  REMOTE_PANEL_ID,
-  type SessionPanelActivitiesService,
-  type SlotsService,
-  type UiWorkspaceLike,
+import type {
+  ClientContext,
+  ClientScope,
+  LayoutService,
+  SessionPanelActivitiesService,
+  SlotsService,
+  UiWorkspaceLike,
 } from './types.js'
 
 export const name = '@dsh-studio/plugin-remote-agents'
@@ -93,25 +92,6 @@ export function registerClientSurfaces(
         release = undefined
       }
     }, 'remote agents workspace groups')
-  })
-
-  // One keyed main panel; per-address state lives in the plugin store.
-  ctx.inject(['slots', 'layout', 'uiWorkspace'], (scope) => {
-    const slots = service<SlotsService>(scope, 'slots')
-    const layout = service<LayoutService>(scope, 'layout')
-    if (slots === undefined || layout === undefined) return
-    const uiWorkspace = service<UiWorkspaceLike>(scope, 'uiWorkspace')
-    const Panel = () => components.remotePanel({ layout, uiWorkspace, bridge })
-    scope.effect(
-      () =>
-        slots.inject('main', () =>
-          slots.register(
-            { name: 'main', key: REMOTE_PANEL_ID },
-            Panel as (props: never) => unknown,
-          ),
-        ),
-      'remote agents main panel',
-    )
   })
 
   // Native local lead/helper relation sections through two activity sources.

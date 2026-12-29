@@ -15,7 +15,7 @@ import { RemoteJoinCoordinator } from './join.js';
 import { applyLeadReplicatedCommand, initialLeadReplicatedState, RemoteAgentsLeadService, } from './lead.js';
 import { createDeferredMeshRaftTransport, createHostDiscovery, createHostJoinTargetDiscovery, createHostMeshTransport, createManagedMeshTransport, DEFAULT_JOIN_DISCOVERY_PORT, parseDiscovery, parseHostNetworkConfig, REMOTE_AGENTS_RPC_METHODS, } from './network.js';
 import { resolveOwnerOrigin } from './owner-verification.js';
-import { assertHostAddress, RemoteSessionReadModel, } from './read-model.js';
+import { assertHostAddress, ReadModelError, RemoteSessionReadModel, } from './read-model.js';
 import { applyRemoteDecision, RemoteDecisionError } from './remote-decision.js';
 import { RemoteSessionUiReader, } from './session-ui.js';
 import { createOrchestrationTools, } from './tools.js';
@@ -421,6 +421,9 @@ export class RemoteAgentsHostRuntime {
                     allowedWorkspaceIds: this.options.readModelAccess.allowedWorkspaceIds,
                 }),
             ...(this.options.readModelServices ?? {}),
+            ...(this.options.stateDir === undefined
+                ? {}
+                : { statePath: join(this.options.stateDir, 'remote-session-actions.json') }),
             interactions: this.interactions,
             relations: () => this.relationLinks(),
             ...(this.options.wallClock === undefined ? {} : { now: this.options.wallClock }),
@@ -1043,6 +1046,32 @@ export class RemoteAgentsHostRuntime {
             });
             await this.readModel.assertSessionAllowed(params.sessionId);
             return await this.readSessionUi(params.kind, params.sessionId, params.revisit === true);
+        }));
+        mesh.register(REMOTE_AGENTS_RPC_METHODS.remoteSessionAction, guarded(async (params, from) => {
+            this.cluster.assertPeerAuthorized(from);
+            if (!isRecord(params) ||
+                typeof params.action !== 'string' ||
+                typeof params.requestId !== 'string') {
+                throw new ClusterError('invalid-request', 'action and request id are required');
+            }
+            assertHostAddress(this.readModel, {
+                ...(typeof params.nodeId === 'string' ? { nodeId: params.nodeId } : {}),
+                ...(typeof params.clusterId === 'string' ? { clusterId: params.clusterId } : {}),
+                ...(typeof params.profileId === 'string' ? { profileId: params.profileId } : {}),
+                ...(typeof params.instanceId === 'string' ? { instanceId: params.instanceId } : {}),
+            });
+            if (typeof params.sessionId === 'string') {
+                await this.touchRemoteWatch(from, params.sessionId);
+            }
+            try {
+                return await this.readModel.action(params);
+            }
+            catch (error) {
+                if (error instanceof ReadModelError) {
+                    throw new ClusterError(error.code, error.message);
+                }
+                throw error;
+            }
         }));
     }
     createLeadRelay() {

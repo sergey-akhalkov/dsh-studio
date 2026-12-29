@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createActivityDefinitions } from '../../src/client/activities.js'
+import { encodeRemoteSessionId } from '../../src/client/remote-session-bridge.js'
 import { type HostRuntime, remoteAddressKey, remoteSelection } from '../../src/client/state.js'
 
 function host(localNodeId: string): HostRuntime {
@@ -90,14 +91,16 @@ describe('remote-agents Session panel activities', () => {
     expect(item?.details.description).toContain('Task: task-1')
     expect(listener).toHaveBeenCalled()
     item?.action.onClick()
-    expect(selectPanel).toHaveBeenCalledWith('remote-agents-session')
+    expect(openSession).toHaveBeenCalledWith(
+      encodeRemoteSessionId({ nodeId: 'pc-b', sessionId: 'helper-1' }),
+    )
     expect(remoteSelection.getSnapshot()).toMatchObject({
       nodeId: 'pc-b',
       sessionId: 'helper-1',
       role: 'helper',
       leadSessionId: 'lead-1',
     })
-    expect(openSession).not.toHaveBeenCalled()
+    expect(selectPanel).not.toHaveBeenCalled()
     dispose()
   })
 

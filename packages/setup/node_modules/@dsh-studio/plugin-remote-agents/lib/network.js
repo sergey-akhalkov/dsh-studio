@@ -27,6 +27,7 @@ export const REMOTE_AGENTS_RPC_METHODS = {
     remoteStop: 'remote-agents.remote.stop',
     remoteDecision: 'remote-agents.remote.decision',
     remoteSessionUi: 'remote-agents.remote.sessionUi',
+    remoteSessionAction: 'remote-agents.remote.sessionAction',
 };
 const ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 // Session catalogs grow with history and easily exceed MeshTransport's 1 MiB default.

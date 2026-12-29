@@ -17,6 +17,7 @@ export const ROUTES = {
     stream: `${API_BASE}/stream`,
     prompt: `${API_BASE}/prompt`,
     stop: `${API_BASE}/stop`,
+    action: `${API_BASE}/action`,
     decision: `${API_BASE}/decision`,
     sessionUi: `${API_BASE}/session-ui`,
     owner: `${API_BASE}/owner`,
@@ -605,6 +606,39 @@ export function registerRemoteAgentsRoutes(ctx, runtime, owner) {
             }
         },
     };
+    const actionRoute = {
+        path: ROUTES.action,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        async fetch(request) {
+            try {
+                const body = await readJson(request);
+                const nodeId = resolveNode(body.node);
+                const action = stringField(body, 'action');
+                const requestId = stringField(body, 'requestId');
+                const sessionId = typeof body.sessionId === 'string' ? body.sessionId : '';
+                const self = localNodeId();
+                const expected = bodyAddress(body, nodeId);
+                let outcome;
+                if (nodeId === self) {
+                    assertHostAddress(runtime.readModel, expected);
+                    outcome = await runtime.readModel.action({ ...body, action, requestId });
+                }
+                else {
+                    try {
+                        outcome = await runtime.requestPeer(nodeId, REMOTE_AGENTS_RPC_METHODS.remoteSessionAction, { ...body, action, requestId, ...expected }, 30_000);
+                    }
+                    catch (error) {
+                        outcome = transportOutcome(error, requestId, sessionId);
+                    }
+                }
+                return json(200, { ok: true, nodeId, outcome });
+            }
+            catch (error) {
+                return errorResponse(error);
+            }
+        },
+    };
     const sessionUiRoute = {
         path: ROUTES.sessionUi,
         methods: ['GET'],
@@ -1091,6 +1125,7 @@ export function registerRemoteAgentsRoutes(ctx, runtime, owner) {
         streamRoute,
         promptRoute,
         stopRoute,
+        actionRoute,
         decisionRoute,
         sessionUiRoute,
         ownerRoute,

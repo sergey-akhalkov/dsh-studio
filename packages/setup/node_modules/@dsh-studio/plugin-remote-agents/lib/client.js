@@ -386,6 +386,13 @@ window.__ModuleLoader__.load({
     }
     var get = (path) => requestJson(`${API_BASE}${path}`);
     var post = (path, body) => requestJson(`${API_BASE}${path}`, { method: "POST", body: JSON.stringify(body) });
+    async function postWithSignal(path, body, signal) {
+      return await requestJson(`${API_BASE}${path}`, {
+        method: "POST",
+        body: JSON.stringify(body),
+        ...signal === void 0 ? {} : { signal }
+      });
+    }
     async function fetchHostState() {
       const data = await get("/state");
       return {
@@ -439,6 +446,20 @@ window.__ModuleLoader__.load({
         ...address?.profileId === void 0 ? {} : { profileId: address.profileId },
         ...address?.instanceId === void 0 ? {} : { instanceId: address.instanceId }
       });
+      return data.outcome;
+    }
+    async function sessionAction(nodeId, body, address, signal) {
+      const data = await postWithSignal(
+        "/action",
+        {
+          node: nodeId,
+          ...body,
+          ...address?.clusterId === void 0 ? {} : { clusterId: address.clusterId },
+          ...address?.profileId === void 0 ? {} : { profileId: address.profileId },
+          ...address?.instanceId === void 0 ? {} : { instanceId: address.instanceId }
+        },
+        signal
+      );
       return data.outcome;
     }
     async function fetchSessionUi(nodeId, sessionId, kind, address, revisit = false) {
@@ -810,9 +831,6 @@ window.__ModuleLoader__.load({
           timer = void 0;
         }
       };
-    }
-    function sameRemoteTarget(left, right) {
-      return left !== null && right !== null && left.nodeId === right.nodeId && left.sessionId === right.sessionId && left.clusterId === right.clusterId && left.profileId === right.profileId && left.instanceId === right.instanceId;
     }
 
     // packages/plugin-remote-agents/src/client/interaction.ts
@@ -2804,147 +2822,6 @@ window.__ModuleLoader__.load({
     .ra-local-ws[draggable=true],.ra-session-row.local[draggable=true]{cursor:grab}
     `;
 
-    // packages/plugin-remote-agents/src/client/activities.ts
-    function itemStatus(row) {
-      if (row.attention) return "attention";
-      if (row.running) return "running";
-      if (row.status === "archived") return "canceled";
-      return "done";
-    }
-    function buildSource(kind, services, host, t) {
-      const sources = /* @__PURE__ */ new Map();
-      return (sessionId) => {
-        const existing = sources.get(sessionId);
-        if (existing !== void 0) return existing;
-        let snapshot = [];
-        let signature = "";
-        let timer;
-        const listeners = /* @__PURE__ */ new Set();
-        let inFlight = false;
-        const clearRows = () => {
-          if (snapshot.length === 0) return;
-          signature = "[]";
-          snapshot = [];
-          for (const listener of [...listeners]) listener();
-        };
-        const load = async () => {
-          if (inFlight) return;
-          inFlight = true;
-          try {
-            const hostState = host.state.getSnapshot();
-            if (!hostState.configured || hostState.error !== void 0) {
-              clearRows();
-              return;
-            }
-            const result = await fetchRelations(sessionId);
-            const rows = result.kind === "lead" && kind === "lead" || result.kind === "helper" && kind === "helper" ? result.rows : [];
-            const next = rows.map((row) => {
-              let onClick = () => void 0;
-              onClick = () => {
-                const localNodeId = host.state.getSnapshot().localNodeId;
-                if (row.nodeId === localNodeId) {
-                  remoteSelection.set(null);
-                  clearRemoteReturn();
-                  services.layout?.selectPanel(null);
-                  openLocalSession(services, row.sessionId);
-                  return;
-                }
-                clearRemoteReturn();
-                remoteSelection.set({
-                  nodeId: row.nodeId,
-                  sessionId: row.sessionId,
-                  title: row.title,
-                  ...row.clusterId === void 0 ? {} : { clusterId: row.clusterId },
-                  ...row.profileId === void 0 ? {} : { profileId: row.profileId },
-                  ...row.instanceId === void 0 ? {} : { instanceId: row.instanceId },
-                  ...row.workspaceId === void 0 ? {} : { workspaceId: row.workspaceId },
-                  ...row.role === void 0 ? {} : { role: row.role },
-                  ...row.leadSessionId === void 0 ? {} : { leadSessionId: row.leadSessionId },
-                  ...row.taskId === void 0 ? {} : { taskId: row.taskId }
-                });
-                services.layout?.selectPanel(REMOTE_PANEL_ID);
-              };
-              return {
-                id: remoteAddressKey(row),
-                status: itemStatus(row),
-                text: `${row.title} \xB7 ${row.nodeId}`,
-                ...row.updatedAt === void 0 ? {} : { time: row.updatedAt },
-                action: { kind: "goto", onClick },
-                details: {
-                  description: [
-                    t("PC: {node}", { node: row.nodeId }),
-                    ...row.taskId === void 0 ? [] : [t("Task: {task}", { task: row.taskId })],
-                    ...row.attention ? [t("Waiting for owner approval or answer")] : []
-                  ]
-                }
-              };
-            });
-            const nextSignature = JSON.stringify([
-              next.map((item) => [
-                item.id,
-                item.status,
-                item.text,
-                item.time,
-                item.details.description
-              ]),
-              rows.map((row) => [
-                row.role ?? "",
-                row.leadSessionId ?? "",
-                row.taskId ?? "",
-                row.workspaceId ?? ""
-              ])
-            ]);
-            if (nextSignature !== signature) {
-              signature = nextSignature;
-              snapshot = next;
-              for (const listener of [...listeners]) listener();
-            }
-          } catch {
-            clearRows();
-          } finally {
-            inFlight = false;
-          }
-        };
-        const source = {
-          getSnapshot: () => snapshot,
-          subscribe(listener) {
-            listeners.add(listener);
-            if (timer === void 0) {
-              void load();
-              timer = setInterval(() => void load(), 5e3);
-            }
-            return () => {
-              listeners.delete(listener);
-              if (listeners.size === 0 && timer !== void 0) {
-                clearInterval(timer);
-                timer = void 0;
-              }
-            };
-          }
-        };
-        sources.set(sessionId, source);
-        return source;
-      };
-    }
-    function createActivityDefinitions(services, host, t = translateEn) {
-      const leadSource = buildSource("lead", services, host, t);
-      const helperSource = buildSource("helper", services, host, t);
-      return [
-        {
-          id: "remote-agents",
-          order: 210,
-          title: () => t("Remote subordinary agents"),
-          observe: (sessionId) => leadSource(sessionId)
-        },
-        {
-          id: "remote-agents-lead",
-          order: 211,
-          title: () => t("Lead agent"),
-          observe: (sessionId) => helperSource(sessionId)
-        }
-      ];
-    }
-
     // packages/plugin-remote-agents/src/client/remote-session-bridge.ts
     var REMOTE_ID_PREFIX = "ra-";
     var NativeEventError = class extends Error {
@@ -3355,6 +3232,7 @@ window.__ModuleLoader__.load({
         const blank = metadata?.blank === true;
         const projectionValues = this.projections.values();
         this.observeSubmissions(entries, projectionValues);
+        this.bridge.capturePendingInteractions(this.target, result.pendingInteractions ?? []);
         this.publish({
           running: result.session?.running === true,
           ...result.session?.cwd === void 0 ? {} : { cwd: result.session.cwd },
@@ -3583,99 +3461,140 @@ window.__ModuleLoader__.load({
           if (observed) this.retireSubmission(requestId, true);
         }
       }
-      async prompt(content, _mode, _signal, requestId) {
+      async prompt(content, mode, signal, requestId) {
         const text = content.flatMap((part) => {
           if (typeof part !== "object" || part === null) return [];
-          const record = part;
-          return record.type === "text" && typeof record.text === "string" ? [record.text] : [];
+          const record2 = part;
+          return record2.type === "text" && typeof record2.text === "string" ? [record2.text] : [];
         }).join("\n");
-        if (content.some(
-          (part) => typeof part === "object" && part !== null && part.type !== "text"
-        )) {
-          return failure("attachments-unsupported", "Remote sessions do not accept attachments yet");
-        }
-        if (text.trim() === "") return failure("empty-prompt", "Prompt text is required");
         const id = requestId ?? (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `ra-${Date.now()}`);
-        try {
-          const outcome = await promptSession(
-            this.target.nodeId,
-            this.target.sessionId,
-            text,
-            id,
-            this.address()
-          );
-          if (outcome.outcome !== "accepted") {
-            this.publish({
-              promptError: {
-                op: "send",
-                error: {
-                  code: outcome.code ?? (outcome.outcome === "refused" ? "prompt-refused" : "delivery-unknown"),
-                  message: outcome.message ?? `prompt ${outcome.outcome}`
-                }
-              }
-            });
-            this.retireSubmission(id, false);
-            return failure(
-              outcome.code ?? (outcome.outcome === "refused" ? "prompt-refused" : "delivery-unknown"),
-              outcome.message ?? `prompt ${outcome.outcome}`
-            );
-          }
-          const record = this.submissions.get(id);
-          if (record !== void 0) this.acceptSubmission(record);
-          this.publish({ running: true, promptAttempted: true, blank: false, promptError: null });
-          return { ok: true, value: { accepted: true } };
-        } catch (error) {
-          const cause = error;
-          const code = typeof cause.code === "string" ? cause.code : "delivery-unknown";
-          const message = typeof cause.message === "string" ? cause.message : "prompt failed";
-          this.publish({ promptError: { op: "send", error: { code, message } } });
-          this.retireSubmission(id, false);
-          return failure(code, message);
+        const plainTextOnly = content.every(
+          (part) => typeof part === "object" && part !== null && part.type === "text"
+        );
+        if (content.length > 0 && plainTextOnly && text.trim() === "") {
+          return failure("empty-prompt", "Prompt text is required");
         }
+        let response;
+        if (plainTextOnly && mode === "queue") {
+          try {
+            const outcome = await promptSession(
+              this.target.nodeId,
+              this.target.sessionId,
+              text,
+              id,
+              this.address()
+            );
+            response = outcome.outcome === "accepted" ? { ok: true, result: void 0 } : {
+              ok: false,
+              error: {
+                code: outcome.code ?? (outcome.outcome === "refused" ? "prompt-refused" : "delivery-unknown"),
+                message: outcome.message ?? `prompt ${outcome.outcome}`
+              }
+            };
+          } catch (error) {
+            const cause = error;
+            response = {
+              ok: false,
+              error: {
+                code: typeof cause.code === "string" ? cause.code : "delivery-unknown",
+                message: typeof cause.message === "string" ? cause.message : "prompt failed"
+              }
+            };
+          }
+        } else {
+          response = await this.act({ action: "prompt", text, content, mode, requestId: id }, signal);
+        }
+        if (!response.ok) {
+          this.publish({ promptError: { op: "send", error: response.error } });
+          this.retireSubmission(id, false);
+          return failure(response.error.code, response.error.message);
+        }
+        const record = this.submissions.get(id);
+        if (record !== void 0) this.acceptSubmission(record);
+        this.publish({ running: true, promptAttempted: true, blank: false, promptError: null });
+        return { ok: true, value: { accepted: true } };
       }
       async cancel() {
         const requestId = `ra-stop-${Date.now()}`;
+        const response = await this.act({ action: "stop", requestId });
+        if (!response.ok) {
+          this.publish({ promptError: { op: "stop", error: response.error } });
+          return { ok: false, error: response.error };
+        }
+        this.publish({ running: false });
+        void this.pollNow(true);
+        return { ok: true, value: { accepted: true } };
+      }
+      async act(body, signal) {
+        const requestId = typeof body.requestId === "string" && body.requestId !== "" ? body.requestId : typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `ra-${Date.now()}`;
         try {
-          const outcome = await stopSession(
+          const outcome = await sessionAction(
             this.target.nodeId,
-            this.target.sessionId,
-            requestId,
-            this.address()
+            { ...body, requestId },
+            this.address(),
+            signal
           );
           if (outcome.outcome !== "accepted") {
-            const error = {
-              code: outcome.code ?? (outcome.outcome === "refused" ? "stop-refused" : "delivery-unknown"),
-              message: outcome.message ?? `stop ${outcome.outcome}`
+            return {
+              ok: false,
+              error: {
+                code: outcome.code ?? (outcome.outcome === "refused" ? "remote-action-refused" : "delivery-unknown"),
+                message: outcome.message ?? `remote action ${outcome.outcome}`
+              }
             };
-            this.publish({ promptError: { op: "stop", error } });
-            return { ok: false, error };
           }
-          void this.pollNow(true);
-          return { ok: true, value: { accepted: true } };
+          return { ok: true, result: outcome.result };
         } catch (error) {
-          const failure2 = error;
-          const mapped = {
-            code: typeof failure2.code === "string" ? failure2.code : "delivery-unknown",
-            message: typeof failure2.message === "string" ? failure2.message : "stop failed"
-          };
-          this.publish({ promptError: { op: "stop", error: mapped } });
-          return { ok: false, error: mapped };
+          const cause = error;
+          const code = typeof cause.code === "string" ? cause.code : cause.name === "AbortError" ? "aborted" : "delivery-unknown";
+          const message = typeof cause.message === "string" ? cause.message : "remote action failed";
+          return { ok: false, error: { code, message } };
         }
       }
-      async updateQueue() {
-        return failure("not-supported", "Queue steering is not available for remote sessions");
+      async updateQueue(itemId, action) {
+        const response = await this.act({ action: "updateQueue", itemId, queueAction: action });
+        if (!response.ok) return failure(response.error.code, response.error.message);
+        return { ok: true, value: { accepted: true } };
       }
       async resumeQueue() {
-        return failure("not-supported", "Queue resume is not available for remote sessions");
+        const response = await this.act({ action: "resumeQueue" });
+        if (!response.ok) return failure(response.error.code, response.error.message);
+        return { ok: true, value: { accepted: true } };
       }
-      async rename() {
-        return failure("not-supported", "Renaming remote sessions is not available yet");
+      async rename(title) {
+        const response = await this.act({ action: "rename", title });
+        if (!response.ok) return failure(response.error.code, response.error.message);
+        const result = response.result;
+        const acceptedTitle = typeof result?.title === "string" ? result.title : title;
+        const seq = typeof result?.seq === "number" ? result.seq : 0;
+        this.title = acceptedTitle;
+        this.bridge.updateActiveRow(this.sessionId, { title: acceptedTitle });
+        return { ok: true, value: { title: acceptedTitle, seq } };
       }
-      async command() {
-        return failure("not-supported", "Slash commands are not available for remote sessions yet");
+      async command(line) {
+        const response = await this.act({ action: "command", line });
+        if (!response.ok) return failure(response.error.code, response.error.message);
+        const result = response.result;
+        return {
+          ok: true,
+          value: { matched: typeof result?.matched === "boolean" ? result.matched : true }
+        };
       }
-      async readAttachment() {
-        return failure("not-supported", "Attachments are not available for remote sessions yet");
+      async readAttachment(attachment) {
+        const response = await this.act({ action: "attachment", attachment });
+        if (!response.ok) return failure(response.error.code, response.error.message);
+        const result = response.result;
+        if (typeof result?.data !== "string") {
+          return failure("invalid-response", "attachment response has no data");
+        }
+        try {
+          const binary = atob(result.data);
+          const data = new Uint8Array(binary.length);
+          for (let index = 0; index < binary.length; index += 1) data[index] = binary.charCodeAt(index);
+          return { ok: true, value: { attachment: result.attachment ?? attachment, data } };
+        } catch {
+          return failure("invalid-response", "attachment data is not valid base64");
+        }
       }
     };
     function encodeTarget(target) {
@@ -3696,6 +3615,46 @@ window.__ModuleLoader__.load({
         return null;
       }
       return null;
+    }
+    function encodeRemoteSessionId(target) {
+      return encodeTarget(target);
+    }
+    function decodeRemoteSessionId(id) {
+      return decodeTarget(id);
+    }
+    var REMOTE_WORKSPACE_PREFIX = "rw-";
+    var REMOTE_ENVIRONMENT_PREFIX = "re-";
+    function encodeComposite(prefix, nodeId, value) {
+      const encoded = btoa(JSON.stringify([nodeId, value])).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/u, "");
+      return `${prefix}${encoded}`;
+    }
+    function decodeComposite(prefix, id) {
+      if (!id.startsWith(prefix)) return null;
+      try {
+        let encoded = id.slice(prefix.length).replace(/-/g, "+").replace(/_/g, "/");
+        while (encoded.length % 4 !== 0) encoded += "=";
+        const parsed = JSON.parse(atob(encoded));
+        if (Array.isArray(parsed) && parsed.length === 2 && typeof parsed[0] === "string" && typeof parsed[1] === "string" && parsed[0] !== "" && parsed[1] !== "") {
+          return { nodeId: parsed[0], value: parsed[1] };
+        }
+      } catch {
+        return null;
+      }
+      return null;
+    }
+    function encodeWorkspace(nodeId, workspaceId) {
+      return encodeComposite(REMOTE_WORKSPACE_PREFIX, nodeId, workspaceId);
+    }
+    function decodeWorkspace(id) {
+      const decoded = decodeComposite(REMOTE_WORKSPACE_PREFIX, id);
+      return decoded === null ? null : { nodeId: decoded.nodeId, workspaceId: decoded.value };
+    }
+    function encodeEnvironment(nodeId, environmentId) {
+      return encodeComposite(REMOTE_ENVIRONMENT_PREFIX, nodeId, environmentId);
+    }
+    function decodeEnvironment(id) {
+      const decoded = decodeComposite(REMOTE_ENVIRONMENT_PREFIX, id);
+      return decoded === null ? null : { nodeId: decoded.nodeId, environmentId: decoded.value };
     }
     var RemoteSessionBridge = class {
       constructor(nativeSessions, host, scope) {
@@ -3766,6 +3725,8 @@ window.__ModuleLoader__.load({
         }
         this.offCatalog = this.host.catalog.subscribe(() => {
           this.refreshRowsFromCatalog();
+          this.invalidateWorkspaceCache();
+          this.notifyWorkspaces();
         });
         this.refreshRowsFromCatalog();
         this.syncNativeAdapters();
@@ -3788,6 +3749,13 @@ window.__ModuleLoader__.load({
       uninstall = [];
       offCatalog;
       wrappedNamespaces = /* @__PURE__ */ new WeakSet();
+      workspaceListeners = /* @__PURE__ */ new Set();
+      archivedOverrides = /* @__PURE__ */ new Map();
+      pinnedOverrides = /* @__PURE__ */ new Map();
+      pendingInteractions = /* @__PURE__ */ new Map();
+      lastWorkspaceView;
+      lastEnvironmentView;
+      wrappedWorkspacesService;
       wrappedWorkspaces;
       adapterTimer;
       adapterUndo = [];
@@ -3854,6 +3822,18 @@ window.__ModuleLoader__.load({
           target,
           title,
           running: catalogSession?.running ?? existing?.running ?? false,
+          ...(catalogSession?.workspaceId === void 0 ? existing?.workspaceId : encodeWorkspace(target.nodeId, catalogSession.workspaceId)) === void 0 ? {} : {
+            workspaceId: catalogSession?.workspaceId === void 0 ? existing?.workspaceId : encodeWorkspace(target.nodeId, catalogSession.workspaceId)
+          },
+          ...(catalogSession?.parentSessionId === void 0 ? existing?.parentSessionId : encodeTarget({ nodeId: target.nodeId, sessionId: catalogSession.parentSessionId })) === void 0 ? {} : {
+            parentSessionId: catalogSession?.parentSessionId === void 0 ? existing?.parentSessionId : encodeTarget({
+              nodeId: target.nodeId,
+              sessionId: catalogSession.parentSessionId
+            })
+          },
+          ...catalogSession === void 0 ? existing?.archived === void 0 ? {} : { archived: existing.archived } : { archived: this.archivedOverrides.get(id) ?? catalogSession.archived },
+          ...catalogSession === void 0 ? existing?.attention === void 0 ? {} : { attention: existing.attention } : { attention: catalogSession.attention },
+          ...(catalogSession?.role ?? existing?.role) === void 0 ? {} : { role: catalogSession?.role ?? existing?.role },
           ...(catalogSession?.projections?.values ?? existing?.projectionValues) === void 0 ? {} : {
             projectionValues: catalogSession?.projections?.values ?? existing?.projectionValues
           },
@@ -3867,6 +3847,46 @@ window.__ModuleLoader__.load({
       }
       refreshRowsFromCatalog() {
         let changed = false;
+        const snapshot = this.host.catalog.getSnapshot();
+        const catalogs = [
+          ...snapshot.local === void 0 ? [] : [snapshot.local],
+          ...snapshot.peers.flatMap((peer) => peer.catalog === void 0 ? [] : [peer.catalog])
+        ];
+        for (const catalog of catalogs) {
+          if (catalog.nodeId === this.host.state.getSnapshot().localNodeId) continue;
+          for (const row of [...catalog.sessions, ...catalog.subagents]) {
+            const id = encodeTarget({ nodeId: catalog.nodeId, sessionId: row.sessionId });
+            const target = targetFromSession(row, catalog);
+            const existing = this.rows.get(id);
+            if (existing === void 0) changed = true;
+            this.targets.set(id, target);
+            const projectionValues = row.projections?.values ?? existing?.projectionValues;
+            const metadata = projectionValues?.sessionListMetadata;
+            const blank = row.blank === true || metadata?.blank === true ? true : row.blank === false || metadata?.blank === false ? false : existing?.blank;
+            this.rows.set(id, {
+              ...existing ?? {},
+              target,
+              title: row.title || existing?.title || row.sessionId,
+              running: row.running,
+              ...blank === void 0 ? {} : { blank },
+              ...(row.cwd ?? existing?.cwd) === void 0 ? {} : { cwd: row.cwd ?? existing?.cwd },
+              ...(row.updatedAt ?? existing?.updatedAt) === void 0 ? {} : { updatedAt: row.updatedAt ?? existing?.updatedAt },
+              ...row.workspaceId === void 0 ? {} : {
+                workspaceId: encodeWorkspace(catalog.nodeId, row.workspaceId)
+              },
+              ...row.parentSessionId === void 0 ? {} : {
+                parentSessionId: encodeTarget({
+                  nodeId: catalog.nodeId,
+                  sessionId: row.parentSessionId
+                })
+              },
+              archived: this.archivedOverrides.get(id) ?? row.archived,
+              attention: row.attention,
+              ...row.role === void 0 ? {} : { role: row.role },
+              ...projectionValues === void 0 ? {} : { projectionValues }
+            });
+          }
+        }
         for (const [id, row] of this.rows) {
           const target = this.resolveTarget(id);
           if (target === null) continue;
@@ -3879,7 +3899,7 @@ window.__ModuleLoader__.load({
           const catalogProjectionValues = catalogSession.projections?.values;
           const nextProjectionValues = catalogProjectionValues ?? row.projectionValues;
           const metadata = catalogProjectionValues?.sessionListMetadata;
-          const nextBlank = metadata === void 0 ? row.blank : metadata.blank === true;
+          const nextBlank = catalogSession.blank === void 0 && metadata === void 0 ? row.blank : catalogSession.blank === true || metadata?.blank === true;
           if (nextTitle !== row.title || nextRunning !== row.running || nextCwd !== row.cwd || nextUpdated !== row.updatedAt || nextBlank !== row.blank || JSON.stringify(nextProjectionValues) !== JSON.stringify(row.projectionValues)) {
             this.rows.set(id, {
               ...row,
@@ -3980,10 +4000,12 @@ window.__ModuleLoader__.load({
         const base = this.localBase;
         if (this.rows.size === 0) return base;
         const byId = { ...base.byId };
+        const ids = [...base.ids];
         const projectionsBySession = {
           ...base.projectionsBySession ?? {}
         };
         for (const [id, row] of this.rows) {
+          if (!ids.includes(id)) ids.push(id);
           const info = this.native.retainInfo(id)?.getSnapshot() ?? { retainedBy: {} };
           byId[id] = {
             id,
@@ -3992,7 +4014,11 @@ window.__ModuleLoader__.load({
             running: row.running,
             blank: row.blank ?? false,
             updatedAt: row.updatedAt ?? 0,
+            agentAvailable: true,
             retainedBy: info.retainedBy,
+            ...row.workspaceId === void 0 ? {} : { workspaceId: row.workspaceId },
+            ...row.parentSessionId === void 0 ? {} : { parentSessionId: row.parentSessionId },
+            ...row.role === void 0 ? {} : { origin: row.role === "helper" ? "subagent" : void 0 },
             ...row.projectionValues === void 0 ? {} : { projectionValues: row.projectionValues },
             ...row.cwd === void 0 ? {} : { cwd: row.cwd }
           };
@@ -4002,7 +4028,7 @@ window.__ModuleLoader__.load({
             error: null
           };
         }
-        return { ...base, byId, projectionsBySession };
+        return { ...base, ids, byId, projectionsBySession };
       }
       publishList() {
         this.rawSet(this.mergeList());
@@ -4019,6 +4045,11 @@ window.__ModuleLoader__.load({
           if (remote !== void 0 && remote !== null) {
             this.wrapSessionUiNamespace(remote.forgePanel, "forge");
             this.wrapSessionUiNamespace(remote.worktreeUi, "worktree");
+            this.wrapSessionNamespace(remote.session);
+            this.wrapWorkspaceNamespace(remote.workspace);
+            this.wrapUserQuestionsNamespace(remote.userQuestions);
+            this.wrapAgentPresetsNamespace(remote.agentPresets);
+            this.wrapModelsNamespace(remote.models);
           }
         } catch {
         }
@@ -4129,33 +4160,1037 @@ window.__ModuleLoader__.load({
         };
       }
       wrapWorkspaces(service2) {
-        if (this.wrappedWorkspaces === service2) return;
-        const original = service2.checkResources;
-        if (typeof original !== "function") return;
-        const bound = original.bind(service2);
-        const wrapped = (resources) => {
-          if (!Array.isArray(resources)) return bound(resources);
-          const local = [];
-          let remoteCount = 0;
-          for (const resource of resources) {
-            const path = typeof resource === "object" && resource !== null && "path" in resource && typeof resource.path === "string" ? resource.path : void 0;
-            if (path !== void 0 && this.isRemotePath(path)) remoteCount += 1;
-            else local.push(resource);
+        if (this.wrappedWorkspacesService === service2) return;
+        this.wrappedWorkspacesService = service2;
+        const record = service2;
+        const undo = [];
+        const listSource = record.list;
+        if (listSource !== void 0 && typeof listSource.getSnapshot === "function") {
+          const originalGet = listSource.getSnapshot.bind(listSource);
+          const originalSubscribe = listSource.subscribe?.bind(listSource);
+          const getSnapshot = () => {
+            const local = originalGet();
+            const catalog = this.host.catalog.getSnapshot();
+            if (this.lastWorkspaceView !== void 0 && this.lastWorkspaceView.local === local && this.lastWorkspaceView.catalog === catalog) {
+              return this.lastWorkspaceView.merged;
+            }
+            const merged = this.mergeWorkspaceSnapshot(local, catalog);
+            this.lastWorkspaceView = { local, catalog, merged };
+            return merged;
+          };
+          const subscribe = originalSubscribe === void 0 ? (listener) => {
+            this.workspaceListeners.add(listener);
+            return () => this.workspaceListeners.delete(listener);
+          } : (listener) => {
+            const offLocal = originalSubscribe(listener);
+            this.workspaceListeners.add(listener);
+            return () => {
+              offLocal();
+              this.workspaceListeners.delete(listener);
+            };
+          };
+          try {
+            listSource.getSnapshot = getSnapshot;
+            listSource.subscribe = subscribe;
+            undo.push(() => {
+              listSource.getSnapshot = originalGet;
+              if (originalSubscribe !== void 0) listSource.subscribe = originalSubscribe;
+            });
+          } catch {
           }
-          if (remoteCount === 0) return bound(resources);
-          if (local.length === 0) return Promise.resolve(true);
-          return bound(local);
-        };
-        try {
-          service2.checkResources = wrapped;
-          this.wrappedWorkspaces = service2;
-          this.adapterUndo.push(() => {
-            if (service2.checkResources === wrapped) service2.checkResources = original;
-            if (this.wrappedWorkspaces === service2) this.wrappedWorkspaces = void 0;
-          });
-        } catch {
-          this.wrappedWorkspaces = service2;
         }
+        const envSource = record.environments;
+        if (envSource !== void 0 && typeof envSource.getSnapshot === "function") {
+          const originalGet = envSource.getSnapshot.bind(envSource);
+          const originalSubscribe = envSource.subscribe?.bind(envSource);
+          const getSnapshot = () => {
+            const local = originalGet();
+            const catalog = this.host.catalog.getSnapshot();
+            if (this.lastEnvironmentView !== void 0 && this.lastEnvironmentView.local === local && this.lastEnvironmentView.catalog === catalog) {
+              return this.lastEnvironmentView.merged;
+            }
+            const merged = this.mergeEnvironmentSnapshot(local, catalog);
+            this.lastEnvironmentView = { local, catalog, merged };
+            return merged;
+          };
+          const subscribe = originalSubscribe === void 0 ? (listener) => {
+            this.workspaceListeners.add(listener);
+            return () => this.workspaceListeners.delete(listener);
+          } : (listener) => {
+            const offLocal = originalSubscribe(listener);
+            this.workspaceListeners.add(listener);
+            return () => {
+              offLocal();
+              this.workspaceListeners.delete(listener);
+            };
+          };
+          try {
+            envSource.getSnapshot = getSnapshot;
+            envSource.subscribe = subscribe;
+            undo.push(() => {
+              envSource.getSnapshot = originalGet;
+              if (originalSubscribe !== void 0) envSource.subscribe = originalSubscribe;
+            });
+          } catch {
+          }
+        }
+        const original = service2.checkResources;
+        if (typeof original === "function") {
+          const bound = original.bind(service2);
+          const wrapped = (resources) => {
+            if (!Array.isArray(resources)) return bound(resources);
+            const local = [];
+            let remoteCount = 0;
+            for (const resource of resources) {
+              const path = typeof resource === "object" && resource !== null && "path" in resource && typeof resource.path === "string" ? resource.path : void 0;
+              if (path !== void 0 && this.isRemotePath(path)) remoteCount += 1;
+              else local.push(resource);
+            }
+            if (remoteCount === 0) return bound(resources);
+            if (local.length === 0) return Promise.resolve(true);
+            return bound(local);
+          };
+          try {
+            service2.checkResources = wrapped;
+            this.wrappedWorkspaces = service2;
+            undo.push(() => {
+              if (service2.checkResources === wrapped) service2.checkResources = original;
+              if (this.wrappedWorkspaces === service2) this.wrappedWorkspaces = void 0;
+            });
+          } catch {
+            this.wrappedWorkspaces = service2;
+          }
+        }
+        this.adapterUndo.push(() => {
+          for (const restore of undo.reverse()) restore();
+          if (this.wrappedWorkspacesService === service2) this.wrappedWorkspacesService = void 0;
+        });
+      }
+      remoteCatalogs(snapshot = this.host.catalog.getSnapshot()) {
+        const localNodeId = this.host.state.getSnapshot().localNodeId;
+        return [
+          ...snapshot.local === void 0 ? [] : [snapshot.local],
+          ...snapshot.peers.flatMap((peer) => peer.catalog === void 0 ? [] : [peer.catalog])
+        ].filter((catalog) => catalog.nodeId !== localNodeId);
+      }
+      mergeWorkspaceSnapshot(local, catalogSnapshot) {
+        void catalogSnapshot;
+        const base = typeof local === "object" && local !== null ? local : {};
+        const localItems = Array.isArray(base.items) ? base.items : [];
+        const items = localItems.filter((item) => {
+          const id = item.workspaceId;
+          return typeof id !== "string" || decodeWorkspace(id) === null;
+        });
+        const archived = Array.isArray(base.archivedSessionIds) ? [...base.archivedSessionIds] : [];
+        const pinned = Array.isArray(base.pinnedSessionIds) ? [...base.pinnedSessionIds] : [];
+        const seenWorkspaces = new Set(items.map((item) => String(item.workspaceId)));
+        const seenArchived = new Set(archived);
+        const seenPinned = new Set(pinned);
+        for (const catalog of this.remoteCatalogs()) {
+          const nodeId = catalog.nodeId;
+          const stamp = new Date(catalog.generatedAt || 0).toISOString();
+          for (const workspace of catalog.workspaces) {
+            const id = encodeWorkspace(nodeId, workspace.id);
+            if (seenWorkspaces.has(id)) continue;
+            const environment = workspace.environment;
+            const catalogEnvironment = workspace.defaultEnvironmentId === void 0 ? void 0 : catalog.environments?.find((env) => env.id === workspace.defaultEnvironmentId);
+            const resources = environment?.resources ?? catalogEnvironment?.resources ?? [];
+            const rawEnvironmentId = workspace.defaultEnvironmentId ?? environment?.id ?? catalogEnvironment?.id ?? environment?.id ?? workspace.id;
+            const path = workspace.path ?? resources[0]?.path ?? "";
+            const sessionIds = new Set(
+              (workspace.sessionIds ?? []).map((sessionId) => encodeTarget({ nodeId, sessionId }))
+            );
+            for (const row of [...catalog.sessions, ...catalog.subagents]) {
+              if (row.workspaceId === workspace.id) {
+                sessionIds.add(encodeTarget({ nodeId, sessionId: row.sessionId }));
+              }
+            }
+            items.push({
+              workspaceId: id,
+              defaultEnvironmentId: encodeEnvironment(nodeId, rawEnvironmentId),
+              path: path === "" ? stamp : path,
+              title: `\u2601 ${workspace.title} \xB7 ${catalog.hostName ?? nodeId}`,
+              sessionIds: [...sessionIds],
+              createdAt: stamp,
+              updatedAt: stamp,
+              remote: {
+                nodeId,
+                hostName: catalog.hostName ?? nodeId,
+                workspaceId: workspace.id,
+                reachable: this.host.catalog.getSnapshot().peers.find((peer) => peer.nodeId === nodeId)?.reachable === true
+              }
+            });
+            seenWorkspaces.add(id);
+          }
+          for (const row of [...catalog.sessions, ...catalog.subagents]) {
+            const id = encodeTarget({ nodeId, sessionId: row.sessionId });
+            const override = this.archivedOverrides.get(id);
+            const archivedState = override ?? row.archived;
+            if (archivedState && !seenArchived.has(id)) {
+              archived.push(id);
+              seenArchived.add(id);
+            } else if (!archivedState) {
+              const index = archived.indexOf(id);
+              if (index !== -1) archived.splice(index, 1);
+              seenArchived.delete(id);
+            }
+            const pinnedOverride = this.pinnedOverrides.get(id);
+            const isPinned = pinnedOverride ?? row.pinned === true;
+            if (isPinned && !seenPinned.has(id)) {
+              pinned.unshift(id);
+              seenPinned.add(id);
+            } else if (!isPinned) {
+              const index = pinned.indexOf(id);
+              if (index !== -1) pinned.splice(index, 1);
+              seenPinned.delete(id);
+            }
+          }
+        }
+        for (const [id, value] of this.archivedOverrides) {
+          if (decodeTarget(id) === null) continue;
+          if (value && !seenArchived.has(id)) {
+            archived.push(id);
+            seenArchived.add(id);
+          } else if (!value) {
+            const index = archived.indexOf(id);
+            if (index !== -1) archived.splice(index, 1);
+            seenArchived.delete(id);
+          }
+        }
+        for (const [id, value] of this.pinnedOverrides) {
+          if (decodeTarget(id) === null) continue;
+          if (value && !seenPinned.has(id)) {
+            pinned.unshift(id);
+            seenPinned.add(id);
+          } else if (!value) {
+            const index = pinned.indexOf(id);
+            if (index !== -1) pinned.splice(index, 1);
+            seenPinned.delete(id);
+          }
+        }
+        return { ...base, items, archivedSessionIds: archived, pinnedSessionIds: pinned };
+      }
+      mergeEnvironmentSnapshot(local, catalogSnapshot) {
+        void catalogSnapshot;
+        const base = Array.isArray(local) ? [...local] : [];
+        const seen = /* @__PURE__ */ new Set();
+        for (const catalog of this.remoteCatalogs()) {
+          const stamp = new Date(catalog.generatedAt || 0).toISOString();
+          const environments = [...catalog.environments ?? []];
+          for (const workspace of catalog.workspaces) {
+            if (workspace.environment === void 0) continue;
+            if (!environments.some((env) => env.id === workspace.environment?.id)) {
+              environments.push(workspace.environment);
+            }
+          }
+          for (const environment of environments) {
+            const id = encodeEnvironment(catalog.nodeId, environment.id);
+            if (seen.has(id)) continue;
+            seen.add(id);
+            base.push({
+              environmentId: id,
+              resources: environment.resources,
+              createdAt: stamp,
+              updatedAt: stamp
+            });
+          }
+        }
+        return base;
+      }
+      notifyWorkspaces() {
+        for (const listener of [...this.workspaceListeners]) listener();
+      }
+      invalidateWorkspaceCache() {
+        this.lastWorkspaceView = void 0;
+        this.lastEnvironmentView = void 0;
+      }
+      remoteWorkspaceView(nodeId, workspaceId) {
+        const catalog = this.remoteCatalogs().find((item) => item.nodeId === nodeId);
+        const workspace = catalog?.workspaces.find((item) => item.id === workspaceId);
+        const stamp = new Date(catalog?.generatedAt ?? 0).toISOString();
+        const environment = workspace?.environment;
+        const rawEnvironmentId = workspace?.defaultEnvironmentId ?? environment?.id ?? `workspace:${workspaceId}`;
+        const sessionIds = (workspace?.sessionIds ?? []).map(
+          (sessionId) => encodeTarget({ nodeId, sessionId })
+        );
+        return {
+          workspaceId: encodeWorkspace(nodeId, workspaceId),
+          defaultEnvironmentId: encodeEnvironment(nodeId, rawEnvironmentId),
+          path: workspace?.path ?? environment?.resources[0]?.path ?? stamp,
+          title: workspace?.title ?? workspaceId,
+          sessionIds,
+          createdAt: stamp,
+          updatedAt: stamp
+        };
+      }
+      currentArchived() {
+        const snapshot = this.wrappedWorkspacesService;
+        const value = snapshot?.list?.getSnapshot?.().archivedSessionIds ?? [];
+        return [...value];
+      }
+      currentPinned() {
+        const snapshot = this.wrappedWorkspacesService;
+        const value = snapshot?.list?.getSnapshot?.().pinnedSessionIds ?? [];
+        return [...value];
+      }
+      errorResult(code, message) {
+        return { ok: false, error: { code, message } };
+      }
+      addressForNode(nodeId) {
+        const catalog = this.remoteCatalogs().find((item) => item.nodeId === nodeId);
+        return {
+          ...catalog?.clusterId === void 0 ? {} : { clusterId: catalog.clusterId },
+          ...catalog?.profileId === void 0 ? {} : { profileId: catalog.profileId },
+          ...catalog?.instanceId === void 0 ? {} : { instanceId: catalog.instanceId }
+        };
+      }
+      async performRemoteAction(nodeId, body, signal) {
+        const requestId = typeof body.requestId === "string" && body.requestId !== "" ? body.requestId : typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `ra-${Date.now()}`;
+        try {
+          const outcome = await sessionAction(
+            nodeId,
+            { ...body, requestId },
+            this.addressForNode(nodeId),
+            signal
+          );
+          if (outcome.outcome !== "accepted") {
+            return this.errorResult(
+              outcome.code ?? (outcome.outcome === "refused" ? "remote-action-refused" : "delivery-unknown"),
+              outcome.message ?? `remote action ${outcome.outcome}`
+            );
+          }
+          return { ok: true, result: outcome.result };
+        } catch (error) {
+          const cause = error;
+          return this.errorResult(
+            typeof cause.code === "string" ? cause.code : cause.name === "AbortError" ? "aborted" : "delivery-unknown",
+            typeof cause.message === "string" ? cause.message : "remote action failed"
+          );
+        }
+      }
+      capturePendingInteractions(target, interactions) {
+        this.pendingInteractions.set(`${target.nodeId}\0${target.sessionId}`, interactions);
+      }
+      async decideRemoteInteraction(nodeId, interaction, value) {
+        const requestId = decisionRequestId(interaction.id, value);
+        try {
+          const state = this.host.state.getSnapshot();
+          if (state.localNodeId === nodeId) {
+            await decideInteraction("local", interaction.id, value, void 0, requestId);
+            return { ok: true, value: true };
+          }
+          const owners = state.admin?.owners ?? [];
+          const owner = owners.find((item) => item.credentialId === preferredOwnerCredential.getSnapshot()) ?? owners[0];
+          if (owner === void 0) {
+            return this.errorResult(
+              "owner-proof-required",
+              "No enrolled owner device on this PC; enroll one in Remote agents settings."
+            );
+          }
+          const handle = await beginOwnerAssertion({
+            credentialId: owner.credentialId,
+            interaction,
+            interactionId: interaction.id,
+            node: nodeId,
+            value
+          });
+          try {
+            openOwnerPage(handle.url, ((key) => key));
+          } catch (browserError) {
+            await failOwnerRequest(
+              handle.requestId,
+              "missing-browser",
+              browserError instanceof Error ? browserError.message : "system browser is not available"
+            ).catch(() => void 0);
+            return this.errorResult(
+              "missing-browser",
+              "the system browser could not open the owner verification page"
+            );
+          }
+          const view = await waitForOwnerRequest(handle.requestId);
+          if (view.proof === void 0) {
+            return this.errorResult("owner-proof-required", "owner verification returned no proof");
+          }
+          await decideInteraction(nodeId, interaction.id, value, view.proof, requestId);
+          return { ok: true, value: true };
+        } catch (error) {
+          if (error instanceof ApiError) return this.errorResult(error.code, error.message);
+          return this.errorResult(
+            "decision-failed",
+            error instanceof Error ? error.message : "decision failed"
+          );
+        }
+      }
+      wrapUserQuestionsNamespace(namespace) {
+        if (typeof namespace !== "object" || namespace === null || this.wrappedNamespaces.has(namespace)) {
+          return;
+        }
+        this.wrappedNamespaces.add(namespace);
+        const record = namespace;
+        for (const key of Object.keys(record)) {
+          const value = record[key];
+          if (typeof value !== "function") continue;
+          const original = value.bind(namespace);
+          const wrapped = (...args) => {
+            const sessionId = typeof args[0] === "string" ? args[0] : void 0;
+            const decoded = sessionId === void 0 ? null : decodeTarget(sessionId);
+            if (decoded === null) return original(...args);
+            if (key === "answer") {
+              const callId = typeof args[1] === "string" ? args[1] : void 0;
+              const answer = args[2];
+              const interactions = this.pendingInteractions.get(`${decoded.nodeId}\0${decoded.sessionId}`) ?? [];
+              const interaction = interactions.find(
+                (item) => item.status === "pending" && (item.callId === callId || item.id === callId || item.id === args[1])
+              ) ?? interactions.find((item) => item.status === "pending");
+              if (interaction === void 0) {
+                return Promise.resolve(
+                  this.errorResult("interaction-not-found", "the pending interaction does not exist")
+                );
+              }
+              return this.decideRemoteInteraction(decoded.nodeId, interaction, answer);
+            }
+            if (key === "watchTimeout") {
+              return (async function* () {
+                await Promise.resolve();
+                yield* [];
+              })();
+            }
+            if (key === "holdTimeout") {
+              return Promise.resolve({ ok: true, value: false });
+            }
+            if (key === "attachWait") {
+              return {
+                dispose: () => void 0,
+                [Symbol.asyncIterator]: async function* () {
+                  yield* [];
+                }
+              };
+            }
+            return Promise.resolve(
+              this.errorResult(
+                "remote-session-action-unsupported",
+                `remote user-questions action ${key} is not routed`
+              )
+            );
+          };
+          try {
+            record[key] = wrapped;
+            this.adapterUndo.push(() => {
+              if (record[key] === wrapped) record[key] = value;
+            });
+          } catch {
+          }
+        }
+      }
+      wrapSessionNamespace(namespace) {
+        this.wrapSessionNamespaceInner(namespace);
+      }
+      wrapAgentPresetsNamespace(namespace) {
+        if (typeof namespace !== "object" || namespace === null || this.wrappedNamespaces.has(namespace)) {
+          return;
+        }
+        this.wrappedNamespaces.add(namespace);
+        const record = namespace;
+        for (const key of Object.keys(record)) {
+          const value = record[key];
+          if (typeof value !== "function") continue;
+          const original = value.bind(namespace);
+          const wrapped = (...args) => {
+            if (key === "select" || key === "composed" || key === "label") {
+              const sessionId = typeof args[0] === "string" ? args[0] : void 0;
+              const decoded = sessionId === void 0 ? null : decodeTarget(sessionId);
+              if (decoded === null) return original(...args);
+              if (key === "select") {
+                if (typeof args[1] !== "string") {
+                  return Promise.resolve(
+                    this.errorResult("invalid-request", "agent preset id is required")
+                  );
+                }
+                return this.performRemoteAction(decoded.nodeId, {
+                  action: "selectPreset",
+                  sessionId: decoded.sessionId,
+                  agentPreset: args[1]
+                }).then((response) => response.ok ? { ok: true, value: response.result } : response);
+              }
+              return this.performRemoteAction(decoded.nodeId, {
+                action: key === "composed" ? "presetComposed" : "presetLabel",
+                sessionId: decoded.sessionId
+              }).then((response) => response.ok ? { ok: true, value: response.result } : response);
+            }
+            if (key === "list") {
+              return (async () => {
+                const result = await original(...args);
+                if (result?.ok !== true || result.value === void 0) return result;
+                const presets = [...result.value.presets ?? []];
+                const seen = new Set(presets.map((preset) => String(preset.id)));
+                for (const catalog of this.remoteCatalogs()) {
+                  for (const preset of catalog.presets ?? []) {
+                    if (seen.has(preset.id)) continue;
+                    seen.add(preset.id);
+                    presets.push({
+                      id: preset.id,
+                      ...preset.name === void 0 ? {} : { name: preset.name },
+                      ...preset.description === void 0 ? {} : { description: preset.description },
+                      ...preset.broken === void 0 ? {} : { broken: preset.broken },
+                      ...preset.isDefault === void 0 ? {} : { isDefault: preset.isDefault },
+                      source: catalog.hostName ?? catalog.nodeId
+                    });
+                  }
+                }
+                return { ...result, value: { ...result.value, presets } };
+              })();
+            }
+            return original(...args);
+          };
+          try {
+            record[key] = wrapped;
+            this.adapterUndo.push(() => {
+              if (record[key] === wrapped) record[key] = value;
+            });
+          } catch {
+          }
+        }
+      }
+      wrapModelsNamespace(namespace) {
+        if (typeof namespace !== "object" || namespace === null || this.wrappedNamespaces.has(namespace)) {
+          return;
+        }
+        this.wrappedNamespaces.add(namespace);
+        const record = namespace;
+        for (const key of Object.keys(record)) {
+          const value = record[key];
+          if (typeof value !== "function") continue;
+          const original = value.bind(namespace);
+          if (key !== "catalog") continue;
+          const wrapped = (...args) => {
+            return (async () => {
+              const result = await original(...args);
+              if (result?.ok !== true || result.value === void 0 || this.remoteCatalogs().length === 0) {
+                return result;
+              }
+              const groups = (result.value.groups ?? []).map((group) => ({
+                ...group,
+                models: [...group.models]
+              }));
+              for (const catalog of this.remoteCatalogs()) {
+                for (const model of catalog.models ?? []) {
+                  let group = groups.find((item) => item.id === model.provider);
+                  if (group === void 0) {
+                    group = { id: model.provider, name: model.provider, models: [] };
+                    groups.push(group);
+                  }
+                  if (group.models.some((item) => item.id === model.id)) continue;
+                  group.models.push({
+                    id: model.id,
+                    name: model.name ?? model.id,
+                    ...model.description === void 0 ? {} : { description: model.description },
+                    ...model.badge === void 0 ? {} : { badge: model.badge }
+                  });
+                }
+              }
+              return { ...result, value: { ...result.value, groups } };
+            })();
+          };
+          try {
+            record[key] = wrapped;
+            this.adapterUndo.push(() => {
+              if (record[key] === wrapped) record[key] = value;
+            });
+          } catch {
+          }
+        }
+      }
+      wrapSessionNamespaceInner(namespace) {
+        if (typeof namespace !== "object" || namespace === null || this.wrappedNamespaces.has(namespace)) {
+          return;
+        }
+        this.wrappedNamespaces.add(namespace);
+        const record = namespace;
+        const originalMethods = /* @__PURE__ */ new Map();
+        for (const key of Object.keys(record)) {
+          const value = record[key];
+          if (typeof value !== "function") continue;
+          const original = value.bind(namespace);
+          originalMethods.set(key, original);
+          if (key === "searchStream") {
+            const wrapped2 = (request, signal) => this.searchSessions(original, request, signal);
+            try {
+              record[key] = wrapped2;
+              this.adapterUndo.push(() => {
+                if (record[key] === wrapped2) record[key] = value;
+              });
+            } catch {
+            }
+            continue;
+          }
+          const wrapped = (...args) => {
+            const request = typeof args[0] === "object" && args[0] !== null ? args[0] : void 0;
+            const sessionId = typeof request?.sessionId === "string" ? request.sessionId : void 0;
+            const workspaceId = typeof request?.workspaceId === "string" ? request.workspaceId : void 0;
+            const decodedSession = sessionId === void 0 ? null : decodeTarget(sessionId);
+            const decodedWorkspace = workspaceId === void 0 ? null : decodeWorkspace(workspaceId);
+            if (decodedSession === null && decodedWorkspace === null) return original(...args);
+            const nodeId = decodedWorkspace?.nodeId ?? decodedSession?.nodeId;
+            if (nodeId === void 0) {
+              return Promise.resolve(this.errorResult("invalid-request", "remote target is invalid"));
+            }
+            const rawSessionId = decodedSession?.sessionId;
+            const rawWorkspaceId = decodedWorkspace?.workspaceId;
+            const signal = args.find(
+              (arg) => typeof arg === "object" && arg !== null && typeof arg.aborted === "boolean"
+            );
+            return this.routeSessionNamespace(
+              key,
+              nodeId,
+              rawSessionId,
+              rawWorkspaceId,
+              request ?? {},
+              signal
+            );
+          };
+          try {
+            record[key] = wrapped;
+            this.adapterUndo.push(() => {
+              if (record[key] === wrapped) record[key] = value;
+            });
+          } catch {
+          }
+        }
+      }
+      async routeSessionNamespace(key, nodeId, rawSessionId, rawWorkspaceId, request, signal) {
+        if (key === "create") {
+          if (typeof request.cwd === "string" && this.isRemotePath(request.cwd)) {
+            return this.errorResult(
+              "invalid-request",
+              "arbitrary remote cwd is forbidden; name a registered workspace"
+            );
+          }
+          if (rawWorkspaceId === void 0) {
+            if (rawSessionId === void 0) {
+              return this.errorResult("invalid-request", "workspace id is required");
+            }
+            const row = this.findCatalogSession(nodeId, rawSessionId);
+            if (row?.workspaceId === void 0) {
+              return this.errorResult("workspace-not-found", "the session workspace is unknown");
+            }
+            rawWorkspaceId = row.workspaceId;
+          }
+          const response = await this.performRemoteAction(
+            nodeId,
+            {
+              action: "create",
+              workspaceId: rawWorkspaceId,
+              ...rawSessionId === void 0 ? {} : { sessionId: rawSessionId },
+              ...typeof request.agentPreset === "string" ? { agentPreset: request.agentPreset } : {}
+            },
+            signal
+          );
+          if (!response.ok) return response;
+          const result = response.result;
+          if (typeof result?.sessionId !== "string") {
+            return this.errorResult("invalid-response", "session create response has no id");
+          }
+          const encoded = this.openTarget({
+            nodeId,
+            sessionId: result.sessionId,
+            ...rawWorkspaceId === void 0 ? {} : { workspaceId: rawWorkspaceId }
+          });
+          await this.host.refresh();
+          return { ok: true, value: { sessionId: encoded } };
+        }
+        if (key === "fork") {
+          if (rawSessionId === void 0) {
+            return this.errorResult("invalid-request", "session id is required");
+          }
+          const response = await this.performRemoteAction(
+            nodeId,
+            {
+              action: "fork",
+              sessionId: rawSessionId,
+              ...typeof request.atSeq === "number" ? { atSeq: request.atSeq } : {},
+              ...typeof request.allowMigration === "boolean" ? { allowMigration: request.allowMigration } : {}
+            },
+            signal
+          );
+          if (!response.ok) return response;
+          const result = response.result;
+          if (typeof result?.sessionId !== "string") {
+            return this.errorResult("invalid-response", "session fork response has no id");
+          }
+          const parent = this.findCatalogSession(nodeId, rawSessionId);
+          const encoded = this.openTarget({
+            nodeId,
+            sessionId: result.sessionId,
+            ...parent?.workspaceId === void 0 ? {} : { workspaceId: parent.workspaceId },
+            ...parent?.cwd === void 0 ? {} : {}
+          });
+          await this.host.refresh();
+          return { ok: true, value: { sessionId: encoded } };
+        }
+        if (rawSessionId === void 0) {
+          return this.errorResult("invalid-request", "session id is required");
+        }
+        if (key === "rename") {
+          if (typeof request.title !== "string") {
+            return this.errorResult("invalid-request", "title is required");
+          }
+          const response = await this.performRemoteAction(
+            nodeId,
+            { action: "rename", sessionId: rawSessionId, title: request.title },
+            signal
+          );
+          if (!response.ok) return response;
+          const result = response.result;
+          const title = typeof result?.title === "string" ? result.title : request.title;
+          const encoded = encodeTarget({ nodeId, sessionId: rawSessionId });
+          this.updateActiveRow(encoded, { title });
+          return {
+            ok: true,
+            value: { title, seq: typeof result?.seq === "number" ? result.seq : 0 }
+          };
+        }
+        if (key === "selectModel") {
+          if (typeof request.provider !== "string" || typeof request.model !== "string") {
+            return this.errorResult("invalid-request", "provider and model are required");
+          }
+          return await this.performRemoteAction(
+            nodeId,
+            {
+              action: "selectModel",
+              sessionId: rawSessionId,
+              provider: request.provider,
+              model: request.model,
+              ...typeof request.reasoningEffort === "string" ? { reasoningEffort: request.reasoningEffort } : {}
+            },
+            signal
+          ).then((response) => response.ok ? { ok: true, value: response.result } : response);
+        }
+        if (key === "prompt") {
+          return await this.routeNamespacePrompt(nodeId, rawSessionId, request, signal);
+        }
+        if (key === "updateQueue") {
+          return await this.performRemoteAction(
+            nodeId,
+            {
+              action: "updateQueue",
+              sessionId: rawSessionId,
+              itemId: request.itemId,
+              queueAction: request.action
+            },
+            signal
+          ).then(
+            (response) => response.ok ? { ok: true, value: response.result ?? { accepted: true } } : response
+          );
+        }
+        if (key === "resumeQueue") {
+          return await this.performRemoteAction(
+            nodeId,
+            { action: "resumeQueue", sessionId: rawSessionId },
+            signal
+          ).then(
+            (response) => response.ok ? { ok: true, value: response.result ?? { accepted: true } } : response
+          );
+        }
+        if (key === "cancel") {
+          return await this.performRemoteAction(
+            nodeId,
+            { action: "stop", sessionId: rawSessionId },
+            signal
+          ).then(
+            (response) => response.ok ? { ok: true, value: response.result ?? { accepted: true } } : response
+          );
+        }
+        if (key === "attachment") {
+          return await this.performRemoteAction(
+            nodeId,
+            { action: "attachment", sessionId: rawSessionId, attachment: request.attachment },
+            signal
+          ).then((response) => response.ok ? { ok: true, value: response.result } : response);
+        }
+        if (key === "projections") {
+          const row = this.findCatalogSession(nodeId, rawSessionId);
+          if (row?.projections === void 0) return { ok: true, value: null };
+          return {
+            ok: true,
+            value: {
+              kind: "sequenced",
+              asOfSeq: row.projections.asOfSeq,
+              values: row.projections.values
+            }
+          };
+        }
+        return this.errorResult(
+          "remote-session-action-unsupported",
+          `remote session action ${key} is not routed`
+        );
+      }
+      async routeNamespacePrompt(nodeId, rawSessionId, request, signal) {
+        const response = await this.performRemoteAction(
+          nodeId,
+          {
+            action: "prompt",
+            sessionId: rawSessionId,
+            ...typeof request.requestId === "string" ? { requestId: request.requestId } : {},
+            ...typeof request.mode === "string" ? { mode: request.mode } : {},
+            ...Array.isArray(request.content) ? { content: request.content } : {},
+            ...typeof request.clientTimeZone === "string" ? { clientTimeZone: request.clientTimeZone } : {}
+          },
+          signal
+        );
+        if (!response.ok) return response;
+        return { ok: true, value: { accepted: true } };
+      }
+      searchSessions(originalSearch, request, signal) {
+        const bridge = this;
+        return (async function* () {
+          const items = [];
+          let hasMore = false;
+          let available = false;
+          let complete = true;
+          let sawRemote = false;
+          let localError;
+          try {
+            for await (const frame of originalSearch(request, signal)) {
+              if (frame?.type === "matches" && Array.isArray(frame.items)) {
+                items.push(...frame.items);
+              } else if (frame?.type === "done") {
+                hasMore = frame.hasMore === true;
+                available = frame.available === true;
+                complete = frame.complete === true;
+              }
+            }
+          } catch (error) {
+            localError = error;
+            complete = false;
+          }
+          for (const catalog of bridge.remoteCatalogs()) {
+            if (signal.aborted) break;
+            if (typeof request.query !== "string" || request.query.trim() === "") continue;
+            const peer = bridge.host.catalog.getSnapshot().peers.find((item) => item.nodeId === catalog.nodeId);
+            if (peer === void 0 || !peer.reachable) {
+              complete = false;
+              continue;
+            }
+            sawRemote = true;
+            const outcome = await bridge.performRemoteAction(
+              catalog.nodeId,
+              {
+                action: "search",
+                nodeId: catalog.nodeId,
+                query: request.query,
+                ...typeof request.archived === "string" ? { archived: request.archived } : {},
+                ...typeof request.expanded === "boolean" ? { expanded: request.expanded } : {},
+                ...Array.isArray(request.seen) ? { seen: request.seen } : {},
+                ...typeof request.continuation === "boolean" ? { continuation: request.continuation } : {}
+              },
+              signal
+            );
+            if (!outcome.ok) {
+              complete = false;
+              continue;
+            }
+            const result = outcome.result;
+            if (Array.isArray(result?.items)) {
+              for (const raw of result.items) {
+                if (typeof raw !== "object" || raw === null) continue;
+                const item = raw;
+                if (typeof item.sessionId !== "string") continue;
+                items.push({
+                  ...item,
+                  sessionId: encodeTarget({ nodeId: catalog.nodeId, sessionId: item.sessionId }),
+                  nodeId: catalog.nodeId
+                });
+              }
+            }
+            if (result?.done !== void 0) {
+              hasMore = hasMore || result.done.hasMore === true;
+              available = available || result.done.available === true;
+              complete = complete && result.done.complete === true;
+            }
+          }
+          if (items.length === 0 && localError !== void 0 && !sawRemote) throw localError;
+          if (items.length > 0) yield { type: "matches", items };
+          yield { type: "done", hasMore, available, complete };
+        })();
+      }
+      wrapWorkspaceNamespace(namespace) {
+        if (typeof namespace !== "object" || namespace === null || this.wrappedNamespaces.has(namespace)) {
+          return;
+        }
+        this.wrappedNamespaces.add(namespace);
+        const record = namespace;
+        for (const key of Object.keys(record)) {
+          const value = record[key];
+          if (typeof value !== "function") continue;
+          const original = value.bind(namespace);
+          const wrapped = (...args) => {
+            if (typeof args[0] !== "object" || args[0] === null || typeof args[0].aborted === "boolean") {
+              return original(...args);
+            }
+            const request = args[0];
+            return this.routeWorkspaceNamespace(key, request, original, args);
+          };
+          try {
+            record[key] = wrapped;
+            this.adapterUndo.push(() => {
+              if (record[key] === wrapped) record[key] = value;
+            });
+          } catch {
+          }
+        }
+      }
+      async routeWorkspaceNamespace(key, request, original, args) {
+        const workspaceId = typeof request.workspaceId === "string" ? request.workspaceId : void 0;
+        const beforeWorkspaceId = typeof request.beforeWorkspaceId === "string" ? request.beforeWorkspaceId : void 0;
+        const sessionId = typeof request.sessionId === "string" ? request.sessionId : void 0;
+        const beforeSessionId = typeof request.beforeSessionId === "string" ? request.beforeSessionId : void 0;
+        const environmentId = typeof request.environmentId === "string" ? request.environmentId : void 0;
+        const decodedWorkspace = workspaceId === void 0 ? null : decodeWorkspace(workspaceId);
+        const decodedSession = sessionId === void 0 ? null : decodeTarget(sessionId);
+        if (key === "create") {
+          if (typeof request.path === "string" && this.isRemotePath(request.path)) {
+            return this.errorResult(
+              "workspace/remote-workspace-readonly",
+              "Remote workspaces cannot be added, renamed or deleted from this PC"
+            );
+          }
+          return original(...args);
+        }
+        if (key === "checkResources") {
+          if (!Array.isArray(request.resources)) return original(...args);
+          const local = request.resources.filter((resource) => {
+            const path = typeof resource === "object" && resource !== null && typeof resource.path === "string" ? resource.path : void 0;
+            return path === void 0 || !this.isRemotePath(path);
+          });
+          if (local.length === 0) return { ok: true, value: { unavailable: [] } };
+          const result = await original({ ...request, resources: local }, ...args.slice(1));
+          if (local.length === request.resources.length) return result;
+          if (result?.ok === true) return { ok: true, value: { unavailable: [] } };
+          return result;
+        }
+        if (key === "create" || key === "initializeDefault") return original(...args);
+        if (key === "rename" || key === "delete" || key === "insertBefore" || key === "updateEnvironment") {
+          const touchesRemote2 = decodedWorkspace !== null || beforeWorkspaceId !== void 0 && decodeWorkspace(beforeWorkspaceId) !== null || environmentId !== void 0 && decodeEnvironment(environmentId) !== null;
+          if (touchesRemote2) {
+            return this.errorResult(
+              "workspace/remote-workspace-readonly",
+              "Remote workspaces and environments are read-only on this PC"
+            );
+          }
+          return original(...args);
+        }
+        if (key === "archiveSession" || key === "unarchiveSession") {
+          if (decodedSession === null) return original(...args);
+          const encoded = encodeTarget({
+            nodeId: decodedSession.nodeId,
+            sessionId: decodedSession.sessionId
+          });
+          const response = await this.performRemoteAction(decodedSession.nodeId, {
+            action: key === "archiveSession" ? "archive" : "unarchive",
+            sessionId: decodedSession.sessionId,
+            ...key === "archiveSession" && request.stopActivity === true ? { stopActivity: true } : {}
+          });
+          if (!response.ok) return response;
+          this.archivedOverrides.set(encoded, key === "archiveSession");
+          if (key === "archiveSession") this.pinnedOverrides.set(encoded, false);
+          this.invalidateWorkspaceCache();
+          this.notifyWorkspaces();
+          return { ok: true, value: { archivedSessionIds: this.currentArchived() } };
+        }
+        if (key === "pinSession" || key === "unpinSession") {
+          if (decodedSession === null) return original(...args);
+          const encoded = encodeTarget({
+            nodeId: decodedSession.nodeId,
+            sessionId: decodedSession.sessionId
+          });
+          const response = await this.performRemoteAction(decodedSession.nodeId, {
+            action: key === "pinSession" ? "pin" : "unpin",
+            sessionId: decodedSession.sessionId
+          });
+          if (!response.ok) return response;
+          this.pinnedOverrides.set(encoded, key === "pinSession");
+          if (key === "pinSession") this.archivedOverrides.set(encoded, false);
+          this.invalidateWorkspaceCache();
+          this.notifyWorkspaces();
+          return { ok: true, value: { pinnedSessionIds: this.currentPinned() } };
+        }
+        if (key === "insertSessionBefore") {
+          if (decodedWorkspace !== null) {
+            if (decodedSession === null || decodedSession.nodeId !== decodedWorkspace.nodeId) {
+              return this.errorResult(
+                "invalid-request",
+                "session does not belong to the remote workspace"
+              );
+            }
+            const decodedBefore = beforeSessionId === void 0 ? null : decodeTarget(beforeSessionId);
+            if (beforeSessionId !== void 0 && decodedBefore?.nodeId !== decodedWorkspace.nodeId) {
+              return this.errorResult("invalid-request", "reorder anchor must belong to the same PC");
+            }
+            const response = await this.performRemoteAction(decodedWorkspace.nodeId, {
+              action: "reorder",
+              workspaceId: decodedWorkspace.workspaceId,
+              sessionId: decodedSession.sessionId,
+              ...decodedBefore === null ? {} : { beforeSessionId: decodedBefore.sessionId }
+            });
+            if (!response.ok) return response;
+            await this.host.refresh();
+            return {
+              ok: true,
+              value: {
+                workspace: this.remoteWorkspaceView(
+                  decodedWorkspace.nodeId,
+                  decodedWorkspace.workspaceId
+                )
+              }
+            };
+          }
+          if (decodedSession !== null) {
+            return this.errorResult(
+              "workspace/remote-workspace-readonly",
+              "Remote sessions stay ordered inside their owning Workspace"
+            );
+          }
+          return original(...args);
+        }
+        if (key === "archiveAllSessions") {
+          if (decodedWorkspace === null) return original(...args);
+          const catalog = this.remoteCatalogs().find((item) => item.nodeId === decodedWorkspace.nodeId);
+          const rawIds = catalog?.workspaces.find((item) => item.id === decodedWorkspace.workspaceId)?.sessionIds ?? [];
+          const newlyArchivedSessionIds = [];
+          for (const rawId of rawIds) {
+            const encoded = encodeTarget({
+              nodeId: decodedWorkspace.nodeId,
+              sessionId: rawId
+            });
+            const before = this.archivedOverrides.get(encoded) ?? false;
+            if (before) continue;
+            const response = await this.performRemoteAction(decodedWorkspace.nodeId, {
+              action: "archive",
+              sessionId: rawId
+            });
+            if (!response.ok) return response;
+            this.archivedOverrides.set(encoded, true);
+            this.pinnedOverrides.set(encoded, false);
+            newlyArchivedSessionIds.push(encoded);
+          }
+          this.invalidateWorkspaceCache();
+          this.notifyWorkspaces();
+          return {
+            ok: true,
+            value: {
+              archivedSessionIds: this.currentArchived(),
+              newlyArchivedSessionIds
+            }
+          };
+        }
+        const touchesRemote = decodedWorkspace !== null || decodedSession !== null || environmentId !== void 0 && decodeEnvironment(environmentId) !== null || beforeWorkspaceId !== void 0 && decodeWorkspace(beforeWorkspaceId) !== null;
+        if (touchesRemote) {
+          return this.errorResult(
+            "workspace/remote-workspace-readonly",
+            `Remote workspace action ${key} is not supported on this PC`
+          );
+        }
+        return original(...args);
       }
       isRemotePath(path) {
         const normalized = normalizePath(path);
@@ -4202,6 +5237,157 @@ window.__ModuleLoader__.load({
         );
         return null;
       }
+    }
+
+    // packages/plugin-remote-agents/src/client/activities.ts
+    function itemStatus(row) {
+      if (row.attention) return "attention";
+      if (row.running) return "running";
+      if (row.status === "archived") return "canceled";
+      return "done";
+    }
+    function buildSource(kind, services, host, t) {
+      const sources = /* @__PURE__ */ new Map();
+      return (sessionId) => {
+        const existing = sources.get(sessionId);
+        if (existing !== void 0) return existing;
+        let snapshot = [];
+        let signature = "";
+        let timer;
+        const listeners = /* @__PURE__ */ new Set();
+        let inFlight = false;
+        const clearRows = () => {
+          if (snapshot.length === 0) return;
+          signature = "[]";
+          snapshot = [];
+          for (const listener of [...listeners]) listener();
+        };
+        const load = async () => {
+          if (inFlight) return;
+          inFlight = true;
+          try {
+            const hostState = host.state.getSnapshot();
+            if (!hostState.configured || hostState.error !== void 0) {
+              clearRows();
+              return;
+            }
+            const decoded = decodeRemoteSessionId(sessionId);
+            const result = await fetchRelations(decoded?.sessionId ?? sessionId, {
+              ...decoded === null ? {} : { nodeId: decoded.nodeId }
+            });
+            const rows = result.kind === "lead" && kind === "lead" || result.kind === "helper" && kind === "helper" ? result.rows : [];
+            const next = rows.map((row) => {
+              let onClick = () => void 0;
+              onClick = () => {
+                const localNodeId = host.state.getSnapshot().localNodeId;
+                if (row.nodeId === localNodeId) {
+                  remoteSelection.set(null);
+                  clearRemoteReturn();
+                  services.layout?.selectPanel(null);
+                  openLocalSession(services, row.sessionId);
+                  return;
+                }
+                clearRemoteReturn();
+                const target = {
+                  nodeId: row.nodeId,
+                  sessionId: row.sessionId,
+                  title: row.title,
+                  ...row.clusterId === void 0 ? {} : { clusterId: row.clusterId },
+                  ...row.profileId === void 0 ? {} : { profileId: row.profileId },
+                  ...row.instanceId === void 0 ? {} : { instanceId: row.instanceId },
+                  ...row.workspaceId === void 0 ? {} : { workspaceId: row.workspaceId },
+                  ...row.role === void 0 ? {} : { role: row.role },
+                  ...row.leadSessionId === void 0 ? {} : { leadSessionId: row.leadSessionId },
+                  ...row.taskId === void 0 ? {} : { taskId: row.taskId }
+                };
+                remoteSelection.set(target);
+                if (services.uiWorkspace?.openSession !== void 0) {
+                  services.uiWorkspace.openSession(
+                    encodeRemoteSessionId({ nodeId: row.nodeId, sessionId: row.sessionId })
+                  );
+                } else {
+                  services.layout?.selectPanel(REMOTE_PANEL_ID);
+                }
+              };
+              return {
+                id: remoteAddressKey(row),
+                status: itemStatus(row),
+                text: `${row.title} \xB7 ${row.nodeId}`,
+                ...row.updatedAt === void 0 ? {} : { time: row.updatedAt },
+                action: { kind: "goto", onClick },
+                details: {
+                  description: [
+                    t("PC: {node}", { node: row.nodeId }),
+                    ...row.taskId === void 0 ? [] : [t("Task: {task}", { task: row.taskId })],
+                    ...row.attention ? [t("Waiting for owner approval or answer")] : []
+                  ]
+                }
+              };
+            });
+            const nextSignature = JSON.stringify([
+              next.map((item) => [
+                item.id,
+                item.status,
+                item.text,
+                item.time,
+                item.details.description
+              ]),
+              rows.map((row) => [
+                row.role ?? "",
+                row.leadSessionId ?? "",
+                row.taskId ?? "",
+                row.workspaceId ?? ""
+              ])
+            ]);
+            if (nextSignature !== signature) {
+              signature = nextSignature;
+              snapshot = next;
+              for (const listener of [...listeners]) listener();
+            }
+          } catch {
+            clearRows();
+          } finally {
+            inFlight = false;
+          }
+        };
+        const source = {
+          getSnapshot: () => snapshot,
+          subscribe(listener) {
+            listeners.add(listener);
+            if (timer === void 0) {
+              void load();
+              timer = setInterval(() => void load(), 5e3);
+            }
+            return () => {
+              listeners.delete(listener);
+              if (listeners.size === 0 && timer !== void 0) {
+                clearInterval(timer);
+                timer = void 0;
+              }
+            };
+          }
+        };
+        sources.set(sessionId, source);
+        return source;
+      };
+    }
+    function createActivityDefinitions(services, host, t = translateEn) {
+      const leadSource = buildSource("lead", services, host, t);
+      const helperSource = buildSource("helper", services, host, t);
+      return [
+        {
+          id: "remote-agents",
+          order: 210,
+          title: () => t("Remote subordinary agents"),
+          observe: (sessionId) => leadSource(sessionId)
+        },
+        {
+          id: "remote-agents-lead",
+          order: 211,
+          title: () => t("Lead agent"),
+          observe: (sessionId) => helperSource(sessionId)
+        }
+      ];
     }
 
     // packages/plugin-remote-agents/src/client/surfaces.ts
@@ -4259,23 +5445,6 @@ window.__ModuleLoader__.load({
             release = void 0;
           };
         }, "remote agents workspace groups");
-      });
-      ctx.inject(["slots", "layout", "uiWorkspace"], (scope) => {
-        const slots = service(scope, "slots");
-        const layout = service(scope, "layout");
-        if (slots === void 0 || layout === void 0) return;
-        const uiWorkspace = service(scope, "uiWorkspace");
-        const Panel = () => components.remotePanel({ layout, uiWorkspace, bridge });
-        scope.effect(
-          () => slots.inject(
-            "main",
-            () => slots.register(
-              { name: "main", key: REMOTE_PANEL_ID },
-              Panel
-            )
-          ),
-          "remote agents main panel"
-        );
       });
       ctx.inject(["sessionPanelActivities", "slots", "layout", "uiWorkspace"], (scope) => {
         const activities = service(scope, "sessionPanelActivities");
@@ -4360,9 +5529,6 @@ window.__ModuleLoader__.load({
 
     // packages/plugin-remote-agents/src/client/workspace-indicator.tsx
     var import_jsx_runtime3 = require("react/jsx-runtime");
-    var noopSubscribe = () => () => {
-    };
-    var noTarget = () => null;
     var ICON_PATHS = {
       chevron: "m5 9.5 7 7 7-7",
       monitor: "M3 6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Zm5 14h8M12 16v4"
@@ -4433,11 +5599,7 @@ window.__ModuleLoader__.load({
       const state = (0, import_react3.useSyncExternalStore)(host.state.subscribe, host.state.getSnapshot);
       const catalog = (0, import_react3.useSyncExternalStore)(host.catalog.subscribe, host.catalog.getSnapshot);
       const selected = (0, import_react3.useSyncExternalStore)(remoteSelection.subscribe, remoteSelection.getSnapshot);
-      const bridge = (0, import_react3.useSyncExternalStore)(services.bridge.subscribe, services.bridge.getSnapshot);
-      const activeRemote = (0, import_react3.useSyncExternalStore)(
-        bridge?.active.subscribe ?? noopSubscribe,
-        bridge?.active.getSnapshot ?? noTarget
-      );
+      const bridged = (0, import_react3.useSyncExternalStore)(services.bridge.subscribe, services.bridge.getSnapshot) !== null;
       const target = useSidebarListArea();
       const [mount, setMount] = (0, import_react3.useState)(null);
       const [collapsedPcs, setCollapsedPcs] = (0, import_react3.useState)(/* @__PURE__ */ new Set());
@@ -4461,7 +5623,7 @@ window.__ModuleLoader__.load({
           setMount(null);
         };
       }, [target, state.configured]);
-      if (mount === null || !state.configured) return null;
+      if (mount === null || !state.configured || bridged) return null;
       const leaderId = state.cluster?.leaderId ?? state.admin?.leaderId ?? null;
       const toggle = (setter, value) => {
         setter((previous) => {
@@ -4516,9 +5678,10 @@ window.__ModuleLoader__.load({
               ),
               collapsed ? null : tree.length === 0 ? peer.reachable ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-rg-empty", children: t("No workspaces reported") }) : null : tree.map(({ key, workspace, sessions }) => {
                 const workspaceCollapsed = collapsedWorkspaces.has(key);
-                const folderActive = sessions.some(
-                  (row) => activeRemote !== null && sameRemoteTarget(activeRemote, targetFromSession(row, peer.catalog))
-                );
+                const folderActive = sessions.some((row) => {
+                  const target2 = targetFromSession(row, peer.catalog);
+                  return selected?.nodeId === target2.nodeId && selected.sessionId === target2.sessionId;
+                });
                 return /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-rg-workspace", children: [
                   /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
                     "button",
@@ -4543,7 +5706,7 @@ window.__ModuleLoader__.load({
                   ),
                   workspaceCollapsed ? null : sessions.map((row) => {
                     const target2 = targetFromSession(row, peer.catalog);
-                    const isSelected = bridge !== null && activeRemote !== null ? sameRemoteTarget(activeRemote, target2) : bridge === null && selected?.nodeId === row.nodeId && selected.sessionId === row.sessionId;
+                    const isSelected = selected?.nodeId === row.nodeId && selected.sessionId === row.sessionId;
                     return /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
                       "button",
                       {
@@ -4553,12 +5716,7 @@ window.__ModuleLoader__.load({
                         onClick: () => {
                           clearRemoteReturn();
                           remoteSelection.set(target2);
-                          if (bridge !== null && services.uiWorkspace?.openSession !== void 0) {
-                            bridge.markActive(target2);
-                            services.uiWorkspace.openSession(bridge.openTarget(target2));
-                          } else {
-                            services.layout?.selectPanel(REMOTE_PANEL_ID);
-                          }
+                          services.layout?.selectPanel(REMOTE_PANEL_ID);
                         },
                         children: [
                           /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(SessionState, { row, reachable: peer.reachable }),

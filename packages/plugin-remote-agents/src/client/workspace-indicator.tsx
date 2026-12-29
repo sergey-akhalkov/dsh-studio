@@ -9,19 +9,12 @@ import { createPortal } from 'react-dom'
 import type { Translate } from './locale.js'
 import type { RemoteSessionBridge } from './remote-session-bridge.js'
 import { targetFromSession } from './selection.js'
-import {
-  clearRemoteReturn,
-  type HostRuntime,
-  remoteSelection,
-  type Store,
-  sameRemoteTarget,
-} from './state.js'
+import { clearRemoteReturn, type HostRuntime, remoteSelection, type Store } from './state.js'
 import { buildCatalogTree } from './tree.js'
 import {
   type CatalogSession,
   type LayoutService,
   REMOTE_PANEL_ID,
-  type RemoteTarget,
   type UiWorkspaceLike,
 } from './types.js'
 
@@ -30,9 +23,6 @@ export interface IndicatorServices {
   readonly uiWorkspace?: UiWorkspaceLike
   readonly bridge: Store<RemoteSessionBridge | null>
 }
-
-const noopSubscribe = (): (() => void) => () => {}
-const noTarget = (): RemoteTarget | null => null
 
 const ICON_PATHS = {
   chevron: 'm5 9.5 7 7 7-7',
@@ -135,11 +125,8 @@ export function RemoteWorkspaceGroups(props: {
   const state = useSyncExternalStore(host.state.subscribe, host.state.getSnapshot)
   const catalog = useSyncExternalStore(host.catalog.subscribe, host.catalog.getSnapshot)
   const selected = useSyncExternalStore(remoteSelection.subscribe, remoteSelection.getSnapshot)
-  const bridge = useSyncExternalStore(services.bridge.subscribe, services.bridge.getSnapshot)
-  const activeRemote = useSyncExternalStore(
-    bridge?.active.subscribe ?? noopSubscribe,
-    bridge?.active.getSnapshot ?? noTarget,
-  )
+  const bridged =
+    useSyncExternalStore(services.bridge.subscribe, services.bridge.getSnapshot) !== null
   const target = useSidebarListArea()
   const [mount, setMount] = useState<HTMLElement | null>(null)
   const [collapsedPcs, setCollapsedPcs] = useState<ReadonlySet<string>>(new Set())
@@ -165,7 +152,7 @@ export function RemoteWorkspaceGroups(props: {
     }
   }, [target, state.configured])
 
-  if (mount === null || !state.configured) return null
+  if (mount === null || !state.configured || bridged) return null
   const leaderId = state.cluster?.leaderId ?? state.admin?.leaderId ?? null
   const toggle = (
     setter: (updater: (previous: ReadonlySet<string>) => ReadonlySet<string>) => void,
@@ -238,11 +225,12 @@ export function RemoteWorkspaceGroups(props: {
               ) : (
                 tree.map(({ key, workspace, sessions }) => {
                   const workspaceCollapsed = collapsedWorkspaces.has(key)
-                  const folderActive = sessions.some(
-                    (row) =>
-                      activeRemote !== null &&
-                      sameRemoteTarget(activeRemote, targetFromSession(row, peer.catalog)),
-                  )
+                  const folderActive = sessions.some((row) => {
+                    const target = targetFromSession(row, peer.catalog)
+                    return (
+                      selected?.nodeId === target.nodeId && selected.sessionId === target.sessionId
+                    )
+                  })
                   return (
                     <div key={key} className="ra-rg-workspace">
                       <button
@@ -272,11 +260,8 @@ export function RemoteWorkspaceGroups(props: {
                         : sessions.map((row) => {
                             const target = targetFromSession(row, peer.catalog)
                             const isSelected =
-                              bridge !== null && activeRemote !== null
-                                ? sameRemoteTarget(activeRemote, target)
-                                : bridge === null &&
-                                  selected?.nodeId === row.nodeId &&
-                                  selected.sessionId === row.sessionId
+                              selected?.nodeId === row.nodeId &&
+                              selected.sessionId === row.sessionId
                             return (
                               <button
                                 key={row.sessionId}
@@ -288,15 +273,7 @@ export function RemoteWorkspaceGroups(props: {
                                 onClick={() => {
                                   clearRemoteReturn()
                                   remoteSelection.set(target)
-                                  if (
-                                    bridge !== null &&
-                                    services.uiWorkspace?.openSession !== undefined
-                                  ) {
-                                    bridge.markActive(target)
-                                    services.uiWorkspace.openSession(bridge.openTarget(target))
-                                  } else {
-                                    services.layout?.selectPanel(REMOTE_PANEL_ID)
-                                  }
+                                  services.layout?.selectPanel(REMOTE_PANEL_ID)
                                 }}
                               >
                                 <SessionState row={row} reachable={peer.reachable} />

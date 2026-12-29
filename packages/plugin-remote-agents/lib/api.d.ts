@@ -14,6 +14,7 @@ export declare const ROUTES: {
     readonly stream: "/api/plugins/dsh-studio-remote-agents/stream";
     readonly prompt: "/api/plugins/dsh-studio-remote-agents/prompt";
     readonly stop: "/api/plugins/dsh-studio-remote-agents/stop";
+    readonly action: "/api/plugins/dsh-studio-remote-agents/action";
     readonly decision: "/api/plugins/dsh-studio-remote-agents/decision";
     readonly sessionUi: "/api/plugins/dsh-studio-remote-agents/session-ui";
     readonly owner: "/api/plugins/dsh-studio-remote-agents/owner";

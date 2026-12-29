@@ -30,7 +30,6 @@ describe('remote-agents Client bundle', () => {
     const disposed: Record<string, unknown>[] = []
     const activities: { id: string; order?: number; title: () => string }[] = []
     const disposedActivities: string[] = []
-    let panelServices: Record<string, unknown> | undefined
     const slots = {
       inject: vi.fn((_name: string, callback: () => unknown) => {
         const dispose = callback()
@@ -121,19 +120,12 @@ describe('remote-agents Client bundle', () => {
     workspacesFlag.set(true)
     registerClientSurfaces(ctx as never, host as never, translateEn, {
       groups: () => null,
-      remotePanel: (panel) => {
-        panelServices = panel as unknown as Record<string, unknown>
-        return null
-      },
+      remotePanel: () => null,
       settings: () => null,
     })
     try {
       expect(registrations).toEqual(
         expect.arrayContaining([
-          {
-            options: { name: 'main', key: 'remote-agents-session' },
-            component: expect.any(Function),
-          },
           {
             options: {
               name: 'settings.section',
@@ -155,11 +147,7 @@ describe('remote-agents Client bundle', () => {
           ['remote-agents-lead', 211, 'Lead agent'],
         ],
       )
-      const main = registrations.find((entry) => entry.options.name === 'main')
-      expect(main).toBeDefined()
-      main?.component({} as never)
-      expect(panelServices?.layout).toBe(services.layout)
-      expect(panelServices?.uiWorkspace).toBe(services.uiWorkspace)
+      expect(registrations.some((entry) => entry.options.name === 'main')).toBe(false)
       setConfigured(false)
       expect(disposedActivities).toEqual(['remote-agents', 'remote-agents-lead'])
       workspacesFlag.set(false)

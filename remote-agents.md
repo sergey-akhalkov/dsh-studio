@@ -13,8 +13,9 @@ decides placement and integration explicitly; the lead never edits worker files 
 ## Prerequisites and supported hosts
 
 - DeepSeek Harness `0.4.0-rc.1` or newer. No DSH source change or rebuild is required: the plugin
-  shadows only the single `sidebar.workspaces` slot at lower priority, registers one keyed `main`
-  panel and registers two `sessionPanelActivities` sources through existing plugin APIs.
+  bridges the stock `sessions`, `workspaces` and `remote.*` services through existing plugin APIs,
+  keeps the native Workspaces/Conversation UI as the primary surface, and registers two
+  `sessionPanelActivities` sources for lead/helper relations.
 - A paired LAN or VPN path between PCs. There is no internet relay, NAT traversal or hosted control
   plane.
 - For owner authority, an interactive owner UI host with a system browser and a compatible platform
@@ -28,16 +29,16 @@ decides placement and integration explicitly; the lead never edits worker files 
 
 The setup ships the row disabled by default:
 
-- **disabled** — no network listener, discovery, pairing, Workspaces override or session relation
-  sections. The bundle is off.
+- **disabled** — no network listener, discovery, pairing, native remote workspace/session bridge or
+  session relation sections. The bundle is off.
 - **enabled/unconfigured** — the bundle is enabled but cluster setup has not been started. The
   **Settings → Remote agents** administration page is reachable; no cluster listener, discovery,
-  Workspaces override or relation sections run. Choosing **Find clusters on this LAN** is an
+  native remote workspace/session bridge or relation sections run. Choosing **Find clusters on this LAN** is an
   explicit opt-in that opens only a scan-only discovery socket and grants no trust.
 - **configured** — the PC has an identity and cluster setup is enabled. The cluster service starts
   (including its authenticated mesh listener, LAN join target and plugin-owned join listener) and
-  the plugin may show its Workspaces override (behind the explicit experimental flag) and the two
-  Session panel activity sources.
+  the native bridge exposes remote sessions in stock Workspaces/Conversation and the two Session
+  panel activity sources run.
 
 Enable the row in **Plugins → dsh-studio → Components → Remote agents**, or in a profile patch:
 
@@ -53,9 +54,8 @@ matching code shown on both PCs; after the trusted owner approves the PC with ow
 the joiner receives the cluster id, generated network PSK, peer endpoints and roster over the
 encrypted pairing channel and syncs replicated membership and owner trust automatically. No console,
 script, pasted JSON, manual IP, PSK entry or config edit is needed. Disabling cluster setup stops
-the service, releases the Workspaces override and removes the relation sections. Enable
-**Workspaces integration (experimental)** in the same settings page only after local Workspaces
-parity is acceptable; turning it off returns the native Workspaces region immediately.
+the service, removes the remote rows from the native Workspaces bridge and removes the relation
+sections. Local Workspaces remain untouched throughout.
 
 ### Host configuration
 
@@ -201,10 +201,11 @@ At most one lead session is bound to the active leader lease per term and epoch.
 session may mutate the board or dispatch work; other local sessions and all helper sessions are
 refused. Leadership does not start a model conversation.
 
-Any paired PC can see each paired PC's real workspaces and sessions in Workspaces, open the current
-leader's session in the plugin-owned remote view, and send to it. With an enrolled owner device, an
-owner can bind an existing session on the current leader as the lead session. Remote session
-creation is not offered. Replacing an existing binding requires explicit confirmation naming the
+Any paired PC can see each paired PC's real workspaces and sessions in the native Workspaces tree,
+open the current leader's session in the stock Conversation, and send to it. With an enrolled owner
+device, an owner can bind an existing session on the current leader as the lead session. Ordinary
+remote sessions are created through native New Session in a registered workspace on the owning PC;
+manual remote workspace add/rename/delete remains forbidden. Replacing an existing binding requires explicit confirmation naming the
 current leader and session. The signed binding command is replicated and verified by voters; an old
 term's binding stops authorizing orchestration.
 
@@ -212,35 +213,39 @@ After a leader change, the new lead session is seeded from the replicated board 
 and unresolved attention items, not the previous lead's transcript. A viewer on a former leader
 keeps its typed draft while disconnected and follows the new leader after reconnect.
 
-## Workspaces-first UI
+## Native Workspaces and Conversation
 
-- **Workspaces override.** The plugin shadows only `sidebar.workspaces` at lower priority than
-  native `ui-workspace` while configured and while **Workspaces integration (experimental)** is
-  enabled. Native `ui-workspace` stays loaded; disabling the integration, unloading the plugin or a
-  render failure releases the registration and the native Workspaces region returns. Network
-  offline never unloads the tree. Local workspace opening, New Session, search, pin/unpin,
-  archive/unarchive, workspace edit/delete and add-folder remain available through the native
-  Workspaces services; full drag-and-drop and complete native menu parity are still being verified,
-  which is why the override stays off by default.
-- **Remote PC tree.** Each paired PC is a top-level presentation group with green online or gray
-  offline reachability and last contact. Under it are its real remote workspaces as folder rows and
-  their active and completed real sessions, not only remote-agents board tasks. Offline PCs remain
-  visible with their last known tree and a read-only snapshot of loaded history. Local workspaces
-  remain in the same region under `Local`; a remote PC root has no create-session action.
-- **Remote session view.** A remote session opens the real session on its PC in one plugin-owned
-  keyed `main` panel that mirrors Conversation: history, composer, pending approval/question cards,
-  Environment, Subagents and the relation section. It reads through the owning Host over the
-  authenticated mesh; it never creates a local proxy session and remote ids never enter the local
-  session store. Drafts, cursors and scroll positions are kept per composite address; reconnect
-  requires an explicit retry and never auto-sends. Offline history is read-only and stale running
-  state is not shown as current.
+- **Pinned native adapter.** The client bridge is pinned to DSH `0.4.0-rc.1` service contracts:
+  `sessions`, `workspaces`, and the `remote.session`, `remote.workspace`, `remote.agentPresets`,
+  `remote.models`, `remote.forgePanel`, `remote.worktreeUi` and `remote.userQuestions` namespaces.
+  It validates the native sessions service shape on install; an incompatible DSH leaves the local
+  UI untouched, returns the legacy fallback and logs one explicit unavailable warning. Disabling or
+  unloading the plugin restores every patched method and source.
+- **Remote PCs and workspaces.** Paired PCs' real workspaces, environments, blank and ordinary
+  sessions are merged into the native Workspaces sources under encoded remote ids. Remote
+  workspace rows carry a cloud cue and PC label in their native title; local rows, ordering, menus,
+  New Session, search, pin/unpin and archive/unarchive remain stock. Remote workspace
+  add/rename/delete/folder-edit is refused locally without calling the owning Host.
+- **Native New Session and Conversation.** Native `sessions.create` routes to the owning PC for a
+  remote workspace, preserves a named blank candidate for reuse, keeps the first-prompt transition
+  and keeps drafts in the native composer. A remote session opens in the stock Conversation with
+  validated native event envelopes, Host projections, paged/deferred history, submission echoes
+  and transient settlement. Prompt (text, images and file receipts), queue/steer, stop, rename,
+  slash commands, attachments, fork, archive/unarchive, pin/unpin, within-workspace reorder,
+  cross-PC search, model selection and agent-preset selection are routed to the owning Host with
+  request-id idempotence. Remote ids never reach local-only Host services.
+- **Relations and status.** After `Subagents`, a lead session shows **Remote subordinary agents**
+  (order 210) and a helper session shows **Lead agent** (order 211). Rows carry PC, task or
+  session, status, time and attention; activating one opens the related real session in native
+  Conversation (or locally). Native local lead/helper sessions and remote sessions get the
+  sections through two `sessionPanelActivities` sources; a remote helper is never inserted into
+  the local Subagents catalog. Environment, Forge/worktree and Subagents projections use the
+  owning Host and its registered keys.
 - **Session panel relation sections.** After `Subagents`, a lead session shows **Remote subordinary
   agents** (default order 210) and a helper session shows **Lead agent** (default order 211). Rows
   carry PC, task or session, status, time and attention; activating one opens the related real
   session. Native local lead/helper sessions get the sections through two `sessionPanelActivities`
-  sources; the remote view renders the same kinds of data from the owning Host. Empty sections hide,
-  ordinary sessions show neither, and the user can reorder sections. A remote helper is never
-  inserted into the local Subagents catalog.
+  sources; empty sections hide, ordinary sessions show neither, and the user can reorder sections.
 - **Approvals and owner verification.** A shown approval card is bound to the owning PC, session and
   original waiting request; the first valid answer wins and the waiting Host must confirm the
   decision before the UI reports success. Denial rejects only that request and does not stop the
@@ -249,8 +254,9 @@ keeps its typed draft while disconnected and follows the new leader after reconn
   verification step while the Workspaces/session layout stays unchanged; unavailable verification
   fails closed.
 
-Remote session creation, attachments, fork/archive, search across all PCs, drag-and-drop and
-auxiliary remote side panels are follow-up scope.
+Remote workspaces remain read-only on the viewing PC. PC-group presentation ordering across local
+workspaces and cross-PC drag anchors are not persisted in this revision; remote sessions reorder
+only within their owning Host Workspace.
 
 ## Orchestration, placement and worker limits
 
@@ -329,8 +335,11 @@ until the verified restore has completed.
 - Explicit placement only; no hidden automatic load-based placement and no automatic workspace
   creation.
 - Remote helpers are not local subagents and never enter the local Subagents catalog.
-- Remote session creation, attachments, fork/archive, cross-PC search, drag-and-drop and auxiliary
-  remote panels are not part of this change.
+- Remote workspace registration, rename, folder changes and deletion stay local-Host only; a
+  viewing PC can create sessions and work inside existing remote workspaces, not mutate the
+  remote workspace registry.
+- PC-group cross-boundary drag overlay and workspace movement between PCs are not persisted; only
+  within-workspace remote session reorder reaches the owning Host.
 - Remote approvals add a loopback owner-page step in the system browser; real Windows Hello and
   hardware-key acceptance remains an explicit test gate.
 - `@dsh-studio/mesh-core` is a direct-import library, not a DSH bundle row, profile bundle selection

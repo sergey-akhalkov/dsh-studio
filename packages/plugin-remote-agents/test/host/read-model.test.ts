@@ -628,6 +628,7 @@ describe('RemoteSessionReadModel', () => {
         id: 'ws-1',
         title: 'Getter workspace',
         path: '/work/project',
+        defaultEnvironmentId: 'env-1',
         sessionIds: ['session-g'],
       },
     ])

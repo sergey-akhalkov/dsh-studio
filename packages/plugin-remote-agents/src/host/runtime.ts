@@ -71,6 +71,7 @@ import {
 import { resolveOwnerOrigin } from './owner-verification.js'
 import {
   assertHostAddress,
+  ReadModelError,
   type RemoteReadModelOptions,
   type RemoteRelationLinks,
   RemoteSessionReadModel,
@@ -417,6 +418,9 @@ export interface RemoteAgentsHostOptions {
     | 'sessionQuery'
     | 'sessionProjections'
     | 'workspaceRegistry'
+    | 'agentPresets'
+    | 'llm'
+    | 'sessionCommands'
   >
   /** Lazy owning-Host Forge/worktree services used for remote Session panel status. */
   readonly sessionUiServices?: SessionUiHostSurfaces
@@ -691,6 +695,9 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
             allowedWorkspaceIds: this.options.readModelAccess.allowedWorkspaceIds,
           }),
       ...(this.options.readModelServices ?? {}),
+      ...(this.options.stateDir === undefined
+        ? {}
+        : { statePath: join(this.options.stateDir, 'remote-session-actions.json') }),
       interactions: this.interactions,
       relations: () => this.relationLinks(),
       ...(this.options.wallClock === undefined ? {} : { now: this.options.wallClock }),
@@ -1469,6 +1476,36 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
         })
         await this.readModel.assertSessionAllowed(params.sessionId)
         return await this.readSessionUi(params.kind, params.sessionId, params.revisit === true)
+      }),
+    )
+    mesh.register(
+      REMOTE_AGENTS_RPC_METHODS.remoteSessionAction,
+      guarded(async (params, from) => {
+        this.cluster.assertPeerAuthorized(from)
+        if (
+          !isRecord(params) ||
+          typeof params.action !== 'string' ||
+          typeof params.requestId !== 'string'
+        ) {
+          throw new ClusterError('invalid-request', 'action and request id are required')
+        }
+        assertHostAddress(this.readModel, {
+          ...(typeof params.nodeId === 'string' ? { nodeId: params.nodeId } : {}),
+          ...(typeof params.clusterId === 'string' ? { clusterId: params.clusterId } : {}),
+          ...(typeof params.profileId === 'string' ? { profileId: params.profileId } : {}),
+          ...(typeof params.instanceId === 'string' ? { instanceId: params.instanceId } : {}),
+        })
+        if (typeof params.sessionId === 'string') {
+          await this.touchRemoteWatch(from, params.sessionId)
+        }
+        try {
+          return await this.readModel.action(params)
+        } catch (error) {
+          if (error instanceof ReadModelError) {
+            throw new ClusterError(error.code, error.message)
+          }
+          throw error
+        }
       }),
     )
   }

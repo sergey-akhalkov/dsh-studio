@@ -1,6 +1,7 @@
 import { fetchRelations } from './api.js'
 import { openLocalSession } from './interaction.js'
 import { type Translate, translateEn } from './locale.js'
+import { decodeRemoteSessionId, encodeRemoteSessionId } from './remote-session-bridge.js'
 import { clearRemoteReturn, type HostRuntime, remoteAddressKey, remoteSelection } from './state.js'
 import { type LayoutService, REMOTE_PANEL_ID, type UiWorkspaceLike } from './types.js'
 
@@ -81,7 +82,10 @@ function buildSource(
           clearRows()
           return
         }
-        const result = await fetchRelations(sessionId)
+        const decoded = decodeRemoteSessionId(sessionId)
+        const result = await fetchRelations(decoded?.sessionId ?? sessionId, {
+          ...(decoded === null ? {} : { nodeId: decoded.nodeId }),
+        })
         const rows =
           (result.kind === 'lead' && kind === 'lead') ||
           (result.kind === 'helper' && kind === 'helper')
@@ -99,7 +103,7 @@ function buildSource(
               return
             }
             clearRemoteReturn()
-            remoteSelection.set({
+            const target = {
               nodeId: row.nodeId,
               sessionId: row.sessionId,
               title: row.title,
@@ -110,8 +114,15 @@ function buildSource(
               ...(row.role === undefined ? {} : { role: row.role }),
               ...(row.leadSessionId === undefined ? {} : { leadSessionId: row.leadSessionId }),
               ...(row.taskId === undefined ? {} : { taskId: row.taskId }),
-            })
-            services.layout?.selectPanel(REMOTE_PANEL_ID)
+            }
+            remoteSelection.set(target)
+            if (services.uiWorkspace?.openSession !== undefined) {
+              services.uiWorkspace.openSession(
+                encodeRemoteSessionId({ nodeId: row.nodeId, sessionId: row.sessionId }),
+              )
+            } else {
+              services.layout?.selectPanel(REMOTE_PANEL_ID)
+            }
           }
           return {
             id: remoteAddressKey(row),

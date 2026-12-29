@@ -199,7 +199,7 @@ describe('RemoteSessionBridge', () => {
     expect(manager.resolveTarget(id)).toBe(id)
     fake.setRetention(id, { mainView: 1 })
     const list = fake.getList()
-    expect(list.ids).toEqual(['local-1'])
+    expect(list.ids).toEqual(['local-1', id])
     expect(list.byId[id]).toMatchObject({
       id,
       title: 'Catalog title',

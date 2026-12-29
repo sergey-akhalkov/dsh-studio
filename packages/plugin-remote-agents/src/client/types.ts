@@ -40,7 +40,61 @@ export interface CatalogWorkspace {
   readonly id: string
   readonly title: string
   readonly path?: string
+  readonly defaultEnvironmentId?: string
+  readonly environment?: RemoteEnvironmentView
   readonly sessionIds: readonly string[]
+}
+
+export interface RemoteEnvironmentView {
+  readonly id: string
+  readonly resources: readonly { readonly kind: 'dir'; readonly path: string }[]
+}
+
+export interface RemotePresetDescriptor {
+  readonly id: string
+  readonly name?: string
+  readonly description?: string
+  readonly broken?: string
+  readonly isDefault?: boolean
+}
+
+export interface RemoteModelDescriptor {
+  readonly provider: string
+  readonly id: string
+  readonly name?: string
+  readonly description?: string
+  readonly inputModalities?: readonly string[]
+  readonly badge?: unknown
+}
+
+export interface RemoteCatalogCapabilities {
+  readonly create: boolean
+  readonly prompt: boolean
+  readonly steer: boolean
+  readonly stop: boolean
+  readonly rename: boolean
+  readonly fork: boolean
+  readonly archive: boolean
+  readonly unarchive: boolean
+  readonly pin: boolean
+  readonly unpin: boolean
+  readonly reorder: boolean
+  readonly search: boolean
+  readonly queue: boolean
+  readonly steerQueue: boolean
+  readonly selectModel: boolean
+  readonly command: boolean
+  readonly attachment: boolean
+  readonly workspaceMutation: false
+}
+
+export interface RemoteActionOutcome {
+  readonly requestId: string
+  readonly sessionId: string
+  readonly outcome: 'accepted' | 'refused' | 'unknown'
+  readonly code?: string
+  readonly message?: string
+  readonly result?: unknown
 }
 
 export interface CatalogSession {
@@ -54,7 +108,9 @@ export interface CatalogSession {
   readonly parentSessionId?: string
   readonly origin?: string
   readonly running: boolean
+  readonly blank?: boolean
   readonly archived: boolean
+  readonly pinned?: boolean
   readonly status: 'active' | 'completed' | 'archived'
   readonly updatedAt?: number
   readonly cwd?: string
@@ -92,6 +148,10 @@ export interface RemoteCatalog {
   readonly profileId?: string
   readonly instanceId?: string
   readonly workspaces: readonly CatalogWorkspace[]
+  readonly environments?: readonly RemoteEnvironmentView[]
+  readonly presets?: readonly RemotePresetDescriptor[]
+  readonly models?: readonly RemoteModelDescriptor[]
+  readonly capabilities?: RemoteCatalogCapabilities
   readonly sessions: readonly CatalogSession[]
   readonly subagents: readonly CatalogSession[]
   readonly generatedAt: number
