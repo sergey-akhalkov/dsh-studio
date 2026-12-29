@@ -430,16 +430,18 @@ function makeHarness(options: { readonly accessors?: boolean } = {}) {
   }
   const scope = {
     get: (name: string) =>
-      name === 'workspaces'
-        ? {
-            list: workspaces.list,
-            environments: workspaces.environments,
-            checkResources: workspaces.checkResources,
-          }
-        : {
-            sessions: native,
-            remote,
-          }[name as 'sessions' | 'remote'],
+      name.startsWith('remote:')
+        ? remote[name.slice('remote:'.length) as keyof typeof remote]
+        : name === 'workspaces'
+          ? {
+              list: workspaces.list,
+              environments: workspaces.environments,
+              checkResources: workspaces.checkResources,
+            }
+          : {
+              sessions: native,
+              remote,
+            }[name as 'sessions' | 'remote'],
     effect: () => () => undefined,
   }
   const spies = {

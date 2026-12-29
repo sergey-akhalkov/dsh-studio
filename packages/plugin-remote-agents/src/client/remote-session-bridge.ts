@@ -1761,8 +1761,9 @@ export class RemoteSessionBridge {
     const scope = this.scope
     if (scope === undefined) return
     try {
-      const remote = scope.get('remote') as
-        | {
+      const remote = (() => {
+        try {
+          return (scope.get('remote') ?? {}) as {
             forgePanel?: unknown
             worktreeUi?: unknown
             session?: unknown
@@ -1771,15 +1772,61 @@ export class RemoteSessionBridge {
             agentPresets?: unknown
             models?: unknown
           }
-        | undefined
-      if (remote !== undefined && remote !== null) {
-        this.wrapSessionUiNamespace(remote.forgePanel, 'forge')
-        this.wrapSessionUiNamespace(remote.worktreeUi, 'worktree')
-        this.wrapSessionNamespace(remote.session)
-        this.wrapWorkspaceNamespace(remote.workspace)
-        this.wrapUserQuestionsNamespace(remote.userQuestions)
-        this.wrapAgentPresetsNamespace(remote.agentPresets)
-        this.wrapModelsNamespace(remote.models)
+        } catch {
+          return {}
+        }
+      })() as {
+        forgePanel?: unknown
+        worktreeUi?: unknown
+        session?: unknown
+        workspace?: unknown
+        userQuestions?: unknown
+        agentPresets?: unknown
+        models?: unknown
+      }
+      if (typeof remote === 'object') {
+        const namespaceOf = (name: string, fallback: () => unknown): unknown => {
+          try {
+            const direct = scope.get(`remote:${name}`)
+            if (direct !== undefined) return direct
+          } catch {
+            // Fall through to the remote service's associated property.
+          }
+          try {
+            return fallback()
+          } catch {
+            // A namespace absent from this composition stays untouched.
+            return undefined
+          }
+        }
+        const attempt = (run: () => void): void => {
+          try {
+            run()
+          } catch {
+            // One unavailable namespace must not block the remaining native routes.
+          }
+        }
+        attempt(() =>
+          this.wrapSessionUiNamespace(
+            namespaceOf('forgePanel', () => remote.forgePanel),
+            'forge',
+          ),
+        )
+        attempt(() =>
+          this.wrapSessionUiNamespace(
+            namespaceOf('worktreeUi', () => remote.worktreeUi),
+            'worktree',
+          ),
+        )
+        attempt(() => this.wrapSessionNamespace(namespaceOf('session', () => remote.session)))
+        attempt(() => this.wrapWorkspaceNamespace(namespaceOf('workspace', () => remote.workspace)))
+        attempt(() =>
+          this.wrapUserQuestionsNamespace(namespaceOf('userQuestions', () => remote.userQuestions)),
+        )
+        attempt(() =>
+          this.wrapAgentPresetsNamespace(namespaceOf('agentPresets', () => remote.agentPresets)),
+        )
+        attempt(() => this.wrapModelsNamespace(namespaceOf('models', () => remote.models)))
       }
     } catch {
       // A composition without the Forge/worktree namespaces keeps the native surfaces.
