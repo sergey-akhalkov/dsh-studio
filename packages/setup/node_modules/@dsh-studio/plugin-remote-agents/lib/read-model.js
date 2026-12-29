@@ -294,10 +294,14 @@ export class RemoteSessionReadModel {
                 throw invalid('record must be an object');
             }
             const record = raw;
+            const result = typeof record.result === 'object' && record.result !== null && !Array.isArray(record.result)
+                ? record.result
+                : undefined;
             if ((record.status !== 'attempted' &&
                 record.status !== 'done' &&
                 record.status !== 'unknown') ||
                 typeof record.fingerprint !== 'string' ||
+                ((record.status === 'done' || record.status === 'unknown') && result === undefined) ||
                 (record.stopTurn !== undefined &&
                     record.stopTurn !== null &&
                     typeof record.stopTurn !== 'number') ||
@@ -307,7 +311,7 @@ export class RemoteSessionReadModel {
             const stored = {
                 fingerprint: record.fingerprint,
                 status: record.status,
-                ...(record.result === undefined ? {} : { result: record.result }),
+                ...(result === undefined ? {} : { result }),
                 ...(record.stopTurn === null || typeof record.stopTurn === 'number'
                     ? { stopTurn: record.stopTurn }
                     : {}),
@@ -1636,7 +1640,10 @@ export class RemoteSessionReadModel {
                 return Promise.reject(error);
             }
         }
-        const recordedStopTurn = this.storedCommands.get(requestId)?.stopTurn ?? options.stopTurn;
+        const storedRecord = this.storedCommands.get(requestId);
+        const recordedStopTurn = storedRecord !== undefined && Object.hasOwn(storedRecord, 'stopTurn')
+            ? storedRecord.stopTurn
+            : options.stopTurn;
         const recordedSessionId = this.storedCommands.get(requestId)?.sessionId ?? options.sessionId;
         const execute = async () => {
             if (stored !== undefined &&

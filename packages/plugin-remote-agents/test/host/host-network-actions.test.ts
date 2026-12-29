@@ -426,6 +426,7 @@ describe('remote-agents Host gateway multi-PC session actions', () => {
     )
     const routes = registerActionRoute(n1)
     const cluster = { clusterId: CLUSTER_ID }
+    expect(n1.readModel).toBe(n1.readModel)
 
     const pending = [
       routes.call({
@@ -471,6 +472,42 @@ describe('remote-agents Host gateway multi-PC session actions', () => {
       { node: 'n2', sessionId: 'remote-2', text: 'n2 task' },
       { node: 'n3', sessionId: 'remote-3', text: 'n3 task' },
     ])
+
+    const localAddress = {
+      ...cluster,
+      profileId: addr1.profileId,
+      instanceId: addr1.instanceId,
+    }
+    const localA = {
+      node: 'local',
+      action: 'rename',
+      requestId: 'local-rename-a',
+      sessionId: 'local-1',
+      title: 'Local A',
+      ...localAddress,
+    }
+    const [localAResult, localBResult] = await Promise.all([
+      routes.call(localA),
+      routes.call({ ...localA, requestId: 'local-rename-b', title: 'Local B' }),
+    ])
+    expect(localAResult.body).toMatchObject({
+      ok: true,
+      outcome: { requestId: 'local-rename-a', outcome: 'accepted' },
+    })
+    expect(localBResult.body).toMatchObject({
+      ok: true,
+      outcome: { requestId: 'local-rename-b', outcome: 'accepted' },
+    })
+    const retriedLocalA = await routes.call(localA)
+    expect(retriedLocalA.body).toMatchObject({
+      ok: true,
+      outcome: {
+        requestId: 'local-rename-a',
+        outcome: 'accepted',
+        result: { title: 'Local A' },
+      },
+    })
+    expect(fixture1.rename).toHaveBeenCalledTimes(2)
 
     const renameBody = {
       node: 'n2',

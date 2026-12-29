@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -767,6 +767,48 @@ describe('general remote session Host API', () => {
     expect(h.controller.cancel).toHaveBeenCalledTimes(1)
   })
 
+  it('keeps a persisted null stop turn when reconciling a later run', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ra-stop-null-'))
+    tempDirs.push(dir)
+    const statePath = join(dir, 'state.json')
+    writeFileSync(
+      statePath,
+      JSON.stringify({
+        schema: 1,
+        records: {
+          'stop-null': {
+            fingerprint: 'stop\u0000s-1\u0000stop-null',
+            status: 'unknown',
+            result: {
+              requestId: 'stop-null',
+              sessionId: 's-1',
+              outcome: 'unknown',
+              code: 'delivery-unknown',
+              message: 'stop timed out',
+            },
+            stopTurn: null,
+            sessionId: 's-1',
+          },
+        },
+      }),
+      'utf8',
+    )
+    const h = makeHarness({ statePath })
+    const live = h.sessions.get('s-1')
+    if (live === undefined) throw new Error('missing live session')
+    live.events = [{ type: 'turn/start', seq: 3, time: 3, data: { turn: 2 } }]
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await expect(
+        h.model.action({ action: 'stop', requestId: 'stop-null', sessionId: 's-1' }),
+      ).resolves.toMatchObject({ outcome: 'unknown', code: 'stop-reconciled-unknown' })
+    }
+    expect(h.controller.cancel).not.toHaveBeenCalled()
+    const persisted = JSON.parse(readFileSync(statePath, 'utf8')) as {
+      records: Record<string, { stopTurn?: unknown }>
+    }
+    expect(persisted.records['stop-null']?.stopTurn).toBeNull()
+  })
+
   it('fails closed when persisted command state is unreadable or malformed', () => {
     const dir = mkdtempSync(join(tmpdir(), 'ra-state-corrupt-'))
     tempDirs.push(dir)
@@ -774,6 +816,14 @@ describe('general remote session Host API', () => {
       '{not json',
       JSON.stringify({ schema: 2, records: {} }),
       JSON.stringify({ schema: 1, records: { x: { status: 'attempted' } } }),
+      JSON.stringify({
+        schema: 1,
+        records: { x: { status: 'done', fingerprint: 'fork\u0000{"sessionId":"s-1"}' } },
+      }),
+      JSON.stringify({
+        schema: 1,
+        records: { x: { status: 'unknown', fingerprint: 'fork\u0000{"sessionId":"s-1"}' } },
+      }),
     ]
     for (const [index, content] of cases.entries()) {
       const statePath = join(dir, `state-${String(index)}.json`)
