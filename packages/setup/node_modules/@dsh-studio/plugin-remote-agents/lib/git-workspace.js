@@ -10,7 +10,7 @@
  */
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
@@ -50,6 +50,14 @@ function safeCommit(value) {
 function isWithin(root, target) {
     const rel = relative(resolve(root), resolve(target));
     return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+function canonicalPath(path) {
+    try {
+        return realpathSync.native(path);
+    }
+    catch {
+        return resolve(path);
+    }
 }
 function directoryExists(path) {
     try {
@@ -111,7 +119,7 @@ export class GitWorkspaceCheckout {
         const commit = safeCommit(request.commit);
         const workspacePath = resolve(request.workspacePath);
         const toplevel = resolve(workspacePath, await this.git(workspacePath, ['rev-parse', '--show-toplevel']));
-        if (!isWithin(toplevel, workspacePath)) {
+        if (!isWithin(canonicalPath(toplevel), canonicalPath(workspacePath))) {
             throw new Error('workspace is outside its git repository');
         }
         const resolvedCommit = await this.git(toplevel, ['rev-parse', '--verify', `${commit}^{commit}`]);
