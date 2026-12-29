@@ -35,3 +35,18 @@ The reviewer ran read-only checks on registration, opt-out, missing upstream, bu
 and `git diff --check`, and confirmed the worktree remained clean. The reviewer did not run
 Vitest, build or generation; the lead's 14/14 package-suite result and RED/GREEN sequence were
 not independently reproduced by the reviewer.
+
+## Full-gate follow-up
+
+The integrated typecheck required an explicit callback parameter type in the new
+`registry-precedence.test.ts` test; commit `d15c74f02` adds `: unknown` only. A fresh read-only
+reviewer `lane-reviewer-journey-design-1b` inspected that diff and returned PASS (type-only, no
+runtime effect).
+
+The installer validator then exposed that its skills-only probe calls `apply` without
+`systemPrompt`. Commit `fc8e97fad` guards section registration on `ctx.systemPrompt` while keeping
+required `systemPrompt` injection and default registration in real profiles, adds a regression
+test for the skills-only call, and updates the regenerated `lib/index.js`. A fresh read-only
+reviewer `lane-reviewer-journey-design-1c` inspected `6775046ee..fc8e97fad` for the huashu package
+and returned PASS with no lane-1 regression: upstream bytes, directive/contract order, resource
+paths, rank, budget, network-free loading and provider registration remain intact.

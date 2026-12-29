@@ -7,7 +7,8 @@
 - **Checks at conformance**: `openspec validate add-journey-first-design --strict` passes;
   `node scripts/generate.ts --check` reports 894 generated files matching;
   `pnpm exec vitest run packages/plugin-openspec/test packages/plugin-huashu-design/test`
-  passes 519 tests; lane-1 and lane-2 reviews PASS with the post-merge seam edit verified.
+  passes 520 tests; lane-1 and lane-2 reviews PASS with the post-merge seam edit and full-gate
+  follow-up fixes verified.
 - **Not applicable**: this is a prompt/guidance-only change with no visible product behavior;
   there are no approved prototype states/flows to compare, and the GIF record is task 3.6.
 
@@ -89,15 +90,16 @@
 
 ## Test and check evidence
 
-- Huashu tests: `pnpm exec vitest run packages/plugin-huashu-design/test` — 14 tests passing;
+- Huashu tests: `pnpm exec vitest run packages/plugin-huashu-design/test` — 15 tests passing;
   includes registration/opt-out, upstream bytes + directive + contract order, metadata, local
-  override, and budget assertions.
+  override, budget assertions and the skills-only prompt-service probe.
 - OpenSpec tests: `pnpm exec vitest run packages/plugin-openspec/test` — 505 tests passing;
   includes Explore guidance (8), skill provider (19), rulebook (9) and other existing coverage.
-- Combined affected suites after regeneration — 519 tests passing.
+- Combined affected suites after regeneration — 520 tests passing.
 - `node scripts/generate.ts --check` — 894 generated files matching.
 - `openspec validate add-journey-first-design --strict` — valid.
-- Lane reviews: `reviews/lane-1.md` (PASS, commits `5be9c7906`, `6775046ee`),
+- Lane reviews: `reviews/lane-1.md` (PASS, commits `5be9c7906`, `6775046ee`, plus follow-up
+  PASS reviews for `d15c74f02` and `fc8e97fad`),
   `reviews/lane-2.md` (PASS, lane commit `0a30798c8`; post-merge seam edit PASS from
   `lane-reviewer-journey-design-2f` for `105bc6cdb`).
 - No blocking gap found. Task 3.4 records the full gate, task 3.5 the independent integration
