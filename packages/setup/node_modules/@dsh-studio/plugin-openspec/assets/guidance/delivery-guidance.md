@@ -10,15 +10,16 @@
   publication or changed contract; update the plan.
 - Before any code work, including research/worktree creation, fetch the latest `main` from
   `origin` and work only from that fresh `main`, never from a stale `main`.
-- Enter change worktree before first edit; keep code, generated output, checks and commits
-  there, never main checkout.
+- Create and enter the change worktree (`enter_worktree`; verify session cwd/branch: creating it is
+  not entering) before the first edit; keep code, generated output, checks and commits there, never
+  main checkout.
 - The code is the only source of truth: concise, clear code; no restating docs/comments;
   comment only why.
 
 ### Interface criteria and feasibility
 
-For UI/CLI/API/tool/skill design, apply Don't Make Me Think: make what this is, next action, what will
-happen, result and recovery self-evident; cover first-run/empty/loading/success/error states; errors
+For UI/CLI/API/tool/skill design, apply Don't Make Me Think: make what this is, next action, outcome and
+recovery self-evident; cover first-run/empty/loading/success/error states; errors
 name cause/next action, preserve input/state, retry/undo; reuse shipped components/tokens/patterns
 and product-consistent pixel-perfect UI.
 
@@ -44,7 +45,7 @@ approves neither plan nor elaboration. Reference/UX changes need renewed user ap
 
 ### Author and reviewer independence
 
-- Lead authors/repairs plan unless user names another author. Reviewer is fresh read-only, never
+- Lead authors/repairs plan unless user names another author. Reviewer is fresh read-only, not
   plan author; a Codex plan gets lead or another fresh context review. Codex may research/review.
 - Before any Codex call and before every reviewer call, including Claude, Subagent, a fallback and
   a repeated round, replace credentials, tokens, keys and secret values with synthetic markers and
@@ -69,7 +70,7 @@ approves neither plan nor elaboration. Reference/UX changes need renewed user ap
 4. Author repairs cause. Reviewers get changed inputs/prior findings, reusing context when supported
    or a fresh non-author session; never re-review unchanged inputs. Two same-class blocker rounds
    return to design or user; no cap grants PASS.
-5. Present plan only after PASS. Material edits to proposal/design/delta specs/tasks stale
+5. Present plan only after PASS. Material proposal/design/delta spec/task edits stale
    PASS; any reference/states/flows/UX change needs renewed user approval and new spec review and
    stales PASS; `apply` refuses code edits while record is missing/stale/not PASS. Checkbox
    progress, review records and GIF-delivery bookkeeping do not stale spec PASS;
@@ -80,16 +81,16 @@ approves neither plan nor elaboration. Reference/UX changes need renewed user ap
 
 ### Task shape and lanes
 
-- Every lane is top-level `## N.` with owned paths; independent lanes name paths in headings, else
+- Lanes are top-level `## N.` with owned paths; independent lanes name paths in headings, else
   one constraint (hot file, generated output, serial gate). Shared/generated files, full gates and
   contracts stay in serial tail. Parallel lanes use separate worktrees
   with disjoint paths, state and environment; commit frozen shared contracts first. Workers get
-  only task, owned paths, interface, constraints, verification command; never author conversation.
+  only task, owned paths, interface, constraints, verification command; no author conversation.
 - Each lane ends with tracked `N.x Lane review` for its implementation tasks; check it only after
-  independent PASS covers all (a one-task lane's review is its task review). It verifies tasks,
-  revert-failing tests, surrounding contracts, error paths and boundaries. Reviewer gets lane
+  independent PASS covers all (one-task lane reuses it). It verifies tasks,
+  revert-failing tests, surrounding contracts, error paths, boundaries. Reviewer gets lane
   tasks, diff, results and specs/design, never the checkbox.
-- New code invalidates lane PASS; parallel reviews may run concurrently; PASS precedes merge.
+- New code invalidates lane PASS; reviews may run concurrently; PASS precedes merge.
 - One checkbox is one verifiable deliverable with exact files/interfaces, verification.
   Behavior changes name failing test first, expected RED, minimal implementation, verification
   command with expected result, bounded simplification after GREEN before lane review, post-fix
@@ -101,7 +102,7 @@ approves neither plan nor elaboration. Reference/UX changes need renewed user ap
 
 ### Review records and validity
 
-- Spec/lane/integration reviews commit Markdown records under
+- Spec/lane/integration reviews commit records under
   `openspec/changes/<name>/reviews/`: `spec-review.md`, `lane-<N>.md`, `integration-review.md`,
   naming reviewer/session, commit, verdict, findings, closure; missing, non-PASS or stale records
   stop the next gate.
@@ -124,12 +125,12 @@ Neither pass starts repo-wide or architectural restructuring; use a separate cha
 
 1. **Conformance.** Map every delta requirement/scenario, proposal goal, design decision, and every
    approved prototype state and flow to implementation, code/test and final rendered/interaction
-   evidence; fix gaps. Capture that evidence for approved states from reviewed tree under
+   evidence; fix gaps. Capture approved-state evidence from the reviewed tree under
    `reviews/ui/` with commit, viewport/theme, scenario; missing evidence or unavailable visual
    inspection blocks visual PASS, not source-inferred.
 2. **Full gate.** Run integrated build, generated-file check, affected tests, repo validation,
    typecheck, lint and release validators on pinned tree; fix failures, rerun checks, not between
-   unchanged review rounds.
+   unchanged rounds.
 3. **Integration review.** An independent reviewer checks the combined tree after lane reviews,
    merges and full-gate PASS for `met`/`gap` evidence per requirement/scenario; any gap, missing row
    or proposal/design contradiction blocks PASS. It compares final visual/interaction evidence with the approved
@@ -138,7 +139,7 @@ Neither pass starts repo-wide or architectural restructuring; use a separate cha
    whole user journey for Don't Make Me Think and product consistency; concrete visible defects and
    justified in-scope simplifications block PASS and need repair/re-review after code changes.
    First round full; later rounds check changes and prior findings. Code, merge, conflict,
-   base or comparison-evidence changes invalidate PASS. Record conformance matrix, comparison and
+   base or comparison-evidence changes invalidate PASS. Record comparison matrix and
    verdict in `reviews/integration-review.md`. No PR before PASS.
 4. **GIF.** For visible behavior, the GIF pass is a final first-time-user audit: inspect live path
    and saved GIF for alignment, spacing, typography, control states, copy, feedback, steps, waits,

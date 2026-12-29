@@ -169,6 +169,10 @@ Any failing step blocks merge or release; a main push with an untagged version a
 - **Fresh `main` first.** Before any code work — research, worktree creation, edits, or commands —
   fetch the latest `main` from `origin` and work from that fresh tip; create worktrees from it,
   never from stale `main`.
+- **Enter the worktree you create.** Creating a worktree in any workflow (not only OpenSpec) is not
+  entering it: create and switch the session with the worktree tool (`enter_worktree`), verify
+  `pwd`/branch or the Environment panel shows that worktree, and only then edit, run commands or
+  commit there — never keep working in the main checkout.
 - **Concurrent sessions are normal.** Never stash, revert, or commit another session's changes;
   work on your own branch/worktree.
 - **Never bypass release validation.** No skip markers or manual publication: only rc releases skip
