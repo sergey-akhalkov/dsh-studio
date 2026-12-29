@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-openspec",
-  "version": "11.0.0-rc112",
+  "version": "11.0.0-rc114",
   "description": "OpenSpec spec-driven workflow: a private managed official standalone CLI runtime with automatic DSH skill delivery, plugin-owned delivery guidance, Explore context guidance, and a read-only right-sidebar panel",
   "license": "MIT",
   "icon": "./icon.svg",
@@ -56,7 +56,8 @@
     "assets/guidance/explore-context.md",
     "assets/guidance/delivery-guidance.md",
     "assets/guidance/update-polish.md",
-    "assets/guidance/change-delegation.md"
+    "assets/guidance/change-delegation.md",
+    "assets/themes/design-diff.json"
   ],
   "engines": {
     "dsh": ">=0.4.0-rc.1"

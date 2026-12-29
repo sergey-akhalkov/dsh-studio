@@ -340,3 +340,7 @@ The older `reviews/conformance.md` baseline traceability tables for proposal goa
 | Risks / trade-offs and Migration Plan | P | No session data migration/rollback required; documented limits and residual owner acceptance recorded in lane reviews and full-gate. |
 
 Residual gaps are owner-only acceptance and live paired-PC browser/DnD evidence (4.8/4.10); automated coverage is marked A, partial/owner-dependent coverage P, with no unmarked scenario.
+
+## Owner closeout (2026-12-29)
+
+The owner accepted the current release and the remaining owner-only acceptance items (4.8, 4.10, 7.4) and authorized closing the change and archiving it. No new physical-hardware, two-PC or GIF evidence was captured for this closeout; the automated evidence mapped above stands.

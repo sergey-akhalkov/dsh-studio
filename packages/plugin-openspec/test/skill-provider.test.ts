@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
+import { loadExploreContextGuidance } from '../src/host/explore-guidance.ts'
 import { formatReviewerRouting, REVIEWER_IDS } from '../src/host/reviewers.ts'
 import { OPENSPEC_SKILL_NAMES, OpenSpecSkills, registerOpenSpecSkills } from '../src/host/skills.ts'
 
@@ -243,6 +244,7 @@ describe('openspec plugin skills', () => {
 
   it('appends guidance only to the task-skills and explore handoff only to explore', async () => {
     const cacheDir = tempCache()
+    const deliveredExploreGuidance = loadExploreContextGuidance()
     const calls: Array<{ args: readonly string[]; cwd?: string; env?: NodeJS.ProcessEnv }> = []
     const skills = new OpenSpecSkills({
       cacheDir,
@@ -270,11 +272,17 @@ describe('openspec plugin skills', () => {
       if (candidate.name === exploreSkill) {
         expect(definition.content).toContain('## DSH Explore collaboration')
         expect(definition.content).toContain(exploreGuidance.trim())
+        expect(definition.content).toContain(deliveredExploreGuidance)
+        expect(definition.content).toContain('Design diff theme asset: `')
+        expect(definition.content.indexOf('Design diff theme asset:')).toBeLessThan(
+          definition.content.indexOf('DeepSeek Harness adapter:'),
+        )
         expect(definition.content.indexOf('## DSH Explore collaboration')).toBeLessThan(
           definition.content.indexOf('DeepSeek Harness adapter:'),
         )
       } else {
         expect(definition.content).not.toContain('## DSH Explore collaboration')
+        expect(definition.content).not.toContain('Design diff theme asset:')
       }
     }
   })

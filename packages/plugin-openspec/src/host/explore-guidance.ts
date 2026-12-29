@@ -1,20 +1,35 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
-const candidates = [
+const guidanceCandidates = [
   // Source layout: src/host -> package assets.
   fileURLToPath(new URL('../../assets/guidance/explore-context.md', import.meta.url)),
   // Built layout: lib -> package assets.
   fileURLToPath(new URL('../assets/guidance/explore-context.md', import.meta.url)),
 ]
 
-/** Load the plugin-owned Explore context block from the shipped asset. */
+const themeCandidates = [
+  // Source layout: src/host -> package assets.
+  fileURLToPath(new URL('../../assets/themes/design-diff.json', import.meta.url)),
+  // Built layout: lib -> package assets.
+  fileURLToPath(new URL('../assets/themes/design-diff.json', import.meta.url)),
+]
+
+function existingAsset(candidates: readonly string[]): string | undefined {
+  return candidates.find((candidate) => existsSync(candidate))
+}
+
+/** Load the Explore context block and name the shipped Design diff theme asset. */
 export function loadExploreContextGuidance(): string {
-  for (const file of candidates) {
-    if (existsSync(file)) {
-      const text = readFileSync(file, 'utf8').replace(/\r\n?/gu, '\n').trim()
-      if (text !== '') return text
-    }
+  const file = existingAsset(guidanceCandidates)
+  if (file === undefined) {
+    throw new Error('OpenSpec Explore context guidance asset is missing or empty.')
   }
-  throw new Error('OpenSpec Explore context guidance asset is missing or empty.')
+  const text = readFileSync(file, 'utf8').replace(/\r\n?/gu, '\n').trim()
+  if (text === '') throw new Error('OpenSpec Explore context guidance asset is missing or empty.')
+  const theme = existingAsset(themeCandidates)
+  if (theme === undefined) {
+    throw new Error('OpenSpec Explore Design diff theme asset is missing.')
+  }
+  return `${text}\n\nDesign diff theme asset: \`${theme}\`.`
 }

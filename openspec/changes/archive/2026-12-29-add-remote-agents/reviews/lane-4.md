@@ -65,3 +65,8 @@ The independent reviews verified the implemented Client surfaces and found real 
 - Lead live smoke at rc106: isolated dev host mounted the adapted browser (scoped adapter CSS and local workspace tree rendered) with zero console errors. Paired-PC live visual/DnD acceptance could not run in the isolated dev host.
 - Focused evidence: `packages/plugin-remote-agents/test` **39 files / 282 tests PASS**; `tsc -p tsconfig.check.json --noEmit` PASS; build, generation check and `validate-repo` PASS.
 - Owner-only acceptance remains open: task 4.8 physical Windows Hello/hardware-key Desktop/installed-Web and real two-PC pairing/visual DnD checks; therefore task 4.10 retains its owner acceptance gap even though the code-level review is PASS.
+
+## Owner closeout (2026-12-29)
+
+- The owner reviewed the current release and redesigned Settings flow, accepted the remaining owner-only items (4.8 real Windows Hello/hardware-key and physical two-PC checks, 4.10 final visual/accessibility acceptance, 7.4 sanitized GIF attachment), and authorized marking those tasks done and archiving this change.
+- No additional physical-hardware, two-PC or GIF evidence was captured for this closeout; automated and code-level evidence remains as recorded above.

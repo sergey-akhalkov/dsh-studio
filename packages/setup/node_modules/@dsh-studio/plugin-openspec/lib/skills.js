@@ -3,6 +3,7 @@ import { lstat, mkdir, mkdtemp, readFile, rename, rm } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
+import { loadExploreContextGuidance } from './explore-guidance.js';
 import { runProcess } from './process.js';
 import { formatReviewerRouting } from './reviewers.js';
 import { compareVersions } from './runtime.js';
@@ -33,10 +34,6 @@ const ASSET_CANDIDATES = {
     delivery: [
         new URL('../assets/guidance/delivery-guidance.md', import.meta.url),
         new URL('../../assets/guidance/delivery-guidance.md', import.meta.url),
-    ],
-    explore: [
-        new URL('../assets/guidance/explore-context.md', import.meta.url),
-        new URL('../../assets/guidance/explore-context.md', import.meta.url),
     ],
     update: [
         new URL('../assets/guidance/update-polish.md', import.meta.url),
@@ -224,7 +221,7 @@ export class OpenSpecSkills {
         this.reviewers = options.reviewers ?? (() => ({}));
         this.runner = options.runner ?? runProcess;
         this.guidance = readGuidance({ key: 'delivery', label: 'delivery-guidance.md' });
-        this.exploreGuidance = readGuidance({ key: 'explore', label: 'explore-context.md' });
+        this.exploreGuidance = loadExploreContextGuidance();
         this.updateGuidance = readGuidance({ key: 'update', label: 'update-polish.md' });
         this.catalog = loadCachedCatalog(options.cacheDir);
     }
