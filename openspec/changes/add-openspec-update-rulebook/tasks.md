@@ -17,8 +17,8 @@
   `openspec-update-change`, command `/openspec-update-change <name>`, instructions summary and
   notes for load order, customization-derived checklist, accepted-spec mapping, no panel button
   and plan-only handoff, and update the two workflow-length expectations from 4 to 5. Update the
-  `panel.test.ts` translation stub and rendering test with an Update workflow and assert the
-  command and plugin-managed text render. Run
+  `panel.test.ts` translation stub and rendering test with an Update workflow, assert the command
+  and plugin-managed text render, and assert the `view: 'summary'` row summary names Update. Run
   `pnpm exec vitest run packages/plugin-openspec/test/rulebook.test.ts packages/plugin-openspec/test/panel.test.ts`
   and expect RED. Then add the Update entry between Propose and Apply, widen the host and client
   workflow id types with `update`, and update the `rulebook.summary` copy to list Update; rerun
@@ -43,22 +43,27 @@
   contracts and tests green; allow `no safe simplification`; if this changes tracked source or
   guidance, regenerate outputs and rerun affected checks and the lane review; add no artifact or
   gate.
-- [ ] 2.3 Conformance — map every delta requirement and scenario, proposal goal and design
-  decision to guidance, source, tests, rendered evidence and check evidence; record the matrix in
+- [ ] 2.3 Conformance and rendered evidence — exercise the plugin settings page on the final tree
+  in a sanitized throwaway `DSH_HOME` or dev host; capture and inspect real rendered evidence of
+  the Update card including skill, command and rules under
+  `openspec/changes/add-openspec-update-rulebook/reviews/ui/` with commit, viewport/theme and
+  scenario, and map every delta requirement and scenario, proposal goal and design decision to
+  guidance, source, tests, rendered evidence and check evidence in
   `openspec/changes/add-openspec-update-rulebook/reviews/conformance.md`.
 - [ ] 2.4 Full gate — run `pnpm verify:changed` (static checks plus affected package tests,
-  including the setup suite selected by the plugin manifest change); if hooks change code or the
+  including the suites selected by the changed plugin files); if hooks change code or the
   platform base, rerun affected checks and review; record results in
   `openspec/changes/add-openspec-update-rulebook/reviews/full-gate.md`.
 - [ ] 2.5 Integration review — a fresh read-only reviewer checks the combined tree and verifies the
   conformance matrix; record PASS or blockers in
   `openspec/changes/add-openspec-update-rulebook/reviews/integration-review.md`.
-- [ ] 2.6 GIF and rendered visual evidence — exercise the plugin settings page on the final tree in
-  a sanitized throwaway `DSH_HOME` or dev host and capture a real GIF or inspected rendered frame
-  showing the Update card, skill, command and rules without secrets or unrelated sessions; store
-  the evidence under `openspec/changes/add-openspec-update-rulebook/reviews/` and record the
-  inspection result in `reviews/gif-evidence.md`; if the capture reveals a defect, fix it and
-  repeat conformance, full gate and integration review.
+- [ ] 2.6 GIF evidence — record and inspect a genuine GIF of the visible Update card on the final
+  tree without secrets or unrelated sessions, store it under
+  `openspec/changes/add-openspec-update-rulebook/reviews/`, and record its metadata and
+  inspection result in `reviews/gif-evidence.md`. If no genuine GIF can be produced, leave this
+  task open and record the concrete reason or an explicit owner exception; do not substitute a
+  single frame. If the capture reveals a defect, fix it and repeat conformance, full gate and
+  integration review.
 - [ ] 2.7 Release — fetch `origin/main` and update the working branch from it; rerun required
   checks and renew integration review if the base changed. After green checks run
   `pnpm release:prepare --version 11.0.0-rc97` (or the next rc if main advanced), stage the

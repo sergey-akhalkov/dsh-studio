@@ -61,8 +61,17 @@ Change the `rulebook.summary` translation to include Update and synchronize the 
 stub. Extend `test/rulebook.test.ts` to expect five workflows in lifecycle order, assert every
 Update field, instructions clause and note, and update its workflow-length assertions from 4 to
 5. Extend the panel rendering test with an Update workflow object and assert the command and
-plugin-managed text render. Run the focused rulebook and panel suites, rebuild compiled output
-and regenerate setup-vendored copies.
+plugin-managed text render, and assert the `view: 'summary'` row summary names Update. Run the
+focused rulebook and panel suites, rebuild compiled output and regenerate setup-vendored copies.
+
+### D4. Rendered evidence before review and a real GIF record
+
+Conformance captures and inspects real rendered settings frames of the Update card on the final
+tree in a sanitized throwaway `DSH_HOME` or dev host, storing them with commit, viewport/theme and
+scenario under the change reviews directory. Integration review verifies that evidence before
+PASS. A recorded, inspected GIF of the visible Update card is required for the visible change; if
+no genuine GIF can be produced, the GIF task stays open with the concrete reason or an explicit
+owner exception instead of substituting a single frame.
 
 ## Risks / Trade-offs
 
@@ -77,5 +86,6 @@ and regenerate setup-vendored copies.
 ## Migration Plan
 
 No data migration. Rebuild `lib/client.js`, `lib/rulebook.js` and `lib/rulebook.d.ts`, regenerate
-setup-vendored copies, and reload the installed bundle through the normal release rollout so the
-settings page reads the new workflow entry.
+setup-vendored copies, and apply the released setup in-process through `plugin_manager`
+`install_bundle` after release so the settings page reads the new workflow entry without a
+manual restart or reload.
