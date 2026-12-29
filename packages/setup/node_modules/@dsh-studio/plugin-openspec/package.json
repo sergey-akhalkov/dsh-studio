@@ -56,7 +56,8 @@
     "assets/guidance/explore-context.md",
     "assets/guidance/delivery-guidance.md",
     "assets/guidance/update-polish.md",
-    "assets/guidance/change-delegation.md"
+    "assets/guidance/change-delegation.md",
+    "assets/themes/design-diff.json"
   ],
   "engines": {
     "dsh": ">=0.4.0-rc.1"

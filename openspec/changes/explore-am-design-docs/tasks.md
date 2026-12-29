@@ -14,7 +14,7 @@
 `packages/plugin-openspec/test/design-theme.test.ts`,
 `packages/plugin-openspec/lib/**`, `packages/setup/**`
 
-- [ ] 1.1 Test first, then implement and simplify: add failing assertions in
+- [x] 1.1 Test first, then implement and simplify: add failing assertions in
   `packages/plugin-openspec/test/explore-guidance.test.ts` for the native AM design-document
   bullet, the C4-as-convention rule, semantic colors and unsupported changed-link/class/sequence
   claims, the warning-token collision (blue warnings are not change markers and color alone does
@@ -30,7 +30,7 @@
   Explore only. Rerun the three suites until PASS. Apply a bounded simplification pass after GREEN:
   remove removable paths, state, duplication or unnecessary adapters, keep behavior, contracts and
   tests, record `no safe simplification` if none exists, and rerun the suites after any change.
-- [ ] 1.2 Regenerate compiled and setup-vendored outputs with `node scripts/build.ts` and
+- [x] 1.2 Regenerate compiled and setup-vendored outputs with `node scripts/build.ts` and
   `node scripts/generate.ts`; verify `node scripts/generate.ts --check`, `pnpm validate:repo`,
   `pnpm exec biome check` on every touched source, test, asset and generated file, and the three
   affected Vitest suites all pass. Confirm the approved reference files are unchanged in the diff.

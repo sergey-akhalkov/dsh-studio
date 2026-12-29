@@ -1,3 +1,5 @@
+import { existsSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { loadExploreContextGuidance } from '../src/host/explore-guidance.ts'
 
@@ -173,5 +175,36 @@ describe('managed Explore guidance asset', () => {
     expect(guidance).toContain('tracked change reference')
     expect(guidance).toContain('keep scratch files under `<workspace>/.tmp/answers/`')
     expect(guidance).toContain('write no OpenSpec artifacts or project files')
+  })
+
+  it('prescribes native answer-me-with-html design documents and honest change semantics', () => {
+    expect(guidance).toContain('**Native HTML design document.**')
+    expect(guidance).toContain('template: explorer')
+    expect(guidance).toContain('nested C4-like levels')
+    expect(guidance).toContain('Use `flow` with `group` boundaries and a matching `steps` block')
+    expect(guidance).toContain('C4 here is a convention')
+    expect(guidance).toContain('does not type Person, Container or Component')
+    expect(guidance).toContain('does not validate cross-level consistency')
+    expect(guidance).toContain('Do not invent a UI prototype for an internal architecture change')
+    expect(guidance).toContain('**Native change semantics.**')
+    expect(guidance).toContain('green `+` for new, blue `~` for changed and red `-` for removed')
+    expect(guidance).toContain('unchanged or reused elements neutral')
+    expect(guidance).toContain('A relationship change is the old `-` red plus the new `+` green')
+    expect(guidance).toContain('`~` on a relationship is rejected')
+    expect(guidance).toContain('`class` and `sequence` have no change markers')
+    expect(guidance).toContain('`*` is static emphasis, not a change marker')
+    expect(guidance).toContain('shared `--warn` token also makes warnings blue')
+    expect(guidance).toContain('do not treat a blue warning as a change marker')
+    expect(guidance).toContain('do not rely on color alone for severity')
+    expect(guidance).toContain('**Design diff theme.**')
+    expect(guidance).toContain('`theme: design-diff`')
+    expect(guidance).toContain('`<workspace>/.tmp/answers/.am/themes/design-diff.json`')
+    expect(guidance).toContain('do not claim the approved palette')
+  })
+
+  it('appends the shipped Design diff theme asset path to delivered guidance', () => {
+    const themePath = fileURLToPath(new URL('../assets/themes/design-diff.json', import.meta.url))
+    expect(existsSync(themePath)).toBe(true)
+    expect(guidance).toContain(`Design diff theme asset: \`${themePath}\``)
   })
 })
