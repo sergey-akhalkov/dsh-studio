@@ -4,7 +4,7 @@
 - Worktree: repository worktree `add-automation-leader-placement`
 - Branch: `add-automation-leader-placement`
 - Base commit: `1e18da3a9b1c149b3aca47cfb52fcf9823e10b95`
-- Eligible code commit after lane PASS: `f91b236c4` (code tree equals `47b756884`, lane review record committed in `f91b236c4`)
+- Eligible code commit after refreshed lane PASS: `4274be10e` (lane PASS recorded at `4274be10e`; lane review record committed in `15488547d`)
 - Scope: combined tree, lane review `lane-1.md`, delta spec `specs/automation-placement/spec.md`, `proposal.md`, `design.md`, `tasks.md`, and full gate results
 
 ## Seam pass (task 2.1)
@@ -18,11 +18,15 @@ post-`next()` pass filters the actual decision messages so later listener change
 No duplicate state mechanism, adapter, or safe simplification was found; no code changed in the seam
 pass.
 
+The later integration-review repairs in `4274be10e` were re-inspected: they add one registry
+snapshot in `onPreStep` and one shared unrecognized-Schedule warning helper, with no duplicate
+parser, filter, or state mechanism.
+
 Verification:
 
 `DSH_SKIP_UPDATE=1 pnpm exec vitest run packages/plugin-remote-agents/test/host/automation-placement.test.ts packages/plugin-remote-agents/test/host/automation-placement-integration.test.ts packages/plugin-remote-agents/test/host/host-runtime.test.ts`
 
-Result: 3 test files passed, 50 tests passed.
+Result after the review repairs: 3 test files passed, 53 tests passed.
 
 ## Conformance matrix (task 2.2)
 
@@ -59,7 +63,7 @@ Result: 3 test files passed, 50 tests passed.
 | --- | --- | --- | --- |
 | One-shot and batch ids are recognized | `locateScheduleMessage` requires pinned reminder headers and parses `schedule_id_json` / `reminders_json` from any text block; pinned `0.4.0-rc.1` Schedule renderers inspected | Unit `parses one-shot and batch framing and leaves non-schedule messages unparsed`; real Schedule deliveries in integration tests | Met |
 | Rewritten batch stays a valid reminder | Rewrite replaces only the payload line with surviving reminders, preserving Message id, source, and other content | Unit `rewrites a mixed batch without changing its Message id or source` and listener preservation regressions; real timed mixed-batch test asserts receipt id and surviving ordinary prompt | Met |
-| Unrecognized Schedule format is left alone | Unknown Schedule messages are kept unchanged and warned once per step; `[SCHEDULE CHANGE]` notices now recognized as non-reminder notices | Unit `leaves ordinary user messages untouched and warns on unrecognized Schedule framing`; `leaves Schedule change notices unchanged on a follower` | Met |
+| Unrecognized Schedule format is left alone | Unknown Schedule messages are kept unchanged and warned once per step, including on leader and empty-registry branches; `[SCHEDULE CHANGE]` notices are recognized as non-reminder notices | Unit `leaves ordinary user messages untouched and warns on unrecognized Schedule framing`, `leaves Schedule change notices unchanged on a follower`, `warns about an unrecognized Schedule message on the leader`, and `warns about an unrecognized Schedule message when the registry is empty on a follower` | Met |
 | Source observation keeps its payload | Non-leader filtering leaves allowed source observations intact; suppression drops only leader-only reminder framing | Unit `keeps source observation text on an allowed one-shot reminder` and `applies the same gate to manual and source-observation reminders`; real `suppresses submit on a follower and preserves its observation on the leader`; lifecycle submit assertions | Met |
 
 ### Placement failure boundaries (delta requirement)
@@ -78,6 +82,7 @@ Result: 3 test files passed, 50 tests passed.
 | --- | --- | --- |
 | One shared per-PC service and one pre-step listener, no consumer duplicate parsing | `automationPlacement` provided from one effect in `src/host/index.ts`; parser/filter/service live only in `src/host/automation-placement.ts`; canary consumes the service | Met |
 | Leader decision uses active quorum-backed lease, not bound lead Session | Host wiring passes `runtime.leaseStatus().active === true`; unit covers missing/throwing leadership; design rationale recorded | Met |
+| Gate reads one registry snapshot per step; concurrent service writes affect only later steps | `onPreStep` snapshots `leaderOnly = new Set(registry.list())` before the waterfall and uses the same `isMarked` predicate for both passes; regression `uses one registry snapshot across next() and applies concurrent clears to later steps` verifies `clear()` inside `next()` still suppresses the current step and affects later steps only | Met |
 | Keep Schedule receipts, Sessions, next occurrences, and target behavior unchanged | Gate only filters pre-step Messages; Schedule tasks unmodified; unit asserts Schedule views unchanged; real tests assert receipt delivery and +60s next occurrences, including one-shot ended status | Met |
 | Ordinary tasks, user Messages, mixed batches, `Run now`, `submit()`, queued continuation, later listeners remain correct | Gate/unit/real integration matrix rows above; lifecycle test covers two Sessions and busy queueing | Met |
 | Durable local registry is atomic, local-only, corrupt-registry loud failure, and no task replication | `PlacementRegistry` temp-write + rename; local mark file per PC; corrupt registry test; design non-goal for replication; no cluster code path changed | Met |
@@ -91,7 +96,7 @@ Result: 3 test files passed, 50 tests passed.
 
 All commands ran from the change worktree on the pinned tree with `DSH_SKIP_UPDATE=1`:
 
-- `pnpm check` — PASS: typecheck, lint, build (`26 workspace package(s), DSH 0.4.0-rc.1`, 10 client bundles), and Vitest. Test totals: `286 passed | 1 skipped (287)` files; `3741 passed | 5 skipped (3746)` tests; duration 69.84s.
+- `pnpm check` — PASS: typecheck, lint, build (`26 workspace package(s), DSH 0.4.0-rc.1`, 10 client bundles), and Vitest. Test totals after review repairs: `286 passed | 1 skipped (287)` files; `3744 passed | 5 skipped (3749)` tests; duration 69.69s.
 - `pnpm gen:check` — PASS: `gen:check: 898 generated files match (26 plugin(s), 1 library(ies))`.
 - `pnpm validate:repo` — PASS: `validate-repo: 2149 file(s) scanned, 26 plugin package(s), AGENTS.md 12923 bytes (budget 16000), no problems`.
 - `pnpm build` followed by `git diff --exit-code` — PASS: build reported 26 workspace packages and DSH `0.4.0-rc.1`; `git diff --exit-code` exited 0 with no generated drift.
@@ -124,5 +129,13 @@ stale visual artifact is presented as current.
 
 ## Integration review verdict
 
-Pending independent read-only integration review. No PASS is recorded here until the reviewer checks
-this combined tree and reports PASS.
+### Review history
+
+- `4a4461423` — **BLOCKED** by `integration-review-placement` on two confirmed defects: the
+  post-`next()` filter re-read the mutable registry instead of using one snapshot, and
+  leader/empty-registry early returns skipped unrecognized Schedule-format warnings.
+- `4274be10e` (code) / `15488547d` (lane review record) — both defects fixed with regressions,
+  lane review refreshed to PASS at `4274be10e`, and the full gate rerun with 3744 passing tests.
+
+Round 2 independent read-only integration review is pending on this updated tree. No PASS is
+recorded here until the reviewer checks the changes and prior findings and reports PASS.
