@@ -3212,7 +3212,7 @@ window.__ModuleLoader__.load({
           );
           const tone = checking ? "checking" : !peer.reachable ? "offline" : attention ? "attention" : "online";
           const status = checking ? t("Checking") : peer.reachable ? t("Online") : t("Offline");
-          const label = peer.label || peer.nodeId;
+          const label = peer.catalog?.hostName?.trim() || peer.label || peer.nodeId;
           const lastContact = contactText(peer.lastContact, t);
           const collapsed = collapsedPcs.has(peer.nodeId);
           const tree = buildCatalogTree(peer.catalog, "", peer.nodeId);
