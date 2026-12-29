@@ -79,6 +79,16 @@ While its row is active, the plugin SHALL inspect claimed Messages at the `agent
 - **WHEN** filtering removes every claimed Message from a proposed step
 - **THEN** the pre-step enters with no messages, the loop records no `step/start` or `user/message`, and the model is not called
 
+#### Scenario: Queued ordinary message continues after suppression
+
+- **WHEN** a follower suppresses a leader-only reminder while an ordinary next-turn Message is queued behind it
+- **THEN** the plugin wakes the Agent after the suppressed turn becomes idle and the ordinary Message reaches the model without new external input
+
+#### Scenario: Ordinary message arrives before idle
+
+- **WHEN** an ordinary Message is appended after a leader-only reminder was suppressed but before the Agent becomes idle
+- **THEN** the plugin wakes the Agent once idle and the appended Message reaches the model
+
 #### Scenario: Other pre-step listeners keep their work
 
 - **WHEN** a later pre-step listener adds context or transforms other Messages and at least one Message remains
@@ -87,7 +97,7 @@ While its row is active, the plugin SHALL inspect claimed Messages at the `agent
 #### Scenario: Full-lifecycle multi-session load
 
 - **WHEN** two Sessions, one busy turn, queued next-turn input, one-shot, recurring, mixed-batch, and `submit()` reminders run through leader, follower, lease loss, lease regain, and plugin reload
-- **THEN** only leader-only reminders are suppressed on non-leaders, ordinary Messages and later pre-step listeners survive, suppressed steps make no model request, and Schedule receipts and next occurrences are unchanged
+- **THEN** only leader-only reminders are suppressed on non-leaders, queued ordinary input continues without new external input, ordinary Messages and later pre-step listeners survive, suppressed steps make no model request, and Schedule receipts and next occurrences are unchanged
 
 ### Requirement: Reminder recognition and rewriting
 
@@ -121,6 +131,11 @@ The gate SHALL be best-effort while `plugin-remote-agents` is loaded. Disabling 
 
 - **WHEN** the Remote agents row is disabled or unloaded while a leader-only reminder is pending
 - **THEN** the service and filter are removed and the reminder proceeds as an ordinary Schedule delivery
+
+#### Scenario: Unload removes a deferred wake
+
+- **WHEN** the plugin is unloaded after suppressing a reminder but before the Agent becomes idle
+- **THEN** the status listener and deferred wake are removed and no plugin callback wakes the Agent afterward
 
 #### Scenario: Registration fails after creation
 

@@ -12,6 +12,11 @@ The target is DSH `0.4.0-rc.1` (pinned by `dsh.json`). Inspection of the install
 - `dsh-agent-loop/src/agent.ts` invokes the default pre-step decision with claimed messages plus a
   runtime-context Message. Therefore suppressing every claimed Message requires returning an empty
   `enter` decision directly instead of calling `next()`.
+- An empty `enter` at step 1 returns from the turn before the loop's trailing queue check. A
+  queued next-turn Message behind the suppressed reminder would wait for an external wake.
+  `Agent.wake()` consumes already-pending inbox input without inserting a Message, and
+  `agent/status` emits `idle` after the driver commits its idle phase. Both are public contracts in
+  `dsh-agent/src/runtime-types.ts`; this design uses them to resume the queue deterministically.
 - `dsh-schedule/src/runtime.ts` sends reminders with `agent.followup(message)`, flushes the Session,
   and commits the delivery receipt and next occurrence before the agent's pre-step runs. Schedule
   Messages carry `source: { kind: 'schedule' }`; `dsh-schedule/src/domain.ts` renders one-shot
@@ -37,7 +42,7 @@ journey-variant choice applies; the consumer contract is the Host service below.
 - A suppressed reminder leaves no user Message, step, or model request, while Schedule still records
   delivery and advances normally.
 - Ordinary tasks, user Messages, mixed batches, other pre-step listeners, manual `Run now`, and
-  `submit()` remain correct.
+  `submit()` remain correct, including queued ordinary input behind a suppressed reminder.
 - A test-only canary fixture allows live verification without a real dependency-update task.
 
 **Non-Goals:**
@@ -115,6 +120,23 @@ Register one `agent/pre-step` listener in the same effect as the service. On eac
 The gate is synchronous apart from the waterfall's own `next()` promise. It reads a snapshot of the
 in-memory registry; concurrent service writes affect only later steps.
 
+### Suppression continuation and cleanup
+
+When the gate returns an empty `enter`, it adds the `Agent` object to an effect-local `WeakSet` of
+suppressed turns. The same effect registers `ctx.on('agent/status', ({ agent, status }) => ...)`.
+On `idle`, the listener deletes the Agent from the set and, when `agent.inbox.nextTurn` or
+`agent.inbox.nextStep` is non-empty, calls `agent.wake()` inside a guarded log-and-catch block. It
+does not create or rewrite a Message.
+
+The wake check runs when the driver is genuinely idle, so it covers both Messages already queued
+behind the suppressed reminder and Messages appended between the pre-step decision and idle. If
+the next queued Message is another suppressed leader-only reminder, that new turn suppresses it
+and adds the Agent to the set again; the chain ends when ordinary work runs or the inbox drains.
+The WeakSet retains no disposed Agents, and effect disposal removes both the pre-step and status
+listeners. If the plugin is unloaded before the suppressed turn becomes idle, the deferred wake is
+discarded and remaining input waits for the next ordinary wake; this is part of the documented
+unload boundary.
+
 ### Test-only canary fixture
 
 Export a Host-only fixture as `@dsh-studio/plugin-remote-agents/canary`, built from a separate
@@ -135,6 +157,14 @@ The stock Automation tasks editor and Remote agents settings remain unchanged. A
 test fixture are sufficient for plugin creators and acceptance. A manual toggle page is deferred;
 adding it later would be a separate Client UX change and does not alter this Host contract.
 
+### Platform pin discipline
+
+The reminder parser and all feasibility evidence target DSH `0.4.0-rc.1`. Root `pnpm` hooks run
+`scripts/update-dsh.ts`, which otherwise resolves and rewrites the newest compatible DSH. Every
+build, test, and gate command in this change therefore runs with `DSH_SKIP_UPDATE=1`; the
+implementation verifies that `dsh.json` still pins `0.4.0-rc.1` and that dependency pins did not
+change. Updating DSH is a separate change that re-opens feasibility review for the pinned framing.
+
 ## Risks / Trade-offs
 
 - **Scheduler has already acted on a suppressed reminder** → Accepted by the proposal: delivery
@@ -148,6 +178,9 @@ adding it later would be a separate Client UX change and does not alter this Hos
   alone with a warning; a future DSH version needs a parser update.
 - **Mixed-batch rewrite and Message identity** → Preserve id and source; test that the Schedule
   receipt's message id still matches the logged Message and that ordinary reminders survive.
+- **Empty suppression stops the driver before its trailing queue check** → Mark the suppressed
+  Agent and call `agent.wake()` on its next `idle` status when inbox input remains; test queued
+  input and input arriving before idle, plus listener removal on unload.
 - **Create-then-register crash window** → `createLeaderTask` persists the mark immediately and
   compensates on a registry failure. A process crash between the two external writes can still leave
   an active unmarked task; the proposal does not claim transactional task creation.

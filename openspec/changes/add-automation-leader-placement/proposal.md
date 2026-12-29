@@ -34,8 +34,9 @@ external `submit()` observation, this change reproduces and verifies the complet
 runs with the local PC as leader, as follower, after lease loss and regain, and across plugin
 unload and reload while reminders remain queued. It verifies that only leader-only reminders are
 suppressed on non-leaders, ordinary Messages and later `agent/pre-step` listeners remain intact,
-a fully suppressed step has no model request or `step/start`, and Schedule receipts and next
-occurrences are unchanged.
+a normal next-turn Message queued behind a suppressed reminder reaches the model after that turn
+becomes idle without new external input, a fully suppressed step has no model request or
+`step/start`, and Schedule receipts and next occurrences are unchanged.
 
 ## Capabilities
 
