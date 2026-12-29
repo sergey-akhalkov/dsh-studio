@@ -55,6 +55,10 @@ export interface BridgeQuestionRequest {
     readonly requestId: string;
     readonly questions: readonly unknown[];
     readonly callId?: string;
+    readonly wait?: {
+        readonly callId?: string;
+        readonly timed?: boolean;
+    };
     readonly timeout?: unknown;
     readonly createdAt: number;
     readonly expiresAt?: number;

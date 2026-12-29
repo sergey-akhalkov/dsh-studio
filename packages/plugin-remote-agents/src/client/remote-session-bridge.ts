@@ -1149,6 +1149,17 @@ interface ActiveRow {
   projectionValues?: Readonly<Record<string, unknown>>
 }
 
+interface InteractionPresentation {
+  readonly key: string
+  readonly target: RemoteTarget
+  readonly encodedSessionId: string
+  readonly interaction: BridgeInteraction
+  readonly abort: AbortController
+  readonly releaseOwner: () => void
+}
+
+const REMOTE_EVENT_NOT_HANDLED = Symbol('remote-agents.remote-event-not-handled')
+
 function encodeTarget(target: RemoteTarget): string {
   const payload = JSON.stringify([target.nodeId, target.sessionId])
   const encoded = btoa(payload).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/u, '')
@@ -1346,6 +1357,10 @@ export class RemoteSessionBridge {
   private readonly archivedOverrides = new Map<string, boolean>()
   private readonly pinnedOverrides = new Map<string, boolean>()
   private readonly pendingInteractions = new Map<string, readonly BridgeInteraction[]>()
+  private readonly remoteEventListeners = new Map<string, Set<(...args: unknown[]) => unknown>>()
+  private readonly interactionPresentations = new Map<string, InteractionPresentation>()
+  private readonly suppressedInteractions = new Set<string>()
+  private remoteEventsWrapped = false
   private readonly unknownRequestIds = new Map<string, string>()
   private workspacesWrapped = false
   private lastWorkspaceView:
@@ -1961,6 +1976,7 @@ export class RemoteSessionBridge {
             // One unavailable namespace must not block the remaining native routes.
           }
         }
+        attempt(() => this.wrapRemoteEventsService(remote))
         attempt(() =>
           this.wrapSessionUiNamespace(
             namespaceOf('forgePanel', () => remote.forgePanel),
@@ -2678,6 +2694,206 @@ export class RemoteSessionBridge {
     interactions: readonly BridgeInteraction[],
   ): void {
     this.pendingInteractions.set(`${target.nodeId}\u0000${target.sessionId}`, interactions)
+    this.reconcileInteractionPresentations(target)
+  }
+
+  private wrapRemoteEventsService(remote: unknown): void {
+    if (this.remoteEventsWrapped) return
+    if (typeof remote !== 'object' || remote === null) return
+    const record = remote as Record<string, unknown>
+    if (typeof record.$on !== 'function') return
+    this.remoteEventsWrapped = true
+    const original = (record.$on as (...args: unknown[]) => unknown).bind(remote)
+    const wrapped = (event: unknown, listener: unknown): unknown => {
+      const dispose = original(event, listener)
+      if (
+        (event !== 'approval/request' && event !== 'user-questions/request') ||
+        typeof listener !== 'function'
+      ) {
+        return dispose
+      }
+      let listeners = this.remoteEventListeners.get(event)
+      if (listeners === undefined) {
+        listeners = new Set()
+        this.remoteEventListeners.set(event, listeners)
+      }
+      const registered = listener as (...args: unknown[]) => unknown
+      listeners.add(registered)
+      this.suppressedInteractions.clear()
+      this.reconcileAllInteractionPresentations()
+      return () => {
+        listeners?.delete(registered)
+        if (typeof dispose === 'function') dispose()
+      }
+    }
+    this.replaceNamespaceMethod(record, '$on', wrapped)
+  }
+
+  private reconcileAllInteractionPresentations(): void {
+    for (const target of this.targets.values()) {
+      this.reconcileInteractionPresentations(target)
+    }
+  }
+
+  private interactionListeners(event: string): ((...args: unknown[]) => unknown)[] {
+    const events = (
+      this.scope as unknown as
+        | {
+            readonly events?: {
+              readonly _hooks?: Readonly<
+                Record<
+                  string,
+                  readonly { readonly callback?: unknown; readonly removed?: boolean }[]
+                >
+              >
+            }
+          }
+        | undefined
+    )?.events
+    if (events?._hooks !== undefined) {
+      const suffix = `/${event}`
+      const found: ((...args: unknown[]) => unknown)[] = []
+      for (const [name, hooks] of Object.entries(events._hooks)) {
+        if (!name.endsWith(suffix)) continue
+        for (const hook of hooks) {
+          if (hook.removed === true || typeof hook.callback !== 'function') continue
+          found.push(hook.callback as (...args: unknown[]) => unknown)
+        }
+      }
+      if (found.length > 0) return found
+    }
+    return [...(this.remoteEventListeners.get(event) ?? [])]
+  }
+
+  private reconcileInteractionPresentations(target: RemoteTarget): void {
+    const encoded = encodeTarget(target)
+    const interactions = this.pendingInteractions.get(`${target.nodeId}\u0000${target.sessionId}`)
+    const pending = new Map(
+      (interactions ?? [])
+        .filter((interaction) => interaction.status === 'pending')
+        .map((interaction) => [interaction.id, interaction]),
+    )
+    for (const [key, presentation] of this.interactionPresentations) {
+      if (presentation.encodedSessionId !== encoded) continue
+      if (pending.has(presentation.interaction.id)) continue
+      this.interactionPresentations.delete(key)
+      presentation.abort.abort()
+      presentation.releaseOwner()
+    }
+    const prefix = `${encoded}\u0000`
+    for (const key of [...this.suppressedInteractions]) {
+      if (!key.startsWith(prefix)) continue
+      if (!pending.has(key.slice(prefix.length))) this.suppressedInteractions.delete(key)
+    }
+    for (const [interactionId, interaction] of pending) {
+      const key = `${encoded}\u0000${interactionId}`
+      if (this.interactionPresentations.has(key) || this.suppressedInteractions.has(key)) {
+        continue
+      }
+      this.startInteractionPresentation(target, encoded, interaction, key)
+    }
+  }
+
+  private startInteractionPresentation(
+    target: RemoteTarget,
+    encoded: string,
+    interaction: BridgeInteraction,
+    key: string,
+  ): void {
+    const event = interaction.kind === 'approval' ? 'approval/request' : 'user-questions/request'
+    const listeners = this.interactionListeners(event)
+    if (listeners.length === 0) return
+    const retain = this.native.retain
+    if (typeof retain !== 'function') return
+    let reference:
+      | { readonly binding?: { readonly ctx?: unknown }; release?: () => void }
+      | undefined
+    try {
+      reference = retain.call(this.native, encoded, {
+        source: 'gateway',
+        connection: false,
+      }) as typeof reference
+    } catch {
+      reference = undefined
+    }
+    const owner = reference?.binding?.ctx
+    if (owner === undefined) {
+      reference?.release?.()
+      return
+    }
+    let released = false
+    const releaseOwner = (): void => {
+      if (released) return
+      released = true
+      reference?.release?.()
+    }
+    const presentation: InteractionPresentation = {
+      key,
+      target,
+      encodedSessionId: encoded,
+      interaction,
+      abort: new AbortController(),
+      releaseOwner,
+    }
+    this.interactionPresentations.set(key, presentation)
+    void this.runInteractionPresentation(presentation, owner, listeners)
+  }
+
+  private async runInteractionPresentation(
+    presentation: InteractionPresentation,
+    owner: unknown,
+    listeners: readonly ((...args: unknown[]) => unknown)[],
+  ): Promise<void> {
+    const { interaction } = presentation
+    const request =
+      interaction.kind === 'approval'
+        ? {
+            toolName: interaction.toolName ?? 'tool',
+            ...(interaction.callId === undefined ? {} : { callId: interaction.callId }),
+            ...(interaction.reason === undefined ? {} : { reason: interaction.reason }),
+            ...(interaction.displayReason === undefined
+              ? {}
+              : { displayReason: interaction.displayReason }),
+            signal: presentation.abort.signal,
+          }
+        : {
+            questions: interaction.questions ?? [],
+            ...(interaction.callId === undefined ? {} : { wait: { callId: interaction.callId } }),
+            ...(interaction.timeout === undefined ? {} : { timeout: interaction.timeout }),
+            signal: presentation.abort.signal,
+          }
+    const next = async (): Promise<symbol> => REMOTE_EVENT_NOT_HANDLED
+    let outcome: unknown = REMOTE_EVENT_NOT_HANDLED
+    try {
+      for (const listener of listeners) {
+        const value = await listener.call(owner, request, next)
+        if (value !== undefined && value !== REMOTE_EVENT_NOT_HANDLED) {
+          outcome = value
+          break
+        }
+      }
+      if (outcome === REMOTE_EVENT_NOT_HANDLED) {
+        this.suppressedInteractions.add(presentation.key)
+        return
+      }
+      if (presentation.abort.signal.aborted) return
+      const decision = await this.decideRemoteInteraction(
+        presentation.target.nodeId,
+        interaction,
+        outcome,
+      )
+      if (!decision.ok) this.suppressedInteractions.add(presentation.key)
+    } catch {
+      if (!presentation.abort.signal.aborted) {
+        this.suppressedInteractions.add(presentation.key)
+      }
+    } finally {
+      if (this.interactionPresentations.get(presentation.key) === presentation) {
+        this.interactionPresentations.delete(presentation.key)
+        presentation.abort.abort()
+        presentation.releaseOwner()
+      }
+    }
   }
 
   private async decideRemoteInteraction(
@@ -3548,6 +3764,13 @@ export class RemoteSessionBridge {
   }
 
   dispose(): void {
+    for (const presentation of this.interactionPresentations.values()) {
+      presentation.abort.abort()
+      presentation.releaseOwner()
+    }
+    this.interactionPresentations.clear()
+    this.suppressedInteractions.clear()
+    this.remoteEventListeners.clear()
     if (this.adapterTimer !== undefined) clearInterval(this.adapterTimer)
     this.adapterTimer = undefined
     for (const id of this.blockedOffline) this.composerBlocks?.set(id, undefined)

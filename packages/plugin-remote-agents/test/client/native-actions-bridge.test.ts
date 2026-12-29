@@ -64,10 +64,23 @@ function makeHarness(options: { readonly accessors?: boolean } = {}) {
     drop: async () => undefined,
     refreshProjections: async () => undefined,
   }
+  const retainReleases: {
+    readonly target: unknown
+    readonly release: ReturnType<typeof vi.fn>
+    readonly ctx: { readonly retainedScope: string }
+  }[] = []
   const native = {
     list,
     manager,
-    retain: vi.fn((_target: unknown, _options?: unknown) => ({})),
+    retain: vi.fn((target: unknown, _options?: unknown) => {
+      if (typeof target === 'string' && target.startsWith('ra-')) {
+        const ctx = { retainedScope: target }
+        const release = vi.fn()
+        retainReleases.push({ target, release, ctx })
+        return { binding: { ctx }, release }
+      }
+      return {}
+    }),
     retainInfo: () => ({
       getSnapshot: () => ({ retainedBy: {} }),
       subscribe: () => () => undefined,
@@ -316,6 +329,7 @@ function makeHarness(options: { readonly accessors?: boolean } = {}) {
   vi.stubGlobal('fetch', fetchMock)
 
   const remote = {
+    $on: vi.fn((_event: unknown, _listener: unknown) => () => undefined),
     session: {
       create: vi.fn(async (request: Record<string, unknown>) => ({
         ok: true,
@@ -487,6 +501,7 @@ function makeHarness(options: { readonly accessors?: boolean } = {}) {
     host,
     list,
     native,
+    retainReleases,
     manager,
     conversationBlocks,
     fileUpload,
@@ -1012,6 +1027,187 @@ describe('native remote actions and workspaces bridge', () => {
       expect(
         installRemoteSessionBridge({ get: () => ({}), effect: () => () => undefined }, h.host),
       ).toBeNull()
+    } finally {
+      h.bridge.dispose()
+    }
+  })
+
+  it('surfaces remote approval pending interactions through the native waterfall', async () => {
+    const h = makeHarness()
+    try {
+      const seen: {
+        readonly request: Record<string, unknown>
+        readonly owner: unknown
+        readonly finish: (value: unknown) => void
+      }[] = []
+      const listener = vi.fn(async function (
+        this: unknown,
+        request: Record<string, unknown>,
+        _next: () => Promise<unknown>,
+      ) {
+        return await new Promise<unknown>((resolve) => {
+          seen.push({ request, owner: this, finish: resolve })
+          const signal = request.signal as AbortSignal | undefined
+          signal?.addEventListener('abort', () => resolve('rejected'))
+        })
+      })
+      const disposeListener = h.remote.$on('approval/request', listener)
+      const decisions: Record<string, unknown>[] = []
+      h.fetchMock.mockImplementation((async (input: string | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (!url.endsWith('/decision')) throw new Error(`unexpected fetch ${url}`)
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        decisions.push(body)
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            interaction: {
+              id: 'approval-1',
+              kind: 'approval',
+              sessionId: 's-1',
+              requestId: 'approval-1',
+              createdAt: 1,
+              status: 'answered',
+            },
+          }),
+        }
+      }) as never)
+      const id = h.bridge.openTarget({ nodeId: 'pc-a', sessionId: 's-1', title: 'Remote task' })
+      const target = { nodeId: 'pc-a', sessionId: 's-1' }
+      h.bridge.capturePendingInteractions(target, [
+        {
+          id: 'approval-1',
+          kind: 'approval',
+          sessionId: 's-1',
+          requestId: 'approval-1',
+          toolName: 'shell',
+          callId: 'call-1',
+          reason: 'Run the command?',
+          createdAt: 1,
+          status: 'pending',
+        },
+      ])
+      await vi.waitFor(() => expect(seen).toHaveLength(1))
+      expect(seen[0]?.request).toMatchObject({
+        toolName: 'shell',
+        callId: 'call-1',
+        reason: 'Run the command?',
+      })
+      expect(seen[0]?.request.signal).toBeInstanceOf(AbortSignal)
+      expect((seen[0]?.owner as { retainedScope?: string })?.retainedScope).toBe(id)
+      seen[0]?.finish('allowed-once')
+      await vi.waitFor(() => expect(decisions).toHaveLength(1))
+      expect(decisions[0]).toMatchObject({
+        node: 'local',
+        interactionId: 'approval-1',
+        value: 'allowed-once',
+      })
+      const retained = h.retainReleases.filter((entry) => entry.ctx.retainedScope === id)
+      expect(retained.length).toBeGreaterThan(0)
+      await vi.waitFor(() => expect(retained.at(-1)?.release).toHaveBeenCalled())
+
+      h.bridge.capturePendingInteractions(target, [
+        {
+          id: 'approval-2',
+          kind: 'approval',
+          sessionId: 's-1',
+          requestId: 'approval-2',
+          toolName: 'edit',
+          createdAt: 2,
+          status: 'pending',
+        },
+      ])
+      await vi.waitFor(() => expect(seen).toHaveLength(2))
+      const signal = seen[1]?.request.signal as AbortSignal
+      h.bridge.capturePendingInteractions(target, [])
+      await vi.waitFor(() => expect(signal.aborted).toBe(true))
+      expect(decisions).toHaveLength(1)
+      disposeListener()
+    } finally {
+      h.bridge.dispose()
+    }
+  })
+
+  it('surfaces remote question pending interactions through the native waterfall', async () => {
+    const h = makeHarness()
+    try {
+      const seen: {
+        readonly request: Record<string, unknown>
+        readonly owner: unknown
+        readonly finish: (value: unknown) => void
+      }[] = []
+      const listener = vi.fn(async function (
+        this: unknown,
+        request: Record<string, unknown>,
+        _next: () => Promise<unknown>,
+      ) {
+        return await new Promise<unknown>((resolve) => {
+          seen.push({ request, owner: this, finish: resolve })
+        })
+      })
+      h.remote.$on('user-questions/request', listener)
+      const decisions: Record<string, unknown>[] = []
+      h.fetchMock.mockImplementation((async (input: string | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (!url.endsWith('/decision')) throw new Error(`unexpected fetch ${url}`)
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        decisions.push(body)
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            interaction: {
+              id: 'question-1',
+              kind: 'question',
+              sessionId: 's-1',
+              requestId: 'question-1',
+              createdAt: 1,
+              status: 'answered',
+            },
+          }),
+        }
+      }) as never)
+      const id = h.bridge.openTarget({ nodeId: 'pc-a', sessionId: 's-1', title: 'Remote task' })
+      const questions = [
+        {
+          id: 'q1',
+          question: 'Continue?',
+          options: [{ label: 'Yes' }, { label: 'No' }],
+        },
+      ]
+      h.bridge.capturePendingInteractions({ nodeId: 'pc-a', sessionId: 's-1' }, [
+        {
+          id: 'question-1',
+          kind: 'question',
+          sessionId: 's-1',
+          requestId: 'question-1',
+          questions,
+          callId: 'call-q',
+          wait: { callId: 'call-q', timed: true },
+          timeout: { id: 'timeout-1' },
+          createdAt: 1,
+          status: 'pending',
+        },
+      ])
+      await vi.waitFor(() => expect(seen).toHaveLength(1))
+      expect(seen[0]?.request).toMatchObject({
+        questions,
+        wait: { callId: 'call-q' },
+        timeout: { id: 'timeout-1' },
+      })
+      expect(seen[0]?.request.wait).not.toHaveProperty('timed')
+      expect((seen[0]?.owner as { retainedScope?: string })?.retainedScope).toBe(id)
+      const answer = { answers: [{ id: 'q1', selected: ['Yes'] }] }
+      seen[0]?.finish(answer)
+      await vi.waitFor(() => expect(decisions).toHaveLength(1))
+      expect(decisions[0]).toMatchObject({
+        node: 'local',
+        interactionId: 'question-1',
+        value: answer,
+      })
     } finally {
       h.bridge.dispose()
     }

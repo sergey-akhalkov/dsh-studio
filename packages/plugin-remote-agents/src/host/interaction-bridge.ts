@@ -66,6 +66,7 @@ export interface BridgeQuestionRequest {
   readonly requestId: string
   readonly questions: readonly unknown[]
   readonly callId?: string
+  readonly wait?: { readonly callId?: string; readonly timed?: boolean }
   readonly timeout?: unknown
   readonly createdAt: number
   readonly expiresAt?: number
@@ -328,6 +329,14 @@ export class PendingInteractionBridge {
       requestId: id,
       questions,
       ...(isNonEmptyString(event.wait?.callId) ? { callId: event.wait.callId } : {}),
+      ...(event.wait === undefined
+        ? {}
+        : {
+            wait: {
+              ...(isNonEmptyString(event.wait.callId) ? { callId: event.wait.callId } : {}),
+              ...(typeof event.wait.timed === 'boolean' ? { timed: event.wait.timed } : {}),
+            },
+          }),
       ...(event.timeout === undefined ? {} : { timeout: event.timeout }),
       ...(expiresAt === undefined ? {} : { expiresAt }),
       createdAt: this.now(),

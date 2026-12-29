@@ -208,6 +208,14 @@ export class PendingInteractionBridge {
             requestId: id,
             questions,
             ...(isNonEmptyString(event.wait?.callId) ? { callId: event.wait.callId } : {}),
+            ...(event.wait === undefined
+                ? {}
+                : {
+                    wait: {
+                        ...(isNonEmptyString(event.wait.callId) ? { callId: event.wait.callId } : {}),
+                        ...(typeof event.wait.timed === 'boolean' ? { timed: event.wait.timed } : {}),
+                    },
+                }),
             ...(event.timeout === undefined ? {} : { timeout: event.timeout }),
             ...(expiresAt === undefined ? {} : { expiresAt }),
             createdAt: this.now(),

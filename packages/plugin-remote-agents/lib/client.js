@@ -3604,6 +3604,7 @@ window.__ModuleLoader__.load({
         }
       }
     };
+    var REMOTE_EVENT_NOT_HANDLED = /* @__PURE__ */ Symbol("remote-agents.remote-event-not-handled");
     function encodeTarget(target) {
       const payload = JSON.stringify([target.nodeId, target.sessionId]);
       const encoded = btoa(payload).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/u, "");
@@ -3872,6 +3873,10 @@ window.__ModuleLoader__.load({
       archivedOverrides = /* @__PURE__ */ new Map();
       pinnedOverrides = /* @__PURE__ */ new Map();
       pendingInteractions = /* @__PURE__ */ new Map();
+      remoteEventListeners = /* @__PURE__ */ new Map();
+      interactionPresentations = /* @__PURE__ */ new Map();
+      suppressedInteractions = /* @__PURE__ */ new Set();
+      remoteEventsWrapped = false;
       unknownRequestIds = /* @__PURE__ */ new Map();
       workspacesWrapped = false;
       lastWorkspaceView;
@@ -4198,6 +4203,7 @@ window.__ModuleLoader__.load({
               } catch {
               }
             };
+            attempt(() => this.wrapRemoteEventsService(remote));
             attempt(
               () => this.wrapSessionUiNamespace(
                 namespaceOf("forgePanel", () => remote.forgePanel),
@@ -4756,6 +4762,166 @@ window.__ModuleLoader__.load({
       }
       capturePendingInteractions(target, interactions) {
         this.pendingInteractions.set(`${target.nodeId}\0${target.sessionId}`, interactions);
+        this.reconcileInteractionPresentations(target);
+      }
+      wrapRemoteEventsService(remote) {
+        if (this.remoteEventsWrapped) return;
+        if (typeof remote !== "object" || remote === null) return;
+        const record = remote;
+        if (typeof record.$on !== "function") return;
+        this.remoteEventsWrapped = true;
+        const original = record.$on.bind(remote);
+        const wrapped = (event, listener) => {
+          const dispose = original(event, listener);
+          if (event !== "approval/request" && event !== "user-questions/request" || typeof listener !== "function") {
+            return dispose;
+          }
+          let listeners = this.remoteEventListeners.get(event);
+          if (listeners === void 0) {
+            listeners = /* @__PURE__ */ new Set();
+            this.remoteEventListeners.set(event, listeners);
+          }
+          const registered = listener;
+          listeners.add(registered);
+          this.suppressedInteractions.clear();
+          this.reconcileAllInteractionPresentations();
+          return () => {
+            listeners?.delete(registered);
+            if (typeof dispose === "function") dispose();
+          };
+        };
+        this.replaceNamespaceMethod(record, "$on", wrapped);
+      }
+      reconcileAllInteractionPresentations() {
+        for (const target of this.targets.values()) {
+          this.reconcileInteractionPresentations(target);
+        }
+      }
+      interactionListeners(event) {
+        const events = this.scope?.events;
+        if (events?._hooks !== void 0) {
+          const suffix = `/${event}`;
+          const found = [];
+          for (const [name2, hooks] of Object.entries(events._hooks)) {
+            if (!name2.endsWith(suffix)) continue;
+            for (const hook of hooks) {
+              if (hook.removed === true || typeof hook.callback !== "function") continue;
+              found.push(hook.callback);
+            }
+          }
+          if (found.length > 0) return found;
+        }
+        return [...this.remoteEventListeners.get(event) ?? []];
+      }
+      reconcileInteractionPresentations(target) {
+        const encoded = encodeTarget(target);
+        const interactions = this.pendingInteractions.get(`${target.nodeId}\0${target.sessionId}`);
+        const pending = new Map(
+          (interactions ?? []).filter((interaction) => interaction.status === "pending").map((interaction) => [interaction.id, interaction])
+        );
+        for (const [key, presentation] of this.interactionPresentations) {
+          if (presentation.encodedSessionId !== encoded) continue;
+          if (pending.has(presentation.interaction.id)) continue;
+          this.interactionPresentations.delete(key);
+          presentation.abort.abort();
+          presentation.releaseOwner();
+        }
+        const prefix = `${encoded}\0`;
+        for (const key of [...this.suppressedInteractions]) {
+          if (!key.startsWith(prefix)) continue;
+          if (!pending.has(key.slice(prefix.length))) this.suppressedInteractions.delete(key);
+        }
+        for (const [interactionId, interaction] of pending) {
+          const key = `${encoded}\0${interactionId}`;
+          if (this.interactionPresentations.has(key) || this.suppressedInteractions.has(key)) {
+            continue;
+          }
+          this.startInteractionPresentation(target, encoded, interaction, key);
+        }
+      }
+      startInteractionPresentation(target, encoded, interaction, key) {
+        const event = interaction.kind === "approval" ? "approval/request" : "user-questions/request";
+        const listeners = this.interactionListeners(event);
+        if (listeners.length === 0) return;
+        const retain = this.native.retain;
+        if (typeof retain !== "function") return;
+        let reference;
+        try {
+          reference = retain.call(this.native, encoded, {
+            source: "gateway",
+            connection: false
+          });
+        } catch {
+          reference = void 0;
+        }
+        const owner = reference?.binding?.ctx;
+        if (owner === void 0) {
+          reference?.release?.();
+          return;
+        }
+        let released = false;
+        const releaseOwner = () => {
+          if (released) return;
+          released = true;
+          reference?.release?.();
+        };
+        const presentation = {
+          key,
+          target,
+          encodedSessionId: encoded,
+          interaction,
+          abort: new AbortController(),
+          releaseOwner
+        };
+        this.interactionPresentations.set(key, presentation);
+        void this.runInteractionPresentation(presentation, owner, listeners);
+      }
+      async runInteractionPresentation(presentation, owner, listeners) {
+        const { interaction } = presentation;
+        const request = interaction.kind === "approval" ? {
+          toolName: interaction.toolName ?? "tool",
+          ...interaction.callId === void 0 ? {} : { callId: interaction.callId },
+          ...interaction.reason === void 0 ? {} : { reason: interaction.reason },
+          ...interaction.displayReason === void 0 ? {} : { displayReason: interaction.displayReason },
+          signal: presentation.abort.signal
+        } : {
+          questions: interaction.questions ?? [],
+          ...interaction.callId === void 0 ? {} : { wait: { callId: interaction.callId } },
+          ...interaction.timeout === void 0 ? {} : { timeout: interaction.timeout },
+          signal: presentation.abort.signal
+        };
+        const next = async () => REMOTE_EVENT_NOT_HANDLED;
+        let outcome = REMOTE_EVENT_NOT_HANDLED;
+        try {
+          for (const listener of listeners) {
+            const value = await listener.call(owner, request, next);
+            if (value !== void 0 && value !== REMOTE_EVENT_NOT_HANDLED) {
+              outcome = value;
+              break;
+            }
+          }
+          if (outcome === REMOTE_EVENT_NOT_HANDLED) {
+            this.suppressedInteractions.add(presentation.key);
+            return;
+          }
+          if (presentation.abort.signal.aborted) return;
+          const decision = await this.decideRemoteInteraction(
+            presentation.target.nodeId,
+            interaction,
+            outcome
+          );
+          if (!decision.ok) this.suppressedInteractions.add(presentation.key);
+        } catch {
+          if (!presentation.abort.signal.aborted) {
+            this.suppressedInteractions.add(presentation.key);
+          }
+        } finally {
+          if (this.interactionPresentations.get(presentation.key) === presentation) {
+            this.interactionPresentations.delete(presentation.key);
+            presentation.abort.abort();
+            presentation.releaseOwner();
+          }
+        }
       }
       async decideRemoteInteraction(nodeId, interaction, value) {
         const requestId = decisionRequestId(interaction.id, value);
@@ -5471,6 +5637,13 @@ window.__ModuleLoader__.load({
         return false;
       }
       dispose() {
+        for (const presentation of this.interactionPresentations.values()) {
+          presentation.abort.abort();
+          presentation.releaseOwner();
+        }
+        this.interactionPresentations.clear();
+        this.suppressedInteractions.clear();
+        this.remoteEventListeners.clear();
         if (this.adapterTimer !== void 0) clearInterval(this.adapterTimer);
         this.adapterTimer = void 0;
         for (const id of this.blockedOffline) this.composerBlocks?.set(id, void 0);

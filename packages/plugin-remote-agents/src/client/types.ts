@@ -26,6 +26,8 @@ export interface BridgeInteraction {
   readonly reason?: string
   readonly displayReason?: unknown
   readonly questions?: readonly unknown[]
+  readonly wait?: { readonly callId?: string; readonly timed?: boolean }
+  readonly timeout?: unknown
   readonly createdAt: number
   readonly expiresAt?: number
   readonly status: 'pending' | 'answered' | 'closed'
