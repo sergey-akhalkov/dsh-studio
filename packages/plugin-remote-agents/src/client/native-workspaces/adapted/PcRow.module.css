@@ -13,10 +13,6 @@
   color: var(--dsw-alias-label-secondary);
 }
 
-.pcChevron {
-  color: var(--dsw-alias-label-caption);
-}
-
 .status {
   margin-left: auto;
   flex: none;
@@ -30,16 +26,8 @@
   white-space: nowrap;
 }
 
-.dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--dsw-alias-state-business-primary);
-  flex: none;
-}
-
-.dotOffline {
-  background: var(--dsw-alias-label-caption);
+.online {
+  color: var(--dsw-alias-state-success-primary);
 }
 
 .role {

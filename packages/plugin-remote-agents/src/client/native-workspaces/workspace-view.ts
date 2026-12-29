@@ -30,3 +30,15 @@ export function splitRemoteWorkspaces<T extends { readonly remote?: { readonly n
   }
   return { local, remoteByPc }
 }
+
+/**
+ * View-store account keys to retain: the browser buckets plus every workspace
+ * identity, local and remote. Dropping remote ids prunes their persisted
+ * expansion and makes remote Workspaces fall back to expanded.
+ */
+export function workspaceViewAccountKeys<T extends { readonly workspaceId: string }>(
+  storedWorkspaces: readonly T[],
+  bucketKeys: readonly string[],
+): string[] {
+  return [...bucketKeys, ...storedWorkspaces.map((workspace) => workspace.workspaceId)]
+}

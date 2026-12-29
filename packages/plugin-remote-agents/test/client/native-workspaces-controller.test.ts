@@ -6,6 +6,7 @@ import {
 import {
   remoteWorkspaceDisplayTitle,
   splitRemoteWorkspaces,
+  workspaceViewAccountKeys,
 } from '../../src/client/native-workspaces/workspace-view.js'
 
 const observable = (snapshot: unknown = []) => ({
@@ -168,5 +169,18 @@ describe('remote Workspace split and title', () => {
     expect([...split.remoteByPc.keys()]).toEqual(['pc-a', 'pc-b'])
     expect(remoteWorkspaceDisplayTitle(items[1]!)).toBe('Repo')
     expect(remoteWorkspaceDisplayTitle({ title: 'Local' })).toBe('Local')
+  })
+
+  it('retains remote workspace ids so persisted expansion survives view refreshes', () => {
+    const items = [
+      { workspaceId: 'local' },
+      { workspaceId: 'rw-pc-a-1', remote: { nodeId: 'pc-a' } },
+    ]
+    expect(workspaceViewAccountKeys(items, ['__ungrouped__', '__flat_session_order__'])).toEqual([
+      '__ungrouped__',
+      '__flat_session_order__',
+      'local',
+      'rw-pc-a-1',
+    ])
   })
 })

@@ -303,3 +303,40 @@ The older `reviews/conformance.md` baseline traceability tables for proposal goa
 - General ordinary-session Host API, idempotence/unknown reconciliation, target-context isolation and gateway: `packages/plugin-remote-agents/src/host/read-model.ts`, `runtime.ts`, `src/client/remote-session-bridge.ts`, `test/host/host-network-actions.test.ts`, `reviews/lane-6.md`.
 - Native Conversation/action/pending-interaction bridge: `src/client/remote-session-bridge.ts`, `test/client/native-actions-bridge.test.ts`, `native-conversation-bridge.test.ts`, `reviews/lane-6.md`.
 - Owner-only acceptance, Desktop/Web/Windows Hello/physical two-PC: task 4.8 remains open; automated evidence is recorded in `reviews/owner-acceptance.md` and `reviews/live-web-smoke.md` only as automated evidence.
+
+### Proposal goals (current What Changes bullets)
+
+| Proposal goal | Status | Mapping |
+| --- | --- | --- |
+| Extract reusable secure LAN mesh library `@dsh-studio/mesh-core` | A | Requirements M1–M9, M11–M13; `packages/mesh-core/test/*`; no bundle row (M12 and setup validation). |
+| Move Telegram Hub/state onto shared mesh without behavior change | A | M13; `packages/plugin-telegram/test/mesh-*.test.ts`; `reviews/lane-2.md`, `lane-5.md`. |
+| Keep lead/helper orchestration separate from ordinary remote sessions | A | Remote orchestration requirements; `host/board.test.ts`, `worker.test.ts`, `lead.test.ts`, `host-network.test.ts`. |
+| Wire-enforceable human-only owner-device authority | P/A | Owner authority/proof requirements; `owner-verification.test.ts`, `remote-decision.test.ts`, `tools.test.ts`; real hardware acceptance remains 4.8. |
+| Owner bootstrap, trust updates and loss recovery | P/A | Owner requirements; `host-runtime.test.ts`, `owner-verification.test.ts`; real hardware enrollment remains 4.8. |
+| Console-free LAN onboarding from Settings | P | Console-free join and Settings onboarding requirements; `lan-onboarding.test.ts`, `host-network.test.ts`, `client/onboarding.test.ts`, `reviews/lan-onboarding-review.md`; physical two-PC acceptance remains 4.8. |
+| General addressed remote-session service with idempotence/unknown outcomes | A | Ordinary-session, idempotence, catalog/history requirements; `read-model.ts`, `runtime.ts`, `host-network-actions.test.ts`, `session-actions.test.ts`, `native-actions-bridge.test.ts`. |
+| Native stock Conversation/Chat/composer/Session panel parity | A | Native Conversation and pending-interaction requirements; `native-conversation-bridge.test.ts`, `native-actions-bridge.test.ts`, rc.1 fixtures, `reviews/lane-6.md`. |
+| Integrate remote PCs/workspaces/sessions into native Workspaces with pinned adapter | P | Remote PC tree/groups/layout requirements; `native-workspaces/**`, `native-workspaces-*.test.ts`, `reviews/lane-4.md`; live paired-PC visual/DnD acceptance remains 4.8/4.10. |
+| Native New Session flow with blank reuse and draft preservation | A | Ordinary-session and native action requirements; `native-actions-bridge.test.ts`, `interaction.test.ts`, `read-model.ts`. |
+| Lead/helper relation sections and native pending surfaces | P/A | Relation and pending interaction requirements; `activities.test.ts`, `sections.test.ts`, `native-actions-bridge.test.ts`; real hardware owner approval remains 4.8. |
+| Offline read-only behavior and explicit reconnect/retry | A | Remote bridge/offline requirement; `native-actions-bridge.test.ts` offline composer block, `interaction.test.ts` drafts, `state.test.ts`. |
+| Generated setup/vendor/release wiring, docs, contract guard and limits | A | Lane 5 requirements; `scripts/generate.ts`, `validate-repo`, `reviews/lane-5.md`; `remote-agents.md` corrected for persisted presentation anchors. |
+
+### Design decisions and risks
+
+| Design section | Status | Mapping / residual |
+| --- | --- | --- |
+| Shared library, Host and package boundaries | A | M1–M13, setup/library requirements; `packages/mesh-core`, `packages/plugin-remote-agents`, vendored imports and validators. |
+| Trust, owner authority, identity and pairing | P | Pairing/owner requirements; automated tests and virtual-authenticator smoke; real Windows Hello/hardware-key acceptance is 4.8. |
+| Console-free LAN onboarding | P | Join-channel and Settings onboarding requirements; real-loopback and virtual-authenticator evidence; physical two-PC acceptance is 4.8. |
+| Raft, leases, membership and snapshots | A | M4–M8; raft/membership/snapshot tests and host runtime tests. |
+| Owner proof and remote decisions | A/P | Proof freshness, replicated decisions and worker trust tested; physical owner-device acceptance remains 4.8. |
+| Ordinary remote session service | A | Session service/idempotence/catalog/history requirements; host read-model and gateway tests. |
+| Native Conversation bridge and full parity | A/P | Native contract fixtures, action/pending bridges and capability gating tested; live installed action checklist remains 4.8. |
+| Native Workspaces integration, PC groups and DnD | P | Vendored stock adapter, guard, anchors, keyboard and boundary drag code/tests; paired-PC live visual/DnD acceptance remains 4.8/4.10. |
+| Lead/helper orchestration and relation sections | A/P | Board/worker/lead and activity/section tests; physical UI acceptance remains 4.8. |
+| Activation, administration and compatibility | A | State/activation/onboarding compatibility tests including strict DSH version/contract guard and shared status state. |
+| Data, configuration, limits and security | A | No transcripts/attachments/credentials in Raft/logs; allowlist/window bounds and owner redaction tests; `reviews/lane-6.md`. |
+| Risks / trade-offs and Migration Plan | P | No session data migration/rollback required; documented limits and residual owner acceptance recorded in lane reviews and full-gate. |
+
+Residual gaps are owner-only acceptance and live paired-PC browser/DnD evidence (4.8/4.10); automated coverage is marked A, partial/owner-dependent coverage P, with no unmarked scenario.
