@@ -61,10 +61,22 @@ interface Definition {
   resourceBase?: { kind: string; path: string }
 }
 
+interface PromptSection {
+  name: string
+  order: number
+  text: string
+  interpolate: boolean
+}
+
 interface Provider {
   name: string
   list: () => Promise<Candidate[]>
   get: (candidate: Candidate, options: { signal?: AbortSignal }) => Promise<Definition | undefined>
+}
+
+interface FakeContext {
+  skills: { registerProvider: (create: () => Provider) => void }
+  systemPrompt: { section: (section: PromptSection) => void }
 }
 
 interface PluginModule {
@@ -72,10 +84,11 @@ interface PluginModule {
   inject: string[]
   DESCRIPTION: string
   ADAPTER_NOTE: string
+  INTERFACE_CONTRACT: string
   stripFrontmatter: (text: string) => string
   createSkillProvider: (directory: string) => Provider
   resolveUpstreamDirectory: (env?: NodeJS.ProcessEnv) => string | undefined
-  apply: (ctx: { skills: { registerProvider: (create: () => Provider) => void } }) => void
+  apply: (ctx: FakeContext, config?: { alwaysOn?: boolean }) => void
 }
 
 async function loadPlugin(): Promise<PluginModule> {
@@ -84,16 +97,26 @@ async function loadPlugin(): Promise<PluginModule> {
   return (await import(pathToFileURL(file).href)) as unknown as PluginModule
 }
 
+function createContext(): { ctx: FakeContext; providers: Provider[]; sections: PromptSection[] } {
+  const providers: Provider[] = []
+  const sections: PromptSection[] = []
+  const ctx: FakeContext = {
+    skills: { registerProvider: (create) => void providers.push(create()) },
+    systemPrompt: { section: (section) => void sections.push(section) },
+  }
+  return { ctx, providers, sections }
+}
+
 /** The checkout has no upstream package and no profile anchor of its own. */
 function withoutProfileEnv(): NodeJS.ProcessEnv {
   return { ...process.env, DSH_PROFILE_DIR: '', DSH_HOME: '', DSH_PROFILE: '' }
 }
 
 describe('huashu-design English catalog adapter', () => {
-  it('exports the package identity and the single injected service', async () => {
+  it('exports the package identity and the injected services', async () => {
     const plugin = await loadPlugin()
     expect(plugin.name).toBe('@dsh-studio/plugin-huashu-design')
-    expect(plugin.inject).toEqual(['skills'])
+    expect(plugin.inject).toEqual(['skills', 'systemPrompt'])
   })
 
   it('describes the skill in English, not in the upstream Chinese copy', async () => {
@@ -111,13 +134,50 @@ describe('huashu-design English catalog adapter', () => {
     vi.stubEnv('DSH_PROFILE', '')
     try {
       expect(plugin.resolveUpstreamDirectory()).toBeUndefined()
-      const providers: Provider[] = []
-      plugin.apply({ skills: { registerProvider: (create) => void providers.push(create()) } })
+      const { ctx, providers, sections } = createContext()
+      plugin.apply(ctx)
       expect(providers).toHaveLength(1)
       expect(await providers[0]?.list()).toEqual([])
+      expect(sections).toHaveLength(1)
+      expect(sections[0]).toMatchObject({
+        name: 'dsh-studio:huashu-design',
+        order: 150,
+        interpolate: false,
+      })
     } finally {
       vi.unstubAllEnvs()
     }
+  })
+
+  it('registers the bounded interface rule by default and honors alwaysOn: false', async () => {
+    const plugin = await loadPlugin()
+    const { ctx, providers, sections } = createContext()
+    plugin.apply(ctx)
+    expect(providers).toHaveLength(1)
+    expect(sections).toHaveLength(1)
+    expect(sections[0]).toMatchObject({
+      name: 'dsh-studio:huashu-design',
+      order: 150,
+      interpolate: false,
+    })
+    const rule = sections[0]?.text ?? ''
+    const bytes = Buffer.byteLength(rule, 'utf8')
+    expect(bytes).toBeLessThanOrEqual(800)
+    expect(Math.ceil(bytes / 4)).toBeLessThanOrEqual(200)
+    expect(rule).toContain("Don't Make Me Think")
+    expect(rule).toContain('at least three complete')
+    expect(rule).toContain('journey variants')
+    expect(rule).toContain('chosen by the user')
+    expect(rule).toContain('before implementation')
+    expect(rule).toContain('aligned and consistent')
+    expect(rule).toContain('fix visible defects')
+    expect(rule).toContain('huashu-design')
+    expect(rule).toContain('stop interface rules')
+
+    const optedOut = createContext()
+    plugin.apply(optedOut.ctx, { alwaysOn: false })
+    expect(optedOut.providers).toHaveLength(1)
+    expect(optedOut.sections).toHaveLength(0)
   })
 
   it('finds the package from the profile directory when the setup was linked', async () => {

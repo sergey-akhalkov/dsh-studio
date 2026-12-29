@@ -37,7 +37,14 @@ afterAll(() => {
 interface PluginModule {
   DESCRIPTION: string
   ADAPTER_NOTE: string
+  INTERFACE_CONTRACT: string
   createSkillProvider: (directory: string) => SkillProvider
+  apply: (
+    ctx: {
+      skills: { registerProvider: (create: () => SkillProvider) => void }
+      systemPrompt: { section: (section: unknown) => void }
+    },
+  ) => void
 }
 
 async function loadPlugin(): Promise<PluginModule> {
@@ -111,5 +118,22 @@ describe('huashu-design catalog precedence in the shipped registry', () => {
     expect(entries[0]?.description).toBe('Local copy')
     expect(entries[0]?.provider).toBe('filesystem')
     expect((await registry.get('huashu-design'))?.content).toBe('# local body\n')
+  })
+
+  it('keeps the interface rule registered while a local skill wins the name', async () => {
+    const plugin = await loadPlugin()
+    const registry = new SkillRegistry(new Context())
+    const sections: unknown[] = []
+    registry.registerProvider(() =>
+      competingProvider('filesystem', USER_SKILL_RANK, 'Local copy', '# local body\n'),
+    )
+    plugin.apply({
+      skills: registry,
+      systemPrompt: { section: (section) => void sections.push(section) },
+    } as never)
+
+    expect((await registry.get('huashu-design'))?.content).toBe('# local body\n')
+    expect(sections).toHaveLength(1)
+    expect(sections[0]).toMatchObject({ name: 'dsh-studio:huashu-design', order: 150 })
   })
 })

@@ -3,6 +3,7 @@ import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SkillCandidate, SkillProvider } from '@deepseek-ai/dsh-skill'
+import type { PromptSection } from '@deepseek-ai/dsh-system-prompt'
 
 /**
  * English catalog entry for the pinned third-party `huashu-design` skill.
@@ -21,7 +22,7 @@ import type { SkillCandidate, SkillProvider } from '@deepseek-ai/dsh-skill'
 
 export const name = '@dsh-studio/plugin-huashu-design'
 
-export const inject = ['skills']
+export const inject = ['skills', 'systemPrompt']
 
 /** Skill name the upstream package declares and this provider replaces in the catalog. */
 const SKILL_NAME = 'huashu-design'
@@ -38,6 +39,21 @@ const SKILL_RANK = 550
 
 /** Upstream package name, resolved from the profile that installed it. */
 const UPSTREAM_PACKAGE = 'huashu-design'
+
+const INTERFACE_RULE_NAME = 'dsh-studio:huashu-design'
+const INTERFACE_RULE_ORDER = 150
+
+/** The compact always-on rule; detailed workflow guidance loads with the skill. */
+const INTERFACE_RULE = [
+  'For any interface work, apply the interface contract.',
+  "Follow Don't Make Me Think: the user must see where they are, the obvious next action,",
+  'what happened, and how to recover, without decoding the system.',
+  'Any UX-affecting change needs at least three complete, product-native journey variants shown to and chosen by the user before implementation.',
+  'Keep the UI aligned and consistent with the product, with no stray details.',
+  'Inspect the finished UI and path in use; fix visible defects and avoidable friction before presenting or shipping.',
+  'Load `huashu-design` when available for the full journey-first workflow.',
+  'Say "stop interface rules" to suspend this rule for the session.',
+].join('\n')
 
 /**
  * English description mirroring the upstream v3.5.0 frontmatter: its scope and
@@ -107,8 +123,24 @@ export function createSkillProvider(directory: string): SkillProvider {
   }
 }
 
-/** Register the catalog entry; it lists nothing until the upstream package is installed. */
-export function apply(ctx: Context): void {
+/** Row configuration; only an explicit false hides the interface rule. */
+interface BundleConfig {
+  alwaysOn?: boolean
+}
+
+/** Register the compact interface rule independently of the skill catalog. */
+function registerInterfaceRule(ctx: Context): void {
+  const section: PromptSection = {
+    name: INTERFACE_RULE_NAME,
+    order: INTERFACE_RULE_ORDER,
+    text: INTERFACE_RULE,
+    interpolate: false,
+  }
+  ctx.systemPrompt.section(section)
+}
+
+/** Register the catalog entry and, unless opted out, the always-on interface rule. */
+export function apply(ctx: Context, config: BundleConfig = {}): void {
   ctx.skills.registerProvider(() => ({
     name: PROVIDER_NAME,
     list: async (options) => {
@@ -122,4 +154,5 @@ export function apply(ctx: Context): void {
         : createSkillProvider(directory).get(candidate, options)
     },
   }))
+  if (config.alwaysOn !== false) registerInterfaceRule(ctx)
 }
