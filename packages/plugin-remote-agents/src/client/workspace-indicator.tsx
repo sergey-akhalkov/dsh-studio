@@ -248,13 +248,9 @@ export function RemoteWorkspaceGroups(props: {
                 </span>
               </button>
               {collapsed ? null : tree.length === 0 ? (
-                <div className="ra-rg-empty">
-                  {checking
-                    ? t('Checking…')
-                    : peer.reachable
-                      ? t('No workspaces reported')
-                      : t('PC offline · last contact {time}', { time: lastContact })}
-                </div>
+                peer.reachable ? (
+                  <div className="ra-rg-empty">{t('No workspaces reported')}</div>
+                ) : null
               ) : (
                 tree.map(({ key, workspace, sessions }) => {
                   const workspaceCollapsed = collapsedWorkspaces.has(key)

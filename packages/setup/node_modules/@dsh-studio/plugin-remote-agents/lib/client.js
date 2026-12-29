@@ -3249,7 +3249,7 @@ window.__ModuleLoader__.load({
                     ]
                   }
                 ),
-                collapsed ? null : tree.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-rg-empty", children: checking ? t("Checking\u2026") : peer.reachable ? t("No workspaces reported") : t("PC offline \xB7 last contact {time}", { time: lastContact }) }) : tree.map(({ key, workspace, sessions }) => {
+                collapsed ? null : tree.length === 0 ? peer.reachable ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-rg-empty", children: t("No workspaces reported") }) : null : tree.map(({ key, workspace, sessions }) => {
                   const workspaceCollapsed = collapsedWorkspaces.has(key);
                   return /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-rg-workspace", children: [
                     /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
