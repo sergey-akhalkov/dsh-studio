@@ -6,9 +6,9 @@
 - Base commit: `1e18da3a9b1c149b3aca47cfb52fcf9823e10b95`
 - Target-branch update merged before PR: `origin/main` at `01fa6d2ab85149eef7ad7d92999578ff55f7c08b` merged into the branch in `a930cf6c6` with no conflicts
 - Eligible code commit after refreshed lane PASS: `4274be10e` (lane PASS recorded at `4274be10e`; lane review record committed in `15488547d`)
-- Combined feature tree reviewed in round 2: `d7efb7d02`; merged tree under round 3: `a930cf6c6` (subsequent review-record commits are bookkeeping)
-- Reviewer route: preferred Codex, actual independent read-only `subagent_codex` sessions (the backend cannot continue a session, so round 2 used a fresh reviewer); no credentials, tokens, keys, or secret values were included
-- Reviewers: `integration-review-placement` at `4a4461423` (BLOCKED); `integration-rereview-placement` at `d7efb7d02` (PASS, invalidated by the later merge/base change); `integration-rereview2-placement` at the merged tree (round 3)
+- Combined feature tree reviewed in round 2: `d7efb7d02`; merged tree reviewed in rounds 3-4: `a930cf6c6`; final corrected review record: `1809a4769` (later review-record bookkeeping does not stale PASS)
+- Reviewer route: preferred Codex, actual independent read-only `subagent_codex` sessions (the backend cannot continue a session, so each review round used a fresh reviewer); no credentials, tokens, keys, or secret values were included
+- Reviewers: `integration-review-placement` at `4a4461423` (BLOCKED); `integration-rereview-placement` at `d7efb7d02` (PASS, invalidated by the later merge/base change); `integration-rereview2-placement` at `e013f5f77` (round 3, BLOCKED on record wording); `integration-rereview3-placement` at `1809a4769` (round 4, PASS)
 - Scope: combined tree, lane review `lane-1.md`, delta spec `specs/automation-placement/spec.md`, `proposal.md`, `design.md`, `tasks.md`, and full gate results
 
 ## Seam pass (task 2.1)
@@ -134,7 +134,7 @@ stale visual artifact is presented as current.
 
 ## Integration review verdict
 
-**Round 2 PASS at `d7efb7d02`; invalidated by the later merge/base update.**
+**PASS** at `1809a4769` on the merged tree (`a930cf6c6` code).
 
 The round-2 independent read-only reviewer found no blocking findings. The updated matrix rows
 match source and tests; lane PASS at `4274be10e` applies; no code or test changed after lane PASS
@@ -153,7 +153,13 @@ scope row still said the combined diff left root `package.json` unchanged relati
 base, which became false after the upstream release/guidance merge. The code/merge had no
 regressions, both earlier blockers remained closed, pins/scope/rollback/failure/GIF records were
 confirmed. The row now separates the original-base feature diff from the merged target-branch
-update explicitly. Round 4 is pending on the corrected record.
+update explicitly.
+
+Round 4 at `1809a4769` was **PASS**: the only change from `e013f5f77` was the
+`integration-review.md` evidence correction; code, tests, generated files, lane PASS at
+`4274be10e`, DSH pins, and setup defaults were unchanged. The reviewer confirmed the original-base
+and merged-target comparisons and that no blocking finding remains. The reviewer did not rerun
+build/test commands; the merged full gate results above were verified from the record.
 
 ### Review history
 
@@ -169,6 +175,8 @@ update explicitly. Round 4 is pending on the corrected record.
 - `e013f5f77` — **BLOCKED** by `integration-rereview2-placement` only for the host-only matrix row
   claiming root `package.json` was unchanged relative to the original base after the merged
   upstream release; no code regressions found. Record wording corrected.
+- `1809a4769` — **PASS** by `integration-rereview3-placement`: documentation-only correction
+  verified against both bases; no code/test/generated changes; no blocking finding remains.
 
 ### Closed findings
 
