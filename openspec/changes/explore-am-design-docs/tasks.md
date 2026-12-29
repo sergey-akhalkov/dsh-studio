@@ -43,11 +43,11 @@
 
 **Owns:** `openspec/changes/explore-am-design-docs/**`
 
-- [ ] 2.1 Change-scoped seam pass — inspect the combined diff for duplicate guidance, state, rules
+- [x] 2.1 Change-scoped seam pass — inspect the combined diff for duplicate guidance, state, rules
   or unnecessary wiring introduced by this change; remove them while keeping behavior, contracts
   and tests green; allow `no safe simplification`. If tracked guidance, source or assets change,
   regenerate outputs and rerun the affected checks and lane review; add no artifact or gate.
-- [ ] 2.2 Final rendered evidence — using the final built/vendored plugin output and its shipped
+- [x] 2.2 Final rendered evidence — using the final built/vendored plugin output and its shipped
   `design-diff` asset path, install the theme into a scratch `AM_HOME` under
   `<workspace>/.tmp/answers/.am` and render a small verification report with the installed
   `answer-me-with-html` 0.6.6 following the updated guidance. Save the rendered HTML, screenshots
