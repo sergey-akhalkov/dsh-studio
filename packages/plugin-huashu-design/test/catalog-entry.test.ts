@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -125,6 +125,26 @@ describe('huashu-design English catalog adapter', () => {
     expect(plugin.DESCRIPTION).toContain('three directions')
     expect(plugin.DESCRIPTION).toContain('UI mockup')
     expect(plugin.DESCRIPTION).toContain('App Store')
+    expect(plugin.DESCRIPTION).toContain('interface contract')
+    expect(plugin.DESCRIPTION).toContain('any interface work')
+    expect(plugin.DESCRIPTION).toContain('at least three complete variants')
+    expect(plugin.DESCRIPTION).toContain("Don't Make Me Think")
+    expect(plugin.DESCRIPTION).toContain('pixel-perfect product consistency')
+  })
+
+  it('describes the interface contract and always-on rule in package metadata', () => {
+    const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8')) as {
+      description: string
+    }
+    const locale = JSON.parse(readFileSync(join(packageDir, 'locale', 'en.json'), 'utf8')) as {
+      meta: { description: string }
+    }
+    for (const description of [manifest.description, locale.meta.description]) {
+      expect(description).toContain('huashu-design 3.5.0')
+      expect(description).toContain('interface contract')
+      expect(description).toContain('always-on')
+      expect(description).toContain('alwaysOn: false')
+    }
   })
 
   it('lists nothing while the profile has no upstream package', async () => {
@@ -209,7 +229,7 @@ describe('huashu-design English catalog adapter', () => {
     expect(String(candidate?.locator).replaceAll('\\', '/')).toMatch(/SKILL\.md$/u)
   })
 
-  it('loads the upstream body without its frontmatter and ends with the English directive', async () => {
+  it('loads upstream bytes first, then the directive, then the DSH interface contract', async () => {
     const plugin = await loadPlugin()
     const provider = plugin.createSkillProvider(fixture)
     const candidate = (await provider.list())[0]
@@ -227,11 +247,29 @@ describe('huashu-design English catalog adapter', () => {
     expect(plugin.ADAPTER_NOTE).toBe(expectedDirective)
     expect(definition?.content.startsWith('\r\n# 花叔Design')).toBe(true)
     expect(definition?.content).not.toContain('花叔Design——用HTML做高保真原型')
-    expect(definition?.content.endsWith(expectedDirective)).toBe(true)
+    expect(definition?.content).toBe(
+      `\r\n# 花叔Design\r\n\r\n正文。\r\n${expectedDirective}${plugin.INTERFACE_CONTRACT}`,
+    )
+    expect(definition?.content.endsWith(plugin.INTERFACE_CONTRACT)).toBe(true)
     expect(definition?.content).toContain('正文。')
     expect(expectedDirective).toContain('written in Chinese')
     expect(expectedDirective).toContain("user's own language")
     expect(expectedDirective).toContain('copy in English')
+    expect(plugin.INTERFACE_CONTRACT.startsWith('\n\n---\n\n## DSH interface contract')).toBe(true)
+    expect(plugin.INTERFACE_CONTRACT).toContain('One journey first')
+    expect(plugin.INTERFACE_CONTRACT).toContain('At least three complete prototypes')
+    expect(plugin.INTERFACE_CONTRACT).toContain('journey variants')
+    expect(plugin.INTERFACE_CONTRACT).toContain('same user story')
+    expect(plugin.INTERFACE_CONTRACT).toContain('User selection is mandatory')
+    expect(plugin.INTERFACE_CONTRACT).toContain('before implementation')
+    expect(plugin.INTERFACE_CONTRACT).toContain("Don't Make Me Think")
+    expect(plugin.INTERFACE_CONTRACT).toContain('Pixel perfect means product consistency')
+    expect(plugin.INTERFACE_CONTRACT).toContain('Inspect in use and repair before shipping')
+    expect(plugin.INTERFACE_CONTRACT).toContain('Do not hide rough steps')
+    expect(plugin.INTERFACE_CONTRACT).toContain(
+      'at most one bounded script-free illustrative embed',
+    )
+    expect(plugin.INTERFACE_CONTRACT).toContain('never reduces the three standalone prototypes')
   })
 
   it('resolves the base directory to the installed package so relative paths work', async () => {

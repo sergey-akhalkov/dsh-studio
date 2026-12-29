@@ -39,12 +39,10 @@ interface PluginModule {
   ADAPTER_NOTE: string
   INTERFACE_CONTRACT: string
   createSkillProvider: (directory: string) => SkillProvider
-  apply: (
-    ctx: {
-      skills: { registerProvider: (create: () => SkillProvider) => void }
-      systemPrompt: { section: (section: unknown) => void }
-    },
-  ) => void
+  apply: (ctx: {
+    skills: { registerProvider: (create: () => SkillProvider) => void }
+    systemPrompt: { section: (section: unknown) => void }
+  }) => void
 }
 
 async function loadPlugin(): Promise<PluginModule> {
@@ -102,7 +100,8 @@ describe('huashu-design catalog precedence in the shipped registry', () => {
     const loaded = await registry.get('huashu-design')
     expect(loaded?.provider).toBe('dsh-studio-huashu-design')
     expect(loaded?.content.startsWith(UPSTREAM_BODY)).toBe(true)
-    expect(loaded?.content.endsWith(plugin.ADAPTER_NOTE)).toBe(true)
+    expect(loaded?.content).toContain(plugin.ADAPTER_NOTE)
+    expect(loaded?.content.endsWith(plugin.INTERFACE_CONTRACT)).toBe(true)
   })
 
   it('loses the name to a user skill, so a local copy still overrides it', async () => {
