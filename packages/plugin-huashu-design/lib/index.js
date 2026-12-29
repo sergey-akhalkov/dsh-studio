@@ -154,6 +154,6 @@ export function apply(ctx, config = {}) {
                 : createSkillProvider(directory).get(candidate, options);
         },
     }));
-    if (config.alwaysOn !== false)
+    if (config.alwaysOn !== false && ctx.systemPrompt !== undefined)
         registerInterfaceRule(ctx);
 }

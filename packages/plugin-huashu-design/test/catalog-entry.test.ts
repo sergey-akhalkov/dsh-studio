@@ -200,6 +200,16 @@ describe('huashu-design English catalog adapter', () => {
     expect(optedOut.sections).toHaveLength(0)
   })
 
+  it('keeps the catalog usable when the prompt service is absent', async () => {
+    const plugin = await loadPlugin()
+    const providers: Provider[] = []
+    const ctx = {
+      skills: { registerProvider: (create: () => Provider) => void providers.push(create()) },
+    } as unknown as FakeContext
+    expect(() => plugin.apply(ctx)).not.toThrow()
+    expect(providers).toHaveLength(1)
+  })
+
   it('finds the package from the profile directory when the setup was linked', async () => {
     const plugin = await loadPlugin()
     expect(plugin.resolveUpstreamDirectory(withoutProfileEnv())).toBeUndefined()

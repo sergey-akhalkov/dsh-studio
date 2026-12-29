@@ -177,5 +177,5 @@ export function apply(ctx: Context, config: BundleConfig = {}): void {
         : createSkillProvider(directory).get(candidate, options)
     },
   }))
-  if (config.alwaysOn !== false) registerInterfaceRule(ctx)
+  if (config.alwaysOn !== false && ctx.systemPrompt !== undefined) registerInterfaceRule(ctx)
 }
