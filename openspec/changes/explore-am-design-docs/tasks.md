@@ -34,7 +34,7 @@
   `node scripts/generate.ts`; verify `node scripts/generate.ts --check`, `pnpm validate:repo`,
   `pnpm exec biome check` on every touched source, test, asset and generated file, and the three
   affected Vitest suites all pass. Confirm the approved reference files are unchanged in the diff.
-- [ ] 1.3 Lane review — a fresh read-only reviewer checks tasks 1.1 and 1.2 against the delta spec
+- [x] 1.3 Lane review — a fresh read-only reviewer checks tasks 1.1 and 1.2 against the delta spec
   and design, confirms native-component constraints, theme asset/path delivery, manifest/vendored
   presence, generated-output freshness and test evidence, and records PASS or blockers in
   `openspec/changes/explore-am-design-docs/reviews/lane-1.md`.
