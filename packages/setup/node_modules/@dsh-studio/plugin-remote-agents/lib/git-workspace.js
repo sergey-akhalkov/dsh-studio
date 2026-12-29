@@ -10,7 +10,7 @@
  */
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
@@ -50,6 +50,14 @@ function safeCommit(value) {
 function isWithin(root, target) {
     const rel = relative(resolve(root), resolve(target));
     return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+function canonicalPath(path) {
+    try {
+        return realpathSync.native(path);
+    }
+    catch {
+        return resolve(path);
+    }
 }
 function directoryExists(path) {
     try {
@@ -110,10 +118,18 @@ export class GitWorkspaceCheckout {
         }
         const commit = safeCommit(request.commit);
         const workspacePath = resolve(request.workspacePath);
-        const toplevel = resolve(workspacePath, await this.git(workspacePath, ['rev-parse', '--show-toplevel']));
-        if (!isWithin(toplevel, workspacePath)) {
+        const gitToplevel = resolve(workspacePath, await this.git(workspacePath, ['rev-parse', '--show-toplevel']));
+        const canonicalWorkspace = canonicalPath(workspacePath);
+        const canonicalToplevel = canonicalPath(gitToplevel);
+        if (!isWithin(canonicalToplevel, canonicalWorkspace)) {
             throw new Error('workspace is outside its git repository');
         }
+        // Keep the caller's path representation (Windows 8.3 short names, case,
+        // or mount spelling) when mapping the git-reported root back to disk.
+        const upward = relative(canonicalToplevel, canonicalWorkspace)
+            .split(sep)
+            .filter((segment) => segment !== '' && segment !== '.');
+        const toplevel = upward.length === 0 ? workspacePath : resolve(workspacePath, ...upward.map(() => '..'));
         const resolvedCommit = await this.git(toplevel, ['rev-parse', '--verify', `${commit}^{commit}`]);
         const worktreeRoot = join(toplevel, WORKTREE_DIR);
         await this.excludeWorktreeDir(toplevel);

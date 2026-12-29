@@ -40,3 +40,18 @@ Lead-run evidence on the same clean commit, accepted by the independent reviewer
 
 - 5.1–5.5: implementation, generation, vendoring, restore tooling, docs and validator evidence are present and consistent with the reviewed commit.
 - 5.6: **PASS**, no remaining blockers.
+
+## Post-adapter recheck at rc107
+
+- Reviewer `lane5-recheck` rechecked group 5 at `0f92a84a0` (`v11.0.0-rc107`):
+  generated artifacts (`893` files match) and repository validation (`2132` files,
+  no problems) pass; all manifests share `11.0.0-rc107`; setup remains a pure
+  meta-bundle with the remote-agents row disabled by default and single shared
+  vendored mesh-core; no untracked or missing tracked artifacts were found.
+- One documentation blocker was found: `remote-agents.md` still claimed PC-group
+  presentation order and cross-boundary anchors were not persisted, contradicting
+  the vendored Workspaces adapter. The lead updated both passages; fresh
+  read-only check `lane5-doc-check` returned **PASS** on the corrected wording
+  (persisted anchors with fallback, no Host workspace reorder, no workspace
+  movement between PCs, remote session reorder to owning Host).
+- 5.6 remains **PASS** for the lane 5 delivery boundary at this tree.
