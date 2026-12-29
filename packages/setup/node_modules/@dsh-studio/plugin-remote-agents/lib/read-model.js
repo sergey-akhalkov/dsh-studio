@@ -40,6 +40,105 @@ function clampLimit(limit, fallback) {
 function shortId(value) {
     return value.length > 12 ? value.slice(0, 8) : value;
 }
+function isSafeNonNegativeInteger(value) {
+    return (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0));
+}
+const SURFACE_EVENT_TYPES = new Set([
+    'system/message',
+    'developer/message',
+    'user/message',
+    'assistant/message',
+    'tool/result',
+]);
+function isReplaceSurfaceOp(value) {
+    if (typeof value !== 'object' || value === null || Array.isArray(value))
+        return false;
+    const record = value;
+    return (Object.keys(record).length === 3 &&
+        record.op === 'replace' &&
+        isSafeNonNegativeInteger(record.startSeq) &&
+        isSafeNonNegativeInteger(record.endSeq) &&
+        record.startSeq <= record.endSeq);
+}
+/** Validate the DSH 0.4.0-rc.1 wire envelope before it crosses the mesh. */
+export function assertRemoteHistoryEvent(value) {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+        throw new ReadModelError('invalid-event', 'session event must be an object');
+    }
+    const event = value;
+    for (const key of Object.keys(event)) {
+        if (key !== 'type' &&
+            key !== 'seq' &&
+            key !== 'time' &&
+            key !== 'data' &&
+            key !== 'ignorable' &&
+            key !== 'surfaceOp' &&
+            key !== 'sourceEventSeqs') {
+            throw new ReadModelError('invalid-event', `session event has unexpected field ${key}`);
+        }
+    }
+    if (typeof event.type !== 'string' ||
+        !isSafeNonNegativeInteger(event.seq) ||
+        typeof event.time !== 'number' ||
+        !Number.isSafeInteger(event.time) ||
+        !Object.hasOwn(event, 'data') ||
+        event.data === undefined ||
+        (Object.hasOwn(event, 'ignorable') && event.ignorable !== true)) {
+        throw new ReadModelError('invalid-event', 'session event has an invalid envelope');
+    }
+    const isSurface = SURFACE_EVENT_TYPES.has(event.type);
+    if (!isSurface) {
+        if (event.ignorable !== true &&
+            (event.surfaceOp !== undefined || event.sourceEventSeqs !== undefined)) {
+            throw new ReadModelError('invalid-event', 'non-surface session event carries surface metadata');
+        }
+        return;
+    }
+    const surfaceOp = event.surfaceOp;
+    if (surfaceOp !== 'append' && !isReplaceSurfaceOp(surfaceOp)) {
+        throw new ReadModelError('invalid-event', 'surface session event has an invalid surfaceOp');
+    }
+    if (surfaceOp !== 'append') {
+        const replace = surfaceOp;
+        if (replace.startSeq >= event.seq || replace.endSeq >= event.seq) {
+            throw new ReadModelError('invalid-event', 'surface replacement must reference earlier events');
+        }
+    }
+    const sources = event.sourceEventSeqs;
+    if (sources !== undefined) {
+        if (event.type === 'assistant/message') {
+            throw new ReadModelError('invalid-event', 'assistant/message cannot cite source events');
+        }
+        if (!Array.isArray(sources) || sources.length === 0) {
+            throw new ReadModelError('invalid-event', 'sourceEventSeqs must be a non-empty array');
+        }
+        const seen = new Set();
+        for (const source of sources) {
+            if (!isSafeNonNegativeInteger(source) || source >= event.seq || seen.has(source)) {
+                throw new ReadModelError('invalid-event', 'sourceEventSeqs contains an invalid reference');
+            }
+            seen.add(source);
+        }
+    }
+}
+function mapProjectionHints(value) {
+    if (typeof value !== 'object' || value === null || Array.isArray(value))
+        return undefined;
+    const record = value;
+    if ((record.kind !== 'cached' && record.kind !== 'sequenced') ||
+        typeof record.asOfSeq !== 'number' ||
+        !Number.isFinite(record.asOfSeq) ||
+        typeof record.values !== 'object' ||
+        record.values === null ||
+        Array.isArray(record.values)) {
+        return undefined;
+    }
+    return {
+        kind: record.kind,
+        asOfSeq: record.asOfSeq,
+        values: { ...record.values },
+    };
+}
 function mapEvent(event) {
     if (typeof event !== 'object' || event === null)
         return undefined;
@@ -48,12 +147,21 @@ function mapEvent(event) {
         return undefined;
     const type = event.type;
     const time = event.time;
-    return {
+    const mapped = {
         seq,
         type: typeof type === 'string' ? type : 'event',
         ...(typeof time === 'number' ? { time } : {}),
         ...('data' in event ? { data: event.data } : {}),
     };
+    const raw = event;
+    if (raw.ignorable === true)
+        mapped.ignorable = true;
+    if (raw.surfaceOp !== undefined)
+        mapped.surfaceOp = raw.surfaceOp;
+    if (raw.sourceEventSeqs !== undefined)
+        mapped.sourceEventSeqs = raw.sourceEventSeqs;
+    assertRemoteHistoryEvent(mapped);
+    return mapped;
 }
 function pendingCount(interactions, sessionId) {
     return interactions?.pending(sessionId).length ?? 0;
@@ -288,6 +396,7 @@ export class RemoteSessionReadModel {
             const interactionCount = pendingCount(this.interactions, item.sessionId);
             const helper = helpers.get(item.sessionId);
             const isLead = lead !== undefined && lead.sessionId === item.sessionId && lead.nodeId === this.nodeId;
+            const projectionHints = mapProjectionHints(item.projections);
             const row = {
                 nodeId: this.nodeId,
                 ...(this.clusterId === undefined ? {} : { clusterId: this.clusterId }),
@@ -340,6 +449,7 @@ export class RemoteSessionReadModel {
                 },
                 attention: interactionCount > 0,
                 attentionCount: interactionCount,
+                ...(projectionHints === undefined ? {} : { projections: projectionHints }),
             };
             allRows.push(row);
         }
@@ -444,6 +554,10 @@ export class RemoteSessionReadModel {
         const session = catalog.sessions.find((row) => row.sessionId === sessionId) ??
             catalog.subagents.find((row) => row.sessionId === sessionId) ??
             null;
+        const projections = (await this.readProjections(sessionId, this.options.sessions?.get(sessionId))) ??
+            (session?.projections === undefined
+                ? undefined
+                : { asOfSeq: session.projections.asOfSeq, values: { ...session.projections.values } });
         const workspace = session?.workspaceId === undefined
             ? undefined
             : catalog.workspaces.find((row) => row.id === session.workspaceId);
@@ -467,6 +581,7 @@ export class RemoteSessionReadModel {
             session,
             history,
             cursor: history.at(-1)?.seq ?? options.afterSeq ?? 0,
+            ...(projections === undefined ? {} : { projections }),
             truncated,
             reset,
             capabilities: {
@@ -501,6 +616,7 @@ export class RemoteSessionReadModel {
             throw new ReadModelError('invalid-request', 'history cursor is invalid');
         }
         const view = await this.readEvents(sessionId);
+        const projections = await this.readProjections(sessionId, this.options.sessions?.get(sessionId));
         const limit = clampLimit(options.limit, this.pageEvents);
         const interactionPage = this.interactions.eventsSince(options.interactionCursor, sessionId, options.interactionIncarnation);
         const interactionFields = {
@@ -518,6 +634,7 @@ export class RemoteSessionReadModel {
                 sessionId,
                 events: view.events.slice(-limit),
                 cursor: view.events.at(-1)?.seq ?? 0,
+                ...(projections === undefined ? {} : { projections }),
                 truncated: view.events.length > limit,
                 reset: false,
                 ...interactionFields,
@@ -529,6 +646,7 @@ export class RemoteSessionReadModel {
                 sessionId,
                 events,
                 cursor: events.at(-1)?.seq ?? 0,
+                ...(projections === undefined ? {} : { projections }),
                 truncated: view.events.length > limit,
                 reset: true,
                 ...interactionFields,
@@ -541,6 +659,7 @@ export class RemoteSessionReadModel {
             sessionId,
             events,
             cursor: events.at(-1)?.seq ?? cursor,
+            ...(projections === undefined ? {} : { projections }),
             truncated: remaining.length > events.length,
             reset: false,
             ...interactionFields,
@@ -758,6 +877,43 @@ export class RemoteSessionReadModel {
         const lastSeq = events.at(-1)?.seq ?? 0;
         const firstSeq = events[0]?.seq;
         return { events, lastSeq, ...(firstSeq === undefined ? {} : { firstSeq }) };
+    }
+    async readProjections(sessionId, live) {
+        try {
+            if (live !== undefined && this.options.sessionProjections !== undefined) {
+                const snapshot = this.options.sessionProjections.getProjections(live);
+                if (typeof snapshot.asOfSeq === 'number' && Number.isFinite(snapshot.asOfSeq)) {
+                    return { asOfSeq: snapshot.asOfSeq, values: { ...snapshot.values } };
+                }
+            }
+        }
+        catch {
+            // Fall through to the cold observation path or omit projections.
+        }
+        const query = this.options.sessionQuery;
+        if (query?.observeSession === undefined)
+            return undefined;
+        const observe = query.observeSession.bind(query);
+        let observation;
+        try {
+            observation = await observe(sessionId, { projectionMode: 'all' });
+            const snapshot = observation.projections;
+            if (snapshot === undefined)
+                return undefined;
+            return { asOfSeq: snapshot.asOfSeq, values: { ...snapshot.values } };
+        }
+        catch {
+            return undefined;
+        }
+        finally {
+            if (observation !== undefined) {
+                const disposer = observation[Symbol.dispose];
+                if (typeof disposer === 'function')
+                    disposer.call(observation);
+                else
+                    observation.dispose?.();
+            }
+        }
     }
 }
 /** Generate a request id when the caller does not supply one. */

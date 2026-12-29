@@ -131,8 +131,8 @@ function sessionResponse(overrides: Record<string, unknown> = {}): Record<string
         attentionCount: 0,
       },
       history: [
-        { seq: 5, type: 'user/message', time: 10, data: {} },
-        { seq: 6, type: 'assistant/message', time: 11, data: {} },
+        { seq: 5, type: 'user/message', time: 10, surfaceOp: 'append', data: {} },
+        { seq: 6, type: 'assistant/message', time: 11, surfaceOp: 'append', data: {} },
       ],
       cursor: 6,
       truncated: false,
@@ -162,8 +162,8 @@ describe('RemoteSessionBridge', () => {
       sessionResponse({ hasOlder: true, truncated: true }),
       sessionResponse({
         history: [
-          { seq: 3, type: 'user/message', time: 1, data: {} },
-          { seq: 4, type: 'assistant/message', time: 2, data: {} },
+          { seq: 3, type: 'user/message', time: 1, surfaceOp: 'append', data: {} },
+          { seq: 4, type: 'assistant/message', time: 2, surfaceOp: 'append', data: {} },
         ],
         hasOlder: false,
         truncated: false,

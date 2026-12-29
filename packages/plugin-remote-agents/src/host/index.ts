@@ -19,6 +19,7 @@ import {
 import { registerRemoteAgentsRoutes } from './api.js'
 import { GitWorkspaceCheckout } from './git-workspace.js'
 import { OwnerVerificationService } from './owner-verification.js'
+import type { RemoteReadModelOptions } from './read-model.js'
 import {
   createRemoteAgentsHost,
   type RemoteAgentsWorkerFactoryContext,
@@ -106,7 +107,9 @@ function messageOf(error: unknown): string {
 type HostServices = Pick<
   NodeAdapterOptions,
   'controller' | 'sessions' | 'sessionTitle' | 'sessionQuery' | 'workspaceRegistry' | 'agentPresets'
->
+> & {
+  readonly sessionProjections?: RemoteReadModelOptions['sessionProjections']
+}
 
 /**
  * Resolve DSH services on access: plugin apply can run before these services
@@ -128,6 +131,9 @@ function workerServices(ctx: HostContextLike): HostServices {
     },
     get workspaceRegistry() {
       return ctx.get('workspaceRegistry') as NodeAdapterOptions['workspaceRegistry']
+    },
+    get sessionProjections() {
+      return ctx.get('sessionProjections') as RemoteReadModelOptions['sessionProjections']
     },
     get agentPresets() {
       return ctx.get('agentPresets') as NodeAdapterOptions['agentPresets']
@@ -279,6 +285,37 @@ export async function apply(rawCtx: Context, rawConfig?: unknown): Promise<void>
     peerCheckIntervalMs: config.peerCheckIntervalMs,
     leadSessionHost: createLeadSessionHost(sessionSurfaces),
     readModelServices: services,
+    sessionUiServices: {
+      get sessions() {
+        return ctx.get('sessions') as { get(sessionId: string): unknown } | undefined
+      },
+      get agents() {
+        return ctx.get('agents') as
+          | { get(sessionId: string): { readonly session?: unknown } | undefined }
+          | undefined
+      },
+      get sessionController() {
+        return ctx.get('sessionController') as
+          | { resolveAgent?(sessionId: string): Promise<unknown> }
+          | undefined
+      },
+      get forgePanel() {
+        return ctx.get('forgePanel') as
+          | {
+              follow?(session: unknown, signal: AbortSignal): AsyncIterable<unknown>
+              revisit?(session: unknown, signal?: AbortSignal): Promise<unknown>
+            }
+          | undefined
+      },
+      get worktreeUi() {
+        return ctx.get('worktreeUi') as
+          | {
+              follow?(session: unknown, signal: AbortSignal): AsyncIterable<unknown>
+              revisit?(session: unknown, signal?: AbortSignal): Promise<unknown>
+            }
+          | undefined
+      },
+    },
     workerFactory,
     localWorkerInfo: {
       os: process.platform,

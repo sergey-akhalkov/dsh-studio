@@ -48,11 +48,24 @@ export interface RemoteReadModelOptions {
     readonly sessions?: AdapterSessions;
     readonly sessionTitle?: AdapterSessionTitleService;
     readonly sessionQuery?: AdapterSessionQuery;
+    readonly sessionProjections?: {
+        getProjections(session: unknown, keys?: unknown): {
+            readonly asOfSeq: number;
+            readonly values: Readonly<Record<string, unknown>>;
+        };
+    };
     readonly workspaceRegistry?: ReadModelWorkspaceRegistry;
     readonly interactions?: PendingInteractionBridge;
     readonly relations?: () => RemoteRelationLinks;
     readonly now?: () => number;
     readonly pageEvents?: number;
+}
+export interface RemoteProjectionBaseline {
+    readonly asOfSeq: number;
+    readonly values: Readonly<Record<string, unknown>>;
+}
+export interface RemoteProjectionHints extends RemoteProjectionBaseline {
+    readonly kind: 'cached' | 'sequenced';
 }
 export interface RemoteWorkspaceRow {
     readonly id: string;
@@ -92,6 +105,7 @@ export interface RemoteSessionRow {
     };
     readonly attention: boolean;
     readonly attentionCount: number;
+    readonly projections?: RemoteProjectionHints;
 }
 export interface RemoteCatalog {
     readonly nodeId: string;
@@ -113,6 +127,9 @@ export interface RemoteHistoryEvent {
     readonly type: string;
     readonly time?: number;
     readonly data?: unknown;
+    readonly ignorable?: true;
+    readonly surfaceOp?: unknown;
+    readonly sourceEventSeqs?: unknown;
 }
 export interface RemoteSessionOpen {
     readonly nodeId: string;
@@ -133,6 +150,7 @@ export interface RemoteSessionOpen {
     readonly session: RemoteSessionRow | null;
     readonly history: readonly RemoteHistoryEvent[];
     readonly cursor: number;
+    readonly projections?: RemoteProjectionBaseline;
     readonly truncated: boolean;
     readonly reset: boolean;
     readonly capabilities: RemoteSessionCapabilities;
@@ -149,6 +167,7 @@ export interface RemoteSessionStream {
     readonly sessionId: string;
     readonly events: readonly RemoteHistoryEvent[];
     readonly cursor: number;
+    readonly projections?: RemoteProjectionBaseline;
     readonly truncated: boolean;
     readonly reset: boolean;
     readonly interactionEvents: readonly BridgeEvent[];
@@ -189,6 +208,8 @@ export declare function assertHostAddress(target: {
     readonly profileId: string;
     readonly instanceId: string;
 }, expected: HostAddressExpectation): void;
+/** Validate the DSH 0.4.0-rc.1 wire envelope before it crosses the mesh. */
+export declare function assertRemoteHistoryEvent(value: unknown): asserts value is RemoteHistoryEvent;
 /** Local Host read model and addressed command surface. */
 export declare class RemoteSessionReadModel {
     readonly nodeId: string;
@@ -240,6 +261,7 @@ export declare class RemoteSessionReadModel {
     private assertSessionId;
     private runCommand;
     private readEvents;
+    private readProjections;
 }
 /** Generate a request id when the caller does not supply one. */
 export declare function newCommandRequestId(): string;

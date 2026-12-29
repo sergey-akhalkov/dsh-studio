@@ -17,6 +17,7 @@ import { createDeferredMeshRaftTransport, createHostDiscovery, createHostJoinTar
 import { resolveOwnerOrigin } from './owner-verification.js';
 import { assertHostAddress, RemoteSessionReadModel, } from './read-model.js';
 import { applyRemoteDecision, RemoteDecisionError } from './remote-decision.js';
+import { RemoteSessionUiReader, } from './session-ui.js';
 import { createOrchestrationTools, } from './tools.js';
 const DEFAULT_MAX_CONCURRENT_RUNS = 4;
 const DEFAULT_TIME_BUDGET_MS = 15 * 60_000;
@@ -216,6 +217,7 @@ export class RemoteAgentsHostRuntime {
     onboarding;
     workers;
     interactions;
+    sessionUi;
     options;
     managedNetworkEnabled;
     replication;
@@ -248,6 +250,7 @@ export class RemoteAgentsHostRuntime {
         const managedNetworkEnabled = options.network === undefined;
         this.managedNetworkEnabled = managedNetworkEnabled;
         this.interactions = new PendingInteractionBridge(options.wallClock === undefined ? {} : { now: options.wallClock });
+        this.sessionUi = new RemoteSessionUiReader(options.sessionUiServices ?? {});
         const runtime = this;
         const stateMachine = {
             initialState: (clusterId) => initialLeadReplicatedState(clusterId),
@@ -381,6 +384,7 @@ export class RemoteAgentsHostRuntime {
             }
         }
         this.workerActive = false;
+        this.sessionUi.dispose();
         await this.cluster.stop();
         this.mesh = undefined;
         this.discovery = undefined;
@@ -422,6 +426,10 @@ export class RemoteAgentsHostRuntime {
             ...(this.options.wallClock === undefined ? {} : { now: this.options.wallClock }),
         });
         return this.readModelCached;
+    }
+    /** Owning-Host Forge/worktree state for a bridged remote session. */
+    readSessionUi(kind, sessionId, revisit = false) {
+        return revisit ? this.sessionUi.revisit(kind, sessionId) : this.sessionUi.read(kind, sessionId);
     }
     relationLinks() {
         const host = this.cluster.replicationHost;
@@ -1019,6 +1027,22 @@ export class RemoteAgentsHostRuntime {
                     throw new ClusterError(error.code, error.message);
                 throw error;
             }
+        }));
+        mesh.register(REMOTE_AGENTS_RPC_METHODS.remoteSessionUi, guarded(async (params, from) => {
+            this.cluster.assertPeerAuthorized(from);
+            if (!isRecord(params) ||
+                typeof params.sessionId !== 'string' ||
+                (params.kind !== 'forge' && params.kind !== 'worktree')) {
+                throw new ClusterError('invalid-request', 'session id and UI kind are required');
+            }
+            assertHostAddress(this.readModel, {
+                ...(typeof params.nodeId === 'string' ? { nodeId: params.nodeId } : {}),
+                ...(typeof params.clusterId === 'string' ? { clusterId: params.clusterId } : {}),
+                ...(typeof params.profileId === 'string' ? { profileId: params.profileId } : {}),
+                ...(typeof params.instanceId === 'string' ? { instanceId: params.instanceId } : {}),
+            });
+            await this.readModel.assertSessionAllowed(params.sessionId);
+            return await this.readSessionUi(params.kind, params.sessionId, params.revisit === true);
         }));
     }
     createLeadRelay() {

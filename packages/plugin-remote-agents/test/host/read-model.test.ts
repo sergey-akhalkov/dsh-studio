@@ -12,6 +12,7 @@ function events(count: number): AdapterSessionEvent[] {
     type: index % 2 === 0 ? 'user/message' : 'assistant/message',
     seq: index + 1,
     time: 1_000 + index,
+    surfaceOp: 'append' as const,
     data: { text: `message ${index + 1}` },
   }))
 }

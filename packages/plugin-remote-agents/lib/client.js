@@ -441,6 +441,15 @@ window.__ModuleLoader__.load({
       });
       return data.outcome;
     }
+    async function fetchSessionUi(nodeId, sessionId, kind, address, revisit = false) {
+      const query = new URLSearchParams({ node: nodeId, sessionId, kind });
+      if (revisit) query.set("revisit", "1");
+      if (address?.clusterId !== void 0) query.set("clusterId", address.clusterId);
+      if (address?.profileId !== void 0) query.set("profileId", address.profileId);
+      if (address?.instanceId !== void 0) query.set("instanceId", address.instanceId);
+      const data = await get(`/session-ui?${query.toString()}`);
+      return data.snapshot ?? { available: false, state: null };
+    }
     async function decideInteraction(nodeId, interactionId, value, proof, requestId) {
       const data = await post("/decision", {
         node: nodeId,
@@ -2938,6 +2947,161 @@ window.__ModuleLoader__.load({
 
     // packages/plugin-remote-agents/src/client/remote-session-bridge.ts
     var REMOTE_ID_PREFIX = "ra-";
+    var NativeEventError = class extends Error {
+      name = "NativeEventError";
+      code = "invalid-native-event";
+    };
+    var NATIVE_SURFACE_TYPES = /* @__PURE__ */ new Set([
+      "system/message",
+      "developer/message",
+      "user/message",
+      "assistant/message",
+      "tool/result"
+    ]);
+    function safeNonNegativeInteger(value) {
+      return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0);
+    }
+    function validReplaceOp(value) {
+      if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+      const op = value;
+      return Object.keys(op).length === 3 && op.op === "replace" && safeNonNegativeInteger(op.startSeq) && safeNonNegativeInteger(op.endSeq) && op.startSeq <= op.endSeq;
+    }
+    function assertNativeEvent(value) {
+      if (typeof value !== "object" || value === null || Array.isArray(value)) {
+        throw new NativeEventError("session event must be an object");
+      }
+      const event = value;
+      for (const key of Object.keys(event)) {
+        if (key !== "type" && key !== "seq" && key !== "time" && key !== "data" && key !== "ignorable" && key !== "surfaceOp" && key !== "sourceEventSeqs") {
+          throw new NativeEventError(`session event has unexpected field ${key}`);
+        }
+      }
+      if (typeof event.type !== "string" || !safeNonNegativeInteger(event.seq) || typeof event.time !== "number" || !Number.isSafeInteger(event.time) || !Object.hasOwn(event, "data") || event.data === void 0 || Object.hasOwn(event, "ignorable") && event.ignorable !== true) {
+        throw new NativeEventError("session event has an invalid envelope");
+      }
+      const surface = NATIVE_SURFACE_TYPES.has(event.type);
+      if (!surface) {
+        if (event.ignorable !== true && (event.surfaceOp !== void 0 || event.sourceEventSeqs !== void 0)) {
+          throw new NativeEventError("non-surface session event carries surface metadata");
+        }
+        return;
+      }
+      const op = event.surfaceOp;
+      if (op !== "append" && !validReplaceOp(op)) {
+        throw new NativeEventError("surface session event has an invalid surfaceOp");
+      }
+      if (op !== "append") {
+        const replace = op;
+        if (replace.startSeq >= event.seq || replace.endSeq >= event.seq) {
+          throw new NativeEventError("surface replacement must reference earlier events");
+        }
+      }
+      const sources = event.sourceEventSeqs;
+      if (sources !== void 0) {
+        if (event.type === "assistant/message") {
+          throw new NativeEventError("assistant/message cannot cite source events");
+        }
+        if (!Array.isArray(sources) || sources.length === 0) {
+          throw new NativeEventError("sourceEventSeqs must be a non-empty array");
+        }
+        const seen = /* @__PURE__ */ new Set();
+        for (const source of sources) {
+          if (!safeNonNegativeInteger(source) || source >= event.seq || seen.has(source)) {
+            throw new NativeEventError("sourceEventSeqs contains an invalid reference");
+          }
+          seen.add(source);
+        }
+      }
+    }
+    var RemoteProjectionStore = class {
+      rows = /* @__PURE__ */ new Map();
+      channels = /* @__PURE__ */ new Map();
+      anyListeners = /* @__PURE__ */ new Set();
+      valuesCache;
+      faceOf(key) {
+        return this.channel(key).face;
+      }
+      get(key) {
+        return this.rows.get(key)?.value;
+      }
+      seqOf(key) {
+        const row = this.rows.get(key);
+        return row?.kind === "sequenced" ? row.seq : void 0;
+      }
+      values() {
+        this.valuesCache ??= Object.freeze(
+          Object.fromEntries([...this.rows].map(([key, row]) => [key, row.value]))
+        );
+        return this.valuesCache;
+      }
+      subscribeAny(listener) {
+        this.anyListeners.add(listener);
+        return () => {
+          this.anyListeners.delete(listener);
+        };
+      }
+      apply(key, value, seq) {
+        const row = this.rows.get(key);
+        if (row?.kind === "sequenced" && row.seq !== void 0 && seq <= row.seq) return;
+        this.rows.set(key, { kind: "sequenced", value, seq });
+        this.changed(key);
+      }
+      applyCached(values) {
+        for (const key of Object.keys(values)) {
+          if (this.rows.get(key)?.kind === "sequenced") continue;
+          this.rows.set(key, { kind: "cached", value: values[key] });
+          this.changed(key);
+        }
+      }
+      seed(baseline) {
+        for (const key of [...this.rows.keys()]) {
+          if (this.rows.get(key)?.kind === "cached") {
+            this.rows.delete(key);
+            this.changed(key);
+          }
+        }
+        for (const key of Object.keys(baseline.values)) {
+          this.apply(key, baseline.values[key], baseline.asOfSeq);
+        }
+        for (const [key, row] of [...this.rows]) {
+          if (Object.hasOwn(baseline.values, key)) continue;
+          if (row.kind === "sequenced" && row.seq !== void 0 && row.seq > baseline.asOfSeq) continue;
+          this.rows.delete(key);
+          this.changed(key);
+        }
+      }
+      clear() {
+        for (const key of [...this.rows.keys()]) {
+          this.rows.delete(key);
+          this.changed(key);
+        }
+      }
+      changed(key) {
+        this.valuesCache = void 0;
+        for (const listener of [...this.channels.get(key)?.listeners ?? []]) listener();
+        for (const listener of [...this.anyListeners]) listener();
+      }
+      channel(key) {
+        let channel = this.channels.get(key);
+        if (channel === void 0) {
+          const listeners = /* @__PURE__ */ new Set();
+          channel = {
+            listeners,
+            face: {
+              getSnapshot: () => this.rows.get(key)?.value,
+              subscribe: (listener) => {
+                listeners.add(listener);
+                return () => {
+                  listeners.delete(listener);
+                };
+              }
+            }
+          };
+          this.channels.set(key, channel);
+        }
+        return channel;
+      }
+    };
     function failure(code, message) {
       return { ok: false, error: { code, message } };
     }
@@ -2974,47 +3138,56 @@ window.__ModuleLoader__.load({
         this.entries = [...this.entries, ...entries];
         this.publish({ kind: "append", entries });
       }
+      settleAssistant(attemptId, entry) {
+        const entries = this.entries.filter((candidate) => {
+          if (candidate.type !== "transient") return true;
+          const data = candidate.event.data;
+          return data?.attemptId !== attemptId;
+        });
+        if (entry !== void 0) {
+          const index = entries.findIndex((candidate) => candidate.event.seq > entry.event.seq);
+          if (index < 0) entries.push(entry);
+          else entries.splice(index, 0, entry);
+        }
+        this.entries = entries;
+        const snapshot = this.snapshot;
+        this.publish(
+          {
+            kind: "settle-assistant",
+            attemptId,
+            ...entry === void 0 ? {} : { entry }
+          },
+          entries,
+          snapshot.hasMore
+        );
+      }
       firstSeq() {
         return this.entries[0]?.event.seq;
       }
       lastSeq() {
         return this.entries.at(-1)?.event.seq;
       }
-      publish(change) {
+      publish(change, entries = this.entries, hasMore = this.hasMore) {
         this.revision += 1;
         this.snapshot = {
-          entries: this.entries,
-          hasMore: this.hasMore,
+          entries,
+          hasMore,
           revision: this.revision,
           change
         };
         for (const listener of [...this.listeners]) listener();
       }
     };
-    var Cell = class {
-      value;
-      listeners = /* @__PURE__ */ new Set();
-      constructor(initial) {
-        this.value = initial;
-      }
-      getSnapshot = () => this.value;
-      subscribe = (listener) => {
-        this.listeners.add(listener);
-        return () => {
-          this.listeners.delete(listener);
-        };
-      };
-      set(next) {
-        if (Object.is(this.value, next)) return;
-        this.value = next;
-        for (const listener of [...this.listeners]) listener();
-      }
-    };
     function toEntry(event) {
+      assertNativeEvent(event);
       return {
         type: "event",
         event: { ...event, time: event.time ?? 0 }
       };
+    }
+    function normalizePath(path) {
+      const trimmed = path.replace(/\\/gu, "/").replace(/\/+$/u, "");
+      return (trimmed === "" ? "/" : trimmed).toLowerCase();
     }
     var RemoteSession = class {
       constructor(sessionId, target, bridge) {
@@ -3022,6 +3195,14 @@ window.__ModuleLoader__.load({
         this.sessionId = sessionId;
         this.target = target;
         this.title = target.title ?? target.sessionId;
+        const initialProjections = this.bridge.catalogProjections(target);
+        if (initialProjections !== void 0) {
+          if (initialProjections.kind === "cached") {
+            this.projections.applyCached(initialProjections.values);
+          } else {
+            this.projections.seed(initialProjections);
+          }
+        }
         this.snapshot = {
           sessionId,
           pendingSubmissions: [],
@@ -3045,19 +3226,7 @@ window.__ModuleLoader__.load({
       bridge;
       sessionId;
       eventSource = new RemoteEventSource();
-      projections = {
-        faceOf: (key) => {
-          let cell = this.projectionCells.get(key);
-          if (cell === void 0) {
-            cell = new Cell(
-              key === "title" ? this.title : key === "sessionListMetadata" ? { blank: false } : void 0
-            );
-            this.projectionCells.set(key, cell);
-          }
-          return cell;
-        }
-      };
-      projectionCells = /* @__PURE__ */ new Map();
+      projections = new RemoteProjectionStore();
       listeners = /* @__PURE__ */ new Set();
       submissions = /* @__PURE__ */ new Map();
       snapshot;
@@ -3069,6 +3238,7 @@ window.__ModuleLoader__.load({
       disposed = false;
       loadedOnce = false;
       pendingConsume = false;
+      pendingOlder = null;
       olderInFlight = null;
       cursor = 0;
       getSnapshot = () => this.snapshot;
@@ -3083,6 +3253,18 @@ window.__ModuleLoader__.load({
       }
       executionWorkingDirectory() {
         return this.snapshot.cwd;
+      }
+      applyHostProjections(baseline) {
+        if (baseline.kind === "cached") this.projections.applyCached(baseline.values);
+        else this.projections.seed(baseline);
+        const projectedTitle = this.projections.get("title");
+        if (typeof projectedTitle === "string" && projectedTitle.trim() !== "") {
+          this.title = projectedTitle;
+          this.bridge.updateActiveRow(this.sessionId, {
+            title: projectedTitle,
+            projectionValues: this.projections.values()
+          });
+        }
       }
       bindScope(_ctx) {
       }
@@ -3146,36 +3328,46 @@ window.__ModuleLoader__.load({
       }
       applyResult(result, incremental, first) {
         const incoming = result.history;
+        const entries = incoming.map(toEntry);
         const hasMore = result.hasOlder === true || result.reset === true && result.truncated === true;
         if (incremental && !result.reset) {
-          const last = this.cursor;
-          const fresh = incoming.filter((event) => event.seq > last);
+          const fresh = entries.filter((entry) => entry.event.seq > this.cursor);
           if (fresh.length > 0) {
-            this.eventSource.append(fresh.map(toEntry));
-            this.cursor = Math.max(this.cursor, ...fresh.map((event) => event.seq));
+            this.eventSource.append(fresh);
+            this.cursor = Math.max(this.cursor, ...fresh.map((entry) => entry.event.seq));
           }
         } else {
+          this.pendingOlder = null;
+          this.pendingConsume = false;
           this.eventSource.replace(
-            incoming.map(toEntry),
+            entries,
             first || result.reset ? hasMore : this.eventSource.getSnapshot().hasMore
           );
           this.cursor = incoming.at(-1)?.seq ?? result.cursor ?? 0;
         }
-        const title = result.title || this.title;
-        if (title !== this.title) {
-          this.title = title;
-          this.projections.faceOf("title").set(title);
+        if (result.projections !== void 0) {
+          this.projections.seed(result.projections);
         }
+        const projectedTitle = this.projections.get("title");
+        const title = typeof projectedTitle === "string" && projectedTitle.trim() !== "" ? projectedTitle : result.title || this.title;
+        this.title = title;
+        const metadata = this.projections.get("sessionListMetadata");
+        const blank = metadata?.blank === true;
+        const projectionValues = this.projections.values();
+        this.observeSubmissions(entries, projectionValues);
         this.publish({
           running: result.session?.running === true,
           ...result.session?.cwd === void 0 ? {} : { cwd: result.session.cwd },
-          ...first || result.reset ? { hasMore } : {}
+          ...first || result.reset ? { hasMore } : {},
+          ...result.projections === void 0 ? {} : { blank }
         });
         this.bridge.updateActiveRow(this.sessionId, {
           title,
           ...result.session?.cwd === void 0 ? {} : { cwd: result.session.cwd },
           running: result.session?.running === true,
-          ...result.session?.updatedAt === void 0 ? {} : { updatedAt: result.session.updatedAt }
+          ...result.session?.updatedAt === void 0 ? {} : { updatedAt: result.session.updatedAt },
+          projectionValues,
+          ...metadata === void 0 ? {} : { blank }
         });
       }
       publish(patch) {
@@ -3254,15 +3446,21 @@ window.__ModuleLoader__.load({
               beforeSeq
             );
             if (this.disposed) return;
-            const older = result.history.filter((event) => event.seq < beforeSeq);
-            const hasMore = result.hasOlder === true;
-            if (older.length > 0) this.eventSource.prepend(older.map(toEntry), hasMore);
-            else this.eventSource.replace(this.eventSource.getSnapshot().entries, hasMore);
-            this.pendingConsume = true;
-            this.publish({
-              hasMore,
-              historyLoadStatus: options?.deferConsumption === true ? "pendingConsumption" : "idle"
-            });
+            if (this.eventSource.firstSeq() !== beforeSeq) {
+              this.publish({ historyLoadStatus: "error" });
+              return;
+            }
+            const older = result.history.filter((event) => event.seq < beforeSeq).map(toEntry);
+            const hasMore = result.hasOlder === true || result.truncated === true;
+            if (options?.deferConsumption === true) {
+              this.pendingOlder = { entries: older, hasMore, beforeSeq };
+              this.publish({ hasMore, historyLoadStatus: "pendingConsumption" });
+            } else {
+              this.pendingOlder = null;
+              this.publishOlderPage(older, hasMore);
+              this.pendingConsume = true;
+              this.publish({ hasMore, historyLoadStatus: "idle" });
+            }
           } catch {
             if (!this.disposed) this.publish({ historyLoadStatus: "error" });
           } finally {
@@ -3277,12 +3475,27 @@ window.__ModuleLoader__.load({
         }
       }
       consumeOlder() {
-        if (!this.pendingConsume) return false;
-        this.pendingConsume = false;
-        if (this.snapshot.historyLoadStatus === "pendingConsumption") {
-          this.publish({ historyLoadStatus: "idle" });
+        const pending = this.pendingOlder;
+        if (pending === null) {
+          if (!this.pendingConsume) return false;
+          this.pendingConsume = false;
+          if (this.snapshot.historyLoadStatus === "pendingConsumption") {
+            this.publish({ historyLoadStatus: "idle" });
+          }
+          return true;
         }
+        this.pendingOlder = null;
+        if (this.eventSource.firstSeq() !== pending.beforeSeq) {
+          this.publish({ historyLoadStatus: "error" });
+          return false;
+        }
+        this.publishOlderPage(pending.entries, pending.hasMore);
+        this.publish({ hasMore: pending.hasMore, historyLoadStatus: "idle" });
         return true;
+      }
+      publishOlderPage(entries, hasMore) {
+        if (entries.length > 0) this.eventSource.prepend(entries, hasMore);
+        else this.eventSource.replace(this.eventSource.getSnapshot().entries, hasMore);
       }
       async loadThrough(seq) {
         for (let page = 0; page < 50; page += 1) {
@@ -3306,18 +3519,6 @@ window.__ModuleLoader__.load({
           ...input.onRetire === void 0 ? {} : { onRetire: input.onRetire }
         };
         this.submissions.set(requestId, record);
-        this.publish({
-          pendingSubmissions: [
-            ...this.snapshot.pendingSubmissions,
-            {
-              requestId,
-              placement,
-              time: record.time,
-              text: record.text,
-              attachments: record.attachments
-            }
-          ]
-        });
         return {
           requestId,
           abandon: () => {
@@ -3335,6 +3536,52 @@ window.__ModuleLoader__.load({
           )
         });
         record.onRetire?.(observed ? { reason: "observed", attachments: [] } : { reason: "failed" });
+      }
+      acceptSubmission(record) {
+        if (record.accepted) return;
+        record.accepted = true;
+        const pending = {
+          requestId: record.requestId,
+          placement: record.placement,
+          time: record.time,
+          text: record.text,
+          attachments: record.attachments
+        };
+        this.publish({
+          pendingSubmissions: [...this.snapshot.pendingSubmissions, pending]
+        });
+        record.onAccept?.();
+      }
+      observeSubmissions(entries, projectionValues) {
+        if (this.submissions.size === 0) return;
+        for (const [requestId, record] of [...this.submissions]) {
+          if (!record.accepted) continue;
+          let observed = false;
+          for (const entry of entries) {
+            const event = entry.event;
+            if (event.type === "user/message") {
+              const data = event.data;
+              if (data?.source?.rpcId === requestId) {
+                observed = true;
+                break;
+              }
+            }
+            if (event.type === "agent/inbox/spliced" && record.placement !== "transcript") {
+              const data = event.data;
+              if (data?.inserted?.some((item) => item.source?.rpcId === requestId) === true) {
+                observed = true;
+                break;
+              }
+            }
+          }
+          if (!observed && record.placement !== "transcript") {
+            const inbox = projectionValues.inbox;
+            observed = inbox !== void 0 && Object.values(inbox).some(
+              (items) => Array.isArray(items) ? items.some((item) => item.source?.rpcId === requestId) : false
+            );
+          }
+          if (observed) this.retireSubmission(requestId, true);
+        }
       }
       async prompt(content, _mode, _signal, requestId) {
         const text = content.flatMap((part) => {
@@ -3374,13 +3621,8 @@ window.__ModuleLoader__.load({
             );
           }
           const record = this.submissions.get(id);
-          if (record !== void 0) {
-            record.accepted = true;
-            record.onAccept?.();
-            this.retireSubmission(id, true);
-          }
+          if (record !== void 0) this.acceptSubmission(record);
           this.publish({ running: true, promptAttempted: true, blank: false, promptError: null });
-          void this.pollNow(true);
           return { ok: true, value: { accepted: true } };
         } catch (error) {
           const cause = error;
@@ -3456,8 +3698,9 @@ window.__ModuleLoader__.load({
       return null;
     }
     var RemoteSessionBridge = class {
-      constructor(nativeSessions, host) {
+      constructor(nativeSessions, host, scope) {
         this.host = host;
+        this.scope = scope;
         const sessions = nativeSessions;
         if (sessions === void 0 || sessions === null || sessions.list === void 0 || typeof sessions.list.set !== "function" || sessions.manager === void 0 || typeof sessions.manager.get !== "function" || typeof sessions.manager.resolveTarget !== "function" || typeof sessions.manager.drop !== "function") {
           throw new Error("native sessions service shape is not supported");
@@ -3525,8 +3768,14 @@ window.__ModuleLoader__.load({
           this.refreshRowsFromCatalog();
         });
         this.refreshRowsFromCatalog();
+        this.syncNativeAdapters();
+        this.adapterTimer = setInterval(() => {
+          this.syncNativeAdapters();
+        }, 1e3);
+        this.adapterTimer.unref?.();
       }
       host;
+      scope;
       active = new Store(null);
       sessions = /* @__PURE__ */ new Map();
       targets = /* @__PURE__ */ new Map();
@@ -3538,6 +3787,10 @@ window.__ModuleLoader__.load({
       originalSet;
       uninstall = [];
       offCatalog;
+      wrappedNamespaces = /* @__PURE__ */ new WeakSet();
+      wrappedWorkspaces;
+      adapterTimer;
+      adapterUndo = [];
       get available() {
         return true;
       }
@@ -3563,6 +3816,15 @@ window.__ModuleLoader__.load({
         const row = this.findCatalogSession(target.nodeId, target.sessionId);
         return row?.cwd;
       }
+      catalogProjections(target) {
+        const hints = this.findCatalogSession(target.nodeId, target.sessionId)?.projections;
+        if (hints === void 0) return void 0;
+        return {
+          kind: hints.kind,
+          asOfSeq: hints.asOfSeq,
+          values: hints.values
+        };
+      }
       updateActiveRow(id, patch) {
         const row = this.rows.get(id);
         if (row === void 0) return;
@@ -3571,9 +3833,11 @@ window.__ModuleLoader__.load({
           ...patch.title === void 0 ? {} : { title: patch.title },
           ...patch.cwd === void 0 ? {} : { cwd: patch.cwd },
           ...patch.running === void 0 ? {} : { running: patch.running },
-          ...patch.updatedAt === void 0 ? {} : { updatedAt: patch.updatedAt }
+          ...patch.updatedAt === void 0 ? {} : { updatedAt: patch.updatedAt },
+          ...patch.blank === void 0 ? {} : { blank: patch.blank },
+          ...patch.projectionValues === void 0 ? {} : { projectionValues: patch.projectionValues }
         };
-        if (next.title === row.title && next.cwd === row.cwd && next.running === row.running && next.updatedAt === row.updatedAt) {
+        if (next.title === row.title && next.cwd === row.cwd && next.running === row.running && next.updatedAt === row.updatedAt && next.blank === row.blank && JSON.stringify(next.projectionValues) === JSON.stringify(row.projectionValues)) {
           return;
         }
         this.rows.set(id, next);
@@ -3590,6 +3854,12 @@ window.__ModuleLoader__.load({
           target,
           title,
           running: catalogSession?.running ?? existing?.running ?? false,
+          ...(catalogSession?.projections?.values ?? existing?.projectionValues) === void 0 ? {} : {
+            projectionValues: catalogSession?.projections?.values ?? existing?.projectionValues
+          },
+          ...typeof catalogSession?.projections?.values.sessionListMetadata === "object" && catalogSession.projections.values.sessionListMetadata !== null && "blank" in catalogSession.projections.values.sessionListMetadata ? {
+            blank: catalogSession.projections.values.sessionListMetadata.blank === true
+          } : existing?.blank === void 0 ? {} : { blank: existing.blank },
           ...(catalogSession?.cwd ?? existing?.cwd) === void 0 ? {} : { cwd: catalogSession?.cwd ?? existing?.cwd },
           ...(catalogSession?.updatedAt ?? existing?.updatedAt) === void 0 ? {} : { updatedAt: catalogSession?.updatedAt ?? existing?.updatedAt }
         });
@@ -3606,20 +3876,29 @@ window.__ModuleLoader__.load({
           const nextRunning = catalogSession.running;
           const nextCwd = catalogSession.cwd ?? row.cwd;
           const nextUpdated = catalogSession.updatedAt ?? row.updatedAt;
-          if (nextTitle !== row.title || nextRunning !== row.running || nextCwd !== row.cwd || nextUpdated !== row.updatedAt) {
+          const catalogProjectionValues = catalogSession.projections?.values;
+          const nextProjectionValues = catalogProjectionValues ?? row.projectionValues;
+          const metadata = catalogProjectionValues?.sessionListMetadata;
+          const nextBlank = metadata === void 0 ? row.blank : metadata.blank === true;
+          if (nextTitle !== row.title || nextRunning !== row.running || nextCwd !== row.cwd || nextUpdated !== row.updatedAt || nextBlank !== row.blank || JSON.stringify(nextProjectionValues) !== JSON.stringify(row.projectionValues)) {
             this.rows.set(id, {
               ...row,
               target: { ...target, title: nextTitle },
               title: nextTitle,
               running: nextRunning,
               ...nextCwd === void 0 ? {} : { cwd: nextCwd },
-              ...nextUpdated === void 0 ? {} : { updatedAt: nextUpdated }
+              ...nextUpdated === void 0 ? {} : { updatedAt: nextUpdated },
+              ...nextBlank === void 0 ? {} : { blank: nextBlank },
+              ...nextProjectionValues === void 0 ? {} : { projectionValues: nextProjectionValues }
             });
             changed = true;
           }
           const session = this.sessions.get(id);
           if (session !== void 0) {
             session.handleDirectory(nextCwd);
+            if (catalogSession.projections !== void 0) {
+              session.applyHostProjections(catalogSession.projections);
+            }
           }
         }
         if (changed) this.publishList();
@@ -3701,6 +3980,9 @@ window.__ModuleLoader__.load({
         const base = this.localBase;
         if (this.rows.size === 0) return base;
         const byId = { ...base.byId };
+        const projectionsBySession = {
+          ...base.projectionsBySession ?? {}
+        };
         for (const [id, row] of this.rows) {
           const info = this.native.retainInfo(id)?.getSnapshot() ?? { retainedBy: {} };
           byId[id] = {
@@ -3708,13 +3990,19 @@ window.__ModuleLoader__.load({
             displayTitle: row.title,
             title: row.title,
             running: row.running,
-            blank: false,
+            blank: row.blank ?? false,
             updatedAt: row.updatedAt ?? 0,
             retainedBy: info.retainedBy,
+            ...row.projectionValues === void 0 ? {} : { projectionValues: row.projectionValues },
             ...row.cwd === void 0 ? {} : { cwd: row.cwd }
           };
+          projectionsBySession[id] = {
+            values: row.projectionValues ?? {},
+            state: "ready",
+            error: null
+          };
         }
-        return { ...base, byId };
+        return { ...base, byId, projectionsBySession };
       }
       publishList() {
         this.rawSet(this.mergeList());
@@ -3723,7 +4011,175 @@ window.__ModuleLoader__.load({
       markActive(target) {
         this.active.set(target);
       }
+      syncNativeAdapters() {
+        const scope = this.scope;
+        if (scope === void 0) return;
+        try {
+          const remote = scope.get("remote");
+          if (remote !== void 0 && remote !== null) {
+            this.wrapSessionUiNamespace(remote.forgePanel, "forge");
+            this.wrapSessionUiNamespace(remote.worktreeUi, "worktree");
+          }
+        } catch {
+        }
+        try {
+          const workspaces = scope.get("workspaces");
+          if (workspaces !== void 0 && workspaces !== null && typeof workspaces.checkResources === "function") {
+            this.wrapWorkspaces(workspaces);
+          }
+        } catch {
+        }
+      }
+      wrapSessionUiNamespace(namespace, kind) {
+        if (typeof namespace !== "object" || namespace === null || this.wrappedNamespaces.has(namespace)) {
+          return;
+        }
+        this.wrappedNamespaces.add(namespace);
+        const record = namespace;
+        for (const key of Object.keys(record)) {
+          const value = record[key];
+          if (typeof value !== "function") continue;
+          const original = value.bind(namespace);
+          const wrapped = (...args) => {
+            const sessionId = typeof args[0] === "string" ? args[0] : void 0;
+            if (sessionId === void 0 || !this.isRemoteSessionId(sessionId)) {
+              return original(...args);
+            }
+            if (key === "follow") {
+              return this.remoteSessionUiFollow(kind, sessionId, args[1]);
+            }
+            if (key === "revisit" || key === "refresh") {
+              void this.fetchRemoteSessionUi(sessionId, kind, true);
+              return Promise.resolve({ ok: true, value: null });
+            }
+            return Promise.resolve({
+              ok: false,
+              error: {
+                code: "remote-session-action-unsupported",
+                message: `remote ${kind} action ${key} is not routed yet`
+              }
+            });
+          };
+          try {
+            record[key] = wrapped;
+            this.adapterUndo.push(() => {
+              if (record[key] === wrapped) record[key] = value;
+            });
+          } catch {
+          }
+        }
+      }
+      async fetchRemoteSessionUi(sessionId, kind, revisit = false) {
+        const target = this.resolveTarget(sessionId);
+        if (target === null) return { available: false, state: null };
+        return await fetchSessionUi(
+          target.nodeId,
+          target.sessionId,
+          kind,
+          {
+            ...target.clusterId === void 0 ? {} : { clusterId: target.clusterId },
+            ...target.profileId === void 0 ? {} : { profileId: target.profileId },
+            ...target.instanceId === void 0 ? {} : { instanceId: target.instanceId }
+          },
+          revisit
+        );
+      }
+      remoteSessionUiFollow(kind, sessionId, signal) {
+        const controller = new AbortController();
+        const stop = () => {
+          controller.abort();
+        };
+        if (signal?.aborted === true) controller.abort();
+        else signal?.addEventListener("abort", stop, { once: true });
+        let last;
+        const bridge = this;
+        const iterable = (async function* () {
+          while (!controller.signal.aborted) {
+            try {
+              const snapshot = await bridge.fetchRemoteSessionUi(sessionId, kind);
+              if (snapshot.available && snapshot.state !== null && snapshot.state !== void 0) {
+                const key = JSON.stringify(snapshot.state);
+                if (key !== last) {
+                  last = key;
+                  yield snapshot.state;
+                }
+              }
+            } catch {
+            }
+            if (controller.signal.aborted) break;
+            await new Promise((resolve) => {
+              const timer = setTimeout(() => {
+                controller.signal.removeEventListener("abort", onAbort);
+                resolve();
+              }, 800);
+              const onAbort = () => {
+                clearTimeout(timer);
+                resolve();
+              };
+              controller.signal.addEventListener("abort", onAbort, { once: true });
+            });
+          }
+        })();
+        return {
+          [Symbol.asyncIterator]: () => iterable,
+          dispose: () => {
+            controller.abort();
+            signal?.removeEventListener("abort", stop);
+          }
+        };
+      }
+      wrapWorkspaces(service2) {
+        if (this.wrappedWorkspaces === service2) return;
+        const original = service2.checkResources;
+        if (typeof original !== "function") return;
+        const bound = original.bind(service2);
+        const wrapped = (resources) => {
+          if (!Array.isArray(resources)) return bound(resources);
+          const local = [];
+          let remoteCount = 0;
+          for (const resource of resources) {
+            const path = typeof resource === "object" && resource !== null && "path" in resource && typeof resource.path === "string" ? resource.path : void 0;
+            if (path !== void 0 && this.isRemotePath(path)) remoteCount += 1;
+            else local.push(resource);
+          }
+          if (remoteCount === 0) return bound(resources);
+          if (local.length === 0) return Promise.resolve(true);
+          return bound(local);
+        };
+        try {
+          service2.checkResources = wrapped;
+          this.wrappedWorkspaces = service2;
+          this.adapterUndo.push(() => {
+            if (service2.checkResources === wrapped) service2.checkResources = original;
+            if (this.wrappedWorkspaces === service2) this.wrappedWorkspaces = void 0;
+          });
+        } catch {
+          this.wrappedWorkspaces = service2;
+        }
+      }
+      isRemotePath(path) {
+        const normalized = normalizePath(path);
+        const snapshot = this.host.catalog.getSnapshot();
+        for (const peer of snapshot.peers) {
+          const catalog = peer.catalog;
+          if (catalog === void 0) continue;
+          const paths = [
+            ...catalog.workspaces.map((workspace) => workspace.path),
+            ...catalog.sessions.map((session) => session.cwd),
+            ...catalog.subagents.map((session) => session.cwd)
+          ];
+          for (const candidate of paths) {
+            if (candidate === void 0) continue;
+            const root = normalizePath(candidate);
+            if (normalized === root || normalized.startsWith(`${root}/`)) return true;
+          }
+        }
+        return false;
+      }
       dispose() {
+        if (this.adapterTimer !== void 0) clearInterval(this.adapterTimer);
+        this.adapterTimer = void 0;
+        for (const undo of this.adapterUndo.splice(0).reverse()) undo();
         this.offCatalog();
         for (const session of this.sessions.values()) session.dispose();
         this.sessions.clear();
@@ -3736,7 +4192,7 @@ window.__ModuleLoader__.load({
       try {
         const native = scope.get("sessions");
         if (native === void 0 || native === null) return null;
-        const bridge = new RemoteSessionBridge(native, host);
+        const bridge = new RemoteSessionBridge(native, host, scope);
         scope.effect(() => () => bridge.dispose(), "remote agents native session bridge");
         return bridge;
       } catch (error) {

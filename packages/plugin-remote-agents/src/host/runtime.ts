@@ -77,6 +77,12 @@ import {
 } from './read-model.js'
 import { applyRemoteDecision, RemoteDecisionError } from './remote-decision.js'
 import {
+  type RemoteSessionUiKind,
+  RemoteSessionUiReader,
+  type RemoteSessionUiSnapshot,
+  type SessionUiHostSurfaces,
+} from './session-ui.js'
+import {
   createOrchestrationTools,
   type LeadCaller,
   type LeaderLeaseStatus,
@@ -405,8 +411,15 @@ export interface RemoteAgentsHostOptions {
   /** Real DSH session/workspace services for the Host remote read model. */
   readonly readModelServices?: Pick<
     RemoteReadModelOptions,
-    'controller' | 'sessions' | 'sessionTitle' | 'sessionQuery' | 'workspaceRegistry'
+    | 'controller'
+    | 'sessions'
+    | 'sessionTitle'
+    | 'sessionQuery'
+    | 'sessionProjections'
+    | 'workspaceRegistry'
   >
+  /** Lazy owning-Host Forge/worktree services used for remote Session panel status. */
+  readonly sessionUiServices?: SessionUiHostSurfaces
   /** Workspace allowlist enforced by the remotely reachable read model. */
   readonly readModelAccess?: {
     readonly allowedWorkspaceRoots: readonly string[]
@@ -463,6 +476,7 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
   readonly onboarding: RemoteJoinCoordinator
   readonly workers: OrchestrationWorkers
   readonly interactions: PendingInteractionBridge
+  private readonly sessionUi: RemoteSessionUiReader
   private readonly options: RemoteAgentsHostOptions
   private readonly managedNetworkEnabled: boolean
   private readonly replication: LeadReplicationHost
@@ -500,6 +514,7 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
     this.interactions = new PendingInteractionBridge(
       options.wallClock === undefined ? {} : { now: options.wallClock },
     )
+    this.sessionUi = new RemoteSessionUiReader(options.sessionUiServices ?? {})
     const runtime = this
     const stateMachine: ClusterRaftStateMachine = {
       initialState: (clusterId) => initialLeadReplicatedState(clusterId),
@@ -640,6 +655,7 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
       }
     }
     this.workerActive = false
+    this.sessionUi.dispose()
     await this.cluster.stop()
     this.mesh = undefined
     this.discovery = undefined
@@ -680,6 +696,15 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
       ...(this.options.wallClock === undefined ? {} : { now: this.options.wallClock }),
     })
     return this.readModelCached
+  }
+
+  /** Owning-Host Forge/worktree state for a bridged remote session. */
+  readSessionUi(
+    kind: RemoteSessionUiKind,
+    sessionId: string,
+    revisit = false,
+  ): Promise<RemoteSessionUiSnapshot> {
+    return revisit ? this.sessionUi.revisit(kind, sessionId) : this.sessionUi.read(kind, sessionId)
   }
 
   private relationLinks(): RemoteRelationLinks {
@@ -1423,6 +1448,27 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
           if (error instanceof BridgeError) throw new ClusterError(error.code, error.message)
           throw error
         }
+      }),
+    )
+    mesh.register(
+      REMOTE_AGENTS_RPC_METHODS.remoteSessionUi,
+      guarded(async (params, from) => {
+        this.cluster.assertPeerAuthorized(from)
+        if (
+          !isRecord(params) ||
+          typeof params.sessionId !== 'string' ||
+          (params.kind !== 'forge' && params.kind !== 'worktree')
+        ) {
+          throw new ClusterError('invalid-request', 'session id and UI kind are required')
+        }
+        assertHostAddress(this.readModel, {
+          ...(typeof params.nodeId === 'string' ? { nodeId: params.nodeId } : {}),
+          ...(typeof params.clusterId === 'string' ? { clusterId: params.clusterId } : {}),
+          ...(typeof params.profileId === 'string' ? { profileId: params.profileId } : {}),
+          ...(typeof params.instanceId === 'string' ? { instanceId: params.instanceId } : {}),
+        })
+        await this.readModel.assertSessionAllowed(params.sessionId)
+        return await this.readSessionUi(params.kind, params.sessionId, params.revisit === true)
       }),
     )
   }

@@ -37,6 +37,7 @@ export const REMOTE_AGENTS_RPC_METHODS = {
   remotePrompt: 'remote-agents.remote.prompt',
   remoteStop: 'remote-agents.remote.stop',
   remoteDecision: 'remote-agents.remote.decision',
+  remoteSessionUi: 'remote-agents.remote.sessionUi',
 } as const
 
 export interface HostNetworkTlsConfig {

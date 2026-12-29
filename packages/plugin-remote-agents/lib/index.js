@@ -88,6 +88,9 @@ function workerServices(ctx) {
         get workspaceRegistry() {
             return ctx.get('workspaceRegistry');
         },
+        get sessionProjections() {
+            return ctx.get('sessionProjections');
+        },
         get agentPresets() {
             return ctx.get('agentPresets');
         },
@@ -227,6 +230,23 @@ export async function apply(rawCtx, rawConfig) {
         peerCheckIntervalMs: config.peerCheckIntervalMs,
         leadSessionHost: createLeadSessionHost(sessionSurfaces),
         readModelServices: services,
+        sessionUiServices: {
+            get sessions() {
+                return ctx.get('sessions');
+            },
+            get agents() {
+                return ctx.get('agents');
+            },
+            get sessionController() {
+                return ctx.get('sessionController');
+            },
+            get forgePanel() {
+                return ctx.get('forgePanel');
+            },
+            get worktreeUi() {
+                return ctx.get('worktreeUi');
+            },
+        },
         workerFactory,
         localWorkerInfo: {
             os: process.platform,

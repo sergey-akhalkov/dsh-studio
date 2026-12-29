@@ -6,6 +6,7 @@ import { RemoteJoinCoordinator } from './join.js';
 import { type LeadSessionHost, RemoteAgentsLeadService } from './lead.js';
 import { type HostNetworkConfig, type HostNetworkDiscoveryConfig } from './network.js';
 import { type RemoteReadModelOptions, RemoteSessionReadModel } from './read-model.js';
+import { type RemoteSessionUiKind, type RemoteSessionUiSnapshot, type SessionUiHostSurfaces } from './session-ui.js';
 import { type LeadCaller, type LeaderLeaseStatus, type OrchestrationLeadService, type OrchestrationWorkers, type RemoteAgentToolRegistry } from './tools.js';
 import type { WorkerOwnerTrustProvider, WorkerSupervisor } from './worker.js';
 export interface RemoteAgentsWorkspaceConfig {
@@ -125,7 +126,9 @@ export interface RemoteAgentsHostOptions {
     readonly peerCheckIntervalMs?: number;
     readonly leadSessionHost?: LeadSessionHost;
     /** Real DSH session/workspace services for the Host remote read model. */
-    readonly readModelServices?: Pick<RemoteReadModelOptions, 'controller' | 'sessions' | 'sessionTitle' | 'sessionQuery' | 'workspaceRegistry'>;
+    readonly readModelServices?: Pick<RemoteReadModelOptions, 'controller' | 'sessions' | 'sessionTitle' | 'sessionQuery' | 'sessionProjections' | 'workspaceRegistry'>;
+    /** Lazy owning-Host Forge/worktree services used for remote Session panel status. */
+    readonly sessionUiServices?: SessionUiHostSurfaces;
     /** Workspace allowlist enforced by the remotely reachable read model. */
     readonly readModelAccess?: {
         readonly allowedWorkspaceRoots: readonly string[];
@@ -150,6 +153,7 @@ export declare class RemoteAgentsHostRuntime implements OrchestrationLeadService
     readonly onboarding: RemoteJoinCoordinator;
     readonly workers: OrchestrationWorkers;
     readonly interactions: PendingInteractionBridge;
+    private readonly sessionUi;
     private readonly options;
     private readonly managedNetworkEnabled;
     private readonly replication;
@@ -177,6 +181,8 @@ export declare class RemoteAgentsHostRuntime implements OrchestrationLeadService
     stop(): Promise<void>;
     /** Real-session read model for this configured Host. */
     get readModel(): RemoteSessionReadModel;
+    /** Owning-Host Forge/worktree state for a bridged remote session. */
+    readSessionUi(kind: RemoteSessionUiKind, sessionId: string, revisit?: boolean): Promise<RemoteSessionUiSnapshot>;
     private relationLinks;
     /** Watch a remote session for this peer so its pending interactions are bridged. */
     touchRemoteWatch(from: string, sessionId: string): Promise<void>;

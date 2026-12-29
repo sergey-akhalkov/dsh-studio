@@ -4,18 +4,232 @@
  * Remote ids are encoded into the session id; the bridge only supplies the
  * remote-backed SessionFace and catalog rows through the existing controller.
  */
-import { fetchSession, promptSession, stopSession } from './api.js'
+import { fetchSession, fetchSessionUi, promptSession, stopSession } from './api.js'
 import { targetFromSession } from './selection.js'
 import { type HostRuntime, Store } from './state.js'
 import type {
   CatalogSession,
   HistoryEvent,
+  ProjectionBaseline,
   RemoteCatalog,
   RemoteTarget,
   SessionOpenResult,
+  SessionUiSnapshot,
 } from './types.js'
 
 const REMOTE_ID_PREFIX = 'ra-'
+
+class NativeEventError extends Error {
+  override readonly name = 'NativeEventError'
+  readonly code = 'invalid-native-event'
+}
+
+const NATIVE_SURFACE_TYPES = new Set([
+  'system/message',
+  'developer/message',
+  'user/message',
+  'assistant/message',
+  'tool/result',
+])
+
+function safeNonNegativeInteger(value: unknown): value is number {
+  return (
+    typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0)
+  )
+}
+
+function validReplaceOp(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const op = value as Record<string, unknown>
+  return (
+    Object.keys(op).length === 3 &&
+    op.op === 'replace' &&
+    safeNonNegativeInteger(op.startSeq) &&
+    safeNonNegativeInteger(op.endSeq) &&
+    op.startSeq <= op.endSeq
+  )
+}
+
+/** Validate the DSH 0.4.0-rc.1 wire envelope before the stock matchers see it. */
+function assertNativeEvent(value: unknown): asserts value is HistoryEvent {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new NativeEventError('session event must be an object')
+  }
+  const event = value as Record<string, unknown>
+  for (const key of Object.keys(event)) {
+    if (
+      key !== 'type' &&
+      key !== 'seq' &&
+      key !== 'time' &&
+      key !== 'data' &&
+      key !== 'ignorable' &&
+      key !== 'surfaceOp' &&
+      key !== 'sourceEventSeqs'
+    ) {
+      throw new NativeEventError(`session event has unexpected field ${key}`)
+    }
+  }
+  if (
+    typeof event.type !== 'string' ||
+    !safeNonNegativeInteger(event.seq) ||
+    typeof event.time !== 'number' ||
+    !Number.isSafeInteger(event.time) ||
+    !Object.hasOwn(event, 'data') ||
+    event.data === undefined ||
+    (Object.hasOwn(event, 'ignorable') && event.ignorable !== true)
+  ) {
+    throw new NativeEventError('session event has an invalid envelope')
+  }
+  const surface = NATIVE_SURFACE_TYPES.has(event.type)
+  if (!surface) {
+    if (
+      event.ignorable !== true &&
+      (event.surfaceOp !== undefined || event.sourceEventSeqs !== undefined)
+    ) {
+      throw new NativeEventError('non-surface session event carries surface metadata')
+    }
+    return
+  }
+  const op = event.surfaceOp
+  if (op !== 'append' && !validReplaceOp(op)) {
+    throw new NativeEventError('surface session event has an invalid surfaceOp')
+  }
+  if (op !== 'append') {
+    const replace = op as { readonly startSeq: number; readonly endSeq: number }
+    if (replace.startSeq >= event.seq || replace.endSeq >= event.seq) {
+      throw new NativeEventError('surface replacement must reference earlier events')
+    }
+  }
+  const sources = event.sourceEventSeqs
+  if (sources !== undefined) {
+    if (event.type === 'assistant/message') {
+      throw new NativeEventError('assistant/message cannot cite source events')
+    }
+    if (!Array.isArray(sources) || sources.length === 0) {
+      throw new NativeEventError('sourceEventSeqs must be a non-empty array')
+    }
+    const seen = new Set<number>()
+    for (const source of sources) {
+      if (!safeNonNegativeInteger(source) || source >= event.seq || seen.has(source)) {
+        throw new NativeEventError('sourceEventSeqs contains an invalid reference')
+      }
+      seen.add(source)
+    }
+  }
+}
+
+interface ProjectionChannel {
+  readonly listeners: Set<() => void>
+  readonly face: {
+    getSnapshot(): unknown
+    subscribe(listener: () => void): () => void
+  }
+}
+
+/** Same sequenced/cached semantics as the stock ProjectionValueStore, with a narrow public face. */
+class RemoteProjectionStore {
+  private readonly rows = new Map<
+    string,
+    { readonly kind: 'cached' | 'sequenced'; readonly value: unknown; readonly seq?: number }
+  >()
+  private readonly channels = new Map<string, ProjectionChannel>()
+  private readonly anyListeners = new Set<() => void>()
+  private valuesCache: Readonly<Record<string, unknown>> | undefined
+
+  faceOf(key: string): ProjectionChannel['face'] {
+    return this.channel(key).face
+  }
+
+  get(key: string): unknown {
+    return this.rows.get(key)?.value
+  }
+
+  seqOf(key: string): number | undefined {
+    const row = this.rows.get(key)
+    return row?.kind === 'sequenced' ? row.seq : undefined
+  }
+
+  values(): Readonly<Record<string, unknown>> {
+    this.valuesCache ??= Object.freeze(
+      Object.fromEntries([...this.rows].map(([key, row]) => [key, row.value])),
+    )
+    return this.valuesCache
+  }
+
+  subscribeAny(listener: () => void): () => void {
+    this.anyListeners.add(listener)
+    return () => {
+      this.anyListeners.delete(listener)
+    }
+  }
+
+  apply(key: string, value: unknown, seq: number): void {
+    const row = this.rows.get(key)
+    if (row?.kind === 'sequenced' && row.seq !== undefined && seq <= row.seq) return
+    this.rows.set(key, { kind: 'sequenced', value, seq })
+    this.changed(key)
+  }
+
+  applyCached(values: Readonly<Record<string, unknown>>): void {
+    for (const key of Object.keys(values)) {
+      if (this.rows.get(key)?.kind === 'sequenced') continue
+      this.rows.set(key, { kind: 'cached', value: values[key] })
+      this.changed(key)
+    }
+  }
+
+  seed(baseline: ProjectionBaseline): void {
+    for (const key of [...this.rows.keys()]) {
+      if (this.rows.get(key)?.kind === 'cached') {
+        this.rows.delete(key)
+        this.changed(key)
+      }
+    }
+    for (const key of Object.keys(baseline.values)) {
+      this.apply(key, baseline.values[key], baseline.asOfSeq)
+    }
+    for (const [key, row] of [...this.rows]) {
+      if (Object.hasOwn(baseline.values, key)) continue
+      if (row.kind === 'sequenced' && row.seq !== undefined && row.seq > baseline.asOfSeq) continue
+      this.rows.delete(key)
+      this.changed(key)
+    }
+  }
+
+  clear(): void {
+    for (const key of [...this.rows.keys()]) {
+      this.rows.delete(key)
+      this.changed(key)
+    }
+  }
+
+  private changed(key: string): void {
+    this.valuesCache = undefined
+    for (const listener of [...(this.channels.get(key)?.listeners ?? [])]) listener()
+    for (const listener of [...this.anyListeners]) listener()
+  }
+
+  private channel(key: string): ProjectionChannel {
+    let channel = this.channels.get(key)
+    if (channel === undefined) {
+      const listeners = new Set<() => void>()
+      channel = {
+        listeners,
+        face: {
+          getSnapshot: () => this.rows.get(key)?.value,
+          subscribe: (listener) => {
+            listeners.add(listener)
+            return () => {
+              listeners.delete(listener)
+            }
+          },
+        },
+      }
+      this.channels.set(key, channel)
+    }
+    return channel
+  }
+}
 
 export interface RemoteSessionSnapshot {
   readonly cwd?: string
@@ -78,7 +292,7 @@ function failure(code: string, message: string): RemoteResultFailure {
 }
 
 interface SessionEventEntry {
-  readonly type: 'event'
+  readonly type: 'event' | 'transient'
   readonly event: HistoryEvent & { readonly time: number }
 }
 
@@ -136,6 +350,33 @@ class RemoteEventSource {
     this.publish({ kind: 'append', entries })
   }
 
+  settleAssistant(
+    attemptId: string,
+    entry?: { readonly type: 'event'; readonly event: HistoryEvent & { readonly time: number } },
+  ): void {
+    const entries = this.entries.filter((candidate) => {
+      if (candidate.type !== 'transient') return true
+      const data = candidate.event.data as { readonly attemptId?: unknown } | undefined
+      return data?.attemptId !== attemptId
+    })
+    if (entry !== undefined) {
+      const index = entries.findIndex((candidate) => candidate.event.seq > entry.event.seq)
+      if (index < 0) entries.push(entry)
+      else entries.splice(index, 0, entry)
+    }
+    this.entries = entries
+    const snapshot = this.snapshot
+    this.publish(
+      {
+        kind: 'settle-assistant',
+        attemptId,
+        ...(entry === undefined ? {} : { entry }),
+      },
+      entries,
+      snapshot.hasMore,
+    )
+  }
+
   firstSeq(): number | undefined {
     return this.entries[0]?.event.seq
   }
@@ -144,34 +385,18 @@ class RemoteEventSource {
     return this.entries.at(-1)?.event.seq
   }
 
-  private publish(change: EventSnapshot['change']): void {
+  private publish(
+    change: EventSnapshot['change'],
+    entries: readonly SessionEventEntry[] = this.entries,
+    hasMore: boolean = this.hasMore,
+  ): void {
     this.revision += 1
     this.snapshot = {
-      entries: this.entries,
-      hasMore: this.hasMore,
+      entries,
+      hasMore,
       revision: this.revision,
       change,
     }
-    for (const listener of [...this.listeners]) listener()
-  }
-}
-
-class Cell<T> {
-  private value: T
-  private readonly listeners = new Set<() => void>()
-  constructor(initial: T) {
-    this.value = initial
-  }
-  getSnapshot = (): T => this.value
-  subscribe = (listener: () => void): (() => void) => {
-    this.listeners.add(listener)
-    return () => {
-      this.listeners.delete(listener)
-    }
-  }
-  set(next: T): void {
-    if (Object.is(this.value, next)) return
-    this.value = next
     for (const listener of [...this.listeners]) listener()
   }
 }
@@ -188,10 +413,16 @@ interface SubmissionRecord {
 }
 
 function toEntry(event: HistoryEvent): SessionEventEntry {
+  assertNativeEvent(event)
   return {
     type: 'event',
     event: { ...event, time: event.time ?? 0 },
   }
+}
+
+function normalizePath(path: string): string {
+  const trimmed = path.replace(/\\/gu, '/').replace(/\/+$/u, '')
+  return (trimmed === '' ? '/' : trimmed).toLowerCase()
 }
 
 /**
@@ -201,24 +432,8 @@ function toEntry(event: HistoryEvent): SessionEventEntry {
 class RemoteSession {
   readonly sessionId: string
   readonly eventSource = new RemoteEventSource()
-  readonly projections = {
-    faceOf: (key: string): Cell<unknown> => {
-      let cell = this.projectionCells.get(key)
-      if (cell === undefined) {
-        cell = new Cell<unknown>(
-          key === 'title'
-            ? this.title
-            : key === 'sessionListMetadata'
-              ? { blank: false }
-              : undefined,
-        )
-        this.projectionCells.set(key, cell)
-      }
-      return cell
-    },
-  }
+  readonly projections = new RemoteProjectionStore()
 
-  private readonly projectionCells = new Map<string, Cell<unknown>>()
   private readonly listeners = new Set<() => void>()
   private readonly submissions = new Map<string, SubmissionRecord>()
   private snapshot: RemoteSessionSnapshot
@@ -230,6 +445,11 @@ class RemoteSession {
   private disposed = false
   private loadedOnce = false
   private pendingConsume = false
+  private pendingOlder: {
+    readonly entries: readonly SessionEventEntry[]
+    readonly hasMore: boolean
+    readonly beforeSeq: number
+  } | null = null
   private olderInFlight: Promise<void> | null = null
   private cursor = 0
 
@@ -241,6 +461,14 @@ class RemoteSession {
     this.sessionId = sessionId
     this.target = target
     this.title = target.title ?? target.sessionId
+    const initialProjections = this.bridge.catalogProjections(target)
+    if (initialProjections !== undefined) {
+      if (initialProjections.kind === 'cached') {
+        this.projections.applyCached(initialProjections.values)
+      } else {
+        this.projections.seed(initialProjections)
+      }
+    }
     this.snapshot = {
       sessionId,
       pendingSubmissions: [],
@@ -278,6 +506,21 @@ class RemoteSession {
 
   executionWorkingDirectory(): string | undefined {
     return this.snapshot.cwd
+  }
+
+  applyHostProjections(
+    baseline: ProjectionBaseline & { readonly kind?: 'cached' | 'sequenced' },
+  ): void {
+    if (baseline.kind === 'cached') this.projections.applyCached(baseline.values)
+    else this.projections.seed(baseline)
+    const projectedTitle = this.projections.get('title')
+    if (typeof projectedTitle === 'string' && projectedTitle.trim() !== '') {
+      this.title = projectedTitle
+      this.bridge.updateActiveRow(this.sessionId, {
+        title: projectedTitle,
+        projectionValues: this.projections.values(),
+      })
+    }
   }
 
   bindScope(_ctx: unknown): void {}
@@ -347,36 +590,51 @@ class RemoteSession {
 
   private applyResult(result: SessionOpenResult, incremental: boolean, first: boolean): void {
     const incoming = result.history
+    const entries = incoming.map(toEntry)
     const hasMore = result.hasOlder === true || (result.reset === true && result.truncated === true)
     if (incremental && !result.reset) {
-      const last = this.cursor
-      const fresh = incoming.filter((event) => event.seq > last)
+      const fresh = entries.filter((entry) => entry.event.seq > this.cursor)
       if (fresh.length > 0) {
-        this.eventSource.append(fresh.map(toEntry))
-        this.cursor = Math.max(this.cursor, ...fresh.map((event) => event.seq))
+        this.eventSource.append(fresh)
+        this.cursor = Math.max(this.cursor, ...fresh.map((entry) => entry.event.seq))
       }
     } else {
+      this.pendingOlder = null
+      this.pendingConsume = false
       this.eventSource.replace(
-        incoming.map(toEntry),
+        entries,
         first || result.reset ? hasMore : this.eventSource.getSnapshot().hasMore,
       )
       this.cursor = incoming.at(-1)?.seq ?? result.cursor ?? 0
     }
-    const title = result.title || this.title
-    if (title !== this.title) {
-      this.title = title
-      this.projections.faceOf('title').set(title)
+    if (result.projections !== undefined) {
+      this.projections.seed(result.projections)
     }
+    const projectedTitle = this.projections.get('title')
+    const title =
+      typeof projectedTitle === 'string' && projectedTitle.trim() !== ''
+        ? projectedTitle
+        : result.title || this.title
+    this.title = title
+    const metadata = this.projections.get('sessionListMetadata') as
+      | { readonly blank?: unknown }
+      | undefined
+    const blank = metadata?.blank === true
+    const projectionValues = this.projections.values()
+    this.observeSubmissions(entries, projectionValues)
     this.publish({
       running: result.session?.running === true,
       ...(result.session?.cwd === undefined ? {} : { cwd: result.session.cwd }),
       ...(first || result.reset ? { hasMore } : {}),
+      ...(result.projections === undefined ? {} : { blank }),
     })
     this.bridge.updateActiveRow(this.sessionId, {
       title,
       ...(result.session?.cwd === undefined ? {} : { cwd: result.session.cwd }),
       running: result.session?.running === true,
       ...(result.session?.updatedAt === undefined ? {} : { updatedAt: result.session.updatedAt }),
+      projectionValues,
+      ...(metadata === undefined ? {} : { blank }),
     })
   }
 
@@ -468,15 +726,21 @@ class RemoteSession {
           beforeSeq,
         )
         if (this.disposed) return
-        const older = result.history.filter((event) => event.seq < beforeSeq)
-        const hasMore = result.hasOlder === true
-        if (older.length > 0) this.eventSource.prepend(older.map(toEntry), hasMore)
-        else this.eventSource.replace(this.eventSource.getSnapshot().entries, hasMore)
-        this.pendingConsume = true
-        this.publish({
-          hasMore,
-          historyLoadStatus: options?.deferConsumption === true ? 'pendingConsumption' : 'idle',
-        })
+        if (this.eventSource.firstSeq() !== beforeSeq) {
+          this.publish({ historyLoadStatus: 'error' })
+          return
+        }
+        const older = result.history.filter((event) => event.seq < beforeSeq).map(toEntry)
+        const hasMore = result.hasOlder === true || result.truncated === true
+        if (options?.deferConsumption === true) {
+          this.pendingOlder = { entries: older, hasMore, beforeSeq }
+          this.publish({ hasMore, historyLoadStatus: 'pendingConsumption' })
+        } else {
+          this.pendingOlder = null
+          this.publishOlderPage(older, hasMore)
+          this.pendingConsume = true
+          this.publish({ hasMore, historyLoadStatus: 'idle' })
+        }
       } catch {
         if (!this.disposed) this.publish({ historyLoadStatus: 'error' })
       } finally {
@@ -492,12 +756,28 @@ class RemoteSession {
   }
 
   consumeOlder(): boolean {
-    if (!this.pendingConsume) return false
-    this.pendingConsume = false
-    if (this.snapshot.historyLoadStatus === 'pendingConsumption') {
-      this.publish({ historyLoadStatus: 'idle' })
+    const pending = this.pendingOlder
+    if (pending === null) {
+      if (!this.pendingConsume) return false
+      this.pendingConsume = false
+      if (this.snapshot.historyLoadStatus === 'pendingConsumption') {
+        this.publish({ historyLoadStatus: 'idle' })
+      }
+      return true
     }
+    this.pendingOlder = null
+    if (this.eventSource.firstSeq() !== pending.beforeSeq) {
+      this.publish({ historyLoadStatus: 'error' })
+      return false
+    }
+    this.publishOlderPage(pending.entries, pending.hasMore)
+    this.publish({ hasMore: pending.hasMore, historyLoadStatus: 'idle' })
     return true
+  }
+
+  private publishOlderPage(entries: readonly SessionEventEntry[], hasMore: boolean): void {
+    if (entries.length > 0) this.eventSource.prepend(entries, hasMore)
+    else this.eventSource.replace(this.eventSource.getSnapshot().entries, hasMore)
   }
 
   async loadThrough(seq: number): Promise<void> {
@@ -530,18 +810,6 @@ class RemoteSession {
       ...(input.onRetire === undefined ? {} : { onRetire: input.onRetire }),
     }
     this.submissions.set(requestId, record)
-    this.publish({
-      pendingSubmissions: [
-        ...this.snapshot.pendingSubmissions,
-        {
-          requestId,
-          placement,
-          time: record.time,
-          text: record.text,
-          attachments: record.attachments,
-        },
-      ],
-    })
     return {
       requestId,
       abandon: () => {
@@ -560,6 +828,67 @@ class RemoteSession {
       ),
     })
     record.onRetire?.(observed ? { reason: 'observed', attachments: [] } : { reason: 'failed' })
+  }
+
+  private acceptSubmission(record: SubmissionRecord): void {
+    if (record.accepted) return
+    record.accepted = true
+    const pending = {
+      requestId: record.requestId,
+      placement: record.placement,
+      time: record.time,
+      text: record.text,
+      attachments: record.attachments,
+    }
+    this.publish({
+      pendingSubmissions: [...this.snapshot.pendingSubmissions, pending],
+    })
+    record.onAccept?.()
+  }
+
+  private observeSubmissions(
+    entries: readonly SessionEventEntry[],
+    projectionValues: Readonly<Record<string, unknown>>,
+  ): void {
+    if (this.submissions.size === 0) return
+    for (const [requestId, record] of [...this.submissions]) {
+      if (!record.accepted) continue
+      let observed = false
+      for (const entry of entries) {
+        const event = entry.event
+        if (event.type === 'user/message') {
+          const data = event.data as { readonly source?: { readonly rpcId?: unknown } } | undefined
+          if (data?.source?.rpcId === requestId) {
+            observed = true
+            break
+          }
+        }
+        if (event.type === 'agent/inbox/spliced' && record.placement !== 'transcript') {
+          const data = event.data as
+            | {
+                readonly inserted?: readonly {
+                  readonly source?: { readonly rpcId?: unknown }
+                }[]
+              }
+            | undefined
+          if (data?.inserted?.some((item) => item.source?.rpcId === requestId) === true) {
+            observed = true
+            break
+          }
+        }
+      }
+      if (!observed && record.placement !== 'transcript') {
+        const inbox = projectionValues.inbox as
+          | Record<string, readonly { readonly source?: { readonly rpcId?: unknown } }[]>
+          | undefined
+        observed =
+          inbox !== undefined &&
+          Object.values(inbox).some((items) =>
+            Array.isArray(items) ? items.some((item) => item.source?.rpcId === requestId) : false,
+          )
+      }
+      if (observed) this.retireSubmission(requestId, true)
+    }
   }
 
   async prompt(
@@ -616,13 +945,8 @@ class RemoteSession {
         )
       }
       const record = this.submissions.get(id)
-      if (record !== undefined) {
-        record.accepted = true
-        record.onAccept?.()
-        this.retireSubmission(id, true)
-      }
+      if (record !== undefined) this.acceptSubmission(record)
       this.publish({ running: true, promptAttempted: true, blank: false, promptError: null })
-      void this.pollNow(true)
       return { ok: true, value: { accepted: true } }
     } catch (error) {
       const cause = error as { code?: unknown; message?: unknown }
@@ -725,6 +1049,8 @@ interface ActiveRow {
   cwd?: string
   updatedAt?: number
   running: boolean
+  blank?: boolean
+  projectionValues?: Readonly<Record<string, unknown>>
 }
 
 function encodeTarget(target: RemoteTarget): string {
@@ -768,10 +1094,21 @@ export class RemoteSessionBridge {
   private readonly originalSet: NativeStore['set']
   private readonly uninstall: (() => void)[] = []
   private readonly offCatalog: () => void
+  private readonly wrappedNamespaces = new WeakSet<object>()
+  private wrappedWorkspaces:
+    | {
+        checkResources?: (...args: unknown[]) => unknown
+      }
+    | undefined
+  private adapterTimer: ReturnType<typeof setInterval> | undefined
+  private readonly adapterUndo: (() => void)[] = []
 
   constructor(
     nativeSessions: unknown,
     private readonly host: HostRuntime,
+    private readonly scope?: {
+      get(name: string): unknown
+    },
   ) {
     const sessions = nativeSessions as NativeSessions
     if (
@@ -856,6 +1193,11 @@ export class RemoteSessionBridge {
       this.refreshRowsFromCatalog()
     })
     this.refreshRowsFromCatalog()
+    this.syncNativeAdapters()
+    this.adapterTimer = setInterval(() => {
+      this.syncNativeAdapters()
+    }, 1_000)
+    this.adapterTimer.unref?.()
   }
 
   get available(): boolean {
@@ -888,9 +1230,28 @@ export class RemoteSessionBridge {
     return row?.cwd
   }
 
+  catalogProjections(
+    target: RemoteTarget,
+  ): (ProjectionBaseline & { readonly kind: 'cached' | 'sequenced' }) | undefined {
+    const hints = this.findCatalogSession(target.nodeId, target.sessionId)?.projections
+    if (hints === undefined) return undefined
+    return {
+      kind: hints.kind,
+      asOfSeq: hints.asOfSeq,
+      values: hints.values,
+    }
+  }
+
   updateActiveRow(
     id: string,
-    patch: { title?: string; cwd?: string; running?: boolean; updatedAt?: number },
+    patch: {
+      title?: string
+      cwd?: string
+      running?: boolean
+      updatedAt?: number
+      blank?: boolean
+      projectionValues?: Readonly<Record<string, unknown>>
+    },
   ): void {
     const row = this.rows.get(id)
     if (row === undefined) return
@@ -900,12 +1261,16 @@ export class RemoteSessionBridge {
       ...(patch.cwd === undefined ? {} : { cwd: patch.cwd }),
       ...(patch.running === undefined ? {} : { running: patch.running }),
       ...(patch.updatedAt === undefined ? {} : { updatedAt: patch.updatedAt }),
+      ...(patch.blank === undefined ? {} : { blank: patch.blank }),
+      ...(patch.projectionValues === undefined ? {} : { projectionValues: patch.projectionValues }),
     }
     if (
       next.title === row.title &&
       next.cwd === row.cwd &&
       next.running === row.running &&
-      next.updatedAt === row.updatedAt
+      next.updatedAt === row.updatedAt &&
+      next.blank === row.blank &&
+      JSON.stringify(next.projectionValues) === JSON.stringify(row.projectionValues)
     ) {
       return
     }
@@ -927,6 +1292,22 @@ export class RemoteSessionBridge {
       target,
       title,
       running: catalogSession?.running ?? existing?.running ?? false,
+      ...((catalogSession?.projections?.values ?? existing?.projectionValues) === undefined
+        ? {}
+        : {
+            projectionValues: catalogSession?.projections?.values ?? existing?.projectionValues,
+          }),
+      ...(typeof catalogSession?.projections?.values.sessionListMetadata === 'object' &&
+      catalogSession.projections.values.sessionListMetadata !== null &&
+      'blank' in catalogSession.projections.values.sessionListMetadata
+        ? {
+            blank:
+              (catalogSession.projections.values.sessionListMetadata as { blank?: unknown })
+                .blank === true,
+          }
+        : existing?.blank === undefined
+          ? {}
+          : { blank: existing.blank }),
       ...((catalogSession?.cwd ?? existing?.cwd) === undefined
         ? {}
         : { cwd: catalogSession?.cwd ?? existing?.cwd }),
@@ -948,11 +1329,19 @@ export class RemoteSessionBridge {
       const nextRunning = catalogSession.running
       const nextCwd = catalogSession.cwd ?? row.cwd
       const nextUpdated = catalogSession.updatedAt ?? row.updatedAt
+      const catalogProjectionValues = catalogSession.projections?.values
+      const nextProjectionValues = catalogProjectionValues ?? row.projectionValues
+      const metadata = catalogProjectionValues?.sessionListMetadata as
+        | { readonly blank?: unknown }
+        | undefined
+      const nextBlank = metadata === undefined ? row.blank : metadata.blank === true
       if (
         nextTitle !== row.title ||
         nextRunning !== row.running ||
         nextCwd !== row.cwd ||
-        nextUpdated !== row.updatedAt
+        nextUpdated !== row.updatedAt ||
+        nextBlank !== row.blank ||
+        JSON.stringify(nextProjectionValues) !== JSON.stringify(row.projectionValues)
       ) {
         this.rows.set(id, {
           ...row,
@@ -961,12 +1350,17 @@ export class RemoteSessionBridge {
           running: nextRunning,
           ...(nextCwd === undefined ? {} : { cwd: nextCwd }),
           ...(nextUpdated === undefined ? {} : { updatedAt: nextUpdated }),
+          ...(nextBlank === undefined ? {} : { blank: nextBlank }),
+          ...(nextProjectionValues === undefined ? {} : { projectionValues: nextProjectionValues }),
         })
         changed = true
       }
       const session = this.sessions.get(id)
       if (session !== undefined) {
         session.handleDirectory(nextCwd)
+        if (catalogSession.projections !== undefined) {
+          session.applyHostProjections(catalogSession.projections)
+        }
         // The active session refreshes its snapshot through polling; the row
         // title and cwd update here so list consumers stay current immediately.
       }
@@ -1061,6 +1455,9 @@ export class RemoteSessionBridge {
     const base = this.localBase
     if (this.rows.size === 0) return base
     const byId: Record<string, Record<string, unknown>> = { ...base.byId }
+    const projectionsBySession: Record<string, unknown> = {
+      ...(base.projectionsBySession ?? {}),
+    }
     for (const [id, row] of this.rows) {
       const info = this.native.retainInfo(id)?.getSnapshot() ?? { retainedBy: {} }
       byId[id] = {
@@ -1068,13 +1465,19 @@ export class RemoteSessionBridge {
         displayTitle: row.title,
         title: row.title,
         running: row.running,
-        blank: false,
+        blank: row.blank ?? false,
         updatedAt: row.updatedAt ?? 0,
         retainedBy: info.retainedBy,
+        ...(row.projectionValues === undefined ? {} : { projectionValues: row.projectionValues }),
         ...(row.cwd === undefined ? {} : { cwd: row.cwd }),
       }
+      projectionsBySession[id] = {
+        values: row.projectionValues ?? {},
+        state: 'ready',
+        error: null,
+      }
     }
-    return { ...base, byId }
+    return { ...base, byId, projectionsBySession }
   }
 
   private publishList(): void {
@@ -1086,7 +1489,214 @@ export class RemoteSessionBridge {
     this.active.set(target)
   }
 
+  private syncNativeAdapters(): void {
+    const scope = this.scope
+    if (scope === undefined) return
+    try {
+      const remote = scope.get('remote') as
+        | { forgePanel?: unknown; worktreeUi?: unknown }
+        | undefined
+      if (remote !== undefined && remote !== null) {
+        this.wrapSessionUiNamespace(remote.forgePanel, 'forge')
+        this.wrapSessionUiNamespace(remote.worktreeUi, 'worktree')
+      }
+    } catch {
+      // A composition without the Forge/worktree namespaces keeps the native surfaces.
+    }
+    try {
+      const workspaces = scope.get('workspaces') as
+        | { checkResources?: (...args: unknown[]) => unknown }
+        | undefined
+      if (
+        workspaces !== undefined &&
+        workspaces !== null &&
+        typeof workspaces.checkResources === 'function'
+      ) {
+        this.wrapWorkspaces(workspaces)
+      }
+    } catch {
+      // The workspace controller is optional in headless compositions.
+    }
+  }
+
+  private wrapSessionUiNamespace(namespace: unknown, kind: 'forge' | 'worktree'): void {
+    if (
+      typeof namespace !== 'object' ||
+      namespace === null ||
+      this.wrappedNamespaces.has(namespace)
+    ) {
+      return
+    }
+    this.wrappedNamespaces.add(namespace)
+    const record = namespace as Record<string, unknown>
+    for (const key of Object.keys(record)) {
+      const value = record[key]
+      if (typeof value !== 'function') continue
+      const original = (value as (...args: unknown[]) => unknown).bind(namespace)
+      const wrapped = (...args: unknown[]): unknown => {
+        const sessionId = typeof args[0] === 'string' ? args[0] : undefined
+        if (sessionId === undefined || !this.isRemoteSessionId(sessionId)) {
+          return original(...args)
+        }
+        if (key === 'follow') {
+          return this.remoteSessionUiFollow(kind, sessionId, args[1] as AbortSignal | undefined)
+        }
+        if (key === 'revisit' || key === 'refresh') {
+          void this.fetchRemoteSessionUi(sessionId, kind, true)
+          return Promise.resolve({ ok: true, value: null })
+        }
+        return Promise.resolve({
+          ok: false,
+          error: {
+            code: 'remote-session-action-unsupported',
+            message: `remote ${kind} action ${key} is not routed yet`,
+          },
+        })
+      }
+      try {
+        record[key] = wrapped
+        this.adapterUndo.push(() => {
+          if (record[key] === wrapped) record[key] = value
+        })
+      } catch {
+        // Frozen namespaces leave their native behavior untouched.
+      }
+    }
+  }
+
+  private async fetchRemoteSessionUi(
+    sessionId: string,
+    kind: 'forge' | 'worktree',
+    revisit = false,
+  ): Promise<SessionUiSnapshot> {
+    const target = this.resolveTarget(sessionId)
+    if (target === null) return { available: false, state: null }
+    return await fetchSessionUi(
+      target.nodeId,
+      target.sessionId,
+      kind,
+      {
+        ...(target.clusterId === undefined ? {} : { clusterId: target.clusterId }),
+        ...(target.profileId === undefined ? {} : { profileId: target.profileId }),
+        ...(target.instanceId === undefined ? {} : { instanceId: target.instanceId }),
+      },
+      revisit,
+    )
+  }
+
+  private remoteSessionUiFollow(
+    kind: 'forge' | 'worktree',
+    sessionId: string,
+    signal: AbortSignal | undefined,
+  ): {
+    [Symbol.asyncIterator](): AsyncIterator<unknown>
+    dispose(): void
+  } {
+    const controller = new AbortController()
+    const stop = (): void => {
+      controller.abort()
+    }
+    if (signal?.aborted === true) controller.abort()
+    else signal?.addEventListener('abort', stop, { once: true })
+    let last: string | undefined
+    const bridge = this
+    const iterable = (async function* (): AsyncGenerator<unknown> {
+      while (!controller.signal.aborted) {
+        try {
+          const snapshot = await bridge.fetchRemoteSessionUi(sessionId, kind)
+          if (snapshot.available && snapshot.state !== null && snapshot.state !== undefined) {
+            const key = JSON.stringify(snapshot.state)
+            if (key !== last) {
+              last = key
+              yield snapshot.state
+            }
+          }
+        } catch {
+          // The native panel stays mounted; a later poll retries the owning PC.
+        }
+        if (controller.signal.aborted) break
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            controller.signal.removeEventListener('abort', onAbort)
+            resolve()
+          }, 800)
+          const onAbort = (): void => {
+            clearTimeout(timer)
+            resolve()
+          }
+          controller.signal.addEventListener('abort', onAbort, { once: true })
+        })
+      }
+    })()
+    return {
+      [Symbol.asyncIterator]: () => iterable,
+      dispose: () => {
+        controller.abort()
+        signal?.removeEventListener('abort', stop)
+      },
+    }
+  }
+
+  private wrapWorkspaces(service: { checkResources?: (...args: unknown[]) => unknown }): void {
+    if (this.wrappedWorkspaces === service) return
+    const original = service.checkResources
+    if (typeof original !== 'function') return
+    const bound = original.bind(service)
+    const wrapped = (resources: unknown): unknown => {
+      if (!Array.isArray(resources)) return bound(resources)
+      const local: unknown[] = []
+      let remoteCount = 0
+      for (const resource of resources) {
+        const path =
+          typeof resource === 'object' &&
+          resource !== null &&
+          'path' in resource &&
+          typeof (resource as { path?: unknown }).path === 'string'
+            ? (resource as { path: string }).path
+            : undefined
+        if (path !== undefined && this.isRemotePath(path)) remoteCount += 1
+        else local.push(resource)
+      }
+      if (remoteCount === 0) return bound(resources)
+      if (local.length === 0) return Promise.resolve(true)
+      return bound(local)
+    }
+    try {
+      service.checkResources = wrapped
+      this.wrappedWorkspaces = service
+      this.adapterUndo.push(() => {
+        if (service.checkResources === wrapped) service.checkResources = original
+        if (this.wrappedWorkspaces === service) this.wrappedWorkspaces = undefined
+      })
+    } catch {
+      this.wrappedWorkspaces = service
+    }
+  }
+
+  private isRemotePath(path: string): boolean {
+    const normalized = normalizePath(path)
+    const snapshot = this.host.catalog.getSnapshot()
+    for (const peer of snapshot.peers) {
+      const catalog = peer.catalog
+      if (catalog === undefined) continue
+      const paths = [
+        ...catalog.workspaces.map((workspace) => workspace.path),
+        ...catalog.sessions.map((session) => session.cwd),
+        ...catalog.subagents.map((session) => session.cwd),
+      ]
+      for (const candidate of paths) {
+        if (candidate === undefined) continue
+        const root = normalizePath(candidate)
+        if (normalized === root || normalized.startsWith(`${root}/`)) return true
+      }
+    }
+    return false
+  }
+
   dispose(): void {
+    if (this.adapterTimer !== undefined) clearInterval(this.adapterTimer)
+    this.adapterTimer = undefined
+    for (const undo of this.adapterUndo.splice(0).reverse()) undo()
     this.offCatalog()
     for (const session of this.sessions.values()) session.dispose()
     this.sessions.clear()
@@ -1104,7 +1714,7 @@ export function installRemoteSessionBridge(
   try {
     const native = scope.get('sessions')
     if (native === undefined || native === null) return null
-    const bridge = new RemoteSessionBridge(native, host)
+    const bridge = new RemoteSessionBridge(native, host, scope)
     scope.effect(() => () => bridge.dispose(), 'remote agents native session bridge')
     return bridge
   } catch (error) {

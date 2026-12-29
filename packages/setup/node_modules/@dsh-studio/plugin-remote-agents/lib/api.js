@@ -18,6 +18,7 @@ export const ROUTES = {
     prompt: `${API_BASE}/prompt`,
     stop: `${API_BASE}/stop`,
     decision: `${API_BASE}/decision`,
+    sessionUi: `${API_BASE}/session-ui`,
     owner: `${API_BASE}/owner`,
     ownerBegin: `${API_BASE}/owner/begin`,
     ownerFail: `${API_BASE}/owner/fail`,
@@ -604,6 +605,39 @@ export function registerRemoteAgentsRoutes(ctx, runtime, owner) {
             }
         },
     };
+    const sessionUiRoute = {
+        path: ROUTES.sessionUi,
+        methods: ['GET'],
+        requestBody: 'buffered',
+        async fetch(request) {
+            const url = new URL(request.url);
+            try {
+                const nodeId = resolveNode(url.searchParams.get('node'));
+                const sessionId = url.searchParams.get('sessionId') ?? '';
+                const kind = url.searchParams.get('kind');
+                if (sessionId === '' || (kind !== 'forge' && kind !== 'worktree')) {
+                    throw Object.assign(new Error('sessionId and kind are required'), {
+                        code: 'invalid-request',
+                    });
+                }
+                const revisit = url.searchParams.get('revisit') === '1';
+                const self = localNodeId();
+                const expected = queryAddress(url, nodeId);
+                let snapshot;
+                if (nodeId === self) {
+                    assertHostAddress(runtime.readModel, expected);
+                    snapshot = await runtime.readSessionUi(kind, sessionId, revisit);
+                }
+                else {
+                    snapshot = await runtime.requestPeer(nodeId, REMOTE_AGENTS_RPC_METHODS.remoteSessionUi, { sessionId, kind, revisit, ...expected }, 8000);
+                }
+                return json(200, { ok: true, nodeId, snapshot });
+            }
+            catch (error) {
+                return errorResponse(error, url.searchParams.get('node') ?? undefined);
+            }
+        },
+    };
     const ownerRoute = {
         path: ROUTES.owner,
         methods: ['GET'],
@@ -1058,6 +1092,7 @@ export function registerRemoteAgentsRoutes(ctx, runtime, owner) {
         promptRoute,
         stopRoute,
         decisionRoute,
+        sessionUiRoute,
         ownerRoute,
         ownerBeginRoute,
         ownerFailRoute,

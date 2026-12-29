@@ -7,6 +7,7 @@ import {
   type PeerState,
   type RemoteCatalog,
   type SessionOpenResult,
+  type SessionUiSnapshot,
 } from './types.js'
 
 export class ApiError extends Error {
@@ -165,6 +166,26 @@ export async function stopSession(
     ...(address?.instanceId === undefined ? {} : { instanceId: address.instanceId }),
   })
   return data.outcome
+}
+
+export async function fetchSessionUi(
+  nodeId: string,
+  sessionId: string,
+  kind: 'forge' | 'worktree',
+  address?: {
+    readonly clusterId?: string
+    readonly profileId?: string
+    readonly instanceId?: string
+  },
+  revisit = false,
+): Promise<SessionUiSnapshot> {
+  const query = new URLSearchParams({ node: nodeId, sessionId, kind })
+  if (revisit) query.set('revisit', '1')
+  if (address?.clusterId !== undefined) query.set('clusterId', address.clusterId)
+  if (address?.profileId !== undefined) query.set('profileId', address.profileId)
+  if (address?.instanceId !== undefined) query.set('instanceId', address.instanceId)
+  const data = await get<{ snapshot?: SessionUiSnapshot }>(`/session-ui?${query.toString()}`)
+  return data.snapshot ?? { available: false, state: null }
 }
 
 export async function decideInteraction(

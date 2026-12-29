@@ -63,6 +63,22 @@ export interface CatalogSession {
   readonly taskId?: string
   readonly attention: boolean
   readonly attentionCount: number
+  readonly projections?: {
+    readonly kind: 'cached' | 'sequenced'
+    readonly asOfSeq: number
+    readonly values: Readonly<Record<string, unknown>>
+  }
+}
+
+export interface ProjectionBaseline {
+  readonly asOfSeq: number
+  readonly values: Readonly<Record<string, unknown>>
+}
+
+export interface SessionUiSnapshot {
+  readonly available: boolean
+  readonly state: unknown | null
+  readonly error?: { readonly code: string; readonly message: string }
 }
 
 export interface RemoteCatalog {
@@ -230,6 +246,7 @@ export interface SessionOpenResult {
   readonly session: CatalogSession | null
   readonly history: readonly HistoryEvent[]
   readonly cursor: number
+  readonly projections?: ProjectionBaseline
   readonly truncated: boolean
   readonly reset: boolean
   readonly capabilities: {
@@ -250,6 +267,9 @@ export interface HistoryEvent {
   readonly type: string
   readonly time?: number
   readonly data?: unknown
+  readonly ignorable?: true
+  readonly surfaceOp?: unknown
+  readonly sourceEventSeqs?: unknown
 }
 
 export interface OwnerVerificationHandle {

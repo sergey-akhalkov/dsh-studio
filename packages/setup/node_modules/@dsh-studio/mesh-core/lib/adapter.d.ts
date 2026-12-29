@@ -39,6 +39,9 @@ export interface AdapterSessionEvent {
     readonly seq: number;
     readonly time: number;
     readonly data: unknown;
+    readonly ignorable?: true;
+    readonly surfaceOp?: unknown;
+    readonly sourceEventSeqs?: unknown;
 }
 /** One live session as the adapter reads it. */
 export interface AdapterSession {
@@ -70,6 +73,15 @@ export interface AdapterSessionSummary {
     readonly running?: boolean;
     readonly updatedAt?: number;
     readonly projections?: unknown;
+}
+/** Exact Host projection snapshot observed without activating a cold session. */
+export interface AdapterSessionProjectionObservation {
+    readonly projections?: {
+        readonly asOfSeq: number;
+        readonly values: Readonly<Record<string, unknown>>;
+    };
+    dispose?(): void;
+    [Symbol.dispose]?(): void;
 }
 /** Creation request accepted by the Host session controller. */
 export interface AdapterSessionCreateRequest {
@@ -118,6 +130,9 @@ export interface AdapterSessionQuery {
     readTitle?(sessionId: string): Promise<{
         readonly title: string;
     } | undefined>;
+    observeSession?(sessionId: string, options?: {
+        readonly projectionMode?: 'all' | 'none';
+    }): Promise<AdapterSessionProjectionObservation>;
 }
 /** Workspace/archive surface used by the adapter. */
 export interface AdapterWorkspaceRegistry {
