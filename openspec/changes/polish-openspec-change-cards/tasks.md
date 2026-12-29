@@ -32,13 +32,13 @@ tests; generated output and the final gate follow.
 - [x] 2.1 Regenerate compiled and setup-vendored outputs with `pnpm build` and `pnpm gen`; verify
   `pnpm gen:check`, `pnpm validate:repo`, and Biome on touched files pass with no unrelated generated
   drift.
-- [ ] 2.2 Seam simplification pass — run the bounded behavior-preserving seam pass over the change
+- [x] 2.2 Seam simplification pass — run the bounded behavior-preserving seam pass over the change
   diff and remove duplicate mechanisms/state or unnecessary adapters; record the result in
   `reviews/conformance.md`; refresh lane review and checks if code changes.
-- [ ] 2.3 Conformance — map every delta requirement and scenario, proposal goal and design decision
+- [x] 2.3 Conformance — map every delta requirement and scenario, proposal goal and design decision
   to code, test and rendered evidence; record the matrix in `reviews/conformance.md`, including
   viewport/theme rendered evidence under `reviews/ui/`, and fix gaps before the gate.
-- [ ] 2.4 Full gate — run `pnpm check`, `pnpm gen:check`, `git diff --exit-code` after `pnpm build`,
+- [x] 2.4 Full gate — run `pnpm check`, `pnpm gen:check`, `git diff --exit-code` after `pnpm build`,
   `pnpm validate:repo`, and `openspec validate polish-openspec-change-cards --strict` on the
   integrated tree; record exact results.
 - [ ] 2.5 Integration review — a fresh independent read-only reviewer checks the combined tree, the
