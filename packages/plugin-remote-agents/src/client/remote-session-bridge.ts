@@ -954,7 +954,7 @@ class RemoteSession {
         typeof part === 'object' && part !== null && (part as { type?: unknown }).type === 'text',
     )
     if (content.length > 0 && plainTextOnly && text.trim() === '') {
-      return failure('empty-prompt', 'Prompt text is required')
+      return failure('empty-prompt', this.bridge.translate('Prompt text is required'))
     }
     const unavailable = this.bridge.capabilityRefusal(this.target.nodeId, {
       action: 'prompt',
@@ -1411,8 +1411,15 @@ export class RemoteSessionBridge {
     private readonly scope?: {
       get(name: string): unknown
     },
-    private readonly translate: (key: string, params?: Record<string, unknown>) => string = (key) =>
+    readonly translate: (key: string, params?: Record<string, unknown>) => string = (
       key,
+      params,
+    ) =>
+      params === undefined
+        ? key
+        : key.replace(/\{(\w+)\}/g, (match, name: string) =>
+            name in params ? String(params[name]) : match,
+          ),
   ) {
     const sessions = nativeSessions as NativeSessions
     if (
@@ -2664,7 +2671,9 @@ export class RemoteSessionBridge {
     if (catalog?.capabilities?.[capability] !== false) return undefined
     return {
       code: 'capability-unavailable',
-      message: `The owning PC does not advertise ${capability} for this session.`,
+      message: this.translate('The owning PC does not advertise {capability} for this session.', {
+        capability,
+      }),
     }
   }
 
@@ -2967,7 +2976,9 @@ export class RemoteSessionBridge {
       if (owner === undefined) {
         return this.errorResult(
           'owner-proof-required',
-          'No enrolled owner device on this PC; enroll one in Remote agents settings.',
+          this.translate(
+            'No enrolled owner device on this PC; enroll one in Remote agents settings.',
+          ),
         )
       }
       const handle = await beginOwnerAssertion({
@@ -2978,7 +2989,7 @@ export class RemoteSessionBridge {
         value,
       })
       try {
-        openOwnerPage(handle.url, ((key: string): string => key) as never)
+        openOwnerPage(handle.url, this.translate as never)
       } catch (browserError) {
         await failOwnerRequest(
           handle.requestId,
@@ -2987,12 +2998,15 @@ export class RemoteSessionBridge {
         ).catch(() => undefined)
         return this.errorResult(
           'missing-browser',
-          'the system browser could not open the owner verification page',
+          this.translate('the system browser could not open the owner verification page'),
         )
       }
       const view = await waitForOwnerRequest(handle.requestId)
       if (view.proof === undefined) {
-        return this.errorResult('owner-proof-required', 'owner verification returned no proof')
+        return this.errorResult(
+          'owner-proof-required',
+          this.translate('owner verification returned no proof'),
+        )
       }
       await decideInteraction(nodeId, interaction.id, value, view.proof, requestId)
       return { ok: true, value: true }

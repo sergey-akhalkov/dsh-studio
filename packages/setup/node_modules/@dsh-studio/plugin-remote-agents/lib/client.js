@@ -308,7 +308,9 @@ window.__ModuleLoader__.load({
       "This PC was revoked from the cluster.": "\u042D\u0442\u043E\u0442 \u041F\u041A \u0431\u044B\u043B \u043E\u0442\u043E\u0437\u0432\u0430\u043D \u0438\u0437 \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0430.",
       "Retry join": "\u041F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u044C \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u0435",
       "Retrying join provisioning\u2026": "\u041F\u043E\u0432\u0442\u043E\u0440\u043D\u043E\u0435 \u043F\u043E\u043B\u0443\u0447\u0435\u043D\u0438\u0435 \u043F\u0430\u0440\u0430\u043C\u0435\u0442\u0440\u043E\u0432 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u044F\u2026",
-      "Remote PC is offline; history is read-only. Reconnect to continue.": "\u0423\u0434\u0430\u043B\u0451\u043D\u043D\u044B\u0439 \u041F\u041A \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D; \u0438\u0441\u0442\u043E\u0440\u0438\u044F \u0442\u043E\u043B\u044C\u043A\u043E \u0434\u043B\u044F \u0447\u0442\u0435\u043D\u0438\u044F. \u041F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u0442\u0435\u0441\u044C, \u0447\u0442\u043E\u0431\u044B \u043F\u0440\u043E\u0434\u043E\u043B\u0436\u0438\u0442\u044C."
+      "Remote PC is offline; history is read-only. Reconnect to continue.": "\u0423\u0434\u0430\u043B\u0451\u043D\u043D\u044B\u0439 \u041F\u041A \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D; \u0438\u0441\u0442\u043E\u0440\u0438\u044F \u0442\u043E\u043B\u044C\u043A\u043E \u0434\u043B\u044F \u0447\u0442\u0435\u043D\u0438\u044F. \u041F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u0442\u0435\u0441\u044C, \u0447\u0442\u043E\u0431\u044B \u043F\u0440\u043E\u0434\u043E\u043B\u0436\u0438\u0442\u044C.",
+      "Prompt text is required": "\u0412\u0432\u0435\u0434\u0438\u0442\u0435 \u0442\u0435\u043A\u0441\u0442 \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u044F",
+      "The owning PC does not advertise {capability} for this session.": "\u0423\u0434\u0430\u043B\u0451\u043D\u043D\u044B\u0439 \u041F\u041A \u043D\u0435 \u043F\u043E\u0434\u0434\u0435\u0440\u0436\u0438\u0432\u0430\u0435\u0442 {capability} \u0434\u043B\u044F \u044D\u0442\u043E\u0439 \u0441\u0435\u0441\u0441\u0438\u0438."
     };
     var EN = Object.fromEntries(
       Object.keys(RU).map((key) => [key, key])
@@ -3496,7 +3498,7 @@ window.__ModuleLoader__.load({
           (part) => typeof part === "object" && part !== null && part.type === "text"
         );
         if (content.length > 0 && plainTextOnly && text.trim() === "") {
-          return failure("empty-prompt", "Prompt text is required");
+          return failure("empty-prompt", this.bridge.translate("Prompt text is required"));
         }
         const unavailable = this.bridge.capabilityRefusal(this.target.nodeId, {
           action: "prompt",
@@ -3763,7 +3765,10 @@ window.__ModuleLoader__.load({
       return decoded === null ? null : { nodeId: decoded.nodeId, environmentId: decoded.value };
     }
     var RemoteSessionBridge = class {
-      constructor(nativeSessions, host, scope, translate = (key) => key) {
+      constructor(nativeSessions, host, scope, translate = (key, params) => params === void 0 ? key : key.replace(
+        /\{(\w+)\}/g,
+        (match, name2) => name2 in params ? String(params[name2]) : match
+      )) {
         this.host = host;
         this.scope = scope;
         this.translate = translate;
@@ -4750,7 +4755,9 @@ window.__ModuleLoader__.load({
         if (catalog?.capabilities?.[capability] !== false) return void 0;
         return {
           code: "capability-unavailable",
-          message: `The owning PC does not advertise ${capability} for this session.`
+          message: this.translate("The owning PC does not advertise {capability} for this session.", {
+            capability
+          })
         };
       }
       requestIdFor(nodeId, body) {
@@ -4977,7 +4984,9 @@ window.__ModuleLoader__.load({
           if (owner === void 0) {
             return this.errorResult(
               "owner-proof-required",
-              "No enrolled owner device on this PC; enroll one in Remote agents settings."
+              this.translate(
+                "No enrolled owner device on this PC; enroll one in Remote agents settings."
+              )
             );
           }
           const handle = await beginOwnerAssertion({
@@ -4988,7 +4997,7 @@ window.__ModuleLoader__.load({
             value
           });
           try {
-            openOwnerPage(handle.url, ((key) => key));
+            openOwnerPage(handle.url, this.translate);
           } catch (browserError) {
             await failOwnerRequest(
               handle.requestId,
@@ -4997,12 +5006,15 @@ window.__ModuleLoader__.load({
             ).catch(() => void 0);
             return this.errorResult(
               "missing-browser",
-              "the system browser could not open the owner verification page"
+              this.translate("the system browser could not open the owner verification page")
             );
           }
           const view = await waitForOwnerRequest(handle.requestId);
           if (view.proof === void 0) {
-            return this.errorResult("owner-proof-required", "owner verification returned no proof");
+            return this.errorResult(
+              "owner-proof-required",
+              this.translate("owner verification returned no proof")
+            );
           }
           await decideInteraction(nodeId, interaction.id, value, view.proof, requestId);
           return { ok: true, value: true };

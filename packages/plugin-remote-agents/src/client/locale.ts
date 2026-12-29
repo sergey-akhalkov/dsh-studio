@@ -336,6 +336,9 @@ export const RU: Readonly<Record<string, string>> = {
   'Retrying join provisioning…': 'Повторное получение параметров подключения…',
   'Remote PC is offline; history is read-only. Reconnect to continue.':
     'Удалённый ПК недоступен; история только для чтения. Подключитесь, чтобы продолжить.',
+  'Prompt text is required': 'Введите текст сообщения',
+  'The owning PC does not advertise {capability} for this session.':
+    'Удалённый ПК не поддерживает {capability} для этой сессии.',
 }
 
 export const EN: Readonly<Record<string, string>> = Object.fromEntries(
