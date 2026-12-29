@@ -4,7 +4,7 @@
  * the right-sidebar tab makes. No React here; the tab body lives in index.tsx.
  */
 
-import type { RelativeTimeUnit, TagTone } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { RelativeTimeUnit } from '@deepseek-ai/dsh-client-ui-primitives'
 import * as primitives from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ReviewerSettingsView } from '../host/reviewers.ts'
 
@@ -652,20 +652,14 @@ export function isComplete(change: {
   return change.phase === 'complete'
 }
 
-/** The semantic tag tone for one phase; the same status always gets the same tone. */
-export function phaseTone(phase: Phase): TagTone {
-  if (phase === 'planning') return 'warning'
-  if (phase === 'complete') return 'success'
-  if (phase === 'archived') return 'quiet'
-  return 'info'
-}
-
-/** The state dot paired with a phase tag. */
-export function phaseDot(phase: Phase): 'done' | 'warning' | 'ongoing' | 'idle' {
-  if (phase === 'planning') return 'warning'
-  if (phase === 'complete') return 'done'
-  if (phase === 'archived') return 'idle'
-  return 'ongoing'
+/** Floored task completion percentage, or null when no tasks are written. */
+export function taskPercent(row: {
+  readonly completedTasks: number
+  readonly totalTasks: number
+}): number | null {
+  if (row.totalTasks <= 0) return null
+  const done = Math.min(Math.max(row.completedTasks, 0), row.totalTasks)
+  return Math.floor((done * 100) / row.totalTasks)
 }
 
 /** Relative-time wording of a last-modified fact, e.g. `2h ago`. */

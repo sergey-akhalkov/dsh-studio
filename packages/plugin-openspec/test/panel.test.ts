@@ -161,9 +161,7 @@ import {
   openSpecTitle,
   parseTaskGroups,
   parseTaskLines,
-  phaseDot,
   phaseOf,
-  phaseTone,
   type Requirement,
   ROOT_ADDRESS,
   readSegment,
@@ -184,6 +182,7 @@ import {
   sortChanges,
   sortHistory,
   summaryText,
+  taskPercent,
   type WorkspaceCounts,
   workspaceOf,
   writeSegment,
@@ -312,12 +311,7 @@ const COPY: Record<string, string> = {
   'presence.spec': 'spec',
   'presence.specs': 'specs',
   'presence.tasks': 'tasks',
-  'phase.planning': 'planning',
-  'phase.ready-to-apply': 'ready to apply',
-  'phase.applying': 'applying',
-  'phase.complete': 'complete',
   'phase.archived': 'archived',
-  'phase.planningHint': 'Click to ask the agent to finish the plan',
   'change.apply': 'Apply change',
   'change.applyShort': 'Apply',
   'change.archive': 'Archive',
@@ -326,6 +320,8 @@ const COPY: Record<string, string> = {
   'change.applyComplete': 'the change is complete',
   'change.archiveIncomplete': 'every task must be complete before archiving',
   'change.tasks': 'tasks',
+  'change.finishPlan': 'Finish plan',
+  'change.finishPlanHint': 'Click to ask the agent to finish the plan',
   'change.artifactLabel': 'Change artifacts',
   'change.deltas': 'delta specs',
   'change.updated': 'updated',
@@ -905,9 +901,16 @@ function cardButtons(tree: unknown): Found[] {
   )
 }
 
-/** One native control inside a change row, by its visible label. */
+function isButtonNode(node: Found): boolean {
+  return (
+    node.type === 'button' ||
+    (typeof node.type === 'function' && (node.type as { readonly name?: string }).name === 'Button')
+  )
+}
+
+/** One control inside a change row, by its visible label. */
 function rowButton(row: Found, label: string): Found {
-  const found = nodes(row).find((node) => node.type === 'button' && textOf(node) === label)
+  const found = nodes(row).find((node) => isButtonNode(node) && textOf(node) === label)
   if (found === undefined) throw new Error(`row button ${label} missing`)
   return found
 }
@@ -1949,10 +1952,14 @@ describe('OpenSpec panel registration', () => {
     expect(fake.locales[0]?.locale).toBe('en')
     expect(fake.locales[0]?.dictionary['guide.title']).toBe('OpenSpec')
     expect(fake.locales[0]?.dictionary['segment.archive']).toBe('Archive')
-    expect(fake.locales[0]?.dictionary['phase.ready-to-apply']).toBe('ready to apply')
-    // The plain task label and the planning hint ship in this dictionary, with no review copy.
+    // The archived detail tag stays; the old derived status labels are gone.
+    expect(fake.locales[0]?.dictionary['phase.archived']).toBe('archived')
+    expect(fake.locales[0]?.dictionary).not.toHaveProperty('phase.applying')
+    expect(fake.locales[0]?.dictionary).not.toHaveProperty('phase.complete')
+    // The plain task label and the planning action ship in this dictionary, with no review copy.
     expect(fake.locales[0]?.dictionary['change.tasks']).toBe('tasks')
-    expect(fake.locales[0]?.dictionary['phase.planningHint']).toBe(
+    expect(fake.locales[0]?.dictionary['change.finishPlan']).toBe('Finish plan')
+    expect(fake.locales[0]?.dictionary['change.finishPlanHint']).toBe(
       'Click to ask the agent to finish the plan',
     )
     expect(fake.locales[0]?.dictionary).not.toHaveProperty('review.specPass')
@@ -2820,9 +2827,10 @@ describe('OpenSpec root view', () => {
     const card = cardButtons(tree)[0]
     if (card === undefined) throw new Error('card missing')
     const text = textOf(card)
-    expect(text).toContain('applying')
+    expect(text).not.toContain('applying')
+    expect(text).not.toContain('complete')
     expect(text).toContain('add-auth')
-    expect(text).toContain('4/12')
+    expect(text).toContain('33%')
     expect(text).toContain('specs 10')
     expect(text).toContain('Add authentication to the product.')
     expect(text).toContain('proposal')
@@ -2838,26 +2846,34 @@ describe('OpenSpec root view', () => {
     expect(text).not.toContain('7e87448')
     expect(text).not.toContain('2026-10-27')
     const gutter = nodes(card).find((node) => node.props.className === 'dsh-openspec-change-gutter')
-    expect(textOf(gutter)).toContain('4/12')
+    expect(textOf(gutter)).toContain('33%')
     expect(textOf(gutter)).toContain('tasks')
+    const percent = nodes(gutter).find(
+      (node) => node.props.className === 'dsh-openspec-change-percent',
+    )
+    expect(textOf(percent)).toBe('33%')
+    expect(percent?.props.title).toBe('4/12 tasks')
+    expect(percent?.props['aria-hidden']).toBe('true')
+    const srCount = nodes(gutter).find(
+      (node) => node.props.className === 'dsh-openspec-visually-hidden',
+    )
+    expect(textOf(srCount)).toBe('4/12 tasks')
     const head = nodes(card).find((node) => node.props.className === 'dsh-openspec-card-head')
     expect(textOf(head)).toContain('2h ago')
     expect(textOf(head)).not.toContain('updated')
-    expect(textOf(head)).not.toContain('4/12')
+    expect(textOf(head)).not.toContain('33%')
     const purpose = nodes(card).find((node) =>
       String(node.props.className ?? '').includes('dsh-openspec-purpose-clamp'),
     )
     expect(String(purpose?.props.className)).toContain('dsh-openspec-purpose-two')
     expect(purpose?.props.title).toBe('Add authentication to the product.')
-    const facts = nodes(card).find((node) => node.props.className === 'dsh-openspec-change-facts')
-    expect(textOf(facts)).toContain('applying')
-    const phaseDot = nodes(facts).find((node) => node.props.className === 'dsh-openspec-change-dot')
-    expect(phaseDot?.props['data-phase']).toBe('applying')
-    expect(phaseDot?.props['aria-hidden']).toBe('true')
-    // The phase is a state, not an activity: the row must not reuse the shell's ongoing
-    // spinner glyph for it.
-    expect(typed(facts, 'StateDot')).toHaveLength(0)
-    // The count in the gutter is the progress fact; the row draws no tracking bar.
+    expect(nodes(card).some((node) => node.props.className === 'dsh-openspec-change-facts')).toBe(
+      false,
+    )
+    expect(nodes(card).some((node) => node.props.className === 'dsh-openspec-change-dot')).toBe(
+      false,
+    )
+    // The percentage in the gutter is the progress fact; the row draws no tracking bar.
     expect(nodes(card).filter((node) => node.props.role === 'progressbar')).toHaveLength(0)
   })
 
@@ -2956,7 +2972,7 @@ describe('OpenSpec root view', () => {
       ['proposal', 'proposal'],
       ['design', 'design'],
       ['specs', 'specs'],
-      ['tasks 12', 'tasks'],
+      ['tasks', 'tasks'],
     ] as const) {
       const link = rowButton(card, label)
       const stop = vi.fn()
@@ -2970,7 +2986,7 @@ describe('OpenSpec root view', () => {
     expect(onOpenChange).not.toHaveBeenCalled()
   })
 
-  it('maps planning, complete, and archived cards to their semantic tones', () => {
+  it('renders planning repair and complete or archived cards without status labels', () => {
     const planning = row(
       'new-idea',
       'no-tasks',
@@ -2989,19 +3005,21 @@ describe('OpenSpec root view', () => {
     const planningCard = cards.find((card) => textOf(card).includes('new-idea'))
     const completeCard = cards.find((card) => textOf(card).includes('done-change'))
     if (planningCard === undefined || completeCard === undefined) throw new Error('card missing')
-    expect(textOf(planningCard)).toContain('planning')
+    expect(textOf(planningCard)).not.toContain('planning')
     expect(textOf(planningCard)).toContain('tasks not written yet')
+    expect(textOf(planningCard)).toContain('Finish plan')
     expect(textOf(planningCard)).toContain('—')
-    const dotOf = (card: Found): unknown =>
-      nodes(card).find((node) => node.props.className === 'dsh-openspec-change-dot')?.props[
-        'data-phase'
-      ]
-    expect(dotOf(planningCard)).toBe('planning')
-    expect(dotOf(completeCard)).toBe('complete')
+    expect(
+      nodes(planningCard).some((node) => node.props.className === 'dsh-openspec-change-dot'),
+    ).toBe(false)
+    expect(textOf(completeCard)).toContain('100%')
+    expect(textOf(completeCard)).not.toContain('complete')
+    expect(
+      nodes(completeCard).some((node) => node.props.className === 'dsh-openspec-change-dot'),
+    ).toBe(false)
     // A static dot, never the shell's spinner: no state-dot glyph inside the card.
     expect(typed(planningCard, 'StateDot')).toHaveLength(0)
     expect(typed(completeCard, 'StateDot')).toHaveLength(0)
-    expect(typed(tree, 'Tag').find((tag) => tag.props.children === 'planning')).toBeUndefined()
     const archivedTree = RootView(
       rootProps({
         segment: 'archive',
@@ -3013,13 +3031,11 @@ describe('OpenSpec root view', () => {
     )
     const archivedCard = cardButtons(archivedTree)[0]
     if (archivedCard === undefined) throw new Error('archived card missing')
-    // The archived row wears the same dot grammar as every other row.
-    const archivedDot = nodes(archivedCard).find(
-      (node) => node.props.className === 'dsh-openspec-change-dot',
-    )
-    expect(archivedDot?.props['data-phase']).toBe('archived')
-    expect(textOf(archivedCard)).toContain('archived')
-    expect(typed(archivedCard, 'Tag')).toHaveLength(0)
+    expect(textOf(archivedCard)).toContain('100%')
+    expect(textOf(archivedCard)).not.toContain('archived')
+    expect(
+      nodes(archivedCard).some((node) => node.props.className === 'dsh-openspec-change-dot'),
+    ).toBe(false)
     expect(archivedCard.props.className).toContain('dsh-openspec-card-archived')
   })
 
@@ -3036,13 +3052,14 @@ describe('OpenSpec root view', () => {
     expect(String(card.props.className)).toContain('dsh-openspec-card-archived')
     const text = textOf(card)
     expect(text).toContain('updated 9d ago')
-    expect(text).toContain('5/5')
+    expect(text).toContain('100%')
     expect(text).toContain('tasks')
     expect(text).toContain('Add the admin indicator to the app.')
     expect(text).toContain('7e87448')
-    // One skeleton with the active row: a gutter and a facts row, but no action at all.
+    // One skeleton with the active row: a gutter and navigation, but no status row or action.
     expect(text).not.toContain('Apply')
     expect(text).not.toContain('Archive')
+    expect(text).not.toContain('archived')
     expect(nodes(card).some((node) => node.props.className === 'dsh-openspec-change-gutter')).toBe(
       true,
     )
@@ -3076,10 +3093,9 @@ describe('OpenSpec root view', () => {
     const text = textOf(card)
     expect(String(card.props.className)).toContain('dsh-openspec-card-archived')
     expect(String(card.props.className)).not.toContain('dsh-openspec-change-row-review')
-    expect(text).toContain('5/5')
+    expect(text).toContain('100%')
     expect(text).toContain('tasks')
-    expect(text).toContain('archived')
-    expect(text).not.toContain('%')
+    expect(text).not.toContain('archived')
     expect(text).not.toContain('reviewed by AI')
     expect(text).not.toContain('AI spec review')
     expect(text).not.toContain('AI integration review')
@@ -3115,10 +3131,10 @@ describe('OpenSpec root view', () => {
     if (card === undefined) throw new Error('card missing')
     const gutter = nodes(card).find((node) => node.props.className === 'dsh-openspec-change-gutter')
     if (gutter === undefined) throw new Error('gutter missing')
-    expect(textOf(gutter)).toContain('6/9')
+    expect(textOf(gutter)).toContain('66%')
     expect(textOf(gutter)).toContain('tasks')
-    expect(textOf(card)).toContain('applying')
-    expect(textOf(card)).not.toContain('%')
+    expect(textOf(gutter)).toContain('6/9 tasks')
+    expect(textOf(card)).not.toContain('applying')
     expect(textOf(card)).not.toContain('reviewed by AI')
     expect(textOf(card)).not.toContain('AI spec review')
     expect(textOf(card)).not.toContain('Click to ask')
@@ -3153,7 +3169,7 @@ describe('OpenSpec root view', () => {
     const card = cardButtons(tree)[0]
     if (card === undefined) throw new Error('card missing')
     const buttons = nodes(card).filter((node) => node.type === 'button')
-    expect(buttons.map((node) => textOf(node))).toEqual(['proposal', 'design', 'specs', 'tasks 5'])
+    expect(buttons.map((node) => textOf(node))).toEqual(['proposal', 'design', 'specs', 'tasks'])
     const stop = vi.fn()
     const first = buttons[0]
     if (first === undefined) throw new Error('artifact button missing')
@@ -7166,6 +7182,16 @@ describe('OpenSpec change view', () => {
     ).toBe(false)
   })
 
+  it('omits derived status tags from an active detail header and keeps the archived tag', () => {
+    const active = ChangeView(changeViewProps())
+    const activeTags = typed(active, 'Tag').map((tag) => tag.props.children)
+    expect(activeTags).not.toContain('applying')
+    expect(activeTags).not.toContain('complete')
+    expect(activeTags).not.toContain('planning')
+    const archived = ChangeView(changeViewProps({ change: ARCHIVED, artifact: 'specs' }))
+    expect(typed(archived, 'Tag').map((tag) => tag.props.children)).toContain('archived')
+  })
+
   it('shows the relative last-updated fact and hides it when the route has none', () => {
     expect(textOf(ChangeView(changeViewProps()))).toContain('updated 2h ago')
     expect(
@@ -10112,7 +10138,7 @@ describe('OpenSpec panel capability body', () => {
 })
 
 describe('OpenSpec panel visual contract', () => {
-  it('renders a plain task-count gutter separated from the body by a hairline', () => {
+  it('renders a completion-percentage gutter separated from the body by a hairline', () => {
     const tree = RootView(
       rootProps({
         changes: {
@@ -10136,65 +10162,83 @@ describe('OpenSpec panel visual contract', () => {
     const order = nodes(card)
     const gutter = order.find((node) => node.props.className === 'dsh-openspec-change-gutter')
     const body = order.find((node) => node.props.className === 'dsh-openspec-change-body')
-    const facts = order.find((node) => node.props.className === 'dsh-openspec-change-facts')
     const nav = order.find((node) => node.props.className === 'dsh-openspec-change-nav')
-    if (gutter === undefined || body === undefined || facts === undefined || nav === undefined) {
+    if (gutter === undefined || body === undefined || nav === undefined) {
       throw new Error('card layout missing')
     }
-    expect(textOf(gutter)).toContain('6/9')
+    expect(textOf(gutter)).toContain('66%')
     expect(textOf(gutter)).toContain('tasks')
+    expect(textOf(gutter)).toContain('6/9 tasks')
     expect(textOf(card)).toContain('add-auth')
-    expect(textOf(facts)).toContain('applying')
-    expect(textOf(card)).not.toContain('%')
+    expect(textOf(card)).not.toContain('applying')
+    expect(textOf(card)).not.toContain('complete')
     expect(textOf(card)).not.toContain('reviewed by AI')
-    // The gutter count is a fact, not a tracking bar.
+    // The gutter percentage is a fact, not a tracking bar.
     expect(nodes(card).filter((node) => node.props.role === 'progressbar')).toHaveLength(0)
     // One navigation row carries the artifact entries beside both actions.
     expect(
       nodes(nav)
-        .filter((node) => node.type === 'button')
+        .filter(isButtonNode)
         .map((node) => textOf(node)),
-    ).toEqual(['proposal', 'design', 'specs 2', 'tasks 9', 'Apply', 'Archive'])
+    ).toEqual(['proposal', 'design', 'specs 2', 'tasks', 'Apply', 'Archive'])
     expect(rowButton(card, 'Archive').props.title).toBe(
       'every task must be complete before archiving',
     )
     // The fixed-width gutter is separated from the body by a hairline; no review layout remains.
     const rowCss = /\.dsh-openspec-change-row \{([^}]*)\}/.exec(PANEL_CSS)?.[1] ?? ''
-    expect(rowCss).toContain('grid-template-columns: 84px minmax(0, 1fr)')
+    expect(rowCss).toContain('grid-template-columns: 72px minmax(0, 1fr)')
     const bodyCss = /\.dsh-openspec-change-body \{([^}]*)\}/.exec(PANEL_CSS)?.[1] ?? ''
     expect(bodyCss).toContain('border-left: 1px solid var(--dsw-alias-border-l1)')
     expect(PANEL_CSS).not.toContain('.dsh-openspec-change-row-review')
     expect(PANEL_CSS).not.toContain('.dsh-openspec-change-row-progress')
-    expect(PANEL_CSS).not.toContain('.dsh-openspec-change-percent')
+    const percentCss = /\.dsh-openspec-change-percent \{([^}]*)\}/.exec(PANEL_CSS)?.[1] ?? ''
+    expect(percentCss).toContain('font: var(--dsw-font-m-18)')
+    const gutterCss = /\.dsh-openspec-change-gutter \{([^}]*)\}/.exec(PANEL_CSS)?.[1] ?? ''
+    expect(gutterCss).toContain('align-items: center')
+    expect(PANEL_CSS).toContain('.dsh-openspec-visually-hidden')
+    expect(PANEL_CSS).not.toContain('.dsh-openspec-change-dot')
+    expect(PANEL_CSS).not.toContain('.dsh-openspec-change-phase')
     expect(PANEL_CSS).not.toContain('.dsh-openspec-change-verdict')
     // One gap for every fact: a fixed phase column would widen the gap after a short label.
     const factsCss = /\.dsh-openspec-change-facts \{([^}]*)\}/.exec(PANEL_CSS)?.[1] ?? ''
     expect(factsCss).toContain('gap: 2px 12px')
-    const phaseCss = /\.dsh-openspec-change-phase \{([^}]*)\}/.exec(PANEL_CSS)?.[1] ?? ''
-    expect(phaseCss).not.toContain('min-width')
   })
 
-  it('shows plain completed and total counts for every task state', () => {
-    const cases: ReadonlyArray<{ row: ChangeRow; text: string; completeDot: boolean }> = [
+  it('shows floored completion percentages for every task state', () => {
+    const cases: ReadonlyArray<{
+      row: ChangeRow
+      text: string
+      counts?: string
+      state?: string
+    }> = [
       {
         row: row('no-tasks', 'no-tasks', 0, 0, EMPTY_PRESENCE, { phase: 'planning' }),
         text: '—',
-        completeDot: false,
+        state: 'empty',
       },
       {
         row: row('ready', 'in-progress', 0, 12, EMPTY_PRESENCE, { phase: 'ready-to-apply' }),
-        text: '0/12',
-        completeDot: false,
+        text: '0%',
+        counts: '0/12 tasks',
+        state: 'progress',
+      },
+      {
+        row: row('partial', 'in-progress', 199, 200, EMPTY_PRESENCE, { phase: 'applying' }),
+        text: '99%',
+        counts: '199/200 tasks',
+        state: 'progress',
       },
       {
         row: row('done', 'complete', 9, 9, EMPTY_PRESENCE, { phase: 'complete' }),
-        text: '9/9',
-        completeDot: true,
+        text: '100%',
+        counts: '9/9 tasks',
+        state: 'complete',
       },
       {
         row: row('hundred', 'complete', 100, 100, EMPTY_PRESENCE, { phase: 'complete' }),
-        text: '100/100',
-        completeDot: true,
+        text: '100%',
+        counts: '100/100 tasks',
+        state: 'complete',
       },
     ]
     for (const entry of cases) {
@@ -10212,18 +10256,26 @@ describe('OpenSpec panel visual contract', () => {
       if (gutter === undefined) throw new Error('gutter missing')
       expect(textOf(gutter)).toContain(entry.text)
       expect(textOf(gutter)).toContain('tasks')
-      expect(
-        nodes(gutter)
-          .filter((node) => node.props.className === 'dsh-openspec-change-dot')
-          .map((node) => node.props['data-phase']),
-      ).toEqual(entry.completeDot ? ['complete'] : [])
-      expect(textOf(card)).not.toContain('%')
+      const percent = nodes(gutter).find(
+        (node) => node.props.className === 'dsh-openspec-change-percent',
+      )
+      expect(percent?.props['data-state']).toBe(entry.state)
+      expect(percent?.props.title).toBe(entry.counts)
+      const srCount = nodes(gutter).find(
+        (node) => node.props.className === 'dsh-openspec-visually-hidden',
+      )
+      expect(textOf(srCount)).toBe(entry.counts ?? '')
+      expect(nodes(gutter).some((node) => node.props.className === 'dsh-openspec-change-dot')).toBe(
+        false,
+      )
       expect(textOf(card)).not.toContain('reviewed by AI')
+      expect(textOf(card)).not.toContain('applying')
+      expect(textOf(card)).not.toContain('ready to apply')
       expect(nodes(card).filter((node) => node.props.role === 'progressbar')).toHaveLength(0)
     }
   })
 
-  it('offers the planning status as a repair action', () => {
+  it('offers Finish plan as a repair action beside tasks not written yet', () => {
     const repaired: string[] = []
     const tree = RootView(
       rootProps({
@@ -10242,28 +10294,36 @@ describe('OpenSpec panel visual contract', () => {
     )
     const card = cardButtons(tree)[0]
     if (card === undefined) throw new Error('card missing')
-    const phase = nodes(card).find((node) => node.type === 'button' && textOf(node) === 'planning')
-    if (phase === undefined) throw new Error('planning action missing')
-    expect(String(phase.props.className)).toContain('dsh-openspec-change-repair-action')
-    expect(phase.props.title).toBe('planning - Click to ask the agent to finish the plan')
-    ;(phase.props.onClick as (event: { stopPropagation(): void }) => void)({
+    const facts = nodes(card).find((node) => node.props.className === 'dsh-openspec-change-facts')
+    expect(textOf(facts)).toContain('tasks not written yet')
+    const repair = nodes(card).find(
+      (node) => node.type === 'button' && textOf(node) === 'Finish plan',
+    )
+    if (repair === undefined) throw new Error('Finish plan action missing')
+    expect(String(repair.props.className)).toContain('dsh-openspec-change-repair-action')
+    expect(repair.props.title).toBe('Click to ask the agent to finish the plan')
+    ;(repair.props.onClick as (event: { stopPropagation(): void }) => void)({
       stopPropagation: () => {},
     })
     expect(repaired).toEqual(['finish-planning'])
+    expect(textOf(card)).not.toContain('planning')
     expect(repairDraft('finish-planning', 'add-auth')).toBe(
       'Finish the plan for the OpenSpec change add-auth: complete its design, delta specs and tasks so it is ready to apply.',
     )
   })
 
-  it('maps each phase to one semantic tag tone', () => {
-    expect(phaseTone('planning')).toBe('warning')
-    expect(phaseTone('ready-to-apply')).toBe('info')
-    expect(phaseTone('applying')).toBe('info')
-    expect(phaseTone('complete')).toBe('success')
-    expect(phaseTone('archived')).toBe('quiet')
-    expect(phaseDot('planning')).toBe('warning')
-    expect(phaseDot('complete')).toBe('done')
-    expect(phaseDot('archived')).toBe('idle')
+  it('floors task percentages and caps counts at the total', () => {
+    expect(taskPercent({ completedTasks: 0, totalTasks: 12 })).toBe(0)
+    expect(taskPercent({ completedTasks: 4, totalTasks: 12 })).toBe(33)
+    expect(taskPercent({ completedTasks: 6, totalTasks: 9 })).toBe(66)
+    expect(taskPercent({ completedTasks: 29, totalTasks: 50 })).toBe(58)
+    expect(taskPercent({ completedTasks: 29, totalTasks: 100 })).toBe(29)
+    expect(taskPercent({ completedTasks: 57, totalTasks: 100 })).toBe(57)
+    expect(taskPercent({ completedTasks: 58, totalTasks: 100 })).toBe(58)
+    expect(taskPercent({ completedTasks: 199, totalTasks: 200 })).toBe(99)
+    expect(taskPercent({ completedTasks: 9, totalTasks: 9 })).toBe(100)
+    expect(taskPercent({ completedTasks: 12, totalTasks: 9 })).toBe(100)
+    expect(taskPercent({ completedTasks: 1, totalTasks: 0 })).toBeNull()
   })
 
   it('ships no literal colour in the panel CSS and uses the theme tokens', () => {

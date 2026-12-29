@@ -93,12 +93,10 @@ import {
   openSpecTarget,
   openSpecTitle,
   type PartRead,
-  type Phase,
   PROPOSE_DRAFT,
   parseTaskGroups,
   parseTaskLines,
   phaseOf,
-  phaseTone,
   type ReadFreshness,
   type ReadState,
   type ReadView,
@@ -141,6 +139,7 @@ import {
   type TaskFile,
   type TaskLine,
   type TotalsSegment,
+  taskPercent,
   type WorkflowAvailabilityInfo,
   type WorkspaceCounts,
   workspaceOf,
@@ -303,12 +302,7 @@ const EN: Record<string, string> = {
   'presence.spec': 'spec',
   'presence.specs': 'specs',
   'presence.tasks': 'tasks',
-  'phase.planning': 'planning',
-  'phase.ready-to-apply': 'ready to apply',
-  'phase.applying': 'applying',
-  'phase.complete': 'complete',
   'phase.archived': 'archived',
-  'phase.planningHint': 'Click to ask the agent to finish the plan',
   'change.apply': 'Apply change',
   'change.applyShort': 'Apply',
   'change.archive': 'Archive',
@@ -317,6 +311,8 @@ const EN: Record<string, string> = {
   'change.applyComplete': 'the change is complete',
   'change.archiveIncomplete': 'every task must be complete before archiving',
   'change.tasks': 'tasks',
+  'change.finishPlan': 'Finish plan',
+  'change.finishPlanHint': 'Click to ask the agent to finish the plan',
   'change.artifactLabel': 'Change artifacts',
   'change.deltas': 'delta specs',
   'change.updated': 'updated',
@@ -3923,10 +3919,36 @@ function ChangeCard(props: ChangeCardProps): ReactNode {
   return activeChangeCard(props)
 }
 
-/** An active change: a numeric gutter, then name, purpose, facts and navigation. */
+/** Shared completion gutter: visible percentage, exact counts for hover and assistive technology. */
+function ChangeGutter(props: { readonly row: ChangeRow; readonly t: Translate }): ReactNode {
+  const { row, t } = props
+  const percent = taskPercent(row)
+  const counts =
+    percent === null
+      ? undefined
+      : `${String(row.completedTasks)}/${String(row.totalTasks)} ${t('change.tasks')}`
+  const state = percent === null ? 'empty' : percent === 100 ? 'complete' : 'progress'
+  return (
+    <span className="dsh-openspec-change-gutter">
+      <span
+        className="dsh-openspec-change-percent"
+        data-state={state}
+        {...(counts === undefined ? {} : { title: counts })}
+        aria-hidden="true"
+      >
+        {percent === null ? '—' : `${String(percent)}%`}
+      </span>
+      <span className="dsh-openspec-change-gutter-label" aria-hidden="true">
+        {t('change.tasks')}
+      </span>
+      {counts === undefined ? null : <span className="dsh-openspec-visually-hidden">{counts}</span>}
+    </span>
+  )
+}
+
+/** An active change: a completion gutter, then name, purpose, optional repair and navigation. */
 function activeChangeCard(props: ChangeCardProps): ReactNode {
   const { row, t } = props
-  const phase = phaseOf(row)
   const complete = isComplete(row)
   const updated = relativeLabel(row.modified, props.now)
   const purpose = summaryText(row.why ?? row.summary) === null ? null : (row.why ?? row.summary)
@@ -3945,37 +3967,31 @@ function activeChangeCard(props: ChangeCardProps): ReactNode {
         {purpose}
       </span>
     )
-  const facts = (
-    <>
-      {phase === 'planning' ? (
+  const facts =
+    row.totalTasks > 0 ? null : (
+      <span className="dsh-openspec-change-facts">
+        <span>{t('change.tasksNotWritten')}</span>
         <button
           type="button"
-          className="dsh-openspec-change-phase dsh-openspec-change-repair-action"
-          title={`${t(`phase.${phase}`)} - ${t('phase.planningHint')}`}
+          className="dsh-openspec-change-repair-action"
+          title={t('change.finishPlanHint')}
           onClick={(event) => {
             event.stopPropagation()
             props.onRepair?.('finish-planning')
           }}
         >
-          <span className="dsh-openspec-change-dot" data-phase={phase} aria-hidden="true" />
-          {t(`phase.${phase}`)}
+          {t('change.finishPlan')}
         </button>
-      ) : (
-        <span className="dsh-openspec-change-phase">
-          <span className="dsh-openspec-change-dot" data-phase={phase} aria-hidden="true" />
-          {t(`phase.${phase}`)}
-        </span>
-      )}
-      {row.totalTasks > 0 ? null : <span>{t('change.tasksNotWritten')}</span>}
-    </>
-  )
+      </span>
+    )
   const nav = (
     <span className="dsh-openspec-change-nav">
       {changeNav({ row, t, onOpenArtifact: props.onOpenArtifact })}
       <span className="dsh-openspec-change-actions">
-        <button
+        <Button
           type="button"
-          className="dsh-openspec-change-action"
+          variant={complete ? 'ghost' : 'outline'}
+          size="sm"
           disabled={complete || props.onApply === undefined}
           {...(complete ? { title: t('change.applyComplete') } : {})}
           onClick={(event) => {
@@ -3984,10 +4000,11 @@ function activeChangeCard(props: ChangeCardProps): ReactNode {
           }}
         >
           {t('change.applyShort')}
-        </button>
-        <button
+        </Button>
+        <Button
           type="button"
-          className="dsh-openspec-change-action"
+          variant={complete ? 'outline' : 'ghost'}
+          size="sm"
           disabled={!complete || props.archiving === true}
           {...(complete ? {} : { title: t('change.archiveIncomplete') })}
           onClick={(event) => {
@@ -3996,7 +4013,7 @@ function activeChangeCard(props: ChangeCardProps): ReactNode {
           }}
         >
           {props.archiving === true ? t('change.archiving') : t('change.archive')}
-        </button>
+        </Button>
       </span>
     </span>
   )
@@ -4021,34 +4038,11 @@ function activeChangeCard(props: ChangeCardProps): ReactNode {
         props.onOpen(row.name)
       }}
     >
-      <span className="dsh-openspec-change-gutter">
-        <span
-          className={`dsh-openspec-change-count${row.totalTasks > 0 ? '' : ' dsh-openspec-change-count-none'}`}
-        >
-          {row.totalTasks > 0 ? (
-            <>
-              <span>
-                {String(row.completedTasks)}
-                <span className="dsh-openspec-change-count-total">{`/${String(row.totalTasks)}`}</span>
-              </span>
-              {complete ? (
-                <span
-                  className="dsh-openspec-change-dot"
-                  data-phase="complete"
-                  aria-hidden="true"
-                />
-              ) : null}
-            </>
-          ) : (
-            '—'
-          )}
-        </span>
-        <span className="dsh-openspec-change-gutter-label">{t('change.tasks')}</span>
-      </span>
+      {ChangeGutter({ row, t })}
       <span className="dsh-openspec-change-body">
         {head}
         {purposeNode}
-        <span className="dsh-openspec-change-facts">{facts}</span>
+        {facts}
         {nav}
         {refusal}
       </span>
@@ -4056,7 +4050,7 @@ function activeChangeCard(props: ChangeCardProps): ReactNode {
   )
 }
 
-/** An archived change: read-only history with plain task completion. */
+/** An archived change: read-only history sharing the completion gutter and navigation. */
 function archivedChangeCard(props: ChangeCardProps): ReactNode {
   const { row, t } = props
   const updated = relativeLabel(row.modified, props.now)
@@ -4078,12 +4072,6 @@ function archivedChangeCard(props: ChangeCardProps): ReactNode {
         {purpose}
       </span>
     )
-  const facts = (
-    <span className="dsh-openspec-change-phase">
-      <span className="dsh-openspec-change-dot" data-phase="archived" aria-hidden="true" />
-      {t('phase.archived')}
-    </span>
-  )
   const nav = (
     <span className="dsh-openspec-change-nav">
       {changeNav({ row, t, onOpenArtifact: props.onOpenArtifact })}
@@ -4107,25 +4095,10 @@ function archivedChangeCard(props: ChangeCardProps): ReactNode {
         props.onOpen(row.name)
       }}
     >
-      <span className="dsh-openspec-change-gutter">
-        <span
-          className={`dsh-openspec-change-count${row.totalTasks > 0 ? '' : ' dsh-openspec-change-count-none'}`}
-        >
-          {row.totalTasks > 0 ? (
-            <>
-              {String(row.completedTasks)}
-              <span className="dsh-openspec-change-count-total">{`/${String(row.totalTasks)}`}</span>
-            </>
-          ) : (
-            '—'
-          )}
-        </span>
-        <span className="dsh-openspec-change-gutter-label">{t('change.tasks')}</span>
-      </span>
+      {ChangeGutter({ row, t })}
       <span className="dsh-openspec-change-body">
         {head}
         {purposeNode}
-        <span className="dsh-openspec-change-facts">{facts}</span>
         {nav}
       </span>
     </div>
@@ -4156,10 +4129,7 @@ function changeNav(props: {
     })
   }
   if (presence.tasks) {
-    const tasks = props.t('presence.tasks')
-    const total = props.row.totalTasks
-    // The word names the artifact; the number is the task total, as the specs entry reads its count.
-    facts.push({ kind: 'tasks', label: total > 0 ? `${tasks} ${String(total)}` : tasks })
+    facts.push({ kind: 'tasks', label: props.t('presence.tasks') })
   }
   return facts.map((fact) => (
     <button
@@ -4322,7 +4292,6 @@ export interface ChangeViewProps {
 export function ChangeView(props: ChangeViewProps): ReactNode {
   const { change, artifact, delta, t, labels } = props
   const archived = change.archived === true
-  const phase: Phase = archived ? 'archived' : phaseOf(change)
   const complete = !archived && isComplete(change)
   const deltas = change.deltas ?? []
   const baseId = `dsh-openspec-artifacts-${archived ? 'archived' : 'active'}-${encodeURIComponent(change.name)}`
@@ -4343,7 +4312,7 @@ export function ChangeView(props: ChangeViewProps): ReactNode {
       <header className="dsh-openspec-detail-header">
         <div className="dsh-openspec-card-head">
           <h2 className="dsh-openspec-detail-title">{change.name}</h2>
-          <Tag tone={phaseTone(phase)}>{t(`phase.${phase}`)}</Tag>
+          {archived ? <Tag tone="quiet">{t('phase.archived')}</Tag> : null}
           {archivedOn === null ? null : <Tag tone="quiet">{archivedOn}</Tag>}
           {props.refreshing === true ? refreshingSpinner(t) : null}
         </div>
@@ -5232,7 +5201,8 @@ export const PANEL_CSS = `
 }
 .dsh-openspec-change-row {
   display: grid;
-  grid-template-columns: 84px minmax(0, 1fr);
+  grid-template-columns: 72px minmax(0, 1fr);
+  position: relative;
   box-sizing: border-box;
   width: 100%;
   min-width: 0;
@@ -5247,59 +5217,57 @@ export const PANEL_CSS = `
 .dsh-openspec-change-row:hover {
   background: var(--dsw-alias-interactive-bg-hover);
 }
-/* The numeric margin: one count per row, aligned down the whole list. */
+/* The numeric margin: one completion percentage per row, aligned down the list. */
 .dsh-openspec-change-gutter {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
+  align-items: center;
   justify-content: center;
-  gap: 4px;
+  gap: 2px;
   min-width: 0;
-  padding: 10px;
+  padding: 12px 8px;
+  text-align: center;
 }
-.dsh-openspec-change-count {
+.dsh-openspec-change-percent {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  font: var(--dsw-font-s-strong-14);
+  font: var(--dsw-font-m-18);
   font-variant-numeric: tabular-nums;
-  color: var(--dsw-alias-label-primary);
+  line-height: 1;
+  color: var(--dsw-alias-state-business-primary);
   white-space: nowrap;
 }
-.dsh-openspec-change-count-total,
-.dsh-openspec-change-count-none {
-  font-weight: 400;
+.dsh-openspec-change-percent[data-state='empty'] {
   color: var(--dsw-alias-label-tertiary);
 }
+.dsh-openspec-change-percent[data-state='complete'] {
+  color: var(--dsw-alias-state-success-primary);
+}
 .dsh-openspec-change-gutter-label {
-  font: var(--dsw-font-xxs-12);
+  font: var(--dsw-font-xxxs-strong-11);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
   color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 .dsh-openspec-change-body {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
   min-width: 0;
-  padding: 8px 12px;
+  padding: 12px;
   border-left: 1px solid var(--dsw-alias-border-l1);
-}
-/* A static dot: the phase is a state, not an activity, so it never animates. */
-.dsh-openspec-change-dot {
-  flex: none;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--dsw-alias-label-tertiary);
-}
-.dsh-openspec-change-dot[data-phase='planning'] {
-  background: var(--dsw-alias-state-warn-primary);
-}
-.dsh-openspec-change-dot[data-phase='ready-to-apply'],
-.dsh-openspec-change-dot[data-phase='applying'] {
-  background: var(--dsw-alias-state-business-primary);
-}
-.dsh-openspec-change-dot[data-phase='complete'] {
-  background: var(--dsw-alias-state-success-primary);
 }
 .dsh-openspec-change-facts {
   display: flex;
@@ -5311,19 +5279,13 @@ export const PANEL_CSS = `
   font-variant-numeric: tabular-nums;
   color: var(--dsw-alias-label-tertiary);
 }
-.dsh-openspec-change-phase {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  white-space: nowrap;
-}
-/* Every repair state is one text button: the same hover fill as the actions. */
+/* The planning repair is one text action beside its note. */
 .dsh-openspec-change-repair-action {
   padding: 0 5px;
   border: 0;
   border-radius: var(--dsw-radius-sm);
   background: none;
-  color: inherit;
+  color: var(--dsw-alias-state-warn-label);
   font: inherit;
   cursor: pointer;
 }
@@ -5331,7 +5293,7 @@ export const PANEL_CSS = `
   background: var(--dsw-alias-interactive-bg-hover);
   color: var(--dsw-alias-label-primary);
 }
-/* Artifact entries and actions are one navigation row: text buttons, hover fill. */
+/* Artifact entries and actions share one navigation row. */
 .dsh-openspec-change-nav {
   display: flex;
   align-items: center;
@@ -5339,8 +5301,7 @@ export const PANEL_CSS = `
   gap: 2px;
   min-width: 0;
 }
-.dsh-openspec-change-nav-item,
-.dsh-openspec-change-action {
+.dsh-openspec-change-nav-item {
   box-sizing: border-box;
   display: inline-flex;
   align-items: center;
@@ -5354,25 +5315,16 @@ export const PANEL_CSS = `
   white-space: nowrap;
   cursor: pointer;
 }
-.dsh-openspec-change-nav-item:hover,
-.dsh-openspec-change-action:not(:disabled):hover {
+.dsh-openspec-change-nav-item:hover {
   background: var(--dsw-alias-interactive-bg-hover);
   color: var(--dsw-alias-label-primary);
 }
 .dsh-openspec-change-actions {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
   margin-left: auto;
   min-width: 0;
-}
-.dsh-openspec-change-action {
-  font: var(--dsw-font-xxs-strong-12);
-  color: var(--dsw-alias-label-secondary);
-}
-.dsh-openspec-change-action:disabled {
-  color: var(--dsw-alias-label-caption);
-  cursor: not-allowed;
 }
 .dsh-openspec-change-body .dsh-openspec-action-refusal {
   flex: none;

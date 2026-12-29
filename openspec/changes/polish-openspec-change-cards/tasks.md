@@ -8,7 +8,7 @@ tests; generated output and the final gate follow.
 **Owns:** `packages/plugin-openspec/src/client/index.tsx`,
 `packages/plugin-openspec/src/client/panel.ts`, `packages/plugin-openspec/test/panel.test.ts`
 
-- [ ] 1.1 Test-first implementation and polish — update and add failing row tests for the floored
+- [x] 1.1 Test-first implementation and polish — update and add failing row tests for the floored
   completion percentage and exact counts in active and archived gutters (title plus
   assistive-technology text), the dash with no tasks, `100%` only when all tasks are done, absence
   of status labels/dots and active-detail status tag, the `Finish plan` action, and the tasks
