@@ -37,12 +37,12 @@
 - [x] 2.1 Regenerate compiled and setup-vendored outputs with `node scripts/build.ts` and
   `node scripts/generate.ts`; verify `node scripts/generate.ts --check`, `pnpm validate:repo` and
   `pnpm exec biome check` on touched source, test, Markdown and generated files pass.
-- [ ] 2.2 Change-scoped seam pass — inspect the merged change diff for duplicate mechanisms, state,
+- [x] 2.2 Change-scoped seam pass — inspect the merged change diff for duplicate mechanisms, state,
   rules or unnecessary adapters introduced by this change; remove them while keeping behavior,
   contracts and tests green; allow `no safe simplification`; if this changes tracked source or
   guidance, regenerate outputs and rerun affected checks and the lane review; add no artifact or
   gate.
-- [ ] 2.3 Conformance — map every delta requirement and scenario, proposal goal and design
+- [x] 2.3 Conformance — map every delta requirement and scenario, proposal goal and design
   decision to guidance, source, tests and check evidence; record the matrix in
   `openspec/changes/add-openspec-update-polish/reviews/conformance.md`.
 - [ ] 2.4 Full gate — run `pnpm verify:changed` (static checks plus affected package tests,
