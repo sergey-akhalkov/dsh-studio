@@ -29,6 +29,11 @@ describe('working-principles fallback prompt', () => {
     expect(contract).toContain('never from a stale main')
   })
 
+  it('requires entering the created worktree, not only creating it', () => {
+    expect(contract).toContain('`enter_worktree`')
+    expect(contract).toContain('creating one is not entering')
+  })
+
   it('states the code-first rule', () => {
     expect(contract).toContain('The code is the only source of truth')
     expect(contract).toContain('comment only the why')
