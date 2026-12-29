@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -61,10 +61,22 @@ interface Definition {
   resourceBase?: { kind: string; path: string }
 }
 
+interface PromptSection {
+  name: string
+  order: number
+  text: string
+  interpolate: boolean
+}
+
 interface Provider {
   name: string
   list: () => Promise<Candidate[]>
   get: (candidate: Candidate, options: { signal?: AbortSignal }) => Promise<Definition | undefined>
+}
+
+interface FakeContext {
+  skills: { registerProvider: (create: () => Provider) => void }
+  systemPrompt: { section: (section: PromptSection) => void }
 }
 
 interface PluginModule {
@@ -72,10 +84,11 @@ interface PluginModule {
   inject: string[]
   DESCRIPTION: string
   ADAPTER_NOTE: string
+  INTERFACE_CONTRACT: string
   stripFrontmatter: (text: string) => string
   createSkillProvider: (directory: string) => Provider
   resolveUpstreamDirectory: (env?: NodeJS.ProcessEnv) => string | undefined
-  apply: (ctx: { skills: { registerProvider: (create: () => Provider) => void } }) => void
+  apply: (ctx: FakeContext, config?: { alwaysOn?: boolean }) => void
 }
 
 async function loadPlugin(): Promise<PluginModule> {
@@ -84,16 +97,26 @@ async function loadPlugin(): Promise<PluginModule> {
   return (await import(pathToFileURL(file).href)) as unknown as PluginModule
 }
 
+function createContext(): { ctx: FakeContext; providers: Provider[]; sections: PromptSection[] } {
+  const providers: Provider[] = []
+  const sections: PromptSection[] = []
+  const ctx: FakeContext = {
+    skills: { registerProvider: (create) => void providers.push(create()) },
+    systemPrompt: { section: (section) => void sections.push(section) },
+  }
+  return { ctx, providers, sections }
+}
+
 /** The checkout has no upstream package and no profile anchor of its own. */
 function withoutProfileEnv(): NodeJS.ProcessEnv {
   return { ...process.env, DSH_PROFILE_DIR: '', DSH_HOME: '', DSH_PROFILE: '' }
 }
 
 describe('huashu-design English catalog adapter', () => {
-  it('exports the package identity and the single injected service', async () => {
+  it('exports the package identity and the injected services', async () => {
     const plugin = await loadPlugin()
     expect(plugin.name).toBe('@dsh-studio/plugin-huashu-design')
-    expect(plugin.inject).toEqual(['skills'])
+    expect(plugin.inject).toEqual(['skills', 'systemPrompt'])
   })
 
   it('describes the skill in English, not in the upstream Chinese copy', async () => {
@@ -102,6 +125,26 @@ describe('huashu-design English catalog adapter', () => {
     expect(plugin.DESCRIPTION).toContain('three directions')
     expect(plugin.DESCRIPTION).toContain('UI mockup')
     expect(plugin.DESCRIPTION).toContain('App Store')
+    expect(plugin.DESCRIPTION).toContain('interface contract')
+    expect(plugin.DESCRIPTION).toContain('any interface work')
+    expect(plugin.DESCRIPTION).toContain('at least three complete variants')
+    expect(plugin.DESCRIPTION).toContain("Don't Make Me Think")
+    expect(plugin.DESCRIPTION).toContain('pixel-perfect product consistency')
+  })
+
+  it('describes the interface contract and always-on rule in package metadata', () => {
+    const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8')) as {
+      description: string
+    }
+    const locale = JSON.parse(readFileSync(join(packageDir, 'locale', 'en.json'), 'utf8')) as {
+      meta: { description: string }
+    }
+    for (const description of [manifest.description, locale.meta.description]) {
+      expect(description).toContain('huashu-design 3.5.0')
+      expect(description).toContain('interface contract')
+      expect(description).toContain('always-on')
+      expect(description).toContain('alwaysOn: false')
+    }
   })
 
   it('lists nothing while the profile has no upstream package', async () => {
@@ -111,13 +154,60 @@ describe('huashu-design English catalog adapter', () => {
     vi.stubEnv('DSH_PROFILE', '')
     try {
       expect(plugin.resolveUpstreamDirectory()).toBeUndefined()
-      const providers: Provider[] = []
-      plugin.apply({ skills: { registerProvider: (create) => void providers.push(create()) } })
+      const { ctx, providers, sections } = createContext()
+      plugin.apply(ctx)
       expect(providers).toHaveLength(1)
       expect(await providers[0]?.list()).toEqual([])
+      expect(sections).toHaveLength(1)
+      expect(sections[0]).toMatchObject({
+        name: 'dsh-studio:huashu-design',
+        order: 150,
+        interpolate: false,
+      })
     } finally {
       vi.unstubAllEnvs()
     }
+  })
+
+  it('registers the bounded interface rule by default and honors alwaysOn: false', async () => {
+    const plugin = await loadPlugin()
+    const { ctx, providers, sections } = createContext()
+    plugin.apply(ctx)
+    expect(providers).toHaveLength(1)
+    expect(sections).toHaveLength(1)
+    expect(sections[0]).toMatchObject({
+      name: 'dsh-studio:huashu-design',
+      order: 150,
+      interpolate: false,
+    })
+    const rule = sections[0]?.text ?? ''
+    const bytes = Buffer.byteLength(rule, 'utf8')
+    expect(bytes).toBeLessThanOrEqual(800)
+    expect(Math.ceil(bytes / 4)).toBeLessThanOrEqual(200)
+    expect(rule).toContain("Don't Make Me Think")
+    expect(rule).toContain('at least three complete')
+    expect(rule).toContain('journey variants')
+    expect(rule).toContain('chosen by the user')
+    expect(rule).toContain('before implementation')
+    expect(rule).toContain('aligned and consistent')
+    expect(rule).toContain('fix visible defects')
+    expect(rule).toContain('huashu-design')
+    expect(rule).toContain('stop interface rules')
+
+    const optedOut = createContext()
+    plugin.apply(optedOut.ctx, { alwaysOn: false })
+    expect(optedOut.providers).toHaveLength(1)
+    expect(optedOut.sections).toHaveLength(0)
+  })
+
+  it('keeps the catalog usable when the prompt service is absent', async () => {
+    const plugin = await loadPlugin()
+    const providers: Provider[] = []
+    const ctx = {
+      skills: { registerProvider: (create: () => Provider) => void providers.push(create()) },
+    } as unknown as FakeContext
+    expect(() => plugin.apply(ctx)).not.toThrow()
+    expect(providers).toHaveLength(1)
   })
 
   it('finds the package from the profile directory when the setup was linked', async () => {
@@ -149,7 +239,7 @@ describe('huashu-design English catalog adapter', () => {
     expect(String(candidate?.locator).replaceAll('\\', '/')).toMatch(/SKILL\.md$/u)
   })
 
-  it('loads the upstream body without its frontmatter and ends with the English directive', async () => {
+  it('loads upstream bytes first, then the directive, then the DSH interface contract', async () => {
     const plugin = await loadPlugin()
     const provider = plugin.createSkillProvider(fixture)
     const candidate = (await provider.list())[0]
@@ -167,11 +257,29 @@ describe('huashu-design English catalog adapter', () => {
     expect(plugin.ADAPTER_NOTE).toBe(expectedDirective)
     expect(definition?.content.startsWith('\r\n# 花叔Design')).toBe(true)
     expect(definition?.content).not.toContain('花叔Design——用HTML做高保真原型')
-    expect(definition?.content.endsWith(expectedDirective)).toBe(true)
+    expect(definition?.content).toBe(
+      `\r\n# 花叔Design\r\n\r\n正文。\r\n${expectedDirective}${plugin.INTERFACE_CONTRACT}`,
+    )
+    expect(definition?.content.endsWith(plugin.INTERFACE_CONTRACT)).toBe(true)
     expect(definition?.content).toContain('正文。')
     expect(expectedDirective).toContain('written in Chinese')
     expect(expectedDirective).toContain("user's own language")
     expect(expectedDirective).toContain('copy in English')
+    expect(plugin.INTERFACE_CONTRACT.startsWith('\n\n---\n\n## DSH interface contract')).toBe(true)
+    expect(plugin.INTERFACE_CONTRACT).toContain('One journey first')
+    expect(plugin.INTERFACE_CONTRACT).toContain('At least three complete prototypes')
+    expect(plugin.INTERFACE_CONTRACT).toContain('journey variants')
+    expect(plugin.INTERFACE_CONTRACT).toContain('same user story')
+    expect(plugin.INTERFACE_CONTRACT).toContain('User selection is mandatory')
+    expect(plugin.INTERFACE_CONTRACT).toContain('before implementation')
+    expect(plugin.INTERFACE_CONTRACT).toContain("Don't Make Me Think")
+    expect(plugin.INTERFACE_CONTRACT).toContain('Pixel perfect means product consistency')
+    expect(plugin.INTERFACE_CONTRACT).toContain('Inspect in use and repair before shipping')
+    expect(plugin.INTERFACE_CONTRACT).toContain('Do not hide rough steps')
+    expect(plugin.INTERFACE_CONTRACT).toContain(
+      'at most one bounded script-free illustrative embed',
+    )
+    expect(plugin.INTERFACE_CONTRACT).toContain('never reduces the three standalone prototypes')
   })
 
   it('resolves the base directory to the installed package so relative paths work', async () => {

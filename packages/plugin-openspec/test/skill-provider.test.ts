@@ -531,7 +531,7 @@ describe('openspec plugin skills', () => {
   })
 
   it('keeps delivery guidance within the documented budget and includes the PR rule', () => {
-    expect(Buffer.byteLength(guidance, 'utf8')).toBeLessThanOrEqual(10240)
+    expect(Buffer.byteLength(guidance, 'utf8')).toBeLessThanOrEqual(11264)
     expect(guidance).not.toContain('\r')
     expect(guidance.endsWith('\n')).toBe(true)
     const text = guidance.replace(/\s+/gu, ' ')
@@ -686,6 +686,57 @@ describe('openspec plugin skills', () => {
     expect(text).toContain(
       'or comparison evidence changes, or newly added contradictory evidence, invalidate PASS and reopen the review',
     )
+  })
+
+  it('requires journey-first delivery and a final UI and journey audit before PR', () => {
+    const text = guidance.replace(/\s+/gu, ' ')
+    expect(text).toContain("Don't Make Me Think")
+    expect(text).toContain('product-consistent pixel-perfect UI')
+    expect(text).toContain('show at least three complete, structurally different journey variants')
+    expect(text).toContain('get choice before spec review and implementation')
+    expect(text).toContain('direct Propose/Update cannot bypass this')
+    expect(text).toContain(
+      '`design.md` records the journey outcome, entry, steps, actors, handoffs, waits, recovery, boundaries, selected variant',
+    )
+    expect(text).toContain('evidence of three shown variants and one choice')
+    expect(text).toContain('missing/contradictory records block spec PASS')
+    expect(text).toContain('Polish without new variants')
+    expect(text).toContain('material changes need approval/spec review')
+    expect(text).toContain('recorded journey and user-choice evidence')
+    expect(text).toContain('audits final rendered UI and whole user journey')
+    expect(text).toContain('product consistency')
+    expect(text).toContain(
+      'concrete visible defects and justified in-scope simplifications block PASS',
+    )
+    expect(text).toContain('need repair/re-review after code changes')
+    expect(text).toContain('GIF pass is a final first-time-user audit')
+    expect(text).toContain('fix findings')
+    expect(text).toContain(
+      'inspect live path and saved GIF for alignment, spacing, typography, control states, copy, feedback, steps, waits, handoffs and recovery',
+    )
+    expect(text).toContain('repeat integration review after code changes')
+    expect(text).toContain('re-record the final GIF before PR')
+    expect(text).toContain('Never hide rough steps or attach a stale GIF')
+    expect(text).toContain('apply the same rule to PR updates')
+    expect(text).toContain('for none, state why GIF is not applicable')
+    expect(text).toContain(
+      'Map every delta requirement/scenario, proposal goal, design decision, and every approved prototype state and flow to implementation, code/test and final rendered/interaction evidence',
+    )
+    expect(text).toContain(
+      'Behavior changes name failing test first, expected RED, minimal implementation, verification command with expected result',
+    )
+    expect(text).toContain('bugs name original-trigger regression')
+    expect(text).toContain('Approved `tasks.md` authorizes only its tasks')
+    expect(text).toContain('reusing context when supported or a fresh non-author session')
+    expect(text).toContain(
+      'Reviewer gets lane tasks, diff, results and specs/design, never the checkbox',
+    )
+    expect(text).toContain(
+      'missing evidence or unavailable visual inspection blocks visual PASS, not source-inferred',
+    )
+    expect(text).toContain('any gap, missing row or proposal/design contradiction blocks PASS')
+    expect(text).toContain('lead or another fresh context review')
+    expect(text).toContain('No test/commit checkboxes; skip TDD ritual for non-behavioral work')
   })
 
   it('keeps guidance assets in the package and returns nothing for unknown names', async () => {

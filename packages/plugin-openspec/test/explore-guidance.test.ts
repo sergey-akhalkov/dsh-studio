@@ -116,13 +116,33 @@ describe('managed Explore guidance asset', () => {
     expect(guidance).toContain('Fresh main first')
     expect(guidance).toContain('fetch the latest `main` from `origin`')
     expect(guidance).toContain('prototyping is required, not optional')
-    expect(guidance).toContain('Load and follow the `huashu-design` skill')
+    expect(guidance).toContain(
+      'Load and follow the `huashu-design` skill and its DSH interface contract',
+    )
     expect(guidance).toContain('use the `computer-use` skill to capture the current interface')
     expect(guidance).toContain(
       'take screenshots of the real application or screen the change touches',
     )
-    expect(guidance).toContain('Make several distinct prototype versions')
-    expect(guidance).toContain('as `huashu-design` requires')
+    expect(guidance).toContain(
+      'First describe one user journey with entry, actors, handoffs, waits and recovery',
+    )
+    expect(guidance).toContain('at least three complete clickable journey variants')
+    expect(guidance).toContain('from the same user story and demonstration data')
+    expect(guidance).toContain('differ in journey structure, not only colour or decoration')
+    expect(guidance).toContain('never below three')
+    expect(guidance).not.toContain('typically three visual directions')
+    expect(guidance).not.toContain('Make several distinct prototype versions')
+    expect(guidance).toContain("Don't Make Me Think")
+    expect(guidance).toContain('product-consistent pixel-perfect UI')
+    expect(guidance).toContain(
+      'Pixel perfect means product consistency, not a fixed matrix of window sizes and themes',
+    )
+    expect(guidance).toContain(
+      'Repair a visible UI defect or avoidable friction before offering that variant for approval',
+    )
+    expect(guidance).toContain(
+      'Let the user choose one complete variant before handoff or implementation',
+    )
     expect(guidance).toContain('reproduce the captured original closely')
     expect(guidance).toContain(
       'looks like the real application with the proposed change already applied',
@@ -159,7 +179,7 @@ describe('managed Explore guidance asset', () => {
       'an illustrative label never excuses an impossible or out-of-scope flow',
     )
     expect(guidance).toContain(
-      'vary visual directions within a confirmed mechanism rather than inventing infeasible directions',
+      'still vary the journey/interaction structure within that mechanism rather than inventing infeasible mechanisms',
     )
     expect(guidance).toContain(
       'Approval of a prototype does not authorize another repository or product',
@@ -172,9 +192,15 @@ describe('managed Explore guidance asset', () => {
     expect(guidance).toContain(
       'report the selected prototype path, approved states/flows and user decision for Propose/Update',
     )
+    expect(guidance).toContain('selected journey path')
+    expect(guidance).toContain('variants shown')
+    expect(guidance).toContain('at least three complete variants')
     expect(guidance).toContain('tracked change reference')
     expect(guidance).toContain('keep scratch files under `<workspace>/.tmp/answers/`')
     expect(guidance).toContain('write no OpenSpec artifacts or project files')
+    expect(guidance).toContain(
+      'The one-embedded-prototype report limit does not reduce the three required standalone interactive prototypes',
+    )
   })
 
   it('prescribes native answer-me-with-html design documents and honest change semantics', () => {

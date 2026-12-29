@@ -104,6 +104,14 @@ describe('OpenSpec rulebook', () => {
       'final rendered/interaction comparison against the approved prototype',
     )
     expect(apply?.instructions).toContain('never merged by an agent')
+    for (const workflow of [propose, apply]) {
+      expect(workflow?.instructions).toContain('recorded journey and three-variant selection')
+      expect(workflow?.instructions).toContain(
+        "Don't Make Me Think and pixel-perfect product consistency",
+      )
+      expect(workflow?.instructions).toContain('UI and journey audit in integration review')
+      expect(workflow?.instructions).toContain('GIF-stage UX/UI audit, repair and re-record')
+    }
     expect(apply?.notes.join('\n')).toContain(
       'If the platform base, allowed scope, approved prototype reference or approved UX changes, update the plan and its review instead of applying stale feasibility assumptions.',
     )
