@@ -34,7 +34,7 @@
 **Owns:** `packages/plugin-openspec/lib/**`, `packages/setup/**`,
 `openspec/changes/add-openspec-update-polish/**`, release manifests and `pnpm-lock.yaml`
 
-- [ ] 2.1 Regenerate compiled and setup-vendored outputs with `node scripts/build.ts` and
+- [x] 2.1 Regenerate compiled and setup-vendored outputs with `node scripts/build.ts` and
   `node scripts/generate.ts`; verify `node scripts/generate.ts --check`, `pnpm validate:repo` and
   `pnpm exec biome check` on touched source, test, Markdown and generated files pass.
 - [ ] 2.2 Change-scoped seam pass — inspect the merged change diff for duplicate mechanisms, state,

@@ -22,10 +22,11 @@ export const OPENSPEC_SKILL_NAMES = [
     'openspec-sync-specs',
     'openspec-archive-change',
 ];
+const UPDATE_SKILL = 'openspec-update-change';
 const GUIDANCE_SKILLS = new Set([
     'openspec-apply-change',
     'openspec-propose',
-    'openspec-update-change',
+    UPDATE_SKILL,
 ]);
 const EXPLORE_SKILL = 'openspec-explore';
 const ASSET_CANDIDATES = {
@@ -36,6 +37,10 @@ const ASSET_CANDIDATES = {
     explore: [
         new URL('../assets/guidance/explore-context.md', import.meta.url),
         new URL('../../assets/guidance/explore-context.md', import.meta.url),
+    ],
+    update: [
+        new URL('../assets/guidance/update-polish.md', import.meta.url),
+        new URL('../../assets/guidance/update-polish.md', import.meta.url),
     ],
     delegation: [
         new URL('../assets/guidance/change-delegation.md', import.meta.url),
@@ -209,6 +214,7 @@ export class OpenSpecSkills {
     cacheDir;
     guidance;
     exploreGuidance;
+    updateGuidance;
     reviewers;
     log;
     runner;
@@ -219,6 +225,7 @@ export class OpenSpecSkills {
         this.runner = options.runner ?? runProcess;
         this.guidance = readGuidance({ key: 'delivery', label: 'delivery-guidance.md' });
         this.exploreGuidance = readGuidance({ key: 'explore', label: 'explore-context.md' });
+        this.updateGuidance = readGuidance({ key: 'update', label: 'update-polish.md' });
         this.catalog = loadCachedCatalog(options.cacheDir);
     }
     sync(selection) {
@@ -297,7 +304,7 @@ export class OpenSpecSkills {
                     },
                     content: `${stripFrontmatter(raw)}${GUIDANCE_SKILLS.has(skill.name)
                         ? `\n\n${this.guidance}\n${formatReviewerRouting(this.reviewers())}`
-                        : ''}${skill.name === EXPLORE_SKILL ? `\n\n${this.exploreGuidance}` : ''}${adapterNote(catalog.version)}`,
+                        : ''}${skill.name === EXPLORE_SKILL ? `\n\n${this.exploreGuidance}` : ''}${skill.name === UPDATE_SKILL ? `\n\n${this.updateGuidance}` : ''}${adapterNote(catalog.version)}`,
                 };
             },
         };

@@ -21,6 +21,7 @@ export declare class OpenSpecSkills {
     private readonly cacheDir;
     private readonly guidance;
     private readonly exploreGuidance;
+    private readonly updateGuidance;
     private readonly reviewers;
     private readonly log;
     private readonly runner;
