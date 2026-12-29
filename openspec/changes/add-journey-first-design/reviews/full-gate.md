@@ -42,4 +42,28 @@ recorded above. No out-of-scope validator or dependency-pin change was made.
 
 Only this change's guidance, plugin source/tests/metadata, lockfile, README row, compiled `lib/**`
 outputs and generated setup copies changed. No upstream huashu bytes, no new plugin/skill/row,
-and no Remote agents paths changed.
+and no Remote agents paths changed by this change.
+
+## Branch refresh gate
+
+Task 3.7 merged the current `origin/main` (`823967067`, release `v11.0.0-rc115`) into the change
+branch at merge commit `c42131ac7`. The only conflicts were the huashu package manifest and its
+generated setup vendor copy: the source keeps `11.0.0-rc115` with this change's description, and
+the setup copy matches the source. `pnpm install --frozen-lockfile` and
+`node scripts/generate.ts --check` passed before the refreshed gate.
+
+The complete gate was rerun on the merged tree at `c42131ac7` with `DSH_VERSION=0.4.0-rc.1`:
+
+| Check | Result |
+| --- | --- |
+| `node scripts/build.ts` | exit 0; 26 workspace packages and 10 client bundles |
+| `pnpm exec vitest run packages/plugin-huashu-design/test packages/plugin-openspec/test` | exit 0; 18 files, 520 tests passed |
+| `pnpm exec tsc -p tsconfig.check.json` | exit 0 |
+| `pnpm exec biome check .` | exit 0; 141 warnings and 33 infos, no errors |
+| `node scripts/generate.ts --check` | exit 0; 894 generated files match |
+| `pnpm validate:repo` | exit 0; 2137 files scanned, no problems |
+| `pnpm validate:composition` | exit 0; setup composes on DSH 0.4.0-rc.2 |
+| `DSH_VERSION=0.4.0-rc.1 pnpm validate:installer` | exit 0; all steps passed including the adapter probe |
+
+The worktree remained clean after the gate. The rc.1 target and the documented rc.2 registry-marker
+drift are unchanged.
