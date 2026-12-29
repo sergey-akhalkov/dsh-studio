@@ -64,7 +64,7 @@
   task open and record the concrete reason or an explicit owner exception; do not substitute a
   single frame. If the capture reveals a defect, fix it and repeat conformance, full gate and
   integration review.
-- [ ] 2.7 Release — fetch `origin/main` and update the working branch from it; rerun required
+- [x] 2.7 Release — fetch `origin/main` and update the working branch from it; rerun required
   checks and renew integration review if the base changed. After green checks run
   `pnpm release:prepare --version 11.0.0-rc97` (or the next rc if main advanced), stage the
   prepared tree, verify `git diff --exit-code`, commit the release bump, push to `main` and verify
