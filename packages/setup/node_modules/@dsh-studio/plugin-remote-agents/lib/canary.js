@@ -83,7 +83,7 @@ function createRequest(markerPrompt, intervalSeconds) {
             ? 'Automation canary: leader only'
             : 'Automation canary: all PCs',
         prompt: markerPrompt,
-        timing: { kind: 'every', every: { every_seconds: intervalSeconds } },
+        timing: { kind: 'every', every_seconds: intervalSeconds },
         target: { kind: 'new_once' },
     };
 }

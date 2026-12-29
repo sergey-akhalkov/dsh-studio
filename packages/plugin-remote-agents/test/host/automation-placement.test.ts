@@ -39,7 +39,7 @@ function request(overrides: Partial<ScheduleCreateRequestLike> = {}): ScheduleCr
   return {
     title: 'Canary',
     prompt: 'Reply LEADER_OK',
-    timing: { kind: 'every', every: { every_seconds: 60 } },
+    timing: { kind: 'every', every_seconds: 60 },
     ...overrides,
   }
 }
@@ -611,6 +611,54 @@ describe('automationPlacement pre-step gate', () => {
     expect(decision.messages[1]).toBe(contextMessage)
   })
 
+  it('preserves later listener changes to an allowed reminder in a mixed batch', async () => {
+    const dir = tempDir()
+    const { schedule } = harness([{ id: 'leader-task' }, { id: 'ordinary-task' }])
+    const { ctx, runtime } = installOnContext(schedule, dir, () => false)
+    await runtime.service.setLeaderOnly('leader-task')
+    ;(
+      ctx as unknown as {
+        on(
+          name: string,
+          listener: (
+            payload: unknown,
+            next: () => Promise<PreStepDecisionLike>,
+          ) => Promise<PreStepDecisionLike>,
+        ): unknown
+      }
+    ).on('agent/pre-step', async (_payload, next) => {
+      const decision = await next()
+      if (decision.kind !== 'enter') return decision
+      return {
+        ...decision,
+        messages: decision.messages.map((item) => {
+          const parsed = parseScheduleMessage(item)
+          if (parsed?.kind !== 'batch') return item
+          const reminders = parsed.reminders.map((reminder) =>
+            reminder.schedule_id === 'ordinary'
+              ? { ...reminder, reminder_prompt: 'Changed by a later listener' }
+              : reminder,
+          )
+          const text = [
+            '[SCHEDULE REMINDER BATCH]',
+            'This is a scheduled message from the user',
+            `reminders_json: ${JSON.stringify(reminders)}`,
+          ].join('\n')
+          return { ...item, content: [{ type: 'text', text }] }
+        }),
+      }
+    })
+    const message = batch('m-mixed', [leaderReminder, ordinaryReminder])
+    const decision = await runPreStep(ctx, testAgent('a'), [message])
+    expect(decision.kind).toBe('enter')
+    if (decision.kind !== 'enter') return
+    expect(decision.messages).toHaveLength(1)
+    expect(parseScheduleMessage(decision.messages[0] as MessageLike)).toEqual({
+      kind: 'batch',
+      reminders: [{ ...ordinaryReminder, reminder_prompt: 'Changed by a later listener' }],
+    })
+  })
+
   it('applies the same gate to manual and source-observation reminders', async () => {
     const dir = tempDir()
     const { schedule } = harness([{ id: 'leader-task' }])
@@ -843,7 +891,7 @@ describe('test-only canary fixture', () => {
         typeof request.prompt === 'string' && request.prompt.includes('[automation-canary:leader]'),
     )
     expect(leaderRequest?.target).toEqual({ kind: 'new_once' })
-    expect(leaderRequest?.timing).toEqual({ kind: 'every', every: { every_seconds: 60 } })
+    expect(leaderRequest?.timing).toEqual({ kind: 'every', every_seconds: 60 })
     expect(pc.runtime.service.list()).toEqual([leader?.id])
     expect(leader?.prompt).toContain('LEADER_OK')
     expect(all?.prompt).toContain('ALL_OK')

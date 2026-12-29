@@ -309,17 +309,24 @@ export function createAutomationPlacement(options) {
             const claimed = payload.messages;
             if (claimed.length === 0 || !registry.hasAny() || isLeader())
                 return await next();
-            let filtered;
+            const warned = new Set();
+            const warnOnce = (message) => {
+                if (warned.has(message))
+                    return;
+                warned.add(message);
+                warn(message);
+            };
+            let claimedFilter;
             try {
-                filtered = filterScheduleMessages(claimed, (taskId) => registry.has(taskId), warn);
+                claimedFilter = filterScheduleMessages(claimed, (taskId) => registry.has(taskId), warnOnce);
             }
             catch (error) {
                 warn(`automation placement: reminder filtering failed; messages left unchanged: ${messageOf(error)}`);
                 return await next();
             }
-            if (!filtered.suppressed)
+            if (!claimedFilter.suppressed)
                 return await next();
-            if (filtered.messages.length === 0) {
+            if (claimedFilter.messages.length === 0) {
                 if (payload.agent !== undefined)
                     pendingWake.add(payload.agent);
                 return { kind: 'enter', messages: [] };
@@ -327,16 +334,17 @@ export function createAutomationPlacement(options) {
             const decision = await next();
             if (decision.kind === 'reject')
                 return decision;
-            const messages = [];
-            for (const message of decision.messages) {
-                if (filtered.droppedIds.has(message.id))
-                    continue;
-                const replacement = filtered.rewritten.get(message.id);
-                messages.push(replacement === undefined ? message : { ...message, content: replacement.content });
+            let actual;
+            try {
+                actual = filterScheduleMessages(decision.messages, (taskId) => registry.has(taskId), warnOnce);
             }
-            if (messages.length === 0 && payload.agent !== undefined)
+            catch (error) {
+                warn(`automation placement: reminder filtering failed; messages left unchanged: ${messageOf(error)}`);
+                return decision;
+            }
+            if (actual.messages.length === 0 && payload.agent !== undefined)
                 pendingWake.add(payload.agent);
-            return { ...decision, messages };
+            return { ...decision, messages: actual.messages };
         },
         onAgentStatus(payload) {
             if (disposed || payload.status !== 'idle')

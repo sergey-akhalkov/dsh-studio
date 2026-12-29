@@ -523,32 +523,44 @@ export function createAutomationPlacement(
       if (disposed) return await next()
       const claimed = payload.messages
       if (claimed.length === 0 || !registry.hasAny() || isLeader()) return await next()
-      let filtered: FilteredScheduleMessages<MessageLike>
+      const warned = new Set<string>()
+      const warnOnce = (message: string): void => {
+        if (warned.has(message)) return
+        warned.add(message)
+        warn(message)
+      }
+      let claimedFilter: FilteredScheduleMessages<MessageLike>
       try {
-        filtered = filterScheduleMessages(claimed, (taskId) => registry.has(taskId), warn)
+        claimedFilter = filterScheduleMessages(claimed, (taskId) => registry.has(taskId), warnOnce)
       } catch (error: unknown) {
         warn(
           `automation placement: reminder filtering failed; messages left unchanged: ${messageOf(error)}`,
         )
         return await next()
       }
-      if (!filtered.suppressed) return await next()
-      if (filtered.messages.length === 0) {
+      if (!claimedFilter.suppressed) return await next()
+      if (claimedFilter.messages.length === 0) {
         if (payload.agent !== undefined) pendingWake.add(payload.agent)
         return { kind: 'enter', messages: [] }
       }
       const decision = await next()
       if (decision.kind === 'reject') return decision
-      const messages: MessageLike[] = []
-      for (const message of decision.messages) {
-        if (filtered.droppedIds.has(message.id)) continue
-        const replacement = filtered.rewritten.get(message.id)
-        messages.push(
-          replacement === undefined ? message : { ...message, content: replacement.content },
+      let actual: FilteredScheduleMessages<MessageLike>
+      try {
+        actual = filterScheduleMessages(
+          decision.messages,
+          (taskId) => registry.has(taskId),
+          warnOnce,
         )
+      } catch (error: unknown) {
+        warn(
+          `automation placement: reminder filtering failed; messages left unchanged: ${messageOf(error)}`,
+        )
+        return decision
       }
-      if (messages.length === 0 && payload.agent !== undefined) pendingWake.add(payload.agent)
-      return { ...decision, messages }
+      if (actual.messages.length === 0 && payload.agent !== undefined)
+        pendingWake.add(payload.agent)
+      return { ...decision, messages: actual.messages }
     },
     onAgentStatus(payload) {
       if (disposed || payload.status !== 'idle') return
