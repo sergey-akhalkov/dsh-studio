@@ -2682,6 +2682,36 @@ window.__ModuleLoader__.load({
       };
     }
 
+    // packages/plugin-remote-agents/src/client/native-workspaces/workspace-view.ts
+    var TITLE_PREFIX = "\u2601 ";
+    function remoteWorkspaceDisplayTitle(item) {
+      const hostName = item.remote?.hostName;
+      if (hostName === void 0) return item.title;
+      let title = item.title;
+      if (title.startsWith(TITLE_PREFIX)) title = title.slice(TITLE_PREFIX.length);
+      const suffix = ` \xB7 ${hostName}`;
+      if (title.endsWith(suffix)) title = title.slice(0, -suffix.length);
+      return title || item.title;
+    }
+    function splitRemoteWorkspaces(items) {
+      const local = [];
+      const remoteByPc = /* @__PURE__ */ new Map();
+      for (const item of items) {
+        const nodeId = item.remote?.nodeId;
+        if (typeof nodeId === "string" && nodeId !== "") {
+          const list = remoteByPc.get(nodeId);
+          if (list === void 0) remoteByPc.set(nodeId, [item]);
+          else list.push(item);
+        } else {
+          local.push(item);
+        }
+      }
+      return { local, remoteByPc };
+    }
+    function workspaceViewAccountKeys(storedWorkspaces, bucketKeys) {
+      return [...bucketKeys, ...storedWorkspaces.map((workspace) => workspace.workspaceId)];
+    }
+
     // packages/plugin-remote-agents/src/client/native-workspaces/adapted/WorkspaceBrowser.tsx
     var import_jsx_runtime7 = require("react/jsx-runtime");
     var NOOP_SUBSCRIBE = () => () => void 0;
@@ -3800,12 +3830,11 @@ window.__ModuleLoader__.load({
       ]), [orderedFlatSessionIds, orderedUngroupedSessionIds, orderedWorkspaces]);
       (0, import_react5.useEffect)(() => {
         if (workspacePhase !== "ready") return;
-        actions.retainAccountKeys([
-          UNGROUPED_KEY,
-          FLAT_SESSION_ORDER_KEY,
-          ...workspaces.map((workspace) => workspace.workspaceId)
-        ]);
-      }, [actions.retainAccountKeys, workspacePhase, workspaces]);
+        actions.retainAccountKeys(workspaceViewAccountKeys(
+          storedWorkspaces,
+          [UNGROUPED_KEY, FLAT_SESSION_ORDER_KEY]
+        ));
+      }, [actions.retainAccountKeys, workspacePhase, storedWorkspaces]);
       (0, import_react5.useEffect)(() => {
         if (list.phase !== "ready" || workspaceReady || orderBy !== "manual" || currentBlank === void 0) return;
         const changed = {};
@@ -4557,33 +4586,6 @@ window.__ModuleLoader__.load({
           state.set({ ...state.getSnapshot(), renameTarget: null });
         }
       };
-    }
-
-    // packages/plugin-remote-agents/src/client/native-workspaces/workspace-view.ts
-    var TITLE_PREFIX = "\u2601 ";
-    function remoteWorkspaceDisplayTitle(item) {
-      const hostName = item.remote?.hostName;
-      if (hostName === void 0) return item.title;
-      let title = item.title;
-      if (title.startsWith(TITLE_PREFIX)) title = title.slice(TITLE_PREFIX.length);
-      const suffix = ` \xB7 ${hostName}`;
-      if (title.endsWith(suffix)) title = title.slice(0, -suffix.length);
-      return title || item.title;
-    }
-    function splitRemoteWorkspaces(items) {
-      const local = [];
-      const remoteByPc = /* @__PURE__ */ new Map();
-      for (const item of items) {
-        const nodeId = item.remote?.nodeId;
-        if (typeof nodeId === "string" && nodeId !== "") {
-          const list = remoteByPc.get(nodeId);
-          if (list === void 0) remoteByPc.set(nodeId, [item]);
-          else list.push(item);
-        } else {
-          local.push(item);
-        }
-      }
-      return { local, remoteByPc };
     }
 
     // packages/plugin-remote-agents/src/client/native-workspaces/register.tsx

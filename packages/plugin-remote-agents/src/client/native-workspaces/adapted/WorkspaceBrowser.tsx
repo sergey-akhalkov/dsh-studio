@@ -38,6 +38,7 @@ import css from '../stock/rows/WorkspaceBrowser.module.css'
 import { PcGroupRow } from './PcGroupRow.tsx'
 import { orderTopLevel, resolveWorkspaceDragEnd, type TopLevelItem } from '../presentation-order.ts'
 import type { NativeWorkspacesRuntime, RemotePcView, RemoteRowCue, RemoteWorkspaceItem } from '../runtime.ts'
+import { workspaceViewAccountKeys } from '../workspace-view.ts'
 
 const NOOP_SUBSCRIBE = () => () => undefined
 const EMPTY_PCS: readonly RemotePcView[] = []
@@ -1413,12 +1414,11 @@ export function WorkspaceBrowser({
   ]), [orderedFlatSessionIds, orderedUngroupedSessionIds, orderedWorkspaces])
   useEffect(() => {
     if (workspacePhase !== 'ready') return
-    actions.retainAccountKeys([
-      UNGROUPED_KEY,
-      FLAT_SESSION_ORDER_KEY,
-      ...workspaces.map(workspace => workspace.workspaceId),
-    ])
-  }, [actions.retainAccountKeys, workspacePhase, workspaces])
+    actions.retainAccountKeys(workspaceViewAccountKeys(
+      storedWorkspaces,
+      [UNGROUPED_KEY, FLAT_SESSION_ORDER_KEY],
+    ))
+  }, [actions.retainAccountKeys, workspacePhase, storedWorkspaces])
   useEffect(() => {
     if (list.phase !== 'ready' || workspaceReady || orderBy !== 'manual' || currentBlank === undefined) return
     // A first prompt can end blank pinning before the Workspace baseline arrives.
