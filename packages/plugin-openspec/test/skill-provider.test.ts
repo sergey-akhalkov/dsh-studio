@@ -547,13 +547,15 @@ describe('openspec plugin skills', () => {
     )
   })
 
-  it('keeps update polish guidance within budget and delivers the audit and plan-only contract', () => {
+  it('derives update polish audit from current customizations without duplicating policy', () => {
     expect(Buffer.byteLength(updateGuidance, 'utf8')).toBeLessThanOrEqual(4096)
     expect(updateGuidance).not.toContain('\r')
     expect(updateGuidance.endsWith('\n')).toBe(true)
     const text = updateGuidance.replace(/\s+/gu, ' ')
     expect(text).toContain('applies only to `openspec-update-change`')
-    expect(text).toContain('The generic delivery guidance stays the single policy source')
+    expect(text).toContain(
+      'it does not restate or replace the policy. The current plugin-owned customizations are the checklist.',
+    )
     expect(text).toContain(
       'including `/openspec-update-change <name>`, audit before proposing edits',
     )
@@ -561,23 +563,32 @@ describe('openspec plugin skills', () => {
       'map a named accepted spec under `openspec/specs/` to its related change without editing accepted specs',
     )
     expect(text).toContain(
+      'Derive the audit checklist from the current plugin-owned OpenSpec customization guidance loaded with this skill',
+    )
+    expect(text).toContain('do not duplicate that policy here')
+    expect(text).toContain(
       'Report a gap matrix with status `met`, `missing`, `stale`, `not applicable` or `blocked`',
     )
-    expect(text).toContain('`N.x Lane review` for each implementation lane')
-    expect(text).toContain('Show the matrix and proposed edits before writing')
+    expect(text).toContain('citing the customization text that requires it')
     expect(text).toContain(
-      'For polish you may create missing required planning artifacts, copy an already-approved tracked reference and write the independent spec-review record when the schema allows',
+      'Create missing required planning artifacts, copy an already-approved tracked reference and write the independent spec-review record when allowed by the current customizations and schema',
     )
     expect(text).toContain(
-      'Never edit code, run implementation or lane/integration reviews, capture GIF, mark lane/integration PASS or fabricate verdicts or evidence',
+      'Never edit code, run implementation, perform execution reviews, capture evidence or do other work the customizations assign to Apply or a verification pass',
     )
     expect(text).toContain(
-      'Record missing execution work as unchecked tasks or findings and hand it to `openspec-apply-change` or a verification pass',
+      'record it as unchecked tasks or findings and hand it to `openspec-apply-change` or the verifier',
     )
     expect(text).toContain(
-      'obtain a fresh independent spec review and record its true verdict in `reviews/spec-review.md`',
+      'obtain a fresh independent spec review as the customizations require and record its true verdict in `reviews/spec-review.md`',
     )
     expect(text).toContain('End with changes made, remaining gaps and next action')
+    expect(updateGuidance).not.toContain('N.x Lane review')
+    expect(updateGuidance).not.toContain('design/approved')
+    expect(updateGuidance).not.toContain('final serial group')
+    expect(updateGuidance).not.toContain('seam pass')
+    expect(updateGuidance).not.toContain('GIF evidence')
+    expect(updateGuidance).not.toContain('full gate')
   })
 
   it('requires bounded simplification after GREEN and before conformance', () => {

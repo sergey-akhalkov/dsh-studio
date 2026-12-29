@@ -9,7 +9,7 @@
 `packages/plugin-openspec/src/host/skills.ts`, `packages/plugin-openspec/package.json`,
 `packages/plugin-openspec/test/skill-provider.test.ts`
 
-- [ ] 1.1 Test first, then implement and simplify: add failing assertions in
+- [x] 1.1 Test first, then implement and simplify: add failing assertions in
   `packages/plugin-openspec/test/skill-provider.test.ts` for update-change loading the polish asset
   after delivery guidance and reviewer routing and before the adapter note; only update-change
   loading it; the asset being LF-only and at most 4,096 UTF-8 bytes; the manifest listing it; the
