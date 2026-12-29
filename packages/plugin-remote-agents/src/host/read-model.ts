@@ -6,6 +6,7 @@
  * commands. Nothing here is replicated through Raft; histories stay local.
  */
 import { randomBytes } from 'node:crypto'
+import { hostname } from 'node:os'
 import { isAbsolute, relative, resolve } from 'node:path'
 import type {
   AdapterColdSessionSnapshot,
@@ -127,6 +128,7 @@ export interface RemoteSessionRow {
 
 export interface RemoteCatalog {
   readonly nodeId: string
+  readonly hostName?: string
   readonly clusterId?: string
   readonly profileId: string
   readonly instanceId: string
@@ -631,6 +633,7 @@ export class RemoteSessionReadModel {
     }
     return {
       nodeId: this.nodeId,
+      hostName: hostname(),
       ...(this.clusterId === undefined ? {} : { clusterId: this.clusterId }),
       profileId: this.profileId,
       instanceId: this.instanceId,

@@ -6,6 +6,7 @@
  * commands. Nothing here is replicated through Raft; histories stay local.
  */
 import { randomBytes } from 'node:crypto';
+import { hostname } from 'node:os';
 import { isAbsolute, relative, resolve } from 'node:path';
 import { interactionDecisionBinding } from '@dsh-studio/mesh-core';
 import { PendingInteractionBridge, } from './interaction-bridge.js';
@@ -382,6 +383,7 @@ export class RemoteSessionReadModel {
         }
         return {
             nodeId: this.nodeId,
+            hostName: hostname(),
             ...(this.clusterId === undefined ? {} : { clusterId: this.clusterId }),
             profileId: this.profileId,
             instanceId: this.instanceId,

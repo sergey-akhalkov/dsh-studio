@@ -95,6 +95,7 @@ export interface RemoteSessionRow {
 }
 export interface RemoteCatalog {
     readonly nodeId: string;
+    readonly hostName?: string;
     readonly clusterId?: string;
     readonly profileId: string;
     readonly instanceId: string;
