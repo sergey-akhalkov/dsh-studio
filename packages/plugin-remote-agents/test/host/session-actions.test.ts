@@ -809,6 +809,89 @@ describe('general remote session Host API', () => {
     expect(persisted.records['stop-null']?.stopTurn).toBeNull()
   })
 
+  it('keeps restricted catalogs and create ownership scoped to the requested workspace', async () => {
+    const workspaces = [
+      {
+        id: 'public',
+        title: 'Public',
+        defaultEnvironmentId: 'env-public',
+        sessionIds: ['pub-1'],
+      },
+      {
+        id: 'private',
+        title: 'Private',
+        defaultEnvironmentId: 'env-private',
+        sessionIds: ['priv-1'],
+      },
+    ]
+    const environments = new Map([
+      ['env-public', { id: 'env-public', resources: [{ kind: 'dir' as const, path: '/public' }] }],
+      [
+        'env-private',
+        { id: 'env-private', resources: [{ kind: 'dir' as const, path: '/private' }] },
+      ],
+    ])
+    const items = [{ sessionId: 'pub-1' }, { sessionId: 'priv-1' }]
+    const create = vi.fn(async (request: { sessionId?: string }) => ({
+      sessionId: request.sessionId ?? 'created',
+    }))
+    const model = new RemoteSessionReadModel({
+      nodeId: 'pc-a',
+      allowedWorkspaceIds: ['public'],
+      allowedWorkspaceRoots: [],
+      controller: {
+        list: vi.fn(async () => ({ items })),
+        create,
+      } as never,
+      workspaceRegistry: {
+        list: () => workspaces,
+        archivedSessionIds: [],
+        pinnedSessionIds: [],
+        resolveBySession: (id: string) =>
+          workspaces.find((workspace) => workspace.sessionIds.includes(id)),
+        environments: {
+          mainDirectory: (id: string) => (id === 'env-public' ? '/public' : '/private'),
+          get: (id: string) => environments.get(id),
+        },
+        archiveSession: vi.fn(async () => undefined),
+        unarchiveSession: vi.fn(async () => undefined),
+        pinSession: vi.fn(async () => undefined),
+        unpinSession: vi.fn(async () => undefined),
+        insertSessionBefore: vi.fn(async () => ({ id: 'public' })),
+      } as never,
+    })
+    const catalog = await model.catalog()
+    expect(catalog.workspaces.map((workspace) => workspace.id)).toEqual(['public'])
+    expect(catalog.environments).toEqual([
+      { id: 'env-public', resources: [{ kind: 'dir', path: '/public' }] },
+    ])
+    await expect(
+      model.action({
+        action: 'create',
+        requestId: 'create-conflict',
+        workspaceId: 'public',
+        sessionId: 'priv-1',
+      }),
+    ).resolves.toMatchObject({
+      outcome: 'refused',
+      code: 'session-id-conflict',
+      sessionId: 'priv-1',
+    })
+    expect(create).not.toHaveBeenCalled()
+    await expect(
+      model.action({
+        action: 'create',
+        requestId: 'create-ok',
+        workspaceId: 'public',
+        sessionId: 'ra-new',
+      }),
+    ).resolves.toMatchObject({
+      outcome: 'accepted',
+      result: { sessionId: 'ra-new' },
+    })
+    expect(create).toHaveBeenCalledTimes(1)
+  })
+
   it('fails closed when persisted command state is unreadable or malformed', () => {
     const dir = mkdtempSync(join(tmpdir(), 'ra-state-corrupt-'))
     tempDirs.push(dir)

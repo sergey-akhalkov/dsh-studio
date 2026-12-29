@@ -558,13 +558,31 @@ describe('native Conversation bridge contract (DSH 0.4.0-rc.1)', () => {
     const worktreeFollow = vi.fn(async function* (_sessionId: string, _signal: AbortSignal) {
       yield { local: true }
     })
-    const forgePanel = {
-      follow: forgeFollow,
-      revisit: vi.fn(async () => ({ ok: true, value: null })),
-    }
-    const worktreeUi = {
-      follow: worktreeFollow,
-      revisit: vi.fn(async () => ({ ok: true, value: null })),
+    const forgePanel: Record<string, unknown> = {}
+    const worktreeUi: Record<string, unknown> = {}
+    for (const [namespace, methods] of [
+      [
+        forgePanel,
+        [
+          ['follow', forgeFollow],
+          ['revisit', vi.fn(async () => ({ ok: true, value: null }))],
+        ],
+      ],
+      [
+        worktreeUi,
+        [
+          ['follow', worktreeFollow],
+          ['revisit', vi.fn(async () => ({ ok: true, value: null }))],
+        ],
+      ],
+    ] as const) {
+      for (const [name, method] of methods) {
+        Object.defineProperty(namespace, name, {
+          configurable: true,
+          enumerable: true,
+          get: () => method,
+        })
+      }
     }
     const remote: Record<string, unknown> = {}
     for (const [name, namespace] of [

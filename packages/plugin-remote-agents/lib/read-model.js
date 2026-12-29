@@ -571,7 +571,6 @@ export class RemoteSessionReadModel {
     async catalog(options = {}) {
         const registry = this.options.workspaceRegistry;
         const listed = this.registryWorkspaces();
-        const environmentsById = new Map();
         const allWorkspaces = listed.map((workspace) => {
             let environment;
             if (workspace.defaultEnvironmentId !== undefined &&
@@ -585,7 +584,6 @@ export class RemoteSessionReadModel {
                                 .filter((resource) => resource.kind === 'dir' && typeof resource.path === 'string')
                                 .map((resource) => ({ kind: 'dir', path: resource.path })),
                         };
-                        environmentsById.set(environment.id, environment);
                     }
                 }
                 catch {
@@ -604,6 +602,12 @@ export class RemoteSessionReadModel {
             };
         });
         const workspaces = allWorkspaces.filter((workspace) => this.workspaceAllowed(workspace));
+        const environmentsById = new Map();
+        for (const workspace of workspaces) {
+            if (workspace.environment !== undefined) {
+                environmentsById.set(workspace.environment.id, workspace.environment);
+            }
+        }
         const workspaceById = new Map(allWorkspaces.map((workspace) => [workspace.id, workspace]));
         const archived = new Set(registry?.archivedSessionIds ?? []);
         const pinned = new Set(registry?.pinnedSessionIds ?? []);
@@ -1108,8 +1112,7 @@ export class RemoteSessionReadModel {
                 const existing = (await controller.list({})).items.some((item) => item.sessionId === candidate);
                 if (existing) {
                     const ownsCandidate = workspace.sessionIds?.includes(candidate) === true ||
-                        this.workspaceForSession(candidate)?.id === workspaceId ||
-                        (!this.unrestricted && (await this.safeSessionAllowed(candidate)));
+                        this.workspaceForSession(candidate)?.id === workspaceId;
                     if (!ownsCandidate) {
                         return {
                             requestId,

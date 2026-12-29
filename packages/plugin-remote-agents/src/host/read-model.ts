@@ -1010,7 +1010,6 @@ export class RemoteSessionReadModel {
   async catalog(options: { readonly discovery?: boolean } = {}): Promise<RemoteCatalog> {
     const registry = this.options.workspaceRegistry
     const listed = this.registryWorkspaces()
-    const environmentsById = new Map<string, RemoteEnvironmentView>()
     const allWorkspaces: RemoteWorkspaceRow[] = listed.map((workspace) => {
       let environment: RemoteEnvironmentView | undefined
       if (
@@ -1026,7 +1025,6 @@ export class RemoteSessionReadModel {
                 .filter((resource) => resource.kind === 'dir' && typeof resource.path === 'string')
                 .map((resource) => ({ kind: 'dir' as const, path: resource.path })),
             }
-            environmentsById.set(environment.id, environment)
           }
         } catch {
           environment = undefined
@@ -1044,6 +1042,12 @@ export class RemoteSessionReadModel {
       }
     })
     const workspaces = allWorkspaces.filter((workspace) => this.workspaceAllowed(workspace))
+    const environmentsById = new Map<string, RemoteEnvironmentView>()
+    for (const workspace of workspaces) {
+      if (workspace.environment !== undefined) {
+        environmentsById.set(workspace.environment.id, workspace.environment)
+      }
+    }
     const workspaceById = new Map(allWorkspaces.map((workspace) => [workspace.id, workspace]))
     const archived = new Set(registry?.archivedSessionIds ?? [])
     const pinned = new Set(registry?.pinnedSessionIds ?? [])
@@ -1605,8 +1609,7 @@ export class RemoteSessionReadModel {
           if (existing) {
             const ownsCandidate =
               workspace.sessionIds?.includes(candidate) === true ||
-              this.workspaceForSession(candidate)?.id === workspaceId ||
-              (!this.unrestricted && (await this.safeSessionAllowed(candidate)))
+              this.workspaceForSession(candidate)?.id === workspaceId
             if (!ownsCandidate) {
               return {
                 requestId,
