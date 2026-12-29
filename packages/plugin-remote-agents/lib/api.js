@@ -429,7 +429,7 @@ export function registerRemoteAgentsRoutes(ctx, runtime, owner) {
                         ...(afterSeq !== null ? { afterSeq: Number(afterSeq) } : {}),
                         ...(beforeSeq !== null ? { beforeSeq: Number(beforeSeq) } : {}),
                         ...(limit !== null ? { limit: Number(limit) } : {}),
-                    }, 4000);
+                    }, 15_000);
                 }
                 verifySessionResult(result, expected);
                 return json(200, { ok: true, nodeId, result });
@@ -478,7 +478,7 @@ export function registerRemoteAgentsRoutes(ctx, runtime, owner) {
                             ? {}
                             : { interactionCursor: Number(interactionCursor) }),
                         ...(interactionIncarnation === null ? {} : { interactionIncarnation }),
-                    }, 4000);
+                    }, 10_000);
                 }
                 return json(200, { ok: true, nodeId, result });
             }

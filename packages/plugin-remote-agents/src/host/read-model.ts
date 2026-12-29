@@ -649,6 +649,19 @@ export class RemoteSessionReadModel {
   private readonly unrestricted: boolean
   private readonly now: () => number
   private readonly pageEvents: number
+  private discoveryCache:
+    | {
+        readonly readAt: number
+        readonly presets: readonly RemotePresetDescriptor[]
+        readonly models: readonly RemoteModelDescriptor[]
+      }
+    | undefined
+  private discoveryInFlight:
+    | Promise<{
+        readonly presets: readonly RemotePresetDescriptor[]
+        readonly models: readonly RemoteModelDescriptor[]
+      }>
+    | undefined
 
   constructor(options: RemoteReadModelOptions) {
     if (!isNonEmptyString(options.nodeId)) {
@@ -834,8 +847,103 @@ export class RemoteSessionReadModel {
     return this.interactions.list(sessionId)
   }
 
+  /**
+   * Presets and model descriptors change slowly and model discovery may hit
+   * provider networks; cache them and never block session history on them.
+   */
+  private async discoverDescriptors(): Promise<{
+    readonly presets: readonly RemotePresetDescriptor[]
+    readonly models: readonly RemoteModelDescriptor[]
+  }> {
+    const cached = this.discoveryCache
+    if (cached !== undefined && this.now() - cached.readAt < 60_000) {
+      return { presets: cached.presets, models: cached.models }
+    }
+    if (this.discoveryInFlight !== undefined) return await this.discoveryInFlight
+    const run = (async () => {
+      const presets: RemotePresetDescriptor[] = []
+      if (this.options.agentPresets !== undefined) {
+        try {
+          for (const preset of await this.options.agentPresets.list()) {
+            if (!isNonEmptyString(preset.id)) continue
+            presets.push({
+              id: preset.id,
+              ...(preset.name === undefined ? {} : { name: preset.name }),
+              ...(preset.description === undefined ? {} : { description: preset.description }),
+              ...(preset.broken === undefined ? {} : { broken: preset.broken }),
+              ...(preset.isDefault === undefined ? {} : { isDefault: preset.isDefault }),
+            })
+          }
+        } catch {
+          // Preset discovery is optional; session operations still work without it.
+        }
+      }
+      const models: RemoteModelDescriptor[] = []
+      if (this.options.llm !== undefined) {
+        try {
+          const providers = this.options.llm.listProviders().slice(0, 50)
+          const discovered = await Promise.all(
+            providers.map(async (provider) => {
+              if (!isNonEmptyString(provider.id)) return [] as RemoteModelDescriptor[]
+              let timer: ReturnType<typeof setTimeout> | undefined
+              try {
+                const timeout = new Promise<readonly RemoteModelDescriptor[]>((resolve) => {
+                  timer = setTimeout(() => resolve([]), 1500)
+                  timer.unref?.()
+                })
+                const models = await Promise.race([
+                  this.options.llm?.listModels(provider.id) ?? Promise.resolve([]),
+                  timeout,
+                ])
+                return models.slice(0, 200).flatMap((model): RemoteModelDescriptor[] => {
+                  if (!isNonEmptyString(model.id)) return []
+                  return [
+                    {
+                      provider: provider.id,
+                      id: model.id,
+                      ...(model.name === undefined ? {} : { name: model.name }),
+                      ...(model.description === undefined
+                        ? {}
+                        : { description: model.description }),
+                      ...(Array.isArray(model.inputModalities)
+                        ? {
+                            inputModalities: model.inputModalities.filter(
+                              (item): item is string => typeof item === 'string',
+                            ),
+                          }
+                        : {}),
+                      ...(model.badge === undefined ? {} : { badge: model.badge }),
+                    },
+                  ]
+                })
+              } catch {
+                return [] as RemoteModelDescriptor[]
+              } finally {
+                if (timer !== undefined) clearTimeout(timer)
+              }
+            }),
+          )
+          for (const list of discovered) models.push(...list)
+        } catch {
+          // Model discovery is optional.
+        }
+      }
+      return { presets, models }
+    })()
+    this.discoveryInFlight = run
+    try {
+      const result = await run
+      this.discoveryCache = { readAt: this.now(), ...result }
+      return result
+    } catch {
+      return this.discoveryCache ?? { presets: [], models: [] }
+    } finally {
+      if (this.discoveryInFlight === run) this.discoveryInFlight = undefined
+    }
+  }
+
   /** Build the real DSH workspace/session catalog for this PC. */
-  async catalog(): Promise<RemoteCatalog> {
+  async catalog(options: { readonly discovery?: boolean } = {}): Promise<RemoteCatalog> {
     const registry = this.options.workspaceRegistry
     const listed = this.registryWorkspaces()
     const environmentsById = new Map<string, RemoteEnvironmentView>()
@@ -1045,54 +1153,9 @@ export class RemoteSessionReadModel {
         else sessions.push(row)
       }
     }
-    const presets: RemotePresetDescriptor[] = []
-    if (this.options.agentPresets !== undefined) {
-      try {
-        for (const preset of await this.options.agentPresets.list()) {
-          if (!isNonEmptyString(preset.id)) continue
-          presets.push({
-            id: preset.id,
-            ...(preset.name === undefined ? {} : { name: preset.name }),
-            ...(preset.description === undefined ? {} : { description: preset.description }),
-            ...(preset.broken === undefined ? {} : { broken: preset.broken }),
-            ...(preset.isDefault === undefined ? {} : { isDefault: preset.isDefault }),
-          })
-        }
-      } catch {
-        // Preset discovery is optional; session operations still work without it.
-      }
-    }
-    const models: RemoteModelDescriptor[] = []
-    if (this.options.llm !== undefined) {
-      try {
-        for (const provider of this.options.llm.listProviders().slice(0, 50)) {
-          if (!isNonEmptyString(provider.id)) continue
-          try {
-            for (const model of (await this.options.llm.listModels(provider.id)).slice(0, 200)) {
-              if (!isNonEmptyString(model.id)) continue
-              models.push({
-                provider: provider.id,
-                id: model.id,
-                ...(model.name === undefined ? {} : { name: model.name }),
-                ...(model.description === undefined ? {} : { description: model.description }),
-                ...(Array.isArray(model.inputModalities)
-                  ? {
-                      inputModalities: model.inputModalities.filter(
-                        (item): item is string => typeof item === 'string',
-                      ),
-                    }
-                  : {}),
-                ...(model.badge === undefined ? {} : { badge: model.badge }),
-              })
-            }
-          } catch {
-            // One failing provider does not hide the remaining model catalog.
-          }
-        }
-      } catch {
-        // Model discovery is optional.
-      }
-    }
+    const discovered = options.discovery === false ? undefined : await this.discoverDescriptors()
+    const presets = discovered?.presets ?? []
+    const models = discovered?.models ?? []
     const controller = this.options.controller
     const capabilities: RemoteCatalogCapabilities = {
       create:
@@ -1185,7 +1248,7 @@ export class RemoteSessionReadModel {
       hasOlder = truncated
       history = truncated ? view.events.slice(-limit) : view.events
     }
-    const catalog = await this.catalog()
+    const catalog = await this.catalog({ discovery: false })
     const session =
       catalog.sessions.find((row) => row.sessionId === sessionId) ??
       catalog.subagents.find((row) => row.sessionId === sessionId) ??

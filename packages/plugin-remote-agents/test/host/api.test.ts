@@ -269,7 +269,7 @@ describe('remote agents Host HTTP routes', () => {
       'pc-b',
       REMOTE_AGENTS_RPC_METHODS.remoteSessionOpen,
       { sessionId: 's2', nodeId: 'pc-b' },
-      4000,
+      15_000,
     )
 
     h.requestPeer.mockResolvedValueOnce({ requestId: 'r1', sessionId: 's2', outcome: 'accepted' })
@@ -935,7 +935,7 @@ describe('remote agents Host HTTP routes', () => {
       'pc-b',
       REMOTE_AGENTS_RPC_METHODS.remoteSessionOpen,
       { sessionId: 's2', nodeId: 'pc-b', profileId: 'old-profile' },
-      4000,
+      15_000,
     )
   })
 })

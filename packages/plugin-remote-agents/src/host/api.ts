@@ -544,7 +544,7 @@ export function registerRemoteAgentsRoutes(
               ...(beforeSeq !== null ? { beforeSeq: Number(beforeSeq) } : {}),
               ...(limit !== null ? { limit: Number(limit) } : {}),
             },
-            4000,
+            15_000,
           )
         }
         verifySessionResult(result, expected)
@@ -601,7 +601,7 @@ export function registerRemoteAgentsRoutes(
                 : { interactionCursor: Number(interactionCursor) }),
               ...(interactionIncarnation === null ? {} : { interactionIncarnation }),
             },
-            4000,
+            10_000,
           )
         }
         return json(200, { ok: true, nodeId, result })

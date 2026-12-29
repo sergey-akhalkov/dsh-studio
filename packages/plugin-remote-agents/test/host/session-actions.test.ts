@@ -520,4 +520,29 @@ describe('general remote session Host API', () => {
     ).resolves.toMatchObject({ outcome: 'accepted' })
     expect(mockOf(h, 'create')).toHaveBeenCalledTimes(2)
   })
+
+  it('opens session history without model discovery and caches descriptors for the catalog', async () => {
+    let modelCalls = 0
+    const h = makeHarness({
+      llm: {
+        listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }],
+        listModels: async () => {
+          modelCalls += 1
+          return [{ provider: 'deepseek', id: 'chat', name: 'Chat' }]
+        },
+      },
+    })
+    await expect(h.model.openSession('s-1')).resolves.toMatchObject({
+      sessionId: 's-1',
+      session: { sessionId: 's-1' },
+    })
+    expect(modelCalls).toBe(0)
+    await expect(h.model.catalog()).resolves.toMatchObject({
+      models: [{ provider: 'deepseek', id: 'chat', name: 'Chat' }],
+    })
+    expect(modelCalls).toBe(1)
+    await h.model.catalog()
+    await h.model.openSession('s-1')
+    expect(modelCalls).toBe(1)
+  })
 })
