@@ -49,10 +49,10 @@
   including the setup suite selected by the plugin manifest change); if hooks change code or the
   platform base, rerun affected checks and review; record results in
   `openspec/changes/add-openspec-update-polish/reviews/full-gate.md`.
-- [ ] 2.5 Integration review — a fresh read-only reviewer checks the combined tree and verifies the
+- [x] 2.5 Integration review — a fresh read-only reviewer checks the combined tree and verifies the
   conformance matrix; record PASS or blockers in
   `openspec/changes/add-openspec-update-polish/reviews/integration-review.md`.
-- [ ] 2.6 GIF — this change has no visible runtime behavior; record that a GIF is not applicable in
+- [x] 2.6 GIF — this change has no visible runtime behavior; record that a GIF is not applicable in
   `openspec/changes/add-openspec-update-polish/reviews/gif-evidence.md`.
 - [ ] 2.7 Release — fetch `origin/main` and update the working branch from it; rerun required
   checks and renew integration review if the base changed. After green checks run
