@@ -4392,13 +4392,7 @@ window.__ModuleLoader__.load({
               }
             });
           };
-          try {
-            record[key] = wrapped;
-            this.adapterUndo.push(() => {
-              if (record[key] === wrapped) record[key] = value;
-            });
-          } catch {
-          }
+          this.replaceNamespaceMethod(record, key, wrapped);
         }
       }
       async fetchRemoteSessionUi(sessionId, kind, revisit = false) {

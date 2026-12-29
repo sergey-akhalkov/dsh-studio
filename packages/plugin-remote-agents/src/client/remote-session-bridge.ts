@@ -2207,14 +2207,7 @@ export class RemoteSessionBridge {
           },
         })
       }
-      try {
-        record[key] = wrapped
-        this.adapterUndo.push(() => {
-          if (record[key] === wrapped) record[key] = value
-        })
-      } catch {
-        // Frozen namespaces leave their native behavior untouched.
-      }
+      this.replaceNamespaceMethod(record, key, wrapped)
     }
   }
 

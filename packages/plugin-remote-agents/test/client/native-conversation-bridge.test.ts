@@ -558,12 +558,24 @@ describe('native Conversation bridge contract (DSH 0.4.0-rc.1)', () => {
     const worktreeFollow = vi.fn(async function* (_sessionId: string, _signal: AbortSignal) {
       yield { local: true }
     })
-    const remote = {
-      forgePanel: { follow: forgeFollow, revisit: vi.fn(async () => ({ ok: true, value: null })) },
-      worktreeUi: {
-        follow: worktreeFollow,
-        revisit: vi.fn(async () => ({ ok: true, value: null })),
-      },
+    const forgePanel = {
+      follow: forgeFollow,
+      revisit: vi.fn(async () => ({ ok: true, value: null })),
+    }
+    const worktreeUi = {
+      follow: worktreeFollow,
+      revisit: vi.fn(async () => ({ ok: true, value: null })),
+    }
+    const remote: Record<string, unknown> = {}
+    for (const [name, namespace] of [
+      ['forgePanel', forgePanel],
+      ['worktreeUi', worktreeUi],
+    ] as const) {
+      Object.defineProperty(remote, name, {
+        configurable: true,
+        enumerable: true,
+        get: () => namespace,
+      })
     }
     const scope = {
       get: (name: string): unknown => {
@@ -624,7 +636,10 @@ describe('native Conversation bridge contract (DSH 0.4.0-rc.1)', () => {
     expect(bridge.isRemoteSessionId(id)).toBe(true)
     // The Forge/worktree namespace objects are patched so their remote follow never reaches the local Host.
     const controller = new AbortController()
-    const stream = remote.forgePanel.follow(id, controller.signal) as AsyncIterable<unknown> & {
+    const forgeNamespace = remote.forgePanel as {
+      follow(sessionId: unknown, signal: AbortSignal): unknown
+    }
+    const stream = forgeNamespace.follow(id, controller.signal) as AsyncIterable<unknown> & {
       dispose?: () => void
     }
     const iterator = stream[Symbol.asyncIterator]()

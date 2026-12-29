@@ -824,6 +824,26 @@ describe('general remote session Host API', () => {
         schema: 1,
         records: { x: { status: 'unknown', fingerprint: 'fork\u0000{"sessionId":"s-1"}' } },
       }),
+      JSON.stringify({
+        schema: 1,
+        records: {
+          x: {
+            status: 'done',
+            fingerprint: 'fork\u0000{"sessionId":"s-1"}',
+            result: {},
+          },
+        },
+      }),
+      JSON.stringify({
+        schema: 1,
+        records: {
+          x: {
+            status: 'unknown',
+            fingerprint: 'fork\u0000{"sessionId":"s-1"}',
+            result: {},
+          },
+        },
+      }),
     ]
     for (const [index, content] of cases.entries()) {
       const statePath = join(dir, `state-${String(index)}.json`)

@@ -1534,7 +1534,7 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
           ...(typeof params.profileId === 'string' ? { profileId: params.profileId } : {}),
           ...(typeof params.instanceId === 'string' ? { instanceId: params.instanceId } : {}),
         })
-        if (typeof params.sessionId === 'string') {
+        if (params.action !== 'create' && typeof params.sessionId === 'string') {
           await this.touchRemoteWatch(from, params.sessionId)
         }
         try {

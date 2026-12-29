@@ -731,15 +731,27 @@ export class RemoteSessionReadModel {
         throw invalid('record must be an object')
       }
       const record = raw as Record<string, unknown>
-      const result =
+      const rawResult =
         typeof record.result === 'object' && record.result !== null && !Array.isArray(record.result)
-          ? (record.result as RemoteCommandOutcome)
+          ? (record.result as Record<string, unknown>)
+          : undefined
+      const result =
+        rawResult !== undefined &&
+        typeof rawResult.requestId === 'string' &&
+        typeof rawResult.sessionId === 'string' &&
+        (rawResult.outcome === 'accepted' ||
+          rawResult.outcome === 'refused' ||
+          rawResult.outcome === 'unknown') &&
+        (rawResult.code === undefined || typeof rawResult.code === 'string') &&
+        (rawResult.message === undefined || typeof rawResult.message === 'string')
+          ? (rawResult as unknown as RemoteCommandOutcome)
           : undefined
       if (
         (record.status !== 'attempted' &&
           record.status !== 'done' &&
           record.status !== 'unknown') ||
         typeof record.fingerprint !== 'string' ||
+        (record.result !== undefined && result === undefined) ||
         ((record.status === 'done' || record.status === 'unknown') && result === undefined) ||
         (record.stopTurn !== undefined &&
           record.stopTurn !== null &&

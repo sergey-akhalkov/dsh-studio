@@ -127,6 +127,9 @@ interface NodeFixture {
   readonly services: NonNullable<RemoteAgentsHostOptions['readModelServices']>
   readonly rename: ReturnType<typeof vi.fn>
   readonly prompt: ReturnType<typeof vi.fn>
+  readonly controller: {
+    readonly create: ReturnType<typeof vi.fn>
+  }
 }
 
 function makeServices(
@@ -142,7 +145,7 @@ function makeServices(
       sessionIds: [sessionId],
     },
   ]
-  const items = [{ sessionId, running: false }]
+  const items: { sessionId: string; running: boolean }[] = [{ sessionId, running: false }]
   const live = { id: sessionId, header: {}, events: [], snapshotEvents: () => [] }
   const rename = vi.fn(async ({ title }: { title: string }) => ({
     title: title.trim(),
@@ -163,6 +166,12 @@ function makeServices(
     rename,
     prompt,
     cancel: vi.fn(() => ({ accepted: true as const })),
+    create: vi.fn(async (request: { sessionId?: string }) => {
+      const created = request.sessionId ?? `created-${node}`
+      items.push({ sessionId: created, running: false })
+      workspaces[0]?.sessionIds.push(created)
+      return { sessionId: created }
+    }),
   }
   const registry = {
     list: () => workspaces,
@@ -187,7 +196,7 @@ function makeServices(
     } as never,
     workspaceRegistry: registry as never,
   }
-  return { services, rename, prompt }
+  return { services, rename, prompt, controller }
 }
 
 interface Address {
@@ -209,6 +218,7 @@ function createRuntime(
     readonly services: NodeFixture['services']
     readonly hasOwnerUi: boolean
     readonly maxBodyBytes?: number
+    readonly allowedWorkspaceIds?: readonly string[]
   },
 ): RemoteAgentsHostRuntime {
   const runtime = createRemoteAgentsHost({
@@ -225,6 +235,14 @@ function createRuntime(
     profileId: options.address.profileId,
     instanceId: options.address.instanceId,
     readModelServices: options.services,
+    ...(options.allowedWorkspaceIds === undefined
+      ? {}
+      : {
+          readModelAccess: {
+            allowedWorkspaceRoots: [],
+            allowedWorkspaceIds: options.allowedWorkspaceIds,
+          },
+        }),
     network: {
       host: '127.0.0.1',
       port: options.port,
@@ -376,6 +394,7 @@ describe('remote-agents Host gateway multi-PC session actions', () => {
       services: fixture1.services,
       hasOwnerUi: true,
       maxBodyBytes: 64 * 1024,
+      allowedWorkspaceIds: ['ws-n1'],
     })
     const n2 = createRuntime('n2', {
       stateDir: state2,
@@ -508,6 +527,24 @@ describe('remote-agents Host gateway multi-PC session actions', () => {
       },
     })
     expect(fixture1.rename).toHaveBeenCalledTimes(2)
+    const created = await routes.call({
+      node: 'local',
+      action: 'create',
+      requestId: 'create-local-1',
+      workspaceId: 'ws-n1',
+      sessionId: 'ra-candidate-local',
+      ...localAddress,
+    })
+    expect(created.body).toMatchObject({
+      ok: true,
+      outcome: {
+        requestId: 'create-local-1',
+        sessionId: 'ra-candidate-local',
+        outcome: 'accepted',
+        result: { sessionId: 'ra-candidate-local' },
+      },
+    })
+    expect(fixture1.controller.create).toHaveBeenCalledTimes(1)
 
     const renameBody = {
       node: 'n2',
