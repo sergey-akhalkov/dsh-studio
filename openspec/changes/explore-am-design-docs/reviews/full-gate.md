@@ -1,9 +1,10 @@
 # Full Gate
 
 - **Change**: `explore-am-design-docs`
-- **Implementation commit**: `9c8b81d3dbcc054800c8435241d4d9b16f1dfdf8`
-- **Tree measured**: `00a940582` (code identical to the implementation commit; later changes were
-  review evidence and task bookkeeping only)
+- **Implementation commit**: `847ad905524362e480cfbfe9292bc4cb1efb4660` (includes the fallback
+  repair made after integration review round 1)
+- **Tree measured**: `e9ec626a3` (final generated outputs and refreshed evidence; later changes
+  are review records and task bookkeeping only)
 - **Base**: merged `origin/main` `f6d9707f3` at `c5d695b97`; pinned DSH runtime `0.4.0-rc.1`;
   pinned `answer-me-with-html` 0.6.6 (`0cb929d`)
 
@@ -38,6 +39,10 @@
   with `git restore --worktree .`, `pnpm install --frozen-lockfile` restored the locked
   dependencies, and the tree was confirmed clean before rerunning the exact constituent commands
   above directly without lifecycle hooks. No DSH pin, spec, prototype or design file changed.
+- After the fallback repair (`847ad9055`), the same constituent commands were rerun on the final
+  tree: typecheck, lint, build, gen check, validate:repo, affected tests (25 files / 663 tests),
+  composition and pinned installer all passed; post-build diff was empty. Final evidence was
+  refreshed in `e9ec626a3` and no code changed afterward.
 
 ## Scope conclusion
 

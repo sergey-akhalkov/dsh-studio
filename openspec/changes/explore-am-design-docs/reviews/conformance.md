@@ -1,7 +1,7 @@
 # Conformance
 
 - **Change**: `explore-am-design-docs`
-- **Implementation commit**: `9c8b81d3dbcc054800c8435241d4d9b16f1dfdf8`
+- **Implementation commit**: `847ad905524362e480cfbfe9292bc4cb1efb4660`
 - **Plan reviewed at**: `665d384e9` (spec PASS, `reviews/spec-review.md`); lane 1 PASS at
   `reviews/lane-1.md`
 - **Final rendered evidence**: `reviews/ui/README.md`, `c4.html`, `uml.html` and screenshots
@@ -22,7 +22,7 @@
 | Design diff theme delivery — shipped asset, runtime path appended to Explore guidance, same path for rulebook, other skills unchanged | `assets/themes/design-diff.json`; package `files` entry; shared loader in `src/host/explore-guidance.ts`; `src/host/skills.ts` uses it for Explore only; `explore-guidance.test.ts` and `skill-provider.test.ts`; runtime path resolved from the built vendored module during evidence rendering | met |
 | Marker report installs approved palette — copy into confined `.tmp/answers/.am/themes/design-diff.json`, select `theme: design-diff` | Guidance text and assertions; theme asset and package test; evidence render installed the vendored theme asset into scratch `AM_HOME`, README records matching SHA-256; both rendered pages embed/use `design-diff` | met |
 | Blue warnings are not change markers — guidance explains shared `--warn`, blue warnings are not change markers, color alone does not carry severity | Guidance text and assertions; `reviews/ui/uml.html` warning callout computed border color `rgb(29, 95, 191)`; `uml-state-er-warning.png` and approved `uml.html` | met |
-| Theme installation unavailable — default theme plus disclosed palette limitation, not claimed as approved | Guidance text and assertion `do not claim the approved palette`; behavior is guidance-owned; no renderer fallback code was added | met |
+| Theme installation unavailable — default theme plus disclosed palette limitation in the reply, preserving the chat answer and any otherwise valid report | Guidance text and assertions `state the palette limitation in the reply` and `preserving the chat answer and the report if it is otherwise valid`; behavior is guidance-owned; no renderer fallback code was added | met |
 | Approved reference unchanged; deliverable has no new dependency/config/storage | Approved reference diff empty; implementation diff contains only guidance/asset/loader/tests/generated outputs; `package.json` adds one asset entry; no dependency or config change | met |
 
 ## Proposal goals
@@ -54,9 +54,10 @@
   affected tests (663 tests in 25 files), composition and installer passed; see
   `reviews/full-gate.md` for the exact results and the external latest-DSH `rc.2` validator
   caveat.
-- Final visual evidence was manually inspected at 1440 × 1000 with the final built/vendored
-  theme; no console errors, no page-level overflow, no clipping or overlapping content in the
-  recorded states. This is manual evidence, not automated visual regression.
+- Final visual evidence was refreshed after the fallback repair and manually inspected at
+  1440 × 1000 with the final built/vendored theme; no console errors, no page-level overflow, no
+  clipping or overlapping content in the recorded states. This is manual evidence, not automated
+  visual regression.
 - Guidance tests cannot mechanically prove future model compliance; the lane reviewer's
   non-blocking suggestion to add separate assertions for the hand-authored-diagram prohibition
   and full fallback is noted but not required for conformance. No upstream `answer-me-with-html`
