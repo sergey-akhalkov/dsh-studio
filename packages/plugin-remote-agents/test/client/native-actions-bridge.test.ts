@@ -332,6 +332,17 @@ function makeHarness() {
         })(),
     },
     workspace: {
+      follow: vi.fn((..._args: unknown[]) =>
+        (async function* () {
+          yield {
+            type: 'baseline',
+            items: [],
+            environments: [],
+            archivedSessionIds: [],
+            pinnedSessionIds: [],
+          }
+        })(),
+      ),
       create: vi.fn(async (_request: unknown) => ({
         ok: true,
         value: { workspace: {}, created: true },
@@ -408,16 +419,22 @@ function makeHarness() {
   }
   const scope = {
     get: (name: string) =>
-      ({
-        sessions: native,
-        workspaces,
-        remote,
-      })[name as 'sessions' | 'workspaces' | 'remote'],
+      name === 'workspaces'
+        ? {
+            list: workspaces.list,
+            environments: workspaces.environments,
+            checkResources: workspaces.checkResources,
+          }
+        : {
+            sessions: native,
+            remote,
+          }[name as 'sessions' | 'remote'],
     effect: () => () => undefined,
   }
   const spies = {
     sessionCreate: remote.session.create,
     sessionRename: remote.session.rename,
+    workspaceFollow: remote.workspace.follow,
     workspaceCreate: remote.workspace.create,
     workspaceRename: remote.workspace.rename,
     workspaceDelete: remote.workspace.delete,
@@ -482,6 +499,46 @@ describe('native remote actions and workspaces bridge', () => {
       })
       // Local source remains intact.
       expect(list.byId['local-1']).toMatchObject({ displayTitle: 'Local session' })
+    } finally {
+      h.bridge.dispose()
+    }
+  })
+
+  it('keeps local workspace follow as a synchronous async iterable after wrapping the namespace', async () => {
+    const h = makeHarness()
+    try {
+      const stream = h.remote.workspace.follow({}) as AsyncIterable<unknown>
+      expect(typeof (stream as { then?: unknown }).then).not.toBe('function')
+      expect(typeof stream[Symbol.asyncIterator]).toBe('function')
+      const frames: unknown[] = []
+      for await (const frame of stream) frames.push(frame)
+      expect(frames).toEqual([
+        {
+          type: 'baseline',
+          items: [],
+          environments: [],
+          archivedSessionIds: [],
+          pinnedSessionIds: [],
+        },
+      ])
+      expect(h.spies.workspaceFollow).toHaveBeenCalledWith({})
+    } finally {
+      h.bridge.dispose()
+    }
+  })
+
+  it('does not stack source or namespace wrappers when the service proxy identity changes', () => {
+    const h = makeHarness()
+    try {
+      const sync = (h.bridge as unknown as { syncNativeAdapters(): void }).syncNativeAdapters
+      sync.call(h.bridge)
+      sync.call(h.bridge)
+      const first = h.workspaces.list.getSnapshot()
+      const second = h.workspaces.list.getSnapshot()
+      expect(second).toBe(first)
+      const same = h.workspaces.environments.getSnapshot()
+      expect(h.workspaces.environments.getSnapshot()).toBe(same)
+      expect(h.calls).toHaveLength(0)
     } finally {
       h.bridge.dispose()
     }

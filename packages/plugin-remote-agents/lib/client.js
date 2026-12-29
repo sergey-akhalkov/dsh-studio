@@ -3748,15 +3748,15 @@ window.__ModuleLoader__.load({
       originalSet;
       uninstall = [];
       offCatalog;
-      wrappedNamespaces = /* @__PURE__ */ new WeakSet();
+      wrappedNamespaceFlags = /* @__PURE__ */ new Set();
       workspaceListeners = /* @__PURE__ */ new Set();
       archivedOverrides = /* @__PURE__ */ new Map();
       pinnedOverrides = /* @__PURE__ */ new Map();
       pendingInteractions = /* @__PURE__ */ new Map();
+      workspacesWrapped = false;
       lastWorkspaceView;
       lastEnvironmentView;
       wrappedWorkspacesService;
-      wrappedWorkspaces;
       adapterTimer;
       adapterUndo = [];
       get available() {
@@ -4018,6 +4018,7 @@ window.__ModuleLoader__.load({
             retainedBy: info.retainedBy,
             ...row.workspaceId === void 0 ? {} : { workspaceId: row.workspaceId },
             ...row.parentSessionId === void 0 ? {} : { parentSessionId: row.parentSessionId },
+            ...row.parentSessionId === void 0 ? {} : { parentId: row.parentSessionId },
             ...row.role === void 0 ? {} : { origin: row.role === "helper" ? "subagent" : void 0 },
             ...row.projectionValues === void 0 ? {} : { projectionValues: row.projectionValues },
             ...row.cwd === void 0 ? {} : { cwd: row.cwd }
@@ -4061,11 +4062,15 @@ window.__ModuleLoader__.load({
         } catch {
         }
       }
+      claimNamespace(key) {
+        if (this.wrappedNamespaceFlags.has(key)) return false;
+        this.wrappedNamespaceFlags.add(key);
+        return true;
+      }
       wrapSessionUiNamespace(namespace, kind) {
-        if (typeof namespace !== "object" || namespace === null || this.wrappedNamespaces.has(namespace)) {
+        if (typeof namespace !== "object" || namespace === null || !this.claimNamespace(`session-ui:${kind}`)) {
           return;
         }
-        this.wrappedNamespaces.add(namespace);
         const record = namespace;
         for (const key of Object.keys(record)) {
           const value = record[key];
@@ -4160,7 +4165,8 @@ window.__ModuleLoader__.load({
         };
       }
       wrapWorkspaces(service2) {
-        if (this.wrappedWorkspacesService === service2) return;
+        if (this.workspacesWrapped) return;
+        this.workspacesWrapped = true;
         this.wrappedWorkspacesService = service2;
         const record = service2;
         const undo = [];
@@ -4252,17 +4258,15 @@ window.__ModuleLoader__.load({
           };
           try {
             service2.checkResources = wrapped;
-            this.wrappedWorkspaces = service2;
             undo.push(() => {
               if (service2.checkResources === wrapped) service2.checkResources = original;
-              if (this.wrappedWorkspaces === service2) this.wrappedWorkspaces = void 0;
             });
           } catch {
-            this.wrappedWorkspaces = service2;
           }
         }
         this.adapterUndo.push(() => {
           for (const restore of undo.reverse()) restore();
+          this.workspacesWrapped = false;
           if (this.wrappedWorkspacesService === service2) this.wrappedWorkspacesService = void 0;
         });
       }
@@ -4522,10 +4526,9 @@ window.__ModuleLoader__.load({
         }
       }
       wrapUserQuestionsNamespace(namespace) {
-        if (typeof namespace !== "object" || namespace === null || this.wrappedNamespaces.has(namespace)) {
+        if (typeof namespace !== "object" || namespace === null || !this.claimNamespace("userQuestions")) {
           return;
         }
-        this.wrappedNamespaces.add(namespace);
         const record = namespace;
         for (const key of Object.keys(record)) {
           const value = record[key];
@@ -4586,10 +4589,9 @@ window.__ModuleLoader__.load({
         this.wrapSessionNamespaceInner(namespace);
       }
       wrapAgentPresetsNamespace(namespace) {
-        if (typeof namespace !== "object" || namespace === null || this.wrappedNamespaces.has(namespace)) {
+        if (typeof namespace !== "object" || namespace === null || !this.claimNamespace("agentPresets")) {
           return;
         }
-        this.wrappedNamespaces.add(namespace);
         const record = namespace;
         for (const key of Object.keys(record)) {
           const value = record[key];
@@ -4652,10 +4654,9 @@ window.__ModuleLoader__.load({
         }
       }
       wrapModelsNamespace(namespace) {
-        if (typeof namespace !== "object" || namespace === null || this.wrappedNamespaces.has(namespace)) {
+        if (typeof namespace !== "object" || namespace === null || !this.claimNamespace("models")) {
           return;
         }
-        this.wrappedNamespaces.add(namespace);
         const record = namespace;
         for (const key of Object.keys(record)) {
           const value = record[key];
@@ -4701,10 +4702,9 @@ window.__ModuleLoader__.load({
         }
       }
       wrapSessionNamespaceInner(namespace) {
-        if (typeof namespace !== "object" || namespace === null || this.wrappedNamespaces.has(namespace)) {
+        if (typeof namespace !== "object" || namespace === null || !this.claimNamespace("session")) {
           return;
         }
-        this.wrappedNamespaces.add(namespace);
         const record = namespace;
         const originalMethods = /* @__PURE__ */ new Map();
         for (const key of Object.keys(record)) {
@@ -5014,10 +5014,9 @@ window.__ModuleLoader__.load({
         })();
       }
       wrapWorkspaceNamespace(namespace) {
-        if (typeof namespace !== "object" || namespace === null || this.wrappedNamespaces.has(namespace)) {
+        if (typeof namespace !== "object" || namespace === null || !this.claimNamespace("workspace")) {
           return;
         }
-        this.wrappedNamespaces.add(namespace);
         const record = namespace;
         for (const key of Object.keys(record)) {
           const value = record[key];
@@ -5028,6 +5027,15 @@ window.__ModuleLoader__.load({
               return original(...args);
             }
             const request = args[0];
+            const workspaceId = typeof request.workspaceId === "string" ? request.workspaceId : void 0;
+            const beforeWorkspaceId = typeof request.beforeWorkspaceId === "string" ? request.beforeWorkspaceId : void 0;
+            const sessionId = typeof request.sessionId === "string" ? request.sessionId : void 0;
+            const beforeSessionId = typeof request.beforeSessionId === "string" ? request.beforeSessionId : void 0;
+            const environmentId = typeof request.environmentId === "string" ? request.environmentId : void 0;
+            const remote = workspaceId !== void 0 && decodeWorkspace(workspaceId) !== null || beforeWorkspaceId !== void 0 && decodeWorkspace(beforeWorkspaceId) !== null || sessionId !== void 0 && decodeTarget(sessionId) !== null || beforeSessionId !== void 0 && decodeTarget(beforeSessionId) !== null || environmentId !== void 0 && decodeEnvironment(environmentId) !== null || key === "create" && typeof request.path === "string" && this.isRemotePath(request.path) || key === "checkResources" && Array.isArray(request.resources) && request.resources.some(
+              (resource) => typeof resource === "object" && resource !== null && typeof resource.path === "string" && this.isRemotePath(resource.path)
+            );
+            if (!remote) return original(...args);
             return this.routeWorkspaceNamespace(key, request, original, args);
           };
           try {

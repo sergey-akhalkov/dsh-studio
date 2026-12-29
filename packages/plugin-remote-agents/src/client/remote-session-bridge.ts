@@ -1251,11 +1251,12 @@ export class RemoteSessionBridge {
   private readonly originalSet: NativeStore['set']
   private readonly uninstall: (() => void)[] = []
   private readonly offCatalog: () => void
-  private readonly wrappedNamespaces = new WeakSet<object>()
+  private readonly wrappedNamespaceFlags = new Set<string>()
   private readonly workspaceListeners = new Set<() => void>()
   private readonly archivedOverrides = new Map<string, boolean>()
   private readonly pinnedOverrides = new Map<string, boolean>()
   private readonly pendingInteractions = new Map<string, readonly BridgeInteraction[]>()
+  private workspacesWrapped = false
   private lastWorkspaceView:
     | { readonly local: unknown; readonly catalog: unknown; readonly merged: unknown }
     | undefined
@@ -1263,11 +1264,6 @@ export class RemoteSessionBridge {
     | { readonly local: unknown; readonly catalog: unknown; readonly merged: unknown }
     | undefined
   private wrappedWorkspacesService: unknown
-  private wrappedWorkspaces:
-    | {
-        checkResources?: (...args: unknown[]) => unknown
-      }
-    | undefined
   private adapterTimer: ReturnType<typeof setInterval> | undefined
   private readonly adapterUndo: (() => void)[] = []
 
@@ -1736,6 +1732,7 @@ export class RemoteSessionBridge {
         retainedBy: info.retainedBy,
         ...(row.workspaceId === undefined ? {} : { workspaceId: row.workspaceId }),
         ...(row.parentSessionId === undefined ? {} : { parentSessionId: row.parentSessionId }),
+        ...(row.parentSessionId === undefined ? {} : { parentId: row.parentSessionId }),
         ...(row.role === undefined
           ? {}
           : { origin: row.role === 'helper' ? 'subagent' : undefined }),
@@ -1803,15 +1800,20 @@ export class RemoteSessionBridge {
     }
   }
 
+  private claimNamespace(key: string): boolean {
+    if (this.wrappedNamespaceFlags.has(key)) return false
+    this.wrappedNamespaceFlags.add(key)
+    return true
+  }
+
   private wrapSessionUiNamespace(namespace: unknown, kind: 'forge' | 'worktree'): void {
     if (
       typeof namespace !== 'object' ||
       namespace === null ||
-      this.wrappedNamespaces.has(namespace)
+      !this.claimNamespace(`session-ui:${kind}`)
     ) {
       return
     }
-    this.wrappedNamespaces.add(namespace)
     const record = namespace as Record<string, unknown>
     for (const key of Object.keys(record)) {
       const value = record[key]
@@ -1922,7 +1924,8 @@ export class RemoteSessionBridge {
   }
 
   private wrapWorkspaces(service: { checkResources?: (...args: unknown[]) => unknown }): void {
-    if (this.wrappedWorkspacesService === service) return
+    if (this.workspacesWrapped) return
+    this.workspacesWrapped = true
     this.wrappedWorkspacesService = service
     const record = service as Record<string, unknown>
     const undo: (() => void)[] = []
@@ -2040,17 +2043,16 @@ export class RemoteSessionBridge {
       }
       try {
         service.checkResources = wrapped
-        this.wrappedWorkspaces = service
         undo.push(() => {
           if (service.checkResources === wrapped) service.checkResources = original
-          if (this.wrappedWorkspaces === service) this.wrappedWorkspaces = undefined
         })
       } catch {
-        this.wrappedWorkspaces = service
+        // A frozen service keeps its native behavior.
       }
     }
     this.adapterUndo.push(() => {
       for (const restore of undo.reverse()) restore()
+      this.workspacesWrapped = false
       if (this.wrappedWorkspacesService === service) this.wrappedWorkspacesService = undefined
     })
   }
@@ -2396,11 +2398,10 @@ export class RemoteSessionBridge {
     if (
       typeof namespace !== 'object' ||
       namespace === null ||
-      this.wrappedNamespaces.has(namespace)
+      !this.claimNamespace('userQuestions')
     ) {
       return
     }
-    this.wrappedNamespaces.add(namespace)
     const record = namespace as Record<string, unknown>
     for (const key of Object.keys(record)) {
       const value = record[key]
@@ -2471,11 +2472,10 @@ export class RemoteSessionBridge {
     if (
       typeof namespace !== 'object' ||
       namespace === null ||
-      this.wrappedNamespaces.has(namespace)
+      !this.claimNamespace('agentPresets')
     ) {
       return
     }
-    this.wrappedNamespaces.add(namespace)
     const record = namespace as Record<string, unknown>
     for (const key of Object.keys(record)) {
       const value = record[key]
@@ -2543,14 +2543,9 @@ export class RemoteSessionBridge {
   }
 
   private wrapModelsNamespace(namespace: unknown): void {
-    if (
-      typeof namespace !== 'object' ||
-      namespace === null ||
-      this.wrappedNamespaces.has(namespace)
-    ) {
+    if (typeof namespace !== 'object' || namespace === null || !this.claimNamespace('models')) {
       return
     }
-    this.wrappedNamespaces.add(namespace)
     const record = namespace as Record<string, unknown>
     for (const key of Object.keys(record)) {
       const value = record[key]
@@ -2611,14 +2606,9 @@ export class RemoteSessionBridge {
   }
 
   private wrapSessionNamespaceInner(namespace: unknown): void {
-    if (
-      typeof namespace !== 'object' ||
-      namespace === null ||
-      this.wrappedNamespaces.has(namespace)
-    ) {
+    if (typeof namespace !== 'object' || namespace === null || !this.claimNamespace('session')) {
       return
     }
-    this.wrappedNamespaces.add(namespace)
     const record = namespace as Record<string, unknown>
     const originalMethods = new Map<string, (...args: unknown[]) => unknown>()
     for (const key of Object.keys(record)) {
@@ -2987,14 +2977,9 @@ export class RemoteSessionBridge {
   }
 
   private wrapWorkspaceNamespace(namespace: unknown): void {
-    if (
-      typeof namespace !== 'object' ||
-      namespace === null ||
-      this.wrappedNamespaces.has(namespace)
-    ) {
+    if (typeof namespace !== 'object' || namespace === null || !this.claimNamespace('workspace')) {
       return
     }
-    this.wrappedNamespaces.add(namespace)
     const record = namespace as Record<string, unknown>
     for (const key of Object.keys(record)) {
       const value = record[key]
@@ -3009,6 +2994,34 @@ export class RemoteSessionBridge {
           return original(...args)
         }
         const request = args[0] as Record<string, unknown>
+        const workspaceId =
+          typeof request.workspaceId === 'string' ? request.workspaceId : undefined
+        const beforeWorkspaceId =
+          typeof request.beforeWorkspaceId === 'string' ? request.beforeWorkspaceId : undefined
+        const sessionId = typeof request.sessionId === 'string' ? request.sessionId : undefined
+        const beforeSessionId =
+          typeof request.beforeSessionId === 'string' ? request.beforeSessionId : undefined
+        const environmentId =
+          typeof request.environmentId === 'string' ? request.environmentId : undefined
+        const remote =
+          (workspaceId !== undefined && decodeWorkspace(workspaceId) !== null) ||
+          (beforeWorkspaceId !== undefined && decodeWorkspace(beforeWorkspaceId) !== null) ||
+          (sessionId !== undefined && decodeTarget(sessionId) !== null) ||
+          (beforeSessionId !== undefined && decodeTarget(beforeSessionId) !== null) ||
+          (environmentId !== undefined && decodeEnvironment(environmentId) !== null) ||
+          (key === 'create' &&
+            typeof request.path === 'string' &&
+            this.isRemotePath(request.path)) ||
+          (key === 'checkResources' &&
+            Array.isArray(request.resources) &&
+            request.resources.some(
+              (resource) =>
+                typeof resource === 'object' &&
+                resource !== null &&
+                typeof (resource as { readonly path?: unknown }).path === 'string' &&
+                this.isRemotePath((resource as { readonly path: string }).path),
+            ))
+        if (!remote) return original(...args)
         return this.routeWorkspaceNamespace(key, request, original, args)
       }
       try {
