@@ -118,10 +118,18 @@ export class GitWorkspaceCheckout {
         }
         const commit = safeCommit(request.commit);
         const workspacePath = resolve(request.workspacePath);
-        const toplevel = resolve(workspacePath, await this.git(workspacePath, ['rev-parse', '--show-toplevel']));
-        if (!isWithin(canonicalPath(toplevel), canonicalPath(workspacePath))) {
+        const gitToplevel = resolve(workspacePath, await this.git(workspacePath, ['rev-parse', '--show-toplevel']));
+        const canonicalWorkspace = canonicalPath(workspacePath);
+        const canonicalToplevel = canonicalPath(gitToplevel);
+        if (!isWithin(canonicalToplevel, canonicalWorkspace)) {
             throw new Error('workspace is outside its git repository');
         }
+        // Keep the caller's path representation (Windows 8.3 short names, case,
+        // or mount spelling) when mapping the git-reported root back to disk.
+        const upward = relative(canonicalToplevel, canonicalWorkspace)
+            .split(sep)
+            .filter((segment) => segment !== '' && segment !== '.');
+        const toplevel = upward.length === 0 ? workspacePath : resolve(workspacePath, ...upward.map(() => '..'));
         const resolvedCommit = await this.git(toplevel, ['rev-parse', '--verify', `${commit}^{commit}`]);
         const worktreeRoot = join(toplevel, WORKTREE_DIR);
         await this.excludeWorktreeDir(toplevel);
