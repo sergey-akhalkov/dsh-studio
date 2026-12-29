@@ -30,10 +30,13 @@ existing card silhouette and house tokens.
 
 **D1 — Percentage in the existing gutter, floored.** The gutter shows `Math.floor(done / total *
 100)%` over the `tasks` label, or a dash for no tasks. It keeps `completed/total tasks` in the
-gutter's native title so the exact counts remain available on hover. *Why:* the owner asked for the
-percentage on the left; flooring guarantees that work in progress never reads as 100%, while 100%
-appears only when every task is done. Percentages use `--dsw-alias-state-business-primary` while in
-progress, `--dsw-alias-state-success-primary` at 100%, and `--dsw-alias-label-tertiary` for the dash.
+visible gutter's native title and in a visually hidden span inside the same gutter, while the
+visible percentage and `tasks` label are `aria-hidden`; a focused row therefore announces the exact
+counts through its accessible name as well as showing the percentage. *Why:* the owner asked for
+the percentage on the left; flooring guarantees that work in progress never reads as 100%, while
+100% appears only when every task is done. Percentages use
+`--dsw-alias-state-business-primary` while in progress,
+`--dsw-alias-state-success-primary` at 100%, and `--dsw-alias-label-tertiary` for the dash.
 
 **D2 — No derived status words or dots on change cards.** Active cards no longer render a status
 dot/label row; archived cards no longer render an `archived` row. Group headings (`In progress`,

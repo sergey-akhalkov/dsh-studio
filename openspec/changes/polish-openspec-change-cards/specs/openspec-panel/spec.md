@@ -102,14 +102,15 @@ render no derived status tag while archived headers keep the archived tag and da
 
 A change card SHALL render a fixed-width completion gutter separated from the body by a hairline.
 The gutter SHALL state the floored percentage of completed tasks over a `tasks` label, or a dash
-when no tasks are written, and keep the exact completed/total counts in its title. It MUST NOT
-render a reviewed-by-AI count, review badge, status dot or tracking bar; it states task completion,
-not archive eligibility.
+when no tasks are written; it SHALL expose exact completed/total counts to hover and assistive
+technology, with the visible percentage and label hidden from assistive technology. It MUST NOT
+render a review count, badge, status dot or tracking bar; it states task completion, not archive
+eligibility.
 
 #### Scenario: Counts lead the row
 
 - **WHEN** an active change reports 3 of 12 tasks done
-- **THEN** its gutter states `25%` over `tasks`, its title names `3/12 tasks`, and the body states the name, purpose and navigation
+- **THEN** its gutter states `25%` over `tasks`, its title and screen-reader text name `3/12 tasks`, and the body states the name, purpose and navigation
 
 #### Scenario: No tasks written
 

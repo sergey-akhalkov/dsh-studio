@@ -8,20 +8,19 @@ tests; generated output and the final gate follow.
 **Owns:** `packages/plugin-openspec/src/client/index.tsx`,
 `packages/plugin-openspec/src/client/panel.ts`, `packages/plugin-openspec/test/panel.test.ts`
 
-- [ ] 1.1 RED — update and add failing row tests for the floored completion percentage in active
-  and archived gutters, the exact counts in its title, the dash with no tasks, `100%` only when all
-  tasks are done, absence of status labels/dots and active-detail status tag, the `Finish plan`
-  action, and the tasks navigation entry without a repeated total; verify the updated test file
-  fails against the old UI for the intended assertions.
-- [ ] 1.2 GREEN — implement the shared percentage gutter helper and remove derived status labels
-  and dots from the change cards, the active detail status tag, and the unused `phaseTone`/`phaseDot`
-  helpers; replace the planning status control with the `Finish plan` action and update the English
-  label map; run the narrow panel test and record the GREEN result. Then perform the bounded
-  simplification pass over the changed helper, markup and label map and record the result.
-- [ ] 1.3 Polish — apply the token-only card polish in `PANEL_CSS`: 72px centred gutter, 18px
-  percentage type with semantic progress colours, compact spacing, shipped `Button` actions, and
-  no status-row or dot rules; verify the CSS contract test and narrow panel test pass.
-- [ ] 1.4 Lane review — a fresh independent read-only reviewer checks tasks 1.1–1.3 against the
+- [ ] 1.1 Test-first implementation and polish — update and add failing row tests for the floored
+  completion percentage and exact counts in active and archived gutters (title plus
+  assistive-technology text), the dash with no tasks, `100%` only when all tasks are done, absence
+  of status labels/dots and active-detail status tag, the `Finish plan` action, and the tasks
+  navigation entry without a repeated total; verify RED against the old UI. Implement the shared
+  percentage gutter helper, remove derived status labels/dots, active-detail status tag and unused
+  `phaseTone`/`phaseDot` helpers, replace the planning status with `Finish plan`, update the label
+  map, and apply the token-only CSS polish (72px centred gutter, 18px percentage type with semantic
+  progress colours, compact spacing, shipped `Button` actions, no status-row/dot rules); verify GREEN
+  on the narrow panel and CSS contract tests. Then run the bounded behavior-preserving
+  simplification pass over the changed helper, markup, CSS and label map and record RED/GREEN and
+  the simplification result in the task progress note.
+- [ ] 1.2 Lane review — a fresh independent read-only reviewer checks task 1.1 against the
   delta spec and design, the changed code and tests, and records PASS or blockers in
   `openspec/changes/polish-openspec-change-cards/reviews/lane-1.md`.
 
@@ -44,7 +43,14 @@ tests; generated output and the final gate follow.
   integrated tree; record exact results.
 - [ ] 2.5 Integration review — a fresh independent read-only reviewer checks the combined tree, the
   conformance matrix and the rendered evidence, and records PASS or blockers in
-  `reviews/integration-review.md`.
-- [ ] 2.6 GIF / PR — record rendered visible evidence (or state why a GIF is not applicable) and,
-  only with the owner's explicit publication authorization, fetch the target branch, rebase, rerun
-  checks and open the PR; leave merging and spec sync/archive to the owner.
+  `reviews/integration-review.md`; new code, merges, conflicts, base updates or changed
+  comparison evidence invalidate PASS.
+- [ ] 2.6 GIF — record and inspect a sanitized GIF of the approved card scenario on the final tree
+  with no secrets or unrelated sessions, store it under `reviews/ui/`, and attach it to the PR;
+  without authorized upload, leave the PR task open and record why.
+- [ ] 2.7 PR — only with the owner's explicit publication authorization, fetch the target branch,
+  merge or rebase it into the working branch, resolve conflicts, rerun the full gate and refresh
+  the integration review and any affected lane review when code or the base changed, push and open
+  or update the PR with the change link, review records, gate results, GIF and deferred findings,
+  then confirm it is mergeable with no merge conflicts; leave merging, spec sync and archive to the
+  owner.
