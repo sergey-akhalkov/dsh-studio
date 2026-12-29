@@ -25,7 +25,7 @@
   both suites until PASS. Apply a bounded simplification pass after GREEN to this task's direct
   changes, keep behavior/contracts/tests, record `no safe simplification` if none exists, and
   rerun the suites after any simplification.
-- [ ] 1.2 Lane review — a fresh read-only reviewer checks task 1.1 against the delta spec and
+- [x] 1.2 Lane review — a fresh read-only reviewer checks task 1.1 against the delta spec and
   design, confirms the Update card data, lifecycle order, client type/summary change, tests and
   read-only behavior, and records PASS or blockers in
   `openspec/changes/add-openspec-update-rulebook/reviews/lane-1.md`.
