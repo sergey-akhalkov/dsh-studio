@@ -50,7 +50,7 @@
   scenario, and map every delta requirement and scenario, proposal goal and design decision to
   guidance, source, tests, rendered evidence and check evidence in
   `openspec/changes/add-openspec-update-rulebook/reviews/conformance.md`.
-- [ ] 2.4 Full gate — run `pnpm verify:changed` (static checks plus affected package tests,
+- [x] 2.4 Full gate — run `pnpm verify:changed` (static checks plus affected package tests,
   including the suites selected by the changed plugin files); if hooks change code or the
   platform base, rerun affected checks and review; record results in
   `openspec/changes/add-openspec-update-rulebook/reviews/full-gate.md`.
