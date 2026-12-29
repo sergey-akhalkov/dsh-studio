@@ -15,8 +15,9 @@ tests; generated output and the final gate follow.
   navigation entry without a repeated total; verify RED against the old UI. Implement the shared
   percentage gutter helper, remove derived status labels/dots, active-detail status tag and unused
   `phaseTone`/`phaseDot` helpers, replace the planning status with `Finish plan`, update the label
-  map, and apply the token-only CSS polish (72px centred gutter, 18px percentage type with semantic
-  progress colours, compact spacing, shipped `Button` actions, no status-row/dot rules); verify GREEN
+  map, and apply the token-only CSS polish (72px centred gutter, shipped `--dsw-font-m-18`
+  percentage type — 16px/28px in the installed host — with semantic progress colours, compact
+  spacing, shipped `Button` actions, no status-row/dot rules); verify GREEN
   on the narrow panel and CSS contract tests. Then run the bounded behavior-preserving
   simplification pass over the changed helper, markup, CSS and label map and record RED/GREEN and
   the simplification result in the task progress note.

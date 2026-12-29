@@ -53,8 +53,9 @@ archived tag and date remain useful provenance in a read-only tab.
 `tasks not written yet` beside a `Finish plan` text button using the existing repair callback and
 warning tone. *Why:* the repair path stays discoverable without inventing another status label.
 
-**D5 — Token-only polish.** The gutter becomes a centred 72px column with the shipped 18px
-percentage type, an 11px uppercase `tasks` label, and the existing hairline divider. Card body
+**D5 — Token-only polish.** The gutter becomes a centred 72px column with the shipped
+`--dsw-font-m-18` token (16px/28px in the installed DSH host), an 11px uppercase `tasks` label,
+and the existing hairline divider. Card body
 spacing stays on the existing padding/gap scale. Apply and Archive use the shipped `Button` with
 `outline` for the enabled action and `ghost` for the disabled action. The `tasks` navigation entry
 drops its repeated total. *Why:* aligns the card with the rest of the host, emphasizes the next

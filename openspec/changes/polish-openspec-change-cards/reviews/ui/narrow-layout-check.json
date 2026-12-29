@@ -1,0 +1,20 @@
+{
+  "innerWidth": 360,
+  "clientWidth": 360,
+  "scrollWidth": 360,
+  "scrollHeight": 900,
+  "maxRowRight": 348,
+  "minRowLeft": 12,
+  "offscreenButtons": 0,
+  "rows": 5,
+  "gutters": [
+    "62%",
+    "88%",
+    "—",
+    "100%",
+    "100%"
+  ],
+  "facts": [
+    "tasks not written yetFinish plan"
+  ]
+}

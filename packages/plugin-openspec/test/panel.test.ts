@@ -3134,6 +3134,14 @@ describe('OpenSpec root view', () => {
     expect(textOf(gutter)).toContain('66%')
     expect(textOf(gutter)).toContain('tasks')
     expect(textOf(gutter)).toContain('6/9 tasks')
+    const percent = nodes(gutter).find(
+      (node) => node.props.className === 'dsh-openspec-change-percent',
+    )
+    expect(percent?.props.title).toBe('6/9 tasks')
+    const srCount = nodes(gutter).find(
+      (node) => node.props.className === 'dsh-openspec-visually-hidden',
+    )
+    expect(textOf(srCount)).toBe('6/9 tasks')
     expect(textOf(card)).not.toContain('applying')
     expect(textOf(card)).not.toContain('reviewed by AI')
     expect(textOf(card)).not.toContain('AI spec review')
@@ -6459,7 +6467,7 @@ describe('OpenSpec panel snapshot paint', () => {
     ;(observation.props.refreshRow as (name: string) => void)('add-auth')
     await settle()
     body.render()
-    expect(textOf(rootTree())).toContain('2/2')
+    expect(textOf(rootTree())).toContain('100%')
     // The delayed v1 totals reply still resolves the counter once the version is adopted.
     delayedTotals.resolve(
       response({ counts: { archived: 3 }, pending: [], workspace: 'w', version: 1 }),
@@ -6764,7 +6772,7 @@ describe('OpenSpec panel snapshot paint', () => {
       expect(rowUrls[0]).toContain('observe=')
       expect(rowUrls[1]).toContain('observe=')
       expect(rowUrls[1]).not.toBe(rowUrls[0])
-      expect(textOf(RootView(viewProps(body.tree, RootView) as never))).toContain('2/2')
+      expect(textOf(RootView(viewProps(body.tree, RootView) as never))).toContain('100%')
 
       // The held first verification completes last and cannot restore 1/2.
       held.resolve(response({ row: activeRow, workspace: 'w', version: 2 }))
@@ -6772,7 +6780,7 @@ describe('OpenSpec panel snapshot paint', () => {
       body.render()
       await settle()
       body.render()
-      expect(textOf(RootView(viewProps(body.tree, RootView) as never))).toContain('2/2')
+      expect(textOf(RootView(viewProps(body.tree, RootView) as never))).toContain('100%')
       for (const watch of watches.values()) watch.destroy()
       mounted.destroy()
       body.destroy()
@@ -6958,7 +6966,7 @@ describe('OpenSpec panel snapshot paint', () => {
           .find((url) => url.includes('row=add-auth')),
       )
       expect(rowUrl).not.toContain('fresh=1')
-      expect(rootText()).toContain('2/2')
+      expect(rootText()).toContain('100%')
       root.destroy()
       body.destroy()
     } finally {
@@ -7960,7 +7968,7 @@ describe('OpenSpec tab bodies', () => {
     body.render()
     await settle()
     body.render()
-    expect(textOf(view())).toContain('0/1')
+    expect(textOf(view())).toContain('0%')
 
     // The verify fails with the displayed version at 0; another session's read
     // then lands at version 1 with 0/1, while the CLI moves to 1/1.
@@ -8388,12 +8396,13 @@ describe('OpenSpec live observation', () => {
       await settle()
       body.render()
       expect(textOf(RootView(viewProps(body.tree, RootView) as never))).toContain('Newer write')
-      expect(textOf(RootView(viewProps(body.tree, RootView) as never))).toContain('2/3')
+      expect(textOf(RootView(viewProps(body.tree, RootView) as never))).toContain('66%')
       pendingRows[0]?.resolve(older)
       await settle()
       body.render()
       expect(textOf(RootView(viewProps(body.tree, RootView) as never))).toContain('Newer write')
       expect(textOf(RootView(viewProps(body.tree, RootView) as never))).not.toContain('Older write')
+      expect(textOf(RootView(viewProps(body.tree, RootView) as never))).not.toContain('33%')
       // No archive, Specs or unnamed-list read ran for the writes.
       expect(listCalls()).toBe(2)
       destroyWatches(watches)
@@ -10169,6 +10178,14 @@ describe('OpenSpec panel visual contract', () => {
     expect(textOf(gutter)).toContain('66%')
     expect(textOf(gutter)).toContain('tasks')
     expect(textOf(gutter)).toContain('6/9 tasks')
+    const percent = nodes(gutter).find(
+      (node) => node.props.className === 'dsh-openspec-change-percent',
+    )
+    expect(percent?.props.title).toBe('6/9 tasks')
+    const srCount = nodes(gutter).find(
+      (node) => node.props.className === 'dsh-openspec-visually-hidden',
+    )
+    expect(textOf(srCount)).toBe('6/9 tasks')
     expect(textOf(card)).toContain('add-auth')
     expect(textOf(card)).not.toContain('applying')
     expect(textOf(card)).not.toContain('complete')
@@ -10324,6 +10341,44 @@ describe('OpenSpec panel visual contract', () => {
     expect(taskPercent({ completedTasks: 9, totalTasks: 9 })).toBe(100)
     expect(taskPercent({ completedTasks: 12, totalTasks: 9 })).toBe(100)
     expect(taskPercent({ completedTasks: 1, totalTasks: 0 })).toBeNull()
+  })
+
+  it('keeps the row focusable and wraps facts without horizontal scrolling at narrow widths', () => {
+    const tree = RootView(
+      rootProps({
+        changes: {
+          phase: 'ready',
+          value: listOf([
+            row(
+              'add-auth',
+              'in-progress',
+              6,
+              9,
+              { proposal: true, design: true, tasks: true, specs: 2 },
+              { phase: 'applying', requirementCount: 2 },
+            ),
+          ]),
+        },
+        now: NOW,
+      }),
+    )
+    const card = cardButtons(tree)[0]
+    if (card === undefined) throw new Error('card missing')
+    expect(card.props.role).toBe('button')
+    expect(card.props.tabIndex).toBe(0)
+    const rowCss = /\.dsh-openspec-change-row \{([^}]*)\}/.exec(PANEL_CSS)?.[1] ?? ''
+    expect(rowCss).toContain('grid-template-columns: 72px minmax(0, 1fr)')
+    expect(rowCss).toContain('min-width: 0')
+    const bodyCss = /\.dsh-openspec-change-body \{([^}]*)\}/.exec(PANEL_CSS)?.[1] ?? ''
+    expect(bodyCss).toContain('min-width: 0')
+    const factsCss = /\.dsh-openspec-change-facts \{([^}]*)\}/.exec(PANEL_CSS)?.[1] ?? ''
+    expect(factsCss).toContain('flex-wrap: wrap')
+    const navCss = /\.dsh-openspec-change-nav \{([^}]*)\}/.exec(PANEL_CSS)?.[1] ?? ''
+    expect(navCss).toContain('flex-wrap: wrap')
+    expect(navCss).toContain('min-width: 0')
+    const actionsCss = /\.dsh-openspec-change-actions \{([^}]*)\}/.exec(PANEL_CSS)?.[1] ?? ''
+    expect(actionsCss).toContain('min-width: 0')
+    expect(PANEL_CSS).not.toMatch(/outline\s*:\s*none/)
   })
 
   it('ships no literal colour in the panel CSS and uses the theme tokens', () => {
