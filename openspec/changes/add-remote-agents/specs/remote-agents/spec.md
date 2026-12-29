@@ -443,7 +443,7 @@ A lead session's Session panel SHALL include `Remote subordinary agents` after `
 
 ### Requirement: Remote session identity and selection
 
-Remote rows SHALL open the real session in the native Conversation (the stock Chat view and composer) through the plugin's remote session bridge, keyed by composite identity of cluster, node, DSH profile or instance, and workspace or session id; names and paths are not identity. Local sessions MUST open through `uiWorkspace.openSession` and are highlighted only while the native Conversation is active. Remote rows are highlighted only while that bridged Conversation is active and the address matches. Remote ids MUST NOT become durable local sessions, activities or the Subagents catalog.
+Remote rows SHALL open the real session in the native Conversation through the plugin's remote session bridge, keyed by composite identity of cluster, node, DSH profile or instance, and workspace or session id; names and paths are not identity. Local sessions MUST open through `uiWorkspace.openSession`. Remote rows are highlighted only while their bridged Conversation is active; remote ids MUST NOT become durable local sessions, activities or Subagents catalog entries.
 
 #### Scenario: Open a helper from the relation section
 
