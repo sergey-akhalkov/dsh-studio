@@ -63,5 +63,20 @@ rule; `changeNav` renders `tasks N` when a total exists. Tests updated (panel 23
 `pnpm check` 277 passed / 1 skipped files, 3648 passed / 5 skipped tests), delta/design/proposal/
 tasks/conformance refreshed, fixture PNG/GIF regenerated from the exact current `PANEL_CSS` and
 host tokens, and generated bundles refreshed. The reviewer verified no stale caption/total wording
-remains and reported PASS with no blockers. The follow-up is committed on the branch and not
-released; release remains a separate owner request.
+remains and reported PASS with no blockers. The follow-up was later released as `11.0.0-rc103`
+after the owner's explicit release request and another base refresh, recorded below.
+
+## Follow-up release-base refresh
+
+- **Commit**: `d131b1e524c09d27b4a6766518d5cacdabf1efa6` (`release: v11.0.0-rc103`)
+- **Base**: `origin/main` at `10c771b64d8ed8ff00ea840cc78cc15ca87255c0` (`v11.0.0-rc102`), merged
+  in `6dac5c1ba` with no conflicts
+- **Reviewer**: same independent read-only `integration-reviewer-cards` session
+- **Verdict**: PASS
+
+The merged tree passed `pnpm check` (277 passed / 1 skipped test files; 3649 passed / 5 skipped
+tests). The reviewer verified the card tweak source/tests/evidence were unchanged since
+`b5095d380`, main's changes were limited to reviewed remote-agents code and version bumps,
+generated bundles are consistent, and all package/lockfile/setup versions are `11.0.0-rc103`.
+After rc102 CI succeeded, the release was pushed, CI/publish/release/close-issues succeeded,
+dogfood passed, the profile was backed up and rolled out via `plugin_manager` to `11.0.0-rc103`.

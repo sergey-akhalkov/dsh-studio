@@ -51,7 +51,8 @@ tests; generated output and the final gate follow.
   inspection result in `reviews/ui/README.md`.
 - [x] 2.7 Release — fetch `origin/main` and update the working branch from it; rerun required
   checks and renew integration review if the base changed. After green checks run
-  `pnpm release:prepare --version 11.0.0-rc100` (or the next rc if main advanced), stage the
+  `pnpm release:prepare --version 11.0.0-rc100` (and later `11.0.0-rc103` for the follow-up
+  caption/total tweak, using the next rc when main advanced), stage the
   prepared tree, verify `git diff --exit-code`, commit the release bump, push to `main` and verify
   CI, the `v<version>` tag, the published package and the plugin index. Then run `pnpm dogfood`,
   back up the profile files, apply the released setup in-process through `plugin_manager`
