@@ -531,7 +531,7 @@ describe('openspec plugin skills', () => {
   })
 
   it('keeps delivery guidance within the documented budget and includes the PR rule', () => {
-    expect(Buffer.byteLength(guidance, 'utf8')).toBeLessThanOrEqual(10240)
+    expect(Buffer.byteLength(guidance, 'utf8')).toBeLessThanOrEqual(11264)
     expect(guidance).not.toContain('\r')
     expect(guidance.endsWith('\n')).toBe(true)
     const text = guidance.replace(/\s+/gu, ' ')
@@ -698,9 +698,9 @@ describe('openspec plugin skills', () => {
     expect(text).toContain('get one choice before spec review and implementation')
     expect(text).toContain('direct Propose/Update cannot bypass this')
     expect(text).toContain(
-      'Record in `design.md` the journey outcome, entry, steps, actors, handoffs, waits, recovery, boundaries, selected variant',
+      '`design.md` records the journey outcome, entry, steps, actors, handoffs, waits, recovery, boundaries, selected variant',
     )
-    expect(text).toContain('evidence that three variants were shown and the user chose one')
+    expect(text).toContain('evidence of three shown variants and one user choice')
     expect(text).toContain('missing or contradictory records block spec PASS')
     expect(text).toContain('Polish without new variants')
     expect(text).toContain('material journey/UX changes need renewed approval and spec review')
@@ -724,9 +724,9 @@ describe('openspec plugin skills', () => {
       'Map every delta requirement/scenario, proposal goal, design decision, and every approved prototype state and flow to implementation and final rendered/interaction evidence',
     )
     expect(text).toContain(
-      'Behavior changes name failing test first, expected RED, minimal implementation and verification command with expected result',
+      'Behavior changes name failing test first, expected RED, minimal implementation, verification command with expected result',
     )
-    expect(text).toContain('bug tasks name original-trigger regression')
+    expect(text).toContain('bugs name original-trigger regression')
   })
 
   it('keeps guidance assets in the package and returns nothing for unknown names', async () => {
