@@ -1212,4 +1212,76 @@ describe('native remote actions and workspaces bridge', () => {
       h.bridge.dispose()
     }
   })
+
+  it('refuses actions the owning PC does not advertise before sending them', async () => {
+    const h = makeHarness()
+    try {
+      const snapshot = h.host.catalog.getSnapshot() as unknown as {
+        peers: {
+          nodeId: string
+          catalog: { capabilities: Record<string, boolean> } & Record<string, unknown>
+        }[] &
+          Record<string, unknown>[]
+      }
+      const peer = snapshot.peers[0]
+      if (peer === undefined) throw new Error('missing peer fixture')
+      const next = {
+        ...snapshot,
+        peers: [
+          {
+            ...peer,
+            catalog: {
+              ...peer.catalog,
+              capabilities: {
+                ...peer.catalog.capabilities,
+                fork: false,
+                prompt: false,
+                upload: false,
+              },
+            },
+          },
+        ],
+      }
+      h.host.catalog.set(next as never)
+      await expect(
+        h.remote.session.fork({ sessionId: encodedSession, atSeq: 2 }),
+      ).resolves.toMatchObject({
+        ok: false,
+        error: { code: 'capability-unavailable', message: expect.stringContaining('fork') },
+      })
+      const uploaded = (await h.fileUpload.upload(
+        encodedSession,
+        new Uint8Array([1]),
+        'note.txt',
+      )) as { ok: boolean; error?: { code: string; message: string } }
+      expect(uploaded).toMatchObject({
+        ok: false,
+        error: { code: 'capability-unavailable' },
+      })
+      const id = h.bridge.openTarget({ nodeId: 'pc-b', sessionId: 's-1', title: 'Remote task' })
+      const session = h.manager.get(id) as unknown as {
+        prompt(
+          content: unknown[],
+          mode: string,
+        ): Promise<{
+          ok: boolean
+          error?: { code: string; message: string }
+        }>
+      }
+      await expect(
+        session.prompt([{ type: 'text', text: 'hello' }], 'queue'),
+      ).resolves.toMatchObject({
+        ok: false,
+        error: { code: 'capability-unavailable' },
+      })
+      expect(h.calls).toHaveLength(0)
+      await expect(
+        h.remote.session.rename({ sessionId: encodedSession, title: 'Still supported' }),
+      ).resolves.toMatchObject({ ok: true })
+      expect(h.calls).toHaveLength(1)
+      expect(h.calls[0]).toMatchObject({ action: 'rename', sessionId: 's-1' })
+    } finally {
+      h.bridge.dispose()
+    }
+  })
 })

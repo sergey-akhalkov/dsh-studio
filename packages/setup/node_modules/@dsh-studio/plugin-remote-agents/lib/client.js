@@ -2825,6 +2825,26 @@ window.__ModuleLoader__.load({
 
     // packages/plugin-remote-agents/src/client/remote-session-bridge.ts
     var REMOTE_ID_PREFIX = "ra-";
+    var ACTION_CAPABILITIES = {
+      create: "create",
+      prompt: "prompt",
+      rename: "rename",
+      fork: "fork",
+      stop: "stop",
+      archive: "archive",
+      unarchive: "unarchive",
+      pin: "pin",
+      unpin: "unpin",
+      reorder: "reorder",
+      search: "search",
+      updateQueue: "queue",
+      resumeQueue: "steerQueue",
+      selectModel: "selectModel",
+      command: "command",
+      attachment: "attachment",
+      upload: "upload",
+      uploadImage: "uploadImage"
+    };
     var NativeEventError = class extends Error {
       name = "NativeEventError";
       code = "invalid-native-event";
@@ -3478,6 +3498,14 @@ window.__ModuleLoader__.load({
         if (content.length > 0 && plainTextOnly && text.trim() === "") {
           return failure("empty-prompt", "Prompt text is required");
         }
+        const unavailable = this.bridge.capabilityRefusal(this.target.nodeId, {
+          action: "prompt",
+          mode
+        });
+        if (unavailable !== void 0) {
+          this.publish({ promptError: { op: "send", error: unavailable } });
+          return failure(unavailable.code, unavailable.message);
+        }
         let response;
         if (plainTextOnly && mode === "queue") {
           try {
@@ -3530,6 +3558,8 @@ window.__ModuleLoader__.load({
       }
       async act(body, signal) {
         const payload = { sessionId: this.target.sessionId, ...body };
+        const unavailable = this.bridge.capabilityRefusal(this.target.nodeId, payload);
+        if (unavailable !== void 0) return { ok: false, error: unavailable };
         const { requestId, signature } = this.bridge.requestIdFor(this.target.nodeId, payload);
         try {
           const outcome = await sessionAction(
@@ -4714,6 +4744,21 @@ window.__ModuleLoader__.load({
           ...catalog?.instanceId === void 0 ? {} : { instanceId: catalog.instanceId }
         };
       }
+      capabilityRefusal(nodeId, body) {
+        const action = body.action;
+        if (typeof action !== "string") return void 0;
+        let capability = ACTION_CAPABILITIES[action];
+        if (capability === void 0) return void 0;
+        if (action === "prompt" && body.mode === "steer") capability = "steer";
+        const snapshot = this.host.catalog.getSnapshot();
+        const localNodeId = this.host.state.getSnapshot().localNodeId;
+        const catalog = nodeId === localNodeId ? snapshot.local : snapshot.peers.find((peer) => peer.nodeId === nodeId)?.catalog;
+        if (catalog?.capabilities?.[capability] !== false) return void 0;
+        return {
+          code: "capability-unavailable",
+          message: `The owning PC does not advertise ${capability} for this session.`
+        };
+      }
       requestIdFor(nodeId, body) {
         if (typeof body.requestId === "string" && body.requestId !== "") {
           return { requestId: body.requestId };
@@ -4733,6 +4778,8 @@ window.__ModuleLoader__.load({
         }
       }
       async performRemoteAction(nodeId, body, signal) {
+        const unavailable = this.capabilityRefusal(nodeId, body);
+        if (unavailable !== void 0) return { ok: false, error: unavailable };
         const { requestId, signature } = this.requestIdFor(nodeId, body);
         try {
           const outcome = await sessionAction(

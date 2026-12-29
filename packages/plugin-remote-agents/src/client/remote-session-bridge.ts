@@ -25,12 +25,34 @@ import type {
   HistoryEvent,
   ProjectionBaseline,
   RemoteCatalog,
+  RemoteCatalogCapabilities,
   RemoteTarget,
   SessionOpenResult,
   SessionUiSnapshot,
 } from './types.js'
 
 const REMOTE_ID_PREFIX = 'ra-'
+
+const ACTION_CAPABILITIES: Readonly<Record<string, keyof RemoteCatalogCapabilities>> = {
+  create: 'create',
+  prompt: 'prompt',
+  rename: 'rename',
+  fork: 'fork',
+  stop: 'stop',
+  archive: 'archive',
+  unarchive: 'unarchive',
+  pin: 'pin',
+  unpin: 'unpin',
+  reorder: 'reorder',
+  search: 'search',
+  updateQueue: 'queue',
+  resumeQueue: 'steerQueue',
+  selectModel: 'selectModel',
+  command: 'command',
+  attachment: 'attachment',
+  upload: 'upload',
+  uploadImage: 'uploadImage',
+}
 
 class NativeEventError extends Error {
   override readonly name = 'NativeEventError'
@@ -934,6 +956,14 @@ class RemoteSession {
     if (content.length > 0 && plainTextOnly && text.trim() === '') {
       return failure('empty-prompt', 'Prompt text is required')
     }
+    const unavailable = this.bridge.capabilityRefusal(this.target.nodeId, {
+      action: 'prompt',
+      mode,
+    })
+    if (unavailable !== undefined) {
+      this.publish({ promptError: { op: 'send', error: unavailable } })
+      return failure(unavailable.code, unavailable.message)
+    }
     let response: Awaited<ReturnType<RemoteSession['act']>>
     if (plainTextOnly && mode === 'queue') {
       try {
@@ -999,6 +1029,8 @@ class RemoteSession {
     | { readonly ok: false; readonly error: { readonly code: string; readonly message: string } }
   > {
     const payload = { sessionId: this.target.sessionId, ...body }
+    const unavailable = this.bridge.capabilityRefusal(this.target.nodeId, payload)
+    if (unavailable !== undefined) return { ok: false, error: unavailable }
     const { requestId, signature } = this.bridge.requestIdFor(this.target.nodeId, payload)
     try {
       const outcome = await sessionAction(
@@ -2621,6 +2653,28 @@ export class RemoteSessionBridge {
     }
   }
 
+  capabilityRefusal(
+    nodeId: string,
+    body: Record<string, unknown>,
+  ): { readonly code: string; readonly message: string } | undefined {
+    const action = body.action
+    if (typeof action !== 'string') return undefined
+    let capability = ACTION_CAPABILITIES[action]
+    if (capability === undefined) return undefined
+    if (action === 'prompt' && body.mode === 'steer') capability = 'steer'
+    const snapshot = this.host.catalog.getSnapshot()
+    const localNodeId = this.host.state.getSnapshot().localNodeId
+    const catalog =
+      nodeId === localNodeId
+        ? snapshot.local
+        : snapshot.peers.find((peer) => peer.nodeId === nodeId)?.catalog
+    if (catalog?.capabilities?.[capability] !== false) return undefined
+    return {
+      code: 'capability-unavailable',
+      message: `The owning PC does not advertise ${capability} for this session.`,
+    }
+  }
+
   requestIdFor(
     nodeId: string,
     body: Record<string, unknown>,
@@ -2655,6 +2709,8 @@ export class RemoteSessionBridge {
     | { readonly ok: true; readonly result: unknown }
     | { readonly ok: false; readonly error: { readonly code: string; readonly message: string } }
   > {
+    const unavailable = this.capabilityRefusal(nodeId, body)
+    if (unavailable !== undefined) return { ok: false, error: unavailable }
     const { requestId, signature } = this.requestIdFor(nodeId, body)
     try {
       const outcome = await sessionAction(
