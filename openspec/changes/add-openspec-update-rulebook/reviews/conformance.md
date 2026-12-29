@@ -19,16 +19,16 @@ file and added no artifact or gate.
 | Requirement / scenario | Result | Evidence |
 | --- | --- | --- |
 | Plugin settings rulebook with plugin-managed workflows (modified: includes Update) | met | `src/host/rulebook.ts:4,57-122` returns Explore, Propose, Update, Apply, Archive; `src/client/panel.ts:188` widens the client id union; `src/client/index.tsx:239` row summary names Update |
-| Settings available for both installation forms | met | Existing rulebook route and panel settings tests remain green (`test/rulebook.test.ts:125-287`, `test/panel.test.ts:2270-2342`); route registration unchanged |
+| Settings available for both installation forms | met | Registration entries for setup and direct bundle are at `src/client/index.tsx:514-528`; `test/panel.test.ts:2009-2013` asserts both keys, and the settings render test at `test/panel.test.ts:2270-2342` remains green |
 | Explore delivered guidance and scope | met | Existing Explore rulebook entry and assertions unchanged; `test/rulebook.test.ts:36-48`; full suite passes |
 | Propose shows delivery guidance | met | Existing Propose entry and assertions unchanged; `test/rulebook.test.ts:53-76`; full suite passes |
 | Apply shows delivery guidance | met | Existing Apply entry and assertions unchanged; `test/rulebook.test.ts:99-114`; full suite passes |
 | Update shows polish rules and command | met | `src/host/rulebook.ts:90-107` adds id `update`, label `Update`, skill `openspec-update-change`, draft `/openspec-update-change <name>`, custom true, instructions summary and four notes; `test/rulebook.test.ts:30-35,73-98` asserts order, fields and clauses; `test/panel.test.ts:2305-2316,2346-2355` asserts the rendered command/content; rendered evidence `reviews/ui/rulebook-update.png` and `reviews/ui/rulebook-update-context.png` show the Update card in the actual settings page |
 | Row summary lists Update | met | `src/client/index.tsx:239`; `test/panel.test.ts:241,2357-2361` asserts the summary view names `Explore, Propose, Update, Apply, and Archive` |
 | Archive remains official-only with retained safeguards | met | Existing Archive entry/assertions unchanged; `test/rulebook.test.ts:105-121`; full suite passes |
-| Runtime summary is observational | met | Existing runtime rendering unchanged; rulebook route tests assert no acquire/refresh (`test/rulebook.test.ts:125-185`) |
-| Reading and retrying have no triggers | met | Existing route tests assert no acquire/refresh; no runtime/session code changed |
-| Rulebook data is missing or unavailable | met | Existing panel error/Retry test `test/panel.test.ts:2344-2368` and rulebook route tests remain green |
+| Runtime summary is observational | met | Runtime summary rendering is at `src/client/index.tsx:883-900`; rulebook route tests assert no acquire/refresh (`test/rulebook.test.ts:210-211`) |
+| Reading and retrying have no triggers | met | Existing route tests assert no acquire/refresh (`test/rulebook.test.ts:210-211`); no runtime/session code changed |
+| Rulebook data is missing or unavailable | met | Existing panel error/Retry test `test/panel.test.ts:2363-2381` asserts the error, Retry function and second fetch at `2371-2379`; rulebook route tests remain green |
 
 ## Proposal goals, design decisions and non-goals
 
