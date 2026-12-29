@@ -688,6 +688,33 @@ describe('openspec plugin skills', () => {
     )
   })
 
+  it('requires journey-first delivery and a final UI and journey audit before PR', () => {
+    const text = guidance.replace(/\s+/gu, ' ')
+    expect(text).toContain("Don't Make Me Think")
+    expect(text).toContain('product-consistent pixel-perfect UI')
+    expect(text).toContain('at least three complete, structurally different journey variants')
+    expect(text).toContain('chosen by the user before spec review and implementation')
+    expect(text).toContain('direct Propose/Update cannot bypass this')
+    expect(text).toContain(
+      '`design.md` records the journey, states, selection and tracked reference',
+    )
+    expect(text).toContain('Polish without new variants')
+    expect(text).toContain('material journey/UX changes need renewed approval and spec review')
+    expect(text).toContain('the recorded journey with variant-selection evidence')
+    expect(text).toContain('audits final rendered UI and whole user journey')
+    expect(text).toContain('product consistency')
+    expect(text).toContain(
+      'concrete visible defects and justified in-scope simplifications block PASS',
+    )
+    expect(text).toContain('any code change invalidates PASS and requires re-review')
+    expect(text).toContain('GIF pass is a final first-time-user audit')
+    expect(text).toContain('repeat integration review after code changes')
+    expect(text).toContain('re-record the final GIF before PR')
+    expect(text).toContain('Never hide rough steps or attach a stale GIF')
+    expect(text).toContain('apply the same rule to PR updates')
+    expect(text).toContain('for none, state why GIF is not applicable')
+  })
+
   it('keeps guidance assets in the package and returns nothing for unknown names', async () => {
     const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8')) as {
       files: string[]
