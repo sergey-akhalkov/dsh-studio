@@ -129,6 +129,10 @@ export interface RemoteSessionRow {
 export interface RemoteCatalog {
   readonly nodeId: string
   readonly hostName?: string
+  readonly services?: {
+    readonly controller: boolean
+    readonly workspaceRegistry: boolean
+  }
   readonly clusterId?: string
   readonly profileId: string
   readonly instanceId: string
@@ -633,7 +637,11 @@ export class RemoteSessionReadModel {
     }
     return {
       nodeId: this.nodeId,
-      hostName: hostname(),
+      hostName: process.env.COMPUTERNAME?.trim() || hostname(),
+      services: {
+        controller: this.options.controller !== undefined,
+        workspaceRegistry: this.options.workspaceRegistry !== undefined,
+      },
       ...(this.clusterId === undefined ? {} : { clusterId: this.clusterId }),
       profileId: this.profileId,
       instanceId: this.instanceId,

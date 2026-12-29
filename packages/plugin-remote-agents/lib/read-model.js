@@ -383,7 +383,11 @@ export class RemoteSessionReadModel {
         }
         return {
             nodeId: this.nodeId,
-            hostName: hostname(),
+            hostName: process.env.COMPUTERNAME?.trim() || hostname(),
+            services: {
+                controller: this.options.controller !== undefined,
+                workspaceRegistry: this.options.workspaceRegistry !== undefined,
+            },
             ...(this.clusterId === undefined ? {} : { clusterId: this.clusterId }),
             profileId: this.profileId,
             instanceId: this.instanceId,

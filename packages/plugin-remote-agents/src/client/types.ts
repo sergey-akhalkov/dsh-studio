@@ -68,6 +68,10 @@ export interface CatalogSession {
 export interface RemoteCatalog {
   readonly nodeId: string
   readonly hostName?: string
+  readonly services?: {
+    readonly controller: boolean
+    readonly workspaceRegistry: boolean
+  }
   readonly clusterId?: string
   readonly profileId?: string
   readonly instanceId?: string
