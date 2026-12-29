@@ -25,7 +25,7 @@ interface ActionCall {
   readonly [key: string]: unknown
 }
 
-function makeHarness() {
+function makeHarness(options: { readonly accessors?: boolean } = {}) {
   let localSnapshot = {
     ids: ['local-1'],
     byId: {
@@ -406,6 +406,17 @@ function makeHarness() {
       })),
     },
   }
+  if (options.accessors === true) {
+    for (const namespace of [remote.session, remote.workspace]) {
+      for (const [key, value] of Object.entries(namespace)) {
+        Object.defineProperty(namespace, key, {
+          configurable: true,
+          enumerable: true,
+          get: () => value,
+        })
+      }
+    }
+  }
 
   const host = {
     state: new Store({ loaded: true, configured: true, localNodeId: 'pc-a' }),
@@ -542,6 +553,37 @@ describe('native remote actions and workspaces bridge', () => {
     } finally {
       h.bridge.dispose()
     }
+  })
+
+  it('replaces getter-only Typert namespace accessors and restores them on dispose', async () => {
+    const h = makeHarness({ accessors: true })
+    try {
+      const created = (await h.remote.session.create({
+        workspaceId: encodedWorkspace,
+      })) as { ok: boolean; value: { sessionId: string } }
+      expect(created).toEqual({
+        ok: true,
+        value: { sessionId: encode('ra-', 'pc-b', 'new-session-1') },
+      })
+      expect(h.calls.at(-1)).toMatchObject({
+        action: 'create',
+        node: 'pc-b',
+        workspaceId: 'ws-b',
+      })
+      const stream = h.remote.workspace.follow({}) as AsyncIterable<unknown>
+      expect(typeof stream[Symbol.asyncIterator]).toBe('function')
+      const refused = (await h.remote.workspace.rename({
+        workspaceId: encodedWorkspace,
+        title: 'x',
+      })) as { ok: boolean; error?: { code: string } }
+      expect(refused).toMatchObject({
+        ok: false,
+        error: { code: 'workspace/remote-workspace-readonly' },
+      })
+    } finally {
+      h.bridge.dispose()
+    }
+    expect(Object.getOwnPropertyDescriptor(h.remote.session, 'create')?.get).toBeTypeOf('function')
   })
 
   it('routes native create, blank reuse, fork, model and preset calls to the owning Host only', async () => {
