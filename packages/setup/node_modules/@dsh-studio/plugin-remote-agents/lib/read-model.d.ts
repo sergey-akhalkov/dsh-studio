@@ -340,6 +340,8 @@ export declare class RemoteSessionReadModel {
     private readonly unrestricted;
     private readonly now;
     private readonly pageEvents;
+    private discoveryCache;
+    private discoveryInFlight;
     constructor(options: RemoteReadModelOptions);
     private loadState;
     private persistState;
@@ -354,8 +356,15 @@ export declare class RemoteSessionReadModel {
     assertSessionAllowed(sessionId: string, depth?: number): Promise<void>;
     /** Pending and recently closed interactions, optionally for one session. */
     pendingInteractions(sessionId?: string): readonly BridgeInteraction[];
+    /**
+     * Presets and model descriptors change slowly and model discovery may hit
+     * provider networks; cache them and never block session history on them.
+     */
+    private discoverDescriptors;
     /** Build the real DSH workspace/session catalog for this PC. */
-    catalog(): Promise<RemoteCatalog>;
+    catalog(options?: {
+        readonly discovery?: boolean;
+    }): Promise<RemoteCatalog>;
     /** Open one remote session with its latest history and pending interactions. */
     openSession(sessionId: string, options?: {
         readonly afterSeq?: number;
