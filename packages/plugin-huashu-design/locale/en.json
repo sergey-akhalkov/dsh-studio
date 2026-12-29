@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Huashu Design (English catalog)",
-    "description": "English catalog entry and working-language directive for the pinned third-party huashu-design 3.5.0 skill (MIT, by 花叔, github.com/alchaincyf/huashu-design). The catalog lists an English description and English trigger words, and the loaded body keeps the upstream Chinese manual and adds an English directive; the entry disappears when the upstream bundle is not installed."
+    "description": "English catalog entry, working-language directive and DSH interface contract for the pinned third-party huashu-design 3.5.0 skill (MIT, by 花叔, github.com/alchaincyf/huashu-design). The catalog lists an English description and trigger words; the loaded body keeps the upstream Chinese manual unchanged and adds the English directive and an interface contract for one journey, at least three complete variants chosen by the user, Don't Make Me Think and pixel-perfect product consistency. The bundle also registers a compact always-on interface rule for any interface work; alwaysOn: false keeps the installed skill and contract and drops only that section. The skill entry disappears when the upstream bundle is not installed; local user/project skills keep precedence."
   }
 }
