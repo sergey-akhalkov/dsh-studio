@@ -166,7 +166,6 @@ export declare class RemoteAgentsHostRuntime implements OrchestrationLeadService
     private toolsRuntime;
     private toolsDisposer;
     private readModelCached;
-    private readModelKey;
     private readonly watchDisposers;
     private readonly watchTimers;
     /** Actual loopback/LAN listener port while configured and running. */

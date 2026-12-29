@@ -479,7 +479,6 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
   private toolsRuntime: OrchestrationTools | undefined
   private toolsDisposer: (() => void) | undefined
   private readModelCached: RemoteSessionReadModel | undefined
-  private readModelKey: string | undefined
   private readonly watchDisposers = new Map<string, () => void>()
   private readonly watchTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
@@ -647,7 +646,6 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
     this.leadCached = undefined
     this.leadKey = undefined
     this.readModelCached = undefined
-    this.readModelKey = undefined
     for (const timer of this.watchTimers.values()) clearTimeout(timer)
     this.watchTimers.clear()
     for (const dispose of this.watchDisposers.values()) dispose()
@@ -660,29 +658,27 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
     const status = this.cluster.status()
     if (!status.configured || status.clusterId === undefined || status.nodeId === undefined) {
       this.readModelCached = undefined
-      this.readModelKey = undefined
       throw new ClusterError('unconfigured', 'remote agents cluster is not configured')
     }
-    const key = `${status.clusterId}\u0000${status.nodeId}`
-    if (this.readModelCached === undefined || this.readModelKey !== key) {
-      this.readModelCached = new RemoteSessionReadModel({
-        nodeId: status.nodeId,
-        clusterId: status.clusterId,
-        profileId: this.options.profileId ?? 'default',
-        instanceId: this.options.instanceId ?? 'default',
-        ...(this.options.readModelAccess === undefined
-          ? {}
-          : {
-              allowedWorkspaceRoots: this.options.readModelAccess.allowedWorkspaceRoots,
-              allowedWorkspaceIds: this.options.readModelAccess.allowedWorkspaceIds,
-            }),
-        ...(this.options.readModelServices ?? {}),
-        interactions: this.interactions,
-        relations: () => this.relationLinks(),
-        ...(this.options.wallClock === undefined ? {} : { now: this.options.wallClock }),
-      })
-      this.readModelKey = key
-    }
+    // Services are resolved on access: DSH may activate sessionController and
+    // workspaceRegistry after this plugin starts, so a cached model would keep
+    // the initial undefined getters forever.
+    this.readModelCached = new RemoteSessionReadModel({
+      nodeId: status.nodeId,
+      clusterId: status.clusterId,
+      profileId: this.options.profileId ?? 'default',
+      instanceId: this.options.instanceId ?? 'default',
+      ...(this.options.readModelAccess === undefined
+        ? {}
+        : {
+            allowedWorkspaceRoots: this.options.readModelAccess.allowedWorkspaceRoots,
+            allowedWorkspaceIds: this.options.readModelAccess.allowedWorkspaceIds,
+          }),
+      ...(this.options.readModelServices ?? {}),
+      interactions: this.interactions,
+      relations: () => this.relationLinks(),
+      ...(this.options.wallClock === undefined ? {} : { now: this.options.wallClock }),
+    })
     return this.readModelCached
   }
 
