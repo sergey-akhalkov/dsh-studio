@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-working-principles",
-  "version": "11.0.0-rc93",
+  "version": "11.0.0-rc94",
   "description": "Minimal always-on fallback contract, plus the on-demand verify-change skill",
   "license": "MIT",
   "icon": "./icon.svg",
