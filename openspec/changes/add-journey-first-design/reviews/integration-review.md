@@ -69,3 +69,12 @@ writes. It did not rerun builds, generation, Vitest or the installer; those rely
 full-gate record for `c42131ac7` (520 tests, all validators passing on pinned DSH 0.4.0-rc.1, with
 the documented rc.2 registry-marker drift unchanged). This refresh covers the merged base and
 precedes the mechanical `11.0.0-rc116` version bump.
+
+## Publication record
+
+After this refresh PASS, the `11.0.0-rc116` release bump was prepared, verified and committed, the
+branch was pushed, and [PR #90](https://github.com/sergey-akhalkov/dsh-studio/pull/90) was opened
+against `main` with the change links, review records, gate results, GIF-not-applicable statement
+and deferred finding. GitHub reported the PR `MERGEABLE` with `mergeStateStatus: CLEAN`; task 3.7
+was marked complete after that confirmation. Merging, spec sync and archive remain human-owned;
+no merge or auto-merge was performed.

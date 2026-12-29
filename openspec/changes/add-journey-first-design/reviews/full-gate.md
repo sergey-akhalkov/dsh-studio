@@ -67,3 +67,21 @@ The complete gate was rerun on the merged tree at `c42131ac7` with `DSH_VERSION=
 
 The worktree remained clean after the gate. The rc.1 target and the documented rc.2 registry-marker
 drift are unchanged.
+
+## Release preparation
+
+`DSH_SKIP_UPDATE=1 pnpm release:prepare --version 11.0.0-rc116` completed with exit 0:
+all shared package versions and the lockfile moved from `11.0.0-rc115` to `11.0.0-rc116`,
+generation wrote the expected setup outputs, and the rc static gate
+(`pnpm typecheck && pnpm lint && pnpm build && pnpm gen:check && pnpm validate:repo`) passed with
+DSH pinned at `0.4.0-rc.1`.
+
+The first local prepare attempt let the default `pretypecheck` hook try an unrelated DSH
+rc.1 → rc.2 pin update and fail while starting `pnpm`; its uncommitted changes were discarded and
+the prepared tree was rerun with `DSH_SKIP_UPDATE=1`, the same hook skip CI uses. The final release
+bump changes only shared version strings; no DSH pin or unrelated file changed.
+
+On the bumped `11.0.0-rc116` tree before committing, the affected suites passed again
+(`pnpm exec vitest run packages/plugin-huashu-design/test packages/plugin-openspec/test`:
+18 files, 520 tests), `pnpm validate:composition` passed, and
+`DSH_VERSION=0.4.0-rc.1 pnpm validate:installer` passed all steps including the adapter probe.
