@@ -56,11 +56,11 @@
   Before / Changes / After, neutral `class`/`sequence`, marker-capable `state`/`er` and the blue
   warning callout. Check readability, clipping, overlap, every demonstrated state and the return
   path; record any limit or defect. Do not edit the approved reference and add no visual runner.
-- [ ] 2.3 Conformance — map every delta requirement and scenario, proposal goal and design
+- [x] 2.3 Conformance — map every delta requirement and scenario, proposal goal and design
   decision to guidance, theme asset, source, tests, check evidence and the final rendered evidence
   in `reviews/ui/`, including the approved reference paths and states/flows, and record the matrix in
   `openspec/changes/explore-am-design-docs/reviews/conformance.md`.
-- [ ] 2.4 Full gate — run `pnpm verify:changed` (static checks plus affected package tests,
+- [x] 2.4 Full gate — run `pnpm verify:changed` (static checks plus affected package tests,
   including the setup suite selected by the plugin manifest change); before committing generated
   outputs confirm `pnpm build` leaves no diff and `pnpm gen:check` passes; rerun affected checks
   and review if guidance, code, base or generated inputs change. Because the plugin manifest change
