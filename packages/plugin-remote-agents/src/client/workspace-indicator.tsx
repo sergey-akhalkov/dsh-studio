@@ -192,7 +192,8 @@ export function RemoteWorkspaceGroups(props: {
         <div className="ra-rg-empty">{state.configured ? t('Loading PCs…') : null}</div>
       ) : (
         catalog.peers.map((peer) => {
-          const checking = catalog.checking === true || peer.checking === true
+          // Routine background refresh is invisible; only an explicit peer-side check is shown.
+          const checking = peer.checking === true
           const attention =
             peer.reachable &&
             [...(peer.catalog?.sessions ?? []), ...(peer.catalog?.subagents ?? [])].some(

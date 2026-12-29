@@ -3206,7 +3206,7 @@ window.__ModuleLoader__.load({
       };
       const content = /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-rg", children: [
         catalog.loaded && catalog.peers.length === 0 ? null : catalog.peers.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-rg-empty", children: state.configured ? t("Loading PCs\u2026") : null }) : catalog.peers.map((peer) => {
-          const checking = catalog.checking === true || peer.checking === true;
+          const checking = peer.checking === true;
           const attention = peer.reachable && [...peer.catalog?.sessions ?? [], ...peer.catalog?.subagents ?? []].some(
             (row) => row.attention
           );
