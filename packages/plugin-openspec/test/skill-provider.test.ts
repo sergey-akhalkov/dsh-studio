@@ -721,7 +721,7 @@ describe('openspec plugin skills', () => {
     expect(text).toContain('apply the same rule to PR updates')
     expect(text).toContain('for none, state why GIF is not applicable')
     expect(text).toContain(
-      'Map every delta requirement/scenario, proposal goal and design decision to code/test evidence',
+      'Map every delta requirement/scenario, proposal goal, design decision, and every approved prototype state and flow to implementation and final rendered/interaction evidence',
     )
     expect(text).toContain(
       'Behavior changes name failing test first, expected RED, minimal implementation and verification command with expected result',
