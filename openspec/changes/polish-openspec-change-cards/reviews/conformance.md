@@ -86,6 +86,6 @@ Run on the integrated tree after the seam pass:
 - `openspec validate polish-openspec-change-cards --strict --no-interactive` — exit 0, valid.
 - `git diff --exit-code` after the rebuild — exit 0 (no generated drift).
 
-Publication (PR) and spec sync/archive are owner-owned and were not performed without explicit
-authorization; task 2.6 GIF is stored under `reviews/ui/` and remains open only for PR attachment,
-and task 2.7 remains open for the PR.
+The owner authorized a direct release: task 2.6 GIF is stored under `reviews/ui/` and task 2.7
+release completed as recorded in `reviews/release.md`. Spec sync and archive remain owner-owned
+and were not performed.

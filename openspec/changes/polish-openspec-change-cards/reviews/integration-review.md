@@ -31,6 +31,22 @@ source and generated-bundle consistency, and the full-gate report (`3632 passed`
 reviewer noted one non-blocking stale count `3631` in the conformance table; it is corrected to
 `3632` in this review-record commit. Bookkeeping/review-record changes do not invalidate the PASS.
 
-The reviewer remained read-only and did not rerun write-producing checks or Edge captures. Tasks
-2.5/2.6/2.7 status: 2.5 is now complete; 2.6 GIF is stored under `reviews/ui/` and remains open for
-PR attachment; 2.7 PR/spec sync/archive remain owner-owned.
+The reviewer remained read-only and did not rerun write-producing checks or Edge captures. At the
+time of that review, 2.5 was complete, 2.6 GIF was stored under `reviews/ui/` for attachment, and
+2.7 awaited the owner's release decision; the owner then authorized a direct release, recorded
+below and in `reviews/release.md`, while spec sync/archive remain owner-owned.
+
+## Release-base refresh
+
+- **Commit**: `b5552be64d1178ebd16b55d32489f61a2621cdd9` (`release: v11.0.0-rc100`)
+- **Base**: `origin/main` at `1cf87373607a6647ee8d49ffdac7d7d84b64c4ae` (`v11.0.0-rc99`), merged in
+  `2b00fe2a5` with no conflicts
+- **Reviewer**: same independent read-only `integration-reviewer-cards` session
+- **Verdict**: PASS
+
+After the base merge and version bump, the merged tree passed `pnpm check` (277 passed / 1 skipped
+test files; 3647 passed / 5 skipped tests). The reviewer checked `git diff 954974bd1..b5552be64`,
+confirmed no substantive card-polish change was invalidated: main's rulebook update was already
+reviewed separately, the card UI/CSS/helpers/tests and rendered evidence are unchanged, generated
+`lib/client.js` and the setup-vendored copy are identical and contain the card changes, and all
+package/lockfile/setup versions are consistently `11.0.0-rc100`. No blockers remained.

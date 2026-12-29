@@ -46,12 +46,16 @@ tests; generated output and the final gate follow.
   conformance matrix and the rendered evidence, and records PASS or blockers in
   `reviews/integration-review.md`; new code, merges, conflicts, base updates or changed
   comparison evidence invalidate PASS.
-- [ ] 2.6 GIF — record and inspect a sanitized GIF of the approved card scenario on the final tree
-  with no secrets or unrelated sessions, store it under `reviews/ui/`, and attach it to the PR;
-  without authorized upload, leave the PR task open and record why.
-- [ ] 2.7 PR — only with the owner's explicit publication authorization, fetch the target branch,
-  merge or rebase it into the working branch, resolve conflicts, rerun the full gate and refresh
-  the integration review and any affected lane review when code or the base changed, push and open
-  or update the PR with the change link, review records, gate results, GIF and deferred findings,
-  then confirm it is mergeable with no merge conflicts; leave merging, spec sync and archive to the
-  owner.
+- [x] 2.6 GIF — record and inspect a sanitized GIF of the approved card scenario on the final tree
+  with no secrets or unrelated sessions, store it under `reviews/ui/`, and record its metadata and
+  inspection result in `reviews/ui/README.md`.
+- [x] 2.7 Release — fetch `origin/main` and update the working branch from it; rerun required
+  checks and renew integration review if the base changed. After green checks run
+  `pnpm release:prepare --version 11.0.0-rc100` (or the next rc if main advanced), stage the
+  prepared tree, verify `git diff --exit-code`, commit the release bump, push to `main` and verify
+  CI, the `v<version>` tag, the published package and the plugin index. Then run `pnpm dogfood`,
+  back up the profile files, apply the released setup in-process through `plugin_manager`
+  `install_bundle` with the released commit spec, and verify the installed version and bundle
+  selection; never restart/reload or run `install.ps1` from a hosted shell. The owner requested
+  this follow-up after the card-polish release; no PR is opened for this direct release flow,
+  and spec sync/archive stay owner-owned.
