@@ -2633,6 +2633,11 @@ window.__ModuleLoader__.load({
         item: { kind: "local", workspaceId: localWorkspaceId }
       });
     }
+    function resolveWorkspaceDragEnd(boundary, over) {
+      if (boundary !== null) return { kind: "boundary", target: boundary };
+      if (over !== null) return { kind: "host", target: over };
+      return { kind: "none" };
+    }
     function browserOrderStorage() {
       try {
         if (typeof window === "undefined" || window.localStorage === void 0) return void 0;
@@ -3114,6 +3119,7 @@ window.__ModuleLoader__.load({
         for (const node of sessions) rowKeys.push(`session:${node.id}`);
         if (collapsed.hiddenCount > 0) rowKeys.push(`overflow:${group.key}`);
         const workspaceMarker = workspaceId !== void 0 && workspaceDrag?.over?.id === workspaceId ? workspaceDrag.over.half : null;
+        const boundaryMarker = workspaceId !== void 0 && workspaceBoundaryDrop?.kind === "local" && workspaceBoundaryDrop.id === workspaceId && depth === 0 && !isRemoteGroup ? workspaceBoundaryDrop.half : null;
         const pcLocalTarget = pcDrag !== null && depth === 0 && workspaceId !== void 0 && !isRemoteGroup;
         const pcMarker = workspaceId !== void 0 && pcDrop?.kind === "local" && pcDrop.id === workspaceId && depth === 0 ? pcDrop.half : null;
         const remoteWorkspaceDrag = workspaceDrag !== null && native !== void 0 && native.isRemoteWorkspaceId(workspaceDrag.workspaceId);
@@ -3124,8 +3130,11 @@ window.__ModuleLoader__.load({
             setWorkspaceDrag({ workspaceId, over: null });
           },
           end: () => {
-            if (workspaceDrag?.over !== null && workspaceDrag?.over !== void 0) {
-              commitWorkspaceDrag(workspaceDrag, workspaceDrag.over);
+            const decision = resolveWorkspaceDragEnd(workspaceBoundaryDrop, workspaceDrag?.over ?? null);
+            if (decision.kind === "boundary" && workspaceDrag !== null) {
+              commitBoundaryWorkspaceDrop(workspaceDrag, decision.target);
+            } else if (decision.kind === "host" && workspaceDrag !== null) {
+              commitWorkspaceDrag(workspaceDrag, decision.target);
             } else {
               setWorkspaceDrag(null);
             }
@@ -3134,6 +3143,7 @@ window.__ModuleLoader__.load({
           }
         };
         const hoverWorkspace = workspaceId === void 0 || !compatibleDrag ? void 0 : (half) => {
+          setWorkspaceBoundaryDrop(null);
           setWorkspaceDrag((active) => active === null ? active : { ...active, over: { id: workspaceId, half } });
         };
         const dropWorkspace = workspaceId === void 0 || !compatibleDrag ? void 0 : (half) => {
@@ -3149,8 +3159,8 @@ window.__ModuleLoader__.load({
               style: { "--dsh-workspace-indent": `${depth * 12}px` },
               className: clsx(
                 WorkspaceBrowser_default.groupSection,
-                (workspaceMarker ?? pcMarker) === "before" && WorkspaceBrowser_default.workspaceDropBefore,
-                (workspaceMarker ?? pcMarker) === "after" && WorkspaceBrowser_default.workspaceDropAfter
+                (boundaryMarker ?? workspaceMarker ?? pcMarker) === "before" && WorkspaceBrowser_default.workspaceDropBefore,
+                (boundaryMarker ?? workspaceMarker ?? pcMarker) === "after" && WorkspaceBrowser_default.workspaceDropAfter
               ),
               onDragOver: workspaceDrag === null && !pcLocalTarget ? void 0 : (e) => {
                 if (pcLocalTarget) {
@@ -3167,7 +3177,8 @@ window.__ModuleLoader__.load({
                     e.preventDefault();
                     e.stopPropagation();
                     e.dataTransfer.dropEffect = "move";
-                    setWorkspaceDrag({ ...workspaceDrag, over: { id: workspaceId, half: workspaceGroupHalf(e) } });
+                    setWorkspaceDrag({ ...workspaceDrag, over: null });
+                    setWorkspaceBoundaryDrop({ kind: "local", id: workspaceId, half: workspaceGroupHalf(e) });
                   }
                   return;
                 }
@@ -3321,7 +3332,7 @@ window.__ModuleLoader__.load({
         rowKeys.push(`pc:${pc.nodeId}`);
         const collapsed = collapsedPcs.has(pc.nodeId);
         const isDropTarget = pcDrop?.kind === "pc" && pcDrop.id === pc.nodeId;
-        const boundaryDrop = workspaceBoundaryDrop?.pcNodeId === pc.nodeId ? workspaceBoundaryDrop : null;
+        const boundaryDrop = workspaceBoundaryDrop?.kind === "pc" && workspaceBoundaryDrop.id === pc.nodeId ? workspaceBoundaryDrop : null;
         return /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)(
           "div",
           {
@@ -3344,12 +3355,22 @@ window.__ModuleLoader__.load({
               if (workspaceDrag === null || native === void 0) return;
               if (native.isRemoteWorkspaceId(workspaceDrag.workspaceId)) {
                 const sourcePc = remotePcTrees.find((candidate) => candidate.workspaces.some((workspace) => workspace.workspaceId === workspaceDrag.workspaceId))?.nodeId;
-                if (sourcePc === pc.nodeId) return;
+                if (sourcePc === pc.nodeId) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  e.dataTransfer.dropEffect = "none";
+                  if (workspaceDrag.over !== null || workspaceBoundaryDrop !== null) {
+                    setWorkspaceDrag({ ...workspaceDrag, over: null });
+                    setWorkspaceBoundaryDrop(null);
+                  }
+                  return;
+                }
               }
               e.preventDefault();
               e.stopPropagation();
               e.dataTransfer.dropEffect = "move";
-              setWorkspaceBoundaryDrop({ pcNodeId: pc.nodeId, half: workspaceGroupHalf(e) });
+              setWorkspaceDrag({ ...workspaceDrag, over: null });
+              setWorkspaceBoundaryDrop({ kind: "pc", id: pc.nodeId, half: workspaceGroupHalf(e) });
             },
             onDrop: pcDrag === null && workspaceDrag === null ? void 0 : (e) => {
               if (pcDrag !== null) {
@@ -3361,6 +3382,7 @@ window.__ModuleLoader__.load({
               if (workspaceDrag === null) return;
               e.preventDefault();
               e.stopPropagation();
+              setWorkspaceDrag({ ...workspaceDrag, over: null });
               commitBoundaryWorkspaceDrop(workspaceDrag, {
                 kind: "pc",
                 id: pc.nodeId,

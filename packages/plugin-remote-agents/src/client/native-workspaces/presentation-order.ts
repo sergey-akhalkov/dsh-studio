@@ -240,6 +240,34 @@ export interface PresentationOrderStore {
   reset(): void
 }
 
+export interface BoundaryDropTarget {
+  readonly kind: 'pc' | 'local'
+  readonly id: string
+  readonly half: 'before' | 'after'
+}
+
+export type WorkspaceDragEndDecision =
+  | { readonly kind: 'boundary'; readonly target: BoundaryDropTarget }
+  | {
+      readonly kind: 'host'
+      readonly target: { readonly id: string; readonly half: 'before' | 'after' }
+    }
+  | { readonly kind: 'none' }
+
+/**
+ * Pick the single target a workspace drag ends on: a live PC/local boundary
+ * target always wins over a stale Host target; a host target is used only when
+ * no boundary target is active.
+ */
+export function resolveWorkspaceDragEnd(
+  boundary: BoundaryDropTarget | null,
+  over: { readonly id: string; readonly half: 'before' | 'after' } | null,
+): WorkspaceDragEndDecision {
+  if (boundary !== null) return { kind: 'boundary', target: boundary }
+  if (over !== null) return { kind: 'host', target: over }
+  return { kind: 'none' }
+}
+
 export function memoryOrderStorage(
   initial?: string,
 ): OrderStorage & { readonly data: Map<string, string> } {

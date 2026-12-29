@@ -8,6 +8,7 @@ import {
   orderTopLevel,
   PC_ORDER_STORAGE_KEY,
   parsePresentationOrder,
+  resolveWorkspaceDragEnd,
 } from '../../src/client/native-workspaces/presentation-order.js'
 
 const locals = ['local-a', 'local-b', 'local-c']
@@ -139,5 +140,31 @@ describe('native Workspaces presentation order', () => {
       version: 1,
       groups: [{ nodeId: 'x', afterWorkspaceId: 'local-a', index: 2 }],
     })
+  })
+
+  it('uses the active boundary target on drag end and never falls back to a stale host target', () => {
+    expect(
+      resolveWorkspaceDragEnd(
+        { kind: 'pc', id: 'pc-1', half: 'after' },
+        { id: 'local-c', half: 'after' },
+      ),
+    ).toEqual({
+      kind: 'boundary',
+      target: { kind: 'pc', id: 'pc-1', half: 'after' },
+    })
+    expect(
+      resolveWorkspaceDragEnd(
+        { kind: 'local', id: 'local-b', half: 'before' },
+        { id: 'local-c', half: 'after' },
+      ),
+    ).toEqual({
+      kind: 'boundary',
+      target: { kind: 'local', id: 'local-b', half: 'before' },
+    })
+    expect(resolveWorkspaceDragEnd(null, { id: 'local-c', half: 'after' })).toEqual({
+      kind: 'host',
+      target: { id: 'local-c', half: 'after' },
+    })
+    expect(resolveWorkspaceDragEnd(null, null)).toEqual({ kind: 'none' })
   })
 })
