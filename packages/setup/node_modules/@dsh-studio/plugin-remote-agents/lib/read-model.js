@@ -271,49 +271,62 @@ export class RemoteSessionReadModel {
         const path = this.options.statePath;
         if (path === undefined || !existsSync(path))
             return;
+        const invalid = (message) => new ReadModelError('state-load-failed', `command state could not be loaded: ${message}`);
+        let parsed;
         try {
-            const parsed = JSON.parse(readFileSync(path, 'utf8'));
-            if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed))
-                return;
-            const state = parsed;
-            if (state.schema !== 1 || typeof state.records !== 'object' || state.records === null)
-                return;
-            for (const [requestId, raw] of Object.entries(state.records)) {
-                if (typeof raw !== 'object' || raw === null)
-                    continue;
-                const record = raw;
-                if ((record.status !== 'attempted' &&
-                    record.status !== 'done' &&
-                    record.status !== 'unknown') ||
-                    typeof record.fingerprint !== 'string') {
-                    continue;
-                }
-                const stored = {
-                    fingerprint: record.fingerprint,
-                    status: record.status,
-                    ...(record.result === undefined ? {} : { result: record.result }),
-                    ...(record.stopTurn === null || typeof record.stopTurn === 'number'
-                        ? { stopTurn: record.stopTurn }
-                        : {}),
-                };
-                this.storedCommands.set(requestId, stored);
-                if (stored.status === 'done' && stored.result !== undefined) {
-                    this.commandResults.set(requestId, {
-                        fingerprint: stored.fingerprint,
-                        result: stored.result,
-                    });
-                }
-                else {
-                    this.commandResults.set(requestId, { fingerprint: stored.fingerprint });
-                    if (stored.result !== undefined)
-                        this.loadedUnknown.add(requestId);
-                }
+            parsed = JSON.parse(readFileSync(path, 'utf8'));
+        }
+        catch (error) {
+            throw invalid(error instanceof Error ? error.message : 'unreadable state file');
+        }
+        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+            throw invalid('state must be an object');
+        }
+        const state = parsed;
+        if (state.schema !== 1 ||
+            typeof state.records !== 'object' ||
+            state.records === null ||
+            Array.isArray(state.records)) {
+            throw invalid('unsupported schema or records');
+        }
+        for (const [requestId, raw] of Object.entries(state.records)) {
+            if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+                throw invalid('record must be an object');
             }
-            this.trimStoredCommands();
+            const record = raw;
+            if ((record.status !== 'attempted' &&
+                record.status !== 'done' &&
+                record.status !== 'unknown') ||
+                typeof record.fingerprint !== 'string' ||
+                (record.stopTurn !== undefined &&
+                    record.stopTurn !== null &&
+                    typeof record.stopTurn !== 'number') ||
+                (record.sessionId !== undefined && typeof record.sessionId !== 'string')) {
+                throw invalid('record fields are invalid');
+            }
+            const stored = {
+                fingerprint: record.fingerprint,
+                status: record.status,
+                ...(record.result === undefined ? {} : { result: record.result }),
+                ...(record.stopTurn === null || typeof record.stopTurn === 'number'
+                    ? { stopTurn: record.stopTurn }
+                    : {}),
+                ...(typeof record.sessionId === 'string' ? { sessionId: record.sessionId } : {}),
+            };
+            this.storedCommands.set(requestId, stored);
+            if (stored.status === 'done' && stored.result !== undefined) {
+                this.commandResults.set(requestId, {
+                    fingerprint: stored.fingerprint,
+                    result: stored.result,
+                });
+            }
+            else {
+                this.commandResults.set(requestId, { fingerprint: stored.fingerprint });
+                if (stored.result !== undefined)
+                    this.loadedUnknown.add(requestId);
+            }
         }
-        catch {
-            // A corrupt state file is ignored; operations remain in-memory idempotent.
-        }
+        this.trimStoredCommands();
     }
     persistState() {
         const path = this.options.statePath;
@@ -995,8 +1008,9 @@ export class RemoteSessionReadModel {
             return await this.runCommand(requestId, fingerprint, async () => await this.performAction(request), {
                 retryUnknown: true,
                 stopTurn,
+                sessionId,
                 reconcile: async (stored) => {
-                    if (stored.stopTurn === undefined || stored.stopTurn === stopTurn)
+                    if (stored.stopTurn === stopTurn)
                         return undefined;
                     return {
                         requestId,
@@ -1008,7 +1022,7 @@ export class RemoteSessionReadModel {
                 },
             });
         }
-        return await this.runCommand(requestId, fingerprint, async () => await this.performAction(request), { retryUnknown });
+        return await this.runCommand(requestId, fingerprint, async () => await this.performAction(request), { retryUnknown, sessionId });
     }
     fingerprintOf(request) {
         const { action, requestId, nodeId, clusterId, profileId, instanceId, ...payload } = request;
@@ -1059,7 +1073,7 @@ export class RemoteSessionReadModel {
                 outcome: 'refused',
                 code: 'workspace-not-found',
                 message: 'the requested workspace is not registered on this Host',
-            }));
+            }), { sessionId: candidate });
         }
         if (!this.workspaceAllowed(workspace)) {
             throw new ReadModelError('forbidden', 'workspace is outside the permitted scope');
@@ -1128,7 +1142,7 @@ export class RemoteSessionReadModel {
                     message: error instanceof Error ? error.message : 'session creation failed',
                 };
             }
-        }, { retryUnknown: true });
+        }, { retryUnknown: true, sessionId: candidate });
     }
     async safeSessionAllowed(sessionId) {
         try {
@@ -1611,6 +1625,7 @@ export class RemoteSessionReadModel {
                 fingerprint,
                 status: 'attempted',
                 ...(options.stopTurn === undefined ? {} : { stopTurn: options.stopTurn }),
+                ...(options.sessionId === undefined ? {} : { sessionId: options.sessionId }),
             });
             try {
                 this.persistState();
@@ -1622,14 +1637,23 @@ export class RemoteSessionReadModel {
             }
         }
         const recordedStopTurn = this.storedCommands.get(requestId)?.stopTurn ?? options.stopTurn;
+        const recordedSessionId = this.storedCommands.get(requestId)?.sessionId ?? options.sessionId;
         const execute = async () => {
             if (stored !== undefined &&
-                stored.status === 'unknown' &&
-                stored.result !== undefined &&
+                (stored.status === 'unknown' || stored.status === 'attempted') &&
                 options.reconcile !== undefined) {
                 const reconciled = await options.reconcile(stored);
                 if (reconciled !== undefined)
                     return reconciled;
+            }
+            if (stored !== undefined && stored.status === 'attempted' && options.retryUnknown !== true) {
+                return {
+                    requestId,
+                    sessionId: recordedSessionId ?? '',
+                    outcome: 'unknown',
+                    code: 'delivery-unknown',
+                    message: 'the previous attempt was interrupted before its outcome was recorded; verify the target state before retrying',
+                };
             }
             return await run();
         };
@@ -1639,6 +1663,7 @@ export class RemoteSessionReadModel {
             const base = {
                 fingerprint,
                 ...(recordedStopTurn === undefined ? {} : { stopTurn: recordedStopTurn }),
+                ...(recordedSessionId === undefined ? {} : { sessionId: recordedSessionId }),
             };
             if (result.outcome === 'unknown') {
                 this.storedCommands.set(requestId, { ...base, status: 'unknown', result });

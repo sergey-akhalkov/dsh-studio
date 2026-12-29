@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -684,10 +684,101 @@ describe('general remote session Host API', () => {
   it('refuses to execute when command state cannot be persisted', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'ra-persist-fail-'))
     tempDirs.push(dir)
-    const h = makeHarness({ statePath: dir })
+    const blocker = join(dir, 'not-a-directory')
+    writeFileSync(blocker, 'x', 'utf8')
+    const h = makeHarness({ statePath: join(blocker, 'state.json') })
     await expect(
       h.model.action({ action: 'rename', requestId: 'persist-fail', sessionId: 's-1', title: 'X' }),
     ).rejects.toMatchObject({ code: 'state-persist-failed' })
     expect(h.controller.rename).not.toHaveBeenCalled()
+  })
+
+  it('reports an interrupted attempt as unknown without repeating the side effect', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ra-attempted-'))
+    tempDirs.push(dir)
+    const statePath = join(dir, 'state.json')
+    writeFileSync(
+      statePath,
+      JSON.stringify({
+        schema: 1,
+        records: {
+          'fork-attempted': {
+            fingerprint: 'fork\u0000{"sessionId":"s-1"}',
+            status: 'attempted',
+            sessionId: 's-1',
+          },
+        },
+      }),
+      'utf8',
+    )
+    const h = makeHarness({ statePath })
+    const first = await h.model.action({
+      action: 'fork',
+      requestId: 'fork-attempted',
+      sessionId: 's-1',
+    })
+    expect(first).toMatchObject({
+      requestId: 'fork-attempted',
+      sessionId: 's-1',
+      outcome: 'unknown',
+      code: 'delivery-unknown',
+    })
+    expect(h.controller.fork).not.toHaveBeenCalled()
+    await expect(
+      h.model.action({ action: 'fork', requestId: 'fork-attempted', sessionId: 's-1' }),
+    ).resolves.toEqual(first)
+    expect(h.controller.fork).not.toHaveBeenCalled()
+  })
+
+  it('reconciles an interrupted stop attempt against its persisted turn', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ra-stop-attempted-'))
+    tempDirs.push(dir)
+    const statePath = join(dir, 'state.json')
+    writeFileSync(
+      statePath,
+      JSON.stringify({
+        schema: 1,
+        records: {
+          'stop-attempted': {
+            fingerprint: 'stop\u0000s-1\u0000stop-attempted',
+            status: 'attempted',
+            stopTurn: 1,
+            sessionId: 's-1',
+          },
+        },
+      }),
+      'utf8',
+    )
+    const h = makeHarness({ statePath })
+    const live = h.sessions.get('s-1')
+    if (live === undefined) throw new Error('missing live session')
+    live.events = [{ type: 'turn/start', seq: 3, time: 3, data: { turn: 2 } }]
+    await expect(
+      h.model.action({ action: 'stop', requestId: 'stop-attempted', sessionId: 's-1' }),
+    ).resolves.toMatchObject({
+      outcome: 'unknown',
+      code: 'stop-reconciled-unknown',
+    })
+    expect(h.controller.cancel).not.toHaveBeenCalled()
+    live.events = [{ type: 'turn/start', seq: 1, time: 1, data: { turn: 1 } }]
+    await expect(
+      h.model.action({ action: 'stop', requestId: 'stop-attempted', sessionId: 's-1' }),
+    ).resolves.toMatchObject({ outcome: 'accepted' })
+    expect(h.controller.cancel).toHaveBeenCalledTimes(1)
+  })
+
+  it('fails closed when persisted command state is unreadable or malformed', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ra-state-corrupt-'))
+    tempDirs.push(dir)
+    const cases = [
+      '{not json',
+      JSON.stringify({ schema: 2, records: {} }),
+      JSON.stringify({ schema: 1, records: { x: { status: 'attempted' } } }),
+    ]
+    for (const [index, content] of cases.entries()) {
+      const statePath = join(dir, `state-${String(index)}.json`)
+      writeFileSync(statePath, content, 'utf8')
+      expect(() => makeHarness({ statePath })).toThrowError(/command state could not be loaded/)
+    }
   })
 })

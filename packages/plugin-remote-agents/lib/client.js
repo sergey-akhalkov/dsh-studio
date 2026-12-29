@@ -3519,8 +3519,7 @@ window.__ModuleLoader__.load({
         return { ok: true, value: { accepted: true } };
       }
       async cancel() {
-        const requestId = `ra-stop-${Date.now()}`;
-        const response = await this.act({ action: "stop", requestId });
+        const response = await this.act({ action: "stop" });
         if (!response.ok) {
           this.publish({ promptError: { op: "stop", error: response.error } });
           return { ok: false, error: response.error };

@@ -679,6 +679,37 @@ describe('native remote actions and workspaces bridge', () => {
       }
       await session.command('/compact')
       expect(h.calls.at(-1)).toMatchObject({ action: 'command', sessionId: 's-1' })
+
+      h.fetchMock.mockImplementationOnce(async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as ActionCall
+        h.calls.push(body)
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            outcome: {
+              requestId: body.requestId,
+              sessionId: 's-1',
+              outcome: 'unknown',
+              code: 'delivery-unknown',
+              message: 'stop timed out',
+            },
+          }),
+        }
+      })
+      const cancelSession = h.manager.get(id) as unknown as {
+        cancel(): Promise<{ ok: boolean; error?: { code: string } }>
+      }
+      await expect(cancelSession.cancel()).resolves.toMatchObject({
+        ok: false,
+        error: { code: 'delivery-unknown' },
+      })
+      const firstStopCall = h.calls.at(-1)
+      await expect(cancelSession.cancel()).resolves.toMatchObject({ ok: true })
+      const retriedStopCall = h.calls.at(-1)
+      expect(retriedStopCall).toMatchObject({ action: 'stop', sessionId: 's-1' })
+      expect(retriedStopCall?.requestId).toBe(firstStopCall?.requestId)
     } finally {
       h.bridge.dispose()
     }

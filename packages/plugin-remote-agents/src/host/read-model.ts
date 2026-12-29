@@ -395,6 +395,7 @@ interface StoredCommandRecord {
   readonly status: 'attempted' | 'done' | 'unknown'
   readonly result?: RemoteCommandOutcome
   readonly stopTurn?: number | null
+  readonly sessionId?: string
 }
 
 const ACTION_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/
@@ -705,45 +706,64 @@ export class RemoteSessionReadModel {
   private loadState(): void {
     const path = this.options.statePath
     if (path === undefined || !existsSync(path)) return
+    const invalid = (message: string): ReadModelError =>
+      new ReadModelError('state-load-failed', `command state could not be loaded: ${message}`)
+    let parsed: unknown
     try {
-      const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'))
-      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return
-      const state = parsed as { readonly schema?: unknown; readonly records?: unknown }
-      if (state.schema !== 1 || typeof state.records !== 'object' || state.records === null) return
-      for (const [requestId, raw] of Object.entries(state.records as Record<string, unknown>)) {
-        if (typeof raw !== 'object' || raw === null) continue
-        const record = raw as Record<string, unknown>
-        if (
-          (record.status !== 'attempted' &&
-            record.status !== 'done' &&
-            record.status !== 'unknown') ||
-          typeof record.fingerprint !== 'string'
-        ) {
-          continue
-        }
-        const stored: StoredCommandRecord = {
-          fingerprint: record.fingerprint,
-          status: record.status,
-          ...(record.result === undefined ? {} : { result: record.result as RemoteCommandOutcome }),
-          ...(record.stopTurn === null || typeof record.stopTurn === 'number'
-            ? { stopTurn: record.stopTurn }
-            : {}),
-        }
-        this.storedCommands.set(requestId, stored)
-        if (stored.status === 'done' && stored.result !== undefined) {
-          this.commandResults.set(requestId, {
-            fingerprint: stored.fingerprint,
-            result: stored.result,
-          })
-        } else {
-          this.commandResults.set(requestId, { fingerprint: stored.fingerprint })
-          if (stored.result !== undefined) this.loadedUnknown.add(requestId)
-        }
-      }
-      this.trimStoredCommands()
-    } catch {
-      // A corrupt state file is ignored; operations remain in-memory idempotent.
+      parsed = JSON.parse(readFileSync(path, 'utf8'))
+    } catch (error) {
+      throw invalid(error instanceof Error ? error.message : 'unreadable state file')
     }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      throw invalid('state must be an object')
+    }
+    const state = parsed as { readonly schema?: unknown; readonly records?: unknown }
+    if (
+      state.schema !== 1 ||
+      typeof state.records !== 'object' ||
+      state.records === null ||
+      Array.isArray(state.records)
+    ) {
+      throw invalid('unsupported schema or records')
+    }
+    for (const [requestId, raw] of Object.entries(state.records as Record<string, unknown>)) {
+      if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+        throw invalid('record must be an object')
+      }
+      const record = raw as Record<string, unknown>
+      if (
+        (record.status !== 'attempted' &&
+          record.status !== 'done' &&
+          record.status !== 'unknown') ||
+        typeof record.fingerprint !== 'string' ||
+        (record.stopTurn !== undefined &&
+          record.stopTurn !== null &&
+          typeof record.stopTurn !== 'number') ||
+        (record.sessionId !== undefined && typeof record.sessionId !== 'string')
+      ) {
+        throw invalid('record fields are invalid')
+      }
+      const stored: StoredCommandRecord = {
+        fingerprint: record.fingerprint,
+        status: record.status,
+        ...(record.result === undefined ? {} : { result: record.result as RemoteCommandOutcome }),
+        ...(record.stopTurn === null || typeof record.stopTurn === 'number'
+          ? { stopTurn: record.stopTurn }
+          : {}),
+        ...(typeof record.sessionId === 'string' ? { sessionId: record.sessionId } : {}),
+      }
+      this.storedCommands.set(requestId, stored)
+      if (stored.status === 'done' && stored.result !== undefined) {
+        this.commandResults.set(requestId, {
+          fingerprint: stored.fingerprint,
+          result: stored.result,
+        })
+      } else {
+        this.commandResults.set(requestId, { fingerprint: stored.fingerprint })
+        if (stored.result !== undefined) this.loadedUnknown.add(requestId)
+      }
+    }
+    this.trimStoredCommands()
   }
 
   private persistState(): void {
@@ -1460,8 +1480,9 @@ export class RemoteSessionReadModel {
         {
           retryUnknown: true,
           stopTurn,
+          sessionId,
           reconcile: async (stored) => {
-            if (stored.stopTurn === undefined || stored.stopTurn === stopTurn) return undefined
+            if (stored.stopTurn === stopTurn) return undefined
             return {
               requestId,
               sessionId,
@@ -1478,7 +1499,7 @@ export class RemoteSessionReadModel {
       requestId,
       fingerprint,
       async () => await this.performAction(request),
-      { retryUnknown },
+      { retryUnknown, sessionId },
     )
   }
 
@@ -1530,13 +1551,18 @@ export class RemoteSessionReadModel {
     const listed = this.registryWorkspaces()
     const workspace = listed.find((item) => item.id === workspaceId)
     if (workspace === undefined) {
-      return await this.runCommand(requestId, fingerprint, async () => ({
+      return await this.runCommand(
         requestId,
-        sessionId: candidate,
-        outcome: 'refused' as const,
-        code: 'workspace-not-found',
-        message: 'the requested workspace is not registered on this Host',
-      }))
+        fingerprint,
+        async () => ({
+          requestId,
+          sessionId: candidate,
+          outcome: 'refused' as const,
+          code: 'workspace-not-found',
+          message: 'the requested workspace is not registered on this Host',
+        }),
+        { sessionId: candidate },
+      )
     }
     if (!this.workspaceAllowed(workspace)) {
       throw new ReadModelError('forbidden', 'workspace is outside the permitted scope')
@@ -1611,7 +1637,7 @@ export class RemoteSessionReadModel {
           }
         }
       },
-      { retryUnknown: true },
+      { retryUnknown: true, sessionId: candidate },
     )
   }
 
@@ -2086,6 +2112,7 @@ export class RemoteSessionReadModel {
     options: {
       readonly retryUnknown?: boolean
       readonly stopTurn?: number | null
+      readonly sessionId?: string
       readonly reconcile?: (
         stored: StoredCommandRecord,
       ) => Promise<RemoteCommandOutcome | undefined>
@@ -2151,6 +2178,7 @@ export class RemoteSessionReadModel {
         fingerprint,
         status: 'attempted',
         ...(options.stopTurn === undefined ? {} : { stopTurn: options.stopTurn }),
+        ...(options.sessionId === undefined ? {} : { sessionId: options.sessionId }),
       })
       try {
         this.persistState()
@@ -2161,15 +2189,25 @@ export class RemoteSessionReadModel {
       }
     }
     const recordedStopTurn = this.storedCommands.get(requestId)?.stopTurn ?? options.stopTurn
+    const recordedSessionId = this.storedCommands.get(requestId)?.sessionId ?? options.sessionId
     const execute = async (): Promise<RemoteCommandOutcome> => {
       if (
         stored !== undefined &&
-        stored.status === 'unknown' &&
-        stored.result !== undefined &&
+        (stored.status === 'unknown' || stored.status === 'attempted') &&
         options.reconcile !== undefined
       ) {
         const reconciled = await options.reconcile(stored)
         if (reconciled !== undefined) return reconciled
+      }
+      if (stored !== undefined && stored.status === 'attempted' && options.retryUnknown !== true) {
+        return {
+          requestId,
+          sessionId: recordedSessionId ?? '',
+          outcome: 'unknown',
+          code: 'delivery-unknown',
+          message:
+            'the previous attempt was interrupted before its outcome was recorded; verify the target state before retrying',
+        }
       }
       return await run()
     }
@@ -2179,6 +2217,7 @@ export class RemoteSessionReadModel {
         const base = {
           fingerprint,
           ...(recordedStopTurn === undefined ? {} : { stopTurn: recordedStopTurn }),
+          ...(recordedSessionId === undefined ? {} : { sessionId: recordedSessionId }),
         }
         if (result.outcome === 'unknown') {
           this.storedCommands.set(requestId, { ...base, status: 'unknown', result })

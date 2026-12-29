@@ -981,8 +981,7 @@ class RemoteSession {
   }
 
   async cancel(): Promise<RemoteResult<{ accepted: true }>> {
-    const requestId = `ra-stop-${Date.now()}`
-    const response = await this.act({ action: 'stop', requestId })
+    const response = await this.act({ action: 'stop' })
     if (!response.ok) {
       this.publish({ promptError: { op: 'stop', error: response.error } })
       return { ok: false, error: response.error }
