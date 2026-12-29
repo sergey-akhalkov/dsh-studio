@@ -68,13 +68,13 @@
   `pnpm validate:installer`; record every command result in
   `openspec/changes/explore-am-design-docs/reviews/full-gate.md`. If code, guidance or generated
   inputs change, regenerate the final rendered evidence and rerun the affected checks and review.
-- [ ] 2.5 Integration review — a fresh read-only reviewer checks the combined tree, the
+- [x] 2.5 Integration review — a fresh read-only reviewer checks the combined tree, the
   conformance matrix, the final rendered evidence in `reviews/ui/` and the approved reference
   (including all approved levels, states/flows and the warning-token limitation); it compares the
   evidence with the reference and blocks PASS on missing evidence, unavailable inspection or an
   unexplained visual difference. Record PASS or blockers in
   `openspec/changes/explore-am-design-docs/reviews/integration-review.md`.
-- [ ] 2.6 GIF — this change adds guidance and a renderer data asset only, with no new visible
+- [x] 2.6 GIF — this change adds guidance and a renderer data asset only, with no new visible
   runtime behavior in this repository; record that a GIF is not applicable, pointing to the
   approved self-contained reference pages in `design/approved/` for the rendered examples, in
   `openspec/changes/explore-am-design-docs/reviews/gif-evidence.md`.
