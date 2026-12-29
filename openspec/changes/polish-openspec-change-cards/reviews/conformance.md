@@ -20,7 +20,7 @@
 
 | Requirement | Scenario | Evidence |
 | --- | --- | --- |
-| Change list is the default view | Default view lists changes | Existing `panel.test.ts` root view tests pass (3631 tests total). |
+| Change list is the default view | Default view lists changes | Existing `panel.test.ts` root view tests pass (3632 tests total). |
 | Change list is the default view | Header offers the next step | Existing Explore/Propose action tests pass. |
 | Change list is the default view | Row carries the decision facts | Updated `renders the change card decision facts` asserts `33%` gutter, name, purpose, artifacts, updated time, no commit/status label; `card-states-dark.png`. |
 | Change list is the default view | Unfinished first | Existing `groups unfinished changes before complete ones` passes. |

@@ -42,7 +42,7 @@ tests; generated output and the final gate follow.
 - [x] 2.4 Full gate — run `pnpm check`, `pnpm gen:check`, `git diff --exit-code` after `pnpm build`,
   `pnpm validate:repo`, and `openspec validate polish-openspec-change-cards --strict` on the
   integrated tree; record exact results.
-- [ ] 2.5 Integration review — a fresh independent read-only reviewer checks the combined tree, the
+- [x] 2.5 Integration review — a fresh independent read-only reviewer checks the combined tree, the
   conformance matrix and the rendered evidence, and records PASS or blockers in
   `reviews/integration-review.md`; new code, merges, conflicts, base updates or changed
   comparison evidence invalidate PASS.
