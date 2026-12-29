@@ -657,6 +657,11 @@ While configured, stock Workspaces and native local behavior stay authoritative 
 - **WHEN** the owner drags a PC group below or between local workspaces
 - **THEN** the group moves to that position, the order persists in this Desktop profile, and no workspace is moved, renamed or removed on any PC
 
+#### Scenario: PC group between two local workspaces survives reopen
+
+- **WHEN** the owner places a remote PC group between local-A and local-B and reopens the profile
+- **THEN** the persisted overlay restores `local-A → remote-PC → local-B` using the stable local workspace anchors, with no Host reorder mutation and no workspace movement
+
 #### Scenario: Keyboard reorder
 
 - **WHEN** the owner reorders remote and local groups from the keyboard
