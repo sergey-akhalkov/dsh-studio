@@ -50,3 +50,18 @@ confirmed no substantive card-polish change was invalidated: main's rulebook upd
 reviewed separately, the card UI/CSS/helpers/tests and rendered evidence are unchanged, generated
 `lib/client.js` and the setup-vendored copy are identical and contain the card changes, and all
 package/lockfile/setup versions are consistently `11.0.0-rc100`. No blockers remained.
+
+## Follow-up tweak refresh
+
+- **Commit**: `b5095d380` (based on `fd05f49a1`, `v11.0.0-rc101`)
+- **Reviewer**: same independent read-only `integration-reviewer-cards` session
+- **Verdict**: PASS
+
+The owner asked to drop the visible `TASKS` caption under percentages and restore total task
+counts on the `tasks` navigation entry. `ChangeGutter` no longer renders the label element or CSS
+rule; `changeNav` renders `tasks N` when a total exists. Tests updated (panel 233 passed; full
+`pnpm check` 277 passed / 1 skipped files, 3648 passed / 5 skipped tests), delta/design/proposal/
+tasks/conformance refreshed, fixture PNG/GIF regenerated from the exact current `PANEL_CSS` and
+host tokens, and generated bundles refreshed. The reviewer verified no stale caption/total wording
+remains and reported PASS with no blockers. The follow-up is committed on the branch and not
+released; release remains a separate owner request.

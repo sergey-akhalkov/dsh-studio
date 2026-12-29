@@ -34,4 +34,10 @@ now name `--dsw-font-m-18` and its actual installed-host value `16px/28px` inste
 18px; the delta spec was unchanged. The reviewer confirmed PASS remains valid at `2366af19d`
 and `openspec validate --strict --json` reported `valid: true`.
 
+At `b5095d380` the same fresh reviewer checked the follow-up tweak: the gutter has no visible
+caption, exact counts remain in the title and visually hidden text, and the `tasks` navigation
+entry shows `tasks N` again. The proposal, design D1/D5, delta requirements/scenarios and task
+wording were updated consistently; `openspec validate --strict --json` reported `valid: true`
+and PASS remains valid.
+
 Spec review is a precondition for implementation and is not a checkbox in `tasks.md`.
