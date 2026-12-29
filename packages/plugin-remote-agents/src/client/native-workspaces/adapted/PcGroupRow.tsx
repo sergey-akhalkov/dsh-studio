@@ -1,7 +1,10 @@
 // @ts-nocheck
 /** Top-level remote PC group row, using the stock Workspace row slots and tokens. */
 import clsx from 'clsx'
-import { Tooltip } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import {
+  IconTriangleRightFillRegular,
+  Tooltip,
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { RemotePcView } from '../runtime.ts'
 import rcss from '../stock/rows/Rows.module.css'
 import css from './PcRow.module.css'
@@ -77,8 +80,11 @@ export function PcGroupRow({
       onDragStart={onDragStart}
       onDragEnd={onDragEnd}
     >
-      <span className={clsx(rcss.slot, css.pcIcon)}>
+      <span className={clsx(rcss.slot, rcss.folder, css.pcIcon)}>
         <PcIcon />
+      </span>
+      <span className={clsx(rcss.slot, rcss.chevron)}>
+        <IconTriangleRightFillRegular className={clsx(rcss.arrow, expanded && rcss.arrowOpen)} />
       </span>
       <span className={rcss.projectText}>
         <span className={rcss.title}>{pc.label}</span>

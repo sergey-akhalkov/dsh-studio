@@ -2622,7 +2622,8 @@ window.__ModuleLoader__.load({
           onDragStart,
           onDragEnd,
           children: [
-            /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { className: clsx(Rows_default.slot, PcRow_default.pcIcon), children: /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(PcIcon, {}) }),
+            /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { className: clsx(Rows_default.slot, Rows_default.folder, PcRow_default.pcIcon), children: /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(PcIcon, {}) }),
+            /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { className: clsx(Rows_default.slot, Rows_default.chevron), children: /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(import_client7.IconTriangleRightFillRegular, { className: clsx(Rows_default.arrow, expanded && Rows_default.arrowOpen) }) }),
             /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { className: Rows_default.projectText, children: /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { className: Rows_default.title, children: pc.label }) }),
             pc.role === void 0 || pc.role === "" ? null : /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { className: PcRow_default.role, children: t(pc.role) }),
             /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(import_client7.Tooltip, { label: statusTooltip, side: "bottom", align: "end", delayMs: 500, portal: true, children: /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { className: clsx(PcRow_default.status, pc.reachable && PcRow_default.online), children: status.toLowerCase() }) })
