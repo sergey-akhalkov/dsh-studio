@@ -4,10 +4,11 @@
 - Worktree: repository worktree `add-automation-leader-placement`
 - Branch: `add-automation-leader-placement`
 - Base commit: `1e18da3a9b1c149b3aca47cfb52fcf9823e10b95`
+- Target-branch update merged before PR: `origin/main` at `01fa6d2ab85149eef7ad7d92999578ff55f7c08b` merged into the branch in `a930cf6c6` with no conflicts
 - Eligible code commit after refreshed lane PASS: `4274be10e` (lane PASS recorded at `4274be10e`; lane review record committed in `15488547d`)
-- Reviewed combined tree commit: `d7efb7d02`
+- Combined feature tree reviewed in round 2: `d7efb7d02`; merged tree under round 3: `a930cf6c6` (subsequent review-record commits are bookkeeping)
 - Reviewer route: preferred Codex, actual independent read-only `subagent_codex` sessions (the backend cannot continue a session, so round 2 used a fresh reviewer); no credentials, tokens, keys, or secret values were included
-- Reviewers: `integration-review-placement` at `4a4461423` (BLOCKED); `integration-rereview-placement` at `d7efb7d02` (PASS)
+- Reviewers: `integration-review-placement` at `4a4461423` (BLOCKED); `integration-rereview-placement` at `d7efb7d02` (PASS, invalidated by the later merge/base change); `integration-rereview2-placement` at the merged tree (round 3)
 - Scope: combined tree, lane review `lane-1.md`, delta spec `specs/automation-placement/spec.md`, `proposal.md`, `design.md`, `tasks.md`, and full gate results
 
 ## Seam pass (task 2.1)
@@ -99,11 +100,12 @@ Result after the review repairs: 3 test files passed, 53 tests passed.
 
 All commands ran from the change worktree on the pinned tree with `DSH_SKIP_UPDATE=1`:
 
-- `pnpm check` — PASS: typecheck, lint, build (`26 workspace package(s), DSH 0.4.0-rc.1`, 10 client bundles), and Vitest. Test totals after review repairs: `286 passed | 1 skipped (287)` files; `3744 passed | 5 skipped (3749)` tests; duration 69.69s.
+- `pnpm install --frozen-lockfile` — PASS on the merged lockfile (`Lockfile is up to date`; 28 workspace projects; lockfile policy check passed).
+- `pnpm check` — PASS: typecheck, lint, build (`26 workspace package(s), DSH 0.4.0-rc.1`, 10 client bundles), and Vitest on the merged base. Test totals: `286 passed | 1 skipped (287)` files; `3745 passed | 5 skipped (3750)` tests; duration 74.87s.
 - `pnpm gen:check` — PASS: `gen:check: 898 generated files match (26 plugin(s), 1 library(ies))`.
-- `pnpm validate:repo` — PASS: `validate-repo: 2149 file(s) scanned, 26 plugin package(s), AGENTS.md 12923 bytes (budget 16000), no problems`.
+- `pnpm validate:repo` — PASS: `validate-repo: 2149 file(s) scanned, 26 plugin package(s), AGENTS.md 13275 bytes (budget 16000), no problems`.
 - `pnpm build` followed by `git diff --exit-code` — PASS: build reported 26 workspace packages and DSH `0.4.0-rc.1`; `git diff --exit-code` exited 0 with no generated drift.
-- `dsh.json` — `runtime` and `enginesDsh` remain `0.4.0-rc.1` / `>=0.4.0-rc.1`; diff from base to HEAD for `dsh.json`, root `package.json`, and `pnpm-workspace.yaml` is empty; plugin test dependencies are pinned to `0.4.0-rc.1`.
+- `dsh.json` — `runtime` and `enginesDsh` remain `0.4.0-rc.1` / `>=0.4.0-rc.1`; the upstream release merge sets root/workspace package version to `11.0.0-rc117` (the target branch's own release bump) without moving any DSH dependency pin; plugin test dependencies remain pinned to `0.4.0-rc.1`.
 
 Environment note: the gate ran on Node `26.15.1` / pnpm `11.28.5`; the repository manifests declare Node `>=24.22.3 <25`, so this is an environment limitation rather than a claim that Node 24 was exercised.
 
@@ -132,7 +134,7 @@ stale visual artifact is presented as current.
 
 ## Integration review verdict
 
-**PASS** at `d7efb7d02`
+**Round 2 PASS at `d7efb7d02`; invalidated by the later merge/base update.**
 
 The round-2 independent read-only reviewer found no blocking findings. The updated matrix rows
 match source and tests; lane PASS at `4274be10e` applies; no code or test changed after lane PASS
@@ -140,6 +142,12 @@ except OpenSpec Markdown bookkeeping. The reviewer independently confirmed 53 af
 `gen:check`, `validate:repo`, and 38 JS/declaration files matching in-memory compilation. The full
 gate result was verified from this record; the round-2 reviewer did not rerun the writing
 `check`/`build` commands. The reviewer made no file changes and wrote no PASS record.
+
+After that PASS, `origin/main` advanced to `01fa6d2ab` (release `v11.0.0-rc117` and a worktree
+guidance change). Merging it in `a930cf6c6` changed the base and package versions, so task 2.6
+required the full gate rerun above and a fresh integration review round on the merged tree. No
+feature source or test changed in the merge; the conformance matrix remains applicable. Round 3 is
+pending.
 
 ### Review history
 
@@ -150,6 +158,8 @@ gate result was verified from this record; the round-2 reviewer did not rerun th
   lane review refreshed to PASS at `4274be10e`, and the full gate rerun with 3744 passing tests.
 - `d7efb7d02` — **PASS** by `integration-rereview-placement`: both prior blockers closed at the
   cause with meaningful regressions, updated matrix accurate, no new blockers.
+- `a930cf6c6` — merge of `origin/main` `01fa6d2ab`; base/package version changed, so integration
+  PASS at `d7efb7d02` is stale and round 3 is required after the merged full gate.
 
 ### Closed findings
 
