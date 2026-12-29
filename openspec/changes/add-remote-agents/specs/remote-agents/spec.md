@@ -508,6 +508,11 @@ Ordinary remote sessions SHALL support native actions routed to the owning Host:
 - **WHEN** the owner forks, archives or searches sessions on a remote PC
 - **THEN** the native controls route to that PC and reflect its real resulting state
 
+#### Scenario: Cross-PC search with a partially available cluster
+
+- **WHEN** the owner searches sessions across PCs while one paired PC is offline
+- **THEN** matching sessions from reachable PCs are returned, the offline PC is named as unavailable, and local results remain usable
+
 #### Scenario: Environment and Subagents
 
 - **WHEN** the owner opens the Session panel of a remote session
@@ -618,24 +623,24 @@ When configured, Workspaces SHALL include every paired remote PC as a top-level 
 - **WHEN** a remote PC has no workspaces or a workspace has no sessions
 - **THEN** the PC root shows an explicit empty state with no workspace-add action, and an existing workspace keeps its native New Session action
 
-#### Scenario: Reference layout order
+#### Scenario: Initial and persisted layout order
 
 - **WHEN** remote PCs and local workspaces are both present
-- **THEN** remote PCs appear before Local as presentation state, and the order can change without changing object identity
+- **THEN** remote PCs and local workspace groups occupy the persisted presentation order, remote PCs are initially before local groups, and order changes never change object identity
 
-### Requirement: Remote PC groups above the native Workspaces tree
+### Requirement: Remote PC groups and native Workspaces layout
 
 While configured, stock Workspaces and native local behavior stay authoritative with remote PC groups around the local tree. Remote rows SHALL match native row height, icon slots, tokens and indent (`row-padding − paint-inset + depth * 12px`) and mark remote folders with a cloud cue. Dragging a PC group SHALL reorder it among PC groups and relative to local workspaces, stored per Desktop profile, never moving workspaces between PCs. Disable, unload or incompatible DSH leaves local UI unchanged.
 
 #### Scenario: Disabled or unconfigured plugin
 
-- **WHEN** the plugin is disabled, cluster setup is not configured, or the feature flag is off
+- **WHEN** the plugin is disabled, cluster setup is not configured, or the DSH client is incompatible
 - **THEN** native Workspaces is shown unchanged with no injected remote groups
 
 #### Scenario: Native local actions remain untouched
 
-- **WHEN** the Workspaces integration flag is on
-- **THEN** the native Workspaces tree remains mounted unchanged below the remote groups and opening local sessions through `uiWorkspace.openSession`, local New Session, search, pin/unpin, archive/unarchive, rename, focus and context menu, add/edit/delete workspace, directory picking, collapsed rail, keyboard focus navigation and drag-and-drop behave exactly as native Workspaces
+- **WHEN** remote integration is configured and compatible
+- **THEN** the native Workspaces tree remains mounted unchanged and opening local sessions through `uiWorkspace.openSession`, local New Session, search, pin/unpin, archive/unarchive, rename, focus/context menu, add/edit/delete workspace, directory picking, collapsed rail, keyboard focus and local drag-and-drop behave exactly as native Workspaces; PC groups may sit above, between or below local workspaces by persisted presentation order
 
 #### Scenario: Remote rows match native metrics and cue
 
@@ -659,7 +664,7 @@ While configured, stock Workspaces and native local behavior stay authoritative 
 
 #### Scenario: Offline PC keeps the native tree usable
 
-- **WHEN** a remote PC goes offline while the Workspaces integration flag is on
+- **WHEN** a remote PC goes offline while remote integration is configured
 - **THEN** its row and lamp show it offline (with the last known tree when cached) and the native Workspaces tree stays mounted and usable without a blocking error
 
 ### Requirement: Native Conversation parity for remote sessions
@@ -782,7 +787,7 @@ The Host MUST bridge the real DSH `user-questions/request` and `approval/request
 
 #### Scenario: Reconnect has no lost events
 
-- **WHEN** a remote session view reconnects after a dropped stream
+- **WHEN** a bridged remote session reconnects after a dropped stream
 - **THEN** it resumes from its event cursor or explicitly resets its baseline without losing or duplicating events
 
 ### Requirement: Cluster administration and pairing surface
@@ -894,12 +899,17 @@ The admin surface SHALL provide the console-free cluster flow: create a cluster 
 
 ### Requirement: Offline and no-quorum human states
 
-When a paired PC cannot reach another PC or no leader is active, the Workspaces PC group, bridged native Conversation and leader controls SHALL state the unavailable state. They MUST NOT create a local leader or proxy session, MUST follow the current leader, MUST keep the offline PC visible with its last known tree and a read-only snapshot of loaded history, and MUST preserve typed drafts until the owner explicitly retries after connectivity returns.
+When a paired PC is unreachable, its Workspaces group and bridged Conversation SHALL show the unavailable state with the last known tree and read-only loaded history, preserving drafts until explicit retry. When no leader or quorum is available, leader controls and leader-bound orchestration SHALL report the unavailable state and refuse binding or approvals; ordinary sessions between reachable paired PCs stay available without a leader. They MUST NOT create a local leader or proxy session.
 
 #### Scenario: No quorum
 
-- **WHEN** no majority exists and a person opens the leader controls or remote session view
+- **WHEN** no majority exists and a person opens the leader controls or a leader-bound orchestration command
 - **THEN** they report that no leader is reachable and refuse leader binding or approval locally
+
+#### Scenario: Ordinary sessions without quorum
+
+- **WHEN** paired PCs can reach each other but no voter majority or leader exists
+- **THEN** ordinary sessions between those reachable PCs can still be created, opened and prompted; decisions requiring owner proof still require current confirmed owner trust and fail closed otherwise
 
 #### Scenario: Disconnected former leader
 

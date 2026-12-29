@@ -143,7 +143,7 @@ The shared mesh SHALL authorize plugin cluster actions through a policy supplied
 
 ### Requirement: Quorum leader election and lease fencing
 
-Only a majority of voters SHALL elect an active leader, and every active leader SHALL hold a monotonic lease carrying term and epoch. State mutations, task dispatch and remote session side effects MUST pass a lease fence before and after each external call; a leader without a current majority lease MUST stop new work. Without quorum there MUST be no active leader.
+Only a majority of voters SHALL elect an active leader, and every active leader SHALL hold a monotonic lease carrying term and epoch. Replicated state mutations, task dispatch and leader-authorised helper-session side effects MUST pass a lease fence before and after each external call; a leader without a current majority lease MUST stop new work. Without quorum there MUST be no active leader.
 
 #### Scenario: Leader loses quorum
 
@@ -154,6 +154,11 @@ Only a majority of voters SHALL elect an active leader, and every active leader 
 
 - **WHEN** fewer than a majority of voters are reachable
 - **THEN** no candidate becomes active and orchestration stays paused
+
+#### Scenario: Ordinary remote session without quorum
+
+- **WHEN** two paired PCs can reach each other but no voter majority exists
+- **THEN** ordinary sessions between those reachable PCs can still be created, opened and prompted, while leader-bound orchestration stays paused and owner-proof decisions still require current confirmed owner trust
 
 #### Scenario: Stale result returns after failover
 
