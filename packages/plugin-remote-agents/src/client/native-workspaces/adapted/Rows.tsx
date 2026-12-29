@@ -204,7 +204,7 @@ function WorkspaceProjectRow({ workspaceId, ...props }: ProjectRowItemProps & { 
   const create = accessCreate
   const actions: ProjectRowActions = {
     create: create ? () => { props.onCreate(workspaceId) } : undefined,
-    reorder: remote !== undefined ? false : accessReorder,
+    reorder: remote !== undefined ? true : accessReorder,
   }
   return <ProjectRow {...props} actions={actions} />
 }

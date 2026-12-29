@@ -382,6 +382,7 @@ function SessionTree({
   const [collapsedPcs, setCollapsedPcs] = useState<ReadonlySet<string>>(new Set())
   const [pcDrag, setPcDrag] = useState<{ readonly nodeId: string } | null>(null)
   const [pcDrop, setPcDrop] = useState<{ readonly kind: 'pc' | 'local'; readonly id: string; readonly half: 'before' | 'after' } | null>(null)
+  const [workspaceBoundaryDrop, setWorkspaceBoundaryDrop] = useState<{ readonly pcNodeId: string; readonly half: 'before' | 'after' } | null>(null)
   const nativeDragActive = drag !== null || workspaceDrag !== null || pcDrag !== null
   useNativeDragAcceptance(nativeDragActive)
   const currentGroup = current === undefined || !workspaceReady
@@ -573,6 +574,38 @@ function SessionTree({
     }
   }
 
+  const commitBoundaryWorkspaceDrop = (
+    activeDrag: WorkspaceDragState,
+    over: { readonly kind: 'pc' | 'local'; readonly id: string; readonly half: 'before' | 'after' },
+  ): void => {
+    if (workspaceDropCommitted.current || native === undefined) return
+    workspaceDropCommitted.current = true
+    setWorkspaceDrag(null)
+    setWorkspaceBoundaryDrop(null)
+    const source = activeDrag.workspaceId
+    if (native.isRemoteWorkspaceId(source)) {
+      const sourcePc = remotePcTrees
+        .find(pc => pc.workspaces.some(workspace => workspace.workspaceId === source))?.nodeId
+      if (sourcePc === undefined) return
+      if (over.kind === 'pc') {
+        if (over.id === sourcePc) return
+        native.orderStore.moveTo(localRootIds, pcNodeIds, sourcePc, {
+          kind: over.half,
+          item: { kind: 'pc', nodeId: over.id },
+        })
+      } else {
+        native.orderStore.moveToLocal(localRootIds, pcNodeIds, sourcePc, over.id, over.half)
+      }
+      return
+    }
+    if (over.kind === 'pc') {
+      native.orderStore.moveTo(localRootIds, pcNodeIds, over.id, {
+        kind: over.half === 'before' ? 'after' : 'before',
+        item: { kind: 'local', workspaceId: source },
+      })
+    }
+  }
+
   const rowKeys: string[] = groups.length === 0 && pcTrees.length === 0 ? ['empty'] : []
   const renderGroup = (group: GroupNode, depth: number): ReactNode => {
     const workspaceId = group.workspaceId
@@ -598,9 +631,11 @@ function SessionTree({
     const pcMarker = workspaceId !== undefined && pcDrop?.kind === 'local' && pcDrop.id === workspaceId && depth === 0
       ? pcDrop.half
       : null
-    const workspaceDragProps = workspaceId === undefined || isRemoteGroup ? undefined : {
+    const remoteWorkspaceDrag = workspaceDrag !== null && native !== undefined && native.isRemoteWorkspaceId(workspaceDrag.workspaceId)
+    const workspaceDragProps = workspaceId === undefined ? undefined : {
       start: () => {
         workspaceDropCommitted.current = false
+        setWorkspaceBoundaryDrop(null)
         setWorkspaceDrag({ workspaceId, over: null })
       },
       end: () => {
@@ -609,6 +644,7 @@ function SessionTree({
         } else {
           setWorkspaceDrag(null)
         }
+        setWorkspaceBoundaryDrop(null)
         workspaceDropCommitted.current = false
       },
     }
@@ -647,6 +683,16 @@ function SessionTree({
               return
             }
             if (workspaceDrag === null) return
+            if (isRemoteGroup) return
+            if (remoteWorkspaceDrag) {
+              if (depth === 0 && workspaceId !== undefined) {
+                e.preventDefault()
+                e.stopPropagation()
+                e.dataTransfer.dropEffect = 'move'
+                setWorkspaceDrag({ ...workspaceDrag, over: { id: workspaceId, half: workspaceGroupHalf(e) } })
+              }
+              return
+            }
             e.preventDefault()
             if (hoverWorkspace === undefined && parents.get(group.key) !== undefined) return
             e.stopPropagation()
@@ -668,6 +714,19 @@ function SessionTree({
               return
             }
             if (workspaceDrag === null) return
+            if (isRemoteGroup) return
+            if (remoteWorkspaceDrag) {
+              if (depth === 0 && workspaceId !== undefined) {
+                e.preventDefault()
+                e.stopPropagation()
+                commitBoundaryWorkspaceDrop(workspaceDrag, {
+                  kind: 'local',
+                  id: workspaceId,
+                  half: workspaceGroupHalf(e),
+                })
+              }
+              return
+            }
             e.preventDefault()
             if (dropWorkspace === undefined && parents.get(group.key) !== undefined) return
             e.stopPropagation()
@@ -787,6 +846,7 @@ function SessionTree({
     rowKeys.push(`pc:${pc.nodeId}`)
     const collapsed = collapsedPcs.has(pc.nodeId)
     const isDropTarget = pcDrop?.kind === 'pc' && pcDrop.id === pc.nodeId
+    const boundaryDrop = workspaceBoundaryDrop?.pcNodeId === pc.nodeId ? workspaceBoundaryDrop : null
     return (
       <div
         key={`pc:${pc.nodeId}`}
@@ -795,17 +855,43 @@ function SessionTree({
           css.groupSection,
           isDropTarget && pcDrop.half === 'before' && css.workspaceDropBefore,
           isDropTarget && pcDrop.half === 'after' && css.workspaceDropAfter,
+          boundaryDrop?.half === 'before' && css.workspaceDropBefore,
+          boundaryDrop?.half === 'after' && css.workspaceDropAfter,
         )}
-        onDragOver={pcDrag === null ? undefined : (e) => {
+        onDragOver={pcDrag === null && workspaceDrag === null ? undefined : (e) => {
+          if (pcDrag !== null) {
+            e.preventDefault()
+            e.stopPropagation()
+            e.dataTransfer.dropEffect = 'move'
+            setPcDrop({ kind: 'pc', id: pc.nodeId, half: workspaceGroupHalf(e) })
+            return
+          }
+          if (workspaceDrag === null || native === undefined) return
+          if (native.isRemoteWorkspaceId(workspaceDrag.workspaceId)) {
+            const sourcePc = remotePcTrees
+              .find(candidate => candidate.workspaces.some(workspace => workspace.workspaceId === workspaceDrag.workspaceId))?.nodeId
+            if (sourcePc === pc.nodeId) return
+          }
           e.preventDefault()
           e.stopPropagation()
           e.dataTransfer.dropEffect = 'move'
-          setPcDrop({ kind: 'pc', id: pc.nodeId, half: workspaceGroupHalf(e) })
+          setWorkspaceBoundaryDrop({ pcNodeId: pc.nodeId, half: workspaceGroupHalf(e) })
         }}
-        onDrop={pcDrag === null ? undefined : (e) => {
+        onDrop={pcDrag === null && workspaceDrag === null ? undefined : (e) => {
+          if (pcDrag !== null) {
+            e.preventDefault()
+            e.stopPropagation()
+            commitPcDrop({ kind: 'pc', id: pc.nodeId, half: workspaceGroupHalf(e) })
+            return
+          }
+          if (workspaceDrag === null) return
           e.preventDefault()
           e.stopPropagation()
-          commitPcDrop({ kind: 'pc', id: pc.nodeId, half: workspaceGroupHalf(e) })
+          commitBoundaryWorkspaceDrop(workspaceDrag, {
+            kind: 'pc',
+            id: pc.nodeId,
+            half: workspaceGroupHalf(e),
+          })
         }}
       >
         <PcGroupRow
@@ -829,6 +915,7 @@ function SessionTree({
           onDragEnd={() => {
             setPcDrag(null)
             setPcDrop(null)
+            setWorkspaceBoundaryDrop(null)
           }}
           onReorderKey={(delta) => {
             native?.orderStore.moveByStep(localRootIds, pcNodeIds, pc.nodeId, delta)
