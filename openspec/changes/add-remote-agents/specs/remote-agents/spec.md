@@ -513,29 +513,29 @@ When configured, Workspaces SHALL include every paired remote PC as a top-level 
 - **WHEN** remote PCs and local workspaces are both present
 - **THEN** remote PCs appear before Local as presentation state, and the order can change without changing object identity
 
-### Requirement: Native Workspaces with additive remote status lamps
+### Requirement: Remote PC groups above the native Workspaces tree
 
-While configured and explicitly enabled by the Workspaces integration flag, the plugin SHALL keep `ui-workspace` as the sole owner of the native `sidebar.workspaces` tree and add only one compact status-lamp action per paired PC through `sidebar.workspaces.header.action`. It MUST NOT replace the native tree, alter native local actions while active, or show blocking errors for offline PCs; turning the flag off or unloading releases the lamps.
+While configured and enabled by the Workspaces integration flag, the plugin SHALL keep the native `ui-workspace` tree and its Local workspaces/sessions intact and insert remote PC groups above it: each PC with a status lamp, real workspaces as folders and their sessions as rows. It MUST NOT replace the native tree, alter native local actions, or show blocking errors for offline PCs; turning the flag off or unloading removes the injected groups.
 
 #### Scenario: Disabled or unconfigured plugin
 
 - **WHEN** the plugin is disabled, cluster setup is not configured, or the feature flag is off
-- **THEN** native Workspaces is shown unchanged with no plugin header actions
+- **THEN** native Workspaces is shown unchanged with no injected remote groups
 
 #### Scenario: Native local actions remain untouched
 
 - **WHEN** the Workspaces integration flag is on
-- **THEN** the native Workspaces tree remains mounted unchanged and opening local sessions through `uiWorkspace.openSession`, local New Session, search, pin/unpin, archive/unarchive, rename, focus and context menu, add/edit/delete workspace, directory picking, collapsed rail, keyboard focus navigation and drag-and-drop behave exactly as native Workspaces
+- **THEN** the native Workspaces tree remains mounted unchanged below the remote groups and opening local sessions through `uiWorkspace.openSession`, local New Session, search, pin/unpin, archive/unarchive, rename, focus and context menu, add/edit/delete workspace, directory picking, collapsed rail, keyboard focus navigation and drag-and-drop behave exactly as native Workspaces
 
-#### Scenario: Status lamp opens remote sessions
+#### Scenario: Remote PC group opens remote sessions
 
-- **WHEN** the owner clicks a paired PC's status lamp in the Workspaces header
-- **THEN** a compact popover shows that PC's online/offline state and known remote workspaces and sessions, and selecting a remote session opens the plugin's remote session panel without navigating the native tree away
+- **WHEN** the owner expands a paired PC's row, its workspace and clicks a remote session
+- **THEN** the remote session opens in the plugin's remote session panel while the native Local tree stays mounted
 
 #### Scenario: Offline PC keeps the native tree usable
 
 - **WHEN** a remote PC goes offline while the Workspaces integration flag is on
-- **THEN** its lamp and popover show it offline (with the last known tree when cached) and the native Workspaces tree stays mounted and usable without a blocking error
+- **THEN** its row and lamp show it offline (with the last known tree when cached) and the native Workspaces tree stays mounted and usable without a blocking error
 
 ### Requirement: Remote session view
 
@@ -696,27 +696,27 @@ The admin surface SHALL be a `settings.section` page and provide cluster enable 
 
 ### Requirement: Cluster activation states
 
-The plugin SHALL distinguish disabled, unconfigured and configured states. Disabled: no listener, discovery, pairing or Workspaces header lamps. Enabled/unconfigured: only the settings admin page; explicit LAN discovery opt-in may open a scan-only discovery socket and grants no trust. Configured: the cluster service starts, publishes a join target and registers the optional Workspaces header lamps and relation sources. Disabling stops it and releases them.
+The plugin SHALL distinguish disabled, unconfigured and configured states. Disabled: no listener, discovery, pairing or remote Workspaces groups. Enabled/unconfigured: only the settings admin page; explicit LAN discovery opt-in may open a scan-only discovery socket and grants no trust. Configured: the cluster service starts, publishes a join target and registers the optional remote Workspaces groups and relation sources. Disabling stops it and releases them.
 
 #### Scenario: Setup default is disabled
 
 - **WHEN** the remote-agents bundle is installed with its default off state
-- **THEN** it opens no network listener, advertises nothing, and adds no Workspaces header lamps or session relation sections
+- **THEN** it opens no network listener, advertises nothing, and adds no remote Workspaces groups or session relation sections
 
 #### Scenario: Plugin enabled before cluster setup
 
 - **WHEN** the owner enables the bundle but has not enabled cluster setup
-- **THEN** the settings admin page is available and no cluster service, Workspaces header lamps or relation sections appear; only an explicit LAN discovery opt-in may open a scan-only discovery socket and still grants no trust
+- **THEN** the settings admin page is available and no cluster service, remote Workspaces groups or relation sections appear; only an explicit LAN discovery opt-in may open a scan-only discovery socket and still grants no trust
 
 #### Scenario: Cluster is configured
 
 - **WHEN** cluster setup is enabled and the PC has its identity
-- **THEN** the cluster service starts and the optional Workspaces header lamps and both session-panel activity sources become available in their specified states
+- **THEN** the cluster service starts and the optional remote Workspaces groups and both session-panel activity sources become available in their specified states
 
 #### Scenario: Cluster is disabled again
 
 - **WHEN** the owner disables cluster setup
-- **THEN** the cluster service stops, the header-lamp registrations are released, native Workspaces stays unchanged, and the relation sections are removed
+- **THEN** the cluster service stops, the injected remote groups are removed, native Workspaces stays unchanged, and the relation sections are removed
 
 #### Scenario: Plugin disabled or absent while configured
 

@@ -6,7 +6,7 @@ import { createHostRuntime } from './state.js'
 import { CLIENT_CSS } from './styles.js'
 import { name, registerClientSurfaces } from './surfaces.js'
 import type { ClientContext } from './types.js'
-import { RemotePcIndicator } from './workspace-indicator.js'
+import { RemoteWorkspaceGroups } from './workspace-indicator.js'
 
 export { name }
 
@@ -35,9 +35,7 @@ export function apply(ctx: ClientContext): void {
     'remote agents host polling',
   )
   registerClientSurfaces(ctx, host, t, {
-    pcIndicator: (nodeId, services) => (
-      <RemotePcIndicator host={host} nodeId={nodeId} services={services} t={t} />
-    ),
+    groups: (services) => <RemoteWorkspaceGroups host={host} services={services} t={t} />,
     remotePanel: (services) => <RemoteSessionPanel host={host} services={services} t={t} />,
     settings: () => <RemoteSettings host={host} t={t} />,
   })

@@ -120,7 +120,7 @@ describe('remote-agents Client bundle', () => {
     }
     workspacesFlag.set(true)
     registerClientSurfaces(ctx as never, host as never, translateEn, {
-      pcIndicator: () => null,
+      groups: () => null,
       remotePanel: (panel) => {
         panelServices = panel as Record<string, unknown>
         return null
@@ -144,7 +144,7 @@ describe('remote-agents Client bundle', () => {
             component: expect.any(Function),
           },
           {
-            options: { name: 'sidebar.workspaces.header.action', id: 'remote-agents.pc.pc-b' },
+            options: { name: 'sidebar.workspaces.header.action', id: 'remote-agents.groups' },
             component: expect.any(Function),
           },
         ]),
@@ -165,7 +165,7 @@ describe('remote-agents Client bundle', () => {
       workspacesFlag.set(false)
       expect(disposed).toEqual(
         expect.arrayContaining([
-          { name: 'sidebar.workspaces.header.action', id: 'remote-agents.pc.pc-b' },
+          { name: 'sidebar.workspaces.header.action', id: 'remote-agents.groups' },
         ]),
       )
     } finally {

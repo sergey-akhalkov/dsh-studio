@@ -64,7 +64,8 @@ window.__ModuleLoader__.load({
       unavailable: "\u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E",
       "{status} \xB7 last contact {time}": "{status} \xB7 \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0439 \u043A\u043E\u043D\u0442\u0430\u043A\u0442 {time}",
       "{label}: {status}": "{label}: {status}",
-      "Shows one status lamp per paired PC in the Workspaces header; click a lamp to open its workspaces and remote sessions. The native Workspaces tree stays unchanged.": "\u041F\u043E\u043A\u0430\u0437\u044B\u0432\u0430\u0435\u0442 \u043F\u043E \u043E\u0434\u043D\u043E\u0439 \u043B\u0430\u043C\u043F\u043E\u0447\u043A\u0435 \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u044F \u0434\u043B\u044F \u043A\u0430\u0436\u0434\u043E\u0433\u043E \u0441\u043E\u043F\u0440\u044F\u0436\u0451\u043D\u043D\u043E\u0433\u043E \u041F\u041A \u0432 \u0437\u0430\u0433\u043E\u043B\u043E\u0432\u043A\u0435 Workspaces; \u043D\u0430\u0436\u043C\u0438\u0442\u0435 \u043D\u0430 \u043B\u0430\u043C\u043F\u043E\u0447\u043A\u0443, \u0447\u0442\u043E\u0431\u044B \u043E\u0442\u043A\u0440\u044B\u0442\u044C \u0435\u0433\u043E workspace \u0438 \u0443\u0434\u0430\u043B\u0451\u043D\u043D\u044B\u0435 \u0441\u0435\u0441\u0441\u0438\u0438. \u041D\u0430\u0442\u0438\u0432\u043D\u043E\u0435 \u0434\u0435\u0440\u0435\u0432\u043E Workspaces \u043E\u0441\u0442\u0430\u0451\u0442\u0441\u044F \u0431\u0435\u0437 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u0439.",
+      "{label}: {status} \xB7 last contact {time}": "{label}: {status} \xB7 \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0439 \u043A\u043E\u043D\u0442\u0430\u043A\u0442 {time}",
+      "Shows paired PCs above local workspaces with status lamps, their workspaces and remote sessions. The native Local Workspaces tree stays unchanged.": "\u041F\u043E\u043A\u0430\u0437\u044B\u0432\u0430\u0435\u0442 \u0441\u043E\u043F\u0440\u044F\u0436\u0451\u043D\u043D\u044B\u0435 \u041F\u041A \u043D\u0430\u0434 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u043C\u0438 \u0440\u0430\u0431\u043E\u0447\u0438\u043C\u0438 \u043E\u0431\u043B\u0430\u0441\u0442\u044F\u043C\u0438 \u0441 \u043B\u0430\u043C\u043F\u043E\u0447\u043A\u0430\u043C\u0438 \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u044F, \u0438\u0445 \u0440\u0430\u0431\u043E\u0447\u0438\u0435 \u043E\u0431\u043B\u0430\u0441\u0442\u0438 \u0438 \u0443\u0434\u0430\u043B\u0451\u043D\u043D\u044B\u0435 \u0441\u0435\u0441\u0441\u0438\u0438. \u041D\u0430\u0442\u0438\u0432\u043D\u043E\u0435 \u0434\u0435\u0440\u0435\u0432\u043E \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0445 Workspaces \u043E\u0441\u0442\u0430\u0451\u0442\u0441\u044F \u0431\u0435\u0437 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u0439.",
       "{label} workspaces": "\u0420\u0430\u0431\u043E\u0447\u0438\u0435 \u043E\u0431\u043B\u0430\u0441\u0442\u0438 {label}",
       "No workspaces reported": "\u0420\u0430\u0431\u043E\u0447\u0438\u0435 \u043E\u0431\u043B\u0430\u0441\u0442\u0438 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u044B",
       "PC offline \xB7 last contact {time}": "\u041F\u041A \u043E\u0444\u043B\u0430\u0439\u043D \xB7 \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0439 \u043A\u043E\u043D\u0442\u0430\u043A\u0442 {time}",
@@ -2365,7 +2366,7 @@ window.__ModuleLoader__.load({
         ] }) : null,
         /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h3", { children: t("Workspaces integration") }),
         /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t(
-          "Shows one status lamp per paired PC in the Workspaces header; click a lamp to open its workspaces and remote sessions. The native Workspaces tree stays unchanged."
+          "Shows paired PCs above local workspaces with status lamps, their workspaces and remote sessions. The native Local Workspaces tree stays unchanged."
         ) }),
         /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "ra-settings-row", children: [
           /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
@@ -2660,18 +2661,54 @@ window.__ModuleLoader__.load({
     .ra-dot.online{background:var(--dsw-alias-state-business-primary,#35c777);box-shadow:0 0 0 2px rgba(53,199,119,.16)}
     .ra-dot.offline{background:var(--dsw-alias-label-dimmed,#6b7280)}
     .ra-dot.checking,.ra-dot.attention{background:var(--dsw-alias-state-warn-primary,#c9a227)}
-    .ra-dot.done{background:var(--dsw-alias-label-dimmed,#6b7280);opacity:.55}
-    .ra-ws-indicator{position:relative}
-    .ra-ws-popover{position:fixed;z-index:1100;box-sizing:border-box;width:300px;max-height:min(70vh,520px);overflow:auto;padding:8px;border:1px solid var(--dsw-alias-border-l2,#333640);border-radius:10px;background:var(--dsw-alias-bg-layer-2,#202227);color:var(--dsw-alias-label-primary,#e7e9ee);box-shadow:0 8px 24px rgba(0,0,0,.35);font:12px/1.4 var(--dsw-font-sans,system-ui,sans-serif)}
-    .ra-ws-popover-head{display:flex;align-items:center;gap:7px;padding:2px 4px}
-    .ra-ws-popover-name{font-weight:600;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-    .ra-ws-popover-status{color:var(--dsw-alias-label-tertiary,#8f96a6);font-size:11px}
-    .ra-ws-popover-node{padding:0 4px 6px;color:var(--dsw-alias-label-tertiary,#8f96a6);font-size:10px;overflow-wrap:anywhere}
-    .ra-ws-popover-folder{margin-top:4px;padding-top:4px;border-top:1px solid var(--dsw-alias-border-l2,#2e323c)}
-    .ra-ws-popover-folder-title{display:flex;align-items:center;gap:6px;padding:3px 4px;font-weight:600;overflow-wrap:anywhere}
-    .ra-ws-popover-session{display:flex;align-items:center;gap:7px;width:100%;box-sizing:border-box;border:0;background:transparent;color:inherit;font:inherit;text-align:left;padding:5px 6px 5px 12px;border-radius:6px;cursor:pointer}
-    .ra-ws-popover-session:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.08))}
-    .ra-ws-popover-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}
+    .ra-rg-root{display:block}
+    .ra-rg{margin:0 0 3px;color:#e7e9ee;font-family:'Segoe UI Variable Text','Segoe UI',var(--dsw-font-sans,system-ui),sans-serif;-webkit-font-smoothing:antialiased}
+    .ra-rg button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
+    .ra-rg button:focus-visible{outline:2px solid #7aaaff;outline-offset:-2px}
+    .ra-rg-pc{margin-bottom:3px}
+    .ra-rg-pc-head{width:100%;height:34px;display:flex;align-items:center;gap:5px;padding:0 7px;border-radius:8px;text-align:left}
+    .ra-rg-pc-head:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.06))}
+    .ra-rg-chev{width:11px;height:11px;color:#727b88;transition:transform .15s ease;flex:none}
+    .ra-rg-pc-head[aria-expanded=false]>.ra-rg-chev,.ra-rg-ws-row[aria-expanded=false]>.ra-rg-chev{transform:rotate(-90deg)}
+    .ra-rg-pc-icon{color:#4ed17e;flex:none}
+    .ra-rg-pc-head.offline .ra-rg-pc-icon{color:#737b86}
+    .ra-rg-pc-name{font-size:13px;font-weight:650;letter-spacing:-.01em;color:#f0f3f7;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+    .ra-rg-pc-head.offline .ra-rg-pc-name{color:#8d949f}
+    .ra-rg-role{flex:none;padding:2px 4px;border:1px solid rgba(255,255,255,.09);border-radius:4px;color:#9ba5b3;font:700 8px/1 ui-monospace,Consolas,monospace;letter-spacing:.045em;text-transform:uppercase}
+    .ra-rg-pc-status{margin-left:auto;flex:none;display:inline-flex;align-items:center;gap:5px;color:#4ed17e;font-size:10px;font-weight:600;white-space:nowrap}
+    .ra-rg-pc-head.offline .ra-rg-pc-status{color:#7e858f}
+    .ra-rg-dot{display:inline-block;width:6px;height:6px;border-radius:50%;flex:none}
+    .ra-rg-dot.online{background:#4ed17e}
+    .ra-rg-dot.offline{background:#6f7782}
+    .ra-rg-dot.attention,.ra-rg-dot.checking{background:#f5a623}
+    .ra-rg-ws-row{width:100%;height:29px;display:flex;align-items:center;gap:4px;padding:0 7px 0 22px;border-radius:7px;text-align:left;color:#c7ced7;font-size:12.5px}
+    .ra-rg-ws-row:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.06));color:#fff}
+    .ra-rg-folder{color:#8d98a7;flex:none}
+    .ra-rg-ws-name{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+    .ra-rg-count{margin-left:auto;flex:none;font-size:10px;color:#7a8390}
+    .ra-rg-pc.offline .ra-rg-ws-row{color:#8d949f}
+    .ra-rg-pc.offline .ra-rg-folder,.ra-rg-pc.offline .ra-rg-chev{color:#6f7782}
+    .ra-rg-sess-row{width:calc(100% - 8px);margin-left:8px;height:31px;display:flex;align-items:center;gap:7px;padding:0 7px 0 36px;border-radius:7px;text-align:left;color:#cdd3db;font-size:12.5px}
+    .ra-rg-sess-row:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.06));color:#fff}
+    .ra-rg-sess-row.selected{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.075));color:#fff;box-shadow:inset 0 0 0 1px rgba(255,255,255,.025)}
+    .ra-rg-state{width:13px;height:13px;flex:none;display:inline-flex;align-items:center;justify-content:center}
+    .ra-rg-check{width:13px;height:13px;display:inline-flex;align-items:center;justify-content:center;border:1px solid rgba(78,209,126,.42);border-radius:50%;background:rgba(78,209,126,.075);color:#4ed17e}
+    .ra-rg-attn{width:7px;height:7px;border-radius:50%;background:#f5a623;box-shadow:0 0 0 3px rgba(245,166,35,.11)}
+    .ra-rg-canceled{width:7px;height:7px;border-radius:50%;background:#6f7782}
+    .ra-rg-spinner{width:9px;height:9px;border:1.5px solid rgba(255,255,255,.16);border-top-color:#7aaaff;border-radius:50%;animation:ra-rg-spin .8s linear infinite}
+    @keyframes ra-rg-spin{to{transform:rotate(360deg)}}
+    .ra-rg-sess-title{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;flex:1;min-width:0}
+    .ra-rg-sess-time{margin-left:auto;flex:none;color:#7e8794;font-size:10px}
+    .ra-rg-sess-row.selected .ra-rg-sess-time{color:#a5aebb}
+    .ra-rg-sess-row.offline .ra-rg-sess-title{color:#8d949f}
+    .ra-rg-sess-row.offline .ra-rg-sess-time{color:#6f7782}
+    .ra-rg-sess-row.offline.selected{background:#292b30}
+    .ra-rg-sess-row.offline .ra-rg-check{border-color:rgba(255,255,255,.16);background:transparent;color:#8e96a1}
+    .ra-rg-sess-row.offline .ra-rg-attn{box-shadow:none;opacity:.7}
+    .ra-rg-empty{padding:2px 8px 6px 36px;color:#7e8794;font-size:11px}
+    .ra-rg-local-head{display:flex;align-items:center;gap:8px;padding:12px 8px 5px;color:#707d8e;font:700 9px/1 ui-monospace,'SF Mono',Consolas,monospace;letter-spacing:.1em;text-transform:uppercase}
+    .ra-rg-local-head::after{content:'';flex:1;height:1px;background:rgba(255,255,255,.06)}
+    .ra-rg-local-spacer{flex:0 0 6px;min-height:6px}
     .ra-badge{font-size:9px;line-height:1;padding:2px 4px;border-radius:4px;background:var(--dsw-alias-interactive-bg-hover,rgba(77,124,255,.16));color:var(--dsw-alias-link,#a9c1ff);text-transform:uppercase;letter-spacing:.04em}
     .ra-folder-row{padding-left:14px;color:var(--dsw-alias-label-secondary,#b6bdca);font-size:12px}
     .ra-folder-icon{opacity:.65;font-size:11px}
@@ -2921,42 +2958,33 @@ window.__ModuleLoader__.load({
         if (slots === void 0 || layout === void 0) return;
         const uiWorkspace = service(scope, "uiWorkspace");
         const services = { layout, uiWorkspace };
-        const disposers = /* @__PURE__ */ new Map();
+        let release;
         const sync = () => {
           const wanted = workspacesFlag.getSnapshot() && host.state.getSnapshot().configured;
-          const peers = wanted ? host.catalog.getSnapshot().peers : [];
-          const wantedIds = new Set(peers.map((peer) => peer.nodeId));
-          for (const [nodeId, dispose] of [...disposers]) {
-            if (wantedIds.has(nodeId)) continue;
-            dispose();
-            disposers.delete(nodeId);
-          }
-          for (const peer of peers) {
-            if (disposers.has(peer.nodeId)) continue;
-            const nodeId = peer.nodeId;
-            const dispose = slots.inject(
+          if (wanted && release === void 0) {
+            release = slots.inject(
               "sidebar.workspaces.header.action",
               () => slots.register(
-                { name: "sidebar.workspaces.header.action", id: `remote-agents.pc.${nodeId}` },
-                (() => components.pcIndicator(nodeId, services))
+                { name: "sidebar.workspaces.header.action", id: "remote-agents.groups" },
+                (() => components.groups(services))
               )
             );
-            disposers.set(nodeId, dispose);
+          } else if (!wanted && release !== void 0) {
+            release();
+            release = void 0;
           }
         };
         scope.effect(() => {
           const offFlag = workspacesFlag.subscribe(sync);
           const offState = host.state.subscribe(sync);
-          const offCatalog = host.catalog.subscribe(sync);
           sync();
           return () => {
             offFlag();
             offState();
-            offCatalog();
-            for (const dispose of disposers.values()) dispose();
-            disposers.clear();
+            release?.();
+            release = void 0;
           };
-        }, "remote agents workspace indicators");
+        }, "remote agents workspace groups");
       });
       ctx.inject(["slots", "layout", "uiWorkspace"], (scope) => {
         const slots = service(scope, "slots");
@@ -3029,6 +3057,7 @@ window.__ModuleLoader__.load({
 
     // packages/plugin-remote-agents/src/client/workspace-indicator.tsx
     var import_react3 = require("react");
+    var import_react_dom = require("react-dom");
 
     // packages/plugin-remote-agents/src/client/tree.ts
     function matches(value, query) {
@@ -3056,6 +3085,39 @@ window.__ModuleLoader__.load({
 
     // packages/plugin-remote-agents/src/client/workspace-indicator.tsx
     var import_jsx_runtime3 = require("react/jsx-runtime");
+    var ICON_PATHS = {
+      check: "m5 12.5 4.4 4.5L19 6.8",
+      chevron: "m5 9.5 7 7 7-7",
+      folder: "M3 7.2a2 2 0 0 1 2-2h4.7l1.8 2h7.5a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7.2Z",
+      monitor: "M3 6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Zm5 14h8M12 16v4"
+    };
+    function RgIcon(props) {
+      const fill = props.name === "folder";
+      return /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+        "svg",
+        {
+          className: props.className,
+          width: props.size ?? 13,
+          height: props.size ?? 13,
+          viewBox: "0 0 24 24",
+          fill: fill ? "currentColor" : "none",
+          stroke: fill ? "none" : "currentColor",
+          strokeWidth: "1.8",
+          strokeLinecap: "round",
+          strokeLinejoin: "round",
+          "aria-hidden": "true",
+          children: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: ICON_PATHS[props.name] })
+        }
+      );
+    }
+    function relativeTime(updatedAt) {
+      if (updatedAt === void 0) return "";
+      const age = Date.now() - updatedAt;
+      if (age < 6e4) return "now";
+      if (age < 36e5) return `${Math.floor(age / 6e4)}m`;
+      if (age < 864e5) return `${Math.floor(age / 36e5)}h`;
+      return `${Math.floor(age / 864e5)}d`;
+    }
     function contactText(lastContact, t) {
       if (lastContact === null) return t("no contact yet");
       try {
@@ -3064,140 +3126,190 @@ window.__ModuleLoader__.load({
         return new Date(lastContact).toISOString();
       }
     }
-    function sessionTone(row, reachable, checking) {
-      if (checking) return "checking";
-      if (!reachable) return "offline";
-      if (row.attention) return "attention";
-      if (row.running) return "online";
-      return "done";
+    function sessionStatus(row, reachable, checking, t) {
+      if (checking) return t("Checking\u2026");
+      if (!reachable) return t("Offline");
+      if (row.attention) return t("Needs you");
+      if (row.running) return t("Running");
+      if (row.archived) return t("Archived");
+      return t("Done");
     }
-    function RemotePcIndicator(props) {
-      const { host, nodeId, services, t } = props;
+    function SessionState(props) {
+      const { row, reachable, checking } = props;
+      if (checking || !reachable && row.attention) {
+        return /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-state", children: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-attn" }) });
+      }
+      if (!reachable || row.archived) {
+        return /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-state", children: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-canceled" }) });
+      }
+      if (row.attention) {
+        return /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-state", children: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-attn" }) });
+      }
+      if (row.running) {
+        return /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-state", children: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-spinner" }) });
+      }
+      return /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-state", children: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-check", children: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(RgIcon, { name: "check", size: 8 }) }) });
+    }
+    function useSidebarListArea() {
+      const [target, setTarget] = (0, import_react3.useState)(null);
+      (0, import_react3.useEffect)(() => {
+        const locate = () => [...document.querySelectorAll("[data-sidebar-list-area]")].find(
+          (element) => element.getClientRects().length > 0
+        ) ?? null;
+        setTarget(locate());
+        const observer = new MutationObserver(() => {
+          const next = locate();
+          if (next !== null) setTarget((current) => current === next ? current : next);
+        });
+        observer.observe(document.body, { childList: true, subtree: true });
+        return () => observer.disconnect();
+      }, []);
+      return target;
+    }
+    function RemoteWorkspaceGroups(props) {
+      const { host, services, t } = props;
       const state = (0, import_react3.useSyncExternalStore)(host.state.subscribe, host.state.getSnapshot);
       const catalog = (0, import_react3.useSyncExternalStore)(host.catalog.subscribe, host.catalog.getSnapshot);
-      const [open, setOpen] = (0, import_react3.useState)(false);
-      const [position, setPosition] = (0, import_react3.useState)(
-        null
-      );
-      const buttonRef = (0, import_react3.useRef)(null);
-      const popoverRef = (0, import_react3.useRef)(null);
-      const peer = catalog.peers.find((item) => item.nodeId === nodeId);
+      const selected = (0, import_react3.useSyncExternalStore)(remoteSelection.subscribe, remoteSelection.getSnapshot);
+      const target = useSidebarListArea();
+      const [mount, setMount] = (0, import_react3.useState)(null);
+      const [collapsedPcs, setCollapsedPcs] = (0, import_react3.useState)(/* @__PURE__ */ new Set());
+      const [collapsedWorkspaces, setCollapsedWorkspaces] = (0, import_react3.useState)(/* @__PURE__ */ new Set());
       (0, import_react3.useEffect)(() => {
-        if (!state.configured) setOpen(false);
-      }, [state.configured]);
-      (0, import_react3.useEffect)(() => {
-        if (!open) return;
-        const place = () => {
-          const rect = buttonRef.current?.getBoundingClientRect();
-          if (rect === void 0) return;
-          const width = 300;
-          setPosition({
-            left: Math.max(8, Math.min(rect.left, window.innerWidth - width - 8)),
-            top: rect.bottom + 6
-          });
+        if (target === null || !state.configured) return;
+        const element = document.createElement("div");
+        element.className = "ra-rg-root";
+        element.setAttribute("data-ra-sidebar-groups", "");
+        const ensureFirst = () => {
+          if (!element.isConnected) target.insertBefore(element, target.firstChild);
+          else if (target.firstElementChild !== element) target.insertBefore(element, target.firstChild);
         };
-        place();
-        const close = (event) => {
-          const target = event.target;
-          if (buttonRef.current?.contains(target) === true || popoverRef.current?.contains(target) === true)
-            return;
-          setOpen(false);
-        };
-        const key = (event) => {
-          if (event.key === "Escape") setOpen(false);
-        };
-        window.addEventListener("resize", place);
-        window.addEventListener("scroll", place, true);
-        document.addEventListener("mousedown", close);
-        document.addEventListener("keydown", key);
+        ensureFirst();
+        setMount(element);
+        const observer = new MutationObserver(ensureFirst);
+        observer.observe(target, { childList: true });
         return () => {
-          window.removeEventListener("resize", place);
-          window.removeEventListener("scroll", place, true);
-          document.removeEventListener("mousedown", close);
-          document.removeEventListener("keydown", key);
+          observer.disconnect();
+          element.remove();
+          setMount(null);
         };
-      }, [open]);
-      if (peer === void 0) return null;
-      const checking = catalog.checking === true || peer.checking === true;
-      const attention = peer.reachable && [...peer.catalog?.sessions ?? [], ...peer.catalog?.subagents ?? []].some(
-        (row) => row.attention
-      );
-      const tone = checking ? "checking" : !peer.reachable ? "offline" : attention ? "attention" : "online";
-      const status = checking ? t("Checking") : peer.reachable ? t("Online") : t("Offline");
-      const label = peer.label || peer.nodeId;
-      const title = t("{label}: {status}", { label, status });
-      const lastContact = contactText(peer.lastContact, t);
-      const tree = buildCatalogTree(peer.catalog, "", peer.nodeId);
-      return /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
-          "button",
-          {
-            ref: buttonRef,
-            type: "button",
-            className: "ra-ws-indicator",
-            "aria-haspopup": "dialog",
-            "aria-expanded": open,
-            "aria-label": title,
-            title,
-            onClick: () => setOpen((value) => !value),
-            children: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: `ra-dot ${tone}`, "aria-hidden": "true" })
-          }
-        ),
-        open ? /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
-          "div",
-          {
-            ref: popoverRef,
-            className: "ra-ws-popover",
-            role: "dialog",
-            "aria-label": title,
-            style: position === null ? { visibility: "hidden" } : { left: position.left, top: position.top },
-            children: [
-              /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-ws-popover-head", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: `ra-dot ${tone}`, "aria-hidden": "true" }),
-                /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-ws-popover-name", children: label }),
-                /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-ws-popover-status", children: status })
-              ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-ws-popover-node", children: [
-                peer.nodeId,
-                " \xB7 ",
-                t("{status} \xB7 last contact {time}", { status, time: lastContact })
-              ] }),
-              tree.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-empty", children: checking ? t("Checking\u2026") : peer.reachable ? t("No workspaces reported") : t("PC offline \xB7 last contact {time}", { time: lastContact }) }) : tree.map(({ key, workspace, sessions }) => /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("section", { className: "ra-ws-popover-folder", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-ws-popover-folder-title", title: workspace.path, children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { "aria-hidden": "true", children: "\u25AD" }),
-                  " ",
-                  workspace.title
-                ] }),
-                sessions.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-empty", children: t("No sessions") }) : sessions.map((row) => /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
+      }, [target, state.configured]);
+      if (mount === null || !state.configured) return null;
+      const leaderId = state.cluster?.leaderId ?? state.admin?.leaderId ?? null;
+      const toggle = (setter, value) => {
+        setter((previous) => {
+          const next = new Set(previous);
+          if (next.has(value)) next.delete(value);
+          else next.add(value);
+          return next;
+        });
+      };
+      const content = /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-rg", children: [
+        catalog.loaded && catalog.peers.length === 0 ? null : catalog.peers.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-rg-empty", children: state.configured ? t("Loading PCs\u2026") : null }) : catalog.peers.map((peer) => {
+          const checking = catalog.checking === true || peer.checking === true;
+          const attention = peer.reachable && [...peer.catalog?.sessions ?? [], ...peer.catalog?.subagents ?? []].some(
+            (row) => row.attention
+          );
+          const tone = checking ? "checking" : !peer.reachable ? "offline" : attention ? "attention" : "online";
+          const status = checking ? t("Checking") : peer.reachable ? t("Online") : t("Offline");
+          const label = peer.label || peer.nodeId;
+          const lastContact = contactText(peer.lastContact, t);
+          const collapsed = collapsedPcs.has(peer.nodeId);
+          const tree = buildCatalogTree(peer.catalog, "", peer.nodeId);
+          const role = peer.nodeId === leaderId ? t("leader") : peer.roles?.worker ? t("worker") : peer.roles?.voter ? t("voter") : "";
+          return /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
+            "div",
+            {
+              className: `ra-rg-pc${peer.reachable ? "" : " offline"}`,
+              "data-ra-pc": peer.nodeId,
+              children: [
+                /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
                   "button",
                   {
                     type: "button",
-                    className: "ra-ws-popover-session",
-                    title: row.title,
+                    className: `ra-rg-pc-head${peer.reachable ? "" : " offline"}`,
+                    "aria-expanded": !collapsed,
+                    title: t("{label}: {status} \xB7 last contact {time}", {
+                      label,
+                      status,
+                      time: lastContact
+                    }),
                     onClick: () => {
-                      clearRemoteReturn();
-                      remoteSelection.set(targetFromSession(row, peer.catalog));
-                      services.layout?.selectPanel(REMOTE_PANEL_ID);
-                      setOpen(false);
+                      toggle(setCollapsedPcs, peer.nodeId);
                     },
                     children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
-                        "span",
-                        {
-                          className: `ra-dot ${sessionTone(row, peer.reachable, checking)}`,
-                          "aria-hidden": "true"
-                        }
-                      ),
-                      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-ws-popover-title", children: row.title })
+                      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(RgIcon, { name: "chevron", className: "ra-rg-chev", size: 12 }),
+                      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(RgIcon, { name: "monitor", className: "ra-rg-pc-icon", size: 14 }),
+                      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-pc-name", children: label }),
+                      role === "" ? null : /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-role", children: role }),
+                      /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("span", { className: "ra-rg-pc-status", children: [
+                        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: `ra-rg-dot ${tone}`, "aria-hidden": "true" }),
+                        status.toLowerCase()
+                      ] })
                     ]
-                  },
-                  row.sessionId
-                ))
-              ] }, key))
-            ]
-          }
-        ) : null
+                  }
+                ),
+                collapsed ? null : tree.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-rg-empty", children: checking ? t("Checking\u2026") : peer.reachable ? t("No workspaces reported") : t("PC offline \xB7 last contact {time}", { time: lastContact }) }) : tree.map(({ key, workspace, sessions }) => {
+                  const workspaceCollapsed = collapsedWorkspaces.has(key);
+                  return /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-rg-workspace", children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
+                      "button",
+                      {
+                        type: "button",
+                        className: "ra-rg-ws-row",
+                        "aria-expanded": !workspaceCollapsed,
+                        title: workspace.path,
+                        onClick: () => toggle(setCollapsedWorkspaces, key),
+                        children: [
+                          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(RgIcon, { name: "chevron", className: "ra-rg-chev", size: 12 }),
+                          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(RgIcon, { name: "folder", className: "ra-rg-folder", size: 14 }),
+                          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-ws-name", children: workspace.title }),
+                          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-count", children: sessions.length })
+                        ]
+                      }
+                    ),
+                    workspaceCollapsed ? null : sessions.map((row) => {
+                      const isSelected = selected?.nodeId === row.nodeId && selected.sessionId === row.sessionId;
+                      return /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
+                        "button",
+                        {
+                          type: "button",
+                          className: `ra-rg-sess-row${peer.reachable ? "" : " offline"}${isSelected ? " selected" : ""}`,
+                          title: `${row.title} \xB7 ${sessionStatus(row, peer.reachable, checking, t)}`,
+                          onClick: () => {
+                            clearRemoteReturn();
+                            remoteSelection.set(targetFromSession(row, peer.catalog));
+                            services.layout?.selectPanel(REMOTE_PANEL_ID);
+                          },
+                          children: [
+                            /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+                              SessionState,
+                              {
+                                row,
+                                reachable: peer.reachable,
+                                checking
+                              }
+                            ),
+                            /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-sess-title", children: row.title }),
+                            /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-rg-sess-time", children: relativeTime(row.updatedAt) })
+                          ]
+                        },
+                        row.sessionId
+                      );
+                    })
+                  ] }, key);
+                })
+              ]
+            },
+            peer.nodeId
+          );
+        }),
+        catalog.peers.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-rg-local-head", children: t("Local") }),
+          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-rg-local-spacer" })
+        ] }) : null
       ] });
+      return (0, import_react_dom.createPortal)(content, mount);
     }
 
     // packages/plugin-remote-agents/src/client/index.tsx
@@ -3226,7 +3338,7 @@ window.__ModuleLoader__.load({
         "remote agents host polling"
       );
       registerClientSurfaces(ctx, host, t, {
-        pcIndicator: (nodeId, services) => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(RemotePcIndicator, { host, nodeId, services, t }),
+        groups: (services) => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(RemoteWorkspaceGroups, { host, services, t }),
         remotePanel: (services) => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(RemoteSessionPanel, { host, services, t }),
         settings: () => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(RemoteSettings, { host, t })
       });

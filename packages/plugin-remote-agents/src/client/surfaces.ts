@@ -25,7 +25,7 @@ export interface PanelServices {
 }
 
 export interface SurfaceComponents {
-  readonly pcIndicator: (nodeId: string, services: IndicatorServices) => unknown
+  readonly groups: (services: IndicatorServices) => unknown
   readonly remotePanel: (services: PanelServices) => unknown
   readonly settings: () => unknown
 }
@@ -44,48 +44,39 @@ export function registerClientSurfaces(
   t: Translate,
   components: SurfaceComponents,
 ): void {
-  // Status lamps for paired PCs in the native Workspaces header; the native tree stays untouched.
+  // Creates the injected remote-PC group area above the untouched native Workspaces tree.
   ctx.inject(['slots', 'layout', 'uiWorkspace'], (scope) => {
     const slots = service<SlotsService>(scope, 'slots')
     const layout = service<LayoutService>(scope, 'layout')
     if (slots === undefined || layout === undefined) return
     const uiWorkspace = service<UiWorkspaceLike>(scope, 'uiWorkspace')
     const services: IndicatorServices = { layout, uiWorkspace }
-    const disposers = new Map<string, () => void>()
+    let release: (() => void) | undefined
     const sync = (): void => {
       const wanted = workspacesFlag.getSnapshot() && host.state.getSnapshot().configured
-      const peers = wanted ? host.catalog.getSnapshot().peers : []
-      const wantedIds = new Set(peers.map((peer) => peer.nodeId))
-      for (const [nodeId, dispose] of [...disposers]) {
-        if (wantedIds.has(nodeId)) continue
-        dispose()
-        disposers.delete(nodeId)
-      }
-      for (const peer of peers) {
-        if (disposers.has(peer.nodeId)) continue
-        const nodeId = peer.nodeId
-        const dispose = slots.inject('sidebar.workspaces.header.action', () =>
+      if (wanted && release === undefined) {
+        release = slots.inject('sidebar.workspaces.header.action', () =>
           slots.register(
-            { name: 'sidebar.workspaces.header.action', id: `remote-agents.pc.${nodeId}` },
-            (() => components.pcIndicator(nodeId, services)) as (props: never) => unknown,
+            { name: 'sidebar.workspaces.header.action', id: 'remote-agents.groups' },
+            (() => components.groups(services)) as (props: never) => unknown,
           ),
         )
-        disposers.set(nodeId, dispose)
+      } else if (!wanted && release !== undefined) {
+        release()
+        release = undefined
       }
     }
     scope.effect(() => {
       const offFlag = workspacesFlag.subscribe(sync)
       const offState = host.state.subscribe(sync)
-      const offCatalog = host.catalog.subscribe(sync)
       sync()
       return () => {
         offFlag()
         offState()
-        offCatalog()
-        for (const dispose of disposers.values()) dispose()
-        disposers.clear()
+        release?.()
+        release = undefined
       }
-    }, 'remote agents workspace indicators')
+    }, 'remote agents workspace groups')
   })
 
   // One keyed main panel; per-address state lives in the plugin store.
