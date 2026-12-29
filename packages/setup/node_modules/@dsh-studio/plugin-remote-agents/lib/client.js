@@ -25,12 +25,10 @@ window.__ModuleLoader__.load({
     // packages/plugin-remote-agents/src/client/index.tsx
     var index_exports = {};
     __export(index_exports, {
-      WorkspacesRenderBoundary: () => WorkspacesRenderBoundary,
       apply: () => apply,
       name: () => name
     });
     module.exports = __toCommonJS(index_exports);
-    var import_react4 = require("react");
 
     // packages/plugin-remote-agents/src/client/locale.ts
     var NS = "dsh-studio-remote-agents";
@@ -65,6 +63,8 @@ window.__ModuleLoader__.load({
       stopped: "\u043E\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u043E",
       unavailable: "\u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E",
       "{status} \xB7 last contact {time}": "{status} \xB7 \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0439 \u043A\u043E\u043D\u0442\u0430\u043A\u0442 {time}",
+      "{label}: {status}": "{label}: {status}",
+      "Shows one status lamp per paired PC in the Workspaces header; click a lamp to open its workspaces and remote sessions. The native Workspaces tree stays unchanged.": "\u041F\u043E\u043A\u0430\u0437\u044B\u0432\u0430\u0435\u0442 \u043F\u043E \u043E\u0434\u043D\u043E\u0439 \u043B\u0430\u043C\u043F\u043E\u0447\u043A\u0435 \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u044F \u0434\u043B\u044F \u043A\u0430\u0436\u0434\u043E\u0433\u043E \u0441\u043E\u043F\u0440\u044F\u0436\u0451\u043D\u043D\u043E\u0433\u043E \u041F\u041A \u0432 \u0437\u0430\u0433\u043E\u043B\u043E\u0432\u043A\u0435 Workspaces; \u043D\u0430\u0436\u043C\u0438\u0442\u0435 \u043D\u0430 \u043B\u0430\u043C\u043F\u043E\u0447\u043A\u0443, \u0447\u0442\u043E\u0431\u044B \u043E\u0442\u043A\u0440\u044B\u0442\u044C \u0435\u0433\u043E workspace \u0438 \u0443\u0434\u0430\u043B\u0451\u043D\u043D\u044B\u0435 \u0441\u0435\u0441\u0441\u0438\u0438. \u041D\u0430\u0442\u0438\u0432\u043D\u043E\u0435 \u0434\u0435\u0440\u0435\u0432\u043E Workspaces \u043E\u0441\u0442\u0430\u0451\u0442\u0441\u044F \u0431\u0435\u0437 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u0439.",
       "{label} workspaces": "\u0420\u0430\u0431\u043E\u0447\u0438\u0435 \u043E\u0431\u043B\u0430\u0441\u0442\u0438 {label}",
       "No workspaces reported": "\u0420\u0430\u0431\u043E\u0447\u0438\u0435 \u043E\u0431\u043B\u0430\u0441\u0442\u0438 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u044B",
       "PC offline \xB7 last contact {time}": "\u041F\u041A \u043E\u0444\u043B\u0430\u0439\u043D \xB7 \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0439 \u043A\u043E\u043D\u0442\u0430\u043A\u0442 {time}",
@@ -801,9 +801,6 @@ window.__ModuleLoader__.load({
         }
       };
     }
-    function sameRemoteTarget(left, right) {
-      return left !== null && right !== null && left.nodeId === right.nodeId && left.sessionId === right.sessionId && left.clusterId === right.clusterId && left.profileId === right.profileId && left.instanceId === right.instanceId;
-    }
 
     // packages/plugin-remote-agents/src/client/interaction.ts
     function decisionValueKey(value) {
@@ -924,13 +921,6 @@ window.__ModuleLoader__.load({
         ...(row.profileId ?? catalog?.profileId) === void 0 ? {} : { profileId: row.profileId ?? catalog?.profileId },
         ...(row.instanceId ?? catalog?.instanceId) === void 0 ? {} : { instanceId: row.instanceId ?? catalog?.instanceId }
       };
-    }
-    function isRemoteRowSelected(activePanel, selected, row, catalog) {
-      if (activePanel !== REMOTE_PANEL_ID) return false;
-      return sameRemoteTarget(selected, targetFromSession(row, catalog));
-    }
-    function isLocalRowSelected(activePanel, localSelected, sessionId) {
-      return activePanel === null && localSelected === sessionId;
     }
     function resultMatchesTarget(target, result) {
       return result.nodeId === target.nodeId && (target.clusterId === void 0 || result.clusterId === target.clusterId) && (target.profileId === void 0 || result.profileId === target.profileId) && (target.instanceId === void 0 || result.instanceId === target.instanceId);
@@ -2375,7 +2365,7 @@ window.__ModuleLoader__.load({
         ] }) : null,
         /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h3", { children: t("Workspaces integration") }),
         /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: t(
-          "Shows remote PCs, their real workspaces and sessions, and Local workspaces in a plugin-owned Workspaces region. Off by default while local Workspaces parity is being verified; disabling it returns the native Workspaces region immediately."
+          "Shows one status lamp per paired PC in the Workspaces header; click a lamp to open its workspaces and remote sessions. The native Workspaces tree stays unchanged."
         ) }),
         /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "ra-settings-row", children: [
           /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
@@ -2669,7 +2659,19 @@ window.__ModuleLoader__.load({
     .ra-dot{display:inline-block;width:7px;height:7px;border-radius:50%;flex:none}
     .ra-dot.online{background:var(--dsw-alias-state-business-primary,#35c777);box-shadow:0 0 0 2px rgba(53,199,119,.16)}
     .ra-dot.offline{background:var(--dsw-alias-label-dimmed,#6b7280)}
-    .ra-dot.checking{background:var(--dsw-alias-state-warn-primary,#c9a227)}
+    .ra-dot.checking,.ra-dot.attention{background:var(--dsw-alias-state-warn-primary,#c9a227)}
+    .ra-dot.done{background:var(--dsw-alias-label-dimmed,#6b7280);opacity:.55}
+    .ra-ws-indicator{position:relative}
+    .ra-ws-popover{position:fixed;z-index:1100;box-sizing:border-box;width:300px;max-height:min(70vh,520px);overflow:auto;padding:8px;border:1px solid var(--dsw-alias-border-l2,#333640);border-radius:10px;background:var(--dsw-alias-bg-layer-2,#202227);color:var(--dsw-alias-label-primary,#e7e9ee);box-shadow:0 8px 24px rgba(0,0,0,.35);font:12px/1.4 var(--dsw-font-sans,system-ui,sans-serif)}
+    .ra-ws-popover-head{display:flex;align-items:center;gap:7px;padding:2px 4px}
+    .ra-ws-popover-name{font-weight:600;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .ra-ws-popover-status{color:var(--dsw-alias-label-tertiary,#8f96a6);font-size:11px}
+    .ra-ws-popover-node{padding:0 4px 6px;color:var(--dsw-alias-label-tertiary,#8f96a6);font-size:10px;overflow-wrap:anywhere}
+    .ra-ws-popover-folder{margin-top:4px;padding-top:4px;border-top:1px solid var(--dsw-alias-border-l2,#2e323c)}
+    .ra-ws-popover-folder-title{display:flex;align-items:center;gap:6px;padding:3px 4px;font-weight:600;overflow-wrap:anywhere}
+    .ra-ws-popover-session{display:flex;align-items:center;gap:7px;width:100%;box-sizing:border-box;border:0;background:transparent;color:inherit;font:inherit;text-align:left;padding:5px 6px 5px 12px;border-radius:6px;cursor:pointer}
+    .ra-ws-popover-session:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.08))}
+    .ra-ws-popover-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}
     .ra-badge{font-size:9px;line-height:1;padding:2px 4px;border-radius:4px;background:var(--dsw-alias-interactive-bg-hover,rgba(77,124,255,.16));color:var(--dsw-alias-link,#a9c1ff);text-transform:uppercase;letter-spacing:.04em}
     .ra-folder-row{padding-left:14px;color:var(--dsw-alias-label-secondary,#b6bdca);font-size:12px}
     .ra-folder-icon{opacity:.65;font-size:11px}
@@ -2903,41 +2905,6 @@ window.__ModuleLoader__.load({
       ];
     }
 
-    // packages/plugin-remote-agents/src/client/override.ts
-    function createWorkspacesOverride(options) {
-      let release;
-      let failed = false;
-      let stopped = false;
-      const releaseRegistration = () => {
-        const dispose = release;
-        release = void 0;
-        dispose?.();
-      };
-      return {
-        sync() {
-          if (stopped) return;
-          if (!options.wanted()) {
-            failed = false;
-            releaseRegistration();
-            return;
-          }
-          if (failed || release !== void 0) return;
-          release = options.slots.inject(
-            "sidebar.workspaces",
-            () => options.slots.register({ name: "sidebar.workspaces", priority: -100 }, options.component)
-          );
-        },
-        fail() {
-          failed = true;
-          releaseRegistration();
-        },
-        dispose() {
-          stopped = true;
-          releaseRegistration();
-        }
-      };
-    }
-
     // packages/plugin-remote-agents/src/client/surfaces.ts
     var name = "@dsh-studio/plugin-remote-agents";
     function service(scope, name2) {
@@ -2948,35 +2915,48 @@ window.__ModuleLoader__.load({
       }
     }
     function registerClientSurfaces(ctx, host, t, components) {
-      ctx.inject(["slots", "layout", "uiWorkspace", "workspaces", "sessions"], (scope) => {
+      ctx.inject(["slots", "layout", "uiWorkspace"], (scope) => {
         const slots = service(scope, "slots");
         const layout = service(scope, "layout");
         if (slots === void 0 || layout === void 0) return;
-        const services = {
-          layout,
-          uiWorkspace: service(scope, "uiWorkspace"),
-          workspaces: service(scope, "workspaces"),
-          sessions: service(scope, "sessions")
+        const uiWorkspace = service(scope, "uiWorkspace");
+        const services = { layout, uiWorkspace };
+        const disposers = /* @__PURE__ */ new Map();
+        const sync = () => {
+          const wanted = workspacesFlag.getSnapshot() && host.state.getSnapshot().configured;
+          const peers = wanted ? host.catalog.getSnapshot().peers : [];
+          const wantedIds = new Set(peers.map((peer) => peer.nodeId));
+          for (const [nodeId, dispose] of [...disposers]) {
+            if (wantedIds.has(nodeId)) continue;
+            dispose();
+            disposers.delete(nodeId);
+          }
+          for (const peer of peers) {
+            if (disposers.has(peer.nodeId)) continue;
+            const nodeId = peer.nodeId;
+            const dispose = slots.inject(
+              "sidebar.workspaces.header.action",
+              () => slots.register(
+                { name: "sidebar.workspaces.header.action", id: `remote-agents.pc.${nodeId}` },
+                (() => components.pcIndicator(nodeId, services))
+              )
+            );
+            disposers.set(nodeId, dispose);
+          }
         };
-        let failOverride = () => void 0;
-        const WorkspacesComponent = (props) => components.workspaces(props, services, () => failOverride());
-        const controller = createWorkspacesOverride({
-          slots,
-          component: WorkspacesComponent,
-          wanted: () => workspacesFlag.getSnapshot() && host.state.getSnapshot().configured
-        });
-        failOverride = () => controller.fail();
         scope.effect(() => {
-          const sync = () => controller.sync();
           const offFlag = workspacesFlag.subscribe(sync);
           const offState = host.state.subscribe(sync);
+          const offCatalog = host.catalog.subscribe(sync);
           sync();
           return () => {
             offFlag();
             offState();
-            controller.dispose();
+            offCatalog();
+            for (const dispose of disposers.values()) dispose();
+            disposers.clear();
           };
-        }, "remote agents workspaces override");
+        }, "remote agents workspace indicators");
       });
       ctx.inject(["slots", "layout", "uiWorkspace"], (scope) => {
         const slots = service(scope, "slots");
@@ -3047,7 +3027,7 @@ window.__ModuleLoader__.load({
       });
     }
 
-    // packages/plugin-remote-agents/src/client/workspaces.tsx
+    // packages/plugin-remote-agents/src/client/workspace-indicator.tsx
     var import_react3 = require("react");
 
     // packages/plugin-remote-agents/src/client/tree.ts
@@ -3074,42 +3054,9 @@ window.__ModuleLoader__.load({
       return rows;
     }
 
-    // packages/plugin-remote-agents/src/client/workspace-actions.ts
-    function nextTreeFocusIndex(current, total, key) {
-      if (total <= 0) return null;
-      if (key === "ArrowDown") return Math.min(total - 1, current + 1);
-      if (key === "ArrowUp") return Math.max(0, current - 1);
-      if (key === "Home") return 0;
-      if (key === "End") return total - 1;
-      return null;
-    }
-    function nextRenameValue(currentTitle, draft) {
-      const title = draft.trim();
-      if (title === "" || title === currentTitle) return null;
-      return title;
-    }
-    function localDropAction(drag, target) {
-      if (drag === null || drag.id === target.id) return null;
-      if (drag.kind === "workspace") {
-        if (target.kind !== "workspace") return null;
-        return { kind: "workspace", workspaceId: drag.id, beforeWorkspaceId: target.id };
-      }
-      return {
-        kind: "session",
-        workspaceId: target.workspaceId,
-        sessionId: drag.id,
-        ...target.kind === "session" ? { beforeSessionId: target.id } : {}
-      };
-    }
-
-    // packages/plugin-remote-agents/src/client/workspaces.tsx
+    // packages/plugin-remote-agents/src/client/workspace-indicator.tsx
     var import_jsx_runtime3 = require("react/jsx-runtime");
-    var EMPTY_LOCAL = {
-      items: [],
-      pinnedSessionIds: [],
-      archivedSessionIds: []
-    };
-    function formatContact(lastContact, t) {
+    function contactText(lastContact, t) {
       if (lastContact === null) return t("no contact yet");
       try {
         return new Date(lastContact).toLocaleString();
@@ -3117,925 +3064,144 @@ window.__ModuleLoader__.load({
         return new Date(lastContact).toISOString();
       }
     }
-    function sessionPill(row, t, reachable = true, checking = false) {
-      if (checking) return { label: t("Checking\u2026"), tone: "checking" };
-      if (!reachable) return { label: t("Offline"), tone: "offline" };
-      if (row.attention) return { label: t("Needs you"), tone: "attention" };
-      if (row.running) return { label: t("Running"), tone: "running" };
-      if (row.archived) return { label: t("Archived"), tone: "done" };
-      return { label: t("Done"), tone: "done" };
+    function sessionTone(row, reachable, checking) {
+      if (checking) return "checking";
+      if (!reachable) return "offline";
+      if (row.attention) return "attention";
+      if (row.running) return "online";
+      return "done";
     }
-    function useActivePanel(layout) {
-      const [active, setActive] = (0, import_react3.useState)(
-        () => layout?.panelInfo?.getSnapshot().activePanelId ?? null
-      );
-      (0, import_react3.useEffect)(() => {
-        const info = layout?.panelInfo;
-        if (info === void 0) return;
-        setActive(info.getSnapshot().activePanelId);
-        return info.subscribe(() => setActive(info.getSnapshot().activePanelId));
-      }, [layout]);
-      return active;
-    }
-    function RemotePcGroup(props) {
-      const { peer, services, query, t } = props;
-      const checking = props.checking || peer.checking === true;
-      const catalog = peer.catalog;
-      const tree = buildCatalogTree(catalog, query, peer.nodeId);
-      const collapsed = props.collapsedPcs.has(peer.nodeId);
-      const lastContact = formatContact(peer.lastContact, t);
-      return /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-pc", "data-ra-pc": peer.nodeId, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
-          "button",
-          {
-            type: "button",
-            className: "ra-pc-head",
-            "data-ra-nav": true,
-            "aria-expanded": !collapsed,
-            onClick: () => props.togglePc(peer.nodeId),
-            title: t("{status} \xB7 last contact {time}", {
-              status: checking ? t("Checking") : peer.reachable ? t("Online") : t("Offline"),
-              time: lastContact
-            }),
-            children: [
-              /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { "aria-hidden": "true", children: collapsed ? "\u25B8" : "\u25BE" }),
-              /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
-                "span",
-                {
-                  className: `ra-dot ${checking ? "checking" : peer.reachable ? "online" : "offline"}`,
-                  role: "img",
-                  "aria-label": t(checking ? "checking" : peer.reachable ? "online" : "offline")
-                }
-              ),
-              /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-pc-name", children: peer.label || peer.nodeId }),
-              peer.nodeId === props.leaderId ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-badge", children: t("leader") }) : null
-            ]
-          }
-        ),
-        collapsed ? null : /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("section", { "aria-label": t("{label} workspaces", { label: peer.label || peer.nodeId }), children: [
-          peer.error === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-error", role: "status", children: t("{node}: {message}", { node: peer.nodeId, message: peer.error.message }) }),
-          catalog === void 0 || catalog.workspaces.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-empty", children: checking ? t("Checking\u2026") : peer.reachable ? t("No workspaces reported") : catalog === void 0 ? t("PC offline \xB7 last contact {time}", { time: lastContact }) : t("Offline \xB7 last known tree \xB7 {time}", { time: lastContact }) }) : tree.map(({ key, workspace, sessions: rows }) => {
-            const workspaceCollapsed = props.collapsedWorkspaces.has(key);
-            return /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-pc-workspace", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
-                "button",
-                {
-                  type: "button",
-                  className: "ra-folder-row",
-                  "data-ra-nav": true,
-                  "aria-expanded": !workspaceCollapsed,
-                  onClick: () => props.toggleWorkspace(key),
-                  title: workspace.path,
-                  children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { "aria-hidden": "true", children: workspaceCollapsed ? "\u25B8" : "\u25BE" }),
-                    /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-folder-icon", "aria-hidden": "true", children: "\u25AD" }),
-                    /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-folder-title", children: workspace.title })
-                  ]
-                }
-              ),
-              workspaceCollapsed ? null : rows.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-empty", children: t("No sessions") }) : rows.map((row) => {
-                const pill = sessionPill(row, t, peer.reachable, checking);
-                const selected = isRemoteRowSelected(
-                  props.activePanel,
-                  props.selected,
-                  row,
-                  catalog
-                );
-                return /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
-                  "button",
-                  {
-                    type: "button",
-                    "data-ra-nav": true,
-                    className: `ra-session-row${selected ? " selected" : ""}${peer.reachable ? "" : " offline"}`,
-                    "aria-current": selected ? "true" : void 0,
-                    onClick: () => {
-                      clearRemoteReturn();
-                      remoteSelection.set(targetFromSession(row, catalog));
-                      services.layout?.selectPanel(REMOTE_PANEL_ID);
-                    },
-                    children: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("span", { className: "ra-session-main", children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-session-title", children: row.title }),
-                      /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("span", { className: "ra-session-meta", children: [
-                        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: `ra-pill ${pill.tone}`, children: pill.label }),
-                        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { children: peer.label || row.nodeId })
-                      ] })
-                    ] })
-                  },
-                  row.sessionId
-                );
-              })
-            ] }, workspace.id);
-          })
-        ] })
-      ] });
-    }
-    function WorkspacesPanel(props) {
-      const { host, services, t } = props;
+    function RemotePcIndicator(props) {
+      const { host, nodeId, services, t } = props;
       const state = (0, import_react3.useSyncExternalStore)(host.state.subscribe, host.state.getSnapshot);
       const catalog = (0, import_react3.useSyncExternalStore)(host.catalog.subscribe, host.catalog.getSnapshot);
-      const selected = (0, import_react3.useSyncExternalStore)(remoteSelection.subscribe, remoteSelection.getSnapshot);
-      const localSelected = (0, import_react3.useSyncExternalStore)(localSelection.subscribe, localSelection.getSnapshot);
-      const activePanel = useActivePanel(services.layout);
-      const workspaceList = services.workspaces?.list;
-      const localSnapshot = (0, import_react3.useSyncExternalStore)(
-        workspaceList === void 0 ? () => () => void 0 : (listener) => workspaceList.subscribe(listener),
-        workspaceList === void 0 ? () => EMPTY_LOCAL : () => workspaceList.getSnapshot()
+      const [open, setOpen] = (0, import_react3.useState)(false);
+      const [position, setPosition] = (0, import_react3.useState)(
+        null
       );
-      const [query, setQuery] = (0, import_react3.useState)("");
-      const [collapsedPcs, setCollapsedPcs] = (0, import_react3.useState)(/* @__PURE__ */ new Set());
-      const [collapsedWorkspaces, setCollapsedWorkspaces] = (0, import_react3.useState)(/* @__PURE__ */ new Set());
-      const [notice, setNotice] = (0, import_react3.useState)(null);
-      const [renaming, setRenaming] = (0, import_react3.useState)(null);
-      const [renameDraft, setRenameDraft] = (0, import_react3.useState)("");
-      const [menu, setMenu] = (0, import_react3.useState)(null);
-      const [dragging, setDragging] = (0, import_react3.useState)(null);
-      const scrollRef = (0, import_react3.useRef)(null);
-      const menuRef = (0, import_react3.useRef)(null);
-      const renameTriggerRef = (0, import_react3.useRef)(null);
+      const buttonRef = (0, import_react3.useRef)(null);
+      const popoverRef = (0, import_react3.useRef)(null);
+      const peer = catalog.peers.find((item) => item.nodeId === nodeId);
       (0, import_react3.useEffect)(() => {
-        if (menu === null) return;
-        menuRef.current?.querySelector('button[role="menuitem"]')?.focus();
+        if (!state.configured) setOpen(false);
+      }, [state.configured]);
+      (0, import_react3.useEffect)(() => {
+        if (!open) return;
+        const place = () => {
+          const rect = buttonRef.current?.getBoundingClientRect();
+          if (rect === void 0) return;
+          const width = 300;
+          setPosition({
+            left: Math.max(8, Math.min(rect.left, window.innerWidth - width - 8)),
+            top: rect.bottom + 6
+          });
+        };
+        place();
         const close = (event) => {
-          if (menuRef.current?.contains(event.target) === true) return;
-          const trigger = menu.trigger;
-          setMenu(null);
-          if (trigger?.isConnected === true) trigger.focus();
+          const target = event.target;
+          if (buttonRef.current?.contains(target) === true || popoverRef.current?.contains(target) === true)
+            return;
+          setOpen(false);
         };
         const key = (event) => {
-          if (event.key !== "Escape") return;
-          const trigger = menu.trigger;
-          setMenu(null);
-          if (trigger?.isConnected === true) trigger.focus();
+          if (event.key === "Escape") setOpen(false);
         };
+        window.addEventListener("resize", place);
+        window.addEventListener("scroll", place, true);
         document.addEventListener("mousedown", close);
         document.addEventListener("keydown", key);
         return () => {
+          window.removeEventListener("resize", place);
+          window.removeEventListener("scroll", place, true);
           document.removeEventListener("mousedown", close);
           document.removeEventListener("keydown", key);
         };
-      }, [menu]);
-      if (props.collapsed) {
-        return /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-ws ra-ws-collapsed", children: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+      }, [open]);
+      if (peer === void 0) return null;
+      const checking = catalog.checking === true || peer.checking === true;
+      const attention = peer.reachable && [...peer.catalog?.sessions ?? [], ...peer.catalog?.subagents ?? []].some(
+        (row) => row.attention
+      );
+      const tone = checking ? "checking" : !peer.reachable ? "offline" : attention ? "attention" : "online";
+      const status = checking ? t("Checking") : peer.reachable ? t("Online") : t("Offline");
+      const label = peer.label || peer.nodeId;
+      const title = t("{label}: {status}", { label, status });
+      const lastContact = contactText(peer.lastContact, t);
+      const tree = buildCatalogTree(peer.catalog, "", peer.nodeId);
+      return /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
           "button",
           {
+            ref: buttonRef,
             type: "button",
-            className: "ra-icon-btn",
-            title: t("Expand Workspaces"),
-            "aria-label": t("Expand Workspaces"),
-            onClick: props.expandSidebar,
-            children: "\u25A4"
-          }
-        ) });
-      }
-      const matches2 = (value) => query.trim() === "" || value.toLowerCase().includes(query.trim().toLowerCase());
-      const toggle = (setter, value) => {
-        setter((previous) => {
-          const next = new Set(previous);
-          if (next.has(value)) next.delete(value);
-          else next.add(value);
-          return next;
-        });
-      };
-      const localCatalog = catalog.local;
-      const localWorkspaces = localCatalog?.workspaces ?? [];
-      const localSessions = localCatalog?.sessions ?? [];
-      const pinned = new Set(localSnapshot.pinnedSessionIds);
-      const archived = new Set(localSnapshot.archivedSessionIds);
-      const leaderId = state.cluster?.leaderId ?? state.admin?.leaderId ?? null;
-      const run = async (action) => {
-        try {
-          setNotice(null);
-          await action();
-          await host.refresh();
-        } catch (error) {
-          setNotice(error instanceof Error ? error.message : t("local Workspaces action failed"));
-        }
-      };
-      const addWorkspace = async () => {
-        const pick = services.uiWorkspace?.pickDirectory;
-        const create = services.workspaces?.create;
-        if (pick === void 0 || create === void 0) return;
-        const path = await pick.call(services.uiWorkspace);
-        if (path === null || path === "") return;
-        await create.call(services.workspaces, { path });
-      };
-      const openLocalSession2 = (sessionId) => {
-        openLocalSession(services, sessionId);
-      };
-      const beginRename = (next, trigger) => {
-        renameTriggerRef.current = trigger ?? null;
-        setMenu(null);
-        setRenaming(next);
-        setRenameDraft(next.currentTitle);
-      };
-      const cancelRename = () => {
-        const finishing = renaming;
-        const trigger = renameTriggerRef.current;
-        renameTriggerRef.current = null;
-        setRenaming(null);
-        setRenameDraft("");
-        requestAnimationFrame(() => {
-          if (trigger?.isConnected === true) {
-            trigger.focus();
-            return;
-          }
-          if (finishing === null) return;
-          const selector = finishing.kind === "workspace" ? `[data-ra-workspace-focus="${finishing.id}"]` : `[data-ra-session-focus="${finishing.id}"]`;
-          document.querySelector(selector)?.focus();
-        });
-      };
-      const saveRename = async () => {
-        const active = renaming;
-        if (active === null) return;
-        const title = nextRenameValue(active.currentTitle, renameDraft);
-        if (title === null) {
-          cancelRename();
-          return;
-        }
-        await run(async () => {
-          if (active.kind === "workspace") {
-            if (services.workspaces?.rename === void 0) {
-              throw new Error(t("Unsupported local Workspaces action"));
-            }
-            await services.workspaces.rename(active.id, title);
-          } else {
-            const sessions = services.sessions;
-            if (sessions === void 0) {
-              throw new Error(t("Unsupported local Workspaces action"));
-            }
-            const result = await sessions.using(
-              active.id,
-              { source: "workspaceOperation" },
-              (reference) => reference.binding.session.rename(title)
-            );
-            if (!result?.ok) throw new Error(result?.error?.message ?? t("Rename failed"));
-          }
-          cancelRename();
-        });
-      };
-      const deleteLocalWorkspace = (workspaceId, title) => {
-        if (typeof window !== "undefined" && !window.confirm(t('Delete workspace "{title}"?', { title }))) {
-          return;
-        }
-        void run(() => services.workspaces?.delete?.(workspaceId));
-      };
-      const togglePin = (sessionId, pinnedNow) => run(
-        () => pinnedNow ? services.uiWorkspace?.unpinSession?.(sessionId) : services.uiWorkspace?.pinSession?.(sessionId)
-      );
-      const toggleArchive = (sessionId, archivedNow) => run(
-        () => archivedNow ? services.uiWorkspace?.unarchiveSession?.(sessionId) : services.uiWorkspace?.archiveSession?.(sessionId)
-      );
-      const openMenuAt = (x, y, data, trigger) => {
-        const maxX = typeof window === "undefined" ? x : Math.max(8, window.innerWidth - 220);
-        const maxY = typeof window === "undefined" ? y : Math.max(8, window.innerHeight - 240);
-        setMenu({ ...data, x: Math.min(x, maxX), y: Math.min(y, maxY), trigger });
-      };
-      const openContextMenu = (event, data) => {
-        event.preventDefault();
-        event.stopPropagation();
-        const current = event.currentTarget;
-        const trigger = current.matches("[data-ra-nav]") === true ? current : current.querySelector("[data-ra-nav]") ?? current;
-        openMenuAt(event.clientX, event.clientY, data, trigger);
-      };
-      const openKeyboardMenu = (event, data) => {
-        if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
-        event.preventDefault();
-        event.stopPropagation();
-        const rect = event.currentTarget.getBoundingClientRect();
-        openMenuAt(rect.left, rect.bottom, data, event.currentTarget);
-      };
-      const dismissMenu = (restoreFocus = false) => {
-        const trigger = menu?.trigger;
-        setMenu(null);
-        if (restoreFocus && trigger?.isConnected === true) {
-          requestAnimationFrame(() => trigger.focus());
-        }
-      };
-      const menuKeyDown = (event) => {
-        if (event.key === "Escape") {
-          event.preventDefault();
-          dismissMenu(true);
-          return;
-        }
-        const buttons = Array.from(
-          menuRef.current?.querySelectorAll('button[role="menuitem"]') ?? []
-        );
-        const current = buttons.indexOf(event.target);
-        if (current < 0) return;
-        const next = nextTreeFocusIndex(current, buttons.length, event.key);
-        if (next === null || next === current) return;
-        event.preventDefault();
-        buttons[next]?.focus();
-      };
-      const startDrag = (event, source, blockedSelector) => {
-        event.stopPropagation();
-        if (event.target.closest(blockedSelector) !== null) {
-          event.preventDefault();
-          return;
-        }
-        setDragging(source);
-        event.dataTransfer.effectAllowed = "move";
-        event.dataTransfer.setData("text/plain", source.id);
-      };
-      const dropLocal = (event, target) => {
-        event.preventDefault();
-        event.stopPropagation();
-        const action = localDropAction(dragging, target);
-        setDragging(null);
-        if (action === null) return;
-        void run(async () => {
-          if (action.kind === "workspace") {
-            if (services.workspaces?.insertBefore === void 0) {
-              throw new Error(t("Unsupported local Workspaces action"));
-            }
-            await services.workspaces.insertBefore(action.workspaceId, action.beforeWorkspaceId);
-          } else {
-            if (services.workspaces?.insertSessionBefore === void 0) {
-              throw new Error(t("Unsupported local Workspaces action"));
-            }
-            await services.workspaces.insertSessionBefore(
-              action.workspaceId,
-              action.sessionId,
-              action.beforeSessionId
-            );
-          }
-        });
-      };
-      const treeKeyDown = (event) => {
-        const target = event.target;
-        if (target === null || !target.matches("[data-ra-nav]")) return;
-        if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
-          const expanded = target.getAttribute("aria-expanded");
-          if (event.key === "ArrowRight" && expanded === "false" || event.key === "ArrowLeft" && expanded === "true") {
-            event.preventDefault();
-            target.click();
-          }
-          return;
-        }
-        if (scrollRef.current === null) return;
-        const nodes = Array.from(
-          scrollRef.current.querySelectorAll("[data-ra-nav]")
-        ).filter((node) => node.getClientRects().length > 0);
-        const current = nodes.indexOf(target);
-        if (current < 0) return;
-        const next = nextTreeFocusIndex(current, nodes.length, event.key);
-        if (next === null || next === current) return;
-        event.preventDefault();
-        nodes[next]?.focus();
-      };
-      const renameForm = (label) => /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
-        "form",
-        {
-          className: "ra-rename-form",
-          onSubmit: (event) => {
-            event.preventDefault();
-            void saveRename();
-          },
-          children: [
-            /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
-              "input",
-              {
-                className: "ra-rename-input",
-                ref: (node) => {
-                  if (node === null || node.dataset.raFocused === "true") return;
-                  node.dataset.raFocused = "true";
-                  node.focus();
-                  node.select();
-                },
-                "aria-label": label,
-                value: renameDraft,
-                onChange: (event) => setRenameDraft(event.target.value),
-                onFocus: (event) => event.currentTarget.select(),
-                onKeyDown: (event) => {
-                  if (event.key === "Escape") {
-                    event.preventDefault();
-                    cancelRename();
-                  }
-                }
-              }
-            ),
-            /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
-              "button",
-              {
-                type: "submit",
-                className: "ra-icon-btn",
-                title: t("Save name"),
-                "aria-label": t("Save name"),
-                children: "\u2713"
-              }
-            ),
-            /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
-              "button",
-              {
-                type: "button",
-                className: "ra-icon-btn",
-                title: t("Cancel"),
-                "aria-label": t("Cancel"),
-                onClick: cancelRename,
-                children: "\xD7"
-              }
-            )
-          ]
-        }
-      );
-      return /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-ws", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-ws-head", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-ws-title", children: t("Workspaces") }),
-          /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-ws-actions", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
-              "button",
-              {
-                type: "button",
-                className: "ra-icon-btn",
-                title: t("New Session"),
-                "aria-label": t("New Session"),
-                onClick: () => services.uiWorkspace?.startSession?.(),
-                children: "\uFF0B"
-              }
-            ),
-            /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
-              "button",
-              {
-                type: "button",
-                className: "ra-icon-btn",
-                title: t("Add workspace"),
-                "aria-label": t("Add workspace"),
-                onClick: () => void run(addWorkspace),
-                children: "\uFF0B\u25AD"
-              }
-            )
-          ] })
-        ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
-          "input",
-          {
-            className: "ra-search",
-            type: "search",
-            placeholder: t("Search workspaces and sessions"),
-            "aria-label": t("Search workspaces and sessions"),
-            value: query,
-            onChange: (event) => setQuery(event.target.value)
+            className: "ra-ws-indicator",
+            "aria-haspopup": "dialog",
+            "aria-expanded": open,
+            "aria-label": title,
+            title,
+            onClick: () => setOpen((value) => !value),
+            children: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: `ra-dot ${tone}`, "aria-hidden": "true" })
           }
         ),
-        notice === null ? null : /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-error", children: notice }),
-        state.error === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-error", children: t("Remote Agents: {error} \xB7 local Workspaces unavailable in the override", {
-          error: state.error
-        }) }),
-        catalog.error === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-error", role: "alert", children: t("Catalog refresh failed: {error}", { error: catalog.error }) }),
-        /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-ws-scroll", ref: scrollRef, onKeyDown: treeKeyDown, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-section", children: catalog.loaded && state.configured ? catalog.peers.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-empty", children: t("No paired PCs yet") }) : catalog.peers.map((peer) => /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
-            RemotePcGroup,
-            {
-              host,
-              services,
-              peer,
-              leaderId,
-              activePanel,
-              selected,
-              query,
-              collapsedPcs,
-              togglePc: (nodeId) => toggle(setCollapsedPcs, nodeId),
-              collapsedWorkspaces,
-              toggleWorkspace: (key) => toggle(setCollapsedWorkspaces, key),
-              checking: catalog.checking === true,
-              t
-            },
-            peer.nodeId
-          )) : /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-empty", children: state.configured ? t("Loading PCs\u2026") : t("Remote Agents is not configured") }) }),
-          /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-section", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-section-head", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { children: t("Local") }),
-              localCatalog === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-muted", children: t("native") }) : null
-            ] }),
-            localWorkspaces.length === 0 ? localSnapshot.items.filter((workspace) => matches2(workspace.title)).map((workspace) => /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-local-ws", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-folder-row", title: workspace.path, children: [
-                /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-folder-icon", "aria-hidden": "true", children: "\u25AD" }),
-                /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-folder-title", children: workspace.title })
-              ] }),
-              workspace.sessionIds.map((sessionId) => /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
-                "button",
-                {
-                  type: "button",
-                  className: "ra-session-row local",
-                  "data-ra-nav": true,
-                  onClick: () => openLocalSession2(sessionId),
-                  children: sessionId
-                },
-                sessionId
-              ))
-            ] }, workspace.workspaceId)) : localWorkspaces.filter(
-              (workspace) => matches2(workspace.title) || localSessions.some(
-                (session) => session.workspaceId === workspace.id && matches2(session.title)
-              )
-            ).map((workspace) => {
-              const key = `local:${workspace.id}`;
-              const workspaceCollapsed = collapsedWorkspaces.has(key);
-              const membership = new Map(
-                workspace.sessionIds.map((sessionId, index) => [sessionId, index])
-              );
-              const rows = localSessions.filter(
-                (session) => session.workspaceId === workspace.id && matches2(session.title)
-              ).sort(
-                (left, right) => (membership.get(left.sessionId) ?? Number.MAX_SAFE_INTEGER) - (membership.get(right.sessionId) ?? Number.MAX_SAFE_INTEGER)
-              );
-              return (
-                // biome-ignore lint/a11y/noStaticElementInteractions: the row container carries drag, drop and context-menu handling for its nested controls
-                /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
-                  "div",
-                  {
-                    className: "ra-local-ws",
-                    draggable: true,
-                    onDragStart: (event) => startDrag(event, { kind: "workspace", id: workspace.id }, "button"),
-                    onDragOver: (event) => {
-                      if (dragging === null) return;
-                      event.preventDefault();
-                      event.dataTransfer.dropEffect = "move";
-                    },
-                    onDrop: (event) => dropLocal(event, {
-                      kind: "workspace",
-                      id: workspace.id,
-                      workspaceId: workspace.id
-                    }),
-                    onDragEnd: () => setDragging(null),
-                    onContextMenu: (event) => openContextMenu(event, {
-                      kind: "workspace",
-                      id: workspace.id,
-                      title: workspace.title,
-                      pinned: false,
-                      archived: false
-                    }),
-                    children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-folder-row", title: workspace.path, children: [
-                        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
-                          "button",
-                          {
-                            type: "button",
-                            className: "ra-icon-btn",
-                            "data-ra-nav": true,
-                            "data-ra-workspace-focus": workspace.id,
-                            "aria-label": t("Toggle workspace {title}", { title: workspace.title }),
-                            "aria-expanded": !workspaceCollapsed,
-                            onClick: () => toggle(setCollapsedWorkspaces, key),
-                            onKeyDown: (event) => {
-                              if (event.key === "F2") {
-                                event.preventDefault();
-                                event.stopPropagation();
-                                beginRename(
-                                  {
-                                    kind: "workspace",
-                                    id: workspace.id,
-                                    currentTitle: workspace.title
-                                  },
-                                  event.currentTarget
-                                );
-                                return;
-                              }
-                              openKeyboardMenu(event, {
-                                kind: "workspace",
-                                id: workspace.id,
-                                title: workspace.title,
-                                pinned: false,
-                                archived: false
-                              });
-                            },
-                            children: workspaceCollapsed ? "\u25B8" : "\u25BE"
-                          }
-                        ),
-                        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-folder-icon", "aria-hidden": "true", children: "\u25AD" }),
-                        renaming?.kind === "workspace" && renaming.id === workspace.id ? renameForm(t("Workspace name")) : /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-folder-title", children: workspace.title }),
-                        /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("span", { className: "ra-row-actions", children: [
-                          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
-                            "button",
-                            {
-                              type: "button",
-                              className: "ra-icon-btn",
-                              title: t("New Session in this workspace"),
-                              "aria-label": t("New Session in {title}", { title: workspace.title }),
-                              onClick: () => services.uiWorkspace?.startSession?.(workspace.id),
-                              children: "\uFF0B"
-                            }
-                          ),
-                          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
-                            "button",
-                            {
-                              type: "button",
-                              className: "ra-icon-btn",
-                              title: t("Edit workspace"),
-                              "aria-label": t("Edit workspace {title}", { title: workspace.title }),
-                              onClick: () => services.uiWorkspace?.editProject?.(workspace.id),
-                              children: "\u270E"
-                            }
-                          ),
-                          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
-                            "button",
-                            {
-                              type: "button",
-                              className: "ra-icon-btn",
-                              title: t("Delete workspace"),
-                              "aria-label": t("Delete workspace"),
-                              onClick: () => deleteLocalWorkspace(workspace.id, workspace.title),
-                              children: "\xD7"
-                            }
-                          )
-                        ] })
-                      ] }),
-                      workspaceCollapsed ? null : rows.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-empty", children: t("No sessions") }) : rows.map((row) => {
-                        const isPinned = pinned.has(row.sessionId);
-                        const isArchived = archived.has(row.sessionId) || row.archived;
-                        const selectedLocal = isLocalRowSelected(
-                          activePanel,
-                          localSelected,
-                          row.sessionId
-                        );
-                        const pill = sessionPill(row, t);
-                        return (
-                          // biome-ignore lint/a11y/noStaticElementInteractions: the row container carries drag, drop and context-menu handling for its nested controls
-                          /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
-                            "div",
-                            {
-                              className: `ra-session-row local${selectedLocal ? " selected" : ""}`,
-                              draggable: !isArchived,
-                              onDragStart: (event) => startDrag(
-                                event,
-                                { kind: "session", id: row.sessionId },
-                                ".ra-row-actions"
-                              ),
-                              onDragOver: (event) => {
-                                if (dragging?.kind !== "session") return;
-                                event.preventDefault();
-                                event.dataTransfer.dropEffect = "move";
-                              },
-                              onDrop: (event) => dropLocal(event, {
-                                kind: "session",
-                                id: row.sessionId,
-                                workspaceId: workspace.id
-                              }),
-                              onDragEnd: () => setDragging(null),
-                              onContextMenu: (event) => openContextMenu(event, {
-                                kind: "session",
-                                id: row.sessionId,
-                                workspaceId: workspace.id,
-                                title: row.title,
-                                pinned: isPinned,
-                                archived: isArchived
-                              }),
-                              children: [
-                                renaming?.kind === "session" && renaming.id === row.sessionId ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-session-open", children: renameForm(t("Session name")) }) : /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
-                                  "button",
-                                  {
-                                    type: "button",
-                                    className: "ra-session-open",
-                                    "data-ra-nav": true,
-                                    "data-ra-session-focus": row.sessionId,
-                                    "aria-current": selectedLocal ? "true" : void 0,
-                                    onClick: () => openLocalSession2(row.sessionId),
-                                    onKeyDown: (event) => {
-                                      if (event.key === "F2") {
-                                        event.preventDefault();
-                                        beginRename(
-                                          {
-                                            kind: "session",
-                                            id: row.sessionId,
-                                            workspaceId: workspace.id,
-                                            currentTitle: row.title
-                                          },
-                                          event.currentTarget
-                                        );
-                                        return;
-                                      }
-                                      openKeyboardMenu(event, {
-                                        kind: "session",
-                                        id: row.sessionId,
-                                        workspaceId: workspace.id,
-                                        title: row.title,
-                                        pinned: isPinned,
-                                        archived: isArchived
-                                      });
-                                    },
-                                    children: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("span", { className: "ra-session-main", children: [
-                                      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-session-title", children: row.title }),
-                                      /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("span", { className: "ra-session-meta", children: [
-                                        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: `ra-pill ${pill.tone}`, children: pill.label }),
-                                        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { children: t("Local") })
-                                      ] })
-                                    ] })
-                                  }
-                                ),
-                                /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-row-actions", children: isArchived ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
-                                  "button",
-                                  {
-                                    type: "button",
-                                    className: "ra-icon-btn",
-                                    title: t("Unarchive session"),
-                                    "aria-label": t("Unarchive {title}", { title: row.title }),
-                                    onClick: (event) => {
-                                      event.stopPropagation();
-                                      void toggleArchive(row.sessionId, true);
-                                    },
-                                    children: "\u21A5"
-                                  }
-                                ) : /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
-                                  /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
-                                    "button",
-                                    {
-                                      type: "button",
-                                      className: "ra-icon-btn",
-                                      title: isPinned ? t("Unpin session") : t("Pin session"),
-                                      "aria-label": isPinned ? t("Unpin {title}", { title: row.title }) : t("Pin {title}", { title: row.title }),
-                                      onClick: (event) => {
-                                        event.stopPropagation();
-                                        void togglePin(row.sessionId, isPinned);
-                                      },
-                                      children: isPinned ? "\u2605" : "\u2606"
-                                    }
-                                  ),
-                                  /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
-                                    "button",
-                                    {
-                                      type: "button",
-                                      className: "ra-icon-btn",
-                                      title: t("Archive session"),
-                                      "aria-label": t("Archive {title}", { title: row.title }),
-                                      onClick: (event) => {
-                                        event.stopPropagation();
-                                        void toggleArchive(row.sessionId, false);
-                                      },
-                                      children: "\u25A3"
-                                    }
-                                  )
-                                ] }) })
-                              ]
-                            },
-                            row.sessionId
-                          )
-                        );
-                      })
-                    ]
-                  },
-                  workspace.id
-                )
-              );
-            })
-          ] })
-        ] }),
-        menu === null ? null : /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+        open ? /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
           "div",
           {
-            ref: menuRef,
-            className: "ra-menu",
-            role: "menu",
-            "aria-label": t("Action menu"),
-            style: { left: menu.x, top: menu.y },
-            onKeyDown: menuKeyDown,
-            children: menu.kind === "workspace" ? /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
-              /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
-                "button",
-                {
-                  type: "button",
-                  role: "menuitem",
-                  onClick: () => {
-                    const workspaceId = menu.id;
-                    dismissMenu(true);
-                    services.uiWorkspace?.startSession?.(workspaceId);
-                  },
-                  children: t("New Session")
-                }
-              ),
-              /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
-                "button",
-                {
-                  type: "button",
-                  role: "menuitem",
-                  onClick: () => beginRename(
-                    {
-                      kind: "workspace",
-                      id: menu.id,
-                      currentTitle: menu.title
-                    },
-                    menu.trigger
-                  ),
-                  children: t("Rename")
-                }
-              ),
-              /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
-                "button",
-                {
-                  type: "button",
-                  role: "menuitem",
-                  onClick: () => {
-                    const workspaceId = menu.id;
-                    dismissMenu(true);
-                    services.uiWorkspace?.editProject?.(workspaceId);
-                  },
-                  children: t("Edit workspace")
-                }
-              ),
-              /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
-                "button",
-                {
-                  type: "button",
-                  role: "menuitem",
-                  onClick: () => {
-                    const workspaceId = menu.id;
-                    const title = menu.title;
-                    dismissMenu();
-                    deleteLocalWorkspace(workspaceId, title);
-                  },
-                  children: t("Delete")
-                }
-              )
-            ] }) : /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
-              /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
-                "button",
-                {
-                  type: "button",
-                  role: "menuitem",
-                  onClick: () => {
-                    const sessionId = menu.id;
-                    dismissMenu(true);
-                    openLocalSession2(sessionId);
-                  },
-                  children: t("Open")
-                }
-              ),
-              /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
-                "button",
-                {
-                  type: "button",
-                  role: "menuitem",
-                  onClick: () => beginRename(
-                    {
-                      kind: "session",
-                      id: menu.id,
-                      ...menu.workspaceId === void 0 ? {} : { workspaceId: menu.workspaceId },
-                      currentTitle: menu.title
-                    },
-                    menu.trigger
-                  ),
-                  children: t("Rename")
-                }
-              ),
-              menu.archived ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
-                "button",
-                {
-                  type: "button",
-                  role: "menuitem",
-                  onClick: () => {
-                    const sessionId = menu.id;
-                    dismissMenu(true);
-                    void toggleArchive(sessionId, true);
-                  },
-                  children: t("Unarchive session")
-                }
-              ) : /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
-                /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+            ref: popoverRef,
+            className: "ra-ws-popover",
+            role: "dialog",
+            "aria-label": title,
+            style: position === null ? { visibility: "hidden" } : { left: position.left, top: position.top },
+            children: [
+              /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-ws-popover-head", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: `ra-dot ${tone}`, "aria-hidden": "true" }),
+                /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-ws-popover-name", children: label }),
+                /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-ws-popover-status", children: status })
+              ] }),
+              /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-ws-popover-node", children: [
+                peer.nodeId,
+                " \xB7 ",
+                t("{status} \xB7 last contact {time}", { status, time: lastContact })
+              ] }),
+              tree.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-empty", children: checking ? t("Checking\u2026") : peer.reachable ? t("No workspaces reported") : t("PC offline \xB7 last contact {time}", { time: lastContact }) }) : tree.map(({ key, workspace, sessions }) => /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("section", { className: "ra-ws-popover-folder", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "ra-ws-popover-folder-title", title: workspace.path, children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { "aria-hidden": "true", children: "\u25AD" }),
+                  " ",
+                  workspace.title
+                ] }),
+                sessions.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "ra-empty", children: t("No sessions") }) : sessions.map((row) => /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
                   "button",
                   {
                     type: "button",
-                    role: "menuitem",
+                    className: "ra-ws-popover-session",
+                    title: row.title,
                     onClick: () => {
-                      const sessionId = menu.id;
-                      const pinnedNow = menu.pinned;
-                      dismissMenu(true);
-                      void togglePin(sessionId, pinnedNow);
+                      clearRemoteReturn();
+                      remoteSelection.set(targetFromSession(row, peer.catalog));
+                      services.layout?.selectPanel(REMOTE_PANEL_ID);
+                      setOpen(false);
                     },
-                    children: menu.pinned ? t("Unpin session") : t("Pin session")
-                  }
-                ),
-                /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
-                  "button",
-                  {
-                    type: "button",
-                    role: "menuitem",
-                    onClick: () => {
-                      const sessionId = menu.id;
-                      dismissMenu(true);
-                      void toggleArchive(sessionId, false);
-                    },
-                    children: t("Archive session")
-                  }
-                )
-              ] })
-            ] })
+                    children: [
+                      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+                        "span",
+                        {
+                          className: `ra-dot ${sessionTone(row, peer.reachable, checking)}`,
+                          "aria-hidden": "true"
+                        }
+                      ),
+                      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "ra-ws-popover-title", children: row.title })
+                    ]
+                  },
+                  row.sessionId
+                ))
+              ] }, key))
+            ]
           }
-        )
+        ) : null
       ] });
     }
 
     // packages/plugin-remote-agents/src/client/index.tsx
     var import_jsx_runtime4 = require("react/jsx-runtime");
-    var WorkspacesRenderBoundary = class extends import_react4.Component {
-      state = { failed: false };
-      static getDerivedStateFromError() {
-        return { failed: true };
-      }
-      componentDidCatch() {
-        this.props.onFailure();
-      }
-      render() {
-        return this.state.failed ? null : this.props.children ?? null;
-      }
-    };
     function installStyles(ctx) {
       if (typeof document === "undefined") return;
       ctx.effect(() => {
@@ -4060,17 +3226,7 @@ window.__ModuleLoader__.load({
         "remote agents host polling"
       );
       registerClientSurfaces(ctx, host, t, {
-        workspaces: (props, services, onFailure) => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(WorkspacesRenderBoundary, { onFailure, children: /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(
-          WorkspacesPanel,
-          {
-            host,
-            services,
-            t,
-            collapsed: props.collapsed,
-            wide: props.wide,
-            expandSidebar: props.expandSidebar
-          }
-        ) }),
+        pcIndicator: (nodeId, services) => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(RemotePcIndicator, { host, nodeId, services, t }),
         remotePanel: (services) => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(RemoteSessionPanel, { host, services, t }),
         settings: () => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(RemoteSettings, { host, t })
       });

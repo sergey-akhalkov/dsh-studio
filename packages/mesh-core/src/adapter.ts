@@ -95,6 +95,7 @@ export interface AdapterSessionSummary {
   readonly parentSessionId?: string
   readonly running?: boolean
   readonly updatedAt?: number
+  readonly projections?: unknown
 }
 
 /** Creation request accepted by the Host session controller. */

@@ -247,6 +247,11 @@ export class RemoteSessionReadModel {
                 if (parentSessionId === undefined)
                     parentSessionId = live.header.parentSession;
             }
+            else if (item.projections !== undefined) {
+                const projected = item.projections?.values?.title;
+                if (typeof projected === 'string' && projected.length > 0)
+                    title = projected;
+            }
             else if (this.options.sessionQuery?.readTitle !== undefined) {
                 try {
                     title = (await this.options.sessionQuery.readTitle(item.sessionId))?.title;

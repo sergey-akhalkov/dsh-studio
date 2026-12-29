@@ -98,7 +98,10 @@ describe('remote-agents Client bundle', () => {
         },
       },
       catalog: {
-        getSnapshot: () => ({ loaded: true, peers: [] }),
+        getSnapshot: () => ({
+          loaded: true,
+          peers: [{ nodeId: 'pc-b', label: 'PC B', reachable: true, lastContact: null }],
+        }),
         subscribe: () => () => undefined,
       },
       refresh: async () => undefined,
@@ -117,7 +120,7 @@ describe('remote-agents Client bundle', () => {
     }
     workspacesFlag.set(true)
     registerClientSurfaces(ctx as never, host as never, translateEn, {
-      workspaces: () => null,
+      pcIndicator: () => null,
       remotePanel: (panel) => {
         panelServices = panel as Record<string, unknown>
         return null
@@ -141,7 +144,7 @@ describe('remote-agents Client bundle', () => {
             component: expect.any(Function),
           },
           {
-            options: { name: 'sidebar.workspaces', priority: -100 },
+            options: { name: 'sidebar.workspaces.header.action', id: 'remote-agents.pc.pc-b' },
             component: expect.any(Function),
           },
         ]),
@@ -161,7 +164,9 @@ describe('remote-agents Client bundle', () => {
       expect(disposedActivities).toEqual(['remote-agents', 'remote-agents-lead'])
       workspacesFlag.set(false)
       expect(disposed).toEqual(
-        expect.arrayContaining([{ name: 'sidebar.workspaces', priority: -100 }]),
+        expect.arrayContaining([
+          { name: 'sidebar.workspaces.header.action', id: 'remote-agents.pc.pc-b' },
+        ]),
       )
     } finally {
       for (const dispose of disposers.reverse()) dispose()

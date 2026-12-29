@@ -1,33 +1,22 @@
 import { createActivityDefinitions } from './activities.js'
 import type { Translate } from './locale.js'
-import { createWorkspacesOverride } from './override.js'
 import type { HostRuntime } from './state.js'
 import { workspacesFlag } from './state.js'
 import {
   type ClientContext,
   type ClientScope,
   type LayoutService,
-  type LocalWorkspacesService,
   REMOTE_PANEL_ID,
   type SessionPanelActivitiesService,
-  type SessionsService,
   type SlotsService,
   type UiWorkspaceLike,
 } from './types.js'
 
 export const name = '@dsh-studio/plugin-remote-agents'
 
-export interface WorkspaceComponentProps {
-  readonly collapsed: boolean
-  readonly wide: boolean
-  readonly expandSidebar: () => void
-}
-
-export interface WorkspaceServices {
+export interface IndicatorServices {
   readonly layout?: LayoutService
   readonly uiWorkspace?: UiWorkspaceLike
-  readonly workspaces?: LocalWorkspacesService
-  readonly sessions?: SessionsService
 }
 
 export interface PanelServices {
@@ -36,11 +25,7 @@ export interface PanelServices {
 }
 
 export interface SurfaceComponents {
-  readonly workspaces: (
-    props: WorkspaceComponentProps,
-    services: WorkspaceServices,
-    onFailure: () => void,
-  ) => unknown
+  readonly pcIndicator: (nodeId: string, services: IndicatorServices) => unknown
   readonly remotePanel: (services: PanelServices) => unknown
   readonly settings: () => unknown
 }
@@ -59,37 +44,48 @@ export function registerClientSurfaces(
   t: Translate,
   components: SurfaceComponents,
 ): void {
-  // Workspaces override: feature-flagged, configured-only, with native fallback on release.
-  ctx.inject(['slots', 'layout', 'uiWorkspace', 'workspaces', 'sessions'], (scope) => {
+  // Status lamps for paired PCs in the native Workspaces header; the native tree stays untouched.
+  ctx.inject(['slots', 'layout', 'uiWorkspace'], (scope) => {
     const slots = service<SlotsService>(scope, 'slots')
     const layout = service<LayoutService>(scope, 'layout')
     if (slots === undefined || layout === undefined) return
-    const services: WorkspaceServices = {
-      layout,
-      uiWorkspace: service<UiWorkspaceLike>(scope, 'uiWorkspace'),
-      workspaces: service<LocalWorkspacesService>(scope, 'workspaces'),
-      sessions: service<SessionsService>(scope, 'sessions'),
+    const uiWorkspace = service<UiWorkspaceLike>(scope, 'uiWorkspace')
+    const services: IndicatorServices = { layout, uiWorkspace }
+    const disposers = new Map<string, () => void>()
+    const sync = (): void => {
+      const wanted = workspacesFlag.getSnapshot() && host.state.getSnapshot().configured
+      const peers = wanted ? host.catalog.getSnapshot().peers : []
+      const wantedIds = new Set(peers.map((peer) => peer.nodeId))
+      for (const [nodeId, dispose] of [...disposers]) {
+        if (wantedIds.has(nodeId)) continue
+        dispose()
+        disposers.delete(nodeId)
+      }
+      for (const peer of peers) {
+        if (disposers.has(peer.nodeId)) continue
+        const nodeId = peer.nodeId
+        const dispose = slots.inject('sidebar.workspaces.header.action', () =>
+          slots.register(
+            { name: 'sidebar.workspaces.header.action', id: `remote-agents.pc.${nodeId}` },
+            (() => components.pcIndicator(nodeId, services)) as (props: never) => unknown,
+          ),
+        )
+        disposers.set(nodeId, dispose)
+      }
     }
-    let failOverride = (): void => undefined
-    const WorkspacesComponent = (props: WorkspaceComponentProps) =>
-      components.workspaces(props, services, () => failOverride())
-    const controller = createWorkspacesOverride({
-      slots,
-      component: WorkspacesComponent as (props: never) => unknown,
-      wanted: () => workspacesFlag.getSnapshot() && host.state.getSnapshot().configured,
-    })
-    failOverride = () => controller.fail()
     scope.effect(() => {
-      const sync = (): void => controller.sync()
       const offFlag = workspacesFlag.subscribe(sync)
       const offState = host.state.subscribe(sync)
+      const offCatalog = host.catalog.subscribe(sync)
       sync()
       return () => {
         offFlag()
         offState()
-        controller.dispose()
+        offCatalog()
+        for (const dispose of disposers.values()) dispose()
+        disposers.clear()
       }
-    }, 'remote agents workspaces override')
+    }, 'remote agents workspace indicators')
   })
 
   // One keyed main panel; per-address state lives in the plugin store.

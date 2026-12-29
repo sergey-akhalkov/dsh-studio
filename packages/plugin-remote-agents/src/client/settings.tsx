@@ -607,7 +607,7 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
       <h3>{t('Workspaces integration')}</h3>
       <p>
         {t(
-          'Shows remote PCs, their real workspaces and sessions, and Local workspaces in a plugin-owned Workspaces region. Off by default while local Workspaces parity is being verified; disabling it returns the native Workspaces region immediately.',
+          'Shows one status lamp per paired PC in the Workspaces header; click a lamp to open its workspaces and remote sessions. The native Workspaces tree stays unchanged.',
         )}
       </p>
       <label className="ra-settings-row">

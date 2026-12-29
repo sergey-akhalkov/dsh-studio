@@ -513,29 +513,29 @@ When configured, Workspaces SHALL include every paired remote PC as a top-level 
 - **WHEN** remote PCs and local workspaces are both present
 - **THEN** remote PCs appear before Local as presentation state, and the order can change without changing object identity
 
-### Requirement: Workspaces override with native fallback and local parity
+### Requirement: Native Workspaces with additive remote status lamps
 
-While configured, the plugin SHALL shadow only the `sidebar.workspaces` region at lower priority than native behind an explicit feature flag, keep `ui-workspace` loaded, not redeclare its child slots, and release the registration on disable, unload or render failure so native Workspaces returns. The override MUST preserve local Workspaces behavior and MUST NOT become the default Workspaces browser until that parity is verified. Network offline MUST NOT unload the tree.
+While configured and explicitly enabled by the Workspaces integration flag, the plugin SHALL keep `ui-workspace` as the sole owner of the native `sidebar.workspaces` tree and add only one compact status-lamp action per paired PC through `sidebar.workspaces.header.action`. It MUST NOT replace the native tree, alter native local actions while active, or show blocking errors for offline PCs; turning the flag off or unloading releases the lamps.
 
 #### Scenario: Disabled or unconfigured plugin
 
-- **WHEN** the plugin is disabled or cluster setup is not configured
-- **THEN** native Workspaces is shown with no plugin override registration
+- **WHEN** the plugin is disabled, cluster setup is not configured, or the feature flag is off
+- **THEN** native Workspaces is shown unchanged with no plugin header actions
 
-#### Scenario: Override fails to render
+#### Scenario: Native local actions remain untouched
 
-- **WHEN** the plugin's Workspaces component throws during render or unloads
-- **THEN** its registration is released and native Workspaces returns without breaking local sessions
+- **WHEN** the Workspaces integration flag is on
+- **THEN** the native Workspaces tree remains mounted unchanged and opening local sessions through `uiWorkspace.openSession`, local New Session, search, pin/unpin, archive/unarchive, rename, focus and context menu, add/edit/delete workspace, directory picking, collapsed rail, keyboard focus navigation and drag-and-drop behave exactly as native Workspaces
 
-#### Scenario: Local Workspaces actions still work
+#### Scenario: Status lamp opens remote sessions
 
-- **WHEN** the override is active
-- **THEN** opening local sessions through `uiWorkspace.openSession`, local New Session, search, pin/unpin, archive/unarchive, rename, focus and context menu, add/edit/delete workspace, directory picking, collapsed rail, keyboard focus navigation and drag-and-drop behave as in native Workspaces
+- **WHEN** the owner clicks a paired PC's status lamp in the Workspaces header
+- **THEN** a compact popover shows that PC's online/offline state and known remote workspaces and sessions, and selecting a remote session opens the plugin's remote session panel without navigating the native tree away
 
-#### Scenario: Offline PC does not unload the tree
+#### Scenario: Offline PC keeps the native tree usable
 
-- **WHEN** a remote PC goes offline while the override is active
-- **THEN** the Workspaces tree stays mounted and usable, with the remote PC shown offline
+- **WHEN** a remote PC goes offline while the Workspaces integration flag is on
+- **THEN** its lamp and popover show it offline (with the last known tree when cached) and the native Workspaces tree stays mounted and usable without a blocking error
 
 ### Requirement: Remote session view
 
@@ -696,27 +696,27 @@ The admin surface SHALL be a `settings.section` page and provide cluster enable 
 
 ### Requirement: Cluster activation states
 
-The plugin SHALL distinguish disabled, unconfigured and configured states. Disabled: no listener, discovery, pairing or UI override. Enabled/unconfigured: only the settings admin page; explicit LAN discovery opt-in may open a scan-only discovery socket and grants no trust. Configured: the cluster service starts, publishes a join target and registers the Workspaces override and relation sources. Disabling stops it and releases them.
+The plugin SHALL distinguish disabled, unconfigured and configured states. Disabled: no listener, discovery, pairing or Workspaces header lamps. Enabled/unconfigured: only the settings admin page; explicit LAN discovery opt-in may open a scan-only discovery socket and grants no trust. Configured: the cluster service starts, publishes a join target and registers the optional Workspaces header lamps and relation sources. Disabling stops it and releases them.
 
 #### Scenario: Setup default is disabled
 
 - **WHEN** the remote-agents bundle is installed with its default off state
-- **THEN** it opens no network listener, advertises nothing, and adds no Workspaces override or session relation sections
+- **THEN** it opens no network listener, advertises nothing, and adds no Workspaces header lamps or session relation sections
 
 #### Scenario: Plugin enabled before cluster setup
 
 - **WHEN** the owner enables the bundle but has not enabled cluster setup
-- **THEN** the settings admin page is available and no cluster service, Workspaces override or relation sections appear; only an explicit LAN discovery opt-in may open a scan-only discovery socket and still grants no trust
+- **THEN** the settings admin page is available and no cluster service, Workspaces header lamps or relation sections appear; only an explicit LAN discovery opt-in may open a scan-only discovery socket and still grants no trust
 
 #### Scenario: Cluster is configured
 
 - **WHEN** cluster setup is enabled and the PC has its identity
-- **THEN** the cluster service starts and the Workspaces override and both session-panel activity sources become available in their specified states
+- **THEN** the cluster service starts and the optional Workspaces header lamps and both session-panel activity sources become available in their specified states
 
 #### Scenario: Cluster is disabled again
 
 - **WHEN** the owner disables cluster setup
-- **THEN** the cluster service stops, the override registration is released, native Workspaces returns, and the relation sections are removed
+- **THEN** the cluster service stops, the header-lamp registrations are released, native Workspaces stays unchanged, and the relation sections are removed
 
 #### Scenario: Plugin disabled or absent while configured
 

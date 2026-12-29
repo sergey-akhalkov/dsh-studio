@@ -18,7 +18,19 @@ export const CLIENT_CSS = `
 .ra-dot{display:inline-block;width:7px;height:7px;border-radius:50%;flex:none}
 .ra-dot.online{background:var(--dsw-alias-state-business-primary,#35c777);box-shadow:0 0 0 2px rgba(53,199,119,.16)}
 .ra-dot.offline{background:var(--dsw-alias-label-dimmed,#6b7280)}
-.ra-dot.checking{background:var(--dsw-alias-state-warn-primary,#c9a227)}
+.ra-dot.checking,.ra-dot.attention{background:var(--dsw-alias-state-warn-primary,#c9a227)}
+.ra-dot.done{background:var(--dsw-alias-label-dimmed,#6b7280);opacity:.55}
+.ra-ws-indicator{position:relative}
+.ra-ws-popover{position:fixed;z-index:1100;box-sizing:border-box;width:300px;max-height:min(70vh,520px);overflow:auto;padding:8px;border:1px solid var(--dsw-alias-border-l2,#333640);border-radius:10px;background:var(--dsw-alias-bg-layer-2,#202227);color:var(--dsw-alias-label-primary,#e7e9ee);box-shadow:0 8px 24px rgba(0,0,0,.35);font:12px/1.4 var(--dsw-font-sans,system-ui,sans-serif)}
+.ra-ws-popover-head{display:flex;align-items:center;gap:7px;padding:2px 4px}
+.ra-ws-popover-name{font-weight:600;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ra-ws-popover-status{color:var(--dsw-alias-label-tertiary,#8f96a6);font-size:11px}
+.ra-ws-popover-node{padding:0 4px 6px;color:var(--dsw-alias-label-tertiary,#8f96a6);font-size:10px;overflow-wrap:anywhere}
+.ra-ws-popover-folder{margin-top:4px;padding-top:4px;border-top:1px solid var(--dsw-alias-border-l2,#2e323c)}
+.ra-ws-popover-folder-title{display:flex;align-items:center;gap:6px;padding:3px 4px;font-weight:600;overflow-wrap:anywhere}
+.ra-ws-popover-session{display:flex;align-items:center;gap:7px;width:100%;box-sizing:border-box;border:0;background:transparent;color:inherit;font:inherit;text-align:left;padding:5px 6px 5px 12px;border-radius:6px;cursor:pointer}
+.ra-ws-popover-session:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.08))}
+.ra-ws-popover-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}
 .ra-badge{font-size:9px;line-height:1;padding:2px 4px;border-radius:4px;background:var(--dsw-alias-interactive-bg-hover,rgba(77,124,255,.16));color:var(--dsw-alias-link,#a9c1ff);text-transform:uppercase;letter-spacing:.04em}
 .ra-folder-row{padding-left:14px;color:var(--dsw-alias-label-secondary,#b6bdca);font-size:12px}
 .ra-folder-icon{opacity:.65;font-size:11px}

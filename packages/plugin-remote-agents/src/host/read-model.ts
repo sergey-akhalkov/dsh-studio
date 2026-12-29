@@ -474,6 +474,7 @@ export class RemoteSessionReadModel {
       readonly parentSessionId?: string
       readonly running?: boolean
       readonly updatedAt?: number
+      readonly projections?: unknown
     }[] = []
     if (this.options.controller !== undefined) {
       try {
@@ -499,6 +500,11 @@ export class RemoteSessionReadModel {
         cwd = live.header.cwd
         if (origin === undefined) origin = live.header.origin
         if (parentSessionId === undefined) parentSessionId = live.header.parentSession
+      } else if (item.projections !== undefined) {
+        const projected = (
+          item.projections as { readonly values?: { readonly title?: unknown } } | undefined
+        )?.values?.title
+        if (typeof projected === 'string' && projected.length > 0) title = projected
       } else if (this.options.sessionQuery?.readTitle !== undefined) {
         try {
           title = (await this.options.sessionQuery.readTitle(item.sessionId))?.title

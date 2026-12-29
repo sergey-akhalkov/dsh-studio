@@ -1,4 +1,8 @@
-import type { AdapterSession, AdapterSessionEvent } from '@dsh-studio/mesh-core'
+import type {
+  AdapterSession,
+  AdapterSessionEvent,
+  AdapterSessionSummary,
+} from '@dsh-studio/mesh-core'
 import { describe, expect, it, vi } from 'vitest'
 import { PendingInteractionBridge } from '../../src/host/interaction-bridge.js'
 import { RemoteSessionReadModel } from '../../src/host/read-model.js'
@@ -26,20 +30,22 @@ function harness() {
   const flush = vi.fn(async () => true)
   const prompt = vi.fn(async () => ({ accepted: true as const }))
   const cancel = vi.fn(() => ({ accepted: true as const }))
-  const list = vi.fn(async () => ({
-    items: [
-      { sessionId: 'session-1', running: true, updatedAt: 10 },
-      { sessionId: 'session-2', running: false, updatedAt: 20 },
-      { sessionId: 'session-archived', running: false, updatedAt: 15 },
-      {
-        sessionId: 'session-child',
-        origin: 'subagent' as const,
-        parentSessionId: 'session-1',
-        running: false,
-        updatedAt: 11,
-      },
-    ],
-  }))
+  const list = vi.fn(
+    async (): Promise<{ items: AdapterSessionSummary[] }> => ({
+      items: [
+        { sessionId: 'session-1', running: true, updatedAt: 10 },
+        { sessionId: 'session-2', running: false, updatedAt: 20 },
+        { sessionId: 'session-archived', running: false, updatedAt: 15 },
+        {
+          sessionId: 'session-child',
+          origin: 'subagent' as const,
+          parentSessionId: 'session-1',
+          running: false,
+          updatedAt: 11,
+        },
+      ],
+    }),
+  )
   const sessionTitle = {
     get: (session: AdapterSession) =>
       session.id === 'session-1' ? { title: 'Fix flaky auth tests' } : undefined,
@@ -67,6 +73,7 @@ function harness() {
   const controller = { list, prompt, cancel }
   const sessions = { get: (id: string) => (id === 'session-1' ? live : undefined), flush }
   const interactions = new PendingInteractionBridge()
+  const readTitle = vi.fn(async (id: string) => ({ title: `Cold ${id}` }))
   const readModel = new RemoteSessionReadModel({
     nodeId: 'pc-workstation',
     clusterId: 'cluster-1',
@@ -78,7 +85,7 @@ function harness() {
         if (id === 'missing') throw new Error('session not found')
         return { session: {}, events: [] }
       }),
-      readTitle: vi.fn(async (id: string) => ({ title: `Cold ${id}` })),
+      readTitle,
     },
     workspaceRegistry,
     interactions,
@@ -94,10 +101,34 @@ function harness() {
       ],
     }),
   })
-  return { readModel, interactions, sessionEvents, flush, prompt, cancel, controller }
+  return { readModel, interactions, sessionEvents, flush, prompt, cancel, controller, readTitle }
 }
 
 describe('RemoteSessionReadModel', () => {
+  it('uses list title projections for cold sessions instead of folding every session log', async () => {
+    const h = harness()
+    h.controller.list.mockResolvedValueOnce({
+      items: [
+        {
+          sessionId: 'cold-projected',
+          running: false,
+          updatedAt: 30,
+          projections: { kind: 'cached', values: { title: 'Projected title' } },
+        },
+        { sessionId: 'cold-log', running: false, updatedAt: 20 },
+      ],
+    })
+    const catalog = await h.readModel.catalog()
+    expect(catalog.sessions.find((row) => row.sessionId === 'cold-projected')?.title).toBe(
+      'Projected title',
+    )
+    expect(catalog.sessions.find((row) => row.sessionId === 'cold-log')?.title).toBe(
+      'Cold cold-log',
+    )
+    expect(h.readTitle).toHaveBeenCalledTimes(1)
+    expect(h.readTitle).toHaveBeenCalledWith('cold-log')
+  })
+
   it('builds the real workspace and session catalog including subagents and relation links', async () => {
     const h = harness()
     const catalog = await h.readModel.catalog()

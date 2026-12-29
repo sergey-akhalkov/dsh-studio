@@ -46,7 +46,7 @@ describe('remote-agents Client locale', () => {
     const directory = new URL('../../src/client/', import.meta.url)
     const missing: string[] = []
     for (const file of [
-      'workspaces.tsx',
+      'workspace-indicator.tsx',
       'session.tsx',
       'settings.tsx',
       'activities.ts',

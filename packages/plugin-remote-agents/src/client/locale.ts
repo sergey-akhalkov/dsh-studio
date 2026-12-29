@@ -38,6 +38,9 @@ export const RU: Readonly<Record<string, string>> = {
   stopped: 'остановлено',
   unavailable: 'недоступно',
   '{status} · last contact {time}': '{status} · последний контакт {time}',
+  '{label}: {status}': '{label}: {status}',
+  'Shows one status lamp per paired PC in the Workspaces header; click a lamp to open its workspaces and remote sessions. The native Workspaces tree stays unchanged.':
+    'Показывает по одной лампочке состояния для каждого сопряжённого ПК в заголовке Workspaces; нажмите на лампочку, чтобы открыть его workspace и удалённые сессии. Нативное дерево Workspaces остаётся без изменений.',
   '{label} workspaces': 'Рабочие области {label}',
   'No workspaces reported': 'Рабочие области не найдены',
   'PC offline · last contact {time}': 'ПК офлайн · последний контакт {time}',
