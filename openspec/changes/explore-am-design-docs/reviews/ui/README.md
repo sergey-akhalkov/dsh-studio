@@ -1,8 +1,10 @@
 # Final rendered evidence
 
-- **Implementation commit**: `9c8b81d3dbcc054800c8435241d4d9b16f1dfdf8`
-- **Code tree checked**: that commit; later commits before this evidence only recorded reviews and
-  checkbox progress. Base `main` was merged at `c5d695b97` (`origin/main` `f6d9707f3`).
+- **Implementation commit**: `847ad905524362e480cfbfe9292bc4cb1efb4660`
+- **Code tree checked**: that commit, which includes the fallback-text repair made after the first
+  integration review; rendering assets are unchanged from `9c8b81d3d`. Later commits before this
+  evidence only record reviews and checkbox progress. Base `main` was merged at `c5d695b97`
+  (`origin/main` `f6d9707f3`).
 - **Renderer**: installed `answer-me-with-html` 0.6.6 with `AM_HOME` in the worktree scratch
   `.tmp/answers/.am` and `AM_NO_UPDATE_CHECK=1`.
 - **Theme**: `Design diff`; the asset was copied from the final vendored plugin output
