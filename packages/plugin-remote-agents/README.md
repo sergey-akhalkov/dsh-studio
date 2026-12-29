@@ -15,5 +15,36 @@ replicated task board, explicit placement and worker supervision, durable helper
 owner-device administration, lead binding, the Host remote read model, the plugin-owned loopback
 WebAuthn owner page, pending interruption bridge and the Workspaces-first Client.
 
+## Automation placement
+
+While its row is active, the Host publishes the `automationPlacement` Cordis service. A consumer
+plugin injects `schedule` and `automationPlacement`, then uses:
+
+- `createLeaderTask(request)` to create a Schedule task with a `new_once` or `new` target (default
+  `new_once`) and register it as leader-only;
+- `setLeaderOnly(taskId)` / `clear(taskId)` for an existing local task;
+- `isLeaderOnly(taskId)` / `list()` to read local marks.
+
+Marks live in `<stateDir>/automation-placement.json` on that PC and survive restarts; deploy a
+marked copy on each PC that should be able to run the task. Service errors carry a stable
+`AutomationPlacementError.code`: `schedule-unavailable`, `task-not-found`,
+`session-target-unsupported`, `invalid-request`, or `registry-failed`. A corrupted registry makes
+the service unavailable instead of resetting the marks.
+
+The `agent/pre-step` waterfall removes leader-only Schedule reminders before the model step on a
+PC without the active quorum-backed leader lease; it keeps ordinary tasks, user Messages, mixed
+batches, and other pre-step listeners. A fully suppressed step has no model request, and an
+`agent/status` idle wake continues queued ordinary input without a new external wake. The schedule
+itself is unchanged: delivery receipts, target Sessions, and the next occurrence still update on
+every PC. The gate is best-effort while this plugin is active: disabling or unloading it makes
+pending reminders proceed as ordinary deliveries. It claims no exactly-once execution across
+leader changes or control of overlapping occurrences. Reminder parsing is pinned to DSH
+`0.4.0-rc.1`.
+
+For live acceptance only, `@dsh-studio/plugin-remote-agents/canary` exports a Host entry that
+creates `canary-leader` and `canary-all` tasks with `new_once` and 60-second-or-longer `every`
+timing. Mount it in a throwaway test profile with optional `stateDir` and `intervalSeconds`
+configuration; it is not part of the shipped setup and leaves task cleanup to the operator.
+
 Activation states, pairing, owner-device authority, approvals, backup/restore and first-version
 limits are documented in [`remote-agents.md`](../../remote-agents.md).

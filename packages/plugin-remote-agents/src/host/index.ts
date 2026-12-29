@@ -17,6 +17,7 @@ import {
   NodeEventQueue,
 } from '@dsh-studio/mesh-core'
 import { registerRemoteAgentsRoutes } from './api.js'
+import { installAutomationPlacement, type PlacementHost } from './automation-placement.js'
 import { GitWorkspaceCheckout } from './git-workspace.js'
 import { OwnerVerificationService } from './owner-verification.js'
 import type { RemoteReadModelOptions } from './read-model.js'
@@ -45,6 +46,7 @@ interface HostContextLike {
   inject?(names: readonly string[], callback: (owner: HostContextLike) => void): unknown
   effect?(callback: () => () => void, label?: string): unknown
   on?(event: string, listener: (...args: never[]) => unknown): (() => boolean) | undefined
+  provide?(name: string, value: unknown): unknown
   logger?(name?: string): HostLogger
 }
 
@@ -364,6 +366,15 @@ export async function apply(rawCtx: Context, rawConfig?: unknown): Promise<void>
     logger.warn?.(`remote agents failed to start: ${messageOf(error)}`)
     await ownerVerification.stop().catch(() => undefined)
     return
+  }
+  try {
+    installAutomationPlacement(ctx as unknown as PlacementHost, {
+      stateDir: config.stateDir,
+      isActiveLeader: () => runtime.leaseStatus().active === true,
+      warn: (message) => logger.warn?.(message),
+    })
+  } catch (error) {
+    logger.warn?.(`automation placement is unavailable: ${messageOf(error)}`)
   }
   const offApproval =
     typeof ctx.on === 'function'

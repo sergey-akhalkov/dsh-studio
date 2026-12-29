@@ -13,6 +13,10 @@
       "default": "./lib/index.js"
     },
     "./client": "./lib/client.js",
+    "./canary": {
+      "types": "./lib/canary.d.ts",
+      "default": "./lib/canary.js"
+    },
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./cordis.fragment.yml": "./cordis.fragment.yml",
     "./locale/*.json": "./locale/*.json",
