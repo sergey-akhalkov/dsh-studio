@@ -310,6 +310,65 @@ describe('Schedule reminder parsing and filtering', () => {
     })
   })
 
+  it('rewrites only the batch payload and preserves other text lines and blocks', () => {
+    const message: MessageLike = {
+      id: 'mixed-context',
+      source: { kind: 'schedule' },
+      content: [
+        {
+          type: 'text',
+          text: [
+            'LISTENER_PREFACE',
+            '[SCHEDULE REMINDER BATCH]',
+            'This is a scheduled message from the user',
+            `reminders_json: ${JSON.stringify([leaderReminder, ordinaryReminder])}`,
+            'LISTENER_SUFFIX',
+          ].join('\n'),
+        },
+        { type: 'text', text: 'SECOND_LISTENER_BLOCK' },
+      ],
+    }
+    const result = filterScheduleMessages(
+      [message],
+      (id) => id === 'leader-task',
+      () => undefined,
+    )
+    expect(result.suppressed).toBe(true)
+    expect(result.messages).toHaveLength(1)
+    const kept = result.messages[0]
+    expect(kept?.id).toBe('mixed-context')
+    expect(kept?.source).toEqual({ kind: 'schedule' })
+    expect(kept?.content).toHaveLength(2)
+    expect(kept?.content[0]?.text).toContain('LISTENER_PREFACE')
+    expect(kept?.content[0]?.text).toContain('LISTENER_SUFFIX')
+    expect(kept?.content[1]?.text).toBe('SECOND_LISTENER_BLOCK')
+    expect(parseScheduleMessage(kept as MessageLike)).toEqual({
+      kind: 'batch',
+      reminders: [ordinaryReminder],
+    })
+  })
+
+  it('suppresses a leader-only reminder with an additional content block', () => {
+    const message: MessageLike = {
+      ...oneShot('multi-block', 'leader-task'),
+      content: [
+        ...oneShot('multi-block', 'leader-task').content,
+        { type: 'text', text: 'LATE_LISTENER_BLOCK' },
+      ],
+    }
+    const result = filterScheduleMessages(
+      [message],
+      (id) => id === 'leader-task',
+      () => undefined,
+    )
+    expect(result.suppressed).toBe(true)
+    expect(result.droppedIds.has('multi-block')).toBe(false)
+    expect(result.messages).toHaveLength(1)
+    expect(result.messages[0]?.id).toBe('multi-block')
+    expect(result.messages[0]?.source).toEqual({ kind: 'schedule' })
+    expect(result.messages[0]?.content).toEqual([{ type: 'text', text: 'LATE_LISTENER_BLOCK' }])
+  })
+
   it('drops a batch containing only leader-only reminders', () => {
     const message = batch('leader-batch', [leaderReminder])
     const result = filterScheduleMessages(
@@ -338,6 +397,29 @@ describe('Schedule reminder parsing and filtering', () => {
     expect(result.suppressed).toBe(false)
     expect(warnings).toHaveLength(1)
     expect(warnings[0]).toContain('bad-1')
+  })
+
+  it('leaves Schedule change notices unchanged on a follower', () => {
+    const warnings: string[] = []
+    const notice = scheduleMessage(
+      'notice-1',
+      [
+        '[SCHEDULE CHANGE]',
+        'A scheduled task involving this session was changed outside this session. This notice is not a delivery of the task and needs no action.',
+        'change: created',
+        `schedule_id_json: ${JSON.stringify('leader-task')}`,
+        `schedule_title_json: ${JSON.stringify('Leader task')}`,
+      ].join('\n'),
+    )
+    const result = filterScheduleMessages(
+      [notice],
+      () => true,
+      (message) => warnings.push(message),
+    )
+    expect(result.messages).toEqual([notice])
+    expect(result.suppressed).toBe(false)
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toContain('notice-1')
   })
 })
 
@@ -657,6 +739,103 @@ describe('automationPlacement pre-step gate', () => {
       kind: 'batch',
       reminders: [{ ...ordinaryReminder, reminder_prompt: 'Changed by a later listener' }],
     })
+  })
+
+  it('preserves later listener lines and blocks while filtering a mixed batch', async () => {
+    const dir = tempDir()
+    const { schedule } = harness([{ id: 'leader-task' }, { id: 'ordinary-task' }])
+    const { ctx, runtime } = installOnContext(schedule, dir, () => false)
+    await runtime.service.setLeaderOnly('leader-task')
+    ;(
+      ctx as unknown as {
+        on(
+          name: string,
+          listener: (
+            payload: unknown,
+            next: () => Promise<PreStepDecisionLike>,
+          ) => Promise<PreStepDecisionLike>,
+        ): unknown
+      }
+    ).on('agent/pre-step', async (_payload, next) => {
+      const decision = await next()
+      if (decision.kind !== 'enter') return decision
+      return {
+        ...decision,
+        messages: decision.messages.map((item) => {
+          if (item.id !== 'm-mixed') return item
+          const [first, ...rest] = item.content
+          if (first === undefined) return item
+          const text = first.text ?? ''
+          return {
+            ...item,
+            content: [
+              { ...first, type: 'text', text: `LISTENER_PREFACE\n${text}\nLISTENER_SUFFIX` },
+              ...rest,
+              { type: 'text', text: 'LATE_LISTENER_BLOCK' },
+            ],
+          }
+        }),
+      }
+    })
+    const message = batch('m-mixed', [leaderReminder, ordinaryReminder])
+    const decision = await runPreStep(ctx, testAgent('a'), [message])
+    expect(decision.kind).toBe('enter')
+    if (decision.kind !== 'enter') return
+    expect(decision.messages).toHaveLength(1)
+    const kept = decision.messages[0] as MessageLike
+    expect(kept.content).toHaveLength(2)
+    expect(kept.content[0]?.text).toContain('LISTENER_PREFACE')
+    expect(kept.content[0]?.text).toContain('LISTENER_SUFFIX')
+    expect(kept.content[1]?.text).toBe('LATE_LISTENER_BLOCK')
+    expect(parseScheduleMessage(kept)).toEqual({
+      kind: 'batch',
+      reminders: [ordinaryReminder],
+    })
+  })
+
+  it('suppresses a leader-only reminder after a later listener adds a content block', async () => {
+    const dir = tempDir()
+    const { schedule } = harness([{ id: 'leader-task' }])
+    const { ctx, runtime } = installOnContext(schedule, dir, () => false)
+    await runtime.service.setLeaderOnly('leader-task')
+    ;(
+      ctx as unknown as {
+        on(
+          name: string,
+          listener: (
+            payload: unknown,
+            next: () => Promise<PreStepDecisionLike>,
+          ) => Promise<PreStepDecisionLike>,
+        ): unknown
+      }
+    ).on('agent/pre-step', async (_payload, next) => {
+      const decision = await next()
+      if (decision.kind !== 'enter') return decision
+      return {
+        ...decision,
+        messages: decision.messages.map((item) =>
+          item.id === 'm-multi'
+            ? {
+                ...item,
+                content: [...item.content, { type: 'text', text: 'LATE_LISTENER_BLOCK' }],
+              }
+            : item,
+        ),
+      }
+    })
+    const message = oneShot('m-multi', 'leader-task')
+    const userMessage: MessageLike = {
+      id: 'm-user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'ordinary user input' }],
+    }
+    const decision = await runPreStep(ctx, testAgent('a'), [message, userMessage])
+    expect(decision.kind).toBe('enter')
+    if (decision.kind !== 'enter') return
+    expect(decision.messages).toHaveLength(2)
+    expect(decision.messages[0]?.content).toEqual([{ type: 'text', text: 'LATE_LISTENER_BLOCK' }])
+    expect(decision.messages[1]).toEqual(userMessage)
+    expect(JSON.stringify(decision.messages)).not.toContain('schedule_id_json')
   })
 
   it('applies the same gate to manual and source-observation reminders', async () => {

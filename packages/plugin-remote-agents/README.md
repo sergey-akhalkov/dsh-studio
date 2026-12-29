@@ -38,8 +38,8 @@ batches, and other pre-step listeners. A fully suppressed step has no model requ
 itself is unchanged: delivery receipts, target Sessions, and the next occurrence still update on
 every PC. The gate is best-effort while this plugin is active: disabling or unloading it makes
 pending reminders proceed as ordinary deliveries. It claims no exactly-once execution across
-leader changes or control of overlapping occurrences. Reminder parsing is pinned to DSH
-`0.4.0-rc.1`.
+leader changes or control of overlapping occurrences. Unrecognized Schedule-format Messages are
+left unchanged with a warning. Reminder parsing is pinned to DSH `0.4.0-rc.1`.
 
 For live acceptance only, `@dsh-studio/plugin-remote-agents/canary` exports a Host entry that
 creates `canary-leader` and `canary-all` tasks with `new_once` and 60-second-or-longer `every`

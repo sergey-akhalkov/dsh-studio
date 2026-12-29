@@ -45,6 +45,7 @@ import {
 
 const tempDirs: string[] = []
 const contexts: Context[] = []
+const adapters: TestAdapter[] = []
 
 function tempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-placement-integration-'))
@@ -53,6 +54,7 @@ function tempDir(): string {
 }
 
 afterEach(async () => {
+  for (const adapter of adapters.splice(0)) adapter.abort()
   for (const ctx of contexts.splice(0)) {
     await ctx.fiber.dispose().catch(() => undefined)
   }
@@ -62,15 +64,25 @@ afterEach(async () => {
 
 class TestAdapter extends LlmAdapter {
   readonly requests: GenerateOptions[] = []
-  holdFirst?: Promise<void>
-  private held = false
+  private readonly holds: { promise: Promise<void>; release: () => void }[] = []
+
+  holdNext(): () => void {
+    let release: () => void = () => undefined
+    const promise = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    this.holds.push({ promise, release })
+    return release
+  }
+
+  abort(): void {
+    for (const hold of this.holds.splice(0)) hold.release()
+  }
 
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     this.requests.push(options)
-    if (this.holdFirst !== undefined && !this.held) {
-      this.held = true
-      await this.holdFirst
-    }
+    const hold = this.holds.shift()
+    if (hold !== undefined) await hold.promise
     yield { type: 'block-start', index: 0, blockType: 'text' }
     yield { type: 'text-delta', index: 0, text: 'OK' }
     yield { type: 'block-end', index: 0, block: { type: 'text', text: 'OK' } }
@@ -195,7 +207,10 @@ interface ScheduleView {
 }
 
 interface ScheduleClient {
-  create(request: Record<string, unknown>): Promise<{ readonly id: string }>
+  create(
+    request: Record<string, unknown>,
+    actorSessionId?: SessionId,
+  ): Promise<{ readonly id: string }>
   run(input: { readonly id: string }): Promise<unknown>
   submit(id: string, candidate: { readonly text: string }): Promise<void>
   view(input: { readonly id: string }): Promise<ScheduleView>
@@ -248,6 +263,7 @@ async function mountHost(dir: string, isActiveLeader: () => boolean) {
     async () => true,
   )
   const adapter = new TestAdapter()
+  adapters.push(adapter)
   ctx.llm.registerAdapter(['test'], adapter)
   await ctx.plugin(Storage)
   await ctx.plugin(
@@ -307,6 +323,27 @@ async function mountHost(dir: string, isActiveLeader: () => boolean) {
     fiber: mounted.fiber,
     placement: mounted.runtime,
   }
+}
+
+async function createMarkedSessionTask(
+  schedule: ScheduleClient,
+  placement: AutomationPlacementRuntime,
+  sessionId: SessionId,
+  title: string,
+  prompt: string,
+  timing: Record<string, unknown>,
+): Promise<{ readonly id: string }> {
+  const task = await schedule.create(
+    {
+      title,
+      prompt,
+      timing,
+      target: { kind: 'session', sessionId },
+    },
+    sessionId,
+  )
+  await placement.service.setLeaderOnly(task.id)
+  return task
 }
 
 async function waitUntil(predicate: () => boolean | Promise<boolean>): Promise<void> {
@@ -500,18 +537,24 @@ describe('automation placement with real DSH Agent, Session, and Schedule', () =
       sessionId,
       agentOptions: { provider: 'test', model: 'test' },
     })
-    const leaderTask = await schedule.create({
-      title: 'Leader batch',
-      prompt: 'LEADER_BATCH_PROMPT',
-      timing: { kind: 'every', every_seconds: 60 },
-      target: { kind: 'session', sessionId },
-    })
-    const ordinaryTask = await schedule.create({
-      title: 'Ordinary batch',
-      prompt: 'ORDINARY_BATCH_PROMPT',
-      timing: { kind: 'every', every_seconds: 60 },
-      target: { kind: 'session', sessionId },
-    })
+    const leaderTask = await schedule.create(
+      {
+        title: 'Leader batch',
+        prompt: 'LEADER_BATCH_PROMPT',
+        timing: { kind: 'every', every_seconds: 60 },
+        target: { kind: 'session', sessionId },
+      },
+      sessionId,
+    )
+    const ordinaryTask = await schedule.create(
+      {
+        title: 'Ordinary batch',
+        prompt: 'ORDINARY_BATCH_PROMPT',
+        timing: { kind: 'every', every_seconds: 60 },
+        target: { kind: 'session', sessionId },
+      },
+      sessionId,
+    )
     await placement.service.setLeaderOnly(leaderTask.id)
     const initialLeader = await schedule.view({ id: leaderTask.id })
     const initialOrdinary = await schedule.view({ id: ordinaryTask.id })
@@ -553,10 +596,7 @@ describe('automation placement with real DSH Agent, Session, and Schedule', () =
       sessionId,
       agentOptions: { provider: 'test', model: 'test' },
     })
-    let releaseHold: () => void = () => undefined
-    adapter.holdFirst = new Promise<void>((resolve) => {
-      releaseHold = resolve
-    })
+    const releaseHold = adapter.holdNext()
     agent.followup(
       createUserMessage({
         content: [{ type: 'text', text: 'BUSY_TURN_PROMPT' }],
@@ -564,12 +604,15 @@ describe('automation placement with real DSH Agent, Session, and Schedule', () =
       }),
     )
     await waitUntil(() => adapter.requests.length === 1)
-    const task = await schedule.create({
-      title: 'Queued leader task',
-      prompt: 'SUPPRESSED_QUEUED_PROMPT',
-      timing: { kind: 'every', every_seconds: 60 },
-      target: { kind: 'session', sessionId },
-    })
+    const task = await schedule.create(
+      {
+        title: 'Queued leader task',
+        prompt: 'SUPPRESSED_QUEUED_PROMPT',
+        timing: { kind: 'every', every_seconds: 60 },
+        target: { kind: 'session', sessionId },
+      },
+      sessionId,
+    )
     await placement.service.setLeaderOnly(task.id)
     await schedule.run({ id: task.id })
     agent.followup(
@@ -643,5 +686,394 @@ describe('automation placement with real DSH Agent, Session, and Schedule', () =
     await settleAgents(ctx)
     expect(modelText(adapter.requests[1] as GenerateOptions)).toContain('RELOAD_LEADER_PROMPT')
     expect((await schedule.view({ id: leaderTask.id })).lastDelivery).toBeDefined()
+  })
+
+  it('runs the full two-session lifecycle across leader, follower, unload/reload, and lease regain', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    const dir = tempDir()
+    let leader = true
+    const { ctx, adapter, placement, placementDir, fiber, schedule } = await mountHost(
+      dir,
+      () => leader,
+    )
+    const sessionA = 'lifecycle-a' as SessionId
+    const sessionB = 'lifecycle-b' as SessionId
+    const { agent: agentB } = await ctx.agents.create({
+      sessionId: sessionB,
+      agentOptions: { provider: 'test', model: 'test' },
+    })
+
+    const leaderSubmitTask = await createMarkedSessionTask(
+      schedule,
+      placement,
+      sessionB,
+      'Lifecycle leader submit',
+      'LEADER_PHASE_SUBMIT_PROMPT',
+      { kind: 'every', every_seconds: 60 },
+    )
+    const leaderSubmitInitial = await schedule.view({ id: leaderSubmitTask.id })
+    await schedule.submit(leaderSubmitTask.id, { text: 'LEADER_PHASE_OBSERVATION' })
+    await waitUntil(() => adapter.requests.length === 1)
+    await settleAgents(ctx)
+    const leaderSubmitRequest = modelText(adapter.requests[0] as GenerateOptions)
+    expect(leaderSubmitRequest).toContain('LEADER_PHASE_SUBMIT_PROMPT')
+    expect(leaderSubmitRequest).toContain('LEADER_PHASE_OBSERVATION')
+    const leaderSubmitView = await schedule.view({ id: leaderSubmitTask.id })
+    expect(leaderSubmitView.lastDelivery).toBeDefined()
+    expect(leaderSubmitView.scheduledAt).toBe(leaderSubmitInitial.scheduledAt)
+
+    const leaderOneShotTask = await createMarkedSessionTask(
+      schedule,
+      placement,
+      sessionB,
+      'Lifecycle leader one-shot',
+      'LEADER_ONE_SHOT_PROMPT',
+      { kind: 'after', after_seconds: 1 },
+    )
+    const leaderOneShotInitial = await schedule.view({ id: leaderOneShotTask.id })
+    await vi.advanceTimersByTimeAsync(1_500)
+    await waitUntil(() => adapter.requests.length === 2)
+    await settleAgents(ctx)
+    expect(modelText(adapter.requests[1] as GenerateOptions)).toContain('LEADER_ONE_SHOT_PROMPT')
+    const leaderOneShotView = await schedule.view({ id: leaderOneShotTask.id })
+    expect(leaderOneShotView.lastDelivery).toBeDefined()
+    expect(leaderOneShotView.status).toBe('ended')
+    expect(leaderOneShotView.scheduledAt).toBe(leaderOneShotInitial.scheduledAt)
+
+    leader = false
+    const { agent: agentA } = await ctx.agents.create({
+      sessionId: sessionA,
+      agentOptions: { provider: 'test', model: 'test' },
+    })
+    const releaseABusy = adapter.holdNext()
+    agentA.followup(
+      createUserMessage({
+        content: [{ type: 'text', text: 'A_BUSY_FIRST' }],
+        source: { kind: 'user' },
+      }),
+    )
+    await waitUntil(() => adapter.requests.length === 3)
+    expect(modelText(adapter.requests[2] as GenerateOptions)).toContain('A_BUSY_FIRST')
+
+    const leaderBatchTask = await createMarkedSessionTask(
+      schedule,
+      placement,
+      sessionA,
+      'Lifecycle leader batch',
+      'LEADER_BATCH_PROMPT',
+      { kind: 'every', every_seconds: 60 },
+    )
+    const ordinaryBatchTask = await schedule.create(
+      {
+        title: 'Lifecycle ordinary batch',
+        prompt: 'ORDINARY_BATCH_PROMPT',
+        timing: { kind: 'every', every_seconds: 60 },
+        target: { kind: 'session', sessionId: sessionA },
+      },
+      sessionA,
+    )
+    const followerRecurringTask = await createMarkedSessionTask(
+      schedule,
+      placement,
+      sessionB,
+      'Lifecycle follower recurring',
+      'FOLLOWER_RECURRING_PROMPT',
+      { kind: 'every', every_seconds: 60 },
+    )
+    const followerOneShotTask = await createMarkedSessionTask(
+      schedule,
+      placement,
+      sessionB,
+      'Lifecycle follower one-shot',
+      'FOLLOWER_ONE_SHOT_PROMPT',
+      { kind: 'after', after_seconds: 1 },
+    )
+    const leaderBatchInitial = await schedule.view({ id: leaderBatchTask.id })
+    const ordinaryBatchInitial = await schedule.view({ id: ordinaryBatchTask.id })
+    const followerRecurringInitial = await schedule.view({ id: followerRecurringTask.id })
+    const followerOneShotInitial = await schedule.view({ id: followerOneShotTask.id })
+    const bStepsBefore = sessionEventCount(agentB, 'step/start')
+    const bMessagesBefore = sessionUserMessagesJson(agentB)
+    const requestsBeforeFollowerAdvance = adapter.requests.length
+
+    await vi.advanceTimersByTimeAsync(60_500)
+    await waitUntil(async () => {
+      const recurring = await schedule.view({ id: followerRecurringTask.id })
+      const oneShot = await schedule.view({ id: followerOneShotTask.id })
+      const batchLeader = await schedule.view({ id: leaderBatchTask.id })
+      const batchOrdinary = await schedule.view({ id: ordinaryBatchTask.id })
+      const submitDue = await schedule.view({ id: leaderSubmitTask.id })
+      return (
+        recurring.lastDelivery !== undefined &&
+        oneShot.status === 'ended' &&
+        batchLeader.lastDelivery !== undefined &&
+        batchOrdinary.lastDelivery !== undefined &&
+        submitDue.lastDelivery?.messageId !== leaderSubmitView.lastDelivery?.messageId
+      )
+    })
+    await waitUntil(
+      () =>
+        agentB.status === 'idle' &&
+        agentB.inbox.nextTurn.length === 0 &&
+        agentB.inbox.nextStep.length === 0,
+    )
+    expect(adapter.requests).toHaveLength(requestsBeforeFollowerAdvance)
+    expect(sessionEventCount(agentB, 'step/start')).toBe(bStepsBefore)
+    expect(sessionUserMessagesJson(agentB)).toBe(bMessagesBefore)
+    const leaderBatchAfterFollower = await schedule.view({ id: leaderBatchTask.id })
+    const ordinaryBatchAfterFollower = await schedule.view({ id: ordinaryBatchTask.id })
+    const followerRecurringAfter = await schedule.view({ id: followerRecurringTask.id })
+    const followerOneShotAfter = await schedule.view({ id: followerOneShotTask.id })
+    expect(
+      Date.parse(leaderBatchAfterFollower.scheduledAt) - Date.parse(leaderBatchInitial.scheduledAt),
+    ).toBe(60_000)
+    expect(
+      Date.parse(ordinaryBatchAfterFollower.scheduledAt) -
+        Date.parse(ordinaryBatchInitial.scheduledAt),
+    ).toBe(60_000)
+    expect(
+      Date.parse(followerRecurringAfter.scheduledAt) -
+        Date.parse(followerRecurringInitial.scheduledAt),
+    ).toBe(60_000)
+    expect(followerOneShotAfter.status).toBe('ended')
+    expect(followerOneShotAfter.scheduledAt).toBe(followerOneShotInitial.scheduledAt)
+    expect(followerOneShotAfter.lastDelivery).toBeDefined()
+    expect(followerRecurringAfter.lastDelivery).toBeDefined()
+    expect(leaderBatchAfterFollower.lastDelivery?.messageId).toBe(
+      ordinaryBatchAfterFollower.lastDelivery?.messageId,
+    )
+
+    agentA.followup(
+      createUserMessage({
+        content: [{ type: 'text', text: 'A_QUEUED_ORDINARY' }],
+        source: { kind: 'user' },
+      }),
+    )
+    const listenerContext = 'LATE_PRE_STEP_CONTEXT'
+    type PreStepDecision =
+      | { readonly kind: 'reject' }
+      | {
+          readonly kind: 'enter'
+          readonly messages: readonly ReturnType<typeof createUserMessage>[]
+        }
+    ;(
+      ctx as unknown as {
+        on(
+          name: string,
+          listener: (
+            payload: unknown,
+            next: () => Promise<PreStepDecision>,
+          ) => Promise<PreStepDecision>,
+        ): unknown
+      }
+    ).on('agent/pre-step', async (_payload, next) => {
+      const decision = await next()
+      if (decision.kind !== 'enter') return decision
+      return {
+        ...decision,
+        messages: [
+          ...decision.messages,
+          createUserMessage({
+            content: [{ type: 'text', text: listenerContext }],
+            source: { kind: 'user' },
+          }),
+        ],
+      }
+    })
+
+    const requestsBeforeARelease = adapter.requests.length
+    releaseABusy()
+    await waitUntil(() => adapter.requests.length > requestsBeforeARelease)
+    await settleAgents(ctx)
+    const aFollowerRequests = adapter.requests.slice(requestsBeforeARelease).map(modelText)
+    expect(aFollowerRequests.some((text) => text.includes('ORDINARY_BATCH_PROMPT'))).toBe(true)
+    expect(aFollowerRequests.some((text) => text.includes('LEADER_BATCH_PROMPT'))).toBe(false)
+    expect(aFollowerRequests.some((text) => text.includes('A_QUEUED_ORDINARY'))).toBe(true)
+    expect(aFollowerRequests.some((text) => text.includes(listenerContext))).toBe(true)
+    const aMessages = sessionUserMessagesJson(agentA)
+    expect(aMessages).toContain('A_BUSY_FIRST')
+    expect(aMessages).toContain('ORDINARY_BATCH_PROMPT')
+    expect(aMessages).not.toContain('LEADER_BATCH_PROMPT')
+    expect(aMessages).toContain('A_QUEUED_ORDINARY')
+
+    const freshSubmitTask = await createMarkedSessionTask(
+      schedule,
+      placement,
+      sessionB,
+      'Lifecycle follower submit',
+      'FOLLOWER_SUBMIT_PROMPT',
+      { kind: 'every', every_seconds: 60 },
+    )
+    const freshSubmitInitial = await schedule.view({ id: freshSubmitTask.id })
+    const requestsBeforeFreshSubmit = adapter.requests.length
+    await schedule.submit(freshSubmitTask.id, { text: 'FOLLOWER_SUBMIT_OBSERVATION' })
+    await waitUntil(
+      () =>
+        agentB.status === 'idle' &&
+        agentB.inbox.nextTurn.length === 0 &&
+        agentB.inbox.nextStep.length === 0,
+    )
+    await settleAgents(ctx)
+    expect(adapter.requests).toHaveLength(requestsBeforeFreshSubmit)
+    const freshSubmitAfter = await schedule.view({ id: freshSubmitTask.id })
+    expect(freshSubmitAfter.lastDelivery).toBeDefined()
+    expect(freshSubmitAfter.scheduledAt).toBe(freshSubmitInitial.scheduledAt)
+    expect(sessionUserMessagesJson(agentB)).not.toContain('FOLLOWER_SUBMIT_OBSERVATION')
+
+    const unloadTask = await createMarkedSessionTask(
+      schedule,
+      placement,
+      sessionA,
+      'Lifecycle unloaded pending',
+      'UNLOADED_PENDING_PROMPT',
+      { kind: 'every', every_seconds: 60 },
+    )
+    const unloadInitial = await schedule.view({ id: unloadTask.id })
+    const reloadTask = await createMarkedSessionTask(
+      schedule,
+      placement,
+      sessionB,
+      'Lifecycle reload pending',
+      'RELOAD_PENDING_PROMPT',
+      { kind: 'every', every_seconds: 60 },
+    )
+    const reloadInitial = await schedule.view({ id: reloadTask.id })
+
+    const releaseASecond = adapter.holdNext()
+    agentA.followup(
+      createUserMessage({
+        content: [{ type: 'text', text: 'A_SECOND_BUSY' }],
+        source: { kind: 'user' },
+      }),
+    )
+    const requestsBeforeASecondBusy = adapter.requests.length
+    await waitUntil(() => adapter.requests.length === requestsBeforeASecondBusy + 1)
+    await schedule.submit(unloadTask.id, { text: 'UNLOADED_OBSERVATION' })
+    await waitUntil(
+      async () => (await schedule.view({ id: unloadTask.id })).lastDelivery !== undefined,
+    )
+    agentA.followup(
+      createUserMessage({
+        content: [{ type: 'text', text: 'A_SECOND_QUEUED' }],
+        source: { kind: 'user' },
+      }),
+    )
+    await fiber.dispose()
+    releaseASecond()
+    await waitUntil(() => adapter.requests.length > requestsBeforeASecondBusy + 1)
+    await settleAgents(ctx)
+    const unloadedRequests = adapter.requests.slice(requestsBeforeASecondBusy + 1).map(modelText)
+    expect(unloadedRequests.some((text) => text.includes('UNLOADED_PENDING_PROMPT'))).toBe(true)
+    expect(unloadedRequests.some((text) => text.includes('UNLOADED_OBSERVATION'))).toBe(true)
+    expect(unloadedRequests.some((text) => text.includes('A_SECOND_QUEUED'))).toBe(true)
+    expect(unloadedRequests.some((text) => text.includes(listenerContext))).toBe(true)
+    const unloadedAfter = await schedule.view({ id: unloadTask.id })
+    expect(unloadedAfter.lastDelivery).toBeDefined()
+    expect(unloadedAfter.scheduledAt).toBe(unloadInitial.scheduledAt)
+    expect(sessionUserMessagesJson(agentA)).toContain('UNLOADED_PENDING_PROMPT')
+    expect(sessionUserMessagesJson(agentA)).toContain('UNLOADED_OBSERVATION')
+    expect(sessionUserMessagesJson(agentA)).toContain('A_SECOND_QUEUED')
+
+    const releaseBBusy = adapter.holdNext()
+    agentB.followup(
+      createUserMessage({
+        content: [{ type: 'text', text: 'B_BUSY_RELOAD' }],
+        source: { kind: 'user' },
+      }),
+    )
+    const requestsBeforeBBusy = adapter.requests.length
+    await waitUntil(() => adapter.requests.length === requestsBeforeBBusy + 1)
+    await schedule.submit(reloadTask.id, { text: 'RELOAD_OBSERVATION' })
+    await waitUntil(
+      async () => (await schedule.view({ id: reloadTask.id })).lastDelivery !== undefined,
+    )
+    agentB.followup(
+      createUserMessage({
+        content: [{ type: 'text', text: 'B_QUEUED_ORDINARY' }],
+        source: { kind: 'user' },
+      }),
+    )
+    const remounted = await installPlacementPlugin(ctx, placementDir, () => leader)
+    expect(remounted.runtime.service.list()).toEqual(
+      expect.arrayContaining([
+        leaderSubmitTask.id,
+        followerRecurringTask.id,
+        followerOneShotTask.id,
+        leaderBatchTask.id,
+        freshSubmitTask.id,
+        unloadTask.id,
+        reloadTask.id,
+      ]),
+    )
+    releaseBBusy()
+    await waitUntil(() => adapter.requests.length > requestsBeforeBBusy + 1)
+    await settleAgents(ctx)
+    const reloadRequests = adapter.requests.slice(requestsBeforeBBusy + 1).map(modelText)
+    expect(reloadRequests.some((text) => text.includes('RELOAD_PENDING_PROMPT'))).toBe(false)
+    expect(reloadRequests.some((text) => text.includes('RELOAD_OBSERVATION'))).toBe(false)
+    expect(reloadRequests.some((text) => text.includes('B_QUEUED_ORDINARY'))).toBe(true)
+    expect(reloadRequests.some((text) => text.includes(listenerContext))).toBe(true)
+    const bMessages = sessionUserMessagesJson(agentB)
+    expect(bMessages).toContain('B_BUSY_RELOAD')
+    expect(bMessages).toContain('B_QUEUED_ORDINARY')
+    expect(bMessages).not.toContain('RELOAD_PENDING_PROMPT')
+    expect(bMessages).not.toContain('RELOAD_OBSERVATION')
+    const reloadAfter = await schedule.view({ id: reloadTask.id })
+    expect(reloadAfter.lastDelivery).toBeDefined()
+    expect(reloadAfter.scheduledAt).toBe(reloadInitial.scheduledAt)
+
+    leader = true
+    const recurringIds = [
+      leaderSubmitTask.id,
+      followerRecurringTask.id,
+      leaderBatchTask.id,
+      ordinaryBatchTask.id,
+      freshSubmitTask.id,
+      unloadTask.id,
+      reloadTask.id,
+    ]
+    const beforeLeader = new Map<string, ScheduleView>()
+    for (const id of recurringIds) beforeLeader.set(id, await schedule.view({ id }))
+    const requestsBeforeLeader = adapter.requests.length
+    await vi.advanceTimersByTimeAsync(60_500)
+    await waitUntil(async () => {
+      for (const id of recurringIds) {
+        const view = await schedule.view({ id })
+        const previous = beforeLeader.get(id) as ScheduleView
+        if (view.lastDelivery?.messageId === previous.lastDelivery?.messageId) return false
+        if (Date.parse(view.scheduledAt) - Date.parse(previous.scheduledAt) !== 60_000) return false
+      }
+      return true
+    })
+    await settleAgents(ctx)
+    const leaderRequests = adapter.requests.slice(requestsBeforeLeader).map(modelText)
+    for (const marker of [
+      'LEADER_PHASE_SUBMIT_PROMPT',
+      'FOLLOWER_RECURRING_PROMPT',
+      'LEADER_BATCH_PROMPT',
+      'ORDINARY_BATCH_PROMPT',
+      'FOLLOWER_SUBMIT_PROMPT',
+      'UNLOADED_PENDING_PROMPT',
+      'RELOAD_PENDING_PROMPT',
+    ]) {
+      expect(leaderRequests.some((text) => text.includes(marker))).toBe(true)
+    }
+    expect(
+      leaderRequests.some(
+        (text) => text.includes('LEADER_BATCH_PROMPT') && text.includes('ORDINARY_BATCH_PROMPT'),
+      ),
+    ).toBe(true)
+    expect(leaderRequests.some((text) => text.includes(listenerContext))).toBe(true)
+    const leaderBatchFinal = await schedule.view({ id: leaderBatchTask.id })
+    const ordinaryBatchFinal = await schedule.view({ id: ordinaryBatchTask.id })
+    expect(leaderBatchFinal.lastDelivery?.messageId).toBe(
+      ordinaryBatchFinal.lastDelivery?.messageId,
+    )
+    for (const id of recurringIds) {
+      const view = await schedule.view({ id })
+      const previous = beforeLeader.get(id) as ScheduleView
+      expect(view.lastDelivery).toBeDefined()
+      expect(view.lastDelivery?.deliveredAt).not.toBe(previous.lastDelivery?.deliveredAt)
+    }
   })
 })
