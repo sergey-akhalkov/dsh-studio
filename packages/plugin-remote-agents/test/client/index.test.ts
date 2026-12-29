@@ -21,10 +21,7 @@ describe('remote-agents Client bundle', () => {
     expect(manifest.dsh.client).toMatchObject({
       platform: 'web',
       immediately: true,
-      external: [
-        '@deepseek-ai/dsh-client-ui-primitives/client',
-        '@deepseek-ai/dsh-client-store',
-      ],
+      external: ['@deepseek-ai/dsh-client-ui-primitives/client', '@deepseek-ai/dsh-client-store'],
     })
     const registrations: {
       options: Record<string, unknown>

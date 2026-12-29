@@ -56,6 +56,7 @@ function wrapClientModule(
     .map((line) => (line.length === 0 ? '' : `    ${line}`))
     .join('\n')
   const entries = Object.entries(stylesheets)
+    .sort(([left], [right]) => left.localeCompare(right))
     .map(([path, css]) => `${JSON.stringify(path)}: { text: () => ${JSON.stringify(css)} }`)
     .join(', ')
   const meta = entries === '' ? '' : `  meta: () => ({ stylesheets: { ${entries} } }),\n`

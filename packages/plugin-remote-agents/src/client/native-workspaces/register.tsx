@@ -201,8 +201,7 @@ export function installNativeWorkspacesAdapter(options: {
   const registerOptions = (): Record<string, unknown> | undefined => {
     const entries = typeof slots.entries === 'function' ? slots.entries('sidebar.workspaces') : []
     const stockEntry = entries.find(
-      (entry: any) =>
-        (entry?.options?.priority ?? 0) === 0 && typeof entry?.inject === 'function',
+      (entry: any) => (entry?.options?.priority ?? 0) === 0 && typeof entry?.inject === 'function',
     )
     if (stockEntry === undefined) return undefined
     return {
@@ -216,8 +215,7 @@ export function installNativeWorkspacesAdapter(options: {
   const childrenSource = (): Readonly<Record<string, unknown>> | undefined => {
     const entries = typeof slots.entries === 'function' ? slots.entries('sidebar.workspaces') : []
     return entries.find(
-      (entry: any) =>
-        (entry?.options?.priority ?? 0) === 0 && typeof entry?.inject === 'function',
+      (entry: any) => (entry?.options?.priority ?? 0) === 0 && typeof entry?.inject === 'function',
     )?.children
   }
   const controller = createNativeWorkspacesController({

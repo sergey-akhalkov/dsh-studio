@@ -32,7 +32,9 @@ function wordStart(text, index) {
   if (index === 0) return true
   const char = codePointAt(text, index)
   const previous = codePointBefore(text, index)
-  return !WORD_CHAR.test(previous) || UNSPACED.test(char) || (UPPER.test(char) && LOWER.test(previous))
+  return (
+    !WORD_CHAR.test(previous) || UNSPACED.test(char) || (UPPER.test(char) && LOWER.test(previous))
+  )
 }
 
 const PRINTABLE_ASCII = /^[\x20-\x7e]*$/
@@ -148,7 +150,7 @@ function fuzzyNameScore(term, name) {
     name.starts = starts
   }
   const first = codePointAt(term.stripped, 0).toLowerCase()
-  let best
+  let best: number | undefined
   for (const start of name.starts) {
     if (codePointAt(name.stripped, start).toLowerCase() !== first) continue
     let tail = name.tails.get(start)
@@ -165,7 +167,7 @@ function fuzzyNameScore(term, name) {
 }
 
 function termScore(term, keys) {
-  let best
+  let best: number | undefined
   const take = (score) => {
     best = best === void 0 ? score : Math.max(best, score)
   }
