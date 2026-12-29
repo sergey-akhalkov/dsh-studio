@@ -20,9 +20,11 @@ export declare const inject: string[];
  * English description mirroring the upstream v3.5.0 frontmatter: its scope and
  * its trigger words. Keep it in step with the pinned upstream version.
  */
-export declare const DESCRIPTION = "Huashu Design \u2014 HTML-native design work: high-fidelity prototypes, slide decks, animation and video, infographics, and expert design review. Every new design first drafts three directions for the user to choose (a named style or brand is no exemption), then executes the chosen one. Triggers: build a prototype, app prototype, mini-program, App Store artwork or store screenshots, deck, slides, animation, design style, review this design, build an HTML page, UI mockup, export MP4 or GIF, make it look good. Not for production web apps or systems that need a backend.";
+export declare const DESCRIPTION = "Huashu Design \u2014 HTML-native design methods and prototypes: high-fidelity prototypes, slide decks, animation and video, infographics, and expert design review. Every new design first drafts three directions for the user to choose (a named style or brand is no exemption), then executes the chosen one. Use it for the DSH interface contract on any interface work, including a small change to an existing product interface; the contract requires one journey, at least three complete variants chosen by the user, Don't Make Me Think and pixel-perfect product consistency. Its HTML deliverables are prototypes, not production apps or services that need a backend. Triggers: build a prototype, app prototype, mini-program, App Store artwork or store screenshots, deck, slides, animation, design style, review this design, build an HTML page, UI mockup, export MP4 or GIF, make it look good.";
 /** Appended after the upstream body, which stays exactly as written. */
 export declare const ADAPTER_NOTE: string;
+/** Plugin-owned DSH interface contract, appended after the language directive. */
+export declare const INTERFACE_CONTRACT: string;
 /**
  * The installed upstream package directory, or undefined when the profile does
  * not have it. Resolution starts from this module, which is enough for a profile
@@ -35,5 +37,10 @@ export declare function resolveUpstreamDirectory(env?: NodeJS.ProcessEnv): strin
 export declare function stripFrontmatter(text: string): string;
 /** Build the provider for one installed upstream directory. */
 export declare function createSkillProvider(directory: string): SkillProvider;
-/** Register the catalog entry; it lists nothing until the upstream package is installed. */
-export declare function apply(ctx: Context): void;
+/** Row configuration; only an explicit false hides the interface rule. */
+interface BundleConfig {
+    alwaysOn?: boolean;
+}
+/** Register the catalog entry and, unless opted out, the always-on interface rule. */
+export declare function apply(ctx: Context, config?: BundleConfig): void;
+export {};

@@ -16,7 +16,7 @@ import { dirname, join } from 'node:path';
  * pinned fetch stays the only source of the skill.
  */
 export const name = '@dsh-studio/plugin-huashu-design';
-export const inject = ['skills'];
+export const inject = ['skills', 'systemPrompt'];
 /** Skill name the upstream package declares and this provider replaces in the catalog. */
 const SKILL_NAME = 'huashu-design';
 /** Provider name unique inside the global skill layer. */
@@ -29,11 +29,24 @@ const PROVIDER_NAME = 'dsh-studio-huashu-design';
 const SKILL_RANK = 550;
 /** Upstream package name, resolved from the profile that installed it. */
 const UPSTREAM_PACKAGE = 'huashu-design';
+const INTERFACE_RULE_NAME = 'dsh-studio:huashu-design';
+const INTERFACE_RULE_ORDER = 150;
+/** The compact always-on rule; detailed workflow guidance loads with the skill. */
+const INTERFACE_RULE = [
+    'For any interface work, apply the interface contract.',
+    "Follow Don't Make Me Think: the user must see where they are, the obvious next action,",
+    'what happened, and how to recover, without decoding the system.',
+    'Any UX-affecting change needs at least three complete, product-native journey variants shown to and chosen by the user before implementation.',
+    'Keep the UI aligned and consistent with the product, with no stray details.',
+    'Inspect the finished UI and path in use; fix visible defects and avoidable friction before presenting or shipping.',
+    'Load `huashu-design` when available for the full journey-first workflow.',
+    'Say "stop interface rules" to suspend this rule for the session.',
+].join('\n');
 /**
  * English description mirroring the upstream v3.5.0 frontmatter: its scope and
  * its trigger words. Keep it in step with the pinned upstream version.
  */
-export const DESCRIPTION = 'Huashu Design — HTML-native design work: high-fidelity prototypes, slide decks, animation and video, infographics, and expert design review. Every new design first drafts three directions for the user to choose (a named style or brand is no exemption), then executes the chosen one. Triggers: build a prototype, app prototype, mini-program, App Store artwork or store screenshots, deck, slides, animation, design style, review this design, build an HTML page, UI mockup, export MP4 or GIF, make it look good. Not for production web apps or systems that need a backend.';
+export const DESCRIPTION = "Huashu Design — HTML-native design methods and prototypes: high-fidelity prototypes, slide decks, animation and video, infographics, and expert design review. Every new design first drafts three directions for the user to choose (a named style or brand is no exemption), then executes the chosen one. Use it for the DSH interface contract on any interface work, including a small change to an existing product interface; the contract requires one journey, at least three complete variants chosen by the user, Don't Make Me Think and pixel-perfect product consistency. Its HTML deliverables are prototypes, not production apps or services that need a backend. Triggers: build a prototype, app prototype, mini-program, App Store artwork or store screenshots, deck, slides, animation, design style, review this design, build an HTML page, UI mockup, export MP4 or GIF, make it look good.";
 /** Appended after the upstream body, which stays exactly as written. */
 export const ADAPTER_NOTE = [
     '',
@@ -41,6 +54,25 @@ export const ADAPTER_NOTE = [
     '---',
     '',
     "DeepSeek Harness adapter: the upstream instruction in this skill is written in Chinese and remains the authority for the work. Talk to the user in the user's own language, and write the deliverable's own copy in English unless the user asks for another language. Relative paths in the instruction resolve against this skill's base directory, which holds the upstream `references/`, `assets/`, and `scripts/`.",
+].join('\n');
+/** Plugin-owned DSH interface contract, appended after the language directive. */
+export const INTERFACE_CONTRACT = [
+    '',
+    '',
+    '---',
+    '',
+    '## DSH interface contract',
+    '',
+    'This contract applies to interface work in DSH. Where it is stricter than the upstream design method, this contract wins; the upstream manual above remains the design-method source and its bytes are unchanged.',
+    '',
+    '- **One journey first.** Write one user story as a user journey: actor, goal, entry point, every step and its visible result, handoffs and waits between people, screens or devices, completion, and failure/recovery. Reuse existing product concepts and verified mechanisms; remove avoidable steps and choices. The story and prototypes are working artifacts, not a new mandatory document or product entity.',
+    '- **At least three complete prototypes.** For any change that affects what a user sees, reads, chooses, does or waits for, present at least three complete clickable journey variants before implementation. All three use the same user story, demonstration data and product visual language, and cover the relevant entry, waiting, success, error, cancel and return states. They must differ in journey structure (entry point, order of actions, main screen object, handoff, disclosure or density); colour, shadow or typography restyling alone is not a variant. A small change may scope variants to the affected journey or fragment, but never below three.',
+    '- **User selection is mandatory.** Show all variants and let the user choose one before implementation. Never choose for the user, and never start implementation while the choice is pending. Verify feasibility before showing options; prototypes expose only verified mechanisms. One confirmed mechanism does not cancel three interaction variants.',
+    '- **Polish is not a new design cycle.** Within the chosen variant, fix spacing, copy, states and alignment without producing a new set of variants. Start a new three-variant cycle only when the proposed interaction itself changes; a material change to the approved journey or UX requires renewed user approval.',
+    "- **Don't Make Me Think.** Every state makes the user's location, next action, ongoing state, result and recovery self-evident without decoding terms or system internals. Use the product's words and patterns; no raw IDs, internal jargon, avoidable choices or noise. Waiting differs from success; errors name the cause, preserve input and offer a next step. Keep confirmations needed for safety, accessibility and error explanation.",
+    "- **Pixel perfect means product consistency.** Reuse the product's components, tokens, typography, spacing and copy. Align and space every element cleanly; avoid clipping, overlap, foreign decoration and details that do not belong to this product. Check the actual viewport and theme when inspecting, without turning this into a fixed requirement for a matrix of themes and window sizes.",
+    '- **Inspect in use and repair before shipping.** Walk the finished UI and user journey as a first-time user, including waits, handoffs and recovery. Fix visible defects and justified simplifications within the approved scope before presenting the work as done or shipping it. Do not hide rough steps by cutting a demo or editing a recording; never present an earlier build as final.',
+    "- **Standalone prototypes vs the report.** The three complete clickable prototypes are standalone scratch files (for example under the workspace's `.tmp/answers/` for Explore). An Explore report may show a journey map, screenshots and at most one bounded script-free illustrative embed; that format limit never reduces the three standalone prototypes.",
 ].join('\n');
 /**
  * The installed upstream package directory, or undefined when the profile does
@@ -90,12 +122,25 @@ export function createSkillProvider(directory) {
             if (loaded.name !== SKILL_NAME)
                 return undefined;
             const body = await readFile(locator, { encoding: 'utf8', signal: options.signal });
-            return { ...candidate, content: `${stripFrontmatter(body)}${ADAPTER_NOTE}` };
+            return {
+                ...candidate,
+                content: `${stripFrontmatter(body)}${ADAPTER_NOTE}${INTERFACE_CONTRACT}`,
+            };
         },
     };
 }
-/** Register the catalog entry; it lists nothing until the upstream package is installed. */
-export function apply(ctx) {
+/** Register the compact interface rule independently of the skill catalog. */
+function registerInterfaceRule(ctx) {
+    const section = {
+        name: INTERFACE_RULE_NAME,
+        order: INTERFACE_RULE_ORDER,
+        text: INTERFACE_RULE,
+        interpolate: false,
+    };
+    ctx.systemPrompt.section(section);
+}
+/** Register the catalog entry and, unless opted out, the always-on interface rule. */
+export function apply(ctx, config = {}) {
     ctx.skills.registerProvider(() => ({
         name: PROVIDER_NAME,
         list: async (options) => {
@@ -109,4 +154,6 @@ export function apply(ctx) {
                 : createSkillProvider(directory).get(candidate, options);
         },
     }));
+    if (config.alwaysOn !== false)
+        registerInterfaceRule(ctx);
 }
