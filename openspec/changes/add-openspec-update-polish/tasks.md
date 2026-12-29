@@ -25,7 +25,7 @@
   Apply a bounded simplification pass after GREEN to this task's direct changes: remove removable
   paths, state, duplication or unnecessary adapters, keep behavior, contracts and tests, record
   `no safe simplification` if none exists, and rerun the suite after any simplification.
-- [ ] 1.2 Lane review — a fresh read-only reviewer checks task 1.1 against the delta spec and
+- [x] 1.2 Lane review — a fresh read-only reviewer checks task 1.1 against the delta spec and
   design, confirms load order, exclusions, budget, manifest, non-duplication and test coverage, and
   records PASS or blockers in `openspec/changes/add-openspec-update-polish/reviews/lane-1.md`.
 
