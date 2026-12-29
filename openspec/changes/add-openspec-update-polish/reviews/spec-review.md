@@ -31,3 +31,23 @@ The fresh re-review at `86563b27fe9a` confirmed all four closures and found no r
 finding or new contradiction. Wiring matches the existing provider composition in
 `src/host/skills.ts`; the 4,096-byte budget for the new asset is consistent with the unchanged
 10,240-byte delivery guidance. This is a plan review, not implementation approval evidence.
+
+## Customization-driven plan revision review
+
+- **Reviewed commit**: `ccbf0b3bfeb45f0611a6a990a9ed84ffe9e736e1`
+- **Prior reviewed commit**: `86563b27fe9a125ae45ca48b01e14ee8654997ea`
+- **Reviewer**: fresh read-only `subagent_codex` session `spec-reviewer-update-polish-v2`
+- **Verdict**: PASS
+- **Reason**: the owner clarified that update polish must not duplicate the current Explore/
+  Propose customizations; its checklist must come from the loaded customization guidance.
+
+The revised plan removes the duplicated policy enumeration from the new asset, derives the audit
+checklist from the delivery guidance and reviewer routing loaded with `openspec-update-change`,
+and keeps the existing feasibility and approved-reference handoff obligations in that single
+source. The independent review confirmed the plan does not require reading the separately scoped
+Explore guidance, still permits recording only the true independent spec-review verdict while
+forbidding fabricated execution verdicts or evidence, and keeps the previously closed task-shape,
+seam-pass, full-gate and release-closeout requirements. No blocking findings remain. The reviewer
+noted non-blocking test guidance: negative assertions should target concrete duplicated policy
+phrases rather than generic words, and the earlier implementation assertions must be replaced
+under reopened task 1.1. This is a plan review, not implementation approval evidence.
