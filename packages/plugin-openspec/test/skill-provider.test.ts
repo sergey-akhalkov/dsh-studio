@@ -720,6 +720,13 @@ describe('openspec plugin skills', () => {
     expect(text).toContain('Never hide rough steps or attach a stale GIF')
     expect(text).toContain('apply the same rule to PR updates')
     expect(text).toContain('for none, state why GIF is not applicable')
+    expect(text).toContain(
+      'Map every delta requirement/scenario, proposal goal and design decision to code/test evidence',
+    )
+    expect(text).toContain(
+      'Behavior changes name failing test first, expected RED, minimal implementation and verification command with expected result',
+    )
+    expect(text).toContain('bug tasks name original-trigger regression')
   })
 
   it('keeps guidance assets in the package and returns nothing for unknown names', async () => {
