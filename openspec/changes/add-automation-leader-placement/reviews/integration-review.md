@@ -5,6 +5,9 @@
 - Branch: `add-automation-leader-placement`
 - Base commit: `1e18da3a9b1c149b3aca47cfb52fcf9823e10b95`
 - Eligible code commit after refreshed lane PASS: `4274be10e` (lane PASS recorded at `4274be10e`; lane review record committed in `15488547d`)
+- Reviewed combined tree commit: `d7efb7d02`
+- Reviewer route: preferred Codex, actual independent read-only `subagent_codex` sessions (the backend cannot continue a session, so round 2 used a fresh reviewer); no credentials, tokens, keys, or secret values were included
+- Reviewers: `integration-review-placement` at `4a4461423` (BLOCKED); `integration-rereview-placement` at `d7efb7d02` (PASS)
 - Scope: combined tree, lane review `lane-1.md`, delta spec `specs/automation-placement/spec.md`, `proposal.md`, `design.md`, `tasks.md`, and full gate results
 
 ## Seam pass (task 2.1)
@@ -129,6 +132,15 @@ stale visual artifact is presented as current.
 
 ## Integration review verdict
 
+**PASS** at `d7efb7d02`
+
+The round-2 independent read-only reviewer found no blocking findings. The updated matrix rows
+match source and tests; lane PASS at `4274be10e` applies; no code or test changed after lane PASS
+except OpenSpec Markdown bookkeeping. The reviewer independently confirmed 53 affected tests,
+`gen:check`, `validate:repo`, and 38 JS/declaration files matching in-memory compilation. The full
+gate result was verified from this record; the round-2 reviewer did not rerun the writing
+`check`/`build` commands. The reviewer made no file changes and wrote no PASS record.
+
 ### Review history
 
 - `4a4461423` — **BLOCKED** by `integration-review-placement` on two confirmed defects: the
@@ -136,6 +148,22 @@ stale visual artifact is presented as current.
   leader/empty-registry early returns skipped unrecognized Schedule-format warnings.
 - `4274be10e` (code) / `15488547d` (lane review record) — both defects fixed with regressions,
   lane review refreshed to PASS at `4274be10e`, and the full gate rerun with 3744 passing tests.
+- `d7efb7d02` — **PASS** by `integration-rereview-placement`: both prior blockers closed at the
+  cause with meaningful regressions, updated matrix accurate, no new blockers.
 
-Round 2 independent read-only integration review is pending on this updated tree. No PASS is
-recorded here until the reviewer checks the changes and prior findings and reports PASS.
+### Closed findings
+
+1. **Post-`next()` filter re-read a mutable registry.** `onPreStep` now captures `leaderOnly` once
+   before the waterfall and uses one snapshot predicate for both passes; the regression
+   `uses one registry snapshot across next() and applies concurrent clears to later steps` proves a
+   `clear()` inside `next()` still suppresses the current step and affects later steps only.
+2. **Unrecognized Schedule warnings skipped on leader/empty-registry branches.** `onPreStep` now
+   scans and warns before those early returns through the shared warning helper; regressions cover
+   both states through `onPreStep`, and the matrix row now cites those tests.
+
+### Non-blocking limitations
+
+- Supported Node 24 was not exercised in this environment; the gate ran on Node `26.15.1` and the
+  record discloses this.
+- Test-adapter active-hold cleanup hardening and the live two-PC canary acceptance remain the
+  deferred owner follow-ups named above.
