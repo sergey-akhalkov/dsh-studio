@@ -140,7 +140,9 @@ describe('managed Explore guidance asset', () => {
     expect(guidance).toContain(
       'Repair a visible UI defect or avoidable friction before offering that variant for approval',
     )
-    expect(guidance).toContain('let the user choose one complete variant before handoff or implementation')
+    expect(guidance).toContain(
+      'let the user choose one complete variant before handoff or implementation',
+    )
     expect(guidance).toContain('reproduce the captured original closely')
     expect(guidance).toContain(
       'looks like the real application with the proposed change already applied',

@@ -692,12 +692,16 @@ describe('openspec plugin skills', () => {
     const text = guidance.replace(/\s+/gu, ' ')
     expect(text).toContain("Don't Make Me Think")
     expect(text).toContain('product-consistent pixel-perfect UI')
-    expect(text).toContain('at least three complete, structurally different journey variants')
-    expect(text).toContain('chosen by the user before spec review and implementation')
+    expect(text).toContain(
+      'show the user at least three complete, structurally different journey variants',
+    )
+    expect(text).toContain('get one choice before spec review and implementation')
     expect(text).toContain('direct Propose/Update cannot bypass this')
     expect(text).toContain(
-      '`design.md` records the journey, states, selection and tracked reference',
+      'Record in `design.md` the journey outcome, entry, steps, actors, handoffs, waits, recovery, boundaries, selected variant',
     )
+    expect(text).toContain('evidence that three variants were shown and the user chose one')
+    expect(text).toContain('missing or contradictory records block spec PASS')
     expect(text).toContain('Polish without new variants')
     expect(text).toContain('material journey/UX changes need renewed approval and spec review')
     expect(text).toContain('the recorded journey with variant-selection evidence')
@@ -708,6 +712,9 @@ describe('openspec plugin skills', () => {
     )
     expect(text).toContain('any code change invalidates PASS and requires re-review')
     expect(text).toContain('GIF pass is a final first-time-user audit')
+    expect(text).toContain(
+      'inspect the live path and saved GIF for alignment, spacing, typography, control states, copy, feedback, steps, waits, handoffs and recovery',
+    )
     expect(text).toContain('repeat integration review after code changes')
     expect(text).toContain('re-record the final GIF before PR')
     expect(text).toContain('Never hide rough steps or attach a stale GIF')
