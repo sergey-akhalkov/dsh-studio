@@ -54,10 +54,10 @@
   including the suites selected by the changed plugin files); if hooks change code or the
   platform base, rerun affected checks and review; record results in
   `openspec/changes/add-openspec-update-rulebook/reviews/full-gate.md`.
-- [ ] 2.5 Integration review — a fresh read-only reviewer checks the combined tree and verifies the
+- [x] 2.5 Integration review — a fresh read-only reviewer checks the combined tree and verifies the
   conformance matrix; record PASS or blockers in
   `openspec/changes/add-openspec-update-rulebook/reviews/integration-review.md`.
-- [ ] 2.6 GIF evidence — record and inspect a genuine GIF of the visible Update card on the final
+- [x] 2.6 GIF evidence — record and inspect a genuine GIF of the visible Update card on the final
   tree without secrets or unrelated sessions, store it under
   `openspec/changes/add-openspec-update-rulebook/reviews/`, and record its metadata and
   inspection result in `reviews/gif-evidence.md`. If no genuine GIF can be produced, leave this
