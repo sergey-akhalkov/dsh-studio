@@ -200,6 +200,8 @@ describe('managed Explore guidance asset', () => {
     expect(guidance).toContain('`theme: design-diff`')
     expect(guidance).toContain('`<workspace>/.tmp/answers/.am/themes/design-diff.json`')
     expect(guidance).toContain('do not claim the approved palette')
+    expect(guidance).toContain('state the palette limitation in the reply')
+    expect(guidance).toContain('preserving the chat answer and the report if it is otherwise valid')
   })
 
   it('appends the shipped Design diff theme asset path to delivered guidance', () => {
