@@ -184,6 +184,11 @@ introduced. Package versions stay at the repository version; the normal release 
 Compiled `lib/**` outputs and `packages/setup` vendored copies are regenerated with the existing
 build/generate scripts. Tests in both plugin packages and rulebook tests cover delivery,
 registration, opt-out, budgets and preserved boundaries; no code adds semantic UI validation.
+Parallel lanes run in separate worktrees with disjoint package paths. Lane 1 alone owns the
+lockfile change for the dev-only type package; lane 2 uses the unchanged dependency set. Lane 1
+uses a package-local TypeScript compile only for its tests and restores generated output before
+handoff; the repository-wide build, merged dependency install and committed generated outputs
+happen once in the serial tail.
 
 ## Feasibility
 
