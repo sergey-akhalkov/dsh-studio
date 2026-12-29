@@ -51,6 +51,12 @@ describe('remote-agents Client locale', () => {
       'settings.tsx',
       'activities.ts',
       'surfaces.ts',
+      'index.tsx',
+      'onboarding.ts',
+      'roles.ts',
+      'sections.ts',
+      'tree.ts',
+      'workspace-actions.ts',
     ]) {
       const source = readFileSync(new URL(file, directory), 'utf8')
       for (const match of source.matchAll(/\bt\(\s*(['"])((?:\\.|(?!\1).)*)\1/gs)) {
