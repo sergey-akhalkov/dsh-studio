@@ -375,6 +375,47 @@ describe('remote agents Host HTTP routes', () => {
       ok: true,
       outcome: { requestId: 'a3', sessionId: 's2', outcome: 'unknown' },
     })
+
+    for (const code of ['node-offline', 'node-revoked', 'address-mismatch']) {
+      h.requestPeer.mockRejectedValueOnce(Object.assign(new Error(code), { code }))
+      const refused = await call(h.routes, ROUTES.action, {
+        method: 'POST',
+        body: JSON.stringify({
+          node: 'pc-b',
+          action: 'rename',
+          requestId: `refuse-${code}`,
+          sessionId: 's2',
+          title: 'No',
+          instanceId: 'recreated-instance',
+        }),
+      })
+      expect(refused.status).toBe(200)
+      await expect(refused.json()).resolves.toMatchObject({
+        ok: true,
+        outcome: {
+          requestId: `refuse-${code}`,
+          sessionId: 's2',
+          outcome: 'refused',
+          code,
+        },
+      })
+    }
+    const mismatch = await call(h.routes, ROUTES.action, {
+      method: 'POST',
+      body: JSON.stringify({
+        node: 'local',
+        action: 'rename',
+        requestId: 'a4',
+        sessionId: 's1',
+        title: 'Wrong instance',
+        instanceId: 'old-instance',
+      }),
+    })
+    expect(mismatch.status).toBe(409)
+    await expect(mismatch.json()).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'address-mismatch' },
+    })
   })
 
   it('uses local owner authority for local decisions and requires proof for remote ones', async () => {
