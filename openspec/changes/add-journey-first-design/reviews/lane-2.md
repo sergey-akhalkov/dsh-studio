@@ -50,3 +50,10 @@ design/tasks, delta specs, regression assertions, rulebook summaries, loading co
 The reviewer did not rerun Vitest or Biome because tests create temporary files incompatible with
 its read-only boundary; the lead's 36/36 suite result and Biome checks remain author-provided
 evidence. The final review is a lane review, not integration or implementation approval.
+
+## Post-merge seam edit
+
+After merging lane 2, the seam pass capitalized the start of one sentence in
+`explore-context.md` and the matching test assertion (`let` → `Let`, commit `105bc6cdb`). A fresh
+read-only reviewer `lane-reviewer-journey-design-2f` inspected `git show 105bc6cdb` and returned
+PASS, confirming the edit is capitalization-only with no semantic, test or delivery regression.
