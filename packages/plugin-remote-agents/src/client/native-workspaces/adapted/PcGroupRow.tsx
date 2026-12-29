@@ -1,10 +1,7 @@
 // @ts-nocheck
 /** Top-level remote PC group row, using the stock Workspace row slots and tokens. */
 import clsx from 'clsx'
-import {
-  IconTriangleRightFillRegular,
-  Tooltip,
-} from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Tooltip } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { RemotePcView } from '../runtime.ts'
 import rcss from '../stock/rows/Rows.module.css'
 import css from './PcRow.module.css'
@@ -80,9 +77,6 @@ export function PcGroupRow({
       onDragStart={onDragStart}
       onDragEnd={onDragEnd}
     >
-      <span className={clsx(rcss.slot, css.pcChevron)}>
-        <IconTriangleRightFillRegular className={clsx(rcss.arrow, expanded && rcss.arrowOpen)} />
-      </span>
       <span className={clsx(rcss.slot, css.pcIcon)}>
         <PcIcon />
       </span>
@@ -91,13 +85,7 @@ export function PcGroupRow({
       </span>
       {pc.role === undefined || pc.role === '' ? null : <span className={css.role}>{t(pc.role)}</span>}
       <Tooltip label={statusTooltip} side="bottom" align="end" delayMs={500} portal>
-        <span className={css.status}>
-          <span
-            className={clsx(css.dot, !pc.reachable && css.dotOffline)}
-            aria-hidden="true"
-          />
-          {status.toLowerCase()}
-        </span>
+        <span className={clsx(css.status, pc.reachable && css.online)}>{status.toLowerCase()}</span>
       </Tooltip>
     </div>
   )
