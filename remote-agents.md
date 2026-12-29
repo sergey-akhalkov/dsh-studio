@@ -255,8 +255,11 @@ keeps its typed draft while disconnected and follows the new leader after reconn
   fails closed.
 
 Remote workspaces remain read-only on the viewing PC. PC-group presentation ordering across local
-workspaces and cross-PC drag anchors are not persisted in this revision; remote sessions reorder
-only within their owning Host Workspace.
+workspaces is persisted per Desktop profile (`dsh.remoteAgents.workspacePcOrder.v1`) as anchors in
+gaps between stable local workspace ids, with surviving-side and start-gap fallback when local
+anchors are deleted or reordered. PC-group and cross-boundary workspace drags update only this
+presentation overlay: they never call a Host workspace reorder or move a workspace between PCs.
+Remote sessions reorder within their owning Host Workspace through the owning Host.
 
 ## Orchestration, placement and worker limits
 
@@ -338,8 +341,9 @@ until the verified restore has completed.
 - Remote workspace registration, rename, folder changes and deletion stay local-Host only; a
   viewing PC can create sessions and work inside existing remote workspaces, not mutate the
   remote workspace registry.
-- PC-group cross-boundary drag overlay and workspace movement between PCs are not persisted; only
-  within-workspace remote session reorder reaches the owning Host.
+- PC-group and cross-boundary workspace drags persist only as per-Desktop presentation anchors and
+  never reach a Host workspace reorder or move a workspace between PCs; only within-workspace
+  remote session reorder reaches the owning Host.
 - Remote approvals add a loopback owner-page step in the system browser; real Windows Hello and
   hardware-key acceptance remains an explicit test gate.
 - `@dsh-studio/mesh-core` is a direct-import library, not a DSH bundle row, profile bundle selection

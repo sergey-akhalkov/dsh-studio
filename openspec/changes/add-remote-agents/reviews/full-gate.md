@@ -77,3 +77,31 @@ Run directly with bundled Node v24.22.3 before `release-prepare --version 11.0.0
 - `node scripts/validate-repo.ts` — exit 0 (2082 files, 26 plugin packages); `node scripts/validate-composition.ts` — exit 0; `node scripts/validate-installer.ts` — exit 0; `openspec validate "add-remote-agents" --strict` — valid; build/generation drift — none.
 - `release-prepare` static gate (`verify:changed:static`: typecheck, lint, build, gen:check, validate:repo) — exit 0; all packages set to `11.0.0-rc81`.
 - This is a clean full-tree run, but not the final delivery acceptance: 4.8 real Windows Hello/hardware/Desktop/two-PC evidence, 4.10 G2/G3 lane evidence, 6.1 refreshed conformance, 6.3 integration review, 6.4 GIF and 6.5 PR/merge closure remain open and are not claimed here.
+
+## Integrated full gate at rc107 (`0f92a84a0`)
+
+Run with bundled Node v24.22.3 on the clean released tree after the
+vendored Workspaces adapter and gateway/idempotence repairs.
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Full repository Vitest | `node node_modules/vitest/vitest.mjs run` | 281 files passed, 1 failed, 1 skipped (283); **3681 tests passed, 5 skipped**. The single failure was the known unrelated `packages/plugin-onedev-cli/test/index.test.ts` Windows `ENOTEMPTY` temp-cache cleanup; isolated rerun passed **14/14**. |
+| Remote-agents package | `node node_modules/vitest/vitest.mjs run packages/plugin-remote-agents/test` | **39 files / 282 tests PASS**. |
+| Typecheck | `node node_modules/typescript/bin/tsc -p tsconfig.check.json --noEmit` | exit 0. |
+| Lint/format | `node node_modules/@biomejs/biome/bin/biome check .` | exit 0 (140 warnings, 33 infos, no errors). |
+| Build | `node scripts/build.ts` | 26 packages, 10 client bundles written. |
+| Generation | `node scripts/generate.ts` / `generate.ts --check` | 893 files for 26 plugins, 1 library, 20 defaults, 864 vendored; all match. |
+| Repository validation | `node scripts/validate-repo.ts` | 2132 files scanned, 26 plugin packages, no problems. |
+| Composition validation | `node scripts/validate-composition.ts` | setup bundle composes on DSH `0.4.0-rc.2`, exit 0. |
+| OpenSpec | `openspec validate add-remote-agents --strict` | valid. |
+| CI rc107 | GitHub Actions run `52563696298` on `0f92a84a0a10727ea6838d86095c5e04a28b1429` | validate (0.4.0-rc.2), gate, publish, release and close-issues **success**. |
+| CI rc106 installer evidence | GitHub Actions run `52559277368` on `7f9e5fbb5` | validate (including installer and composition checks), gate, publish and release **success** on the same installer/setup tree. |
+
+Local `validate-installer` on this workstation reports one environment-dependent
+failure at the composed-profile check (`composed dump lacks
+"@deepseek-ai/dsh-subagent-codex"`); CI installer/composition validation passed
+on the pushed tree, and the failing local check is recorded as a residual
+workstation discrepancy rather than a tree defect. No code drifted after rc107.
+
+Owner acceptance (4.8 real Windows Hello/hardware key, Desktop/installed-Web,
+physical two-PC plus 4.10 paired-PC visual/DnD and 7.4 GIFs) remains open.
