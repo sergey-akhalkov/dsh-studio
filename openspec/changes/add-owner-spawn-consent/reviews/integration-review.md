@@ -73,4 +73,6 @@ Round 2 (`integration-owner-consent-final`: fresh independent Codex CLI `0.164.0
 
 ## PR handoff (task 3.7)
 
-Pending `origin/main` merge, push, PR creation, and mergeability verification. No merge, auto-merge, release, or deploy.
+- Final base sync: `origin/main` `4cabd98a2ac6a3b11fae3e40e6b69bf073842aab` is an ancestor of the branch head; verified with `git merge-base --is-ancestor origin/main HEAD` immediately before pushing.
+- Branch `add-owner-spawn-consent` pushed to `origin`; PR [#114](https://github.com/sergey-akhalkov/dsh-studio/pull/114) opened against `main` with the change links, lane/integration review records, full-gate results, rendered UI frames and approved journey GIF, and deferred findings in the PR body.
+- `gh pr view 114 --json mergeable,mergeStateStatus,state` reported `state: OPEN`, `mergeable: MERGEABLE`, `mergeStateStatus: CLEAN` at handoff; rechecked after the final docs push. No merge, auto-merge, release, or deploy was performed.
