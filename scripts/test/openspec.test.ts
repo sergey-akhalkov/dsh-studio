@@ -337,6 +337,14 @@ describe('repository single-source policy guards', () => {
     )
     withFile(
       'packages/plugin-openspec/src/host/delivery-guard-fixture.ts',
+      "export const guidance = 'Record it in openspec/changes/change-a/reviews/delivery.json.'\n",
+      () => {
+        const allowed = run()
+        expect(allowed.status, allowed.stderr?.toString()).toBe(0)
+      },
+    )
+    withFile(
+      'packages/plugin-openspec/src/host/delivery-guard-fixture.ts',
       `export const approval = '${removed('openspec/changes/change-a/reviews/', 'pass.json')}'\n`,
       () => {
         const refused = run()
@@ -344,5 +352,16 @@ describe('repository single-source policy guards', () => {
         expect(refused.stderr?.toString()).toContain('Workflows')
       },
     )
+    for (const name of ['delivery.json-approval.json', 'delivery.json.candidate.json']) {
+      withFile(
+        'packages/plugin-openspec/src/host/delivery-guard-fixture.ts',
+        `export const approval = '${removed('openspec/changes/change-a/reviews/', name)}'\n`,
+        () => {
+          const refused = run()
+          expect(refused.status).toBe(1)
+          expect(refused.stderr?.toString()).toContain('Workflows')
+        },
+      )
+    }
   })
 })

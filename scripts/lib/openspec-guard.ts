@@ -12,7 +12,10 @@ const REMOVED_WORKFLOWS_PATTERNS: ReadonlyArray<{ label: string; pattern: RegExp
   { label: 'review service', pattern: /\bworkflowsReviewStatus\b/u },
   { label: 'archive service', pattern: /\bworkflowsArchiveGate\b/u },
   // reviews/delivery.json is the milestone delivery record, not a Workflows approval.
-  { label: 'JSON approval', pattern: /reviews\/(?!delivery\.json\b)[A-Za-z0-9_.-]+\.json\b/u },
+  {
+    label: 'JSON approval',
+    pattern: /reviews\/(?!delivery\.json(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-]))[A-Za-z0-9_.-]+\.json\b/u,
+  },
   { label: 'HTTP API route', pattern: /api\/workflows\b/u },
 ]
 
