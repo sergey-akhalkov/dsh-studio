@@ -119,9 +119,10 @@ import {
   registerPanel,
   TaskChecklist,
 } from '../src/client/index.tsx'
+import * as panelModule from '../src/client/panel.ts'
 import {
-  ARCHIVE_PATH,
   applyDraft,
+  archiveDraft,
   archivedChangeAddress,
   bindingGeneration,
   type CapabilityDetail,
@@ -145,7 +146,6 @@ import {
   fileAddress,
   type HistoryEntry,
   hasArtifact,
-  holdSessionBinding,
   initialArtifact,
   initialRootSegment,
   invalidateWorkspaceReads,
@@ -168,16 +168,13 @@ import {
   readSegment,
   relativeLabel,
   repairDraft,
-  requestArchive,
   requestCapabilities,
   requestCapability,
   requestChange,
   requestChangeList,
   type SegmentStorage,
-  SessionLostError,
   SPECS_ADDRESS,
   SPECS_PATH,
-  StaleBindingError,
   segmentStorageKey,
   sortArchived,
   sortChanges,
@@ -316,10 +313,7 @@ const COPY: Record<string, string> = {
   'change.apply': 'Apply change',
   'change.applyShort': 'Apply',
   'change.archive': 'Archive',
-  'change.archiving': 'Archiving…',
-  'change.archiveRefused': 'Archive refused',
   'change.applyComplete': 'the change is complete',
-  'change.archiveIncomplete': 'every task must be complete before archiving',
   'change.tasks': 'tasks',
   'change.finishPlan': 'Finish plan',
   'change.finishPlanHint': 'Click to ask the agent to finish the plan',
@@ -1188,7 +1182,7 @@ function rootProps(overrides: Partial<RootViewProps> = {}): RootViewProps {
     onSeeArchive: () => {},
     onApply: () => {},
     onRepair: () => {},
-    onArchiveChange: () => {},
+    onArchive: () => {},
     ...overrides,
   }
 }
@@ -1264,6 +1258,12 @@ afterEach(() => {
 })
 
 describe('OpenSpec panel addresses', () => {
+  it('builds literal archive drafts and exports no direct archive request', () => {
+    expect(archiveDraft('add-auth')).toBe('/openspec-archive-change add-auth')
+    expect('ARCHIVE_PATH' in panelModule).toBe(false)
+    expect('requestArchive' in panelModule).toBe(false)
+  })
+
   it('accepts the root, active change, archived change, and capability shapes', () => {
     expect(canOpenOpenSpec(ROOT_ADDRESS)).toBe(true)
     expect(canOpenOpenSpec(SPECS_ADDRESS)).toBe(true)
@@ -1386,13 +1386,21 @@ describe('spec-review gate in change detail and cards', () => {
     expect(applied).toEqual(['apply'])
   })
 
-  it('describes Archive instead of Apply once the PASS change is complete', () => {
-    const tree = ChangeView(changeViewProps({ change: COMPLETE }))
+  it('keeps Apply disabled with its complete reason and offers the Archive draft', () => {
+    const archived: string[] = []
+    const tree = ChangeView(
+      changeViewProps({ change: COMPLETE, onArchive: () => archived.push('archive') }),
+    )
     const text = textOf(tree)
     expect(text).toContain('review.completeCopy')
     expect(text).not.toContain('review.passCopy')
-    expect(text).not.toContain('Apply change')
-    expect(text).toContain('Archive')
+    const apply = buttonByText(tree, 'Apply change')
+    expect(apply.props.disabled).toBe(true)
+    expect(apply.props.title).toBe('the change is complete')
+    const archive = buttonByText(tree, 'Archive')
+    expect(archive.props.disabled).toBe(false)
+    click(archive)
+    expect(archived).toEqual(['archive'])
   })
 
   it('repaints an open change and unlocks Apply after an admission invalidation', async () => {
@@ -2329,8 +2337,31 @@ describe('OpenSpec panel registration', () => {
       ['life.phase.archive', 'Archive'],
     ])
     expect(fake.locales[0]?.dictionary['life.completeStatus']).toBe(
-      'Complete; all tasks and checks are complete. Archive is available.',
+      'Complete; all tasks and checks are complete. Draft the archive command to finish.',
     )
+    expect(fake.locales[0]?.dictionary['life.archivePendingStatus']).toBe(
+      'Ready to finish: run /openspec-archive-change <name>; the third PR syncs specs, closes evidenced tasks and archives the change.',
+    )
+    expect(fake.locales[0]?.dictionary['life.recordInvalidStatus']).toBe(
+      'Delivery record is invalid; managed Apply writes stay closed.',
+    )
+    expect(fake.locales[0]?.dictionary['life.doneDoneStatus']).toBe(
+      'Done-Done: implementation is merged, release is confirmed, specs synced and the change archived.',
+    )
+    expect(fake.locales[0]?.dictionary['life.doneDoneStatus']).not.toMatch(
+      /\b(?:two|three|2|3)\s+PRs?\b/iu,
+    )
+    expect(fake.locales[0]?.dictionary['review.completeCopy']).toBe(
+      'Current independent spec review PASS; all tasks are complete; the archive command draft is available.',
+    )
+    for (const removed of [
+      'change.archiving',
+      'change.archiveRefused',
+      'change.archiveImplementationOpen',
+      'change.archiveIncomplete',
+    ]) {
+      expect(fake.locales[0]?.dictionary).not.toHaveProperty(removed)
+    }
     expect(fake.locales[0]?.dictionary['life.archivedStatus']).toBe(
       'Archive complete; the change is read-only.',
     )
@@ -3692,25 +3723,24 @@ describe('OpenSpec root view', () => {
     expect(recentsSpy).toHaveBeenLastCalledWith('2026-10-27-add-admin-indicator', true, 'proposal')
   })
 
-  it('disables Archive on an incomplete change and names its gate', () => {
-    const onArchiveChange = vi.fn()
+  it('offers the Archive draft on an incomplete change without a write', () => {
+    const onArchive = vi.fn()
     const working = row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, { phase: 'applying' })
     const tree = RootView(
       rootProps({
         changes: { phase: 'ready', value: listOf([working]) },
-        onArchiveChange,
+        onArchive,
       }),
     )
     const card = cardButtons(tree)[0]
     if (card === undefined) throw new Error('card missing')
     const archive = rowButton(card, 'Archive')
-    expect(archive.props.disabled).toBe(true)
-    expect(archive.props.title).toBe('every task must be complete before archiving')
-    // A disabled action is inert: firing its handler sends no archive request.
+    expect(archive.props.disabled).toBe(false)
+    expect(archive.props.title).toBeUndefined()
     ;(archive.props.onClick as (event: { stopPropagation(): void }) => void)({
       stopPropagation: () => {},
     })
-    expect(onArchiveChange).not.toHaveBeenCalled()
+    expect(onArchive).toHaveBeenCalledWith('add-auth')
     expect(rowButton(card, 'Apply').props.disabled).toBe(false)
   })
 
@@ -3738,9 +3768,9 @@ describe('OpenSpec root view', () => {
     expect(archive.props.title).toBeUndefined()
   })
 
-  it('gates milestone card actions by delivery record state with inert reasons', () => {
+  it('gates milestone Apply by delivery record state while Archive stays a draft action', () => {
     const onApply = vi.fn()
-    const onArchiveChange = vi.fn()
+    const onArchive = vi.fn()
     const planOpen = {
       mode: 'record' as const,
       record: {
@@ -3756,7 +3786,7 @@ describe('OpenSpec root view', () => {
       rootProps({
         changes: { phase: 'ready', value: listOf([open]) },
         onApply,
-        onArchiveChange,
+        onArchive,
       }),
     )
     let card = cardButtons(tree)[0]
@@ -3765,8 +3795,8 @@ describe('OpenSpec root view', () => {
     let archive = rowButton(card, 'Archive')
     expect(apply.props.disabled).toBe(true)
     expect(apply.props.title).toBe('change.applyPlanNotMerged')
-    expect(archive.props.disabled).toBe(true)
-    expect(archive.props.title).toBe('change.archiveImplementationOpen')
+    expect(archive.props.disabled).toBe(false)
+    expect(archive.props.title).toBeUndefined()
     ;(apply.props.onClick as (event: { stopPropagation(): void }) => void)({
       stopPropagation: () => {},
     })
@@ -3792,7 +3822,7 @@ describe('OpenSpec root view', () => {
       rootProps({
         changes: { phase: 'ready', value: listOf([ready]) },
         onApply,
-        onArchiveChange,
+        onArchive,
       }),
     )
     card = cardButtons(tree)[0]
@@ -3800,8 +3830,8 @@ describe('OpenSpec root view', () => {
     apply = rowButton(card, 'Apply')
     archive = rowButton(card, 'Archive')
     expect(apply.props.disabled).toBe(false)
-    expect(archive.props.disabled).toBe(true)
-    expect(archive.props.title).toBe('change.archiveImplementationOpen')
+    expect(archive.props.disabled).toBe(false)
+    expect(archive.props.title).toBeUndefined()
     ;(apply.props.onClick as (event: { stopPropagation(): void }) => void)({
       stopPropagation: () => {},
     })
@@ -3818,7 +3848,7 @@ describe('OpenSpec root view', () => {
       rootProps({
         changes: { phase: 'ready', value: listOf([invalid]) },
         onApply,
-        onArchiveChange,
+        onArchive,
       }),
     )
     card = cardButtons(tree)[0]
@@ -3828,8 +3858,8 @@ describe('OpenSpec root view', () => {
     expect(apply.props.disabled).toBe(true)
     expect(apply.props.title).toContain('change.deliveryInvalid')
     expect(apply.props.title).toContain('schema must be 1')
-    expect(archive.props.disabled).toBe(true)
-    expect(archive.props.title).toContain('change.deliveryInvalid')
+    expect(archive.props.disabled).toBe(false)
+    expect(archive.props.title).toBeUndefined()
 
     const mergedDelivery = {
       mode: 'record' as const,
@@ -3860,7 +3890,7 @@ describe('OpenSpec root view', () => {
       rootProps({
         changes: { phase: 'ready', value: listOf([done]) },
         onApply,
-        onArchiveChange,
+        onArchive,
       }),
     )
     card = cardButtons(tree)[0]
@@ -3870,13 +3900,14 @@ describe('OpenSpec root view', () => {
     expect(apply.props.disabled).toBe(true)
     expect(apply.props.title).toBe('the change is complete')
     expect(archive.props.disabled).toBe(false)
+    expect(archive.props.title).toBeUndefined()
     ;(archive.props.onClick as (event: { stopPropagation(): void }) => void)({
       stopPropagation: () => {},
     })
-    expect(onArchiveChange).toHaveBeenCalledTimes(1)
+    expect(onArchive).toHaveBeenCalledWith('milestone-done')
   })
 
-  it('gates detail actions by milestone delivery and keeps later warnings from disabling Archive', () => {
+  it('gates detail Apply by milestone delivery and keeps Archive a draft action', () => {
     const applied: string[] = []
     const archived: string[] = []
     const planOpen = {
@@ -3890,12 +3921,17 @@ describe('OpenSpec root view', () => {
       changeViewProps({
         change: { ...FULL, delivery: planOpen },
         onApply: () => applied.push('apply'),
+        onArchive: () => archived.push('locked'),
       }),
     )
     let apply = buttonByText(locked, 'Apply change')
     expect(apply.props.disabled).toBe(true)
     expect(apply.props.title).toBe('change.applyPlanNotMerged')
     expect(apply.props.onClick).toBeUndefined()
+    let archive = buttonByText(locked, 'Archive')
+    expect(archive.props.disabled).toBe(false)
+    click(archive)
+    expect(archived).toEqual(['locked'])
 
     const mergedDelivery = {
       mode: 'record' as const,
@@ -3917,12 +3953,15 @@ describe('OpenSpec root view', () => {
       changeViewProps({
         change: { ...FULL, delivery: mergedDelivery },
         onApply: () => applied.push('apply'),
+        onArchive: () => archived.push('remaining'),
       }),
     )
     apply = buttonByText(remaining, 'Apply change')
     expect(apply.props.disabled).toBe(true)
     expect(apply.props.title).toBe('change.applyImplementationMerged')
     expect(apply.props.onClick).toBeUndefined()
+    archive = buttonByText(remaining, 'Archive')
+    expect(archive.props.disabled).toBe(false)
 
     const complete = ChangeView(
       changeViewProps({
@@ -3935,13 +3974,13 @@ describe('OpenSpec root view', () => {
             effective: 'stale',
           },
         },
-        onArchive: () => archived.push('archive'),
+        onArchive: () => archived.push('complete'),
       }),
     )
-    const archive = buttonByText(complete, 'Archive')
-    expect(archive.props.disabled).toBe(false)
-    click(archive)
-    expect(archived).toEqual(['archive'])
+    const completeArchive = buttonByText(complete, 'Archive')
+    expect(completeArchive.props.disabled).toBe(false)
+    click(completeArchive)
+    expect(archived).toEqual(['locked', 'complete'])
     expect(applied).toEqual([])
   })
 
@@ -5075,7 +5114,7 @@ describe('OpenSpec panel snapshot paint', () => {
     body.destroy()
   })
 
-  it('re-reads a second session reply older than an archive this page performed', async () => {
+  it('re-reads a second session reply older than an external archive', async () => {
     const done = row('done-move', 'complete', 1, 1, EMPTY_PRESENCE, { phase: 'complete' })
     const archivedRow = row('2026-11-11-done-move', 'complete', 1, 1, EMPTY_PRESENCE, {
       phase: 'archived',
@@ -5093,17 +5132,12 @@ describe('OpenSpec panel snapshot paint', () => {
         workspace: 'w',
         version,
       })
-    const fetchMock = vi.fn((url: string, init?: { method?: string }) => {
+    const fetchMock = vi.fn((url: string, _init?: { method?: string }) => {
       const target = String(url)
-      if (init?.method === 'POST') {
-        version = 1
-        return Promise.resolve(response({ ok: true, name: '2026-11-11-done-move', version: 1 }))
+      if (target.includes('session=s2') && target.includes('active=1')) {
+        secondSessionReads += 1
+        if (secondSessionReads === 2) return stale.promise
       }
-      if (!target.includes('session=s2')) return Promise.resolve(listBody())
-      if (target.includes('active=1')) secondSessionReads += 1
-      if (secondSessionReads === 1) return Promise.resolve(listBody())
-      if (secondSessionReads === 2) return stale.promise
-      // The stale completion was re-read against the archive's version.
       return Promise.resolve(listBody())
     })
     vi.stubGlobal('fetch', fetchMock)
@@ -5122,17 +5156,21 @@ describe('OpenSpec panel snapshot paint', () => {
     second.render()
     expect(textOf(RootView(viewProps(second.tree, RootView) as never))).toContain('done-move')
 
-    // The second session's refresh is in flight when the first archives.
+    // The second session's refresh is in flight when the change is archived outside the panel.
     secondTab.commands[0]?.refresh?.()
-    const card = cardButtons(RootView(viewProps(first.tree, RootView) as never))[0]
-    if (card === undefined) throw new Error('card missing')
-    const archiveButton = rowButton(card, 'Archive')
-    ;(archiveButton.props.onClick as (event: { stopPropagation(): void }) => void)({
-      stopPropagation: () => {},
-    })
+    version = 1
+    // A newer reply from the first session advances the page memory for the workspace.
+    firstTab.commands[0]?.refresh?.()
     await settle()
     first.render()
     expect(version).toBe(1)
+    expect(
+      (
+        segmented(RootView(viewProps(first.tree, RootView) as never)).props.options as Array<{
+          label: string
+        }>
+      ).map((option) => option.label),
+    ).toEqual(['Changes 0', 'Specs 0', 'Archive 1'])
 
     // Its reply predates the archive: the panel re-reads instead of painting it.
     const staleBody = response({
@@ -5157,6 +5195,11 @@ describe('OpenSpec panel snapshot paint', () => {
         }>
       ).map((option) => option.label),
     ).toEqual(['Changes 0', 'Specs 0', 'Archive 1'])
+    expect(
+      fetchMock.mock.calls.some(
+        ([, init]) => (init as { method?: string } | undefined)?.method === 'POST',
+      ),
+    ).toBe(false)
     first.destroy()
     second.destroy()
   })
@@ -5187,12 +5230,7 @@ describe('OpenSpec panel snapshot paint', () => {
       workspace: 'w',
       version,
     })
-    const fetchMock = vi.fn(async (url: string, init?: { method?: string }) => {
-      if (init?.method === 'POST') {
-        archived = true
-        version = 1
-        return response({ ok: true, name: '2026-11-11-done-move', version: 1 })
-      }
+    const fetchMock = vi.fn(async (url: string, _init?: { method?: string }) => {
       const target = String(url)
       if (target.includes('archive=1')) {
         archiveReads += 1
@@ -5284,14 +5322,11 @@ describe('OpenSpec panel snapshot paint', () => {
     capability.render()
     expect(restReads).toBe(1)
 
-    // The first session archives; the second performs no action.
-    const card = cardButtons(RootView(viewProps(first.tree, RootView) as never)).find((entry) =>
-      textOf(entry).includes('done-move'),
-    )
-    if (card === undefined) throw new Error('card missing')
-    ;(rowButton(card, 'Archive').props.onClick as (event: { stopPropagation(): void }) => void)({
-      stopPropagation: () => {},
-    })
+    // The archive lands outside the panel; the page observes the new workspace version.
+    archived = true
+    version = 1
+    invalidateWorkspaceReads('w', 1)
+    notifyAdmissionChanged('s1', 'w')
     await settle()
     first.render()
     second.render()
@@ -5310,6 +5345,11 @@ describe('OpenSpec panel snapshot paint', () => {
     expect(textOf(CapabilityView(viewProps(capability.tree, CapabilityView) as never))).toContain(
       '2026-11-11-done-move',
     )
+    expect(
+      fetchMock.mock.calls.some(
+        ([, init]) => (init as { method?: string } | undefined)?.method === 'POST',
+      ),
+    ).toBe(false)
     first.destroy()
     second.destroy()
     capability.destroy()
@@ -6964,53 +7004,24 @@ describe('OpenSpec panel snapshot paint', () => {
     body.destroy()
   })
 
-  it('accepts the archive write’s version and bounds a stale-reply retry', async () => {
-    const done = row('done-move', 'complete', 1, 1, EMPTY_PRESENCE, { phase: 'complete' })
-    const archivedRow = row('2026-11-11-done-move', 'complete', 1, 1, EMPTY_PRESENCE, {
-      phase: 'archived',
-      archived: true,
-      archivedAt: '2026-11-11',
-    })
-    const fetchMock = vi.fn(async (url: string, init?: { method?: string }) => {
-      if (init?.method === 'POST') {
-        return response({ ok: true, name: '2026-11-11-done-move', version: 1 })
-      }
-      const target = String(url)
-      if (target.includes('archive=1')) {
-        return response({
-          changes: [],
-          archived: [archivedRow],
-          counts: { active: 0, archived: 1, capabilities: 0 },
-          pending: [],
-          workspace: 'w',
-          version: 1,
-        })
-      }
-      return response({
-        changes: [done],
+  it('accepts a valid reply at the workspace version this page already recorded', async () => {
+    invalidateWorkspaceReads('w', 1)
+    const fetchMock = vi.fn(async (_url: string, _init?: { method?: string }) =>
+      response({
+        changes: [],
         archived: [],
-        counts: { active: 1, archived: 0, capabilities: 0 },
+        counts: { active: 0, archived: 0, capabilities: 0 },
         pending: [],
         workspace: 'w',
         version: 1,
-      })
-    })
+      }),
+    )
     vi.stubGlobal('fetch', fetchMock)
     const body = mount(RootBody as never, rootBodyProps() as never)
     body.render()
     await settle()
     body.render()
-    // This page already knows the post-write version from another view.
-    invalidateWorkspaceReads('w', 1)
-    const card = cardButtons(RootView(viewProps(body.tree, RootView) as never))[0]
-    if (card === undefined) throw new Error('card missing')
-    ;(rowButton(card, 'Archive').props.onClick as (event: { stopPropagation(): void }) => void)({
-      stopPropagation: () => {},
-    })
-    await settle()
-    body.render()
-    // The POST's real version is accepted, so no reply is marked obsolete.
-    expect(fetchMock.mock.calls.length).toBeLessThan(10)
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('active=1'))).toHaveLength(1)
     expect(textOf(RootView(viewProps(body.tree, RootView) as never))).not.toContain(
       'older workspace version',
     )
@@ -7041,13 +7052,15 @@ describe('OpenSpec panel snapshot paint', () => {
     body.destroy()
   })
 
-  it('fills counters and the empty preview after a forced refresh sees an external archive', async () => {
+  it('fills counters and the empty preview after a forced refresh sees an external archive and spec sync', async () => {
     let archived = false
-    const fetchMock = vi.fn(async (url: string) => {
+    const fetchMock = vi.fn(async (url: string, _init?: { method?: string }) => {
       const target = String(url)
       if (target.includes('totals=1')) {
         return response({
-          counts: target.includes('segment=specs') ? { capabilities: 0 } : { archived: 1 },
+          counts: target.includes('segment=specs')
+            ? { capabilities: archived ? 1 : 0 }
+            : { archived: 1 },
           pending: [],
           workspace: 'w',
           version: archived ? 1 : 0,
@@ -7098,11 +7111,16 @@ describe('OpenSpec panel snapshot paint', () => {
     body.render()
     await settle()
     body.render()
-    expect(labels()).toEqual(['Changes 0', 'Specs 0', 'Archive 1'])
+    expect(labels()).toEqual(['Changes 0', 'Specs 1', 'Archive 1'])
     expect(textOf(rootTree())).toContain(ARCHIVED_ROW.name)
     const urls = fetchMock.mock.calls.map(([url]) => String(url))
     expect(urls.some((url) => url.includes('preview=1'))).toBe(true)
     expect(urls.filter((url) => url.includes('totals=1'))).toHaveLength(2)
+    expect(
+      fetchMock.mock.calls.some(
+        ([, init]) => (init as { method?: string } | undefined)?.method === 'POST',
+      ),
+    ).toBe(false)
     body.destroy()
   })
 
@@ -7256,13 +7274,9 @@ describe('OpenSpec panel snapshot paint', () => {
     body.destroy()
   })
 
-  it('clears a sibling session’s open change after a workspace archive invalidation', async () => {
+  it('clears a sibling session’s open change after an external archive invalidation', async () => {
     let archived = false
-    const fetchMock = vi.fn(async (url: string, init?: { method?: string }) => {
-      if (init?.method === 'POST') {
-        archived = true
-        return response({ ok: true, name: '2026-12-14-add-auth', version: 1 })
-      }
+    const fetchMock = vi.fn(async (url: string, _init?: { method?: string }) => {
       const target = String(url)
       if (archived && target.includes('session=s2')) {
         return response(
@@ -7294,8 +7308,10 @@ describe('OpenSpec panel snapshot paint', () => {
       buttonByText(ChangeView(viewProps(second.tree, ChangeView) as never), 'Archive'),
     ).toBeDefined()
 
-    // Session one archives the change; session two is merely observing.
-    click(buttonByText(ChangeView(viewProps(first.tree, ChangeView) as never), 'Archive') as Found)
+    // The change is archived outside the panel; both sessions observe the new version.
+    archived = true
+    invalidateWorkspaceReads('w', 1)
+    notifyAdmissionChanged('s1', 'w')
     await settle()
     first.render()
     second.render()
@@ -7307,16 +7323,18 @@ describe('OpenSpec panel snapshot paint', () => {
       false,
     )
     expect(buttonByText(second.tree, 'Retry')).toBeDefined()
+    expect(
+      fetchMock.mock.calls.some(
+        ([, init]) => (init as { method?: string } | undefined)?.method === 'POST',
+      ),
+    ).toBe(false)
     first.destroy()
     second.destroy()
   })
 
-  it('repaints a still-active open change after a workspace invalidation', async () => {
+  it('repaints a still-active open change after an external workspace invalidation', async () => {
     let archivedElsewhere = false
-    const fetchMock = vi.fn(async (url: string, init?: { method?: string }) => {
-      if (init?.method === 'POST') {
-        return response({ ok: true, name: '2026-12-14-other', version: 1 })
-      }
+    const fetchMock = vi.fn(async (url: string, _init?: { method?: string }) => {
       const target = String(url)
       if (target.includes('session=s2') && target.includes('fresh=1')) archivedElsewhere = true
       if (target.includes('session=s1')) {
@@ -7355,8 +7373,10 @@ describe('OpenSpec panel snapshot paint', () => {
       typed(ChangeView(viewProps(reader.tree, ChangeView) as never), 'MarkdownText')[0]?.props.text,
     ).toBe('# Why')
 
-    // The writer session archives another change in the same workspace.
-    click(buttonByText(ChangeView(viewProps(writer.tree, ChangeView) as never), 'Archive') as Found)
+    // Another change is archived in the same workspace outside the panel.
+    archivedElsewhere = true
+    invalidateWorkspaceReads('w', 1)
+    notifyAdmissionChanged('s1', 'w')
     await settle()
     writer.render()
     reader.render()
@@ -7370,6 +7390,11 @@ describe('OpenSpec panel snapshot paint', () => {
         ([url]) => String(url).includes('session=s2') && String(url).includes('fresh=1'),
       ),
     ).toBe(true)
+    expect(
+      fetchMock.mock.calls.some(
+        ([, init]) => (init as { method?: string } | undefined)?.method === 'POST',
+      ),
+    ).toBe(false)
     writer.destroy()
     reader.destroy()
   })
@@ -8138,200 +8163,124 @@ describe('OpenSpec tab bodies', () => {
     root.destroy()
   })
 
-  it('offers Archive instead of Apply for a complete change and opens the archived change', async () => {
-    const fetchMock = vi.fn(async (_url: string, init?: { method?: string }) =>
-      init?.method === 'POST'
-        ? response({ ok: true, name: '2026-11-11-add-auth' })
-        : response({ change: COMPLETE }),
+  it('drafts the archive command for a complete change without sending a request', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: { method?: string }) =>
+      response({ change: COMPLETE }),
     )
     vi.stubGlobal('fetch', fetchMock)
     const open = vi.fn()
-    const body = mount(ChangeBody as never, { ...changeProps(), open } as never)
+    const draft = vi.fn()
+    const body = mount(ChangeBody as never, { ...changeProps(), draft, open } as never)
     body.render()
     await settle()
     body.render()
-    const view = (): Record<string, unknown> => viewProps(body.tree, ChangeView)
-    expect(textOf(ChangeView(view() as never))).not.toContain('Apply change')
-    click(buttonByText(ChangeView(view() as never), 'Archive'))
+    const view = (): unknown => ChangeView(viewProps(body.tree, ChangeView) as never)
+    const apply = buttonByText(view(), 'Apply change')
+    expect(apply.props.disabled).toBe(true)
+    expect(apply.props.title).toBe('the change is complete')
+    click(buttonByText(view(), 'Archive'))
     await settle()
     body.render()
-    expect(fetchMock).toHaveBeenCalledWith(
-      ARCHIVE_PATH,
-      expect.objectContaining({
-        method: 'POST',
-        body: JSON.stringify({ session: 's1', name: 'add-auth' }),
-      }),
-    )
-    expect(open).toHaveBeenCalledWith(archivedChangeAddress('2026-11-11-add-auth'))
-    expect(view().archiving).toBe(false)
-    expect(buttonByText(ChangeView(view() as never), 'Archive').props.disabled).toBe(false)
+    expect(draft).toHaveBeenCalledWith('/openspec-archive-change add-auth')
+    expect(
+      fetchMock.mock.calls.filter(
+        ([, init]) => (init as { method?: string } | undefined)?.method === 'POST',
+      ),
+    ).toEqual([])
+    expect(open).not.toHaveBeenCalled()
+    expect(buttonByText(view(), 'Archive').props.disabled).toBe(false)
     body.destroy()
   })
 
-  it('keeps Apply on an incomplete change and sends no archive request', async () => {
+  it('drafts Apply and Archive on an incomplete change without a write', async () => {
     const fetchMock = vi.fn(async (_url: string, _init?: { method?: string }) =>
       response({ change: FULL }),
     )
     vi.stubGlobal('fetch', fetchMock)
     const draft = vi.fn()
-    const body = mount(ChangeBody as never, { ...changeProps(), draft } as never)
-    body.render()
-    await settle()
-    body.render()
-    const view = ChangeView(viewProps(body.tree, ChangeView) as never)
-    expect(textOf(view)).not.toContain('Archive')
-    click(buttonByText(view, 'Apply change'))
-    expect(draft).toHaveBeenCalledWith('/openspec-apply-change add-auth')
-    const posts = fetchMock.mock.calls.filter(
-      (call) => (call[1] as { method?: string } | undefined)?.method === 'POST',
-    )
-    expect(posts).toEqual([])
-    body.destroy()
-  })
-
-  it('shows an archive refusal inline, keeps the change open, and allows a retry', async () => {
-    const reason =
-      'the archive of "add-auth" is refused: the current whole-spec PASS record is stale'
-    const fetchMock = vi.fn(async (_url: string, init?: { method?: string }) =>
-      init?.method === 'POST'
-        ? response({ error: reason }, false, 409)
-        : response({ change: COMPLETE }),
-    )
-    vi.stubGlobal('fetch', fetchMock)
     const open = vi.fn()
-    const body = mount(ChangeBody as never, { ...changeProps(), open } as never)
+    const body = mount(ChangeBody as never, { ...changeProps(), draft, open } as never)
     body.render()
     await settle()
     body.render()
-    click(buttonByText(ChangeView(viewProps(body.tree, ChangeView) as never), 'Archive'))
-    await settle()
-    body.render()
+    const view = (): unknown => ChangeView(viewProps(body.tree, ChangeView) as never)
+    expect(buttonByText(view(), 'Archive').props.disabled).toBe(false)
+    click(buttonByText(view(), 'Apply change'))
+    click(buttonByText(view(), 'Archive'))
+    expect(draft.mock.calls).toEqual([
+      ['/openspec-apply-change add-auth'],
+      ['/openspec-archive-change add-auth'],
+    ])
+    expect(
+      fetchMock.mock.calls.filter(
+        ([, init]) => (init as { method?: string } | undefined)?.method === 'POST',
+      ),
+    ).toEqual([])
     expect(open).not.toHaveBeenCalled()
-    const view = ChangeView(viewProps(body.tree, ChangeView) as never)
-    expect(textOf(view)).toContain('Archive refused')
-    expect(textOf(view)).toContain('whole-spec PASS record is stale')
-    expect(buttonByText(view, 'Archive').props.disabled).toBe(false)
     body.destroy()
   })
 
-  it('sends the card workspace with the archive click and refreshes a foreign one', async () => {
-    const done = row('done-move', 'complete', 1, 1, EMPTY_PRESENCE, { phase: 'complete' })
-    const other = row('other-change', 'in-progress', 1, 2, EMPTY_PRESENCE, {
-      summary: 'Other root.',
-    })
-    let root = 'w1'
-    let posted: Record<string, unknown> | undefined
-    const listReads: string[] = []
-    const fetchMock = vi.fn(async (_url: string, init?: { method?: string; body?: string }) => {
-      if (init?.method === 'POST') {
-        posted = JSON.parse(String(init.body)) as Record<string, unknown>
-        // The session's root moves while the card from the old one is displayed.
-        root = 'w2'
-        return response(
-          {
-            error:
-              'The change belongs to a workspace this session has left; the list was refreshed.',
-            code: 'workspace',
-          },
-          false,
-          409,
-        )
-      }
-      listReads.push(root)
-      return response({
-        changes: root === 'w1' ? [done] : [other],
-        archived: [],
-        counts: { active: 1, archived: 0, capabilities: 0 },
-        pending: [],
-        workspace: root,
-        version: 0,
-      })
-    })
+  it('paints an archived change read-only without Apply or Archive actions', async () => {
+    const archived: ChangeDetail = { ...COMPLETE, archived: true, archivedAt: '2026-11-11' }
+    const fetchMock = vi.fn(async () => response({ change: archived }))
     vi.stubGlobal('fetch', fetchMock)
-    const body = mount(RootBody as never, rootBodyProps() as never)
-    const rootText = (): string => textOf(RootView(viewProps(body.tree, RootView) as never))
+    const draft = vi.fn()
+    const open = vi.fn()
+    const body = mount(
+      ChangeBody as never,
+      { ...changeProps({ archived: true }), draft, open } as never,
+    )
     body.render()
     await settle()
     body.render()
-    const card = cardButtons(RootView(viewProps(body.tree, RootView) as never)).find((entry) =>
-      textOf(entry).includes('done-move'),
+    const view = ChangeView(viewProps(body.tree, ChangeView) as never)
+    expect(textOf(view)).toContain('archived')
+    expect(typed(view, 'Button').some((node) => node.props.children === 'Apply change')).toBe(false)
+    expect(typed(view, 'Button').some((node) => node.props.children === 'Archive')).toBe(false)
+    expect(draft).not.toHaveBeenCalled()
+    body.destroy()
+  })
+
+  it('drafts the archive command from a card without opening or writing', async () => {
+    const done = row('done-move', 'complete', 1, 1, EMPTY_PRESENCE, { phase: 'complete' })
+    const fetchMock = vi.fn(async (_url: string, _init?: { method?: string }) =>
+      response(listOf([done])),
     )
+    vi.stubGlobal('fetch', fetchMock)
+    const draft = vi.fn()
+    const open = vi.fn()
+    const body = mount(RootBody as never, { ...rootBodyProps(), draft, open } as never)
+    body.render()
+    await settle()
+    body.render()
+    const card = cardButtons(RootView(viewProps(body.tree, RootView) as never))[0]
     if (card === undefined) throw new Error('card missing')
-    ;(rowButton(card, 'Archive').props.onClick as (event: { stopPropagation(): void }) => void)({
+    const archive = rowButton(card, 'Archive')
+    expect(archive.props.disabled).toBe(false)
+    ;(archive.props.onClick as (event: { stopPropagation(): void }) => void)({
       stopPropagation: () => {},
     })
     await settle()
     body.render()
-    expect(posted).toEqual({ session: 's1', name: 'done-move', workspace: 'w1' })
-    // The Host's refusal refreshes the foreign binding instead of painting a
-    // refusal for a card that no longer belongs to this root.
-    expect(rootText()).not.toContain('belongs to a workspace')
-    await settle()
-    body.render()
-    expect(rootText()).toContain('other-change')
-    expect(rootText()).not.toContain('done-move')
-    expect(listReads).toContain('w2')
-    body.destroy()
-  })
-
-  it('clears the open change when the archive write reports the session gone', async () => {
-    const fetchMock = vi.fn(async (_url: string, init?: { method?: string }) =>
-      init?.method === 'POST'
-        ? response({ error: 'The session is not live in this host.', code: 'session' }, false, 400)
-        : response({ change: { ...COMPLETE, workspace: 'w', version: 0 } }),
-    )
-    vi.stubGlobal('fetch', fetchMock)
-    const body = mount(ChangeBody as never, changeProps() as never)
-    body.render()
-    await settle()
-    body.render()
-    expect(nodes(body.tree).some((node) => node.type === ChangeView)).toBe(true)
-    click(buttonByText(ChangeView(viewProps(body.tree, ChangeView) as never), 'Archive'))
-    await settle()
-    body.render()
-    // The shared binding reset cleared the card, header and actions at once.
-    expect(nodes(body.tree).some((node) => node.type === ChangeView)).toBe(false)
-    expect(textOf(body.tree)).toContain('not live in this host')
-    expect(buttonByText(body.tree, 'Retry')).toBeDefined()
-    body.destroy()
-  })
-
-  it('does not navigate when the Host cannot name the archived row', async () => {
-    const fetchMock = vi.fn(async (_url: string, init?: { method?: string }) =>
-      init?.method === 'POST' ? response({ ok: true }) : response({ change: COMPLETE }),
-    )
-    vi.stubGlobal('fetch', fetchMock)
-    const open = vi.fn()
-    const body = mount(ChangeBody as never, { ...changeProps(), open } as never)
-    body.render()
-    await settle()
-    body.render()
-    click(buttonByText(ChangeView(viewProps(body.tree, ChangeView) as never), 'Archive'))
-    await settle()
-    body.render()
+    expect(draft).toHaveBeenCalledWith('/openspec-archive-change done-move')
     expect(open).not.toHaveBeenCalled()
-    expect(viewProps(body.tree, ChangeView).archiving).toBe(false)
     expect(
-      buttonByText(ChangeView(viewProps(body.tree, ChangeView) as never), 'Archive').props.disabled,
-    ).toBe(false)
+      fetchMock.mock.calls.filter(
+        ([, init]) => (init as { method?: string } | undefined)?.method === 'POST',
+      ),
+    ).toEqual([])
     body.destroy()
   })
 
-  it('archives two different cards one after another', async () => {
+  it('fills the archive draft for each of two cards in turn', async () => {
     const first = row('done-one', 'complete', 1, 1, EMPTY_PRESENCE, { phase: 'complete' })
     const second = row('done-two', 'complete', 1, 1, EMPTY_PRESENCE, { phase: 'complete' })
-    const posted: string[] = []
-    const fetchMock = vi.fn(async (_url: string, init?: { method?: string; body?: string }) => {
-      if (init?.method === 'POST') {
-        const name = (JSON.parse(String(init.body)) as { name: string }).name
-        posted.push(name)
-        return response({ ok: true, name: `2026-11-11-${name}` })
-      }
-      return response(listOf([first, second]))
-    })
+    const fetchMock = vi.fn(async (_url: string, _init?: { method?: string }) =>
+      response(listOf([first, second])),
+    )
     vi.stubGlobal('fetch', fetchMock)
-    const open = vi.fn()
-    const body = mount(RootBody as never, { ...rootBodyProps(), open } as never)
+    const draft = vi.fn()
+    const body = mount(RootBody as never, { ...rootBodyProps(), draft } as never)
     body.render()
     await settle()
     body.render()
@@ -8348,56 +8297,16 @@ describe('OpenSpec tab bodies', () => {
       })
     }
     activate(archiveButton('done-one'))
-    await settle()
-    body.render()
     activate(archiveButton('done-two'))
-    await settle()
-    body.render()
-    expect(posted).toEqual(['done-one', 'done-two'])
-    expect(open).toHaveBeenCalledTimes(2)
-    body.destroy()
-  })
-
-  it('reloads the list after an archive so the change moves to Archive', async () => {
-    const done = row('done-move', 'complete', 1, 1, EMPTY_PRESENCE, { phase: 'complete' })
-    const archived = row('2026-11-11-done-move', 'complete', 1, 1, EMPTY_PRESENCE, {
-      phase: 'archived',
-      archived: true,
-      archivedAt: '2026-11-11',
-    })
-    let archivedNow = false
-    let gets = 0
-    const fetchMock = vi.fn(async (_url: string, init?: { method?: string }) => {
-      if (init?.method === 'POST') {
-        archivedNow = true
-        return response({ ok: true, name: '2026-11-11-done-move' })
-      }
-      gets += 1
-      return response(listOf(archivedNow ? [] : [done], archivedNow ? [archived] : []))
-    })
-    vi.stubGlobal('fetch', fetchMock)
-    const open = vi.fn()
-    const body = mount(RootBody as never, { ...rootBodyProps(), open } as never)
-    body.render()
-    await settle()
-    body.render()
-    const card = cardButtons(RootView(viewProps(body.tree, RootView) as never)).find((entry) =>
-      textOf(entry).includes('done-move'),
-    )
-    if (card === undefined) throw new Error('card missing')
-    const button = rowButton(card, 'Archive')
-    ;(button.props.onClick as (event: { stopPropagation(): void }) => void)({
-      stopPropagation: () => {},
-    })
-    await settle()
-    body.render()
-    const resource = viewProps(body.tree, RootView).changes as {
-      value?: { changes: { name: string }[]; archived: { name: string }[] }
-    }
-    expect(resource.value?.changes.map((entry) => entry.name)).toEqual([])
-    expect(resource.value?.archived.map((entry) => entry.name)).toContain('2026-11-11-done-move')
-    expect(gets).toBeGreaterThan(1)
-    expect(open).toHaveBeenCalledTimes(1)
+    expect(draft.mock.calls).toEqual([
+      ['/openspec-archive-change done-one'],
+      ['/openspec-archive-change done-two'],
+    ])
+    expect(
+      fetchMock.mock.calls.filter(
+        ([, init]) => (init as { method?: string } | undefined)?.method === 'POST',
+      ),
+    ).toEqual([])
     body.destroy()
   })
 
@@ -8431,7 +8340,7 @@ describe('OpenSpec tab bodies', () => {
   it('offers both actions on each card and stops their click from opening the row', () => {
     const onOpenChange = vi.fn()
     const onApply = vi.fn()
-    const onArchiveChange = vi.fn()
+    const onArchive = vi.fn()
     const complete = row('done-change', 'complete', 2, 2, EMPTY_PRESENCE, { phase: 'complete' })
     const working = row('add-auth', 'in-progress', 1, 2)
     const tree = RootView(
@@ -8439,24 +8348,32 @@ describe('OpenSpec tab bodies', () => {
         changes: { phase: 'ready', value: listOf([complete, working]) },
         onOpenChange,
         onApply,
-        onArchiveChange,
+        onArchive,
       }),
     )
     const cards = cardButtons(tree)
     const doneCard = cards.find((card) => textOf(card).includes('done-change'))
     const workingCard = cards.find((card) => textOf(card).includes('add-auth'))
     if (doneCard === undefined || workingCard === undefined) throw new Error('card missing')
-    // Both actions render on both cards; only the state-matching one is enabled.
+    // Archive drafts on every active card; Apply is gated by the card state.
     expect(rowButton(doneCard, 'Apply').props.disabled).toBe(true)
-    expect(rowButton(workingCard, 'Archive').props.disabled).toBe(true)
+    expect(rowButton(workingCard, 'Archive').props.disabled).toBe(false)
     const stop = vi.fn()
     const archiveButton = rowButton(doneCard, 'Archive')
     ;(archiveButton.props.onClick as (event: { stopPropagation(): void }) => void)({
       stopPropagation: stop,
     })
     expect(stop).toHaveBeenCalledTimes(1)
-    expect(onArchiveChange).toHaveBeenCalledWith('done-change')
+    expect(onArchive).toHaveBeenCalledWith('done-change')
     expect(onOpenChange).not.toHaveBeenCalled()
+    ;(
+      rowButton(workingCard, 'Archive').props.onClick as (event: {
+        stopPropagation(): void
+      }) => void
+    )({
+      stopPropagation: () => {},
+    })
+    expect(onArchive).toHaveBeenCalledWith('add-auth')
     const applyButton = rowButton(workingCard, 'Apply')
     ;(applyButton.props.onClick as (event: { stopPropagation(): void }) => void)({
       stopPropagation: () => {},
@@ -8464,28 +8381,6 @@ describe('OpenSpec tab bodies', () => {
     expect(onApply).toHaveBeenCalledWith('add-auth')
     click(doneCard)
     expect(onOpenChange).toHaveBeenCalledWith('done-change', false)
-  })
-
-  it('shows the card archive busy and refused states', () => {
-    const complete = row('done-change', 'complete', 2, 2, EMPTY_PRESENCE, { phase: 'complete' })
-    const list = { phase: 'ready' as const, value: listOf([complete]) }
-    const busyTree = RootView(
-      rootProps({ changes: list, archiveState: { name: 'done-change', busy: true } }),
-    )
-    const busyCard = cardButtons(busyTree)[0]
-    if (busyCard === undefined) throw new Error('busy card missing')
-    expect(rowButton(busyCard, 'Archiving…').props.disabled).toBe(true)
-    const refusedTree = RootView(
-      rootProps({
-        changes: list,
-        archiveState: { name: 'done-change', busy: false, reason: 'the run step is open' },
-      }),
-    )
-    expect(textOf(refusedTree)).toContain('Archive refused')
-    expect(textOf(refusedTree)).toContain('the run step is open')
-    const refusedCard = cardButtons(refusedTree)[0]
-    if (refusedCard === undefined) throw new Error('refused card missing')
-    expect(rowButton(refusedCard, 'Archive').props.disabled).toBe(false)
   })
 
   it('dispatches the archived tab address to the archived change body', () => {
@@ -10898,9 +10793,8 @@ describe('OpenSpec panel visual contract', () => {
         .filter(isButtonNode)
         .map((node) => textOf(node)),
     ).toEqual(['proposal', 'design', 'specs 2', 'tasks 9', 'Apply', 'Archive'])
-    expect(rowButton(card, 'Archive').props.title).toBe(
-      'every task must be complete before archiving',
-    )
+    expect(rowButton(card, 'Archive').props.title).toBeUndefined()
+    expect(rowButton(card, 'Archive').props.disabled).toBe(false)
     // The fixed-width gutter is separated from the body by a hairline; no review layout remains.
     const rowCss = /\.dsh-openspec-change-row \{([^}]*)\}/.exec(PANEL_CSS)?.[1] ?? ''
     expect(rowCss).toContain('grid-template-columns: 72px minmax(0, 1fr)')
@@ -11284,63 +11178,6 @@ describe('spec-review regression fixes', () => {
     } finally {
       vi.useRealTimers()
     }
-  })
-
-  it('returns a root refusal from archive only for the current binding generation', async () => {
-    const release = holdSessionBinding('s1')
-    try {
-      const archiveResponse = deferred<Response>()
-      const fetchMock = vi.fn((url: string) => {
-        if (String(url).includes(ARCHIVE_PATH)) return archiveResponse.promise
-        return Promise.resolve(
-          response({
-            changes: [],
-            archived: [],
-            counts: { active: 0, archived: 0, capabilities: 0 },
-            pending: [],
-            workspace: 'w',
-            version: 0,
-          }),
-        )
-      })
-      vi.stubGlobal('fetch', fetchMock)
-      await requestChangeList('s1')
-      archiveResponse.resolve(response({ error: NO_LOCAL_ROOT_MESSAGE, code: 'root' }, false, 500))
-      await expect(requestArchive('s1', 'add-auth', 'w')).rejects.toBeInstanceOf(SessionLostError)
-      expect(workspaceOf('s1')).toBeUndefined()
-    } finally {
-      release()
-    }
-
-    const first = holdSessionBinding('s1')
-    const second = deferred<Response>()
-    let listWorkspace = 'w1'
-    vi.stubGlobal(
-      'fetch',
-      vi.fn((url: string) => {
-        if (String(url).includes(ARCHIVE_PATH)) return second.promise
-        return Promise.resolve(
-          response({
-            changes: [],
-            archived: [],
-            counts: { active: 0, archived: 0, capabilities: 0 },
-            pending: [],
-            workspace: listWorkspace,
-            version: 0,
-          }),
-        )
-      }),
-    )
-    await requestChangeList('s1')
-    const pendingArchive = requestArchive('s1', 'add-auth', 'w1')
-    first()
-    const next = holdSessionBinding('s1')
-    listWorkspace = 'w2'
-    await requestChangeList('s1')
-    second.resolve(response({ error: NO_LOCAL_ROOT_MESSAGE, code: 'root' }, false, 500))
-    await expect(pendingArchive).rejects.toBeInstanceOf(StaleBindingError)
-    expect(workspaceOf('s1')).toBe('w2')
-    next()
   })
 
   it('forgets continuity when a remounted FileWatch first reports failed', () => {
