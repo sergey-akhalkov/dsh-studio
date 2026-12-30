@@ -18,7 +18,9 @@ import {
 } from '@dsh-studio/mesh-core'
 import { registerRemoteAgentsRoutes } from './api.js'
 import { installAutomationPlacement, type PlacementHost } from './automation-placement.js'
+import { LOCAL_OWNER_UI } from './cluster.js'
 import { GitWorkspaceCheckout } from './git-workspace.js'
+import { OwnerApprovalBroker } from './owner-approval-broker.js'
 import { OwnerVerificationService } from './owner-verification.js'
 import {
   createDshSecretStore,
@@ -374,10 +376,22 @@ export async function apply(rawCtx: Context, rawConfig?: unknown): Promise<void>
     await ownerVerification.stop().catch(() => undefined)
     return
   }
+  const ownerApprovals = new OwnerApprovalBroker({
+    verification: ownerVerification,
+    owners: () => {
+      const status = runtime.cluster.adminStatus(LOCAL_OWNER_UI)
+      return {
+        ...(status.clusterId === undefined ? {} : { clusterId: status.clusterId }),
+        owners: status.owners,
+      }
+    },
+    statePath: join(config.stateDir, 'owner-approvals.json'),
+  })
   ctx.provide?.('remoteAgentsCluster' as never, runtime.plugins as never)
   if (runtime.secrets !== undefined) {
     ctx.provide?.('remoteAgentsSecrets' as never, runtime.secrets as never)
   }
+  ctx.provide?.('remoteAgentsOwnerApprovals' as never, ownerApprovals as never)
   try {
     installAutomationPlacement(ctx as unknown as PlacementHost, {
       stateDir: config.stateDir,

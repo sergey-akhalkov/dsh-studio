@@ -97,6 +97,22 @@ Descriptors persisted under `<stateDir>/plugin-secrets.json` contain no values. 
 fetch and acknowledgement RPC methods are `plugin.remote-agents.secret.*` and are filtered by the
 same trusted-non-revoked peer authorization as every other plugin RPC.
 
+### Owner approval broker
+
+The Host publishes `remoteAgentsOwnerApprovals` over the existing enrolled owner-device WebAuthn
+ceremony and system-browser page. `beginApproval(input)` accepts only allowlisted actions
+(`hindsight.initialize`, `hindsight.settings.update`, `hindsight.credential.write` by default),
+requires the target node and either a canonical payload hash plus revision/nonce or, for credential
+actions, only credential kind, `set`/`replace` mode, revision and nonce (never a secret or
+secret-derived hash), and returns only the handle, verification URL, expiry, label, action and
+target. `getApproval` reports pending/approved/denied/cancelled/expired/failed status without a
+proof; `cancelApproval` and `browserUnavailable` fail closed. `authorize(requestId, expectedInput,
+operation)` and `authorizeProof(proof, expectedInput, operation)` verify the owner-device signature,
+binding and expiry, atomically record the single-use proof id in durable
+`<stateDir>/owner-approvals.json` before running the operation, and never allow replay after a
+restart. Missing owner enrollment, unavailable verification service and browser failures return
+explicit `ClusterError` causes without running the operation.
+
 ### Capability ownership policy
 
 `@dsh-studio/mesh-core` exports `CapabilityFailoverController` for the shared memory-writer and
