@@ -2,8 +2,9 @@
 
 - **Change**: `rework-hindsight-cluster-memory`
 - **Plan author**: `lead`
-- **Latest verdict**: FINDINGS (round 2); repairs awaiting fresh round 3
-- **Current status**: Open — no PASS recorded
+- **Latest verdict**: PASS (round 7)
+- **Reviewed commit**: `76d8390164dca2de455b16a55071027d934325f8`
+- **Current status**: Plan review PASS recorded; implementation has not started
 
 ## Round 1 — reviewer `spec-reviewer-hindsight`, commit `f245ed554`
 
@@ -63,6 +64,17 @@ Fresh read-only `subagent_codex` session; scope: full current plan at `650db4765
 
 1. **In-flight operation history could not survive Hindsight import as written.** Hindsight's importer filters `pending`/`processing` `async_operations` out because that table is also its task queue, so redacting payloads alone would lose the required history and fail acceptance. Repair: split operation history before import—finished rows remain in the sanitized Hindsight archive with payloads stripped/redacted; every pending/processing row is removed from that archive and preserved with original status, ids, timestamps, attempts, webhook/event refs and safe summary in a plugin-owned non-secret `operation-history.json` generation artifact referenced/checksummed by the manifest. Restore verifies and atomically loads the artifact into a durable local plugin history store, creates zero Hindsight queue rows/worker tasks/retries/deliveries, and preserves original statuses and summaries across process/Harness/PC restart and repeated export/restore without duplication; missing/corrupt artifacts block activation. Updated `design.md`, `Complete transfer backup content`, `Redaction of webhook copies in operation history`, new `Inert operation history preservation`, tasks 2.5–2.7, 5.1–5.2 and real Windows acceptance including pending/processing rows, restart persistence and re-export/re-import idempotence.
 
+## Round 7 — reviewer `spec-reviewer-hindsight-r7`, commit `76d839016`
+
+Fresh read-only `subagent_codex` session; scope: full current plan at `76d8390164dca2de455b16a55071027d934325f8` — `proposal.md`, `design.md`, all six delta specs (`cluster-capability-failover`, `cluster-mesh`, `hindsight-memory`, `portable-setup`, `remote-agents`, `telegram-bridge`), `tasks.md`, review records, and the tracked approved prototype `c-2026-12-30.4`. Verdict: **PASS**.
+
+### Verdict and verification scope
+
+- No blocking findings remain. Repairs from rounds 1–6 are coherent and covered by the current artifacts, including the separate inert-history artifact for `pending`/`processing` operations that Hindsight import filters from its task queue.
+- Verified DSH/Hindsight contracts, secret handling and redaction/restore contracts, standalone persistence, owner approval, Telegram/quorum/topic reconciliation, traceability, task shape and mandatory delivery gates.
+- Verified `design/approved/index.html` SHA-256 matches the recorded approval hash and that captures and verification record (`19/19` checks) are present.
+- Static read-only plan review only: reviewer made no file changes and ran no installs, builds, servers, or tests. This is **not implementation approval**; real runtime acceptance and final visual verification remain required implementation tasks.
+
 ## Current status
 
-Open — round 6 repair is in the working tree awaiting commit and a fresh round 7 read-only review. No PASS is recorded.
+**PASS** recorded by the independent round 7 reviewer against commit `76d8390164dca2de455b16a55071027d934325f8`. No implementation approval is claimed. This review-record-only update does not stale the plan PASS.
