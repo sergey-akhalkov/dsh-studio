@@ -1,8 +1,8 @@
 # Integration review
 
-Status: **PASS on `11bea0ff5bb236d365f2ca31d20a707f24cbd57f`** (code identical to
-`c1079b1617439cae1115c99c307065a913564a0f` plus review/task records). No merge, release, or
-deployment was performed; PR status is recorded below.
+Status: **PASS on `11bea0ff5bb236d365f2ca31d20a707f24cbd57f`; branch merged with `origin/main`
+`1044b4e38` and final integration re-review pending on merge HEAD**. No merge into main, release,
+or deployment was performed; PR status is recorded below.
 
 ## Seam pass (task 3.2)
 
@@ -54,6 +54,13 @@ passed with 293 test files passed / 1 skipped (3815 tests passed / 5 skipped); `
 passed (917 generated files); `pnpm validate:repo` passed (2201 files); `pnpm verify:changed`
 passed; `git diff --exit-code` passed; `FULL_GATE_PASS` printed. `dsh.json` stayed pinned to DSH
 `0.4.0-rc.1`.
+
+After `origin/main` advanced to `1044b4e38` (`release: v11.0.0-rc120` plus remote-agents workspace
+expansion), the branch was merged with `origin/main` in `2a2d06f92`; versions were aligned to
+`11.0.0-rc120`, generated output was refreshed, and the full gate was rerun on merge HEAD
+`2a2d06f92`: `pnpm check` passed (294 files passed / 1 skipped; 3818 tests passed / 5 skipped),
+`pnpm gen:check` 917, `pnpm validate:repo` 2203, `pnpm verify:changed`, `git diff --exit-code`,
+`FULL_GATE_PASS`; DSH pin stayed `0.4.0-rc.1`.
 
 No live profile, `~/.dsh`, `~/.pg0`, or `~/.hindsight` data was touched.
 
