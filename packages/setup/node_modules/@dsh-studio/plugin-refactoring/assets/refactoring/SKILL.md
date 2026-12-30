@@ -115,7 +115,7 @@ ROI   = value / cost
 
 The formula is a ranking aid, not truth. Anchors, evidence, hard overrides, and the user gate keep it
 honest, and the register records rejected candidates so the next cycle does not re-litigate them.
-Red CI or a red suite is a blocker, not a path: the first change is a `stabilize` path or a separate
+Red CI or a red suite stops the refactor, not a path: the first change is a `stabilize` path or a separate
 fix, never a refactor on a red baseline.
 
 ## Selection rules

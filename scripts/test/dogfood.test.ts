@@ -467,7 +467,7 @@ describe('checkOwnerRowsPreserved retired owner rows', () => {
     ).toEqual([])
   })
 
-  it('accepts the removed goal supervisor rows and presets as retired', () => {
+  it('accepts the removed goal rows and presets as retired', () => {
     const current = '- id: dsh-studio-goal-continuity\n  config:\n    autoGoal: substantial\n'
     expect(
       checkOwnerRowsPreserved(

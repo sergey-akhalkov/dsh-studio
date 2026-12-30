@@ -46,6 +46,11 @@ describe('refactoring skill content', () => {
     expect(prose).toContain('proven-dead code')
   })
 
+  it('treats a red baseline as a stop rather than a blocker', () => {
+    expect(prose).toContain('Red CI or a red suite stops the refactor')
+    expect(prose).not.toContain('Red CI or a red suite is a blocker')
+  })
+
   it('requires the highest-ROI path and excludes the previous area without a hard override', () => {
     expect(prose).toContain('Select the highest-ROI eligible candidate')
     expect(prose).toContain("exclude the previous cycle's area unless a hard override applies")

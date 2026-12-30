@@ -1,14 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs'
-import { join, relative } from 'node:path'
-import {
-  checkDependencies,
-  createFileRepo,
-  INVENTORY_MODULE_PATH,
-  INVENTORY_PATH,
-  loadInventory,
-  overlayRepo,
-  renderInventoryModule,
-} from './lib/dependencies.ts'
+import { join } from 'node:path'
 import { type CompositionFragment, parseCompositionFragment } from './lib/fragments.ts'
 import {
   computeGenerated,
@@ -31,23 +22,6 @@ import {
 
 const CHECK = process.argv.includes('--check')
 const GUARDED = process.argv.includes('--guard')
-
-/**
- * A repository view whose generated paths read the proposed files instead of
- * the previous bundle, so a pin bump validates against what generation is
- * about to write rather than the tree it replaces.
- */
-function proposedRepo(files: ReadonlyMap<string, Buffer>): ReturnType<typeof overlayRepo> {
-  return overlayRepo(
-    createFileRepo(rootDir),
-    new Map(
-      [...files].map(([path, content]) => [
-        relative(rootDir, path).replaceAll('\\', '/'),
-        content.toString('utf8'),
-      ]),
-    ),
-  )
-}
 
 function setupVersion(): string {
   const manifestPath = join(setupDir, 'package.json')
@@ -76,19 +50,6 @@ function main(): number {
 
   const defaults = parseDefaults(readFileSync(join(setupDir, 'defaults.yml'), 'utf8'))
   const expected = computeGenerated(pluginRows, defaults, setupVersion(), versions, libraryPackages)
-  // The dependency inventory is the one source of the Host's embedded rows; a
-  // malformed document fails generation instead of shipping a wrong page.
-  const inventory = loadInventory(readFileSync(join(rootDir, INVENTORY_PATH), 'utf8'))
-  expected.set(
-    join(rootDir, INVENTORY_MODULE_PATH),
-    Buffer.from(renderInventoryModule(inventory), 'utf8'),
-  )
-  const inventoryProblems = checkDependencies(inventory, proposedRepo(expected))
-  if (inventoryProblems.length > 0 && !CHECK) {
-    console.error('generated inventory disagrees with its owning source files:')
-    for (const problem of inventoryProblems) console.error(`  ${problem}`)
-    return 1
-  }
 
   if (CHECK) {
     const report = diffGenerated(expected, [SETUP_VENDOR_DIR])

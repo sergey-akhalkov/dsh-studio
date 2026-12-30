@@ -37,6 +37,7 @@ import {
   type RaftStorage,
   type RaftTransport,
 } from '@dsh-studio/mesh-core'
+import type { PlacementLeadershipSnapshot } from './automation-placement.js'
 import {
   applyBoardCommand,
   type BoardCommand,
@@ -412,11 +413,64 @@ export interface LeadReplicationStatus {
   readonly stopped: boolean
 }
 
+// Longer than the default Raft election (2s) and lease (1.5s) windows so a
+// healthy follower's recent active-leader contact is accepted, but short enough
+// that a stale leaderId/contact after lost quorum fails closed.
+const LEADER_QUORUM_STALENESS_MS = 5_000
+
+export function leadershipSnapshotFromReplication(
+  status: LeadReplicationStatus,
+  nodeId: string,
+  replication?: {
+    readonly quorumConfirmedAt?: (maxStalenessMs: number) => number | null
+  },
+): PlacementLeadershipSnapshot {
+  if (status.stopped) return { activeLeader: false }
+  if (status.role === 'leader') {
+    const lease = status.lease
+    if (status.activeLeader && lease !== null && lease.leaderId === nodeId) {
+      return {
+        activeLeader: true,
+        quorum: true,
+        leaderNodeId: nodeId,
+        term: status.term,
+        epoch: lease.epoch,
+      }
+    }
+    return {
+      activeLeader: false,
+      quorum: false,
+      leaderNodeId: null,
+      term: status.term,
+      epoch: null,
+    }
+  }
+  if (status.role === 'follower' && status.leaderId !== null) {
+    let confirmedAt: number | null = null
+    try {
+      confirmedAt = replication?.quorumConfirmedAt?.(LEADER_QUORUM_STALENESS_MS) ?? null
+    } catch {
+      confirmedAt = null
+    }
+    if (confirmedAt !== null) {
+      return {
+        activeLeader: false,
+        quorum: true,
+        leaderNodeId: status.leaderId,
+        term: status.term,
+        epoch: null,
+      }
+    }
+  }
+  return { activeLeader: false, quorum: false, leaderNodeId: null, term: status.term, epoch: null }
+}
+
 /** Structural subset of a shared Raft node used by the lead service. */
 export interface LeadReplicationHost {
   status(): LeadReplicationStatus
   readonly state: LeadReplicatedState
   propose(command: unknown): Promise<ProposalResult>
+  quorumConfirmedAt?(maxStalenessMs: number): number | null
 }
 
 export interface LeadRaftNodeOptions {
@@ -1400,6 +1454,14 @@ export class RemoteAgentsLeadService {
       epoch: active && status.lease !== null ? status.lease.epoch : null,
       leaderNodeId: this.activeLeaderId(status, active),
     }
+  }
+
+  leadershipSnapshot(): PlacementLeadershipSnapshot {
+    return leadershipSnapshotFromReplication(
+      this.replication.status(),
+      this.nodeId,
+      this.replication,
+    )
   }
 
   boardState(): BoardState {

@@ -81,7 +81,7 @@ export interface TraceRecord {
     readonly goalId?: string;
     /** The goal's phase after the change. */
     readonly goalPhase?: string;
-    /** Rounds the goal supervisor started. */
+    /** Rounds the goal driver started. */
     readonly goalRounds?: number;
     /** `work_checkpoint` outcome word; the lists and plan text are dropped. */
     readonly checkpointOutcome?: string;

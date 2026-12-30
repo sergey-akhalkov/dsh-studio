@@ -170,6 +170,8 @@ describe('managed Explore guidance asset', () => {
     expect(guidance).toContain(
       'missing capability, assumed or future API, unavailable source, unresolved critical assumption or unapproved change to another repository or project',
     )
+    expect(guidance).toContain('is not a selectable variant; record the unsatisfied prerequisite')
+    expect(guidance).not.toContain('is a blocker, not a variant')
     expect(guidance).toContain('Only options implementable within those boundaries are selectable')
     expect(guidance).toContain(
       'When collaboration is suspended or Codex is unavailable, the lead-only draft keeps the same evidence threshold and discloses the limitation',

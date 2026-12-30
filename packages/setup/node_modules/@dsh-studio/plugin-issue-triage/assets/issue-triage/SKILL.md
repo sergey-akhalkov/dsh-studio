@@ -232,7 +232,7 @@ deferred, C closed`), and the decisions the owner must make: which drafts to pro
 | More valid issues than the cap            | draft three, defer the rest with deferral comments                            |
 | The marker already exists                 | skip the comment; the run is idempotent                                       |
 | A worker proposes a change directory      | discard it; drafts live only under `.dsh/issue-triage/drafts/`                |
-| Spec review finds blocking gaps           | record the findings; independent spec review decides readiness, not the run   |
+| Spec review returns findings              | record the findings; independent spec review decides readiness, not the run   |
 | A verdict rests on a text claim           | downgrade to `needs-info` and name the missing command                        |
 | A duplicate's canonical issue is closed   | keep it open as `needs-change` and name the release that fixed it, or ask     |
 

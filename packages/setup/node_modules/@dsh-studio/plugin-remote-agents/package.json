@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-remote-agents",
-  "version": "11.0.0-rc120",
+  "version": "11.0.0-rc123",
   "description": "Remote DSH agents cluster: paired PCs, one leader, durable helper sessions on workers, and cluster administration",
   "license": "MIT",
   "icon": "./icon.svg",
@@ -41,7 +41,7 @@
     "@deepseek-ai/cordis": "~4.3.0"
   },
   "dependencies": {
-    "@dsh-studio/mesh-core": "11.0.0-rc120"
+    "@dsh-studio/mesh-core": "11.0.0-rc123"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.3.0",
@@ -65,6 +65,7 @@
     "@deepseek-ai/dsh-subagent": "0.4.0-rc.1",
     "@deepseek-ai/dsh-system-prompt": "0.4.0-rc.1",
     "@deepseek-ai/dsh-tool-registry-native": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-tool-schedule": "0.4.0-rc.1",
     "@deepseek-ai/dsh-tools": "0.4.0-rc.1",
     "@deepseek-ai/dsh-typert-protocol": "0.4.0-rc.1",
     "@deepseek-ai/dsh-util-time": "0.4.0-rc.1",

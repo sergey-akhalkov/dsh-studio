@@ -85,6 +85,7 @@ export interface ClusterReplicationHost {
     status(): RaftStatus;
     readonly state: ClusterReplicatedState;
     propose(command: unknown): Promise<ProposalResult>;
+    quorumConfirmedAt(maxStalenessMs: number): number | null;
 }
 export interface RemoteAgentsClusterOptions {
     /** Owner-protected state directory, for example `$DSH_HOME/remote-agents`. */

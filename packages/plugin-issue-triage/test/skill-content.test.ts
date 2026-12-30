@@ -122,6 +122,11 @@ describe('issue-triage skill content', () => {
     expect(skill).not.toContain('openspec new change')
   })
 
+  it('records spec review findings without calling them blockers', () => {
+    expect(prose).toContain('Spec review returns findings')
+    expect(prose).not.toContain('Spec review finds blocking gaps')
+  })
+
   it('makes every GitHub write lead-only, marked, and idempotent', () => {
     expect(prose).toContain('Only the lead writes to GitHub')
     expect(prose).toContain('a rerun must not post a second triage comment')

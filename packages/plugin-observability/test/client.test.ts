@@ -2382,7 +2382,7 @@ function richReport(range: 'session' | 'week' = 'session'): Report {
     configured: parseRows({
       rows: [
         {
-          id: 'goal-continuity',
+          id: 'goal-loop',
           label: 'Goal continuity',
           kind: 'signal',
           goal: 'Keep one goal across human messages',
@@ -2498,7 +2498,7 @@ function cohortMetrics(overrides: Partial<Scorecard['treated']> = {}): Scorecard
 
 function scorecardFixture(overrides: Partial<Scorecard> = {}): Scorecard {
   return {
-    rowId: 'goal-continuity',
+    rowId: 'goal-loop',
     label: 'Goal continuity',
     goal: 'Keep one goal across human messages',
     eligibilityDeclared: true,
@@ -3022,7 +3022,7 @@ describe('sub-views, outcome tiles, tasks, and hypotheses', () => {
       (element) => element.type === 'button' && childText(element) === 'scorecard.rowDetail',
     )
     ;(link?.props.onClick as (() => void) | undefined)?.()
-    expect(opened).toEqual(['goal-continuity'])
+    expect(opened).toEqual(['goal-loop'])
   })
 
   it('formats a negative delta once and words an unavailable comparison', () => {
@@ -3091,7 +3091,7 @@ describe('sub-views, outcome tiles, tasks, and hypotheses', () => {
         sessionTitle: 'Fix the parser',
         start: NOW - 60 * MINUTE,
         end: NOW - 50 * MINUTE,
-        firedRows: ['goal-continuity'],
+        firedRows: ['goal-loop'],
       }),
       episodeFixture({
         id: 'session-1#2',
@@ -3192,15 +3192,15 @@ describe('sub-views, outcome tiles, tasks, and hypotheses', () => {
       pluginSelect?.props.onChange as
         | ((event: { currentTarget: { value: string } }) => void)
         | undefined
-    )?.({ currentTarget: { value: 'goal-continuity' } })
-    expect(plugins).toEqual(['goal-continuity'])
-    tree = render({ key: 'start', direction: -1 }, 'all', 'goal-continuity')
+    )?.({ currentTarget: { value: 'goal-loop' } })
+    expect(plugins).toEqual(['goal-loop'])
+    tree = render({ key: 'start', direction: -1 }, 'all', 'goal-loop')
     expect(rowIds(tree)).toEqual(['session-1#1'])
 
     const firstRowButton = nodesOf(nodesOf(tree, 'tbody')[0], 'button')[0]
     ;(firstRowButton?.props.onClick as (() => void) | undefined)?.()
     expect(selected).toEqual(['session-1#1'])
-    tree = render({ key: 'start', direction: -1 }, 'all', 'goal-continuity', 'session-1#1')
+    tree = render({ key: 'start', direction: -1 }, 'all', 'goal-loop', 'session-1#1')
     expect(childText(tree)).toContain('tasks.detail')
     expect(childText(tree)).toContain('tasks.tokenPerStep')
   })

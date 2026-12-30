@@ -132,10 +132,10 @@ The repository SHALL provide a dogfood command that verifies installation on a t
 - **WHEN** the migrated owner profile's patch retains a retired adapter or guidance override and the orphaned `dsh-setup-delegation-rules` entry while every active owner-patched row keeps its effective config
 - **THEN** the run accepts both retired overrides and reports no failure for either
 
-#### Scenario: Legacy goal row accepted as retired, active current row still required
+#### Scenario: Removed goal rows accepted as retired, active current row still required
 
-- **WHEN** the owner profile's patch still targets `dsh-setup-goal-continuity`, the composed copy has no row with that id, and every active owner-patched row including `dsh-studio-goal-continuity` keeps its effective config
-- **THEN** the dogfood check accepts the legacy row as retired, warns that its owner config is not migrated automatically, and still fails when an active owner-patched row disappears
+- **WHEN** the owner profile's patch still targets `dsh-setup-goal-continuity` or the removed `dsh-studio-goal-continuity`, the composed copy has neither row, and every active owner-patched row including `dsh-studio-goal-loop` keeps its effective config
+- **THEN** the dogfood check accepts those retired rows, warns when the legacy `dsh-setup-goal-continuity` row is present that its owner config is not migrated automatically, and still fails when an active owner-patched row disappears
 
 #### Scenario: Packed installation copied
 
@@ -173,8 +173,8 @@ The setup bundle MUST declare as package dependencies every repository plugin pa
 
 #### Scenario: Harness-provided preset declaration
 
-- **WHEN** the setup patch contains a `preset-goal-reviewer` declaration that names `@deepseek-ai/dsh-agent-preset` and Harness-provided read-only tool plugins
-- **THEN** the setup manifest does not declare those Harness packages as dependencies, the declaration mounts, and the goal-continuity gate applies the reviewer allowlist
+- **WHEN** the setup patch contains a `preset-goal-validator` declaration that names `@deepseek-ai/dsh-agent-preset` and Harness-provided read-only tool plugins
+- **THEN** the setup manifest does not declare those Harness packages as dependencies, the declaration mounts, and the goal-loop validator scope applies the read-only allowlist
 
 ### Requirement: Generated composition patch
 
@@ -410,39 +410,39 @@ A repository plugin package MAY declare an exact-pinned third-party runtime depe
 - **WHEN** a configuration-only row mounts a package that the Harness installation provides
 - **THEN** the setup does not declare that package as a dependency, exactly as the existing dependency-containment rule requires
 
-### Requirement: Read-only reviewer preset
+### Requirement: Read-only validator preset
 
-The setup patch SHALL include a `preset-goal-reviewer` declaration from the goal-continuity fragment. The declaration SHALL expose only read-only tools and no write-capable tool. The goal-continuity gate SHALL apply the reviewer-scoped allowlist through the reviewer child's own scope; inherited global mutation tools MUST be filtered. The preset SHALL NOT rely on the session sandbox. A profile MAY override it; the gate treats a missing or non-read-only preset as unavailable.
+The setup patch SHALL include a `preset-goal-validator` declaration from the goal-loop fragment. The declaration SHALL expose only read-only tools and no write-capable tool. The goal-loop validator scope SHALL apply the validator-scoped allowlist through the validator child's own scope; inherited global mutation tools MUST be filtered. The preset SHALL NOT rely on the session sandbox. A profile MAY override it; the goal-loop validator scope still restricts any validator child with the `goal-validator` preset to read-only tools.
 
 #### Scenario: Fresh installation
 
 - **WHEN** the setup is installed into a profile with no preset override
-- **THEN** the composed profile contains `preset-goal-reviewer`, the preset exposes only read-only tools, and the gate applies the reviewer allowlist to the child
+- **THEN** the composed profile contains `preset-goal-validator`, the preset exposes only read-only tools, and the goal-loop validator scope applies the read-only allowlist to the child
 
 #### Scenario: Inherited global tools
 
 - **WHEN** `delegate`, `edit`, `write`, and `pwsh` are mounted globally in the profile
-- **THEN** the gate's child-scope allowlist exposes none of them
+- **THEN** the validator child-scope allowlist exposes none of them
 
 #### Scenario: Mutation attempt is denied
 
-- **WHEN** the reviewer running under the preset attempts a mutation route
+- **WHEN** the validator running under the preset attempts a mutation route
 - **THEN** the tool is unknown or denied
 
 #### Scenario: Sandbox independence
 
 - **WHEN** the parent session has an explicit `danger-full-access` override
-- **THEN** the reviewer's effective tool surface is still the read-only allowlist, because the allowlist and not the sandbox is the enforcement
+- **THEN** the validator's effective tool surface is still the read-only allowlist, because the allowlist and not the sandbox is the enforcement
 
 #### Scenario: Profile override
 
-- **WHEN** the profile patch overrides or disables `preset-goal-reviewer`
-- **THEN** the profile declaration wins and the gate uses it only while its effective tool surface is read-only, otherwise treats the review as unavailable
+- **WHEN** the profile patch overrides or disables `preset-goal-validator`
+- **THEN** the profile declaration wins and the goal-loop validator scope still restricts any validator child with the `goal-validator` preset to read-only tools
 
 #### Scenario: Single setup bundle
 
 - **WHEN** the setup bundle is installed without a separate preset bundle
-- **THEN** the preset declaration is present and the composed profile selects it through the goal-continuity gate
+- **THEN** the preset declaration is present and the composed profile selects it through the goal-loop validator
 
 ### Requirement: Installer Hindsight phase
 
@@ -611,7 +611,7 @@ defaults SHALL name the same repository.
 #### Scenario: Current rows and sections
 
 - **WHEN** the composition fragments, the generated patches, and the guidance plugins are inspected
-- **THEN** every current row id that uses the `dsh-setup-` prefix starts with `dsh-studio-`, the approved Harness-owned `preset-goal-reviewer` row keeps its id, and the four guidance prompt sections start with `dsh-studio:`
+- **THEN** every current row id that uses the `dsh-setup-` prefix starts with `dsh-studio-`, the approved Harness-owned `preset-goal-validator` row keeps its id, and the four guidance prompt sections start with `dsh-studio:`
 
 #### Scenario: Installer defaults
 

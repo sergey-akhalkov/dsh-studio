@@ -23,7 +23,10 @@ plugin injects `schedule` and `automationPlacement`, then uses:
 - `createLeaderTask(request)` to create a Schedule task with a `new_once` or `new` target (default
   `new_once`) and register it as leader-only;
 - `setLeaderOnly(taskId)` / `clear(taskId)` for an existing local task;
-- `isLeaderOnly(taskId)` / `list()` to read local marks.
+- `isLeaderOnly(taskId)` / `list()` to read local marks;
+- `leadershipSnapshot()` for the current `{activeLeader, quorum?, leaderNodeId?, term?, epoch?}`
+  snapshot, and `suppressionObservations()` / `acknowledgeSuppressions(ids)` for retained
+  structured suppression observations.
 
 Marks live in `<stateDir>/automation-placement.json` on that PC and survive restarts; deploy a
 marked copy on each PC that should be able to run the task. Service errors carry a stable
@@ -41,6 +44,35 @@ pending reminders proceed as ordinary deliveries. It claims no exactly-once exec
 leader changes or control of overlapping occurrences. Unrecognized Schedule-format Messages are
 left unchanged with a warning. Reminder parsing is pinned to DSH `0.4.0-rc.1`.
 
+Each suppressed leader-only reminder records one observation in
+`<stateDir>/placement-observations.json` with `id`, local `taskId`, Schedule `messageId` /
+`occurrenceAt` when parsed, the leadership snapshot, `recordedAt`, and a `cause` of
+`non-leader-active-leader`, `no-active-leader`, `no-quorum`, or `unknown`. Observations survive
+restart, replay until acknowledged, and acknowledgement persists the remaining records; an
+unacknowledged record is never dropped on write failure. A failing snapshot getter, observation
+read, or observation write warns and leaves the suppression decision and Schedule state unchanged.
+A temporary journal read failure keeps new observations pending without overwriting the file and
+merges them with the retained records once the file is readable again.
+
+## Cluster setup status
+
+The cluster service maintains the durable profile-level setup record from `@dsh-studio/mesh-core` at
+`<stateDir>/placement-setup.json` (schema 1: `status` `configured`/`unconfigured`,
+`previouslyConfigured`, optional `clusterId`/`removalId`, `updatedAt`). Configure and managed join
+write `configured`; disable and local reset write `unconfigured` with prior-configuration evidence
+and a new `removalId`, and reset keeps the record file. Restart/start does not rewrite an existing
+record. Consumers read it through `readClusterSetupStatus(stateDir)` without activating this plugin;
+valid `cluster.json`/`identity.json` state derives `configured` when the record is absent, and
+corrupt or inconsistent state reads `unknown`. Cluster files are validated with the runtime's
+required fields and matching identity key pair; contradictory records and writes fail closed.
+
+`runtime.leadershipSnapshot()` and the lead service expose observed leadership from replication
+state: an active local leader reports `activeLeader: true`, `quorum: true` and its own node id; a
+follower observing an active leader reports `activeLeader: false`, `quorum: true` and the leader id;
+a follower/worker whose `leaderId` lacks a recent confirmed active-leader contact
+(`quorumConfirmedAt`) fails closed with `quorum: false` and no leader id; lost quorum reports
+`quorum: false`, and an unavailable/stopped runtime reports no quorum observation.
+
 For live acceptance only, `@dsh-studio/plugin-remote-agents/canary` exports a Host entry that
 creates `canary-leader` and `canary-all` tasks with `new_once` and 60-second-or-longer `every`
 timing. Mount it in a throwaway test profile with optional `stateDir` and `intervalSeconds`
@@ -48,3 +80,31 @@ configuration; it is not part of the shipped setup and leaves task cleanup to th
 
 Activation states, pairing, owner-device authority, approvals, backup/restore and first-version
 limits are documented in [`remote-agents.md`](../../remote-agents.md).
+
+## Root-session tools transport
+
+While this plugin is active, its Host publishes the optional `remoteRootSessionTransport` service
+consumed by `@dsh-studio/plugin-session-tools`; when the plugin is disabled or absent, remote
+root-session calls fail explicitly as unavailable and never create a local fallback session. The
+Host registers authenticated mesh RPCs `remote-agents.root-session.catalog`, `.spawn`, `.prompt`,
+`.wait`, `.stop`, and `.ownerCommand`. Ordinary root-session operations require peer trust,
+non-revocation, matching node/cluster/profile/instance address, a registered target workspace
+(within this plugin's configured workspace access), and a valid forwarded caller grant. They do not
+require a leader lease, quorum, or bound lead session; existing lead-bound board tools keep their
+own authority. Forwarded caller grants and child policies must carry finite remaining depth,
+expiry, quota, and target/workspace scope, with child depth reduced by one and expiry/scope inside
+the parent; malformed, inflated, expired, or out-of-scope assertions are refused before any
+session or grant change. The target Host records the reduced child grant in memory and returns the
+real session identity; caller lineage remains owner/plugin metadata, not native subagent parentage.
+
+Owner grant, revocation, and Automation-policy commands use the Host POST route
+`/api/plugins/dsh-studio-remote-agents/session-tools` (and the matching `sessionTools.command`
+verification action on `/admin/begin`). The owning Host verifies current
+owner-device proof bound to `session-tools.owner-command`, the owning node, cluster, and command
+payload against fresh quorum-confirmed owner trust, rejects replayed, altered, expired, untrusted,
+or revoked proof, and calls only its own `sessionSpawnAuthority` after verification; model tools
+never expose grant or policy mutation. Native Workspaces/UI read-model routes, board lifecycle,
+helper sessions, and lead binding are unchanged by this transport. Root-session service errors use
+the `session-spawn-authority` codes plus `invalid-delegation`, `owner-proof-required`,
+`invalid-proof`, `proof-replayed`, `trust-unconfirmed`, `unconfigured`, and mesh
+`not-trusted`/`node-revoked`/`address-mismatch` failures.

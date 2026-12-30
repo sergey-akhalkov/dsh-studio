@@ -22,6 +22,14 @@ export interface GoalLoopHost {
     };
     readonly goals: {
         get(agent: Agent): GoalView | undefined;
+        create(agent: Agent, request: {
+            readonly objective: string;
+            readonly maxGoalRounds?: number;
+        }): GoalView;
+        edit(agent: Agent, ref: GoalRef, request: {
+            readonly objective?: string;
+            readonly maxGoalRounds?: number;
+        }): GoalView;
         resume(agent: Agent, ref: GoalRef): GoalView;
         block(agent: Agent, ref: GoalRef, reason: {
             code: string;
@@ -38,7 +46,7 @@ export interface GoalLoopDeps {
     readonly now?: () => number;
     readonly setTimer?: (callback: () => void, ms: number) => unknown;
     readonly clearTimer?: (handle: unknown) => void;
-    readonly validate?: (request: ValidationRequest) => Promise<ValidationOutcome>;
+    readonly validate?: (request: ValidationRequest) => Promise<ValidatorOutcome>;
 }
 export interface ColdDiscoveryServices {
     readonly sessionController?: {
@@ -75,11 +83,12 @@ export interface RecentAction {
     readonly output: string;
 }
 export interface ValidationRequest {
-    readonly kind: 'blocked' | 'audit';
+    readonly kind: 'blocked' | 'audit' | 'resume';
     readonly agent: Agent;
     readonly goal: GoalView;
     readonly reason: string;
     readonly diagnostics: readonly RecentAction[];
+    readonly directMessages?: readonly string[];
     readonly signal?: AbortSignal;
 }
 export type ValidationOutcome = {
@@ -93,14 +102,32 @@ export type ValidationOutcome = {
     readonly kind: 'unavailable';
     readonly detail: string;
 };
+export type ResumeOutcome = {
+    readonly kind: 'allow';
+    readonly reason: string;
+} | {
+    readonly kind: 'deny';
+    readonly reason: string;
+} | {
+    readonly kind: 'unavailable';
+    readonly detail: string;
+};
+export type ValidatorOutcome = ValidationOutcome | ResumeOutcome;
+export interface DirectMessageEvidence {
+    readonly id?: string;
+    readonly text: string;
+    readonly attachments: boolean;
+}
 /** Whether a persisted session ends with an unfinished goal. */
 export declare function coldSessionHasUnfinishedGoal(events: readonly SessionEvent[]): boolean;
 /** Prompt for a fresh-context validator. It sees only bounded runtime evidence and the workspace. */
 export declare function buildValidationPrompt(request: ValidationRequest): string;
 /** Strictly parse one validator answer. Extra prose, malformed JSON, or a missing plan never authorize a stop. */
 export declare function parseValidationVerdict(text: string): ValidationOutcome;
+/** Strictly parse one resume validator answer; malformed or ambiguous output never allows resume. */
+export declare function parseResumeVerdict(text: string): ResumeOutcome;
 /** Build the production validator: one fresh, read-only child on another model invocation. */
-export declare function createSubagentValidator(getSubagents: () => unknown): (request: ValidationRequest) => Promise<ValidationOutcome>;
+export declare function createSubagentValidator(getSubagents: () => unknown): (request: ValidationRequest) => Promise<ValidatorOutcome>;
 /** Restrict validator children to read-only inspection before their first step. */
 export declare function installValidatorScope(ctx: Context): void;
 export declare function correctiveMessage(outcome: Extract<ValidationOutcome, {
@@ -138,6 +165,7 @@ export declare class GoalLoopRuntime {
     private evaluate;
     private diagnostics;
     private reviewStop;
+    private reviewResume;
     /** One audit transition shared by explicit blocked calls and periodic no-loop checks. */
     private audit;
     private beginPeriodicAudit;
@@ -152,6 +180,10 @@ export declare class GoalLoopRuntime {
         goal?: GoalView;
     }): void;
     onSessionEvent(sessionId: string, event: SessionEvent): void;
+    onLlmStream<T>(options: {
+        readonly sessionId?: string;
+        readonly signal?: AbortSignal;
+    }, next: () => AsyncIterable<T>): AsyncIterable<T>;
     preTool(exec: ToolExecution, next: () => Promise<PreToolDecision>): Promise<PreToolDecision>;
     /** Read-only compatibility surface for the optional Loop Guard hook. */
     service(): {

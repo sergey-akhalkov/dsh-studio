@@ -1,4 +1,5 @@
 import { type AdapterResourceSlot, type NodeRole, type OwnerProofVerifier, type PairingInvitation, type TrustedNode } from '@dsh-studio/mesh-core';
+import type { PlacementLeadershipSnapshot } from './automation-placement.js';
 import type { BoardCommand, BoardCommandResult, BoardState } from './board.js';
 import { type AdminCaller, type ClusterLifecycleStatus, type ClusterRaftOptions, type ClusterRuntimeFactory, type OwnerRegistrationVerifier, RemoteAgentsCluster } from './cluster.js';
 import { PendingInteractionBridge } from './interaction-bridge.js';
@@ -6,6 +7,7 @@ import { RemoteJoinCoordinator } from './join.js';
 import { type LeadSessionHost, RemoteAgentsLeadService } from './lead.js';
 import { type HostNetworkConfig, type HostNetworkDiscoveryConfig } from './network.js';
 import { type RemoteReadModelOptions, RemoteSessionReadModel } from './read-model.js';
+import { type RemoteRootSessionTransportPort, type RootSessionServices } from './root-session-transport.js';
 import { type RemoteSessionUiKind, type RemoteSessionUiSnapshot, type SessionUiHostSurfaces } from './session-ui.js';
 import { type LeadCaller, type LeaderLeaseStatus, type OrchestrationLeadService, type OrchestrationWorkers, type RemoteAgentToolRegistry } from './tools.js';
 import type { WorkerOwnerTrustProvider, WorkerSupervisor } from './worker.js';
@@ -140,6 +142,7 @@ export interface RemoteAgentsHostOptions {
     readonly localWorkerInfo?: RemoteAgentsLocalWorkerInfo;
     readonly isTrustedNode?: (nodeId: string) => boolean;
     readonly isRevokedNode?: (nodeId: string) => boolean;
+    readonly rootSessionServices?: RootSessionServices;
     readonly logger?: {
         warn(message: string): void;
     };
@@ -173,11 +176,16 @@ export declare class RemoteAgentsHostRuntime implements OrchestrationLeadService
     private readModelKey;
     private readonly watchDisposers;
     private readonly watchTimers;
+    private readonly rootSessionBridge;
     /** Actual loopback/LAN listener port while configured and running. */
     get networkPort(): number | undefined;
     /** True while the configured UDP discovery socket is running. */
     get discoveryListening(): boolean;
     constructor(options: RemoteAgentsHostOptions);
+    /** Optional authenticated transport consumed by plugin-session-tools for paired targets. */
+    get remoteRootSessionTransport(): RemoteRootSessionTransportPort;
+    /** Apply one owner-signed grant or policy command on this owning Host. */
+    applyRootSessionOwnerCommand(command: unknown, proof: unknown): Promise<unknown>;
     start(): Promise<ClusterLifecycleStatus>;
     stop(): Promise<void>;
     /** Real-session read model for this configured Host. */
@@ -188,10 +196,11 @@ export declare class RemoteAgentsHostRuntime implements OrchestrationLeadService
     /** Watch a remote session for this peer so its pending interactions are bridged. */
     touchRemoteWatch(from: string, sessionId: string): Promise<void>;
     /** Send one authenticated request to a paired peer over the running mesh. */
-    requestPeer<T>(nodeId: string, method: string, params: unknown, timeoutMs?: number): Promise<T>;
+    requestPeer<T>(nodeId: string, method: string, params: unknown, timeoutMs?: number, signal?: AbortSignal): Promise<T>;
     /** Lead-session authority for the currently configured cluster; refuses while unconfigured. */
     get lead(): RemoteAgentsLeadService;
     leaseStatus(): LeaderLeaseStatus;
+    leadershipSnapshot(): PlacementLeadershipSnapshot;
     resolveLeadCaller(input: {
         readonly sessionId: string;
         readonly nodeId?: string;

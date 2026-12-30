@@ -174,6 +174,9 @@ describe('generated reviewer routing block', () => {
       'Host registration alone does not prove a tool is callable in this session',
     )
     expect(block).toContain('findings')
+    expect(block).toContain('Return PASS or FINDINGS')
+    expect(block).toContain('must-fix or optional')
+    expect(block).toContain('user-only dependency')
     expect(block).toContain('self-review')
     expect(block).toContain('never self-review or write PASS')
     expect(block).toContain('preferred reviewer, the actual reviewer and the reason')
