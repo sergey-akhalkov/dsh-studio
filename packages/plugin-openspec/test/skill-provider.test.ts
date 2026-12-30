@@ -658,7 +658,12 @@ describe('openspec plugin skills', () => {
       'A finding is called a blocker only when the defect itself is a user-only dependency.',
     )
     expect(text).toContain('Must-fix findings name location, concrete failure and required repair')
-    expect(text).toContain('optional style comments never block PASS')
+    expect(text).toContain(
+      'style and optional simplification comments are never must-fix and never block PASS',
+    )
+    expect(text).toContain(
+      'in-scope simplifications required to fix a defect or requirement violation block PASS',
+    )
     expect(text).toContain('are must-fix regardless of P0/P1')
     expect(text).toContain(
       'Two same-class finding rounds return to design, involving the user only for a user-only decision',
@@ -725,7 +730,7 @@ describe('openspec plugin skills', () => {
     expect(text).toContain('audits final rendered UI and whole user journey')
     expect(text).toContain('product consistency')
     expect(text).toContain(
-      'concrete visible defects and justified in-scope simplifications block PASS',
+      'concrete visible defects and in-scope simplifications required to fix a defect or requirement violation block PASS',
     )
     expect(text).toContain('need repair/re-review after code changes')
     expect(text).toContain('GIF pass is a final first-time-user audit')

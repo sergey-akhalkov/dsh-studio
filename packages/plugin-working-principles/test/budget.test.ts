@@ -31,6 +31,6 @@ describe('working-principles fallback contract', () => {
     expect(contract).toContain('Blocker: no authorized agent route remains')
     expect(contract).toContain('Findings, missing tests, FAIL, red CI')
     expect(contract).toContain('Keep goals for status/acks')
-    expect(contract).toContain('resume validated-stop only after confirming')
+    expect(contract).toContain('resume validated-stop only after direct user confirmation')
   })
 })

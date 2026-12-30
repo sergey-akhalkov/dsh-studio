@@ -25,10 +25,11 @@ describe('working-principles fallback prompt', () => {
 
   it('keeps goal reconciliation and validated-stop resume rules compact', () => {
     expect(contract).toContain('Keep goals for status/acks')
-    expect(contract).toContain('edit only on scope change')
+    expect(contract).toContain('edit only on new scope/constraints')
+    expect(contract).toContain('keeping the original request where it still applies')
     expect(contract).toContain('complete satisfied auto-goals this turn')
     expect(contract).toContain(
-      'resume validated-stop only after confirming its dependency resolved',
+      'resume validated-stop only after direct user confirmation that its dependency resolved',
     )
   })
 

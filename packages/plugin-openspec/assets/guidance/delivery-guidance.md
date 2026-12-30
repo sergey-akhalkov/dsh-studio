@@ -17,9 +17,9 @@
 
 ### Interface criteria and feasibility
 
-For UI/CLI/API/tool/skill design, apply Don't Make Me Think: make state, next action, outcome and
-recovery self-evident; cover first-run/empty/loading/success/error states; errors
-name cause/next action, preserve input/state, retry/undo; reuse shipped components/tokens/patterns
+For UI/CLI/API/tool/skill design, apply Don't Make Me Think: make state, next action, outcome,
+recovery self-evident; cover empty/loading/success/error states; errors
+name cause/next action, preserve state, retry/undo; reuse shipped components/tokens
 and product-consistent pixel-perfect UI.
 
 For UX-affecting changes, show at least three complete, structurally different journey variants and
@@ -46,7 +46,7 @@ approves neither plan nor elaboration. Reference/UX changes need renewed user ap
 ### Author and reviewer independence
 
 - Lead authors/repairs plan unless user names another author. Reviewer is fresh read-only, not
-  plan author; a Codex plan gets lead or another fresh context review. Codex may research/review.
+  plan author; a Codex plan gets lead or another fresh context review.
 - Before any Codex call and before every reviewer call, including Claude, Subagent, a fallback and
   a repeated round, replace credentials, tokens, keys and secret values with synthetic markers and
   name the redacted categories without exposing values.
@@ -66,9 +66,9 @@ approves neither plan nor elaboration. Reference/UX changes need renewed user ap
    does not require runtime reproduction of not-yet-built
    behavior, but inspects existing contracts and returns FINDINGS for missing capability, unresolved
    mandatory prerequisite or unapproved/unavailable external change even when recorded upstream.
-3. Must-fix findings name location, concrete failure and required repair; optional style comments
-   never block PASS. Conformance gaps, approved-result contradictions and supported-behavior risks
-   are must-fix regardless of P0/P1.
+3. Must-fix findings name location, concrete failure and required repair; style and optional
+   simplification comments are never must-fix and never block PASS. Conformance gaps,
+   approved-result contradictions and supported-behavior risks are must-fix regardless of P0/P1.
 4. Author repairs cause. Reviewers get changed inputs/prior findings, reusing context when supported
    or a fresh non-author session; never re-review unchanged inputs. Two same-class finding rounds
    return to design, involving the user only for a user-only decision; no cap grants PASS.
@@ -84,8 +84,8 @@ approves neither plan nor elaboration. Reference/UX changes need renewed user ap
 ### Task shape and lanes
 
 - Lanes are top-level `## N.` with owned paths; independent lanes name paths in headings, else
-  one constraint (hot file, generated output, serial gate). Shared/generated files, full gates and
-  contracts stay in serial tail. Parallel lanes use separate worktrees
+  one constraint (hot file, generated output, serial gate). Shared/generated files and full gates
+  stay in serial tail. Parallel lanes use separate worktrees
   with disjoint paths, state and environment; commit frozen shared contracts first.
 - Each lane ends with tracked `N.x Lane review` for its implementation tasks; check it only after
   independent PASS covers all (one-task lane reuses it). It verifies tasks,
@@ -136,7 +136,8 @@ Neither pass starts repo-wide or architectural restructuring; use a separate cha
    reference; missing evidence or unexplained differences block PASS unless the user approved the
    deviation in `design.md` and current spec review covers it. It also audits final rendered UI and
    whole user journey for Don't Make Me Think and product consistency; concrete visible defects and
-   justified in-scope simplifications block PASS and need repair/re-review after code changes.
+   in-scope simplifications required to fix a defect or requirement violation block PASS and need
+   repair/re-review after code changes.
    First round full; later rounds check changes and prior findings. Code, merge, conflict,
    base or comparison-evidence changes invalidate PASS. Record comparison matrix and
    verdict in `reviews/integration-review.md`. No PR before PASS.
