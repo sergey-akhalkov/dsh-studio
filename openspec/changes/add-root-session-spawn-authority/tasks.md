@@ -77,7 +77,7 @@ Tracked tasks are implementation work only; planning review is recorded separate
   `packages/plugin-session-tools/README.md`; run
   `DSH_SKIP_UPDATE=1 pnpm exec biome check --write packages/plugin-session-tools/README.md` and
   `DSH_SKIP_UPDATE=1 pnpm validate:repo` and confirm the documented service/tool names match code.
-- [ ] 1.5 Lane review: an independent read-only reviewer checks tasks 1.1-1.4, the lane diff, tests,
+- [x] 1.5 Lane review: an independent read-only reviewer checks tasks 1.1-1.4, the lane diff, tests,
   pinned DSH contracts, grant/quota/revocation semantics, Schedule pre-step, the full-lifecycle
   multi-session load scenario, and failure/unload paths; record reviewer/session, commit, verdict,
   findings, and closure in `openspec/changes/add-root-session-spawn-authority/reviews/lane-1.md`.
@@ -123,7 +123,7 @@ Tracked tasks are implementation work only; planning review is recorded separate
   native UI behavior are unchanged; run
   `DSH_SKIP_UPDATE=1 pnpm exec biome check --write packages/plugin-remote-agents/README.md` and
   `DSH_SKIP_UPDATE=1 pnpm validate:repo`; verify documented RPC/service names match code.
-- [ ] 2.5 Lane review: an independent read-only reviewer checks tasks 2.1-2.4, the lane diff, tests,
+- [x] 2.5 Lane review: an independent read-only reviewer checks tasks 2.1-2.4, the lane diff, tests,
   mesh/owner-proof contracts, remote failure paths, board/native-UI preservation, and the
   full-lifecycle scenario; record reviewer/session, commit, verdict, findings, and closure in
   `openspec/changes/add-root-session-spawn-authority/reviews/lane-2.md`. Verify the record is PASS
@@ -142,7 +142,7 @@ Tracked tasks are implementation work only; planning review is recorded separate
   transport mechanisms without changing behavior, contracts, or tests; if code changes, refresh the
   affected lane reviews and rerun their checks. Verify by diff inspection and affected Vitest runs;
   record the result in the integration review.
-- [ ] 3.3 Build the conformance matrix in
+- [x] 3.3 Build the conformance matrix in
   `openspec/changes/add-root-session-spawn-authority/reviews/integration-review.md` mapping every
   delta requirement and scenario, every proposal goal, the full-lifecycle multi-session load
   scenario, and the no-UI/no-remote-agents boundary to source, tests, commands, and observed

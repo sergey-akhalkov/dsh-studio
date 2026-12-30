@@ -30,9 +30,18 @@ dumps were transmitted.
   Affected tests: 59 passed (`packages/plugin-session-tools/test/host`,
   `root-session-transport.test.ts`, `root-session-tools-integration.test.ts`). This commit has not
   yet received a fresh PASS review.
+- `lane1-final2` on `9197817ee69506cc5942547bbc0817edf66852e1`: **FAIL**. Quota regression, B3 and
+  B5 confirmed closed; B7 still lacked a true full Host restart and active pre-restart grants.
+- `lane1-final3` on `a06b5775ea6ba2c23c3934b296fe21b1fdba0e30`: **PASS**. B7 closed by a single
+  combined real-entry lifecycle test that disposes both Host Contexts and restarts them from
+  persisted state, verifies active owner/child/automation grants before restart disappear, keeps
+  suspended policies, preserves ordinary input/listener/receipts, exercises new/new_once queued
+  deliveries, retarget/restore, pending tool work and fresh occurrences, and restores the pinned
+  session history. Commands: lane-1 host suite 39/39 PASS; combined lifecycle test PASS.
+- `lane1-final4` on `c88b65807243179d9c3e7cfc49d909e31fa3a0e6`: **PASS**. Fresh read-only Codex
+  confirmation on the final tree; lane-1 production code and combined B7 test unchanged from
+  `a06b5775e`, lane-1 host suite 39/39 PASS and combined lifecycle PASS, no blockers.
 
 ## Verdict
 
-**FAIL / open.** All functional P1 code findings were fixed and regression-tested; task 1.5 remains
-blocked on B7 (mandatory combined full-lifecycle scenario) and a fresh read-only review of the
-final quota fix. Task 1.5 is intentionally not ticked.
+**PASS.** Tasks 1.1-1.4 and task 1.5 are satisfied on `c88b65807`; all blocking findings are closed.

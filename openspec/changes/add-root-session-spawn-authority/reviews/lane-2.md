@@ -27,9 +27,21 @@ dumps were transmitted.
   transport test missing (mesh-core suite covers expiry but was not run in lane check).
 - Test typecheck annotations fixed in `87828acb3a633f07915c31072b72e0256ca9fcc8`; no production
   behavior change. Final quota fix `879b9f368` is lane 1 only.
+- Coverage expansion in `9197817ee69506cc5942547bbc0817edf66852e1`; `lane2-final2` **FAIL**:
+  full Host restart still reused the old Context/promises and helper adapter remained synthetic.
+- `lane2-final3` on `a06b5775ea6ba2c23c3934b296fe21b1fdba0e30`: **FAIL**. Full Host Context
+  restart verified with persisted storage/session logs and fresh authorities; helper still used
+  `makeNodeServices`-backed synthetic events despite real `NodeAdapter`.
+- `lane2-final4` on `c88b65807243179d9c3e7cfc49d909e31fa3a0e6`: **PASS**. Fresh read-only Codex
+  review confirmed both blockers closed: both Hosts mount on the real DSH base harness and the
+  live `WorkerSupervisor`/`NodeAdapter` use real AgentLoop, SessionStore, SessionData and workspace
+  services; the real helper agent executes the prompt, returns its assistant response and records
+  `turn/end`. Full Context restart, active pre-restart grants loss, persisted suspension, cold
+  pinned-session resume, no-quorum ordinary sessions with board refusal, native routes, real
+  board/lead operations, owner-proof expiry/persist failure/workspace-root/access-change cases all
+  verified. Command: transport 13 + integration 13 + API 19 = 45/45 PASS on `c88b65807`.
 
 ## Verdict
 
-**FAIL / open.** Remote transport and owner-proof implementation P1 findings are closed and
-targeted tests pass (11 transport, 9 cross-plugin integration, 19 API), but task 2.5 remains blocked
-on task 2.3 integration coverage. Task 2.5 is intentionally not ticked.
+**PASS.** Tasks 2.1-2.4 and task 2.5 are satisfied on `c88b65807`; all P1 and blocking coverage
+findings are closed.
