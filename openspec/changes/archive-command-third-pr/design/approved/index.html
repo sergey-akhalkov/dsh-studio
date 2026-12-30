@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Прототип · Вариант A — Команда → третьй PR</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --proto-bg: #101011;
+    --proto-panel: #171718;
+    --proto-border: #2b2b2d;
+    --proto-text: #f0f0f0;
+    --proto-muted: #a4a4a8;
+    --proto-accent: #8ab4ff;
+    --dsh-bg: #1b1b1c;
+    --dsh-card: #252526;
+    --dsh-card-border: #3a3a3c;
+    --dsh-text: #ececec;
+    --dsh-muted: #a5a5a8;
+    --dsh-green: #6bd68a;
+    --dsh-amber: #f0c674;
+    --dsh-blue: #8ab4ff;
+    --dsh-composer: #202021;
+    --dsh-btn-border: #47474a;
+    --font: "Segoe UI", "Inter", system-ui, -apple-system, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { min-height: 100%; }
+  body { margin: 0; background: var(--proto-bg); color: var(--proto-text); font-family: var(--font); font-size: 14px; line-height: 1.45; }
+  button { font: inherit; color: inherit; }
+  .proto-shell { max-width: 1180px; margin: 0 auto; padding: 22px 24px 32px; }
+  .proto-head { display: flex; flex-wrap: wrap; gap: 10px 20px; align-items: flex-start; justify-content: space-between; margin-bottom: 18px; }
+  .proto-kicker { display: inline-block; font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--proto-accent); margin-bottom: 6px; }
+  h1 { margin: 0 0 6px; font-size: 22px; font-weight: 600; letter-spacing: -.01em; }
+  .proto-sub { margin: 0; max-width: 760px; color: var(--proto-muted); font-size: 13px; }
+  .proto-note { font-size: 12px; color: var(--proto-muted); border: 1px solid var(--proto-border); background: var(--proto-panel); padding: 8px 10px; border-radius: 8px; max-width: 310px; }
+  .proto-grid { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 20px; align-items: start; }
+  .dsh-frame { background: var(--dsh-bg); border: 1px solid var(--proto-border); border-radius: 14px; min-height: 660px; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 18px 50px rgba(0,0,0,.35); }
+  .dsh-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 16px; border-bottom: 1px solid #28282a; color: var(--dsh-muted); font-size: 12px; }
+  .dsh-brand { display: inline-flex; align-items: center; gap: 8px; color: #d6d6d8; font-weight: 600; }
+  .dsh-brand i { width: 8px; height: 8px; border-radius: 50%; background: var(--dsh-blue); display: inline-block; }
+  .dsh-chat { flex: 1; display: flex; flex-direction: column; gap: 14px; padding: 22px clamp(16px, 5vw, 46px) 10px; overflow-y: auto; }
+  .msg { max-width: 640px; font-size: 14px; line-height: 1.55; }
+  .msg.user { align-self: flex-end; background: #2a2b30; border: 1px solid #36373d; border-radius: 14px; padding: 8px 14px; color: #ededf0; font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 12.5px; overflow-wrap: anywhere; }
+  .msg.assistant { align-self: flex-start; color: var(--dsh-text); }
+  .msg.assistant p { margin: 0 0 9px; overflow-wrap: anywhere; }
+  .msg.assistant p:last-child { margin-bottom: 0; }
+  .pr-link { display: flex; flex-direction: column; gap: 2px; margin: 8px 0 10px; border: 1px solid #34353a; border-radius: 10px; background: #202124; padding: 9px 12px; max-width: 570px; }
+  .pr-link strong { font-weight: 600; color: #cfe0ff; overflow-wrap: anywhere; }
+  .pr-link span { font-size: 12px; color: var(--dsh-muted); overflow-wrap: anywhere; }
+  .dsh-dock { padding: 0 clamp(14px, 5vw, 46px) 18px; display: flex; flex-direction: column; gap: 10px; align-items: center; }
+  .os-card { width: 100%; max-width: 620px; background: var(--dsh-card); border: 1px solid var(--dsh-card-border); border-radius: 12px; padding: 11px 13px 12px; display: flex; flex-direction: column; gap: 7px; transition: opacity 140ms ease; }
+  .os-card.is-archived { opacity: .88; }
+  .os-head { display: flex; align-items: center; gap: 7px; min-width: 0; flex-wrap: wrap; }
+  .os-mark { display: inline-flex; width: 15px; height: 15px; flex: none; color: #d8d8dc; }
+  .os-mark svg { width: 15px; height: 15px; }
+  .os-app { font-size: 12px; font-weight: 600; color: #dedee1; }
+  .os-name { font-size: 12px; color: var(--dsh-muted); overflow-wrap: anywhere; }
+  .os-badge { margin-left: auto; font-size: 11.5px; font-weight: 500; padding: 2px 8px; border-radius: 6px; border: 1px solid transparent; white-space: nowrap; }
+  .os-badge.ok { color: var(--dsh-green); background: rgba(107, 214, 138, .12); border-color: rgba(107,214,138,.28); }
+  .os-badge.warn { color: var(--dsh-amber); background: rgba(240, 198, 116, .1); border-color: rgba(240,198,116,.28); }
+  .os-badge.neutral { color: #c8c8cc; background: rgba(200,200,204,.08); border-color: rgba(200,200,204,.22); }
+  .os-phases { display: flex; flex-wrap: wrap; gap: 4px 9px; font-size: 11.5px; color: #8d8d92; }
+  .phase { white-space: nowrap; }
+  .phase.done { color: var(--dsh-green); }
+  .phase.active { color: #f2f2f3; }
+  .phase.warn { color: var(--dsh-amber); }
+  .os-status-row { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; justify-content: space-between; }
+  .os-status { margin: 0; font-size: 12.5px; line-height: 1.45; color: #e6e6e8; max-width: 520px; }
+  .os-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  .os-btn { background: transparent; border: 1px solid var(--dsh-btn-border); border-radius: 7px; color: #dedee1; font-size: 12px; padding: 4px 9px; cursor: pointer; }
+  .os-btn:hover { background: #2f2f31; }
+  .os-btn.archive-draft { border-color: #4b6da0; color: #cfe0ff; }
+  .os-btn.archive-draft:hover { background: #253449; }
+  .composer { width: 100%; max-width: 620px; background: var(--dsh-composer); border: 1px solid #343436; border-radius: 13px; padding: 11px 12px 8px; color: #86868a; }
+  .composer-ph { font-size: 13px; padding-bottom: 14px; }
+  .composer-draft { font-size: 13px; padding-bottom: 14px; color: #ededf0; font-family: ui-monospace, "Cascadia Code", Consolas, monospace; overflow-wrap: anywhere; }
+  .composer-foot { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; font-size: 11.5px; color: #b0b0b4; }
+  .composer-foot .grow { flex: 1; }
+  .composer-plus { width: 21px; height: 21px; border-radius: 50%; border: 1px solid #46464a; display: inline-flex; align-items: center; justify-content: center; color: #d4d4d8; }
+  .composer-send { border: 1px solid #3f5f8f; background: #21334d; color: #dbe8ff; border-radius: 7px; padding: 3px 9px; font-size: 11.5px; cursor: pointer; }
+  .composer-send:hover { background: #29405f; }
+  .panel-screen { width: 100%; max-width: 640px; align-self: center; margin-top: 6px; display: flex; flex-direction: column; gap: 12px; }
+  .panel-screen-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding-bottom: 6px; border-bottom: 1px solid #2d2d30; }
+  .panel-title { font-size: 14px; font-weight: 600; color: #e6e6e8; }
+  .panel-tabs { display: flex; gap: 12px; font-size: 12px; color: #8f8f94; }
+  .panel-tabs .active { color: #f0f0f2; border-bottom: 2px solid #8ab4ff; padding-bottom: 3px; }
+  .panel-change-card { background: var(--dsh-card); border: 1px solid var(--dsh-card-border); border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 9px; }
+  .panel-hint { margin: 0; font-size: 12px; color: var(--dsh-muted); line-height: 1.45; }
+  .panel-meta { margin: 0; font-size: 11.5px; color: #8f8f94; font-family: ui-monospace, "Cascadia Code", Consolas, monospace; overflow-wrap: anywhere; }
+  .aside { display: flex; flex-direction: column; gap: 14px; }
+  .panel-side { border: 1px solid var(--proto-border); background: var(--proto-panel); border-radius: 12px; padding: 13px; }
+  .panel-side h2 { margin: 0 0 9px; font-size: 11px; letter-spacing: .07em; text-transform: uppercase; color: var(--proto-muted); font-weight: 600; }
+  .scenario-list { display: flex; flex-direction: column; gap: 5px; }
+  .scenario-btn { text-align: left; border: 1px solid transparent; background: transparent; color: #c9c9cd; border-radius: 7px; padding: 7px 9px; cursor: pointer; font-size: 12.5px; display: flex; align-items: center; gap: 7px; }
+  .scenario-btn:hover { background: #222224; color: #f0f0f2; }
+  .scenario-btn[aria-current="true"] { background: #25272b; border-color: #3a3d44; color: #fff; }
+  .scenario-btn .dot { width: 6px; height: 6px; border-radius: 50%; background: #5b5b60; flex: none; }
+  .scenario-btn[aria-current="true"] .dot { background: var(--proto-accent); }
+  .state-note { margin: 0; color: #d4d4d8; font-size: 13px; }
+  .owner-actions { display: flex; flex-direction: column; gap: 7px; }
+  .owner-btn { text-align: left; border: 1px solid #3c4048; background: #222429; border-radius: 8px; padding: 8px 10px; cursor: pointer; font-size: 12.5px; color: #f1f1f3; text-decoration: none; display: flex; flex-direction: column; gap: 2px; }
+  .owner-btn:hover { background: #2b2e35; border-color: #4b515d; }
+  .owner-btn.primary { border-color: #496a98; background: #1e2d42; }
+  .owner-btn.primary:hover { background: #24374f; }
+  .owner-btn small { color: #aeb2ba; font-size: 11.5px; }
+  .footer-note { margin: 14px 2px 0; color: #7f7f84; font-size: 11.5px; }
+  :focus-visible { outline: 2px solid var(--dsh-blue); outline-offset: 2px; }
+  @media (max-width: 920px) {
+    .proto-grid { grid-template-columns: 1fr; }
+    .aside { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+    .dsh-frame { min-height: 560px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
+  }
+</style>
+</head>
+<body>
+<div class="proto-shell">
+  <header class="proto-head">
+    <div>
+      <span class="proto-kicker">Прототип · Вариант A · иллюстративный прототип</span>
+      <h1>Команда → третьй PR</h1>
+      <p class="proto-sub">Владелец проверил релиз и вводит /openspec-archive-change. Агент сам сверяет факты, закрывает подтверждённые closeout-задачи, синкает спеки, архивирует изменение и открывает PR #3. Владелец только смержит его.</p>
+    </div>
+    <div class="proto-note">Демо-данные: change <code>redesign-owner-access-dock</code>; PR #123 (план) и #124 (реализация) уже в main; релиз v11.0.0-rc137 проверен; осталась closeout-задача 2.8. Всё — симуляция состояний.</div>
+  </header>
+  <main class="proto-grid">
+    <section class="dsh-frame" aria-label="Фрагмент DSH: чат и OpenSpec">
+      <div class="dsh-top"><span class="dsh-brand"><i></i>DeepSeek Harness</span><span id="top-right">redesign-owner-access-dock</span></div>
+      <div class="dsh-chat" id="chat" aria-live="polite"></div>
+      <div class="dsh-dock">
+        <section class="os-card" id="card" aria-label="Строка состояния OpenSpec"></section>
+        <div class="composer" id="composer" aria-label="Поле ввода"></div>
+      </div>
+    </section>
+    <aside class="aside">
+      <section class="panel-side">
+        <h2>Сценарий</h2>
+        <div class="scenario-list" id="scenario-list" role="group" aria-label="Состояния сценария"></div>
+      </section>
+      <section class="panel-side">
+        <h2>Что происходит</h2>
+        <p class="state-note" id="state-note" aria-live="polite"></p>
+      </section>
+      <section class="panel-side">
+        <h2>Действие владельца</h2>
+        <div class="owner-actions" id="owner-actions"></div>
+      </section>
+      <button type="button" class="owner-btn" id="reset-btn"><span>Сбросить сценарий</span></button>
+    </aside>
+  </main>
+  <p class="footer-note">Откройте этот файл в Edge. Прототип не читает и не изменяет проект — он показывает только состояния интерфейса.</p>
+</div>
+<script>
+  const VARIANT = {"file":"variant-a-archive-command.html","tag":"Прототип · Вариант A","title":"Команда → третьй PR","subtitle":"Владелец проверил релиз и вводит /openspec-archive-change. Агент сам сверяет факты, закрывает подтверждённые closeout-задачи, синкает спеки, архивирует изменение и открывает PR #3. Владелец только смержит его.","start":"entry","states":{"entry":{"navLabel":"До команды","nav":true,"chat":[{"role":"assistant","text":"PR #124 в main, релиз v11.0.0-rc137 проверен. Введи /openspec-archive-change redesign-owner-access-dock — соберу третий PR: синхронизирую дельту owner-spawn-consent, закрою оставшуюся задачу 2.8 по свидетельству релиза, архивирую изменение и запишу финальные факты."}],"card":{"badge":"Awaiting PR merge","tone":"neutral","donePhases":4,"activePhase":"Verify","status":"Implementation PR awaits the owner to merge it; Verify completes when merged."},"note":"В main запись о merge #124 и релизе пока старая: эти факты внесёт PR #3. Поэтому карточка OpenSpec в основном checkout ещё показывает Verify.","actions":[{"label":"Ввести /openspec-archive-change","hint":"симуляция: владелец отправил команду","primary":true,"to":"working"}]},"working":{"navLabel":"Агент готовит PR","nav":true,"chat":[{"role":"user","text":"/openspec-archive-change redesign-owner-access-dock"},{"role":"assistant","text":"Проверяю предусловия: PR #124 смержен (e40a8fd), релиз v11.0.0-rc137 подтверждён. Закрываю задачу 2.8, синхронизирую owner-spawn-consent в main specs, переношу change в archive и записываю delivery.json. Готовлю PR #126."}],"card":{"badge":"Awaiting PR merge","tone":"neutral","donePhases":4,"activePhase":"Verify","status":"Implementation PR awaits the owner to merge it; Verify completes when merged."},"note":"Агент работает в отдельной ветке от свежего main; main и панель не меняются до merge PR #126.","actions":[{"label":"Показать готовый PR #126","hint":"симуляция: агент закончил","to":"prReady"}]},"prReady":{"navLabel":"PR #3 ждёт merge","nav":true,"chat":[{"role":"user","text":"/openspec-archive-change redesign-owner-access-dock"},{"role":"assistant","text":"PR #126 готов: дельта owner-spawn-consent синхронизирована, задача 2.8 закрыта (10/10), change перенесён в archive, delivery.json содержит #124 merged, релиз rc137 и sync: true.","link":{"title":"#126 Archive redesign-owner-access-dock","meta":"github.com/sergey-akhalkov/dsh-studio/pull/126 · specs synced · 10/10 tasks · final delivery record"},"after":"Смержи PR #126 — после merge изменение станет Done-Done, ручных шагов не останется."}],"card":{"badge":"Awaiting PR merge","tone":"neutral","donePhases":4,"activePhase":"Verify","status":"Implementation PR awaits the owner to merge it; Verify completes when merged."},"note":"Пока PR #126 открыт, main ещё не изменился: архивация, спеки и запись появятся в main только после merge. Это третий и последний PR нормального цикла.","actions":[{"label":"Смержить PR #126","hint":"подтверждает завершение изменения","primary":true,"to":"success"},{"label":"Закрыть PR #126 без merge","to":"cancel"}]},"success":{"navLabel":"Done-Done","nav":true,"chat":[{"role":"assistant","text":"PR #126 смержен. Спека owner-spawn-consent синхронизирована, задача 2.8 закрыта, изменение в архиве; delivery.json: #124 merged, rc137 released, sync: true."}],"card":{"badge":"Done-Done","tone":"ok","donePhases":7,"activePhase":null,"archived":true,"status":"Done-Done: implementation is merged, release is confirmed, specs synced and the change archived."},"note":"Третий PR — последний. Ручного Archive в панели нет: архив, спеки и финальные факты пришли в main одним merge.","actions":[{"label":"Начать сценарий заново","to":"entry"}]},"error":{"navLabel":"Задача не подтверждена","nav":true,"chat":[{"role":"user","text":"/openspec-archive-change redesign-owner-access-dock"},{"role":"assistant","text":"Не могу открыть PR #126: задача 2.8 «Release verification» не подтверждена в rc137. Я не отмечаю её по одной команде — ничего не изменено и не архивировано. Проверь релиз и повтори /openspec-archive-change."}],"card":{"badge":"Awaiting PR merge","tone":"neutral","donePhases":4,"activePhase":"Verify","status":"Implementation PR awaits the owner to merge it; Verify completes when merged."},"note":"Ошибка не меняет main и не архивирует change. Задачи закрываются только по свидетельствам; при реальном пробеле архивация останавливается.","actions":[{"label":"Повторить команду","to":"working"},{"label":"Отложить","to":"cancel"}]},"cancel":{"navLabel":"PR #3 закрыт","nav":true,"chat":[{"role":"assistant","text":"PR #126 закрыт без merge. Изменение осталось активным, main не изменён. Можно снова ввести /openspec-archive-change или начать заново."}],"card":{"badge":"Awaiting PR merge","tone":"neutral","donePhases":4,"activePhase":"Verify","status":"Implementation PR awaits the owner to merge it; Verify completes when merged."},"note":"Данные не потеряны. Можно повторить команду; частично подготовленная ветка/PR переиспользуются без дубликата.","actions":[{"label":"Повторить команду","to":"working"},{"label":"Начать заново","to":"entry"}]}}};
+  const PHASES = ["Explore","Propose","Review","Apply","Verify","Complete","Archive"];
+  const stateButtons = document.getElementById('scenario-list');
+  const stateNote = document.getElementById('state-note');
+  const ownerActions = document.getElementById('owner-actions');
+  const chatEl = document.getElementById('chat');
+  const cardEl = document.getElementById('card');
+  const composerEl = document.getElementById('composer');
+  const topRight = document.getElementById('top-right');
+  let current = VARIANT.start;
+
+  function esc(value) {
+    return String(value).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+  function withBreaks(value) {
+    return esc(value).replace(/\n/g, '<br>');
+  }
+  function renderPhases(card) {
+    return PHASES.map((phase, index) => {
+      let cls = 'future';
+      let mark = '';
+      if (index < card.donePhases) { cls = 'done'; mark = '✓ '; }
+      else if (index === card.donePhases && card.activePhase === phase) {
+        cls = card.activeTone === 'warn' ? 'warn' : 'active'; mark = '• ';
+      }
+      return '<span class="phase ' + cls + '">' + mark + esc(phase) + '</span>';
+    }).join('');
+  }
+  function renderChat(items) {
+    return items.map((item) => {
+      if (item.role === 'user') return '<div class="msg user">' + esc(item.text) + '</div>';
+      let html = '<div class="msg assistant">';
+      if (item.text) html += '<p>' + withBreaks(item.text) + '</p>';
+      if (item.link) {
+        html += '<div class="pr-link"><strong>' + esc(item.link.title) + '</strong><span>' + esc(item.link.meta) + '</span></div>';
+      }
+      if (item.after) html += '<p>' + withBreaks(item.after) + '</p>';
+      html += '</div>';
+      return html;
+    }).join('');
+  }
+  function markSvg() {
+    return '<span class="os-mark" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none"><path d="M8 1.6 13 3.5v4.3c0 3.1-2 5.4-5 6.6-3-1.2-5-3.5-5-6.6V3.5L8 1.6Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/><path d="M5.7 8.1 7.3 9.7l3-3.2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/></svg></span>';
+  }
+  function renderPanel(card, hint) {
+    return '<div class="panel-screen">' +
+      '<div class="panel-screen-head"><span class="panel-title">OpenSpec</span><span class="panel-tabs"><span class="active">Changes</span><span>Specs</span><span>Archive</span></span></div>' +
+      '<article class="panel-change-card">' +
+        '<div class="os-head">' + markSvg() + '<span class="os-app">OpenSpec</span><span class="os-name">redesign-owner-access-dock</span><span class="os-badge ' + card.tone + '">' + esc(card.badge) + '</span></div>' +
+        '<div class="os-phases">' + renderPhases(card) + '</div>' +
+        '<p class="os-status">' + esc(card.status) + '</p>' +
+        '<p class="panel-hint">' + esc(hint) + '</p>' +
+        '<p class="panel-meta">tasks 9/10 · до завершения: PR #3</p>' +
+        '<div class="os-actions"><button type="button" class="os-btn archive-draft" data-to="drafted">Archive…</button></div>' +
+      '</article>' +
+    '</div>';
+  }
+  function renderCard(card) {
+    cardEl.className = 'os-card' + (card.archived ? ' is-archived' : '');
+    cardEl.innerHTML =
+      '<div class="os-head">' + markSvg() + '<span class="os-app">OpenSpec</span><span class="os-name">redesign-owner-access-dock</span><span class="os-badge ' + card.tone + '">' + esc(card.badge) + '</span></div>' +
+      '<div class="os-phases">' + renderPhases(card) + '</div>' +
+      '<div class="os-status-row"><p class="os-status">' + esc(card.status) + '</p></div>';
+  }
+  function renderComposer(state) {
+    if (state.surface === 'panel') { composerEl.style.display = 'none'; return; }
+    composerEl.style.display = 'block';
+    if (state.composerDraft) {
+      composerEl.innerHTML = '<div class="composer-draft">' + esc(state.composerDraft) + '</div>' +
+        '<div class="composer-foot"><span class="composer-plus">+</span><span>Full access</span><span class="grow"></span>' +
+        (state.sendTo ? '<button type="button" class="composer-send" data-to="' + esc(state.sendTo) + '">Send ↵</button>' : '') + '</div>';
+    } else {
+      composerEl.innerHTML = '<div class="composer-ph">Message or run a task, / commands, @ files or sessions</div>' +
+        '<div class="composer-foot"><span class="composer-plus">+</span><span>Full access</span><span class="grow"></span><span>DeepSeek V4.1</span></div>';
+    }
+  }
+  function render() {
+    const state = VARIANT.states[current];
+    if (state.surface === 'panel') {
+      chatEl.innerHTML = renderPanel(state.card, state.panelHint);
+      cardEl.style.display = 'none';
+    } else {
+      chatEl.innerHTML = renderChat(state.chat || []);
+      cardEl.style.display = 'flex';
+      renderCard(state.card);
+    }
+    renderComposer(state);
+    topRight.textContent = state.surface === 'panel' ? 'OpenSpec panel' : 'redesign-owner-access-dock';
+    stateNote.textContent = state.note;
+    stateButtons.querySelectorAll('button').forEach((button) => button.setAttribute('aria-current', button.dataset.state === current ? 'true' : 'false'));
+    ownerActions.innerHTML = '';
+    for (const action of state.actions) {
+      const el = document.createElement('button');
+      el.type = 'button';
+      el.className = 'owner-btn' + (action.primary ? ' primary' : '');
+      el.dataset.to = action.to;
+      el.innerHTML = '<span>' + esc(action.label) + '</span>' + (action.hint ? '<small>' + esc(action.hint) + '</small>' : '');
+      ownerActions.appendChild(el);
+    }
+  }
+  for (const [id, state] of Object.entries(VARIANT.states)) {
+    if (!state.nav) continue;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'scenario-btn';
+    button.dataset.state = id;
+    button.innerHTML = '<span class="dot" aria-hidden="true"></span><span>' + esc(state.navLabel) + '</span>';
+    button.addEventListener('click', () => { current = id; render(); });
+    stateButtons.appendChild(button);
+  }
+  document.addEventListener('click', (event) => {
+    const target = event.target.closest('[data-to]');
+    if (!target) return;
+    const next = target.dataset.to;
+    if (next && VARIANT.states[next]) { current = next; render(); }
+  });
+  document.getElementById('reset-btn').addEventListener('click', () => { current = VARIANT.start; render(); });
+  render();
+</script>
+</body>
+</html>
