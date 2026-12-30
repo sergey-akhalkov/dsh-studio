@@ -388,7 +388,46 @@ export class EmergencyJournal {
     const existingIds = new Set(this.records.map((record) => record.id))
     if (options.id !== undefined && existingIds.has(options.id)) {
       const existing = this.records.find((record) => record.id === options.id)
-      if (existing !== undefined) return existing
+      if (existing !== undefined) {
+        if (
+          existing.status !== 'confirmed' &&
+          existing.reconciliationId === undefined &&
+          options.reconciliationId !== undefined &&
+          options.reconciliationId !== ''
+        ) {
+          const updated: EmergencyJournalCommand = {
+            ...existing,
+            reconciliationId: options.reconciliationId,
+          }
+          const candidateRecords = this.records.map((record) =>
+            record.id === existing.id ? updated : record,
+          )
+          const candidateState = this.materialize(candidateRecords, baseState)
+          const document = documentFrom(
+            this.nodeId,
+            this.nextSeq,
+            candidateRecords,
+            candidateState,
+            this.activeReconciliationId,
+          )
+          try {
+            this.atomicPersist(document)
+          } catch (error) {
+            this.writeFailures += 1
+            this.lastWriteError = error instanceof Error ? error.message : 'unknown write error'
+            throw new EmergencyJournalError(
+              'durable-write-failed',
+              `emergency journal write failed: ${this.lastWriteError}`,
+              { cause: error },
+            )
+          }
+          this.records = candidateRecords
+          this.revision += 1
+          this.materialized = candidateState
+          return updated
+        }
+        return existing
+      }
     }
     const seq = options.seq ?? this.nextSeq
     const id = options.id ?? `${this.nodeId}:${String(seq).padStart(12, '0')}`

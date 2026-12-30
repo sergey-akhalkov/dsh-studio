@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -1436,7 +1436,7 @@ describe('Telegram emergency Hub durable journal', () => {
       logger: fakeLogger(),
     })
     await manager.refresh()
-    await manager.acceptReplay([record222])
+    await manager.acceptReplay([record222], reconciliationId)
     expect(base.state.topics[topicKey('desk', 's1')]?.threadId).toBe(222)
     expect(base.state.supersededTopics.map((topic) => topic.threadId)).toEqual([111])
     expect(
@@ -1707,5 +1707,288 @@ describe('Telegram emergency Hub durable journal', () => {
     ).toBe(idA)
     expect(reloadedJournal.pendingCount).toBe(0)
     expect(reloadedJournal.reconciliationId).toBeUndefined()
+  })
+
+  it('clears a restored zero-pending reconciliation before a new emergency period', async () => {
+    const stateDir = tempDir()
+    const base = { state: emptyHubState() }
+    const record111: EmergencyJournalCommand = {
+      id: 'desk:000000000601',
+      seq: 601,
+      recordedAt: 1,
+      status: 'staged',
+      command: {
+        type: 'topic.bind',
+        topic: {
+          nodeId: 'desk',
+          sessionId: 's1',
+          threadId: 111,
+          title: 'Priority 1',
+          createdAt: 1,
+          state: 'active',
+          originNodeId: 'desk',
+          originPriority: 1,
+          originSeq: 1,
+          originCommandId: 'desk:1',
+        },
+      },
+    }
+    const record222: EmergencyJournalCommand = {
+      id: 'desk:000000000602',
+      seq: 602,
+      recordedAt: 2,
+      status: 'staged',
+      command: {
+        type: 'topic.bind',
+        topic: {
+          nodeId: 'desk',
+          sessionId: 's1',
+          threadId: 222,
+          title: 'Priority 0',
+          createdAt: 2,
+          state: 'active',
+          originNodeId: 'studio',
+          originPriority: 0,
+          originSeq: 1,
+          originCommandId: 'studio:1',
+        },
+      },
+    }
+    const journal = new EmergencyJournal({ stateDir, nodeId: 'desk' })
+    journal.stage(record111.command, base.state, {
+      id: record111.id,
+      seq: record111.seq,
+      recordedAt: record111.recordedAt,
+    })
+    const reconciliationId = journal.ensureReconciliationId(base.state)
+    base.state = applyHubCommand(base.state, {
+      type: 'topic.bind',
+      topic: {
+        nodeId: 'desk',
+        sessionId: 's1',
+        threadId: 111,
+        title: 'Priority 1',
+        createdAt: 1,
+        state: 'active',
+        originNodeId: 'desk',
+        originPriority: 1,
+        originSeq: 1,
+        originCommandId: 'desk:1',
+        reconciliationId,
+      },
+    })
+    journal.markConfirmed([record111.id], base.state)
+
+    // Crash between the last markConfirmed and completeReconciliation.
+    const reloaded = new EmergencyJournal({ stateDir, nodeId: 'desk' })
+    expect(reloaded.pendingCount).toBe(0)
+    expect(reloaded.reconciliationId).toBe(reconciliationId)
+    const clock = fakeClock()
+    const proposed: HubCommand[] = []
+    const manager = new HubCapabilityManager({
+      localNodeId: 'desk',
+      initialVoters: ['desk', 'laptop'],
+      timeoutMs: 100,
+      stateDir,
+      journal: reloaded,
+      baseState: () => base.state,
+      activeLeader: () => ({ nodeId: 'desk', term: 3, epoch: 1 }),
+      proposeRaft: async (command) => {
+        proposed.push(command)
+        base.state = applyHubCommand(base.state, command)
+      },
+      refreshIntervalMs: 0,
+      nowMono: clock.nowMono,
+      nowWall: clock.nowWall,
+      logger: fakeLogger(),
+    })
+    await manager.refresh()
+    expect(reloaded.reconciliationId).toBeUndefined()
+    expect(manager.ownership().servingAllowed).toBe(true)
+
+    // A new period's topic must not reuse the completed identity and displace the committed binding.
+    reloaded.stage(record222.command, base.state)
+    await manager.refresh()
+    const newTopic = proposed.find(
+      (command): command is Extract<HubCommand, { type: 'topic.bind' }> =>
+        command.type === 'topic.bind' && command.topic.threadId === 222,
+    )
+    expect(newTopic?.topic.reconciliationId).toBeDefined()
+    expect(newTopic?.topic.reconciliationId).not.toBe(reconciliationId)
+    expect(base.state.topics[topicKey('desk', 's1')]?.threadId).toBe(111)
+    expect(base.state.supersededTopics.some((topic) => topic.threadId === 222)).toBe(true)
+  })
+
+  it('blocks serving and retries completion after a restored reconciliation write failure', async () => {
+    const stateDir = tempDir()
+    const base = { state: emptyHubState() }
+    const record111: EmergencyJournalCommand = {
+      id: 'desk:000000000701',
+      seq: 701,
+      recordedAt: 1,
+      status: 'staged',
+      command: {
+        type: 'topic.bind',
+        topic: {
+          nodeId: 'desk',
+          sessionId: 's1',
+          threadId: 111,
+          title: 'Priority 1',
+          createdAt: 1,
+          state: 'active',
+          originNodeId: 'desk',
+          originPriority: 1,
+          originSeq: 1,
+          originCommandId: 'desk:1',
+        },
+      },
+    }
+    const seed = new EmergencyJournal({ stateDir, nodeId: 'desk' })
+    seed.stage(record111.command, base.state, {
+      id: record111.id,
+      seq: record111.seq,
+      recordedAt: record111.recordedAt,
+    })
+    const reconciliationId = seed.ensureReconciliationId(base.state)
+    base.state = applyHubCommand(base.state, {
+      type: 'topic.bind',
+      topic: {
+        nodeId: 'desk',
+        sessionId: 's1',
+        threadId: 111,
+        title: 'Priority 1',
+        createdAt: 1,
+        state: 'active',
+        originNodeId: 'desk',
+        originPriority: 1,
+        originSeq: 1,
+        originCommandId: 'desk:1',
+        reconciliationId,
+      },
+    })
+    seed.markConfirmed([record111.id], base.state)
+
+    let failWrites = true
+    const fs: EmergencyJournalFs = {
+      exists: (path) => existsSync(path),
+      readFile: (path) => readFileSync(path, 'utf8'),
+      writeFile: (path, data) => {
+        if (failWrites) throw new Error('disk full')
+        writeFileSync(path, data, 'utf8')
+      },
+      rename: (source, target) => {
+        if (failWrites) throw new Error('disk full')
+        renameSync(source, target)
+      },
+    }
+    const reloaded = new EmergencyJournal({ stateDir, nodeId: 'desk', fs })
+    const clock = fakeClock()
+    const manager = new HubCapabilityManager({
+      localNodeId: 'desk',
+      initialVoters: ['desk', 'laptop'],
+      timeoutMs: 100,
+      stateDir,
+      journal: reloaded,
+      baseState: () => base.state,
+      activeLeader: () => ({ nodeId: 'desk', term: 3, epoch: 1 }),
+      proposeRaft: async () => undefined,
+      refreshIntervalMs: 0,
+      nowMono: clock.nowMono,
+      nowWall: clock.nowWall,
+      logger: fakeLogger(),
+    })
+    await manager.refresh()
+    expect(reloaded.reconciliationId).toBe(reconciliationId)
+    expect(manager.ownership().servingAllowed).toBe(false)
+    expect(reloaded.status().writeFailures).toBe(1)
+
+    failWrites = false
+    await manager.refresh()
+    expect(reloaded.reconciliationId).toBeUndefined()
+    expect(manager.ownership().servingAllowed).toBe(true)
+  })
+
+  it('attaches a missing origin id to an already copied record before re-transfer replay', async () => {
+    const stateDir = tempDir()
+    const base = { state: emptyHubState() }
+    const idA = 'reconciliation-a'
+    const idB = 'reconciliation-b'
+    base.state = applyHubCommand(base.state, {
+      type: 'topic.bind',
+      topic: {
+        nodeId: 'desk',
+        sessionId: 's1',
+        threadId: 111,
+        title: 'Priority 1',
+        createdAt: 1,
+        state: 'active',
+        originNodeId: 'desk',
+        originPriority: 1,
+        originSeq: 1,
+        originCommandId: 'desk:1',
+        reconciliationId: idA,
+      },
+    })
+    const record222: EmergencyJournalCommand = {
+      id: 'desk:000000000801',
+      seq: 801,
+      recordedAt: 2,
+      status: 'staged',
+      command: {
+        type: 'topic.bind',
+        topic: {
+          nodeId: 'desk',
+          sessionId: 's1',
+          threadId: 222,
+          title: 'Priority 0',
+          createdAt: 2,
+          state: 'active',
+          originNodeId: 'studio',
+          originPriority: 0,
+          originSeq: 1,
+          originCommandId: 'studio:1',
+        },
+      },
+    }
+    const receiverJournal = new EmergencyJournal({ stateDir, nodeId: 'laptop' })
+    // Preliminary copy without origin metadata, while the receiver has its own unfinished batch.
+    receiverJournal.stage(record222.command, base.state, {
+      id: record222.id,
+      seq: record222.seq,
+      recordedAt: record222.recordedAt,
+    })
+    receiverJournal.adoptReconciliationId(idB, base.state)
+    const clock = fakeClock()
+    const proposed: HubCommand[] = []
+    const manager = new HubCapabilityManager({
+      localNodeId: 'laptop',
+      initialVoters: ['laptop', 'desk'],
+      timeoutMs: 100,
+      stateDir,
+      journal: receiverJournal,
+      baseState: () => base.state,
+      activeLeader: () => ({ nodeId: 'laptop', term: 4, epoch: 1 }),
+      proposeRaft: async (command) => {
+        proposed.push(command)
+        base.state = applyHubCommand(base.state, command)
+      },
+      refreshIntervalMs: 0,
+      nowMono: clock.nowMono,
+      nowWall: clock.nowWall,
+      logger: fakeLogger(),
+    })
+    const ack = await manager.acceptReplay([record222], idA)
+    expect(ack).toEqual({ accepted: [record222.id], raftApplied: [record222.id] })
+    expect(base.state.topics[topicKey('desk', 's1')]?.threadId).toBe(222)
+    expect(base.state.supersededTopics.map((topic) => topic.threadId)).toEqual([111])
+    const topicCommand = proposed.find(
+      (command): command is Extract<HubCommand, { type: 'topic.bind' }> =>
+        command.type === 'topic.bind' && command.topic.threadId === 222,
+    )
+    expect(topicCommand?.topic.reconciliationId).toBe(idA)
+    const reloaded = new EmergencyJournal({ stateDir, nodeId: 'laptop' })
+    expect(
+      reloaded.allCommands().find((record) => record.id === record222.id)?.reconciliationId,
+    ).toBe(idA)
   })
 })

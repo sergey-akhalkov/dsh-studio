@@ -343,6 +343,15 @@ export class HubCapabilityManager {
     }
     if (
       ownership.localIsOwner &&
+      this.pendingForeignBatch === undefined &&
+      this.reconciliationPending === 0 &&
+      this.journal.pendingCount === 0 &&
+      this.journal.reconciliationId !== undefined
+    ) {
+      return { ...ownership, servingAllowed: false }
+    }
+    if (
+      ownership.localIsOwner &&
       ownership.mode === 'raft-leader' &&
       (this.journal.pendingCount > 0 || this.replaying)
     ) {
@@ -899,6 +908,7 @@ export class HubCapabilityManager {
             snapshot = this.controller.evaluate()
           }
         }
+        this.maybeCompleteReconciliation()
         let ownership = this.effectiveFrom(hubOwnership(snapshot))
         this.updateEmergencyLease(ownership)
         const remoteOwner =
