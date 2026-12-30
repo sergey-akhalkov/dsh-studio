@@ -269,6 +269,7 @@ export function classifyGoalContinuation(
     const data = event.data as unknown as Record<string, unknown>
     if (event.type === 'turn/start') {
       goalRound = undefined
+      technicalRoundGoal = undefined
       continue
     }
     if (event.type === 'user/message') {
@@ -338,6 +339,7 @@ export function classifyGoalContinuation(
       const reason = data.reason as { kind?: unknown; reason?: { kind?: unknown } } | undefined
       if (reason?.kind === 'completed') {
         goalRound = undefined
+        technicalRoundGoal = undefined
       } else if (reason?.kind === 'aborted' && reason.reason?.kind === 'user') {
         ownerStopped = true
         ownerPaused = false
@@ -346,7 +348,8 @@ export function classifyGoalContinuation(
         technicalRoundGoal = undefined
       } else if (reason?.kind === 'aborted' && reason.reason?.kind === 'disposed') {
         goalRound = undefined
-      } else {
+        technicalRoundGoal = undefined
+      } else if (reason?.kind === 'aborted') {
         if (
           goalRound?.goalId !== undefined &&
           goalRound.revision !== undefined &&
@@ -355,7 +358,13 @@ export function classifyGoalContinuation(
         ) {
           technicalRoundGoal = goalRound
         }
+        else {
+          technicalRoundGoal = undefined
+        }
         goalRound = undefined
+      } else {
+        goalRound = undefined
+        technicalRoundGoal = undefined
       }
     }
   }

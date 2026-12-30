@@ -1385,6 +1385,29 @@ describe('scheduled automation goals', () => {
         },
       ] as never),
     ).toMatchObject({ recoverable: false, reason: 'owner-paused' })
+    expect(
+      classifyGoalContinuation([
+        {
+          type: 'goal/change',
+          data: {
+            operation: 'create',
+            goal: { id: 'g', revision: 1, objective: 'o', phase: 'active' },
+          },
+        },
+        {
+          type: 'user/message',
+          data: { source: { kind: 'goal', goalId: 'g', revision: 1, round: 1 } },
+        },
+        { type: 'turn/end', data: { reason: { kind: 'max-tokens' } } },
+        {
+          type: 'goal/change',
+          data: {
+            operation: 'pause',
+            goal: { id: 'g', revision: 2, objective: 'o', phase: 'paused' },
+          },
+        },
+      ] as never),
+    ).toMatchObject({ recoverable: false, reason: 'owner-paused' })
     for (const code of ['queue-failed', 'prompt-rejected']) {
       expect(
         classifyGoalContinuation([
