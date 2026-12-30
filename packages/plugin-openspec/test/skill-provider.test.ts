@@ -10,6 +10,8 @@ import { OPENSPEC_SKILL_NAMES, OpenSpecSkills, registerOpenSpecSkills } from '..
 const packageDir = fileURLToPath(new URL('..', import.meta.url))
 const guidancePath = join(packageDir, 'assets', 'guidance', 'delivery-guidance.md')
 const guidance = readFileSync(guidancePath, 'utf8')
+const archiveGuidancePath = join(packageDir, 'assets', 'guidance', 'archive-guidance.md')
+const archiveGuidance = readFileSync(archiveGuidancePath, 'utf8')
 const exploreGuidancePath = join(packageDir, 'assets', 'guidance', 'explore-context.md')
 const exploreGuidance = readFileSync(exploreGuidancePath, 'utf8')
 const updateGuidancePath = join(packageDir, 'assets', 'guidance', 'update-polish.md')
@@ -20,6 +22,7 @@ const guidanceSkills = new Set([
   'openspec-update-change',
 ])
 const exploreSkill = 'openspec-explore'
+const archiveSkill = 'openspec-archive-change'
 const tempDirs: string[] = []
 
 afterEach(() => {
@@ -284,6 +287,21 @@ describe('openspec plugin skills', () => {
         expect(definition.content).not.toContain('## DSH Explore collaboration')
         expect(definition.content).not.toContain('Design diff theme asset:')
       }
+      if (candidate.name === archiveSkill) {
+        expect(definition.content).toContain('## OpenSpec archive completion guidance (dsh-studio)')
+        expect(definition.content).toContain(archiveGuidance.trim())
+        expect(
+          definition.content.indexOf('## OpenSpec archive completion guidance (dsh-studio)'),
+        ).toBeGreaterThan(definition.content.indexOf('Body for openspec-archive-change'))
+        expect(
+          definition.content.indexOf('## OpenSpec archive completion guidance (dsh-studio)'),
+        ).toBeLessThan(definition.content.indexOf('DeepSeek Harness adapter:'))
+        expect(definition.content).not.toContain('## OpenSpec delivery guidance (dsh-studio)')
+      } else {
+        expect(definition.content).not.toContain(
+          '## OpenSpec archive completion guidance (dsh-studio)',
+        )
+      }
     }
   })
 
@@ -547,8 +565,8 @@ describe('openspec plugin skills', () => {
     expect(text).toContain('creating it is not entering')
     expect(text).toContain('verify session cwd/branch')
     expect(text).toContain('The code is the only source of truth')
-    expect(text).toContain("merging is the human owner's task")
-    expect(text).toContain('Agents MUST NOT merge either PR')
+    expect(text).toContain('only the owner merges it')
+    expect(text).toContain('Agents MUST NOT merge any PR')
     expect(text).toContain('enable auto-merge')
     expect(text).toContain('report PR links')
     expect(text).toContain('disjoint paths, state and environment')
@@ -573,8 +591,34 @@ describe('openspec plugin skills', () => {
     expect(text).toContain('planPr.mergeCommit')
     expect(text).toContain('not-required')
     expect(text).toContain('owner-confirmed plan merge')
-    expect(text).toContain('records-only PR')
+    expect(text).toContain('/openspec-archive-change <name>')
+    expect(text).toContain('third (archive) PR')
+    expect(text).not.toContain('records-only')
+    expect(text).not.toContain('human-owned')
     expect(text).toContain('Confirmed milestones/Done-Done')
+  })
+
+  it('keeps archive completion guidance within budget and owns the archive rules', () => {
+    expect(Buffer.byteLength(archiveGuidance, 'utf8')).toBeLessThanOrEqual(4096)
+    expect(archiveGuidance).not.toContain('\r')
+    expect(archiveGuidance.endsWith('\n')).toBe(true)
+    expect(archiveGuidance).not.toMatch(/workflows/iu)
+    expect(archiveGuidance).not.toContain('subagent_codex')
+    expect(archiveGuidance).not.toContain('Reviewer routing')
+    const text = archiveGuidance.replace(/\s+/gu, ' ')
+    expect(text).toContain('Applies only to `openspec-archive-change`')
+    expect(text).toContain('/openspec-archive-change <name>')
+    expect(text).toContain('fresh `origin/main`')
+    expect(text).toContain('implementation PR is merged')
+    expect(text).toContain('confirmed release')
+    expect(text).toContain('evidence')
+    expect(text).toContain('Stop')
+    expect(text).toContain('schema 1')
+    expect(text).toContain('sync: true')
+    expect(text).toContain('archive PR')
+    expect(text).toContain('owner merges')
+    expect(text).toContain('resume')
+    expect(text).toContain('reopen')
   })
 
   it('derives update polish audit from current customizations without duplicating policy', () => {
@@ -793,6 +837,7 @@ describe('openspec plugin skills', () => {
       files: string[]
     }
     expect(manifest.files).toContain('assets/guidance/delivery-guidance.md')
+    expect(manifest.files).toContain('assets/guidance/archive-guidance.md')
     expect(manifest.files).toContain('assets/guidance/change-delegation.md')
     expect(manifest.files).toContain('assets/guidance/update-polish.md')
     expect(manifest.files.some((file) => file.startsWith('assets/openspec/'))).toBe(false)
