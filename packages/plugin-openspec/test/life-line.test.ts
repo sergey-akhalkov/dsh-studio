@@ -282,9 +282,9 @@ function milestoneSnapshot(
     archived,
     delivery,
   }
-  if (archived) {
-    session.archivedChange = archivedChange ?? '2026-12-30-add-auth'
-  } else if (includeChange !== false) {
+  const includeChangeView = archived ? includeChange === true : includeChange !== false
+  if (archived) session.archivedChange = archivedChange ?? '2026-12-30-add-auth'
+  if (includeChangeView) {
     session.change = {
       name: 'add-auth',
       status: completed >= total ? 'complete' : 'in-progress',
@@ -1275,6 +1275,7 @@ describe('OpenSpec life line component', () => {
         impl: 'merged',
         completed: 12,
         archived: true,
+        change: true,
       }),
     )
     expect(lifeMarksOf(view.tree)).toEqual(['done', 'done', 'done', 'done', 'done', 'done', 'warn'])
@@ -1290,6 +1291,7 @@ describe('OpenSpec life line component', () => {
         impl: 'merged',
         completed: 12,
         archived: true,
+        change: true,
         sync: true,
       }),
     )
@@ -1306,6 +1308,7 @@ describe('OpenSpec life line component', () => {
         impl: 'merged',
         completed: 12,
         archived: true,
+        change: true,
         sync: true,
         release: true,
       }),
@@ -1321,6 +1324,7 @@ describe('OpenSpec life line component', () => {
         impl: 'merged',
         completed: 12,
         archived: true,
+        change: true,
         sync: true,
         release: true,
         integration: 'stale',
@@ -1330,6 +1334,93 @@ describe('OpenSpec life line component', () => {
     text = textOf(view.tree)
     expect(text).toContain('life.doneDoneStatus')
     expect(text).toContain('life.integrationStaleStatus')
+    view.destroy()
+  })
+
+  it('uses archived task and review facts for milestones, warnings and invalid records', async () => {
+    let view = await renderMilestone(
+      milestoneSnapshot({
+        plan: 'merged',
+        impl: 'merged',
+        completed: 1,
+        total: 2,
+        archived: true,
+        change: true,
+        sync: true,
+        release: true,
+      }),
+    )
+    expect(lifeMarksOf(view.tree)).toEqual([
+      'done',
+      'done',
+      'done',
+      'done',
+      'done',
+      'active',
+      'future',
+    ])
+    let text = textOf(view.tree)
+    expect(text).toContain('life.completeTasksStatus')
+    expect(text).toContain('1 / 2')
+    expect(text).not.toContain('life.doneDone')
+    view.destroy()
+
+    const findingsReview = {
+      ...PASS_REVIEW,
+      canonical: {
+        state: 'findings',
+        reason: 'blocking review findings remain',
+        findings: 'Missing rollback path',
+      },
+      effective: 'findings',
+    }
+    view = await renderMilestone(
+      milestoneSnapshot({
+        plan: 'merged',
+        impl: 'merged',
+        completed: 2,
+        total: 2,
+        archived: true,
+        change: true,
+        sync: true,
+        release: true,
+        review: findingsReview,
+        integration: 'stale',
+      }),
+    )
+    expect(lifeMarksOf(view.tree)).toEqual(['done', 'done', 'done', 'done', 'done', 'done', 'done'])
+    text = textOf(view.tree)
+    expect(text).toContain('life.doneDoneStatus')
+    expect(text).toContain('life.doneDone')
+    expect(text).toContain('life.findingsStatus')
+    expect(text).toContain('life.integrationStaleStatus')
+    view.destroy()
+
+    const invalidError =
+      'openspec/changes/archive/2026-12-30-add-auth/reviews/delivery.json: schema must be 1'
+    view = await renderMilestone(
+      milestoneSnapshot({
+        completed: 2,
+        total: 2,
+        archived: true,
+        change: true,
+        delivery: { mode: 'invalid', error: invalidError },
+      }),
+    )
+    expect(lifeMarksOf(view.tree)).toEqual([
+      'done',
+      'warn',
+      'future',
+      'future',
+      'future',
+      'future',
+      'future',
+    ])
+    text = textOf(view.tree)
+    expect(text).toContain('life.recordInvalidStatus')
+    expect(text).toContain(invalidError)
+    expect(text).toContain('2 / 2')
+    expect(text).not.toContain('life.doneDone')
     view.destroy()
   })
 

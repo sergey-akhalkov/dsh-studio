@@ -48,6 +48,8 @@ import { type DeliveryFact, readDeliveryFact } from './delivery-record.js'
 import { loadExploreContextGuidance } from './explore-guidance.js'
 import {
   type CanonicalAdmission,
+  readArchivedCanonicalAdmission,
+  readArchivedIntegrationAdmission,
   readIntegrationAdmission,
   resolveEffectiveReviewState,
 } from './review-admission.js'
@@ -991,12 +993,41 @@ function registerRoutes(
                     integration = await readIntegrationAdmission(workspace, boundChange)
                   }
                 }
-                if (delivery === undefined && state.archivedChange !== undefined) {
-                  delivery = await readDeliveryFact(
+                if (boundChange === undefined && state.archivedChange !== undefined) {
+                  const archivedName = state.archivedChange
+                  const archivedDelivery = await readDeliveryFact(
                     workspace,
-                    state.archivedChange,
-                    state.archivedChange,
+                    archivedName,
+                    archivedName,
                   )
+                  delivery = archivedDelivery
+                  const membership = await workspaceMembership(reads, workspace, fresh)
+                  const archivedRow = membership.value.archived.find(
+                    (entry) => entry.name === archivedName,
+                  )
+                  if (archivedRow !== undefined) {
+                    const [enriched] = await enrichArchivedChanges(workspace, [archivedRow])
+                    if (enriched !== undefined) {
+                      const baseName = archivedName.replace(/^\d{4}-\d{2}-\d{2}-/u, '')
+                      const canonical = await readArchivedCanonicalAdmission(
+                        workspace,
+                        archivedName,
+                        baseName,
+                      )
+                      change = {
+                        ...enriched,
+                        delivery: archivedDelivery,
+                        review: {
+                          canonical,
+                          effective: canonical.state,
+                          callableReviewer: null,
+                          sessionAvailable: false,
+                          hostAvailable: hostReviewerAvailable(),
+                        },
+                      }
+                      integration = await readArchivedIntegrationAdmission(workspace, archivedName)
+                    }
+                  }
                 }
                 return {
                   specFlow: state.specFlow,

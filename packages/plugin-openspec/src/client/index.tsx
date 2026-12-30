@@ -5645,7 +5645,7 @@ function milestoneLifeView(
   const change = session.change
   const archived = session.archived || session.archivedChange !== undefined
   const started = change !== undefined || archived || session.mode === 'plan'
-  const includeIncomplete = change !== undefined && !archived
+  const includeIncomplete = change !== undefined
   if (delivery.mode === 'invalid') {
     if (!started) {
       return {
@@ -5680,8 +5680,7 @@ function milestoneLifeView(
   const record = delivery.record
   const total = change?.totalTasks ?? 0
   const done = change?.completedTasks ?? 0
-  // A change in the archive folder has already passed its task-complete archive gate.
-  const allTasks = archived ? true : total > 0 && done >= total
+  const allTasks = total > 0 && done >= total
   const planState = record.planPr?.state
   const implementationState = record.implementationPr?.state
   const exploreDone = started

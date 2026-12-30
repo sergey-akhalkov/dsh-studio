@@ -1476,6 +1476,44 @@ describe('change list route', () => {
       release: { state: 'released', version: 'v1.0.0' },
       sync: true,
     })
+    mkdirSync(join(folder, 'reviews'), { recursive: true })
+    writeFileSync(
+      join(folder, 'reviews', 'spec-review.md'),
+      [
+        '# Spec Review',
+        '- **Reviewer**: codex',
+        '- **Session**: reviewer-1',
+        '- **Reviewed Commit**: abcdef0123456789abcdef0123456789abcdef01',
+        '- **Verdict**: FINDINGS',
+        '- **Findings**: Missing rollback path',
+      ].join('\n'),
+    )
+    writeFileSync(
+      join(folder, 'reviews', 'integration-review.md'),
+      [
+        '# Integration Review',
+        '- **Reviewer**: codex',
+        '- **Session**: reviewer-2',
+        '- **Reviewed Commit**: abcdef0123456789abcdef0123456789abcdef02',
+        '- **Verdict**: FINDINGS',
+        '- **Findings**: Stale archive evidence',
+      ].join('\n'),
+    )
+    execFileMock.mockImplementation(
+      (
+        _file: string,
+        args: string[],
+        _options: unknown,
+        callback: (error: Error | null, stdout?: string) => void,
+      ) => {
+        const git = args.slice(2)
+        if (git[0] === 'status' || git[0] === 'ls-files') {
+          callback(null, '')
+          return
+        }
+        callback(new Error('not a git repository'))
+      },
+    )
     const gate = new ReviewGate({
       workspaceOf: () => cwd,
       changesOf: () => ['done-change'],
@@ -1485,15 +1523,41 @@ describe('change list route', () => {
     gate.observeText('s1', '/openspec-apply-change done-change')
     gate.archiveChange('done-change', '2026-12-30-done-change', cwd)
     const harness = routeHarness(new Map([['s1', cwd]]), gate)
-    const response = await harness.route.fetch(
+    const children = spawnQueue()
+    const pending = harness.route.fetch(
       new Request(`http://localhost${CHANGES_ROUTE}?session=s1&life=1&fresh=1`, { method: 'GET' }),
     )
+    for (let index = 0; index < 200 && children.length === 0; index += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    }
+    expect(children.length).toBeGreaterThan(0)
+    complete(
+      children[0],
+      0,
+      listOutput(cwd, [
+        {
+          name: '2026-12-30-done-change',
+          completedTasks: 1,
+          totalTasks: 1,
+          status: 'complete',
+          archived: true,
+        },
+      ]),
+    )
+    const response = await pending
     expect(response.status).toBe(200)
     const body = (await response.json()) as {
       session: {
         archived?: boolean
         archivedChange?: string
         delivery?: Record<string, unknown>
+        change?: {
+          completedTasks?: number
+          totalTasks?: number
+          delivery?: Record<string, unknown>
+          review?: { canonical?: { state?: string } }
+        }
+        integration?: { state?: string }
       }
     }
     expect(body.session.archived).toBe(true)
@@ -1502,6 +1566,71 @@ describe('change list route', () => {
       mode: 'record',
       record: { sync: true, release: { state: 'released', version: 'v1.0.0' } },
     })
+    expect(body.session.change?.completedTasks).toBe(1)
+    expect(body.session.change?.totalTasks).toBe(1)
+    expect(body.session.change?.delivery).toMatchObject({ mode: 'record' })
+    expect(body.session.change?.review?.canonical?.state).toBe('findings')
+    expect(body.session.integration?.state).toBe('findings')
+  })
+
+  it('returns archived task and invalid-record facts without pretending tasks are complete', async () => {
+    const cwd = workspace(true)
+    const folder = writeChange(
+      cwd,
+      '2026-12-30-bad-change',
+      {
+        proposal: '# Why\n\nIncomplete archive.\n',
+        design: '# Design\n\nApproach.\n',
+        tasks: '- [ ] one\n- [ ] two\n',
+        specs: { cap: '# Delta\n' },
+      },
+      true,
+    )
+    writeDelivery(folder, '{broken')
+    const gate = new ReviewGate({
+      workspaceOf: () => cwd,
+      changesOf: () => ['bad-change'],
+      evaluateCanonical: async () => ({ state: 'pass', reason: 'current independent review PASS' }),
+      isReviewerCallable: () => true,
+    })
+    gate.observeText('s1', '/openspec-apply-change bad-change')
+    gate.archiveChange('bad-change', '2026-12-30-bad-change', cwd)
+    const harness = routeHarness(new Map([['s1', cwd]]), gate)
+    const children = spawnQueue()
+    const pending = harness.route.fetch(
+      new Request(`http://localhost${CHANGES_ROUTE}?session=s1&life=1&fresh=1`, { method: 'GET' }),
+    )
+    for (let index = 0; index < 200 && children.length === 0; index += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    }
+    expect(children.length).toBeGreaterThan(0)
+    complete(
+      children[0],
+      0,
+      listOutput(cwd, [
+        {
+          name: '2026-12-30-bad-change',
+          completedTasks: 0,
+          totalTasks: 2,
+          status: 'in-progress',
+          archived: true,
+        },
+      ]),
+    )
+    const response = await pending
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as {
+      session: {
+        archived?: boolean
+        delivery?: { mode?: string; error?: string }
+        change?: { completedTasks?: number; totalTasks?: number }
+      }
+    }
+    expect(body.session.archived).toBe(true)
+    expect(body.session.delivery).toMatchObject({ mode: 'invalid' })
+    expect(body.session.delivery?.error).toContain('bad-change/reviews/delivery.json')
+    expect(body.session.change?.completedTasks).toBe(0)
+    expect(body.session.change?.totalTasks).toBe(2)
   })
 
   it('applies session-scoped review overlay actions through the existing change route', async () => {

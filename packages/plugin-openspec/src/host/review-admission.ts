@@ -530,6 +530,93 @@ export async function readCanonicalAdmission(
   })
 }
 
+/** Read canonical spec-review admission from an archived change folder. */
+export async function readArchivedCanonicalAdmission(
+  workspace: string,
+  archivedName: string,
+  change: string,
+): Promise<CanonicalAdmission> {
+  const changeDir = join(workspace, 'openspec', 'changes', 'archive', archivedName)
+  const collection = await collectPlanInputs(changeDir)
+  if (!collection.complete) {
+    return { state: 'incomplete', reason: collection.missing.join(', ') }
+  }
+  const currentDigest = hashPlanInputs(collection.files)
+  let record: ReviewRecordParse | null = null
+  try {
+    record = parseSpecReviewRecord(
+      await readFile(join(changeDir, 'reviews', 'spec-review.md'), 'utf8'),
+    )
+  } catch {
+    record = null
+  }
+  if (record === null || !record.ok) {
+    return evaluateCanonicalAdmission({
+      complete: true,
+      currentDigest,
+      record,
+      recordCommitted: false,
+      reviewedDigest: null,
+      reviewedCommitResolved: false,
+    })
+  }
+  const recordRel = `openspec/changes/archive/${archivedName}/reviews/spec-review.md`
+  const status = await runGit(['status', '--porcelain', '--', recordRel], workspace)
+  const recordCommitted = typeof status === 'string' && status.trim() === ''
+  const resolved = await runGit(
+    ['rev-parse', '--verify', `${record.reviewedCommit}^{commit}`],
+    workspace,
+  )
+  const reviewedDigest =
+    resolved === null
+      ? null
+      : await planInputDigestAtCommit(workspace, change, String(resolved).trim())
+  return evaluateCanonicalAdmission({
+    complete: true,
+    currentDigest,
+    record,
+    recordCommitted,
+    reviewedDigest,
+    reviewedCommitResolved: resolved !== null && reviewedDigest !== null,
+  })
+}
+
+/**
+ * Archived changes are read-only: their integration record's verdict is the
+ * retained fact, without rechecking it against the moved archive path.
+ */
+export async function readArchivedIntegrationAdmission(
+  workspace: string,
+  archivedName: string,
+): Promise<CanonicalAdmission> {
+  const changeDir = join(workspace, 'openspec', 'changes', 'archive', archivedName)
+  let record: ReviewRecordParse | null = null
+  try {
+    record = parseSpecReviewRecord(
+      await readFile(join(changeDir, 'reviews', 'integration-review.md'), 'utf8'),
+    )
+  } catch {
+    record = null
+  }
+  if (record === null) return { state: 'incomplete', reason: 'no integration review record exists' }
+  if (!record.ok) return { state: 'pending', reason: record.reason }
+  if (record.verdict === 'FINDINGS') {
+    return {
+      state: 'findings',
+      reason: 'blocking review findings remain',
+      reviewer: record.reviewer,
+      reviewedCommit: record.reviewedCommit,
+      findings: record.findings,
+    }
+  }
+  return {
+    state: 'pass',
+    reason: 'archived integration review PASS',
+    reviewer: record.reviewer,
+    reviewedCommit: record.reviewedCommit,
+  }
+}
+
 /**
  * Review records and delivery evidence never make an integration result stale.
  * Everything under a change directory except its plan inputs and approved
