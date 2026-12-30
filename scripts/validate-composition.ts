@@ -464,14 +464,14 @@ function main(): number {
         if (row.includes('config:')) throw new Error('the disabled row carries configuration')
       })
 
-      step('compose the Hindsight row with local defaults', () => {
+      step('compose the Hindsight row with managed runtime defaults', () => {
         const row = rowBlock(dump.stdout, 'dsh-studio-hindsight')
         if (row === '') throw new Error('Hindsight row is missing')
         if (rowHasLine(row, 'disabled: true')) throw new Error('Hindsight row is disabled')
         for (const expected of [
-          'serverMode: self-hosted',
-          'apiUrl: http://127.0.0.1:8888',
-          'autostart: true',
+          'autoStartRuntime: true',
+          'gatewayPort: 43110',
+          'hindsightPort: 43111',
         ]) {
           if (!rowHasLine(row, expected)) throw new Error(`Hindsight row lacks "${expected}"`)
         }
