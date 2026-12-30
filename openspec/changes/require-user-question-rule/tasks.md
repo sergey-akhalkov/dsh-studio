@@ -58,7 +58,7 @@
   `openspec validate require-user-question-rule --strict`, and `pnpm exec biome check` on touched
   files; verify `pnpm build` leaves no diff; record exact results in
   `openspec/changes/require-user-question-rule/reviews/full-gate.md`.
-- [ ] 2.6 Integration review — a fresh read-only reviewer checks the combined tree and conformance
+- [x] 2.6 Integration review — a fresh read-only reviewer checks the combined tree and conformance
   matrix against the delta specs, design, tests and final evidence, and records PASS or blockers in
   `openspec/changes/require-user-question-rule/reviews/integration-review.md`.
 - [x] 2.7 GIF evidence — this change has no UI code changes; the owner explicitly accepted the
