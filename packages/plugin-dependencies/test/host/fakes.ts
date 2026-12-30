@@ -426,6 +426,12 @@ export interface FetchRouteLike {
   fetch(request: Request): Promise<Response>
 }
 
+export interface FakeTimer {
+  readonly callback: () => void
+  readonly delay: number
+  cleared: boolean
+}
+
 export interface FakeHost {
   readonly ctx: HostContextLike
   readonly schedule: ScheduleApi | undefined
@@ -434,8 +440,11 @@ export interface FakeHost {
   readonly routes: FetchRouteLike[]
   readonly tools: Map<string, ToolDefinition>
   readonly listeners: Map<string, Set<(...args: any[]) => unknown>>
+  readonly timers: FakeTimer[]
   setService(name: 'schedule' | 'automationPlacement' | 'workspaceRegistry', value: unknown): void
   emit(event: string, ...args: unknown[]): void
+  fireTimers(): void
+  activeTimerCount(): number
   dispose(): Promise<void>
   callTool(name: string, args: unknown, sessionId?: string): Promise<unknown>
   fetchStatus(): Promise<{ readonly status: number; readonly body: any }>
@@ -459,6 +468,7 @@ export function createFakeContext(
   const routes: FetchRouteLike[] = []
   const tools = new Map<string, ToolDefinition>()
   const listeners = new Map<string, Set<(...args: any[]) => unknown>>()
+  const timers: FakeTimer[] = []
   const cleanups: Array<() => unknown> = []
   const connection =
     options.connection === false
@@ -506,6 +516,13 @@ export function createFakeContext(
     }
   }
   const fiber = { entry: options.entry }
+  const setIntervalFake = (callback: () => void, delay: number): (() => void) => {
+    const timer: FakeTimer = { callback, delay, cleared: false }
+    timers.push(timer)
+    return () => {
+      timer.cleared = true
+    }
+  }
   const inject = (names: readonly string[], callback: (scope: HostContextLike) => void): void => {
     if (names.every((name) => get(name) !== undefined)) callback(scope)
   }
@@ -514,6 +531,7 @@ export function createFakeContext(
     on,
     effect,
     inject,
+    setInterval: setIntervalFake,
     fiber,
   }
   const ctx: HostContextLike = {
@@ -521,6 +539,7 @@ export function createFakeContext(
     on,
     effect,
     inject,
+    setInterval: setIntervalFake,
     fiber,
     logger: () => ({ warn: () => undefined, info: () => undefined }),
   }
@@ -538,11 +557,20 @@ export function createFakeContext(
     routes,
     tools,
     listeners,
+    timers,
     setService(name, value) {
       services[name] = value
     },
     emit(event, ...args) {
       for (const listener of listeners.get(event) ?? []) void listener(...args)
+    },
+    fireTimers() {
+      for (const timer of [...timers]) {
+        if (!timer.cleared) timer.callback()
+      }
+    },
+    activeTimerCount() {
+      return timers.filter((timer) => !timer.cleared).length
     },
     async dispose() {
       for (const cleanup of cleanups.splice(0).reverse()) await cleanup()

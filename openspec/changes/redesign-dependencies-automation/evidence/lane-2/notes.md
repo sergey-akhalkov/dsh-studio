@@ -1,41 +1,79 @@
 # Lane 2 implementation notes
 
-## Runtime evidence seam
+## Host availability intervals and runtime evidence seam
 
-`HostOptions.runtimeEvidence` is an injectable
-`(occurrenceStart, occurrenceEnd) => 'running' | 'offline' | 'unknown'` (sync or async) seam.
-When it is absent, the production default reads `journal.hostStartedAt`, written atomically at
-plugin `apply`/runtime `start()`:
+The journal stores `hostIntervals`: one entry per Host plugin process instance with `id`,
+`startedAt`, optional clean `stoppedAt`, and `lastConfirmedAt` heartbeat. `start()` appends the
+current instance interval; `reconcile()` (including every background tick) updates
+`lastConfirmedAt` and persists the journal even when nothing else changes; `stopHostCleanly()`
+(also invoked by shutdown disposal) records `stoppedAt`. A process that disappears without
+`stoppedAt` is treated as confirmed alive only through its last heartbeat, unproven afterwards.
 
-- `hostStartedAt <= occurrenceStart` → `running` (the current Host process already ran for the
-  whole acceptance window);
-- `hostStartedAt > occurrenceEnd` → `offline` (the Host process started after the window ended);
-- otherwise (started inside the window) → `unknown`;
-- missing or unparsable `hostStartedAt` (for example a hand-written journal) → `unknown`, never an
-  invented `host-offline`.
+`evaluateHostAvailability(intervals, occurrenceStart, occurrenceEnd, nowMs, currentInstanceId)`
+(default evidence) implements:
 
-How tests cover all three outcomes (`packages/plugin-dependencies/test/host/incidents.test.ts`,
-"Standalone missed-occurrence evidence"):
+- `running` (proven standalone miss) only when one interval covers the whole window:
+  `startedAt <= occurrenceStart` and confirmed end `>= occurrenceEnd`, where the current open
+  interval ends at `now`, a clean interval ends at `stoppedAt`, and a crashed open interval ends at
+  its last heartbeat. This confirms both a current Host alive through the window and a clean stop
+  or heartbeat at/after the window end.
+- `offline` only when a cleanly stopped interval ended `<= occurrenceStart`, a later launch starts
+  `>= occurrenceEnd`, and no clean interval overlaps the window and no non-clean interval started
+  before `occurrenceEnd` (an unproven crash can never prove offline).
+- `unknown` for every other case (crash/restart ambiguity, partial overlap, missing evidence),
+  without escalation.
 
-- injected seam: `runtimeEvidence: () => 'running'` records `skipped` / `not-started` /
-  `scope: 'proven'` / `provenMiss: true` and a pending escalation; `() => 'offline'` records
-  `skipped` / `host-offline` with no escalation; `() => 'unknown'` records `unknown` /
-  `insufficient-runtime-evidence` with no escalation;
-- production default: the "uses the recorded Host start time as production evidence..." test starts
-  a Host before the occurrence (running/proven miss), starts a new Host after the window end
-  (offline/no escalation), and starts a new Host inside the window then reconciles after the
-  deadline (insufficient evidence/unknown/no escalation).
+`HostOptions.runtimeEvidence` accepts
+`(occurrenceStart, occurrenceEnd, intervals) => 'running' | 'offline' | 'unknown'` (sync or async)
+and is trusted as the verdict; production default passes the recorded intervals to
+`evaluateHostAvailability`. Tests in `incidents.test.ts` and `review-fixes.test.ts` cover running
+whole window, clean off whole window, crash/restart after window, partial overlap, clean stop after
+window end, missing legacy evidence, and seam receipt of recorded intervals.
 
-Cluster mode never auto-escalates. `incidents.test.ts` covers no-local-evidence unknown, all
-suppression causes (`non-leader-active-leader`, `no-active-leader`, `no-quorum`, `unknown`),
-observation acknowledgment, repeated-observation convergence, an isolated no-quorum node while a
-new leader admits and completes the same occurrence, and a leader change before window end. Owner
-confirmation promotes only local unknown occurrences to pending escalations.
+## Review-fix behavior
+
+- Suppression observations: the journal containing the occurrence/evidence (and heartbeat) is
+  written atomically before any `acknowledgeSuppressions` call. A failed journal write propagates
+  without acknowledging, so observations remain replayable; a successful retry converges on the
+  same occurrence key with no duplicate escalation. Observations matching an existing durable
+  non-unknown occurrence are acknowledged only after the durable state is already present.
+- Admission promotion: an existing occurrence is promotable only when it is `state: 'unknown'`,
+  `scope: 'local'`, has no `startedAt`, `sessionId`, `processId`, `confirmedByOwner`, or
+  `escalationKey`, and has no escalation record. A still-follower or blocked PC is refused without
+  changing it; an authorized in-window admission replaces it with a fresh `started` occurrence and
+  returns instructions. Started/completed/failed/blocked/skipped/interrupted/owner-confirmed states
+  remain refused as `already-recorded`.
+- Read-only status: `status()` never calls reconcile, Schedule, placement acknowledgements, or any
+  state writer. It reads config, setup status, placement availability, repositories
+  (`resolveRepositories`), journal, and bindings, and computes `nextRunAt` as the earliest next
+  occurrence across persisted bindings' `frequency`/`timeZone`/`anchorAt` (only falling back to the
+  current config rule when there are no valid bindings). Incidents `list`/`confirm` still run
+  reconciliation before reading/confirming, as tool actions may update state.
+- Stale started recovery: `admit` records the runtime `processId` on `started` occurrences.
+  Reconciliation marks `started` occurrences from any other process instance, legacy `started`
+  occurrences older than the current `hostStartedAt`, or sessions reported dead by the injectable
+  `HostOptions.sessionLive` check as `state: 'unknown'`, `reason: 'interrupted'`. It never reruns
+  or catches them up and admission refuses replays; an active `started` occurrence of the current
+  process is left alone until its session ends.
+- Creation intents: `intents.json` stores one durable `CreationIntent` per repository
+  (`repoId`, `title`, `taskTitle`, `workspaceId`, `frequency`, `timeZone`, `anchorAt`,
+  `scheduleRevision`, `promptHash`, `createdAt`) before any Schedule/placement create call. After
+  creation the binding is persisted before the intent is cleared. If binding persistence fails, the
+  next reconcile finds an unoccupied task whose prompt equals the bootstrap prompt and title equals
+  the expected task title, adopts it (ensuring `setLeaderOnly`/plain mark cleanup through the normal
+  update path), and clears the intent. No candidate means retrying creation. A failed intent write
+  prevents the create call. Stale intents for repositories with existing bindings are cleared.
+- Background lifecycle: `apply` installs a guarded periodic reconcile (`HostOptions.reconcileIntervalMs`,
+  default 60,000 ms; `ctx.setInterval` when available, otherwise global `setInterval` with
+  `unref()`), subscribes to `loader/volatile-update`, `schedule/changed`, `loader/config-update`,
+  `plugin-manager/changed`, `hmr/reload`, and `session/event` (`turn/end`). Ticks coalesce while a
+  reconcile is in flight, log errors without throwing, clear the timer/listeners on dispose, and
+  await any in-flight tick. Each reconcile updates the Host heartbeat interval.
+- Injectable writer seams for tests/faults: `writeBindings`, `writeJournal`, `writeIntents`,
+  `hostInstanceId`, `sessionLive`, `reconcileIntervalMs`, and `runtimeEvidence`.
 
 ## Minimal ambiguity resolutions
 
-- `nextRunAt` in the status snapshot is computed from the current frequency and local time zone
-  after `now` (rule-based), not from per-binding anchors.
 - Standalone proven misses use cause/reason `not-started`; escalation keys and occurrence keys are
   both `${repoId}|${scheduledAt}`.
 - `record` keeps the previous escalation URL when a later outcome omits `url`; blocked/dismissed
@@ -43,14 +81,14 @@ confirmation promotes only local unknown occurrences to pending escalations.
 - `confirm` is idempotent: repeating it returns the existing escalation record without creating a
   duplicate; only `state: 'unknown'` + `scope: 'local'` occurrences are confirmable.
 - `incidents list` returns all escalation records and the local unknown (confirmable) occurrences.
-- Admission checks existing journal/escalation records before late recording, so a replay never
-  overwrites a recorded occurrence; non-occurrence/late receipts record `skipped` only when their
-  key is absent.
-- A missing Schedule service still returns a status snapshot (repositories, placement, journal
-  escalations, rule-based `nextRunAt`), while task provisioning/journal missed-occurrence work
-  degrades conservatively.
-- A suppressed reminder observation without `occurrenceAt` or `scheduledAt` is left unacknowledged
-  because it cannot be attributed to a scheduled instant; observations with a bound task id and
-  occurrence instant are recorded and acknowledged.
-- `runtimeStatus`/`start` are serialized with the same per-state-directory promise lock used by
+- Admission checks existing journal/escalation records before late recording; non-occurrence/late
+  receipts record `skipped` only when their key is absent, and late/outside deliveries never
+  overwrite existing local unknown evidence.
+- A missing Schedule service still returns a read-only status snapshot (repositories, placement,
+  journal escalations, binding/rule-based `nextRunAt`), while task provisioning/journal
+  missed-occurrence work degrades conservatively.
+- Suppressed reminders without `occurrenceAt`/`scheduledAt` stay unacknowledged because they cannot
+  be attributed to a scheduled instant; observations with a bound task id and occurrence instant are
+  recorded and acknowledged only after journal persistence.
+- `status()`/`start`/`reconcile` share the per-state-directory promise lock used by
   admission/finish/incidents/teardown; state files are written by temp-file + rename.

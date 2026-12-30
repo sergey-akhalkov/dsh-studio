@@ -41,6 +41,7 @@ describe('Dependencies Host cleanup', () => {
       'host-cleanup.test.ts',
       'incidents.test.ts',
       'lifecycle.test.ts',
+      'review-fixes.test.ts',
       'schedule-rule.test.ts',
       'status.test.ts',
     ])
