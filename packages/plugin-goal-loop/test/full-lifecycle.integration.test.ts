@@ -361,6 +361,9 @@ async function mountHost(
   await ctx.plugin(CommandGoal)
   await ctx.plugin(GoalRoundDriver)
   await ctx.plugin(GoalLoop)
+  ;(ctx.provide as unknown as (name: string, value: unknown) => unknown)('schedule', {
+    view: async ({ id }: { readonly id: string }) => ({ id, target: { kind: 'new' } }),
+  })
   installValidator(ctx, shared.validatorCalls, generation)
   ;(ctx.provide as unknown as (name: string, value: unknown) => unknown)('sessionPersistence', {
     flush: async () => undefined,
@@ -393,6 +396,24 @@ function directMessage(text: string) {
 async function sendDirect(agent: Agent, text: string): Promise<void> {
   agent.followup(directMessage(text))
   await agent.whenIdle().catch(() => undefined)
+}
+
+function scheduleMessage(taskId: string, occurrenceAt: string, prompt: string) {
+  return createUserMessage({
+    content: [
+      {
+        type: 'text',
+        text: [
+          '[SCHEDULE REMINDER]',
+          'This is a scheduled message from the user',
+          `schedule_id_json: ${JSON.stringify(taskId)}`,
+          `occurrence_at: ${occurrenceAt}`,
+          `reminder_prompt_json: ${JSON.stringify(prompt)}`,
+        ].join('\n'),
+      },
+    ],
+    source: { kind: 'schedule' },
+  })
 }
 
 async function runGoalCommand(
@@ -845,4 +866,74 @@ describe('full goal lifecycle over real DSH services', () => {
     expect(shared.counts.size).toBe(3)
     expect([...shared.counts.values()].every((count) => count <= 8)).toBe(true)
   }, 30_000)
+
+  it('rejects a persisted duplicate target-new scheduled occurrence before model or tool effects', async () => {
+    const workspace = mkdtempSync(join(tmpdir(), 'dsh-goal-loop-schedule-'))
+    tempDirs.push(workspace)
+    const scheduleRoot = 'root-schedule' as SessionId
+    const shared: SharedState = {
+      generation: 0,
+      counts: new Map(),
+      requests: [],
+      validatorCalls: [],
+    }
+    const ctxRef = { ctx: undefined as unknown as Context }
+    const scheduleScript = (
+      _options: GenerateOptions,
+      index: number,
+      ctx: Context,
+    ): readonly StreamChunk[] => {
+      if (index === 0) return toolCallChunks('call-schedule-effect', 'get_goal', '{}')
+      if (index === 1) return textChunks('Done.')
+      if (index === 2) {
+        const goal = ctx.goals.get(ctx.agents.get(scheduleRoot) as Agent)
+        if (goal === undefined) throw new Error('scheduled goal missing')
+        return toolCallChunks(
+          'call-schedule-complete',
+          'update_goal',
+          JSON.stringify({ goal_id: goal.id, revision: goal.revision, action: 'complete' }),
+        )
+      }
+      if (index === 3) return textChunks('Goal completed.')
+      throw new Error(`unexpected request ${String(index)}`)
+    }
+    const first = await mountHost(shared, ctxRef, scheduleScript)
+    const root = await addRoot(first.ctx, workspace, scheduleRoot)
+    const occurrence = '2026-12-30T13:14:57.106Z'
+    const effectCount = (agent: Agent): number =>
+      agent.session
+        .snapshotEvents()
+        .filter(
+          (event) =>
+            event.type === 'tool/call' &&
+            (event.data as { name?: string }).name === 'get_goal',
+        ).length
+    root.followup(scheduleMessage('task-1', occurrence, 'Run the counted task'))
+    await waitFor(() => first.ctx.goals.get(root)?.phase === 'complete')
+    await root.whenIdle().catch(() => undefined)
+    expect(shared.counts.get(scheduleRoot)).toBe(4)
+    expect(effectCount(root)).toBe(1)
+    const sessions = first.ctx.sessions as unknown as {
+      flush(session: Agent['session']): Promise<boolean>
+    }
+    await sessions.flush(root.session).catch(() => false)
+    await disposeContext(first.ctx)
+
+    const second = await mountHost(shared, ctxRef, scheduleScript)
+    const resumed = await second.ctx.agents.resume({
+      resumeSessionId: scheduleRoot,
+      agentOptions: { provider: 'scripted', model: 'test' },
+    })
+    const restored = resumed.agent
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(shared.counts.get(scheduleRoot)).toBe(4)
+    expect(effectCount(restored)).toBe(1)
+    const goalBefore = snapshotGoal(second.ctx.goals.get(restored))
+    restored.followup(scheduleMessage('task-1', occurrence, 'Run the counted task'))
+    await restored.whenIdle().catch(() => undefined)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(shared.counts.get(scheduleRoot)).toBe(4)
+    expect(effectCount(restored)).toBe(1)
+    expect(snapshotGoal(second.ctx.goals.get(restored))).toEqual(goalBefore)
+  })
 })

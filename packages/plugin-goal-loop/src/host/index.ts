@@ -155,6 +155,8 @@ interface Memory {
   technicalPauseExpected: boolean
   ownerStopped: boolean
   classified: boolean
+  classificationTimer: unknown
+  classificationFailures: number
   applying: boolean
   disposed: boolean
   goalId: string | undefined
@@ -721,6 +723,7 @@ export class GoalLoopRuntime {
       if (continuation === undefined) return
       this.applyContinuation(existing, continuation)
       existing.classified = true
+      this.cancelClassification(existing)
       this.cancel(existing)
       if (continuation.recoverable || !continuation.present) this.arm(agent, 0)
       return
@@ -733,6 +736,8 @@ export class GoalLoopRuntime {
       technicalPauseExpected: false,
       ownerStopped: false,
       classified: continuation !== undefined,
+      classificationTimer: undefined,
+      classificationFailures: 0,
       applying: false,
       disposed: false,
       goalId: undefined,
@@ -755,7 +760,7 @@ export class GoalLoopRuntime {
       if (continuation.recoverable || !continuation.present) this.arm(agent, 0)
       return
     }
-    this.schedule(agent, 0, () => this.initializeClassification(agent, state))
+    void this.initializeClassification(agent, state)
   }
 
   private applyContinuation(state: Memory, continuation: GoalContinuationState): void {
@@ -769,16 +774,36 @@ export class GoalLoopRuntime {
     state.technicalPauseExpected = false
   }
 
-  private initializeClassification(agent: Agent, state: Memory): void {
-    void readSessionEvents(agent)
-      .catch(() => [])
-      .then((events) => {
-        if (this.stopped || state.disposed || this.states.get(agent.id) !== state) return
-        const classified = classifyGoalContinuation(events)
-        this.applyContinuation(state, classified)
-        state.classified = true
-        if (classified.recoverable || !classified.present) this.evaluate(agent)
-      })
+  private cancelClassification(state: Memory): void {
+    if (state.classificationTimer === undefined) return
+    this.clearTimer(state.classificationTimer)
+    state.classificationTimer = undefined
+  }
+
+  private async initializeClassification(agent: Agent, state: Memory): Promise<void> {
+    try {
+      const events = await readSessionEvents(agent)
+      if (this.stopped || state.disposed || this.states.get(agent.id) !== state) return
+      if (state.classified) return
+      const classified = classifyGoalContinuation(events)
+      this.applyContinuation(state, classified)
+      state.classified = true
+      state.classificationFailures = 0
+      if (classified.recoverable || !classified.present) this.evaluate(agent)
+      else this.cancel(state)
+    } catch (error) {
+      if (this.stopped || state.disposed || this.states.get(agent.id) !== state) return
+      state.classificationFailures += 1
+      const delay = Math.min(CAP_MS, BASE_MS * 2 ** Math.min(6, state.classificationFailures - 1))
+      this.host.logger?.warn?.(
+        `goal-loop: could not classify restored goal for "${agent.id}": ${messageOf(error)}`,
+      )
+      this.cancelClassification(state)
+      state.classificationTimer = this.setTimer(() => {
+        state.classificationTimer = undefined
+        void this.initializeClassification(agent, state)
+      }, delay)
+    }
   }
 
   detach(agentId: string): void {
@@ -786,6 +811,7 @@ export class GoalLoopRuntime {
     if (state === undefined) return
     state.disposed = true
     this.cancel(state)
+    this.cancelClassification(state)
     this.states.delete(agentId)
   }
 
@@ -796,6 +822,7 @@ export class GoalLoopRuntime {
     for (const state of this.states.values()) {
       state.disposed = true
       this.cancel(state)
+      this.cancelClassification(state)
     }
     this.states.clear()
   }

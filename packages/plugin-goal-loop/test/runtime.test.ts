@@ -69,6 +69,7 @@ class Harness {
   scheduleKinds = new Map<string, string>()
   failScheduleView = false
   readEventsGate: Promise<void> | undefined
+  failReadEvents = 0
   validateCalls: ValidationRequest[] = []
   validator: (request: ValidationRequest) => Promise<ValidatorOutcome> = async () => ({
     kind: 'unavailable',
@@ -76,7 +77,12 @@ class Harness {
   })
   runtime: GoalLoopRuntime
 
-  constructor(origin: 'root' | 'subagent' | 'side' = 'root') {
+  constructor(
+    origin: 'root' | 'subagent' | 'side' = 'root',
+    options: { readonly readEventsGate?: Promise<void>; readonly failReadEvents?: number } = {},
+  ) {
+    this.readEventsGate = options.readEventsGate
+    this.failReadEvents = options.failReadEvents ?? 0
     this.agent = agent(origin)
     ;(this.agent as unknown as { sent: unknown[] }).sent = this.sent
     const session = this.agent.session as unknown as {
@@ -86,6 +92,10 @@ class Harness {
     session.snapshotEvents = () => this.events
     session.readEvents = async () => {
       if (this.readEventsGate !== undefined) await this.readEventsGate
+      if (this.failReadEvents > 0) {
+        this.failReadEvents -= 1
+        throw new Error('history unavailable')
+      }
       return this.events
     }
     let id = 0
@@ -322,7 +332,7 @@ describe('Goal Loop native wrapper', () => {
       h.runtime.onTurnEnd('session-1', { kind: 'max-tokens' } as never)
       await h.advance(delay)
     }
-    expect(h.scheduled).toEqual([0, ...delays])
+    expect(h.scheduled).toEqual(delays)
     expect(h.resumes).toHaveLength(delays.length + 1)
   })
 
@@ -1445,6 +1455,8 @@ describe('scheduled automation goals', () => {
     ).toBeUndefined()
 
     const h = new Harness()
+    h.current = goal({ phase: 'active', activation: 'armed' })
+    await flush()
     h.current = goal({ phase: 'active', activation: 'disarmed' })
     h.goalEvent('create', {
       id: 'goal-1',
@@ -1522,5 +1534,40 @@ describe('scheduled automation goals', () => {
     technical.runtime.attach(technical.agent, classifyGoalContinuation(technical.events as never))
     await technical.advance(0)
     expect(technical.resumes).toHaveLength(1)
+  })
+
+  it('does not cancel initialization on goal change and fails closed on history errors', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const changed = new Harness('root', { readEventsGate: gate })
+    changed.current = goal({ phase: 'active', activation: 'disarmed' })
+    changed.events.push({
+      type: 'goal/change',
+      data: {
+        operation: 'create',
+        goal: { id: 'goal-1', revision: 1, objective: 'Ship', phase: 'active' },
+      },
+    })
+    changed.runtime.onGoalChanged(changed.agent, { operation: 'create', goal: changed.current })
+    await changed.advance(0)
+    release()
+    await flush()
+    expect(changed.resumes).toHaveLength(1)
+
+    const failing = new Harness('root', { failReadEvents: 1 })
+    failing.current = goal({ phase: 'active', activation: 'disarmed' })
+    failing.events.push({
+      type: 'goal/change',
+      data: {
+        operation: 'create',
+        goal: { id: 'goal-1', revision: 1, objective: 'Ship', phase: 'active' },
+      },
+    })
+    await flush()
+    expect(failing.resumes).toEqual([])
+    await failing.advance(5_000)
+    expect(failing.resumes).toHaveLength(1)
   })
 })
