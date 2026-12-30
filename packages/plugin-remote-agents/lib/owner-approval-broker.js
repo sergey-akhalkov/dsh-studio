@@ -42,7 +42,7 @@ export class OwnerApprovalBroker {
     openBrowser;
     approvals = new Map();
     consumed = new Map();
-    inFlight = new Set();
+    inFlight = new Map();
     constructor(options) {
         this.verification = options.verification;
         this.owners = options.owners;
@@ -223,8 +223,8 @@ export class OwnerApprovalBroker {
             throw new ClusterError('proof-replayed', 'owner proof was already consumed');
         }
         const deferredConsume = record.binding.action === 'hindsight.settings.update';
-        this.inFlight.add(proof.proofId);
-        this.inFlight.add(`request:${requestId}`);
+        this.retainInFlight(proof.proofId);
+        this.retainInFlight(`request:${requestId}`);
         try {
             if (!deferredConsume) {
                 this.consumeProof(proof, requestId, now);
@@ -232,15 +232,75 @@ export class OwnerApprovalBroker {
             }
             const result = await operation(proof);
             if (deferredConsume) {
-                this.consumeProof(proof, requestId, now);
+                if (!this.consumed.has(proof.proofId))
+                    this.consumeProof(proof, requestId, now);
                 record.consumed = true;
             }
             return result;
         }
         finally {
-            this.inFlight.delete(proof.proofId);
-            this.inFlight.delete(`request:${requestId}`);
+            this.releaseInFlight(proof.proofId);
+            this.releaseInFlight(`request:${requestId}`);
         }
+    }
+    /** Registers a direct replicated settings application with the shared in-flight set. */
+    beginSettingsProof(proof) {
+        if (this.consumed.has(proof.proofId)) {
+            throw new ClusterError('proof-replayed', 'owner proof was already consumed');
+        }
+        this.retainInFlight(proof.proofId);
+    }
+    /**
+     * Settles a replicated settings application. A committed or indeterminate
+     * proposal consumes the proof so cancellation can never report success for
+     * a command that Raft may still commit.
+     */
+    finishSettingsProof(proof, committed) {
+        try {
+            if (committed)
+                this.markSettingsCommitted(proof);
+        }
+        finally {
+            this.releaseInFlight(proof.proofId);
+        }
+    }
+    markSettingsCommitted(proof) {
+        const approval = [...this.approvals.values()].find((record) => record.proof?.proofId === proof.proofId);
+        const requestId = approval?.requestId ??
+            (typeof proof.requestId === 'string' && proof.requestId !== ''
+                ? proof.requestId
+                : `direct:${proof.proofId}`);
+        if (!this.consumed.has(proof.proofId)) {
+            const entry = {
+                proofId: proof.proofId,
+                requestId,
+                consumedAt: this.now(),
+            };
+            this.consumed.set(proof.proofId, entry);
+            if (!this.consumed.has(`request:${requestId}`)) {
+                this.consumed.set(`request:${requestId}`, entry);
+            }
+            try {
+                this.saveConsumed();
+            }
+            catch (error) {
+                throw new ClusterError('invalid-state', `owner approval could not be durably consumed: ${error instanceof Error ? error.message : 'storage error'}`);
+            }
+        }
+        if (approval !== undefined)
+            approval.consumed = true;
+    }
+    retainInFlight(key) {
+        this.inFlight.set(key, (this.inFlight.get(key) ?? 0) + 1);
+    }
+    releaseInFlight(key) {
+        const count = this.inFlight.get(key);
+        if (count === undefined)
+            return;
+        if (count <= 1)
+            this.inFlight.delete(key);
+        else
+            this.inFlight.set(key, count - 1);
     }
     async authorizeProof(proof, expectedInput, operation) {
         const expected = this.validateInput(expectedInput);

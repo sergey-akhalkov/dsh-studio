@@ -24,9 +24,7 @@ export const DEFAULT_OWNER_APPROVAL_ACTIONS = [
   'hindsight.credential.write',
 ] as const
 
-export const DEFAULT_OWNER_APPROVAL_CREDENTIAL_ACTIONS = [
-  'hindsight.credential.write',
-] as const
+export const DEFAULT_OWNER_APPROVAL_CREDENTIAL_ACTIONS = ['hindsight.credential.write'] as const
 
 export interface OwnerApprovalContextInput {
   readonly title: string
@@ -145,7 +143,7 @@ export class OwnerApprovalBroker {
   private readonly openBrowser: OwnerApprovalBrokerOptions['openBrowser']
   private readonly approvals = new Map<string, StoredApproval>()
   private readonly consumed = new Map<string, ConsumedRecord>()
-  private readonly inFlight = new Set<string>()
+  private readonly inFlight = new Map<string, number>()
 
   constructor(options: OwnerApprovalBrokerOptions) {
     this.verification = options.verification
@@ -183,9 +181,7 @@ export class OwnerApprovalBroker {
     const binding = ownerApprovalBinding(ownerState.clusterId, normalized)
     const context: OwnerVerificationContext = {
       title: normalized.context.title,
-      ...(normalized.context.detail === undefined
-        ? {}
-        : { detail: normalized.context.detail }),
+      ...(normalized.context.detail === undefined ? {} : { detail: normalized.context.detail }),
       action: normalized.action,
       targetNode: normalized.targetNode,
     }
@@ -278,7 +274,10 @@ export class OwnerApprovalBroker {
     return this.statusOf(record)
   }
 
-  browserUnavailable(requestId: string, message = 'system browser is not available'): OwnerApprovalStatus {
+  browserUnavailable(
+    requestId: string,
+    message = 'system browser is not available',
+  ): OwnerApprovalStatus {
     const record = this.requireRecord(requestId)
     try {
       this.verification.failRequest(requestId, 'missing-browser', message)
@@ -348,8 +347,8 @@ export class OwnerApprovalBroker {
       throw new ClusterError('proof-replayed', 'owner proof was already consumed')
     }
     const deferredConsume = record.binding.action === 'hindsight.settings.update'
-    this.inFlight.add(proof.proofId)
-    this.inFlight.add(`request:${requestId}`)
+    this.retainInFlight(proof.proofId)
+    this.retainInFlight(`request:${requestId}`)
     try {
       if (!deferredConsume) {
         this.consumeProof(proof, requestId, now)
@@ -357,14 +356,77 @@ export class OwnerApprovalBroker {
       }
       const result = await operation(proof)
       if (deferredConsume) {
-        this.consumeProof(proof, requestId, now)
+        if (!this.consumed.has(proof.proofId)) this.consumeProof(proof, requestId, now)
         record.consumed = true
       }
       return result
     } finally {
-      this.inFlight.delete(proof.proofId)
-      this.inFlight.delete(`request:${requestId}`)
+      this.releaseInFlight(proof.proofId)
+      this.releaseInFlight(`request:${requestId}`)
     }
+  }
+
+  /** Registers a direct replicated settings application with the shared in-flight set. */
+  beginSettingsProof(proof: OwnerProof): void {
+    if (this.consumed.has(proof.proofId)) {
+      throw new ClusterError('proof-replayed', 'owner proof was already consumed')
+    }
+    this.retainInFlight(proof.proofId)
+  }
+
+  /**
+   * Settles a replicated settings application. A committed or indeterminate
+   * proposal consumes the proof so cancellation can never report success for
+   * a command that Raft may still commit.
+   */
+  finishSettingsProof(proof: OwnerProof, committed: boolean): void {
+    try {
+      if (committed) this.markSettingsCommitted(proof)
+    } finally {
+      this.releaseInFlight(proof.proofId)
+    }
+  }
+
+  private markSettingsCommitted(proof: OwnerProof): void {
+    const approval = [...this.approvals.values()].find(
+      (record) => record.proof?.proofId === proof.proofId,
+    )
+    const requestId =
+      approval?.requestId ??
+      (typeof proof.requestId === 'string' && proof.requestId !== ''
+        ? proof.requestId
+        : `direct:${proof.proofId}`)
+    if (!this.consumed.has(proof.proofId)) {
+      const entry: ConsumedRecord = {
+        proofId: proof.proofId,
+        requestId,
+        consumedAt: this.now(),
+      }
+      this.consumed.set(proof.proofId, entry)
+      if (!this.consumed.has(`request:${requestId}`)) {
+        this.consumed.set(`request:${requestId}`, entry)
+      }
+      try {
+        this.saveConsumed()
+      } catch (error) {
+        throw new ClusterError(
+          'invalid-state',
+          `owner approval could not be durably consumed: ${error instanceof Error ? error.message : 'storage error'}`,
+        )
+      }
+    }
+    if (approval !== undefined) approval.consumed = true
+  }
+
+  private retainInFlight(key: string): void {
+    this.inFlight.set(key, (this.inFlight.get(key) ?? 0) + 1)
+  }
+
+  private releaseInFlight(key: string): void {
+    const count = this.inFlight.get(key)
+    if (count === undefined) return
+    if (count <= 1) this.inFlight.delete(key)
+    else this.inFlight.set(key, count - 1)
   }
 
   async authorizeProof<T>(
@@ -501,12 +563,7 @@ export class OwnerApprovalBroker {
     }
     let valid = false
     try {
-      valid = this.verification.verify(
-        proof,
-        canonicalOwnerProofMessage(proof),
-        device,
-        config,
-      )
+      valid = this.verification.verify(proof, canonicalOwnerProofMessage(proof), device, config)
     } catch {
       valid = false
     }
@@ -590,7 +647,10 @@ export class OwnerApprovalBroker {
       if (input.payloadHash !== undefined) {
         throw invalid('credential approval must not include a payload hash')
       }
-      if (typeof input.credentialKind !== 'string' || !CREDENTIAL_KIND_PATTERN.test(input.credentialKind)) {
+      if (
+        typeof input.credentialKind !== 'string' ||
+        !CREDENTIAL_KIND_PATTERN.test(input.credentialKind)
+      ) {
         throw invalid('credential approval requires a credential kind')
       }
       if (input.credentialMode !== 'set' && input.credentialMode !== 'replace') {
@@ -691,9 +751,7 @@ export class OwnerApprovalBroker {
     mkdirSync(dirname(this.statePath), { recursive: true })
     const entries = [
       ...new Map([...this.consumed.values()].map((entry) => [entry.proofId, entry])).values(),
-    ].sort((left, right) =>
-      left.proofId.localeCompare(right.proofId),
-    )
+    ].sort((left, right) => left.proofId.localeCompare(right.proofId))
     const temporary = `${this.statePath}.tmp`
     writeFileSync(temporary, JSON.stringify({ schema: 1, consumed: entries }, null, 2), 'utf8')
     renameSync(temporary, this.statePath)

@@ -122,6 +122,13 @@ either path. Approval is invalidated when the current cluster identity changes, 
 approved request durably revokes its proof id. `authorizeProof` rejects settings approvals so they
 cannot bypass replicated consumption.
 
+The Host wires `setSettingsProofLifecycle` to the broker, so both `authorize` and direct
+`setPluginSettings` calls share one in-flight set. `cancelApproval` refuses with
+`owner-approval-pending` while a proposal awaits Raft commit, and reports `proof-replayed` after
+commit updates the durable consumed log and approval status. A proposal that rejects after Raft may
+have appended it still burns the proof, so cancellation never claims success for an uncertain
+command.
+
 ### Capability ownership policy
 
 `@dsh-studio/mesh-core` exports `CapabilityFailoverController` for the shared memory-writer and

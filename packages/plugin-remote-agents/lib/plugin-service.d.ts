@@ -67,6 +67,10 @@ export interface PluginSettingsWriteInput {
     readonly expectedRevision: number;
     readonly proof: OwnerProof;
 }
+export interface PluginSettingsProofLifecycle {
+    begin(proof: OwnerProof): void;
+    finish(proof: OwnerProof, committed: boolean): void;
+}
 export type ClusterCapabilityFailoverOptions = Omit<CapabilityFailoverControllerOptions, 'localNodeId' | 'voters' | 'role' | 'nowWall'> & {
     readonly role?: CapabilityNodeRole;
 };
@@ -91,6 +95,7 @@ export declare class ClusterPluginService {
     private readonly pendingDurableReady;
     private capabilitySnapshot;
     private ownerProofRevoked;
+    private settingsProofLifecycle;
     constructor(options: ClusterPluginServiceOptions);
     status(): ClusterPluginStatus;
     subscribe(listener: ClusterPluginListener): () => void;
@@ -105,6 +110,7 @@ export declare class ClusterPluginService {
     applyCapabilityFailover(snapshot: CapabilityFailoverSnapshot): void;
     setCapabilityDurableReady(capability: string, ready: boolean): void;
     setOwnerProofRevocationChecker(checker: (proofId: string) => boolean): void;
+    setSettingsProofLifecycle(lifecycle: PluginSettingsProofLifecycle): void;
     capabilityFailoverSnapshot(): CapabilityFailoverSnapshot | undefined;
     startLiveCapabilityFailover(options?: {
         readonly timeoutMs?: number;

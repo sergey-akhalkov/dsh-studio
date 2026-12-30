@@ -45,6 +45,7 @@ export class ClusterPluginService {
     pendingDurableReady = new Set();
     capabilitySnapshot;
     ownerProofRevoked;
+    settingsProofLifecycle;
     constructor(options) {
         this.host = options.host;
         this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
@@ -156,6 +157,9 @@ export class ClusterPluginService {
     }
     setOwnerProofRevocationChecker(checker) {
         this.ownerProofRevoked = checker;
+    }
+    setSettingsProofLifecycle(lifecycle) {
+        this.settingsProofLifecycle = lifecycle;
     }
     capabilityFailoverSnapshot() {
         return this.capabilitySnapshot;
@@ -333,23 +337,39 @@ export class ClusterPluginService {
         if (this.ownerProofRevoked?.(proof.proofId) === true) {
             throw new ClusterError('proof-replayed', 'owner proof was revoked');
         }
-        await this.host.propose({
-            type: 'plugin.settings.update',
-            id: `settings-${randomUUID()}`,
-            clusterId: base.clusterId,
-            actorNodeId: base.nodeId,
-            ...subject,
-            at: now,
-            proof,
-        });
-        const next = this.host.pluginSettingsState?.()?.entries[input.namespace];
-        if (next === undefined || next.revision <= currentRevision) {
-            throw new ClusterError('proposal-rejected', 'plugin settings update was rejected');
+        this.settingsProofLifecycle?.begin(proof);
+        let committed = false;
+        let uncertain = false;
+        try {
+            try {
+                await this.host.propose({
+                    type: 'plugin.settings.update',
+                    id: `settings-${randomUUID()}`,
+                    clusterId: base.clusterId,
+                    actorNodeId: base.nodeId,
+                    ...subject,
+                    at: now,
+                    proof,
+                });
+            }
+            catch (error) {
+                // Raft may have appended the command before rejecting; burn the proof.
+                uncertain = true;
+                throw error;
+            }
+            const next = this.host.pluginSettingsState?.()?.entries[input.namespace];
+            if (next === undefined || next.revision <= currentRevision) {
+                throw new ClusterError('proposal-rejected', 'plugin settings update was rejected');
+            }
+            if (next.revision !== currentRevision + 1 || next.proofId !== proof.proofId) {
+                throw new ClusterError('conflict', 'plugin settings revision changed concurrently');
+            }
+            committed = true;
+            return JSON.parse(JSON.stringify(next));
         }
-        if (next.revision !== currentRevision + 1 || next.proofId !== proof.proofId) {
-            throw new ClusterError('conflict', 'plugin settings revision changed concurrently');
+        finally {
+            this.settingsProofLifecycle?.finish(proof, committed || uncertain);
         }
-        return JSON.parse(JSON.stringify(next));
     }
     registerPeerRpc(method, handler) {
         if (typeof method !== 'string' ||

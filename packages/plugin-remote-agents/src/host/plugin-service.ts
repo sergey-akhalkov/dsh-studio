@@ -58,10 +58,7 @@ export interface ClusterPluginStatus extends ClusterPluginHostStatus {
 
 export type ClusterPluginListener = (status: ClusterPluginStatus) => void
 
-export type ClusterPeerRpcHandler = (
-  params: unknown,
-  from: string,
-) => unknown | Promise<unknown>
+export type ClusterPeerRpcHandler = (params: unknown, from: string) => unknown | Promise<unknown>
 
 export interface ClusterPluginServiceHost {
   status(): ClusterPluginHostStatus
@@ -99,6 +96,11 @@ export interface PluginSettingsWriteInput {
   readonly value: unknown
   readonly expectedRevision: number
   readonly proof: OwnerProof
+}
+
+export interface PluginSettingsProofLifecycle {
+  begin(proof: OwnerProof): void
+  finish(proof: OwnerProof, committed: boolean): void
 }
 
 export type ClusterCapabilityFailoverOptions = Omit<
@@ -165,6 +167,7 @@ export class ClusterPluginService {
   private readonly pendingDurableReady = new Set<string>()
   private capabilitySnapshot: CapabilityFailoverSnapshot | undefined
   private ownerProofRevoked: ((proofId: string) => boolean) | undefined
+  private settingsProofLifecycle: PluginSettingsProofLifecycle | undefined
 
   constructor(options: ClusterPluginServiceOptions) {
     this.host = options.host
@@ -287,6 +290,10 @@ export class ClusterPluginService {
     this.ownerProofRevoked = checker
   }
 
+  setSettingsProofLifecycle(lifecycle: PluginSettingsProofLifecycle): void {
+    this.settingsProofLifecycle = lifecycle
+  }
+
   capabilityFailoverSnapshot(): CapabilityFailoverSnapshot | undefined {
     return this.capabilitySnapshot
   }
@@ -297,13 +304,10 @@ export class ClusterPluginService {
     if (this.liveCapabilityActive) return
     this.liveCapabilityActive = true
     this.liveCapabilityTimeoutMs = options.timeoutMs ?? 5 * 60_000
-    this.liveCapabilityDispose = this.registerPeerRpc(
-      CAPABILITY_EXCHANGE_RPC,
-      async () => ({
-        nodeId: this.host.status().nodeId,
-        capabilities: this.capabilitySnapshot?.capabilities ?? {},
-      }),
-    )
+    this.liveCapabilityDispose = this.registerPeerRpc(CAPABILITY_EXCHANGE_RPC, async () => ({
+      nodeId: this.host.status().nodeId,
+      capabilities: this.capabilitySnapshot?.capabilities ?? {},
+    }))
     const intervalMs = options.intervalMs ?? 1000
     if (intervalMs > 0) {
       void this.refreshCapabilityFailover().catch(() => undefined)
@@ -332,12 +336,8 @@ export class ClusterPluginService {
     const base = this.host.status()
     if (!base.configured || base.nodeId === null) return undefined
     const role: CapabilityNodeRole =
-      base.role === 'worker' || base.role === 'both' || base.role === 'voter'
-        ? base.role
-        : 'voter'
-    const roster = [
-      ...new Set([...base.voters, ...(base.jointWith ?? [])]),
-    ]
+      base.role === 'worker' || base.role === 'both' || base.role === 'voter' ? base.role : 'voter'
+    const roster = [...new Set([...base.voters, ...(base.jointWith ?? [])])]
     let controller = this.liveCapabilityController
     if (controller === undefined) {
       const lastSeenWall = this.host.capabilityLastSeen?.()
@@ -422,7 +422,9 @@ export class ClusterPluginService {
       throw new ClusterError('invalid-request', 'plugin settings namespace is invalid')
     }
     const entry = this.host.pluginSettingsState?.()?.entries[namespace]
-    return entry === undefined ? undefined : (JSON.parse(JSON.stringify(entry)) as PluginSettingsEntry<T>)
+    return entry === undefined
+      ? undefined
+      : (JSON.parse(JSON.stringify(entry)) as PluginSettingsEntry<T>)
   }
 
   async setPluginSettings(input: PluginSettingsWriteInput): Promise<PluginSettingsEntry> {
@@ -495,23 +497,37 @@ export class ClusterPluginService {
     if (this.ownerProofRevoked?.(proof.proofId) === true) {
       throw new ClusterError('proof-replayed', 'owner proof was revoked')
     }
-    await this.host.propose({
-      type: 'plugin.settings.update',
-      id: `settings-${randomUUID()}`,
-      clusterId: base.clusterId,
-      actorNodeId: base.nodeId,
-      ...subject,
-      at: now,
-      proof,
-    })
-    const next = this.host.pluginSettingsState?.()?.entries[input.namespace]
-    if (next === undefined || next.revision <= currentRevision) {
-      throw new ClusterError('proposal-rejected', 'plugin settings update was rejected')
+    this.settingsProofLifecycle?.begin(proof)
+    let committed = false
+    let uncertain = false
+    try {
+      try {
+        await this.host.propose({
+          type: 'plugin.settings.update',
+          id: `settings-${randomUUID()}`,
+          clusterId: base.clusterId,
+          actorNodeId: base.nodeId,
+          ...subject,
+          at: now,
+          proof,
+        })
+      } catch (error) {
+        // Raft may have appended the command before rejecting; burn the proof.
+        uncertain = true
+        throw error
+      }
+      const next = this.host.pluginSettingsState?.()?.entries[input.namespace]
+      if (next === undefined || next.revision <= currentRevision) {
+        throw new ClusterError('proposal-rejected', 'plugin settings update was rejected')
+      }
+      if (next.revision !== currentRevision + 1 || next.proofId !== proof.proofId) {
+        throw new ClusterError('conflict', 'plugin settings revision changed concurrently')
+      }
+      committed = true
+      return JSON.parse(JSON.stringify(next)) as PluginSettingsEntry
+    } finally {
+      this.settingsProofLifecycle?.finish(proof, committed || uncertain)
     }
-    if (next.revision !== currentRevision + 1 || next.proofId !== proof.proofId) {
-      throw new ClusterError('conflict', 'plugin settings revision changed concurrently')
-    }
-    return JSON.parse(JSON.stringify(next)) as PluginSettingsEntry
   }
 
   registerPeerRpc(method: string, handler: ClusterPeerRpcHandler): () => void {

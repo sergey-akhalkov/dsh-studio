@@ -71,6 +71,17 @@ export declare class OwnerApprovalBroker {
     cancelApproval(requestId: string): OwnerApprovalStatus;
     browserUnavailable(requestId: string, message?: string): OwnerApprovalStatus;
     authorize<T>(requestId: string, expectedInput: OwnerApprovalRequestInput, operation: (proof: OwnerProof) => T | Promise<T>): Promise<T>;
+    /** Registers a direct replicated settings application with the shared in-flight set. */
+    beginSettingsProof(proof: OwnerProof): void;
+    /**
+     * Settles a replicated settings application. A committed or indeterminate
+     * proposal consumes the proof so cancellation can never report success for
+     * a command that Raft may still commit.
+     */
+    finishSettingsProof(proof: OwnerProof, committed: boolean): void;
+    private markSettingsCommitted;
+    private retainInFlight;
+    private releaseInFlight;
     authorizeProof<T>(proof: OwnerProof, expectedInput: OwnerApprovalRequestInput, operation: (proof: OwnerProof) => T | Promise<T>): Promise<T>;
     private refresh;
     private requireApproved;
