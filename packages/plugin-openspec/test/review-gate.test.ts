@@ -916,6 +916,41 @@ describe('persistent session overlays across reload', () => {
       ).toBe(true)
     }
   })
+
+  it('keeps another session persisted overlay when one session retries', async () => {
+    const storage = memoryStorage()
+    const states: Record<string, CanonicalAdmission> = { 'change-a': pending }
+    const workspace = makeWorkspace()
+    const first = makeGate(states, { workspace, overlayStorage: storage })
+    first.observeText('s1', '/openspec-apply-change change-a')
+    first.observeText('s2', '/openspec-apply-change change-a')
+    first.transition('s1', 'review-unavailable', 'change-a')
+    first.transition('s1', 'discuss-draft', 'change-a')
+    first.transition('s2', 'start-review', 'change-a')
+    first.transition('s2', 'cancel-review', 'change-a')
+    expect(storage.load().filter((entry) => entry.sessionId === 's1')).toHaveLength(1)
+    expect(storage.load().filter((entry) => entry.sessionId === 's2')).toHaveLength(1)
+
+    const second = makeGate(states, { workspace, overlayStorage: storage })
+    const events = (): unknown[] => [
+      {
+        type: 'user/message',
+        data: { content: [{ type: 'text', text: '/openspec-apply-change change-a' }] },
+      },
+    ]
+    second.rebuildFromSession({ id: 's1', session: { snapshotEvents: events } })
+    expect((await second.stateFor('s1')).overlay).toBe('draft')
+    expect(second.transition('s1', 'retry-review', 'change-a')).toBe('reviewing')
+    expect(
+      storage.load().some((entry) => entry.sessionId === 's2' && entry.overlay === 'cancelled'),
+    ).toBe(true)
+
+    second.rebuildFromSession({ id: 's2', session: { snapshotEvents: events } })
+    expect((await second.stateFor('s2')).overlay).toBe('cancelled')
+    const steer = vi.fn()
+    await second.onTurnStopping({ id: 's2', steer })
+    expect(steer).not.toHaveBeenCalled()
+  })
 })
 
 describe('controlled publication, overlays and reviewer fallback', () => {

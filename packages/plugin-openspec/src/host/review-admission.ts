@@ -363,11 +363,21 @@ export function transitionOverlay(
 }
 
 /** Per-session overlay table; a change's overlay in one session never touches another. */
+export type SessionOverlayChange =
+  | {
+      readonly kind: 'transition'
+      readonly sessionId: string
+      readonly change: string
+      readonly overlay: SessionReviewOverlay
+    }
+  | { readonly kind: 'clear'; readonly sessionId: string; readonly change: string }
+  | { readonly kind: 'clear-change'; readonly change: string }
+
 export class SessionOverlayTable {
   readonly #overlays = new Map<string, SessionReviewOverlay>()
-  readonly #onChange?: () => void
+  readonly #onChange?: (change: SessionOverlayChange) => void
 
-  constructor(onChange?: () => void) {
+  constructor(onChange?: (change: SessionOverlayChange) => void) {
     this.#onChange = onChange
   }
 
@@ -386,9 +396,13 @@ export class SessionOverlayTable {
   ): SessionReviewOverlay | undefined {
     const key = SessionOverlayTable.#key(sessionId, change)
     const next = transitionOverlay(this.#overlays.get(key), action)
-    if (next === undefined) this.#overlays.delete(key)
-    else this.#overlays.set(key, next)
-    this.#onChange?.()
+    if (next === undefined) {
+      this.#overlays.delete(key)
+      this.#onChange?.({ kind: 'clear', sessionId, change })
+    } else {
+      this.#overlays.set(key, next)
+      this.#onChange?.({ kind: 'transition', sessionId, change, overlay: next })
+    }
     return next
   }
 
@@ -417,12 +431,12 @@ export class SessionOverlayTable {
     for (const key of [...this.#overlays.keys()]) {
       if (key.endsWith(suffix)) this.#overlays.delete(key)
     }
-    this.#onChange?.()
+    this.#onChange?.({ kind: 'clear-change', change })
   }
 
   clear(sessionId: string, change: string): void {
     this.#overlays.delete(SessionOverlayTable.#key(sessionId, change))
-    this.#onChange?.()
+    this.#onChange?.({ kind: 'clear', sessionId, change })
   }
 }
 
