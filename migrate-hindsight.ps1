@@ -7,29 +7,35 @@
   Explicit operator helper for PCs that used the retired installer-provisioned
   Hindsight runtime. The installer no longer installs, starts or removes
   Hindsight; this script never deletes or modifies legacy data, configuration or
-  isolated databases. It copies ~/.hindsight, isolated ~/.pg0 Hindsight
-  instances, the machine-local hindsight-export.json and a configured local
+  isolated databases. It copies ~/.hindsight, the legacy pg0 database resolved
+  from the legacy embed profile (including explicitly configured non-default
+  instances), the machine-local hindsight-export.json and a configured local
   export directory into a timestamped backup, verifies every copied file with
   SHA-256, and writes a verified backup-manifest.json.
 
   Only after the backup is verified does it stop processes verified as the
-  legacy Hindsight daemon and unregister the verified legacy logon task
-  ("Hindsight embed daemon"). Without -Apply it only prints the plan.
+  legacy Hindsight daemon (listening on the legacy configured port and outside
+  the new plugin runtime) and unregister the verified legacy logon task
+  ("Hindsight embed daemon"). The process identity is re-verified immediately
+  before stopping. Without -Apply it only prints the plan.
 
-  Legacy banks on other PCs are never merged automatically. After migration,
-  choose the shared private Git repository and run explicit initialization in
-  Settings -> Hindsight memory; the new plugin runtime uses a separate store.
+  When the configured legacy database cannot be resolved and backed up, the
+  helper refuses to stop the daemon. Legacy banks on other PCs are never merged
+  automatically. After migration, choose the shared private Git repository and
+  run explicit initialization in Settings -> Hindsight memory; the new plugin
+  runtime uses a separate store.
 
 .PARAMETER DshHome
-  Harness home holding the legacy hindsight-export.json. Default: DSH_HOME or
-  ~/.dsh.
+  Harness home holding the legacy hindsight-export.json and the new plugin data
+  root. Default: DSH_HOME or ~/.dsh.
 
 .PARAMETER HindsightHome
-  Legacy Hindsight home. Default: ~/.hindsight.
+  Legacy Hindsight home holding the embed profile and start script. Default:
+  ~/.hindsight.
 
 .PARAMETER PgHome
-  Directory holding isolated legacy pg0 instances under instances/hindsight-embed*.
-  Default: ~/.pg0.
+  Directory holding isolated legacy pg0 instances under instances/*. Default:
+  ~/.pg0.
 
 .PARAMETER BackupDir
   Verified backup destination. Default:
@@ -145,39 +151,222 @@ function Read-LegacyExportDirectory([string]$ConfigPath) {
   return $directory
 }
 
+function Get-LegacyEnvValue([string[]]$Lines, [string]$Name) {
+  $pattern = '^\s*(?:export\s+)?' + [regex]::Escape($Name) + '\s*=(.*)$'
+  $value = ''
+  foreach ($line in $Lines) {
+    $match = [regex]::Match($line, $pattern)
+    if ($match.Success) {
+      $value = $match.Groups[1].Value.Trim()
+      if (
+        $value.Length -ge 2 -and
+        $value[0] -eq $value[$value.Length - 1] -and
+        ($value[0] -eq '"' -or $value[0] -eq "'")
+      ) {
+        $value = $value.Substring(1, $value.Length - 2)
+      }
+    }
+  }
+  return $value
+}
+
+function Read-LegacyEmbedProfile([string]$HindsightHome) {
+  $profilePath = Join-Path $HindsightHome 'embed'
+  $hasProfile = Test-Path -LiteralPath $profilePath -PathType Leaf
+  $lines = if ($hasProfile) { @(Get-Content -LiteralPath $profilePath) } else { @() }
+  $databaseUrl = Get-LegacyEnvValue $lines 'HINDSIGHT_EMBED_API_DATABASE_URL'
+  if ([string]::IsNullOrWhiteSpace($databaseUrl)) {
+    $databaseUrl = Get-LegacyEnvValue $lines 'HINDSIGHT_API_DATABASE_URL'
+  }
+  if ([string]::IsNullOrWhiteSpace($databaseUrl)) {
+    $databaseUrl = 'pg0://hindsight-embed-default'
+  }
+  $port = 8888
+  $portText = Get-LegacyEnvValue $lines 'HINDSIGHT_API_PORT'
+  if (-not [string]::IsNullOrWhiteSpace($portText)) {
+    $parsedPort = 0
+    if (
+      -not [int]::TryParse($portText.Trim(), [ref]$parsedPort) -or
+      $parsedPort -lt 1 -or
+      $parsedPort -gt 65535
+    ) {
+      throw "cannot confirm the legacy Hindsight port in ${profilePath}: '$portText'"
+    }
+    $port = $parsedPort
+  }
+  return [pscustomobject]@{
+    ProfilePath = $profilePath
+    HasProfile = $hasProfile
+    Port = $port
+    DatabaseUrl = $databaseUrl
+  }
+}
+
+function Resolve-LegacyDatabases([string]$HindsightHome, [string]$PgHome, [object]$LegacyConfig) {
+  $instancesDir = Join-Path $PgHome 'instances'
+  $hasLegacyState =
+    (Test-Path -LiteralPath $HindsightHome -PathType Container) -or
+    (Test-Path -LiteralPath $instancesDir -PathType Container)
+  if (-not $hasLegacyState) {
+    return [pscustomobject]@{ Confirmed = $true; Reason = ''; Instances = @(); Primary = @() }
+  }
+  $url = [string]$LegacyConfig.DatabaseUrl
+  if ([string]::IsNullOrWhiteSpace($url) -or $url -notmatch '^(?i)pg0://') {
+    return [pscustomobject]@{
+      Confirmed = $false
+      Reason = "unsupported legacy database URL '$url' (only pg0:// databases can be backed up)"
+      Instances = @()
+      Primary = @()
+    }
+  }
+  $rest = $url.Substring(6)
+  $queryText = ''
+  $queryIndex = $rest.IndexOf('?')
+  if ($queryIndex -ge 0) {
+    $queryText = $rest.Substring($queryIndex + 1)
+    $rest = $rest.Substring(0, $queryIndex)
+  }
+  $hashIndex = $rest.IndexOf('#')
+  if ($hashIndex -ge 0) { $rest = $rest.Substring(0, $hashIndex) }
+  $name = [uri]::UnescapeDataString($rest.Trim('/'))
+  if (
+    [string]::IsNullOrWhiteSpace($name) -or
+    $name -match '[\\/]' -or
+    $name -eq '.' -or
+    $name -eq '..'
+  ) {
+    return [pscustomobject]@{
+      Confirmed = $false
+      Reason = "legacy database URL '$url' has no valid pg0 instance name"
+      Instances = @()
+      Primary = @()
+    }
+  }
+  $required = @()
+  $instanceDir = Join-Path $instancesDir $name
+  if (Test-Path -LiteralPath $instanceDir -PathType Container) {
+    $files = @(Get-ChildItem -LiteralPath $instanceDir -Recurse -File -Force -ErrorAction SilentlyContinue)
+    if ($files.Count -gt 0) {
+      $required += [pscustomobject]@{
+        Name = $name
+        Source = (Resolve-Path -LiteralPath $instanceDir).Path
+        Label = 'pg0-instances/' + $name
+        Required = $true
+      }
+    }
+  }
+  if (-not [string]::IsNullOrWhiteSpace($queryText)) {
+    foreach ($part in @($queryText -split '&')) {
+      if ([string]::IsNullOrWhiteSpace($part)) { continue }
+      $equals = $part.IndexOf('=')
+      $key = if ($equals -ge 0) { $part.Substring(0, $equals) } else { $part }
+      $rawValue = if ($equals -ge 0) { $part.Substring($equals + 1) } else { '' }
+      if ($key -ne 'data_dir' -or [string]::IsNullOrWhiteSpace($rawValue)) { continue }
+      $decoded = [uri]::UnescapeDataString($rawValue.Replace('+', ' '))
+      if (-not [System.IO.Path]::IsPathRooted($decoded)) {
+        return [pscustomobject]@{
+          Confirmed = $false
+          Reason = "legacy database data_dir '$decoded' is not an absolute path"
+          Instances = @()
+          Primary = @()
+        }
+      }
+      $dataDir = [System.IO.Path]::GetFullPath($decoded)
+      if (Test-Path -LiteralPath $dataDir -PathType Container) {
+        $sameAsInstance = $false
+        if ($required.Count -gt 0) {
+          $sameAsInstance = $dataDir.Equals([string]$required[0].Source, [StringComparison]::OrdinalIgnoreCase)
+        }
+        if (-not $sameAsInstance) {
+          $files = @(Get-ChildItem -LiteralPath $dataDir -Recurse -File -Force -ErrorAction SilentlyContinue)
+          if ($files.Count -gt 0) {
+            $required += [pscustomobject]@{
+              Name = $name
+              Source = $dataDir
+              Label = 'pg0-data/' + $name
+              Required = $true
+            }
+          }
+        }
+      }
+    }
+  }
+  if ($required.Count -eq 0) {
+    return [pscustomobject]@{
+      Confirmed = $false
+      Reason = "configured legacy database '$url' has no non-empty data directory under $instancesDir"
+      Instances = @()
+      Primary = @()
+    }
+  }
+  $all = [System.Collections.Generic.List[object]]::new()
+  $seen = @{}
+  foreach ($entry in $required) {
+    $key = $entry.Source.ToLowerInvariant()
+    if (-not $seen.ContainsKey($key)) {
+      $seen[$key] = $true
+      $all.Add($entry)
+    }
+  }
+  if (Test-Path -LiteralPath $instancesDir -PathType Container) {
+    foreach ($item in @(Get-ChildItem -LiteralPath $instancesDir -Force | Where-Object { $_.Name -like 'hindsight-embed*' })) {
+      $source = if ($item.PSIsContainer) { $item.FullName } else { $item.FullName }
+      $key = (Resolve-Path -LiteralPath $source).Path.ToLowerInvariant()
+      if (-not $seen.ContainsKey($key)) {
+        $seen[$key] = $true
+        $all.Add([pscustomobject]@{
+          Name = $item.Name
+          Source = (Resolve-Path -LiteralPath $source).Path
+          Label = 'pg0-instances/' + $item.Name
+          Required = $false
+          IsFile = -not $item.PSIsContainer
+        })
+      }
+    }
+  }
+  return [pscustomobject]@{
+    Confirmed = $true
+    Reason = ''
+    Instances = @($all.ToArray())
+    Primary = @($required)
+  }
+}
+
 function Backup-LegacyHindsight(
   [string]$DshHome,
   [string]$HindsightHome,
   [string]$PgHome,
-  [string]$BackupDir
+  [string]$BackupDir,
+  [object]$DatabasePlan
 ) {
   if (Test-Path -LiteralPath $BackupDir) {
     throw "backup directory already exists: $BackupDir"
   }
   New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
   $files = [System.Collections.Generic.List[object]]::new()
-  $state = [ordered]@{}
+  $databases = @()
   if (Test-Path -LiteralPath $HindsightHome -PathType Container) {
     Copy-VerifiedDirectory $HindsightHome (Join-Path $BackupDir 'hindsight-home') 'hindsight-home' $files
-    $state['hindsightHome'] = $HindsightHome
   }
-  $instancesDir = Join-Path $PgHome 'instances'
-  if (Test-Path -LiteralPath $instancesDir -PathType Container) {
-    foreach ($instance in @(Get-ChildItem -LiteralPath $instancesDir -Force | Where-Object { $_.Name -like 'hindsight-embed*' })) {
-      $relative = 'pg0-instances/' + $instance.Name
-      $destination = Join-Path (Join-Path $BackupDir 'pg0-instances') $instance.Name
-      if ($instance.PSIsContainer) {
-        Copy-VerifiedDirectory $instance.FullName $destination ('pg0-instances/' + $instance.Name) $files
-      } else {
-        Copy-VerifiedFile $instance.FullName $destination ('pg0-instances/' + $instance.Name) $relative $files
+  foreach ($instance in @($DatabasePlan.Instances)) {
+    if (-not (Test-Path -LiteralPath $instance.Source)) {
+      if ($instance.Required) {
+        throw "backup verification failed: required legacy database is missing: $($instance.Source)"
       }
+      continue
     }
-    $state['pgInstances'] = $instancesDir
+    $label = [string]$instance.Label
+    $destination = Join-Path $BackupDir ($label.Replace('/', [System.IO.Path]::DirectorySeparatorChar))
+    if ($instance.PSObject.Properties['IsFile'] -and $instance.IsFile) {
+      Copy-VerifiedFile $instance.Source $destination $label $label $files
+    } else {
+      Copy-VerifiedDirectory $instance.Source $destination $label $files
+    }
+    if ($instance.Required) { $databases += $label }
   }
   $configPath = Join-Path $DshHome 'hindsight-export.json'
   if (Test-Path -LiteralPath $configPath -PathType Leaf) {
     Copy-VerifiedFile $configPath (Join-Path (Join-Path $BackupDir 'dsh-home') 'hindsight-export.json') 'dsh-home' 'dsh-home/hindsight-export.json' $files
-    $state['exportConfig'] = $configPath
     $exportDir = Read-LegacyExportDirectory $configPath
     if ($exportDir -and (Test-Path -LiteralPath $exportDir -PathType Container)) {
       $resolvedExport = (Resolve-Path -LiteralPath $exportDir).Path.TrimEnd('\', '/')
@@ -187,7 +376,6 @@ function Backup-LegacyHindsight(
         -not $resolvedExport.StartsWith($backupPrefix, [StringComparison]::OrdinalIgnoreCase)
       ) {
         Copy-VerifiedDirectory $resolvedExport (Join-Path $BackupDir 'export-dir') 'export-dir' $files
-        $state['exportDirectory'] = $resolvedExport
       }
     }
   }
@@ -195,6 +383,7 @@ function Backup-LegacyHindsight(
     schemaVersion = 1
     verified = $true
     createdAt = (Get-Date).ToUniversalTime().ToString('o')
+    databases = @($databases)
     files = @($files.ToArray())
   }
   $manifestPath = Join-Path $BackupDir 'backup-manifest.json'
@@ -220,11 +409,74 @@ function Backup-LegacyHindsight(
     BackupDir = $BackupDir
     ManifestPath = $manifestPath
     FileCount = @($read.files).Count
+    Databases = @($databases)
   }
 }
 
-function Get-LegacyHindsightProcesses {
-  $verified = @()
+function Get-NewPluginDataRoots([string]$DshHome) {
+  $roots = @()
+  if (-not [string]::IsNullOrWhiteSpace($env:HINDSIGHT_PLUGIN_ROOT)) {
+    $roots += $env:HINDSIGHT_PLUGIN_ROOT
+  }
+  $roots += (Join-Path $DshHome 'hindsight')
+  return @($roots | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+}
+
+function Test-PathUnderRoot([string]$Path, [string]$Root) {
+  if ([string]::IsNullOrWhiteSpace($Path) -or [string]::IsNullOrWhiteSpace($Root)) { return $false }
+  try {
+    $fullPath = [System.IO.Path]::GetFullPath($Path)
+    $fullRoot = [System.IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
+  } catch {
+    return $false
+  }
+  if ($fullPath.Equals($fullRoot, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+  $prefix = $fullRoot + [System.IO.Path]::DirectorySeparatorChar
+  return $fullPath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Test-ProcessUnderNewRuntime([string]$Executable, [string]$CommandLine, [string[]]$NewRoots) {
+  foreach ($root in $NewRoots) {
+    if (Test-PathUnderRoot $Executable $root) { return $true }
+    if (-not [string]::IsNullOrWhiteSpace($CommandLine)) {
+      try {
+        $fullRoot = [System.IO.Path]::GetFullPath($root).TrimEnd('\', '/')
+      } catch {
+        continue
+      }
+      if ($CommandLine.IndexOf($fullRoot + [System.IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        return $true
+      }
+      if ($CommandLine.IndexOf(($fullRoot + '/'), [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        return $true
+      }
+    }
+  }
+  return $false
+}
+
+function Get-LegacyListeningProcessIds([int]$Port) {
+  try {
+    $connections = @(Get-NetTCPConnection -ErrorAction Stop)
+  } catch {
+    throw "cannot verify the legacy Hindsight listener on port ${Port}: $($_.Exception.Message)"
+  }
+  $processIds = @()
+  foreach ($connection in $connections) {
+    if ($null -eq $connection) { continue }
+    $localPortProperty = $connection.PSObject.Properties['LocalPort']
+    $remotePortProperty = $connection.PSObject.Properties['RemotePort']
+    $ownerProperty = $connection.PSObject.Properties['OwningProcess']
+    if ($null -eq $localPortProperty -or $null -eq $remotePortProperty -or $null -eq $ownerProperty) { continue }
+    if ([int]$localPortProperty.Value -eq $Port -and [int]$remotePortProperty.Value -eq 0) {
+      $processIds += [int]$ownerProperty.Value
+    }
+  }
+  return @($processIds | Select-Object -Unique)
+}
+
+function Get-LegacyHindsightProcesses([string]$DshHome, [object]$LegacyConfig) {
+  $candidates = @()
   try {
     $processes = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
   } catch {
@@ -248,22 +500,50 @@ function Get-LegacyHindsightProcesses {
     $isPython = $name -match '(?i)^pythonw?(\.exe)?$' -or $executable -match '(?i)python'
     $isHindsightBinary = $name -match '(?i)hindsight' -or $executable -match '(?i)hindsight'
     if (-not ($isPython -or $isHindsightBinary)) { continue }
-    $verified += [pscustomobject]@{
+    $candidates += [pscustomobject]@{
       ProcessId = $processId
       Name = $name
       ExecutablePath = $executable
       CommandLine = $commandLine
     }
   }
+  if ($candidates.Count -eq 0) { return @() }
+  $newRoots = @(Get-NewPluginDataRoots $DshHome)
+  $listeningProcessIds = @(Get-LegacyListeningProcessIds ([int]$LegacyConfig.Port))
+  $verified = @()
+  foreach ($candidate in $candidates) {
+    if ([string]::IsNullOrWhiteSpace($candidate.ExecutablePath)) { continue }
+    if (Test-ProcessUnderNewRuntime $candidate.ExecutablePath $candidate.CommandLine $newRoots) { continue }
+    if ($listeningProcessIds -notcontains $candidate.ProcessId) { continue }
+    $verified += $candidate
+  }
   return $verified
 }
 
-function Stop-LegacyHindsightProcess([object]$Process) {
+function Confirm-LegacyHindsightProcess([object]$Process, [string]$DshHome, [object]$LegacyConfig) {
   if ($null -eq $Process -or $null -eq $Process.PSObject.Properties['ProcessId']) {
     throw 'refusing to stop an unverified process'
   }
-  Stop-Process -Id ([int]$Process.ProcessId) -Force -ErrorAction Stop
-  Write-MigrationStep "stopped verified legacy daemon PID $($Process.ProcessId)"
+  $processId = [int]$Process.ProcessId
+  $current = @(Get-LegacyHindsightProcesses $DshHome $LegacyConfig) |
+    Where-Object { $_.ProcessId -eq $processId } |
+    Select-Object -First 1
+  if ($null -eq $current) {
+    throw "refusing to stop PID ${processId}: legacy Hindsight daemon identity could not be re-verified"
+  }
+  if (
+    [string]$current.ExecutablePath -ne [string]$Process.ExecutablePath -or
+    [string]$current.CommandLine -ne [string]$Process.CommandLine
+  ) {
+    throw "refusing to stop PID ${processId}: legacy Hindsight daemon identity changed"
+  }
+  return $current
+}
+
+function Stop-LegacyHindsightProcess([object]$Process, [string]$DshHome, [object]$LegacyConfig) {
+  $confirmed = Confirm-LegacyHindsightProcess $Process $DshHome $LegacyConfig
+  Stop-Process -Id ([int]$confirmed.ProcessId) -Force -ErrorAction Stop
+  Write-MigrationStep "stopped verified legacy daemon PID $($confirmed.ProcessId)"
 }
 
 function Get-LegacyLogonTask([string]$TaskName, [string]$StartScriptPath) {
@@ -279,7 +559,10 @@ function Get-LegacyLogonTask([string]$TaskName, [string]$StartScriptPath) {
   foreach ($action in @($actionsProperty.Value)) {
     $argumentsProperty = $action.PSObject.Properties['Arguments']
     $arguments = if ($null -ne $argumentsProperty) { [string]$argumentsProperty.Value } else { '' }
-    if (-not [string]::IsNullOrWhiteSpace($StartScriptPath) -and $arguments.IndexOf($StartScriptPath, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+    if (
+      -not [string]::IsNullOrWhiteSpace($StartScriptPath) -and
+      $arguments.IndexOf($StartScriptPath, [StringComparison]::OrdinalIgnoreCase) -ge 0
+    ) {
       return $task
     }
     if ($arguments -match ('(?i)(?:^|[\\/"''])' + [regex]::Escape($leaf) + '(?:["'']|\s|$)')) {
@@ -328,14 +611,21 @@ function Invoke-HindsightMigration {
       throw "backup directory must not be inside legacy state: $BackupDir"
     }
   }
+  $legacyConfig = Read-LegacyEmbedProfile $HindsightHome
+  $databasePlan = Resolve-LegacyDatabases $HindsightHome $PgHome $legacyConfig
+  if (-not $databasePlan.Confirmed) {
+    throw "cannot confirm complete legacy database backup: $($databasePlan.Reason); refusing to stop the legacy daemon"
+  }
   $startScript = Join-Path $HindsightHome 'start-hindsight.ps1'
-  $processes = @(Get-LegacyHindsightProcesses)
+  $processes = @(Get-LegacyHindsightProcesses $DshHome $legacyConfig)
   $logonTask = Get-LegacyLogonTask $TaskName $startScript
   $processLabel = if ($processes.Count -gt 0) { ($processes | ForEach-Object { [string]$_.ProcessId }) -join ', ' } else { 'none' }
   $taskLabel = if ($null -ne $logonTask) { $TaskName } else { 'none' }
+  $databaseLabel = if ($databasePlan.Primary.Count -gt 0) { ($databasePlan.Primary | ForEach-Object { [string]$_.Label }) -join ', ' } else { 'none' }
   if (-not $Apply) {
     Write-MigrationStep 'dry run: no changes will be made'
     Write-MigrationStep "would verify a backup of legacy state under $HindsightHome and $PgHome"
+    Write-MigrationStep "legacy database(s): $databaseLabel"
     Write-MigrationStep "backup directory: $BackupDir"
     Write-MigrationStep "would stop verified legacy daemon PIDs: $processLabel"
     Write-MigrationStep "would remove verified legacy logon task: $taskLabel"
@@ -343,17 +633,23 @@ function Invoke-HindsightMigration {
     return [pscustomobject]@{
       DryRun = $true
       BackupDir = $BackupDir
+      Databases = $databaseLabel
       Processes = $processes
       LogonTask = $taskLabel
     }
   }
-  $backup = Backup-LegacyHindsight $DshHome $HindsightHome $PgHome $BackupDir
+  $backup = Backup-LegacyHindsight $DshHome $HindsightHome $PgHome $BackupDir $databasePlan
   Write-MigrationStep "verified backup at $($backup.BackupDir) ($($backup.FileCount) file(s))"
   foreach ($process in $processes) {
-    Stop-LegacyHindsightProcess $process
+    Stop-LegacyHindsightProcess $process $DshHome $legacyConfig
   }
   if ($null -ne $logonTask) {
-    Remove-LegacyLogonTask $TaskName
+    $currentTask = Get-LegacyLogonTask $TaskName $startScript
+    if ($null -eq $currentTask) {
+      Write-MigrationStep "legacy logon task '$TaskName' was already absent or changed; not removing"
+    } else {
+      Remove-LegacyLogonTask $TaskName
+    }
   }
   Write-MigrationStep 'legacy data, configuration and databases were preserved untouched'
   Write-MigrationStep 'no memory banks were merged automatically; choose the shared repository and run explicit initialization in Settings -> Hindsight memory'
@@ -362,6 +658,7 @@ function Invoke-HindsightMigration {
     BackupDir = $backup.BackupDir
     ManifestPath = $backup.ManifestPath
     FileCount = $backup.FileCount
+    Databases = $databaseLabel
     Processes = $processes
     LogonTask = $taskLabel
   }

@@ -95,8 +95,8 @@ path/opaque reference, never a value. Checksums are recomputed over the sanitize
 
 ## Legacy preservation and migration
 
-Upgrading leaves legacy `~/.hindsight` configuration, `~/.pg0/instances/hindsight-embed*` databases
-and `~/.dsh/hindsight-export.json` untouched; the new runtime uses isolated instance data and never
+Upgrading leaves legacy `~/.hindsight` configuration, the legacy `~/.pg0/instances/*` database
+resolved from that configuration, and `~/.dsh/hindsight-export.json` untouched; the new runtime uses isolated instance data and never
 opens or merges legacy or standalone stores in cluster mode. Migration is explicit:
 `migrate-hindsight.ps1` backs up and SHA-256-verifies the legacy homes, isolated databases,
 export configuration and configured local export tree, and only then stops a verified legacy

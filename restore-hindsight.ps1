@@ -129,10 +129,108 @@ function Read-JsonFile([string]$Path) {
     Stop-WithError 1 "missing file: $Path"
   }
   try {
-    return Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+    $raw = Get-Content -LiteralPath $Path -Raw
+    if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('NoEnumerate')) {
+      $parsed = $raw | ConvertFrom-Json -NoEnumerate
+    } else {
+      $parsed = $raw | ConvertFrom-Json
+    }
+    return ,$parsed
   } catch {
     Stop-WithError 1 "invalid JSON in ${Path}: $($_.Exception.Message)"
   }
+}
+
+function Test-IsJsonObject($Value) {
+  return ($null -ne $Value -and $Value.GetType().FullName -eq 'System.Management.Automation.PSCustomObject')
+}
+
+function Test-JsonInteger($Value) {
+  if ($null -eq $Value -or $Value -is [bool]) { return $false }
+  if (
+    -not (
+      $Value -is [int] -or
+      $Value -is [long] -or
+      $Value -is [int16] -or
+      $Value -is [byte] -or
+      $Value -is [decimal] -or
+      $Value -is [double] -or
+      $Value -is [single]
+    )
+  ) {
+    return $false
+  }
+  $number = [double]$Value
+  if ([double]::IsNaN($number) -or [double]::IsInfinity($number)) { return $false }
+  return [math]::Floor($number) -eq $number
+}
+
+function Test-JsonStringLike($Value) {
+  return ($Value -is [string] -or $Value -is [System.DateTime])
+}
+
+function Assert-OperationHistoryEntry([object]$Entry, [int]$Index) {
+  $invalid = "generation metadata mismatch: operation-history.json contains an invalid inert entry at index $Index"
+  if (-not (Test-IsJsonObject $Entry)) { Stop-WithError 1 $invalid }
+  foreach ($name in @('operationId', 'taskType')) {
+    $property = $Entry.PSObject.Properties[$name]
+    if ($null -eq $property -or -not (Test-JsonStringLike $property.Value)) {
+      Stop-WithError 1 $invalid
+    }
+  }
+  foreach ($name in @('bankId', 'createdAt', 'updatedAt', 'completedAt', 'webhookId', 'eventId')) {
+    $property = $Entry.PSObject.Properties[$name]
+    if ($null -eq $property) { Stop-WithError 1 $invalid }
+    if ($null -ne $property.Value -and -not (Test-JsonStringLike $property.Value)) {
+      Stop-WithError 1 $invalid
+    }
+  }
+  $statusProperty = $Entry.PSObject.Properties['status']
+  if (
+    $null -eq $statusProperty -or
+    -not ($statusProperty.Value -is [string]) -or
+    @('pending', 'processing') -notcontains $statusProperty.Value
+  ) {
+    Stop-WithError 1 $invalid
+  }
+  $attemptsProperty = $Entry.PSObject.Properties['attempts']
+  if (
+    $null -eq $attemptsProperty -or
+    -not (Test-JsonInteger $attemptsProperty.Value) -or
+    [double]$attemptsProperty.Value -lt 1
+  ) {
+    Stop-WithError 1 $invalid
+  }
+  $summaryProperty = $Entry.PSObject.Properties['summary']
+  if ($null -eq $summaryProperty -or -not (Test-IsJsonObject $summaryProperty.Value)) {
+    Stop-WithError 1 $invalid
+  }
+}
+
+function Get-ArchiveHistoryRows([string]$Path) {
+  if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return @() }
+  $parsed = Read-JsonFile $Path
+  if ($null -eq $parsed) { return @() }
+  if ($parsed -is [System.Array]) { return @($parsed) }
+  if (Test-IsJsonObject $parsed) {
+    foreach ($key in @('items', 'entries', 'rows', 'audit_log', 'llm_requests')) {
+      $property = $parsed.PSObject.Properties[$key]
+      if ($null -ne $property -and $property.Value -is [System.Array]) {
+        return @($property.Value)
+      }
+    }
+  }
+  return @()
+}
+
+function Get-AsyncOperationCount([string]$Folder) {
+  $opsPath = Join-Path (Join-Path $Folder 'data') 'async_operations.json'
+  if (-not (Test-Path -LiteralPath $opsPath -PathType Leaf)) { return 0 }
+  $ops = Read-JsonFile $opsPath
+  if ($null -eq $ops -or -not ($ops -is [System.Array])) {
+    Stop-WithError 1 "archive in $Folder has a malformed data/async_operations.json"
+  }
+  return @($ops).Count
 }
 
 function Resolve-ExportRoot {
@@ -234,18 +332,25 @@ function Confirm-Generation([string]$Root) {
     Stop-WithError 1 'generation metadata mismatch: operation-history.json checksum mismatch'
   }
   $history = Read-JsonFile $historyPath
-  $entriesProperty = if ($null -ne $history) { $history.PSObject.Properties['entries'] } else { $null }
+  $historySchemaProperty = if (Test-IsJsonObject $history) { $history.PSObject.Properties['schemaVersion'] } else { $null }
   if (
-    $null -eq $history -or
-    [int]$history.schemaVersion -ne 1 -or
-    $null -eq $entriesProperty -or
-    $null -eq $entriesProperty.Value
+    -not (Test-IsJsonObject $history) -or
+    $null -eq $historySchemaProperty -or
+    -not (Test-JsonInteger $historySchemaProperty.Value) -or
+    [int]$historySchemaProperty.Value -ne 1
   ) {
+    Stop-WithError 1 'generation metadata mismatch: operation-history.json has an unsupported schema'
+  }
+  $entriesProperty = $history.PSObject.Properties['entries']
+  if ($null -eq $entriesProperty -or -not ($entriesProperty.Value -is [System.Array])) {
     Stop-WithError 1 'generation metadata mismatch: operation-history.json has an unsupported schema'
   }
   $entries = @($entriesProperty.Value)
   if ($entries.Count -ne [int]$operationHistory.count) {
     Stop-WithError 1 'generation metadata mismatch: operation-history.json count mismatch'
+  }
+  for ($index = 0; $index -lt $entries.Count; $index++) {
+    Assert-OperationHistoryEntry $entries[$index] $index
   }
   $script:GenerationOperationCount = $entries.Count
   $script:GenerationId = [string]$snapshot.generationId
@@ -325,8 +430,28 @@ function Confirm-BankTree([string]$BankId, [string]$Folder) {
     (Test-Path -LiteralPath (Join-Path $Folder 'history') -PathType Container) -or
     (Test-Path -LiteralPath (Join-Path $Folder 'mental_model_history.json') -PathType Leaf) -or
     (Test-Path -LiteralPath (Join-Path (Join-Path $Folder 'data') 'async_operations.json') -PathType Leaf)
+  $finishedOperations = Get-AsyncOperationCount $Folder
+  $operationCountProperty = $manifest.PSObject.Properties['operation_count']
+  if ($null -ne $operationCountProperty -and $null -ne $operationCountProperty.Value) {
+    $manifestOperationCount = 0
+    if (-not [int]::TryParse([string]$operationCountProperty.Value, [ref]$manifestOperationCount)) {
+      Stop-WithError 1 "manifest operation_count is invalid in $Folder"
+    }
+    if ($manifestOperationCount -ne $finishedOperations) {
+      $prefix = if ($script:GenerationMode) { 'generation metadata mismatch: ' } else { '' }
+      Stop-WithError 1 "${prefix}manifest operation_count $manifestOperationCount does not match $finishedOperations archived operation row(s)"
+    }
+  }
+  $auditRows = @(Get-ArchiveHistoryRows (Join-Path (Join-Path $Folder 'history') 'audit_log.json'))
+  $llmRows = @(Get-ArchiveHistoryRows (Join-Path (Join-Path $Folder 'history') 'llm_requests.json'))
+  $expectations = [pscustomobject]@{
+    FinishedOperations = $finishedOperations
+    IncludesHistory = $includesHistory
+    AuditLogCount = $auditRows.Count
+    LlmRequestCount = $llmRows.Count
+  }
   if ($script:GenerationMode) {
-    return [pscustomobject]@{ Metadata = $null; Manifest = $manifest; IncludeHistory = $includesHistory }
+    return [pscustomobject]@{ Metadata = $null; Manifest = $manifest; IncludeHistory = $includesHistory; Expectations = $expectations }
   }
   $metadata = Read-JsonFile (Join-Path $Folder 'export.json')
   if ([int]$metadata.schema_version -ne $script:SchemaVersion) {
@@ -364,7 +489,7 @@ function Confirm-BankTree([string]$BankId, [string]$Folder) {
   if ($undeclared.Count -gt 0) {
     Stop-WithError 1 "file(s) without a checksum in export.json: $($undeclared -join ', ')"
   }
-  return [pscustomobject]@{ Metadata = $metadata; Manifest = $manifest; IncludeHistory = $includesHistory }
+  return [pscustomobject]@{ Metadata = $metadata; Manifest = $manifest; IncludeHistory = $includesHistory; Expectations = $expectations }
 }
 
 function New-TransferArchive([string]$Folder, [string]$ZipPath) {
@@ -467,7 +592,7 @@ function Wait-Operation([string]$OperationBank, [string]$OperationId) {
   Stop-WithError 5 "timed out waiting for import operation $OperationId"
 }
 
-function Compare-ManifestCounts($Manifest, $Operation) {
+function Compare-ManifestCounts($Manifest, $Operation, $Expectations) {
   $pairs = @(
     @{ Label = 'documents'; Expected = [int]$Manifest.document_count; Key = 'documents_imported' },
     @{ Label = 'facts'; Expected = [int]$Manifest.fact_count; Key = 'facts_imported' },
@@ -475,7 +600,8 @@ function Compare-ManifestCounts($Manifest, $Operation) {
     @{ Label = 'mental models'; Expected = [int]$Manifest.mental_model_count; Key = 'mental_models_imported' },
     @{ Label = 'knowledge pages'; Expected = [int]$Manifest.knowledge_page_count; Key = 'knowledge_pages_imported' },
     @{ Label = 'directives'; Expected = [int]$Manifest.directive_count; Key = 'directives_imported' },
-    @{ Label = 'attachments'; Expected = [int]$Manifest.attachment_count; Key = 'attachments_imported' }
+    @{ Label = 'attachments'; Expected = [int]$Manifest.attachment_count; Key = 'attachments_imported' },
+    @{ Label = 'operations'; Expected = [int]$Expectations.FinishedOperations; Key = 'operations_imported' }
   )
   $mismatches = @()
   foreach ($pair in $pairs) {
@@ -489,6 +615,67 @@ function Compare-ManifestCounts($Manifest, $Operation) {
     [Console]::Error.WriteLine("restore-hindsight: imported counts differ from the manifest:")
     foreach ($line in $mismatches) { [Console]::Error.WriteLine($line) }
     exit 3
+  }
+}
+
+function Confirm-HistoryComposition([string]$BankId, $Expectations, $Operation) {
+  if (-not $Expectations.IncludesHistory) { return }
+  $metadata = $Operation.result_metadata
+  $historyProperty = if ($null -ne $metadata) { $metadata.PSObject.Properties['history_rows_imported'] } else { $null }
+  if (
+    $null -eq $historyProperty -or
+    -not (Test-JsonInteger $historyProperty.Value) -or
+    [double]$historyProperty.Value -lt 0
+  ) {
+    [Console]::Error.WriteLine('restore-hindsight: imported history counts differ from the archive:')
+    [Console]::Error.WriteLine('  history rows: imported metadata is missing or invalid')
+    exit 3
+  }
+  $checks = @(
+    @{ Label = 'audit log'; Suffix = 'audit-logs'; Expected = [int]$Expectations.AuditLogCount },
+    @{ Label = 'LLM request history'; Suffix = 'llm-requests'; Expected = [int]$Expectations.LlmRequestCount }
+  )
+  foreach ($check in $checks) {
+    if ($check.Expected -le 0) { continue }
+    $items = @()
+    $total = $null
+    $offset = 0
+    $guard = 0
+    while ($true) {
+      $guard += 1
+      if ($guard -gt 1000) {
+        Stop-WithError 5 "history pagination exceeded the bound for $($check.Label)"
+      }
+      $pagePath = "/v1/default/banks/$([uri]::EscapeDataString($BankId))/$($check.Suffix)?limit=100&offset=$offset"
+      $page = Invoke-Api 'Get' $pagePath $null
+      $itemsProperty = if ($null -ne $page) { $page.PSObject.Properties['items'] } else { $null }
+      if ($null -eq $itemsProperty -or -not ($itemsProperty.Value -is [System.Array])) {
+        [Console]::Error.WriteLine('restore-hindsight: imported history counts differ from the archive:')
+        [Console]::Error.WriteLine("  $($check.Label): response has no item array")
+        exit 3
+      }
+      $pageItems = @($itemsProperty.Value)
+      $items += $pageItems
+      if ($null -ne $page) {
+        $totalProperty = $page.PSObject.Properties['total']
+        if (
+          $null -ne $totalProperty -and
+          (Test-JsonInteger $totalProperty.Value) -and
+          [double]$totalProperty.Value -ge 0
+        ) {
+          $total = [int]$totalProperty.Value
+        }
+      }
+      if ($pageItems.Count -eq 0) { break }
+      $offset += $pageItems.Count
+      if ($null -ne $total -and $items.Count -ge $total) { break }
+    }
+    if ($null -eq $total) { $total = $items.Count }
+    if ($total -ne $check.Expected -or $items.Count -ne $check.Expected) {
+      [Console]::Error.WriteLine('restore-hindsight: imported history counts differ from the archive:')
+      [Console]::Error.WriteLine("  $($check.Label): expected $($check.Expected), imported $($items.Count) (total $total)")
+      exit 3
+    }
   }
 }
 
@@ -618,7 +805,10 @@ try {
       try {
         $submission = Send-ImportArchive -OperationBank $operationBank -ZipPath $temporary -ImportMode 'restore' -Target $target -HistorySection:$historySection
         $operation = Wait-Operation $operationBank ([string]$submission.operation_id)
-        if (-not $SkipVerify) { Compare-ManifestCounts $counts $operation }
+        if (-not $SkipVerify) {
+          Compare-ManifestCounts $counts $operation $verified.Expectations
+          Confirm-HistoryComposition $target $verified.Expectations $operation
+        }
         Write-Step ("restored bank '{0}' -> '{1}': {2} documents, {3} facts, {4} observations" -f $selected.BankId, $target, $operation.result_metadata.documents_imported, $operation.result_metadata.facts_imported, $operation.result_metadata.observations_imported)
       } finally {
         try { Invoke-Api 'Delete' "/v1/default/banks/$([uri]::EscapeDataString($operationBank))" $null | Out-Null } catch { }

@@ -109,7 +109,7 @@ snapshot, with clock skew as a documented limitation. Strict single-owner safety
 is not claimed.
 
 The installer no longer provisions Hindsight and never deletes legacy state. Existing
-`~/.hindsight` configuration, `~/.pg0/instances/hindsight-embed*` databases and
+`~/.hindsight` configuration, the legacy `~/.pg0/instances/*` database resolved from that configuration, and
 `~/.dsh/hindsight-export.json` stay untouched for migration. An explicit operator helper preserves
 them safely:
 
