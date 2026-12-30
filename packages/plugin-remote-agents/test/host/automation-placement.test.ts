@@ -495,10 +495,12 @@ function installOnContext(
   stateDir: string,
   isActiveLeader: () => boolean,
   warnings: string[] = [],
+  beforeInstall?: (ctx: Context) => void,
 ) {
   const ctx = new Context()
   contexts.push(ctx)
   ;(ctx.provide as unknown as (name: string, value: unknown) => unknown)('schedule', schedule)
+  beforeInstall?.(ctx)
   const runtime = installAutomationPlacement(ctx as unknown as PlacementHost, {
     stateDir,
     isActiveLeader,
@@ -666,6 +668,56 @@ describe('automationPlacement pre-step gate', () => {
     })
     expect(nextCalls).toBe(0)
     expect(decision).toEqual({ kind: 'enter', messages: [] })
+  })
+
+  it('registers the gate ahead of listeners installed before placement', async () => {
+    const dir = tempDir()
+    const { schedule } = harness([{ id: 'leader-task' }])
+    let earlierCalls = 0
+    const contextMessage: MessageLike = {
+      id: 'runtime-context',
+      source: { kind: 'runtime-context' },
+      content: [{ type: 'text', text: 'context' }],
+    }
+    const { ctx, runtime } = installOnContext(
+      schedule,
+      dir,
+      () => false,
+      [],
+      (raw) => {
+        ;(
+          raw as unknown as {
+            on(
+              name: string,
+              listener: (
+                payload: unknown,
+                next: () => Promise<PreStepDecisionLike>,
+              ) => Promise<PreStepDecisionLike>,
+            ): unknown
+          }
+        ).on('agent/pre-step', async (_payload, next) => {
+          earlierCalls += 1
+          const decision = await next()
+          if (decision.kind !== 'enter') return decision
+          return { ...decision, messages: [...decision.messages, contextMessage] }
+        })
+      },
+    )
+    await runtime.service.setLeaderOnly('leader-task')
+    const suppressed = await runPreStep(ctx, testAgent('follower'), [
+      oneShot('m-follower', 'leader-task'),
+    ])
+    expect(earlierCalls).toBe(0)
+    expect(suppressed).toEqual({ kind: 'enter', messages: [] })
+
+    const ordinaryMessage: MessageLike = {
+      id: 'm-user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'hello' }],
+    }
+    const allowed = await runPreStep(ctx, testAgent('follower'), [ordinaryMessage])
+    expect(earlierCalls).toBe(1)
+    expect(allowed).toEqual({ kind: 'enter', messages: [ordinaryMessage, contextMessage] })
   })
 
   it('suppresses when leadership is missing or the lookup throws', async () => {

@@ -97,7 +97,9 @@ export interface CreateAutomationPlacementOptions {
 }
 export interface PlacementHost {
     get(name: string): unknown;
-    on?(event: string, listener: (...args: never[]) => unknown): (() => boolean) | undefined;
+    on?(event: string, listener: (...args: never[]) => unknown, options?: {
+        readonly prepend?: boolean;
+    }): (() => boolean) | undefined;
     effect?(callback: () => () => void, label?: string): unknown;
     provide?(name: string, value: unknown): unknown;
 }
