@@ -12,6 +12,7 @@ import {
 } from 'node:fs'
 import { connect } from 'node:net'
 import { join, resolve } from 'node:path'
+import { terminateProcessesReferencingDirectory } from './runtime-manager.js'
 
 export type HindsightMode = 'standalone' | 'cluster'
 
@@ -811,7 +812,12 @@ export class HindsightSupervisor {
     this.stopping = true
     this.clearHealthTimer()
     this.clearRestartTimer()
+    const hadChild = this.child !== undefined
     this.stopOwnedProcess()
+    const layout = this.layoutValue
+    if (hadChild && layout !== undefined) {
+      await terminateProcessesReferencingDirectory(layout.dataDir)
+    }
     this.state = 'stopped'
   }
 

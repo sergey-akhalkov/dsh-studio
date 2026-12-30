@@ -56,6 +56,7 @@ export interface ExpectedBankComposition {
     readonly finishedOperations: number;
     readonly includesHistory: boolean;
     readonly configuration: Readonly<Record<string, unknown>>;
+    readonly profile?: Readonly<Record<string, unknown>>;
     readonly history: {
         readonly auditLogCount: number;
         readonly llmRequestCount: number;

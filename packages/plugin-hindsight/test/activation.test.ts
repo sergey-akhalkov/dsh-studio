@@ -134,6 +134,7 @@ function archiveEntries(
     documents?: Array<{ id: string; original_text: string }>
     webhook?: Record<string, unknown>
     operations?: Record<string, unknown>[]
+    bankRow?: Record<string, unknown>
   } = {},
 ): Map<string, Uint8Array> {
   const documents = options.documents ?? [
@@ -167,7 +168,7 @@ function archiveEntries(
     ['manifest.json', encoder.encode(JSON.stringify(manifest))],
     ...documentFiles,
     ['observations.json', encoder.encode('[]')],
-    ['banks.json', encoder.encode(JSON.stringify([{ bank_id: 'bank-1' }]))],
+    ['banks.json', encoder.encode(JSON.stringify([options.bankRow ?? { bank_id: 'bank-1' }]))],
     ['directives.json', encoder.encode(JSON.stringify([{ id: 'dir-1' }]))],
     ['mental_models.json', encoder.encode(JSON.stringify([{ id: 'mm-1' }]))],
     ['mental_model_history.json', encoder.encode('[]')],
@@ -196,6 +197,7 @@ async function makeGeneration(
     documents?: Array<{ id: string; original_text: string }>
     webhook?: Record<string, unknown>
     operations?: Record<string, unknown>[]
+    bankRow?: Record<string, unknown>
     parent?: GenerationBuild['snapshot']
     mutationCount?: number
     writer?: string
@@ -500,6 +502,36 @@ describe('Hindsight activation and restore', () => {
     expect(h.webhookApi.updated).toHaveLength(0)
     expect(h.runtime.queueRows).toHaveLength(0)
     expect(h.runtime.instanceIds[0]).not.toBe(h.runtime.instanceIds[1])
+  })
+
+  it('extracts serialized bank profile and config overrides from exported bank rows', async () => {
+    const root = tempDir()
+    const fixture = await makeGeneration({
+      bankRow: {
+        bank_id: 'bank-1',
+        name: 'Coding agent memory',
+        disposition: JSON.stringify({ skepticism: 3, literalism: 3, empathy: 3 }),
+        mission: '',
+        created_at: '2026-12-30T09:00:00Z',
+        updated_at: '2026-12-30T09:05:00Z',
+        config: JSON.stringify({ reflect_mission: 'Durable cluster memory' }),
+        internal_id: 'bank-internal-id',
+        kind: 'memory',
+      },
+    })
+    const h = makeService(root, fixture.build)
+    const result = await h.service.activate()
+    expect(result.status).toBe('ready')
+    expect(h.runtime.expected?.banks[0]).toMatchObject({
+      configuration: { reflect_mission: 'Durable cluster memory' },
+      profile: {
+        name: 'Coding agent memory',
+        disposition: { skepticism: 3, literalism: 3, empathy: 3 },
+        mission: 'Durable cluster memory',
+      },
+    })
+    expect(h.runtime.expected?.banks[0]?.configuration).not.toHaveProperty('name')
+    expect(h.runtime.expected?.banks[0]?.profile).not.toHaveProperty('internal_id')
   })
 
   it('recreates webhooks after a fresh database activation and stays idempotent within that database', async () => {

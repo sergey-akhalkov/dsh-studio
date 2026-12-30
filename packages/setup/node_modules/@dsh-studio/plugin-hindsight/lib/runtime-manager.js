@@ -3,7 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, } from 'node:fs';
 import { createServer } from 'node:net';
-import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { unzipSync } from 'fflate';
 export class RuntimeError extends Error {
     code;
@@ -149,6 +149,20 @@ function checksumTree(directory, excludes = []) {
     }
     return checksums;
 }
+async function checksumTreeYielding(directory, excludes = []) {
+    const checksums = {};
+    let lastYield = performance.now();
+    for (const path of filesUnder(directory)) {
+        if (excludes.includes(path))
+            continue;
+        checksums[path] = sha256(readFileSync(join(directory, ...path.split('/'))));
+        if (performance.now() - lastYield >= 10) {
+            await new Promise((resolvePromise) => setImmediate(resolvePromise));
+            lastYield = performance.now();
+        }
+    }
+    return checksums;
+}
 function readJson(path) {
     try {
         return JSON.parse(readFileSync(path, 'utf8'));
@@ -250,20 +264,18 @@ async function renameDirectoryWithRetry(from, to) {
     }
 }
 /**
- * Stop the detached cmd/postgres processes pg0 leaves behind when the
- * candidate API is terminated. Their command lines name our unique temporary
- * database directory, so only processes started for this verification match.
+ * Stop the detached cmd/postgres processes pg0 leaves behind when a Hindsight
+ * API is terminated. Their command lines name the store's data directory, so
+ * only processes started for that exact store match (pg0 uses forward slashes).
  */
 export async function terminateProcessesReferencingDirectory(directory) {
     if (process.platform !== 'win32')
         return;
-    // pg0 forwards the data directory with forward slashes; the unique basename
-    // matches either separator and cannot collide with another verification.
-    const needle = basename(directory).replaceAll("'", "''");
+    const needle = resolve(directory).replaceAll("'", "''");
     const script = [
-        `$needle = '${needle}'`,
+        `$needle = '${needle}'.Replace('\\', '/')`,
         "Get-CimInstance Win32_Process -Filter \"Name='postgres.exe' OR Name='cmd.exe'\" |",
-        '  Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } |',
+        "  Where-Object { $_.CommandLine -and $_.CommandLine.Replace('\\', '/').IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } |",
         '  ForEach-Object { taskkill /PID $_.ProcessId /T /F | Out-Null }',
     ].join('\n');
     await new Promise((resolvePromise) => {
@@ -584,7 +596,7 @@ export class RuntimeManager {
         if (pip.code !== 0) {
             throw new RuntimeError('install-failed', `Hindsight runtime install failed: ${pip.stderr || pip.stdout}`);
         }
-        const checksums = checksumTree(stageDir, ['manifest.json']);
+        const checksums = await checksumTreeYielding(stageDir, ['manifest.json']);
         const manifest = {
             schemaVersion: 1,
             generation: `${candidate.embed}+${candidate.api}-${sha256(`${candidate.embed}:${candidate.api}:${pythonVersion}`).slice(0, 12)}`,
@@ -596,11 +608,11 @@ export class RuntimeManager {
             checksums,
         };
         writeFileSync(join(stageDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
-        this.verifyDirectory(stageDir, manifest);
+        await this.verifyDirectory(stageDir, manifest);
         return { venvDir, pythonExecutable, manifest };
     }
-    verifyDirectory(directory, manifest) {
-        const actual = checksumTree(directory, ['manifest.json']);
+    async verifyDirectory(directory, manifest) {
+        const actual = await checksumTreeYielding(directory, ['manifest.json']);
         const expectedKeys = Object.keys(manifest.checksums).sort();
         const actualKeys = Object.keys(actual).sort();
         if (expectedKeys.length !== actualKeys.length ||
@@ -626,7 +638,7 @@ export class RuntimeManager {
         const finalDir = join(this.runtimesDir, generation);
         if (existsSync(finalDir)) {
             const existing = this.readManifest(finalDir);
-            this.verifyDirectory(finalDir, existing);
+            await this.verifyDirectory(finalDir, existing);
             return { id: existing.generation, directory: finalDir, manifest: existing };
         }
         mkdirSync(this.stagingDir, { recursive: true });
@@ -647,11 +659,11 @@ export class RuntimeManager {
                 ...(options.env === undefined ? {} : { env: options.env }),
                 run: (command, args, options) => this.runner.run(command, args, options),
             });
-            this.verifyDirectory(stageDir, installed.manifest);
+            await this.verifyDirectory(stageDir, installed.manifest);
             mkdirSync(this.runtimesDir, { recursive: true });
             if (existsSync(finalDir)) {
                 const existing = this.readManifest(finalDir);
-                this.verifyDirectory(finalDir, existing);
+                await this.verifyDirectory(finalDir, existing);
                 removeTempDirectory(stageDir);
                 return { id: existing.generation, directory: finalDir, manifest: existing };
             }
@@ -708,7 +720,7 @@ export class RuntimeManager {
         if (manifest.generation !== generationId) {
             throw new RuntimeError('checksum-mismatch', 'runtime directory name does not match its manifest');
         }
-        this.verifyDirectory(directory, manifest);
+        await this.verifyDirectory(directory, manifest);
         return { id: manifest.generation, directory, manifest };
     }
     readCurrent() {

@@ -86,9 +86,9 @@ export interface RuntimeManagerOptions {
     readonly now?: () => Date;
 }
 /**
- * Stop the detached cmd/postgres processes pg0 leaves behind when the
- * candidate API is terminated. Their command lines name our unique temporary
- * database directory, so only processes started for this verification match.
+ * Stop the detached cmd/postgres processes pg0 leaves behind when a Hindsight
+ * API is terminated. Their command lines name the store's data directory, so
+ * only processes started for that exact store match (pg0 uses forward slashes).
  */
 export declare function terminateProcessesReferencingDirectory(directory: string): Promise<void>;
 /**

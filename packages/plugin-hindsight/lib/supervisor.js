@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, } from 'node:fs';
 import { connect } from 'node:net';
 import { join, resolve } from 'node:path';
+import { terminateProcessesReferencingDirectory } from './runtime-manager.js';
 export const STANDALONE_STORE_MARKER = '.dsh-hindsight-store.json';
 export const STANDALONE_LOCK_FILE = '.lock';
 export const STANDALONE_DETACHED_MARKER = '.dsh-hindsight-cluster-configured';
@@ -650,7 +651,12 @@ export class HindsightSupervisor {
         this.stopping = true;
         this.clearHealthTimer();
         this.clearRestartTimer();
+        const hadChild = this.child !== undefined;
         this.stopOwnedProcess();
+        const layout = this.layoutValue;
+        if (hadChild && layout !== undefined) {
+            await terminateProcessesReferencingDirectory(layout.dataDir);
+        }
         this.state = 'stopped';
     }
     /** Lose writer ownership: stop and drop the activation layout so re-promotion is fresh. */

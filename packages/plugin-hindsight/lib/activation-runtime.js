@@ -2,6 +2,7 @@
 import { TransferClient } from './export-client.js';
 import { unpackArchive } from './export-zip.js';
 import { HindsightSupervisor } from './supervisor.js';
+const RESTORE_ANCHOR_BANK_ID = 'dsh-hindsight-restore-anchor';
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -124,7 +125,7 @@ export class HostHindsightActivationRuntime {
     async importBank(input) {
         // Keep one restore anchor for the whole closed session so every bank import
         // has a valid source bank even after the first import creates target banks.
-        const anchor = '__dsh_hindsight_restore_anchor__';
+        const anchor = RESTORE_ANCHOR_BANK_ID;
         const anchorResponse = await fetch(`${this.apiUrl}/v1/default/banks/${encodeURIComponent(anchor)}`, {
             method: 'PUT',
             headers: { 'content-type': 'application/json', accept: 'application/json' },
@@ -157,6 +158,7 @@ export class HostHindsightActivationRuntime {
         const errors = [];
         try {
             const ids = new Set();
+            const listedBanks = new Map();
             for (let offset = 0, pages = 0;; pages += 1) {
                 if (pages >= 10_000) {
                     return { ok: false, errors: ['bank list pagination made no progress'] };
@@ -169,20 +171,25 @@ export class HostHindsightActivationRuntime {
                     return { ok: false, errors: [`bank list answered HTTP ${listed.status}`] };
                 }
                 const document = await responseJson(listed);
-                const page = (Array.isArray(document.banks) ? document.banks : [])
-                    .map((entry) => isRecord(entry) && typeof entry.bank_id === 'string' ? entry.bank_id : undefined)
-                    .filter((id) => id !== undefined);
+                const page = [];
+                for (const entry of Array.isArray(document.banks) ? document.banks : []) {
+                    if (isRecord(entry) && typeof entry.bank_id === 'string') {
+                        page.push({ id: entry.bank_id, entry });
+                    }
+                }
                 if (page.length === 0)
                     break;
                 const before = ids.size;
-                for (const id of page)
+                for (const { id, entry } of page) {
                     ids.add(id);
+                    listedBanks.set(id, entry);
+                }
                 offset += page.length;
                 const total = typeof document.total === 'number' ? document.total : undefined;
                 if (total !== undefined ? ids.size >= total : ids.size === before)
                     break;
             }
-            if (ids.has('__dsh_hindsight_restore_anchor__')) {
+            if (ids.has(RESTORE_ANCHOR_BANK_ID)) {
                 errors.push('restore anchor bank is still present in memory');
             }
             for (const bank of expected.banks) {
@@ -212,6 +219,12 @@ export class HostHindsightActivationRuntime {
                                 errors.push(`bank ${bank.bankId} configuration field ${key} does not match`);
                             }
                         }
+                    }
+                }
+                const listed = listedBanks.get(bank.bankId);
+                for (const [key, value] of Object.entries(bank.profile ?? {})) {
+                    if (!containsExpected(value, listed?.[key])) {
+                        errors.push(`bank ${bank.bankId} profile field ${key} does not match`);
                     }
                 }
                 if (bank.documents > 0) {
@@ -335,7 +348,7 @@ export class HostHindsightActivationRuntime {
         this.options.onGatewayOpened?.();
     }
     async finishRestore() {
-        const anchor = '__dsh_hindsight_restore_anchor__';
+        const anchor = RESTORE_ANCHOR_BANK_ID;
         const response = await fetch(`${this.apiUrl}/v1/default/banks/${encodeURIComponent(anchor)}`, {
             method: 'DELETE',
             signal: AbortSignal.timeout(15_000),
@@ -354,6 +367,9 @@ export class HostHindsightActivationRuntime {
         await this.supervisor?.stop();
         this.supervisor = undefined;
         this.importMetadataByBank.clear();
-        await fetch(`${this.apiUrl}/v1/default/banks/${encodeURIComponent('__dsh_hindsight_restore_anchor__')}`, { method: 'DELETE', signal: AbortSignal.timeout(15_000) }).catch(() => undefined);
+        await fetch(`${this.apiUrl}/v1/default/banks/${encodeURIComponent(RESTORE_ANCHOR_BANK_ID)}`, {
+            method: 'DELETE',
+            signal: AbortSignal.timeout(15_000),
+        }).catch(() => undefined);
     }
 }

@@ -55,7 +55,14 @@ describe('Host Hindsight activation runtime', () => {
     ])
     const banks = new Set(['existing'])
     const configs = new Map<string, Record<string, unknown>>([
-      ['bank-1', { name: 'Bank One', mission: 'Remember' }],
+      [
+        'bank-1',
+        {
+          name: 'Bank One',
+          mission: 'Remember',
+          disposition: { skepticism: 4, literalism: 2, empathy: 5 },
+        },
+      ],
       ['bank-2', { name: 'Bank Two' }],
     ])
     const auditByBank = new Map<string, Array<Record<string, unknown>>>([
@@ -71,7 +78,10 @@ describe('Host Hindsight activation runtime', () => {
       const url = new URL(request.url ?? '/', 'http://127.0.0.1')
       const parts = url.pathname.split('/').filter((part) => part !== '')
       if (request.method === 'GET' && url.pathname === '/v1/default/banks') {
-        const all = [...banks].map((bankId) => ({ bank_id: bankId }))
+        const all = [...banks].map((bankId) => ({
+          bank_id: bankId,
+          ...(configs.get(bankId) ?? {}),
+        }))
         const limit = Number(url.searchParams.get('limit') ?? '100') || 100
         const offset = Number(url.searchParams.get('offset') ?? '0') || 0
         send(response, 200, {
@@ -90,7 +100,9 @@ describe('Host Hindsight activation runtime', () => {
       ) {
         const bankId = decodeURIComponent(parts[3])
         if (request.method === 'PUT' && parts.length === 4) {
-          if (banks.has(bankId)) {
+          if (bankId.startsWith('_')) {
+            send(response, 400, { detail: 'Bank id must not start with _' })
+          } else if (banks.has(bankId)) {
             send(response, 409, { detail: 'already exists' })
           } else {
             banks.add(bankId)
@@ -177,7 +189,7 @@ describe('Host Hindsight activation runtime', () => {
       await runtime.importBank({ bankId: 'bank-1', archive: new Uint8Array([1, 2, 3]) })
       await runtime.importBank({ bankId: 'bank-2', archive: new Uint8Array([4, 5, 6]) })
       await runtime.finishRestore()
-      expect(banks.has('__dsh_hindsight_restore_anchor__')).toBe(false)
+      expect(banks.has('dsh-hindsight-restore-anchor')).toBe(false)
       const expected: ExpectedComposition = {
         inertOperations: 0,
         banks: [
@@ -193,6 +205,11 @@ describe('Host Hindsight activation runtime', () => {
             finishedOperations: 0,
             includesHistory: true,
             configuration: { name: 'Bank One', mission: 'Remember' },
+            profile: {
+              name: 'Bank One',
+              mission: 'Remember',
+              disposition: { skepticism: 4, literalism: 2, empathy: 5 },
+            },
             history: {
               auditLogCount: 2,
               llmRequestCount: 1,

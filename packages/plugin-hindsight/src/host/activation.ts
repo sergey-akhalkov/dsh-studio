@@ -233,6 +233,7 @@ export interface ExpectedBankComposition {
   readonly finishedOperations: number
   readonly includesHistory: boolean
   readonly configuration: Readonly<Record<string, unknown>>
+  readonly profile?: Readonly<Record<string, unknown>>
   readonly history: {
     readonly auditLogCount: number
     readonly llmRequestCount: number
@@ -399,6 +400,7 @@ function expectedComposition(
     const llmRows = historyRows('history/llm_requests.json')
     const banksBytes = files.get(`banks/${bank.folder}/banks.json`)
     const configuration: Record<string, unknown> = {}
+    const profile: Record<string, unknown> = {}
     if (banksBytes !== undefined) {
       const parsedBanks = JSON.parse(new TextDecoder().decode(banksBytes)) as unknown
       const bankRows = Array.isArray(parsedBanks)
@@ -410,13 +412,31 @@ function expectedComposition(
         bankRows.find((row) => isRecord(row) && row.bank_id === bank.bankId) ??
         bankRows.find((row) => isRecord(row))
       if (isRecord(matching)) {
-        for (const [key, value] of Object.entries(matching)) {
-          if (key === 'bank_id' || key === 'created_at' || key === 'updated_at') continue
-          if (key === 'config' && isRecord(value)) {
-            Object.assign(configuration, value)
-            continue
+        if (isRecord(matching.config)) {
+          Object.assign(configuration, matching.config)
+        } else if (typeof matching.config === 'string') {
+          try {
+            const parsedConfig = JSON.parse(matching.config) as unknown
+            if (isRecord(parsedConfig)) Object.assign(configuration, parsedConfig)
+          } catch {
+            // A malformed config column is not verifiable as a configuration override.
           }
-          configuration[key] = value
+        }
+        if (typeof matching.name === 'string') profile.name = matching.name
+        if (isRecord(matching.disposition)) {
+          profile.disposition = matching.disposition
+        } else if (typeof matching.disposition === 'string') {
+          try {
+            const parsedDisposition = JSON.parse(matching.disposition) as unknown
+            if (isRecord(parsedDisposition)) profile.disposition = parsedDisposition
+          } catch {
+            // A malformed disposition column is not verifiable as profile fields.
+          }
+        }
+        if (typeof configuration.reflect_mission === 'string') {
+          profile.mission = configuration.reflect_mission
+        } else if (typeof matching.mission === 'string' && matching.mission !== '') {
+          profile.mission = matching.mission
         }
       }
     }
@@ -432,6 +452,7 @@ function expectedComposition(
       finishedOperations,
       includesHistory: parsed.includes_history === true || typeof parsed.scope === 'object',
       configuration,
+      ...(Object.keys(profile).length === 0 ? {} : { profile }),
       history: {
         auditLogCount: auditRows.length,
         llmRequestCount: llmRows.length,
