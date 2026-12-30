@@ -24,6 +24,12 @@ Verified mechanisms this design relies on:
   parsing for `schedule_id_json` and `reminders_json`
   (`src/host/automation-placement.ts:189`, `:604`). Schedule `new` and `new_once` targets are part of
   the installed Schedule contract.
+- The installed Schedule service replaces targets through its public `edit` path; the
+  `schedule_edit` tool maps `this_session` to `{ kind: 'session', sessionId: ... }`. Both edits and
+  deliveries mutate tasks and emit `schedule/changed`, and there is no pre-edit event. The design
+  therefore wraps the public edit/delete entry point synchronously and fails closed if that guard
+  cannot be installed. `SessionHeader.createdAt` is an immutable epoch-millisecond field, used for
+  the dynamic `new` recipient freshness check.
 - DSH subagents start in the caller's workspace and take no directory argument
   (`@deepseek-ai/dsh-tool-subagent` README); they cannot satisfy cross-workspace or paired-PC root
   spawning.
@@ -156,34 +162,50 @@ native UI read-model routes remain unchanged.
 
 Owner-configured Automation policies are stored in durable Host-owned policy state keyed by local
 Schedule task id, with finite per-occurrence limits, target scope, lifetime, remaining delegation
-depth, and an owner-approved recipient pin. The pin records the target kind and creation
+depth, and an owner-approved recipient pin. Policies apply only to Schedule `new` and `new_once`
+tasks, not `session` or `this_session` targets. The pin records the target kind and creation
 parameters (`workspaceId`, preset; `cwd` is not accepted for a policy), or for `new_once` the reserved
-session id. The ordinary `schedule_edit` tool can replace a task's target, including `this_session`,
-without owner authority; therefore the pre-step listener reads the current Schedule entry and
-validates the actual target and session workspace against the pin before granting.
+session id.
 
-The legitimate `new_once` transition to `{ kind: 'session', sessionId: reservedId }` is accepted
-only for that same reserved id. Any other target-kind or recipient change withholds the grant and
-latches the policy as suspended; restoring an old target does not resume it until the owner
-explicitly reapproves the policy. Grant state stays in memory. Policy edits, suspension resets,
-and removals are owner-control operations, not model tools or Schedule prompt content.
+The ordinary `schedule_edit` tool can replace a task's target, including `this_session`, without
+owner authority. A check only at pre-step is insufficient because an attacker can retarget the task,
+queue its occurrence in another session, and restore the original target before pre-step. The
+plugin therefore installs a synchronous guard around the Host Schedule edit/delete entry point
+(wrapping the public service method and restoring it on dispose). For any task with an owner
+policy, a target replacement or deletion durably suspends the policy before the original operation
+runs; if the guard cannot be installed or suspension cannot be persisted, the edit is refused and
+no Automation grant is issued. Suspension is latched across target restoration, queued delivery,
+pre-step, and Host restart until the owner explicitly reapproves the policy. The Schedule runtime's
+internal `new_once` transition to `{ kind: 'session', sessionId: reservedId }` is not an edit call
+and remains allowed only for that pinned reserved id.
+
+The recipient pin also binds a specific delivery to the approved recipient for dynamic `new`
+targets. Before granting, the Host verifies the current Schedule target still matches the pin, the
+actual session workspace/preset matches, and the receiving session's immutable
+`SessionHeader.createdAt` is strictly later than the policy's latest owner-approval time. Thus a
+queued old delivery to a session that existed before approval gets no grant even after the owner
+reapproves; a later fresh occurrence receives a fresh approval-time-relative grant. A `new_once`
+grant verifies the pinned reserved session id instead. Grant state stays in memory; the approval
+timestamp, pin, and suspension state are durable. Policy edits, suspension resets, and removals are
+owner-control operations, not model tools or Schedule prompt content.
 
 `plugin-session-tools` registers one `agent/pre-step` listener. It calls `next()` without changing
 messages. When the returned decision enters the model, the listener inspects only messages whose
 `source.kind === 'schedule'` and parses the pinned Schedule framing (`schedule_id_json`,
-`reminders_json`). For every owner-registered task id whose current target and actual
-session/workspace match the owner-approved pin and whose policy is not suspended, it binds a
-bounded per-occurrence grant to `payload.agent.id` before returning the decision. A fresh
-occurrence key is derived from the Schedule occurrence/message identity; a `new_once` session
-replaces or expires its previous occurrence grant rather than accumulating budget. If parsing
-fails, the task has no valid policy pin, the target was retargeted, or the plugin unloads, no grant
-is created; messages, other listeners, and Schedule delivery stay intact. Plugin tool APIs never
-create or widen grants.
+`reminders_json`). For every owner-registered task id whose policy is active, whose current target
+matches the owner-approved pin, whose actual session/workspace matches, and whose freshness/id
+binding passes, it binds a bounded per-occurrence grant to `payload.agent.id` before returning the
+decision. A fresh occurrence key is derived from the Schedule occurrence/message identity; a
+`new_once` session replaces or expires its previous occurrence grant rather than accumulating
+budget. If parsing fails, the task has no valid policy pin, the target was retargeted, the guard or
+policy store is unavailable, or the plugin unloads, no grant is created; messages, other listeners,
+and Schedule delivery stay intact. Plugin tool APIs never create or widen grants.
 
 The full-lifecycle multi-session scenario from the proposal is the acceptance test for this hook:
 concurrent triage/test/worker/existing sessions, queued input, pending tool work, repeated
-occurrences, a retargeted approved task, a depth-limited cross-PC chain, a cancelled turn with the
-prompt still queued, unknown remote delivery, revocation, unload/reload, and restart.
+occurrences, a hidden retarget-restore of an approved task with a queued delivery, a depth-limited
+cross-PC chain, a cancelled turn with the prompt still queued, unknown remote delivery, revocation,
+unload/reload, and restart.
 
 ### Platform pin and checks
 
@@ -213,8 +235,10 @@ new plugin's fragment/patch and setup vendor output; generated files are never h
 - **Schedule framing is pinned** → Parser targets DSH `0.4.0-rc.1`; unknown or changed framing
   creates no grant and produces a bounded warning. A future DSH update needs a parser change.
 - **Schedule task retargeting** → DSH `schedule_edit` can set `this_session` or replace a `new_once`
-  target without owner authority. The owner-pinned recipient check and suspension latch withhold
-  grants on any mismatch; a real `schedule_edit` integration test covers this attack path.
+  target without owner authority. A synchronous edit guard durably suspends the policy before the
+  write, and dynamic `new` grants require a session created after the latest owner approval. A real
+  `schedule_edit` integration test covers retarget, queued delivery, restore, and old-delivery
+  refusal after reapproval.
 - **Infinite or exponential delegation** → Every grant carries finite remaining depth and quotas;
   child depth is parent depth minus one, expiry/target scope cannot widen, and target Hosts reject
   inflated forwarded grants. Depth zero forbids granting children.

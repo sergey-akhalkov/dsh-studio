@@ -189,19 +189,38 @@ An owner-approved Automation policy SHALL bind a per-occurrence grant to the act
 
 #### Scenario: Full-lifecycle multi-session load
 
-- **WHEN** owner-configured Automation, granted orchestrators, ungranted workers, an existing unrelated session, queued input, pending tool work, a retargeted task, a depth-limited chain, unknown remote delivery, revocation, unload, reload, and restart overlap
+- **WHEN** owner-configured Automation, granted orchestrators, ungranted workers, an existing unrelated session, queued input, pending tool work, a hidden retarget-and-restore of an approved task, a depth-limited chain, unknown remote delivery, revocation, unload, reload, and restart overlap
 - **THEN** only valid grants spawn, quotas and depth bounds hold, queued prompts never report false completion, no duplicate follows an unknown response, workers stay refused, and existing board and Schedule behavior remains unchanged
 
-### Requirement: Owner-approved Schedule recipient binding
+### Requirement: Owner-approved Schedule recipient pin
 
-An owner-approved Automation policy MUST pin the Schedule task id to the owner-approved target kind, creation parameters, workspace, or session identity. Before granting, the Host MUST verify the current task target and actual session/workspace against that pin. A model edit that changes the recipient or target kind MUST withhold grants and suspend the policy until explicit owner reapproval; restoring the old target MUST NOT resume it.
+Owner-approved Automation policies SHALL apply only to Schedule `new` or `new_once` tasks and MUST pin the task id to approved target kind, creation parameters, workspace, preset, or reserved `new_once` session id. Before granting, the Host MUST verify the current task target and actual session/workspace against that pin. A `new` grant additionally requires the receiving session's immutable `createdAt` to be later than the latest owner approval.
 
 #### Scenario: Legitimate new_once transition
 
 - **WHEN** an approved `new_once` task transitions to a `session` target for its reserved session id
 - **THEN** later occurrences remain eligible for the bounded grant, while a session target with a different session id does not
 
-#### Scenario: Model retargets an approved task
+#### Scenario: Dynamic new binds a fresh session
 
-- **WHEN** a model uses the real Schedule edit path to change an approved task to `this_session` or another PC/workspace
-- **THEN** the next occurrence receives no grant, the policy is suspended, and restoring the old target does not resume grants until the owner explicitly reapproves
+- **WHEN** an approved `new` task delivers to a session created after its latest owner approval
+- **THEN** that fresh session receives the bounded occurrence grant, while a session created earlier receives none
+
+#### Scenario: Existing-session target cannot carry an Automation policy
+
+- **WHEN** an owner Automation policy names a `session` or `this_session` target
+- **THEN** policy creation is refused and no Automation grant can be issued for that target
+
+### Requirement: Schedule retarget suspension latch
+
+The Host MUST guard the local Schedule edit and delete entry point synchronously before mutation and durably suspend every affected owner policy when a target is replaced or the task is deleted. Suspension MUST survive target restoration, queued delivery, pre-step, and restart until explicit owner reapproval. If the guard or suspension persistence is unavailable, the edit MUST fail closed and no grant may issue; reapproval records a new approval time.
+
+#### Scenario: Hidden retarget restored before pre-step
+
+- **WHEN** a model uses the real `schedule_edit` path to retarget an approved `new` task to an existing session, the occurrence is queued there, and the model restores the original target before pre-step
+- **THEN** the policy was already suspended before the edit, no grant issues, and even after owner reapproval that queued older session gets no grant; the next fresh occurrence after reapproval is eligible
+
+#### Scenario: Suspension cannot be recorded
+
+- **WHEN** the Schedule guard or durable suspension write is unavailable
+- **THEN** the edit is refused, no grant issues, and the policy remains inactive
