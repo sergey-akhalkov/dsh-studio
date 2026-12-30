@@ -3,6 +3,19 @@
 The plugin owns a private Hindsight runtime and exposes a stable loopback gateway for the official
 `@vectorize-io/hindsight-coding-agents` DSH client.
 
+## Runtime, defaults and updates
+
+- The plugin prepares its own private runtime generation with managed `uv`, Python and an isolated
+  virtual environment, selecting the latest stable compatible `hindsight-embed`/`hindsight-api`
+  pair. Each generation has a checksummed manifest; potential writers stage without starting a
+  serving process, a verified candidate is retained on failure, and the previous working generation
+  stays available for rollback. The server runtime is never pinned in tracked setup files.
+- Row defaults are `autoStartRuntime: true`, gateway port `43110` and Hindsight API port `43111`
+  on `127.0.0.1`; `dataDir` and all runtime/instance/store paths stay machine-local. Replicated
+  settings (`hindsight-memory`, schema version 1) default to enabled, no remote, backup schedule 5
+  minutes, DeepSeek `deepseek-chat`, failover absence timeout 300000 ms and outage escalation
+  threshold 10800000 ms.
+
 ## Gateway and standalone defaults
 
 - The gateway binds only `127.0.0.1` on a private loopback port. Memory requests are limited to the
@@ -19,6 +32,32 @@ The plugin owns a private Hindsight runtime and exposes a stable loopback gatewa
   automatic updates are disabled.
 
 Machine-local runtime, instance, port and store paths stay outside replicated cluster settings.
+
+## Backup scope, limits and network partitions
+
+Full backup always requests data, bank configuration, history and attachments; attachment rows and
+`blobs/*` bytes stay in the archive, while embeddings and database IDs are rebuilt on import.
+Every PC keeps a local mirror, only the active writer exports and publishes complete immutable
+generations, and previous generations remain in Git history. Publication is non-force and
+writer-only; a failed bank export or invalid generation never replaces the previous valid one.
+
+Git blobs over the 100 MiB push guard (`MAX_PUSHABLE_BLOB_BYTES`) fail publication explicitly with
+the path named in the reason; oversized data is never silently dropped. Git LFS, an object-store
+adapter or splitting large attachments is a separate deferred decision.
+
+A remote outage leaves the writer serving, queues local generation commits, retries publication
+independently of export, and reports the last complete remote generation age, unpushed state and
+outage duration. The target 5-minute interval and last complete remote generation are the accepted
+durability boundary.
+
+During a network partition each isolated connected component can activate an emergency memory
+writer according to capability policy (one voter direct, two-voter timeout emergency, strict Raft
+majority for three or more). Divergent components publish full-snapshot generations; the fresher
+whole memory wins by lineage then logical data version, ties break deterministically by
+node/generation/content hash, the losing snapshot is retained, and provably new documents absent
+from the common ancestor and winner merge automatically without resurrecting winner deletions.
+Clock skew can affect freshness ordering; the clock-trust limitation is reported. Legacy per-PC
+banks are never merged automatically.
 
 ## Full backup sanitizer and protected webhook delivery
 
@@ -53,6 +92,23 @@ text/error history files are replaced with `[REDACTED:webhook]`, while hits in u
 manifest data or binary attachments, unknown webhook/HTTP-config/operation fields, unknown operation
 types/statuses and missing protected sidecar storage fail closed. Diagnostics name only the field
 path/opaque reference, never a value. Checksums are recomputed over the sanitized archive only.
+
+## Legacy preservation and migration
+
+Upgrading leaves legacy `~/.hindsight` configuration, `~/.pg0/instances/hindsight-embed*` databases
+and `~/.dsh/hindsight-export.json` untouched; the new runtime uses isolated instance data and never
+opens or merges legacy or standalone stores in cluster mode. Migration is explicit:
+`migrate-hindsight.ps1` backs up and SHA-256-verifies the legacy homes, isolated databases,
+export configuration and configured local export tree, and only then stops a verified legacy
+Hindsight daemon and removes the verified `Hindsight embed daemon` logon task. It never deletes old
+data or merges per-PC banks; choose the shared repository and run explicit initialization in
+Hindsight settings.
+
+`restore-hindsight.ps1` is the manual operator fallback for both legacy exported JSON trees and
+complete generations (`generation.json`, `operation-history.json`, `banks/`). It validates
+metadata, file checksums and `operation-history.json` checksum/count, rebuilds archives with full
+history and attachment sections, and fails on metadata mismatch. The inert operation history is
+reported but never sent to Hindsight.
 
 ## Ownership, backup diagnostics and privacy
 

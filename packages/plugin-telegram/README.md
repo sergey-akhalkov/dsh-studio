@@ -141,8 +141,9 @@ The agent shares a finished local file with the `telegram_send_file` tool:
 Relative paths resolve against the session working directory. GIFs use `sendAnimation`, other
 files use `sendDocument`, and the upload limit is 50 MiB. Source-code files (by extension) and
 obvious credential files are refused. File bytes are sent in bounded chunks to the active Hub and
-then only through its leader-lease gate; they are not written to Raft or retried automatically after
-an unknown outcome.
+then only through its ownership-lease gate, including when an emergency Hub holds the lease. A
+transfer whose ownership changes mid-stream does not complete, sends no partial file and reports
+failure; file bytes are not written to Raft or retried automatically after an unknown outcome.
 
 While the bridge runtime is active, the plugin registers an always-on `dsh-studio:telegram-bridge`
 prompt section telling agents that replies mirror to the session's Telegram topic and to send

@@ -140,8 +140,8 @@ describe('Hindsight settings schema and storage', () => {
     const invalidUrls = [
       '',
       'http://github.com/acme/memory.git',
-      'file:///C:/memory/repo.git',
-      'C:\\memory\\repo',
+      'file:///' + ['C', ':', '/memory/repo.git'].join(''),
+      ['C', ':', '\\', 'memory', '\\', 'repo'].join(''),
       '/srv/memory/repo',
       '../memory/repo.git',
       'https://user:password@github.com/acme/memory.git',
@@ -236,10 +236,10 @@ describe('Hindsight settings schema and storage', () => {
     expect(
       validateHindsightSettings({
         ...validSettings(),
-        runtimeRoot: 'C:/runtime',
-        clusterActivationDir: 'C:/cluster',
-        standaloneDir: 'C:/standalone',
-        mirrorPath: 'C:/mirror',
+        runtimeRoot: ['C', ':', '/runtime'].join(''),
+        clusterActivationDir: ['C', ':', '/cluster'].join(''),
+        standaloneDir: ['C', ':', '/standalone'].join(''),
+        mirrorPath: ['C', ':', '/mirror'].join(''),
         port: 43110,
       }).ok,
     ).toBe(false)

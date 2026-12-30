@@ -60,12 +60,12 @@ const DUMP = `# == @deepseek-ai/dsh-base
 `
 
 describe('dogfood installer arguments', () => {
-  it('passes -NoHindsight to the installer', () => {
+  it('passes no Hindsight installer option', () => {
     const source = readFileSync(join(rootDir, 'scripts/dogfood.ts'), 'utf8')
     const start = source.indexOf('const installerArgs = [')
     expect(start).toBeGreaterThan(-1)
     const end = source.indexOf(']', start)
-    expect(source.slice(start, end)).toContain("'-NoHindsight'")
+    expect(source.slice(start, end)).not.toMatch(/-Hindsight|-DeepSeekApiKey|-Export/)
   })
 })
 

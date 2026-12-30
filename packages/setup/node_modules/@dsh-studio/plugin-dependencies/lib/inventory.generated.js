@@ -226,42 +226,6 @@ export const INVENTORY = {
             "risk": "The memory row mounts the package's DSH entry point; a new major can change its configuration schema."
         },
         {
-            "id": "hindsight-embed",
-            "name": "hindsight-embed tool",
-            "usedBy": "Hindsight",
-            "group": "runtime",
-            "shape": "release",
-            "pinned": "1.1.0",
-            "source": {
-                "kind": "pypi",
-                "package": "hindsight-embed"
-            },
-            "owner": {
-                "document": "install.ps1",
-                "field": "$ToolVersion and $ApiVersion"
-            },
-            "update": {
-                "class": "edit",
-                "command": "Edit `install.ps1` `$ToolVersion` and `$ApiVersion` to {target}, then run `install.ps1 -HindsightOnly`",
-                "followUp": [
-                    "Set the `hindsight-embed` entry in `packages/plugin-dependencies/dependencies.yml` to `{target}` before rerunning the installer.",
-                    "Change both `$ToolVersion` and `$ApiVersion` in `install.ps1`; the profile's `HINDSIGHT_EMBED_API_VERSION` must match.",
-                    "Run the installer from an ordinary PowerShell window, not a Harness-hosted shell.",
-                    "Confirm the pinned tool is installed, the daemon is healthy, and the profile API version matches the pin."
-                ]
-            },
-            "risk": "The installer owns both version constants and the local daemon runtime; a mismatch leaves the daemon unable to connect, and a failed update leaves the previous tool installed.",
-            "presence": {
-                "command": "hindsight-embed",
-                "locations": [
-                    "home-bin",
-                    "uv-tool-bin",
-                    "uv-tool-venv",
-                    "path"
-                ]
-            }
-        },
-        {
             "id": "fflate",
             "name": "fflate",
             "usedBy": "Hindsight",
@@ -447,37 +411,6 @@ export const INVENTORY = {
                 ]
             },
             "risk": "The package manager pin moves with every workspace; an older pnpm cannot read the new lockfile."
-        },
-        {
-            "id": "uv",
-            "name": "uv",
-            "usedBy": "Hindsight",
-            "group": "runtime",
-            "shape": "presence",
-            "pinned": null,
-            "source": {
-                "kind": "github",
-                "repository": "astral-sh/uv"
-            },
-            "owner": {
-                "document": "install.ps1",
-                "field": "Hindsight phase"
-            },
-            "update": {
-                "class": "machine",
-                "command": "Install uv from https://docs.astral.sh/uv/",
-                "followUp": [
-                    "Rerun `install.ps1` to provision the Hindsight runtime."
-                ]
-            },
-            "risk": "The installer skips the Hindsight phase when uv is missing, with a warning and no profile change.",
-            "presence": {
-                "command": "uv",
-                "locations": [
-                    "path",
-                    "home-bin"
-                ]
-            }
         },
         {
             "id": "rtk",

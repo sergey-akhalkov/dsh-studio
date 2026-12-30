@@ -61,8 +61,8 @@ afterEach(() => {
   }
 })
 
-function sha256(bytes: string): string {
-  return createHash('sha256').update(bytes, 'utf8').digest('hex')
+function sha256(bytes: string | Buffer): string {
+  return createHash('sha256').update(bytes).digest('hex')
 }
 
 export interface FixtureOptions {
@@ -180,6 +180,108 @@ function writeFixture(
   return fixtures
 }
 
+interface GenerationFixture {
+  bankId: string
+  folder: string
+}
+
+/** Write one complete sanitized generation with history, attachments and inert operation history. */
+function writeGeneration(root: string): GenerationFixture {
+  const bankId = 'coding-agent::legacy'
+  const folder = 'coding-agent%3A%3Alegacy-12345678'
+  const dir = join(root, 'banks', folder)
+  mkdirSync(join(dir, 'documents'), { recursive: true })
+  const manifest = {
+    schema_version: 1,
+    source_bank_id: bankId,
+    exported_at: '2026-12-30T12:00:00Z',
+    archive_type: 'bank',
+    document_count: 1,
+    fact_count: 2,
+    observation_count: 0,
+    mental_model_count: 1,
+    knowledge_page_count: 1,
+    directive_count: 1,
+    webhook_count: 0,
+    attachment_count: 1,
+    operation_count: 0,
+    includes_history: true,
+    scope: { data: true, bank_config: true, history: true },
+  }
+  const files: Record<string, string | Buffer> = {
+    'manifest.json': JSON.stringify(manifest),
+    'documents/000000.json': JSON.stringify({ id: 'doc-1', original_text: 'full memory' }),
+    'observations.json': '[]',
+    'mental_models.json': JSON.stringify([{ id: 'model-1' }]),
+    'mental_model_history.json': '[]',
+    'knowledge_pages.json': JSON.stringify([{ id: 'page-1', name: 'Repo' }]),
+    'directives.json': JSON.stringify([{ id: 'directive-1', content: 'keep' }]),
+    'banks.json': JSON.stringify([{ bank_id: bankId }]),
+    'attachments.json': JSON.stringify([{ bank_id: bankId, entry: 'blobs/000000.bin' }]),
+    'blobs/000000.bin': Buffer.from([0, 1, 2, 3, 255]),
+    'history/audit_log.json': JSON.stringify([{ action: 'retain' }]),
+    'history/llm_requests.json': JSON.stringify([{ safe: true }]),
+    'data/async_operations.json': '[]',
+  }
+  for (const [path, content] of Object.entries(files)) {
+    const absolute = join(dir, ...path.split('/'))
+    mkdirSync(join(absolute, '..'), { recursive: true })
+    writeFileSync(absolute, content)
+  }
+  const operationHistory = `${JSON.stringify(
+    {
+      schemaVersion: 1,
+      entries: [
+        {
+          operationId: 'op-pending',
+          bankId,
+          taskType: 'webhook_delivery',
+          status: 'pending',
+          createdAt: '2026-12-30T11:00:00Z',
+          updatedAt: '2026-12-30T11:01:00Z',
+          completedAt: null,
+          attempts: 1,
+          webhookId: 'wh-1',
+          eventId: 'evt-1',
+          summary: { safe: true },
+        },
+      ],
+    },
+    null,
+    2,
+  )}\n`
+  writeFileSync(join(root, 'operation-history.json'), operationHistory)
+  const checksums: Record<string, string> = {}
+  for (const [path, content] of Object.entries(files)) {
+    checksums[`banks/${folder}/${path}`] = sha256(content)
+  }
+  checksums['operation-history.json'] = sha256(operationHistory)
+  const generation = {
+    schemaVersion: 1,
+    snapshot: {
+      schemaVersion: 1,
+      generationId: 'snap-fixture',
+      parentId: null,
+      ancestorIds: [],
+      contentHash: 'fixture-content',
+      checksums,
+      banks: [{ bankId, exportedAt: '2026-12-30T12:00:00Z' }],
+      writer: { nodeId: 'pc-1', generation: 0 },
+      logicalClock: 1,
+      createdAt: '2026-12-30T12:00:00Z',
+    },
+    banks: [{ bankId, folder, webhooks: [] }],
+    operationHistory: {
+      schemaVersion: 1,
+      file: 'operation-history.json',
+      checksum: sha256(operationHistory),
+      count: 1,
+    },
+  }
+  writeFileSync(join(root, 'generation.json'), JSON.stringify(generation, null, 2))
+  return { bankId, folder }
+}
+
 interface ScriptResult {
   code: number | null
   stdout: string
@@ -240,6 +342,8 @@ const DEFAULT_IMPORT_COUNTS = {
   observations_imported: 0,
   mental_models_imported: 0,
   knowledge_pages_imported: 1,
+  directives_imported: 0,
+  attachments_imported: 0,
 }
 
 /** A stand-in for the documented Hindsight REST surface used by the restore path. */
@@ -413,6 +517,154 @@ describe.skipIf(!hasPwsh)('restore-hindsight.ps1', () => {
     const result = await runScript(['-From', root, '-DryRun'])
     expect(result.code).toBe(1)
     expect(result.stderr).toContain('checksum mismatch for documents/000000.json')
+  })
+
+  it('validates a full generation archive with history, attachments and inert operation history', async () => {
+    const root = tempDir()
+    const fixture = writeGeneration(root)
+    const archives = join(tempDir(), 'rebuilt')
+    const requests: string[] = []
+    const server: Server = createServer((request, response) => {
+      requests.push(`${request.method ?? 'GET'} ${request.url ?? '/'}`)
+      response.writeHead(500)
+      response.end()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+    try {
+      const port = (server.address() as AddressInfo).port
+      const result = await runScript([
+        '-From',
+        root,
+        '-DryRun',
+        '-ArchiveOut',
+        archives,
+        '-ApiUrl',
+        `http://127.0.0.1:${port}`,
+      ])
+      expect(result.code, result.stderr).toBe(0)
+      expect(result.stdout).toContain(`would restore bank '${fixture.bankId}'`)
+      expect(result.stdout).toContain('1 attachments')
+      expect(result.stdout).toContain('operation-history.json')
+      expect(result.stdout).toContain('1 inert operation-history entries')
+      expect(requests).toHaveLength(0)
+      const entry = join(rootDir, 'packages/plugin-hindsight/lib/index.js')
+      const { unpackArchive } = (await import(pathToFileURL(entry).href)) as {
+        unpackArchive: (zip: Uint8Array) => Map<string, Uint8Array>
+      }
+      const entries = unpackArchive(
+        new Uint8Array(readFileSync(join(archives, `${fixture.folder}.zip`))),
+      )
+      const names = [...entries.keys()].sort()
+      expect(names).toContain('manifest.json')
+      expect(names).toContain('history/audit_log.json')
+      expect(names).toContain('history/llm_requests.json')
+      expect(names).toContain('attachments.json')
+      expect(names).toContain('blobs/000000.bin')
+      expect(names).toContain('directives.json')
+      expect(names).not.toContain('generation.json')
+      expect(names).not.toContain('operation-history.json')
+      expect(names).not.toContain('export.json')
+      expect([...(entries.get('blobs/000000.bin') ?? [])]).toEqual([0, 1, 2, 3, 255])
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  })
+
+  it('restores a full generation with history and attachments through the API', async () => {
+    const root = tempDir()
+    const fixture = writeGeneration(root)
+    const api = await startFakeApi({
+      banks: [],
+      counts: { attachments_imported: 1, directives_imported: 1, mental_models_imported: 1 },
+    })
+    try {
+      const result = await runScript(['-From', root, '-ApiUrl', api.url])
+      expect(result.code, result.stderr).toBe(0)
+      expect(result.stdout).toContain(`restored bank '${fixture.bankId}'`)
+      const submit = importRequest(api)
+      expect(submit?.query.get('include_history')).toBe('true')
+      const body = submit?.body ?? Buffer.alloc(0)
+      expect(body.includes(Buffer.from('history/audit_log.json'))).toBe(true)
+      expect(body.includes(Buffer.from('attachments.json'))).toBe(true)
+      expect(body.includes(Buffer.from('blobs/000000.bin'))).toBe(true)
+      expect(body.includes(Buffer.from('operation-history.json'))).toBe(false)
+    } finally {
+      await api.close()
+    }
+  })
+
+  it('restores a full generation from a private remote clone ignoring git metadata', async () => {
+    const root = tempDir()
+    const bare = join(root, 'remote.git')
+    execFileSync('git', ['init', '--bare', '--initial-branch=main', bare], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    const seed = join(root, 'seed')
+    execFileSync('git', ['clone', bare, seed], { stdio: ['ignore', 'pipe', 'pipe'] })
+    const fixture = writeGeneration(seed)
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Seed',
+      GIT_AUTHOR_EMAIL: 'seed@localhost',
+      GIT_COMMITTER_NAME: 'Seed',
+      GIT_COMMITTER_EMAIL: 'seed@localhost',
+      GIT_TERMINAL_PROMPT: '0',
+    }
+    execFileSync('git', ['add', '--all'], {
+      cwd: seed,
+      env: gitEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    execFileSync('git', ['commit', '--message', 'full generation'], {
+      cwd: seed,
+      env: gitEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    execFileSync('git', ['push', 'origin', 'HEAD'], {
+      cwd: seed,
+      env: gitEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    rmSync(seed, { recursive: true, force: true })
+    const api = await startFakeApi({
+      banks: [],
+      counts: { attachments_imported: 1, directives_imported: 1, mental_models_imported: 1 },
+    })
+    try {
+      const result = await runScript(['-Repo', bare, '-ApiUrl', api.url])
+      expect(result.code, result.stderr).toBe(0)
+      expect(result.stdout).toContain(`restored bank '${fixture.bankId}'`)
+      expect(importRequest(api)?.query.get('include_history')).toBe('true')
+    } finally {
+      await api.close()
+    }
+  })
+
+  it('rejects a generation whose metadata disagrees with its bank manifest', async () => {
+    const root = tempDir()
+    writeGeneration(root)
+    const generation = JSON.parse(readFileSync(join(root, 'generation.json'), 'utf8')) as {
+      banks: Array<{ bankId: string }>
+    }
+    if (generation.banks[0] !== undefined) generation.banks[0].bankId = 'coding-agent::other'
+    writeFileSync(join(root, 'generation.json'), JSON.stringify(generation, null, 2))
+    const result = await runScript(['-From', root, '-DryRun'])
+    expect(result.code).toBe(1)
+    expect(result.stderr).toContain('generation metadata mismatch')
+    expect(result.stderr).toContain('coding-agent::other')
+  })
+
+  it('rejects a tampered operation-history artifact before importing', async () => {
+    const root = tempDir()
+    writeGeneration(root)
+    const generation = JSON.parse(readFileSync(join(root, 'generation.json'), 'utf8')) as {
+      operationHistory: { checksum: string }
+    }
+    generation.operationHistory.checksum = '0'.repeat(64)
+    writeFileSync(join(root, 'generation.json'), JSON.stringify(generation, null, 2))
+    const result = await runScript(['-From', root, '-DryRun'])
+    expect(result.code).toBe(1)
+    expect(result.stderr).toContain('operation-history.json checksum mismatch')
   })
 
   it('rejects a stored file that no checksum covers', async () => {
@@ -660,43 +912,6 @@ describe.skipIf(!hasPwsh)('restore-hindsight.ps1', () => {
       expect(invocation).toContain('--archive')
       expect(invocation).toContain('--target-bank')
       expect(invocation).toContain('coding-agent::one')
-    },
-  )
-
-  it.skipIf(hasHindsightEmbed)(
-    'keeps the offline import working when the provisioning script throws',
-    async () => {
-      const root = tempDir()
-      writeFixture(root, [{ folder: 'bank-one', bankId: 'coding-agent::one' }])
-      const toolDir = tempDir()
-      const windows = process.platform === 'win32'
-      const adminLog = join(toolDir, 'admin.log')
-      const embedName = windows ? 'hindsight-embed.cmd' : 'hindsight-embed'
-      writeFileSync(join(toolDir, embedName), windows ? '@exit /b 0\r\n' : '#!/bin/sh\nexit 0\n')
-      writeFileSync(
-        join(toolDir, windows ? 'hindsight-admin.cmd' : 'hindsight-admin'),
-        adminStub(windows, adminLog),
-      )
-      // A copy of the script beside a provisioning script that always throws.
-      const scripts = tempDir()
-      writeFileSync(join(scripts, 'setup-hindsight.ps1'), "throw 'provisioning exploded'\n")
-      const restored = readFileSync(SCRIPT, 'utf8')
-      writeFileSync(join(scripts, 'restore-hindsight.ps1'), restored)
-
-      const closed = createServer()
-      await new Promise<void>((resolve) => closed.listen(0, '127.0.0.1', () => resolve()))
-      const port = (closed.address() as AddressInfo).port
-      await new Promise<void>((resolve) => closed.close(() => resolve()))
-
-      const result = await runScriptWith(
-        join(scripts, 'restore-hindsight.ps1'),
-        ['-From', root, '-ApiUrl', `http://127.0.0.1:${port}`],
-        { PATH: `${toolDir}${delimiter}${process.env.PATH ?? ''}` },
-      )
-      expect(result.code, result.stderr).toBe(0)
-      expect(result.stdout).toContain('provisioning failed (provisioning exploded)')
-      expect(result.stdout).toContain('falling back to hindsight-admin import-bank')
-      expect(readFileSync(adminLog, 'utf8')).toContain('import-bank')
     },
   )
 

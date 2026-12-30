@@ -168,22 +168,6 @@ function baseInventory(): Inventory {
         owner: { document: 'packages/plugin-example/package.json' },
       }),
       row({
-        id: 'hindsight-embed',
-        shape: 'release',
-        pinned: '1.1.0',
-        group: 'runtime',
-        source: { kind: 'pypi', package: 'hindsight-embed' },
-        owner: { document: 'install.ps1' },
-        presence: { command: 'hindsight-embed', locations: ['path'] },
-      }),
-      row({
-        id: 'uv',
-        shape: 'presence',
-        group: 'runtime',
-        source: { kind: 'github', repository: 'o/uv' },
-        presence: { command: 'uv', locations: ['path'] },
-      }),
-      row({
         id: 'rtk',
         shape: 'presence',
         group: 'runtime',
@@ -213,14 +197,6 @@ function baseInventory(): Inventory {
       }),
     ],
   }
-}
-
-function installScript(toolVersion = '1.1.0', apiVersion = toolVersion): string {
-  return [
-    `$ToolVersion = '${toolVersion}'`,
-    `$ApiVersion = '${apiVersion}'`,
-    "Invoke-NativeCapture $UvPath @('tool', 'install', ('hindsight-embed==' + $ToolVersion))",
-  ].join('\n')
 }
 
 function notice(bundled = CODEX): string {
@@ -289,7 +265,7 @@ function baseFiles(): Record<string, string> {
       name: 'yaml',
       version: '2.9.1',
     }),
-    'install.ps1': installScript(),
+    'install.ps1': '# installer fixture\n',
     'packages/plugin-openspec/src/host/index.ts': 'export const BundleConfig = {}',
   }
 }
@@ -343,18 +319,6 @@ describe('dependency inventory agreement', { timeout: 180_000 }, () => {
     expect(messages.join('\n')).toContain('1.0.1')
   })
 
-  it('fails on installer-owned drift', () => {
-    const files = { ...baseFiles(), 'install.ps1': installScript('1.2.0') }
-    expect(problems(files).join('\n')).toContain('$ToolVersion 1.2.0')
-  })
-
-  it('fails when only $ApiVersion drifts from $ToolVersion', () => {
-    const files = { ...baseFiles(), 'install.ps1': installScript('1.1.0', '1.2.0') }
-    expect(problems(files).join('\n')).toContain(
-      '$ApiVersion 1.2.0 disagrees with $ToolVersion 1.1.0',
-    )
-  })
-
   it('fails on NOTICE drift for the bundled runtime dependency', () => {
     const files = { ...baseFiles(), 'packages/plugin-codex/NOTICE': notice('0.171.0') }
     expect(problems(files).join('\n')).toContain('bundled @openai/codex 0.171.0')
@@ -368,14 +332,6 @@ describe('dependency inventory agreement', { timeout: 180_000 }, () => {
     expect(problems(baseFiles(), inventory).join('\n')).toContain(
       'derived production dependency yaml',
     )
-  })
-
-  it('fails when the installer-owned hindsight-embed row is deleted', () => {
-    const inventory = {
-      ...baseInventory(),
-      rows: baseInventory().rows.filter((entry) => entry.id !== 'hindsight-embed'),
-    }
-    expect(problems(baseFiles(), inventory).join('\n')).toContain('hindsight-embed')
   })
 
   it('rejects a pinned OpenSpec runtime row', () => {
@@ -429,20 +385,6 @@ describe('dependency inventory agreement', { timeout: 180_000 }, () => {
     })
     expect(problems(missing, inventory).join('\n')).toContain(
       'vendored package @deepseek-ai/schemastery is missing',
-    )
-  })
-
-  it('fails when the installer argument drops its version', () => {
-    const files = {
-      ...baseFiles(),
-      'install.ps1': [
-        "$ToolVersion = '1.1.0'",
-        "$ApiVersion = '1.1.0'",
-        "Invoke-NativeCapture $UvPath @('tool', 'install', 'hindsight-embed==')",
-      ].join('\n'),
-    }
-    expect(problems(files).join('\n')).toContain(
-      'the tool install argument pins no version and does not use $ToolVersion',
     )
   })
 
@@ -507,20 +449,6 @@ describe('dependency inventory agreement', { timeout: 180_000 }, () => {
       ],
     ])
     expect(checkDependencies(inventory, overlayRepo(baseRepo, proposed))).toEqual([])
-  })
-
-  it('fails when the installer argument pins a different literal version', () => {
-    const files = {
-      ...baseFiles(),
-      'install.ps1': [
-        "$ToolVersion = '1.1.0'",
-        "$ApiVersion = '1.1.0'",
-        "Invoke-NativeCapture $UvPath @('tool', 'install', 'hindsight-embed==1.2.0')",
-      ].join('\n'),
-    }
-    expect(problems(files).join('\n')).toContain(
-      'the tool install argument names hindsight-embed 1.2.0, $ToolVersion is 1.1.0',
-    )
   })
 
   it('fails when NOTICE drops a bundled dependency the fork row claims', () => {
@@ -593,15 +521,6 @@ describe('dependency inventory agreement', { timeout: 180_000 }, () => {
     )
   })
 
-  it('fails when the installer-owned row names another registry', () => {
-    const inventory = replaceRow(baseInventory(), 'hindsight-embed', {
-      source: { kind: 'npm', package: 'hindsight-embed' },
-    })
-    expect(problems(baseFiles(), inventory).join('\n')).toContain(
-      'installed from PyPI, row "hindsight-embed" uses the npm registry',
-    )
-  })
-
   it('fails when a production row owner does not declare the package', () => {
     const inventory = replaceRow(baseInventory(), 'yaml', {
       owner: { document: 'README.md' },
@@ -609,17 +528,6 @@ describe('dependency inventory agreement', { timeout: 180_000 }, () => {
     expect(problems(baseFiles(), inventory).join('\n')).toContain(
       'production dependency yaml: row "yaml" owner README.md does not declare it',
     )
-  })
-
-  it('fails on a duplicate installer row', () => {
-    const inventory = baseInventory()
-    const duplicate = {
-      ...(inventory.rows.find((entry) => entry.id === 'hindsight-embed') as InventoryRow),
-      id: 'hindsight-embed-again',
-    }
-    expect(
-      problems(baseFiles(), { ...inventory, rows: [...inventory.rows, duplicate] }).join('\n'),
-    ).toContain('derived installer pin hindsight-embed has 2 rows')
   })
 
   it('fails on a duplicate git row', () => {

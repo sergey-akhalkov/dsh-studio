@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { parse } from 'yaml'
-import { artifactSnapshot, changedArtifacts, runDev, runHindsightSetup } from '../dev.ts'
+import { artifactSnapshot, changedArtifacts, runDev } from '../dev.ts'
 import { quoteShellArgument } from '../lib/cli.ts'
 import {
   ACCEPTED_FLAGS,
@@ -1519,7 +1519,6 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         cwd: harness.root,
         home: harness.home,
         packages: harness.packages,
-        hindsight: false,
         gitBundles: [],
         genCommand: harness.genCommand,
         watcherCommand: harness.watcherCommand,
@@ -1590,7 +1589,6 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         cwd: harness.root,
         home: harness.home,
         packages: harness.packages,
-        hindsight: false,
         setupPackageDir: harness.setupPackageDir,
         genCommand: harness.genCommand,
         watcherCommand: harness.watcherCommand,
@@ -1673,7 +1671,6 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         cwd: harness.root,
         home: harness.home,
         packages: harness.packages,
-        hindsight: false,
         gitBundles: [],
         genCommand: harness.genCommand,
         watcherCommand: harness.watcherCommand,
@@ -1753,7 +1750,6 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         cwd: harness.root,
         home: harness.home,
         packages: harness.packages,
-        hindsight: false,
         gitBundles: [],
         genCommand: harness.genCommand,
         watcherCommand: harness.watcherCommand,
@@ -1810,7 +1806,6 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         cwd: harness.root,
         home: harness.home,
         packages: harness.packages,
-        hindsight: false,
         gitBundles: [],
         setupPackageDir: harness.setupPackageDir,
         genCommand: harness.genCommand,
@@ -1861,7 +1856,6 @@ describe('runDev (fake CLI, no Harness installation)', () => {
             cwd: harness.root,
             home: harness.home,
             packages: harness.packages,
-            hindsight: false,
             gitBundles: [],
             log: (line) => harness.logs.push(line),
           }),
@@ -1900,7 +1894,6 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         cwd: harness.root,
         home: harness.home,
         packages: harness.packages,
-        hindsight: false,
         gitBundles: [],
         setupPackageDir: harness.setupPackageDir,
         genCommand: harness.genCommand,
@@ -1932,7 +1925,6 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         cwd: harness.root,
         home: harness.home,
         packages: harness.packages,
-        hindsight: false,
         gitBundles: [],
         genCommand: harness.genCommand,
         watcherCommand: harness.watcherCommand,
@@ -1959,7 +1951,6 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         cwd: harness.root,
         home: harness.home,
         packages: harness.packages,
-        hindsight: false,
         gitBundles: [],
         setupPackageDir: harness.setupPackageDir,
         genCommand: harness.genCommand,
@@ -2042,7 +2033,6 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         cwd: harness.root,
         home: harness.home,
         packages: harness.packages,
-        hindsight: false,
         gitBundles: [],
         setupPackageDir: harness.setupPackageDir,
         genCommand: harness.genCommand,
@@ -2068,7 +2058,6 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         cwd: harness.root,
         home: harness.home,
         packages: harness.packages,
-        hindsight: false,
         gitBundles: [],
         setupPackageDir: harness.setupPackageDir,
         genCommand: harness.genCommand,
@@ -2165,7 +2154,6 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         cwd: harness.root,
         home: harness.home,
         packages: harness.packages,
-        hindsight: false,
         gitBundles: [],
         setupPackageDir: harness.setupPackageDir,
         genCommand: harness.genCommand,
@@ -2267,7 +2255,6 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         cwd: harness.root,
         home: harness.home,
         packages: harness.packages,
-        hindsight: false,
         gitBundles: [],
         setupPackageDir: harness.setupPackageDir,
         genCommand: harness.genCommand,
@@ -2324,7 +2311,6 @@ describe('runDev (fake CLI, no Harness installation)', () => {
             cwd: rootDir,
             home,
             packages: listPluginPackages(),
-            hindsight: false,
             gitBundles: [],
             log: (line) => logs.push(line),
           }),
@@ -2348,7 +2334,6 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         cwd: harness.root,
         home: harness.home,
         packages: harness.packages,
-        hindsight: false,
         gitBundles: [],
         genCommand: harness.genCommand,
         watcherCommand: harness.watcherCommand,
@@ -2387,7 +2372,6 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         cwd: harness.root,
         home: harness.home,
         packages: harness.packages,
-        hindsight: false,
         gitBundles: [],
         genCommand: harness.genCommand,
         watcherCommand: harness.watcherCommand,
@@ -2417,7 +2401,6 @@ describe('runDev (fake CLI, no Harness installation)', () => {
       home: harness.home,
       packages: harness.packages,
       setupPackageDir: harness.setupPackageDir,
-      hindsight: false,
       gitBundles: [],
       genCommand: harness.genCommand,
       watcherCommand: harness.watcherCommand,
@@ -2541,86 +2524,6 @@ describe('runDev (fake CLI, no Harness installation)', () => {
       await teardown(harness, running)
     }
   }, 30_000)
-})
-
-describe('runHindsightSetup', () => {
-  it('runs the installer Hindsight phase on Windows when interactive', () => {
-    const calls: Array<{ command: string; args: readonly string[] }> = []
-    const envs: NodeJS.ProcessEnv[] = []
-    const logs: string[] = []
-    runHindsightSetup({
-      platform: 'win32',
-      interactive: true,
-      scriptPath: '/repo/install.ps1',
-      home: '/state/dsh-home',
-      run: (command, args, env) => {
-        calls.push({ command, args })
-        envs.push(env)
-        return 0
-      },
-      log: (line) => logs.push(line),
-    })
-    expect(calls).toHaveLength(1)
-    expect(calls[0]?.command).toBe('powershell.exe')
-    expect(calls[0]?.args).toEqual([
-      '-NoProfile',
-      '-ExecutionPolicy',
-      'Bypass',
-      '-File',
-      '/repo/install.ps1',
-      '-HindsightOnly',
-      '-DshHome',
-      '/state/dsh-home',
-    ])
-    // Windows PowerShell 5.1 would auto-load PowerShell 7's Security module.
-    expect(envs[0]).toBeDefined()
-    expect(envs[0]).not.toHaveProperty('PSModulePath')
-    expect(logs).toContain('running the Hindsight phase from install.ps1 before the host starts')
-  })
-
-  it('prints the command instead of prompting without a terminal', () => {
-    const calls: unknown[] = []
-    const logs: string[] = []
-    runHindsightSetup({
-      platform: 'win32',
-      interactive: false,
-      scriptPath: '/repo/install.ps1',
-      home: '/state/dsh-home',
-      run: (command, args) => {
-        calls.push([command, args])
-        return 0
-      },
-      log: (line) => logs.push(line),
-    })
-    expect(calls).toHaveLength(0)
-    expect(
-      logs.some((line) => line.includes('install.ps1') && line.includes('-HindsightOnly')),
-    ).toBe(true)
-  })
-
-  it('does nothing outside Windows and reports a failed phase', () => {
-    const logs: string[] = []
-    runHindsightSetup({
-      platform: 'linux',
-      scriptPath: '/repo/install.ps1',
-      home: '/state/dsh-home',
-      run: () => {
-        throw new Error('must not run')
-      },
-      log: (line) => logs.push(line),
-    })
-    expect(logs).toEqual([])
-    const failures: string[] = []
-    runHindsightSetup({
-      platform: 'win32',
-      interactive: true,
-      scriptPath: '/repo/install.ps1',
-      home: '/state/dsh-home',
-      run: () => 1,
-      log: (line) => failures.push(line),
-    })
-    expect(failures).toContain('Hindsight phase exited with 1; the host starts without memory')
-  })
 })
 
 describe('artifactSnapshot', () => {
