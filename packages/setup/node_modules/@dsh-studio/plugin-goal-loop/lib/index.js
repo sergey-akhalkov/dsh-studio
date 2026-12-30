@@ -319,8 +319,6 @@ export class GoalLoopRuntime {
             auditHold: false,
             auditReason: '',
             auditFailures: 0,
-            lastBlockKey: undefined,
-            lastBlockOutcome: undefined,
             pendingDirect: [],
             turnEvidence: [],
         });
@@ -651,8 +649,6 @@ export class GoalLoopRuntime {
             if (wasGoalTurn && !state.auditHold && !state.validating) {
                 state.failures = 0;
                 state.roundsSinceAudit += 1;
-                state.lastBlockKey = undefined;
-                state.lastBlockOutcome = undefined;
                 if (state.roundsSinceAudit >= AUDIT_EVERY) {
                     state.roundsSinceAudit = 0;
                     this.beginPeriodicAudit(agent, state, `${AUDIT_EVERY} goal rounds completed since the last audit; inspect for a loop and decide whether continuation is justified`);
@@ -689,8 +685,6 @@ export class GoalLoopRuntime {
             state.roundsSinceAudit = 0;
             state.recent = [];
             state.calls.clear();
-            state.lastBlockKey = undefined;
-            state.lastBlockOutcome = undefined;
             state.goalId = undefined;
             state.revision = undefined;
             this.arm(agent, this.now());
@@ -898,13 +892,6 @@ export class GoalLoopRuntime {
             return { kind: 'deny', reason: `Goal Loop: goal is ${goal.phase}; blocked was not applied.` };
         const raw = args.blocked_reason;
         const reason = typeof raw === 'string' ? raw.trim() : '';
-        const blockKey = `${goal.id}:${goal.revision}:${reason}`;
-        if (state.lastBlockKey === blockKey && state.lastBlockOutcome !== undefined) {
-            return {
-                kind: 'deny',
-                reason: correctiveMessage(state.lastBlockOutcome, goal, this.diagnostics(state)),
-            };
-        }
         const outcome = await this.audit(exec.agent, state, 'blocked', reason || '(no reason supplied)');
         if (this.stopped || state.disposed) {
             return {
@@ -913,8 +900,6 @@ export class GoalLoopRuntime {
             };
         }
         if (outcome.kind === 'continue') {
-            state.lastBlockKey = blockKey;
-            state.lastBlockOutcome = outcome;
             const current = this.readGoal(exec.agent) ?? goal;
             return { kind: 'deny', reason: correctiveMessage(outcome, current, this.diagnostics(state)) };
         }
