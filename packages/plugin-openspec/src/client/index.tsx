@@ -503,7 +503,9 @@ interface TabsFace {
 
 interface SlotOptions {
   readonly name: string
-  readonly key: string
+  readonly key?: string
+  readonly id?: string
+  readonly order?: number
   readonly locale?: string
 }
 
@@ -577,9 +579,12 @@ export function registerPanel(ctx: ClientContext): void {
   )
   ctx.effect(() =>
     slots.inject('conversation.input.dock', () =>
-      slots.register({ name: 'conversation.input.dock', key: OPENSPEC_ID, locale: NS }, (props) => (
-        <OpenSpecLifeLine sessionId={props.sessionId} t={props.t ?? t} handoff={handoff} />
-      )),
+      slots.register(
+        { name: 'conversation.input.dock', id: OPENSPEC_ID, order: 30, locale: NS },
+        (props) => (
+          <OpenSpecLifeLine sessionId={props.sessionId} t={props.t ?? t} handoff={handoff} />
+        ),
+      ),
     ),
   )
   ctx.effect(() =>
@@ -5533,6 +5538,7 @@ export function OpenSpecLifeLine(props: OpenSpecLifeLineProps): ReactNode {
   )
   return (
     <div className={`dsh-openspec-lifeline dsh-openspec-lifeline-${state}`}>
+      <style>{PANEL_CSS}</style>
       <div className="dsh-openspec-lifeline-head">
         <span className="dsh-openspec-lifeline-brand">◇ OpenSpec</span>
         <span className="dsh-openspec-lifeline-context">

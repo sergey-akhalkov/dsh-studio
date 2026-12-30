@@ -261,6 +261,8 @@ describe('OpenSpec life line component', () => {
       .filter((node) => typeof node.props['data-state'] === 'string')
       .map((node) => node.props['data-state'])
     expect(states).toEqual(['active', 'future', 'future', 'future', 'future', 'future'])
+    const style = nodes(view.tree).find((node) => node.type === 'style')
+    expect(style?.props.children).toContain('.dsh-openspec-lifeline')
     view.destroy()
   })
 
@@ -1016,7 +1018,7 @@ describe('OpenSpec life line component', () => {
     const injections: string[] = []
     const registrations: Array<{
       readonly name: string
-      readonly key: string
+      readonly id: string
       readonly component: (props: Record<string, unknown>) => unknown
     }> = []
     const services: Record<string, unknown> = {
@@ -1029,10 +1031,10 @@ describe('OpenSpec life line component', () => {
           injections.push(key)
           return callback()
         },
-        register: (options: { name: string; key: string }, component: never) => {
+        register: (options: { name: string; id: string }, component: never) => {
           registrations.push({
             name: options.name,
-            key: options.key,
+            id: options.id,
             component: component as never,
           })
           return () => {}
@@ -1050,7 +1052,7 @@ describe('OpenSpec life line component', () => {
     client.apply(ctx as never)
     expect(injections).toContain('conversation.input.dock')
     const dock = registrations.find((entry) => entry.name === 'conversation.input.dock')
-    expect(dock?.key).toBe(panel.OPENSPEC_ID)
+    expect(dock?.id).toBe(panel.OPENSPEC_ID)
     const rendered = dock?.component({ sessionId: 's1', t }) as {
       type: unknown
       props: Record<string, unknown>

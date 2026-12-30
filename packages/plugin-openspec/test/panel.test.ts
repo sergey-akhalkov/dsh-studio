@@ -2369,10 +2369,16 @@ describe('OpenSpec panel registration', () => {
     expect(fake.bodies).toHaveLength(4)
     expect(fake.slotOptions.map((option) => option.key)).toEqual([
       OPENSPEC_ID,
-      OPENSPEC_ID,
+      undefined,
       '@dsh-studio/setup#dsh-studio-openspec',
       '@dsh-studio/plugin-openspec#dsh-studio-openspec',
     ])
+    expect(fake.slotOptions[1]).toMatchObject({
+      name: 'conversation.input.dock',
+      id: OPENSPEC_ID,
+      order: 30,
+      locale: 'dsh-studio-openspec-panel',
+    })
   })
 
   it('registers no command or panel without the right-sidebar services', () => {
