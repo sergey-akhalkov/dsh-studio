@@ -4710,13 +4710,23 @@ window.__ModuleLoader__.load({
                   options.component
                 );
                 const children = options.childrenSource?.();
+                let borrowed;
                 if (children !== void 0 && typeof options.slots.entries === "function") {
                   const own = options.slots.entries("sidebar.workspaces").find(
                     (entry) => entry.options?.priority === -100
                   );
-                  if (own !== void 0 && own.children === void 0) own.children = children;
+                  if (own !== void 0 && own.children === void 0) {
+                    own.children = children;
+                    borrowed = own;
+                  }
                 }
-                return dispose;
+                return () => {
+                  if (borrowed !== void 0) {
+                    delete borrowed.children;
+                    borrowed = void 0;
+                  }
+                  dispose();
+                };
               });
             } catch (error) {
               release = void 0;

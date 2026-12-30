@@ -642,6 +642,11 @@ While configured, stock Workspaces and native local behavior stay authoritative 
 - **WHEN** remote integration is configured and compatible
 - **THEN** the native Workspaces tree remains mounted unchanged and opening local sessions through `uiWorkspace.openSession`, local New Session, search, pin/unpin, archive/unarchive, rename, focus/context menu, add/edit/delete workspace, directory picking, collapsed rail, keyboard focus and local drag-and-drop behave exactly as native Workspaces; PC groups may sit above, between or below local workspaces by persisted presentation order
 
+#### Scenario: Adapter release preserves native row actions
+
+- **WHEN** the native Workspaces adapter is released and registered again during disable, unload, reload or a transient Host state change
+- **THEN** the stock browser's child slots stay declared and its native per-session row actions, including archive, pin and plugin-contributed notification mute, remain registered
+
 #### Scenario: Remote rows match native metrics and cue
 
 - **WHEN** remote PC groups and local workspaces are shown together

@@ -123,8 +123,9 @@ export function createNativeWorkspacesController(
             const dispose = options.slots.register(
               registerOptions as never,
               options.component as never,
-            )
+            ) as () => void
             const children = options.childrenSource?.()
+            let borrowed: { children?: Readonly<Record<string, unknown>> } | undefined
             if (children !== undefined && typeof options.slots.entries === 'function') {
               const own = options.slots
                 .entries('sidebar.workspaces')
@@ -132,9 +133,21 @@ export function createNativeWorkspacesController(
                   (entry) =>
                     (entry as { options?: { priority?: number } }).options?.priority === -100,
                 ) as { children?: Readonly<Record<string, unknown>> } | undefined
-              if (own !== undefined && own.children === undefined) own.children = children
+              if (own !== undefined && own.children === undefined) {
+                own.children = children
+                borrowed = own
+              }
             }
-            return dispose
+            return () => {
+              // SlotCore collapses the children table attached to a released
+              // entry; this table belongs to the stock registration, so detach
+              // it before releasing or the stock child slots (row actions) vanish.
+              if (borrowed !== undefined) {
+                delete borrowed.children
+                borrowed = undefined
+              }
+              dispose()
+            }
           }) as (() => void) | undefined
         } catch (error) {
           release = undefined

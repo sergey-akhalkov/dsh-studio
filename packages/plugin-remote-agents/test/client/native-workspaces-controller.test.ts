@@ -105,6 +105,68 @@ describe('native Workspaces adapter registration', () => {
     expect(ctx.status.getSnapshot().state).toBe('inactive')
   })
 
+  it('keeps borrowed stock child slots declared across adapter release and re-registration', () => {
+    const stockChildren = {
+      'sidebar.workspaces.session.row.action': { kind: 'list', scope: 'root' },
+    }
+    const declared = new Set(Object.keys(stockChildren))
+    const entries: {
+      options: { priority?: number; [key: string]: unknown }
+      component?: unknown
+      inject?: () => void
+      store?: unknown
+      children?: Record<string, unknown>
+    }[] = []
+    const stock = {
+      options: { priority: 0 },
+      inject: () => undefined,
+      store: {},
+      children: stockChildren,
+    }
+    entries.push(stock)
+    const slots = {
+      inject: vi.fn((_name: string, callback: () => unknown) => {
+        const dispose = callback() as () => void
+        return dispose
+      }),
+      register: vi.fn((options: Record<string, unknown>) => {
+        const entry: (typeof entries)[number] = {
+          options: options as { priority?: number },
+          component: () => null,
+        }
+        entries.push(entry)
+        return () => {
+          // Mirrors SlotCore.releaseEntry: releasing an entry collapses the
+          // child slots named by the children table attached to it.
+          for (const key of Object.keys(entry.children ?? {})) declared.delete(key)
+          entries.splice(entries.indexOf(entry), 1)
+        }
+      }),
+      entries: () => entries,
+    }
+    const host = { state: { getSnapshot: () => ({ configured: true }) } }
+    const controller = createNativeWorkspacesController({
+      slots: slots as never,
+      component: () => null,
+      registerOptions: { name: 'sidebar.workspaces', priority: -100 },
+      childrenSource: () => stock.children,
+      host,
+      probe: () => compatibleProbe(),
+      version: () => '0.4.0-rc.2',
+    })
+    controller.sync()
+    expect(entries.some((entry) => entry.options.priority === -100)).toBe(true)
+    expect(declared.has('sidebar.workspaces.session.row.action')).toBe(true)
+
+    host.state.getSnapshot = () => ({ configured: false })
+    controller.sync()
+    expect(declared.has('sidebar.workspaces.session.row.action')).toBe(true)
+    host.state.getSnapshot = () => ({ configured: true })
+    controller.sync()
+    controller.dispose()
+    expect(declared.has('sidebar.workspaces.session.row.action')).toBe(true)
+  })
+
   it('never registers on an older or incompatible DSH version and reports the explicit state', () => {
     const ctx = setup(true)
     ;(ctx.controller as unknown as { sync(): void }).sync()
