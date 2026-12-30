@@ -94,3 +94,10 @@ export declare function createHindsightWebRoutes(options: CreateHindsightWebRout
 export declare function registerHindsightSettingsRoutes(ctx: HindsightHostContextLike, workflow: HindsightSettingsWorkflow, options?: {
     readonly log?: (line: string) => void;
 }): boolean;
+/**
+ * Register routes immediately when the Host web server is present, or wait for
+ * the live webServer service when the plugin starts before that service.
+ */
+export declare function registerHindsightSettingsRoutesWhenAvailable(ctx: HindsightHostContextLike, workflow: HindsightSettingsWorkflow, options?: {
+    readonly log?: (line: string) => void;
+}): void;

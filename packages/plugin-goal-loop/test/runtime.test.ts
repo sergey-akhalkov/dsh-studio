@@ -553,6 +553,27 @@ describe('direct-message goal hook', () => {
     expect(h.current.activation).toBe('disarmed')
   })
 
+  it('creates a new goal from a direct message after owner Stop with a cleared or completed goal', async () => {
+    for (const outcome of ['clear', 'complete'] as const) {
+      const h = new Harness()
+      await h.advance(0)
+      h.current = goal({ activation: 'disarmed' })
+      h.roundStart()
+      h.roundEnd({ kind: 'aborted', reason: { kind: 'user' } })
+      if (outcome === 'clear') {
+        h.noGoal = true
+        h.runtime.onGoalChanged(h.agent, { operation: 'clear' })
+      } else {
+        h.current = goal({ phase: 'complete' })
+        h.runtime.onGoalChanged(h.agent, { operation: 'complete', goal: h.current })
+      }
+      h.direct('m1', 'Start a new task')
+      h.model()
+      expect(h.created, outcome).toHaveLength(1)
+      expect(h.created[0]?.objective, outcome).toBe('Start a new task')
+    }
+  })
+
   it('keeps an in-flight audit hold and its retry wait across direct messages', async () => {
     const h = new Harness()
     await h.advance(0)

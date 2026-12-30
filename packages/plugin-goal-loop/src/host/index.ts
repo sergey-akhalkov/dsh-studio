@@ -1227,6 +1227,7 @@ export class GoalLoopRuntime {
     if (goal === undefined || goal.phase === 'complete') {
       this.cancel(state)
       state.auditHold = false
+      state.ownerStopped = false
       return
     }
     if (state.ownerStopped) {

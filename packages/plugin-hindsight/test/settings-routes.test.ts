@@ -10,6 +10,8 @@ import {
   HINDSIGHT_ROUTE_METHODS,
   HINDSIGHT_ROUTES,
   HindsightSettingsRoutes,
+  registerHindsightSettingsRoutes,
+  registerHindsightSettingsRoutesWhenAvailable,
 } from '../lib/index.js'
 import { makeWorkflowHarness, VALID_SETTINGS } from './settings-harness.js'
 
@@ -553,5 +555,72 @@ describe('Hindsight authenticated Host routes', () => {
         status: 405,
       },
     )
+  })
+
+  it('registers through Cordis get() without reading undeclared service properties', () => {
+    const h = makeWorkflowHarness(tempDir())
+    const registered: Array<{ readonly path: string }> = []
+    const context = {
+      get(name: string): unknown {
+        if (name === 'webServer') {
+          return {
+            register(route: { readonly path: string }) {
+              registered.push(route)
+              return () => undefined
+            },
+          }
+        }
+        return undefined
+      },
+      effect(callback: () => (() => void) | undefined) {
+        callback()
+      },
+    }
+    Object.defineProperty(context, 'webServer', {
+      get() {
+        throw new Error("cannot get property 'webServer' without inject")
+      },
+    })
+    Object.defineProperty(context, 'connection', {
+      get() {
+        throw new Error("cannot get property 'connection' without inject")
+      },
+    })
+    expect(registerHindsightSettingsRoutes(context as never, h.workflow)).toBe(true)
+    expect(registered.map((route) => route.path)).toContain(HINDSIGHT_ROUTES.status)
+
+    const headless = {
+      get: () => undefined,
+      effect: () => undefined,
+    }
+    expect(registerHindsightSettingsRoutes(headless as never, h.workflow)).toBe(false)
+
+    let lateRegister: ((scope: never) => void) | undefined
+    const waiting = {
+      get: () => undefined,
+      inject(names: string[], callback: (scope: never) => void) {
+        if (names.includes('webServer')) lateRegister = callback
+      },
+    }
+    registerHindsightSettingsRoutesWhenAvailable(waiting as never, h.workflow)
+    expect(lateRegister).toBeDefined()
+    const latePaths: string[] = []
+    if (lateRegister !== undefined) {
+      lateRegister({
+        get(name: string) {
+          if (name !== 'webServer') return undefined
+          return {
+            register(route: { readonly path: string }) {
+              latePaths.push(route.path)
+              return () => undefined
+            },
+          }
+        },
+        effect(callback: () => (() => void) | undefined) {
+          callback()
+        },
+      } as never)
+    }
+    expect(latePaths).toContain(HINDSIGHT_ROUTES.status)
   })
 })

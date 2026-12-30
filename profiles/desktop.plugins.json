@@ -31,7 +31,7 @@
     "dsh-studio-exploratory-testing": false,
     "dsh-studio-github-cli": true,
     "dsh-studio-goal-loop": true,
-    "dsh-studio-hindsight": false,
+    "dsh-studio-hindsight": true,
     "dsh-studio-huashu-design": true,
     "dsh-studio-issue-triage": false,
     "dsh-studio-loop-guard": true,

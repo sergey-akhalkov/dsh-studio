@@ -345,10 +345,12 @@ export function createHindsightWebRoutes(options) {
 }
 /** Register all exact routes once the Host web server is available. */
 export function registerHindsightSettingsRoutes(ctx, workflow, options = {}) {
-    const webServer = (ctx.webServer ?? ctx.get?.('webServer'));
+    // Cordis throws on direct service property reads that are not declared in
+    // inject; this optional route registration must work without an inject entry.
+    const webServer = (typeof ctx.get === 'function' ? ctx.get('webServer') : ctx.webServer);
     if (webServer === undefined || typeof webServer.register !== 'function')
         return false;
-    const connection = (ctx.connection ?? ctx.get?.('connection'));
+    const connection = (typeof ctx.get === 'function' ? ctx.get('connection') : ctx.connection);
     const routes = createHindsightWebRoutes({
         workflow,
         ...(connection === undefined ? {} : { connection }),
@@ -363,4 +365,18 @@ export function registerHindsightSettingsRoutes(ctx, workflow, options = {}) {
         }
     }
     return true;
+}
+/**
+ * Register routes immediately when the Host web server is present, or wait for
+ * the live webServer service when the plugin starts before that service.
+ */
+export function registerHindsightSettingsRoutesWhenAvailable(ctx, workflow, options = {}) {
+    if (registerHindsightSettingsRoutes(ctx, workflow, options))
+        return;
+    const inject = ctx.inject;
+    if (typeof inject !== 'function')
+        return;
+    inject.call(ctx, ['webServer'], (scope) => {
+        registerHindsightSettingsRoutes(scope, workflow, options);
+    });
 }

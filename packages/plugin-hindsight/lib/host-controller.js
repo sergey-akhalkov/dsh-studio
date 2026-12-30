@@ -15,7 +15,7 @@ import { gitOutput } from './export-git.js';
 import { createLoopbackForwarder, LoopbackMemoryGateway, MemoryGateway, registerGatewayRpcHandler, } from './gateway.js';
 import { createGitCredentialEnv } from './git-credentials.js';
 import { RuntimeError, RuntimeManager } from './runtime-manager.js';
-import { registerHindsightSettingsRoutes, } from './settings-routes.js';
+import { registerHindsightSettingsRoutesWhenAvailable, } from './settings-routes.js';
 import { HindsightSettingsStore, } from './settings-schema.js';
 import { HindsightSettingsWorkflow, } from './settings-workflow.js';
 import { detachStandaloneStore, HindsightSupervisor, } from './supervisor.js';
@@ -1745,7 +1745,7 @@ export class HindsightHostController {
             log: this.log,
         });
         this.workflowValue = workflow;
-        registerHindsightSettingsRoutes(this.ctx, workflow, { log: this.log });
+        registerHindsightSettingsRoutesWhenAvailable(this.ctx, workflow, { log: this.log });
         const cluster = this.clusterService();
         if (cluster?.registerPeerRpc !== undefined && this.gatewayCore !== undefined) {
             const core = this.gatewayCore;

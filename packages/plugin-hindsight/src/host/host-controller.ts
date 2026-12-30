@@ -45,7 +45,7 @@ import { createGitCredentialEnv } from './git-credentials.js'
 import { RuntimeError, RuntimeManager } from './runtime-manager.js'
 import {
   type HindsightHostContextLike,
-  registerHindsightSettingsRoutes,
+  registerHindsightSettingsRoutesWhenAvailable,
 } from './settings-routes.js'
 import {
   type HindsightClusterSettingsPort,
@@ -2031,7 +2031,7 @@ export class HindsightHostController {
       log: this.log,
     })
     this.workflowValue = workflow
-    registerHindsightSettingsRoutes(this.ctx, workflow, { log: this.log })
+    registerHindsightSettingsRoutesWhenAvailable(this.ctx, workflow, { log: this.log })
 
     const cluster = this.clusterService()
     if (cluster?.registerPeerRpc !== undefined && this.gatewayCore !== undefined) {
