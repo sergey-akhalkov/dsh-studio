@@ -161,6 +161,18 @@ export function evaluateHostAvailability(intervals, occurrenceStart, occurrenceE
         return 'offline';
     return 'unknown';
 }
+/** Deterministic goal objective owned by Dependencies for one admitted occurrence. */
+export function occurrenceGoalObjective(occurrence) {
+    return (`Complete the admitted Dependencies maintenance occurrence ${occurrence.occurrenceKey} ` +
+        `for repository ${occurrence.repository} scheduled at ${occurrence.scheduledAt}. ` +
+        'Follow the admission instructions and record a truthful outcome with dependencies_finish before completing the goal.');
+}
+function isOwnerAbortReason(reason) {
+    if (!isRecord(reason) || reason.kind !== 'aborted')
+        return false;
+    const cause = isRecord(reason.reason) ? reason.reason : undefined;
+    return cause?.kind === 'user';
+}
 const PROCESS_ID_KEY = Symbol.for('dsh-studio.plugin-dependencies.process-id');
 function processScopedIdentifier() {
     const store = globalThis;
@@ -247,6 +259,162 @@ export class DependenciesRuntime {
         catch {
             return undefined;
         }
+    }
+    goalServicesAvailable() {
+        return this.serviceOf('goals') !== undefined || this.serviceOf('goalLoop') !== undefined;
+    }
+    liveAgent(sessionId) {
+        const agents = this.serviceOf('agents');
+        if (typeof agents !== 'object' || agents === null)
+            return undefined;
+        const get = agents.get;
+        if (typeof get !== 'function')
+            return undefined;
+        try {
+            return get.call(agents, sessionId);
+        }
+        catch {
+            return undefined;
+        }
+    }
+    currentGoalFor(sessionId) {
+        const goals = this.serviceOf('goals');
+        if (typeof goals !== 'object' || goals === null)
+            return undefined;
+        const get = goals.get;
+        if (typeof get !== 'function')
+            return undefined;
+        const agent = this.liveAgent(sessionId);
+        if (agent === undefined)
+            return undefined;
+        try {
+            const value = get.call(goals, agent);
+            return isRecord(value) ? value : undefined;
+        }
+        catch {
+            return undefined;
+        }
+    }
+    async persistedGoalFor(sessionId) {
+        const query = this.serviceOf('sessionQuery');
+        if (query === undefined || typeof query.observeSession !== 'function')
+            return { present: false, recoverable: false };
+        try {
+            const observation = await query.observeSession(sessionId);
+            try {
+                const loop = this.serviceOf('goalLoop');
+                if (loop === undefined || typeof loop.classify !== 'function')
+                    return { present: false, recoverable: false };
+                const classified = loop.classify(observation.events ?? []);
+                if (!isRecord(classified) || classified.present !== true)
+                    return { present: false, recoverable: false };
+                return {
+                    present: true,
+                    recoverable: classified.recoverable === true,
+                    ...(typeof classified.objective === 'string' ? { objective: classified.objective } : {}),
+                };
+            }
+            finally {
+                observation[Symbol.dispose]?.();
+            }
+        }
+        catch (error) {
+            this.log(`persisted goal inspection failed for ${sessionId}: ${errorText(error)}`);
+            return { present: false, recoverable: false };
+        }
+    }
+    async occurrenceGoalState(occurrence) {
+        if (occurrence.sessionId === undefined)
+            return { present: false, recoverable: false };
+        const expected = occurrenceGoalObjective(occurrence);
+        const live = this.currentGoalFor(occurrence.sessionId);
+        if (live !== undefined) {
+            if (live.objective !== expected)
+                return { present: false, recoverable: false };
+            const loop = this.serviceOf('goalLoop');
+            if (loop !== undefined && typeof loop.continuation === 'function') {
+                try {
+                    const classified = await loop.continuation(occurrence.sessionId);
+                    if (isRecord(classified)) {
+                        return {
+                            present: true,
+                            recoverable: classified.recoverable === true,
+                            objective: expected,
+                        };
+                    }
+                }
+                catch (error) {
+                    this.log(`goal continuation query failed for ${occurrence.sessionId}: ${errorText(error)}`);
+                }
+            }
+            const persisted = await this.persistedGoalFor(occurrence.sessionId);
+            if (persisted.present && persisted.objective === expected) {
+                return { present: true, recoverable: persisted.recoverable, objective: expected };
+            }
+            return { present: true, recoverable: false, objective: expected };
+        }
+        const persisted = await this.persistedGoalFor(occurrence.sessionId);
+        if (!persisted.present || persisted.objective !== expected)
+            return { present: false, recoverable: false };
+        return { present: true, recoverable: persisted.recoverable, objective: expected };
+    }
+    createOccurrenceGoal(sessionId, occurrence) {
+        const goals = this.serviceOf('goals');
+        if (typeof goals !== 'object' || goals === null) {
+            this.log(`could not create occurrence goal for ${sessionId}: Goal Service unavailable`);
+            return;
+        }
+        const get = goals.get;
+        const create = goals.create;
+        if (typeof get !== 'function' || typeof create !== 'function') {
+            this.log(`could not create occurrence goal for ${sessionId}: Goal Service is incomplete`);
+            return;
+        }
+        const agents = this.serviceOf('agents');
+        if (typeof agents !== 'object' || agents === null) {
+            this.log(`could not create occurrence goal for ${sessionId}: Agent registry unavailable`);
+            return;
+        }
+        const getAgent = agents.get;
+        if (typeof getAgent !== 'function') {
+            this.log(`could not create occurrence goal for ${sessionId}: Agent lookup unavailable`);
+            return;
+        }
+        let agent;
+        try {
+            agent = getAgent.call(agents, sessionId);
+        }
+        catch (error) {
+            this.log(`could not create occurrence goal for ${sessionId}: Agent lookup failed: ${errorText(error)}`);
+            return;
+        }
+        if (agent === undefined) {
+            this.log(`could not create occurrence goal for ${sessionId}: exact live Agent unavailable`);
+            return;
+        }
+        try {
+            const current = get.call(goals, agent);
+            if (isRecord(current) && current.phase !== 'complete')
+                return;
+            create.call(goals, agent, { objective: occurrenceGoalObjective(occurrence) });
+        }
+        catch (error) {
+            this.log(`could not create occurrence goal for ${sessionId}: ${errorText(error)}`);
+        }
+    }
+    interruptedOccurrence(occurrence, nowIso) {
+        return {
+            ...occurrence,
+            state: 'unknown',
+            reason: 'interrupted',
+            updatedAt: nowIso,
+        };
+    }
+    async shouldInterruptOccurrence(occurrence, ownerStopped) {
+        if (ownerStopped)
+            return true;
+        const goalState = await this.occurrenceGoalState(occurrence);
+        return !goalState.recoverable;
     }
     scheduleService() {
         const value = this.serviceOf('schedule');
@@ -902,6 +1070,7 @@ export class DependenciesRuntime {
         for (const [key, occurrence] of Object.entries(occurrences)) {
             if (occurrence.state !== 'started')
                 continue;
+            const goalAware = this.goalServicesAvailable();
             let stale = false;
             if (occurrence.processId !== undefined) {
                 stale = occurrence.processId !== this.processId;
@@ -923,14 +1092,21 @@ export class DependenciesRuntime {
                     this.log(`session live check failed for ${occurrence.sessionId}: ${errorText(error)}`);
                 }
             }
-            if (!stale)
-                continue;
-            occurrences[key] = {
-                ...occurrence,
-                state: 'unknown',
-                reason: 'interrupted',
-                updatedAt: input.nowIso,
-            };
+            if (stale) {
+                if (!(await this.shouldInterruptOccurrence(occurrence, false)))
+                    continue;
+            }
+            else {
+                if (!goalAware)
+                    continue;
+                const live = occurrence.sessionId === undefined ? undefined : this.liveAgent(occurrence.sessionId);
+                const status = isRecord(live) && typeof live.status === 'string' ? live.status : undefined;
+                if (live !== undefined && status === 'running')
+                    continue;
+                if (!(await this.shouldInterruptOccurrence(occurrence, false)))
+                    continue;
+            }
+            occurrences[key] = this.interruptedOccurrence(occurrence, input.nowIso);
             changed = true;
         }
         const acknowledge = [];
@@ -1340,6 +1516,7 @@ export class DependenciesRuntime {
             this.persistJournalChange(stateDir, journal, {
                 occurrences: { ...journal.occurrences, [key]: occurrence },
             });
+            this.createOccurrenceGoal(sessionId, occurrence);
             return {
                 admitted: true,
                 occurrenceKey: key,
@@ -1367,9 +1544,30 @@ export class DependenciesRuntime {
             const started = occurrences.find((occurrence) => occurrence.sessionId === sessionId && occurrence.state === 'started');
             if (started === undefined) {
                 const finished = occurrences.find((occurrence) => occurrence.sessionId === sessionId && occurrence.state !== 'started');
+                if (finished === undefined) {
+                    return { recorded: false, reason: 'no-started-occurrence' };
+                }
+                if (finished.state === 'unknown') {
+                    return {
+                        recorded: false,
+                        reason: 'interrupted',
+                        occurrenceKey: finished.occurrenceKey,
+                        state: finished.state,
+                    };
+                }
+                if (finished.state === 'skipped' &&
+                    (finished.startedAt === undefined || finished.finishedAt === undefined)) {
+                    return { recorded: false, reason: 'no-started-occurrence' };
+                }
                 return {
                     recorded: false,
-                    reason: finished === undefined ? 'no-started-occurrence' : 'already-finished',
+                    reason: 'already-finished',
+                    occurrenceKey: finished.occurrenceKey,
+                    outcome: finished.state,
+                    ...(finished.summary === undefined ? {} : { summary: finished.summary }),
+                    ...(finished.links === undefined ? {} : { links: finished.links }),
+                    ...(finished.blocker === undefined ? {} : { blocker: finished.blocker }),
+                    ...(finished.finishedAt === undefined ? {} : { finishedAt: finished.finishedAt }),
                 };
             }
             const links = Array.isArray(input.links)
@@ -1393,7 +1591,29 @@ export class DependenciesRuntime {
             return { recorded: true, occurrenceKey: started.occurrenceKey, outcome };
         });
     }
-    async sessionEnded(sessionId) {
+    async sessionEnded(sessionId, reason) {
+        return this.withLock(async (_config, stateDir) => {
+            const journal = readJournal(stateDir);
+            const occurrences = { ...journal.occurrences };
+            let changed = false;
+            const nowIso = new Date(this.now()).toISOString();
+            const ownerStopped = isOwnerAbortReason(reason);
+            for (const [key, occurrence] of Object.entries(occurrences)) {
+                if (occurrence.sessionId !== sessionId || occurrence.state !== 'started')
+                    continue;
+                if (!(await this.shouldInterruptOccurrence(occurrence, ownerStopped)))
+                    continue;
+                occurrences[key] = this.interruptedOccurrence(occurrence, nowIso);
+                changed = true;
+            }
+            if (!changed)
+                return;
+            this.persistJournalChange(stateDir, journal, { occurrences });
+        });
+    }
+    async goalChanged(sessionId, operation) {
+        if (operation === 'create' || operation === 'resume' || operation === 'edit')
+            return;
         return this.withLock(async (_config, stateDir) => {
             const journal = readJournal(stateDir);
             const occurrences = { ...journal.occurrences };
@@ -1402,12 +1622,9 @@ export class DependenciesRuntime {
             for (const [key, occurrence] of Object.entries(occurrences)) {
                 if (occurrence.sessionId !== sessionId || occurrence.state !== 'started')
                     continue;
-                occurrences[key] = {
-                    ...occurrence,
-                    state: 'unknown',
-                    reason: 'interrupted',
-                    updatedAt: nowIso,
-                };
+                if (!(await this.shouldInterruptOccurrence(occurrence, false)))
+                    continue;
+                occurrences[key] = this.interruptedOccurrence(occurrence, nowIso);
                 changed = true;
             }
             if (!changed)
