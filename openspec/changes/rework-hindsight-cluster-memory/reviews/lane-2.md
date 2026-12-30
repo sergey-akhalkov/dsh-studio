@@ -120,3 +120,28 @@ acceptance.
 This record covers tasks 2.1–2.15 and the reviewed Lane 2 commit only. It is written
 by the lead after the fresh reviewer returned PASS and does not review or mark its own
 task 2.16 checkbox.
+
+## UI evidence follow-up review
+
+- **Reviewer/session**: `lane-2-reviewer-ui-refresh` (fresh read-only subagent)
+- **Reviewed commit**: `35846f519`
+- **Base**: `435dad7e8`
+- **Verdict**: PASS
+- **Findings**: none.
+
+Rendered UI captures exposed two visible defects in the reviewed Client. The
+credential dialog showed standalone wording on cluster pages; it now keeps read-only
+priority, shows the standalone wording only for standalone policy, and shows
+"Saving or replacing a cluster credential requires owner approval." for cluster
+policy with matching EN/RU locale entries. Reconfigure save failure duplicated the
+same error in the global notice and inline wizard alert; the view now suppresses the
+matching global error while the wizard is open, leaving the inline alert
+(`role="alert"`) and all non-matching notices intact. A UI regression test covers both
+changes through the real store.
+
+The fresh reviewer confirmed tasks 2.14/2.15 requirements (owner confirmation,
+read-only, standalone, draft/error preservation, secret non-echo) are unaffected,
+independently ran 10 `settings-ui`/`settings-journey` tests, checked `pnpm gen:check`
+957 matches and `tsc --noEmit` clean, and confirmed both generated `lib/client.js`
+copies match. The fix is a minimal view change with no new abstraction; no blocking
+finding remained.
