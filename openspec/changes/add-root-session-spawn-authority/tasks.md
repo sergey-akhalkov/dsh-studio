@@ -85,7 +85,7 @@ Tracked tasks are implementation work only; planning review is recorded separate
 
 ## 2. Optional Remote agents transport and owner proof (`packages/plugin-remote-agents`)
 
-- [ ] 2.1 Add the optional `remoteRootSessionTransport` Host service and authenticated mesh RPC
+- [x] 2.1 Add the optional `remoteRootSessionTransport` Host service and authenticated mesh RPC
   handlers in `packages/plugin-remote-agents/src/host/` that call the owning Host's
   `sessionToolsHost` for remote catalog/list, spawn, prompt, wait, and stop. Verify peer trust,
   revocation, address/profile/instance, and registered workspace before local execution; forward
@@ -98,14 +98,14 @@ Tracked tasks are implementation work only; planning review is recorded separate
   granted ordinary sessions, and absence of local fallback (expected RED).
   Implement, run the Vitest file (expected GREEN), remove duplicate routing/error mapping within
   scope, and rerun.
-- [ ] 2.2 Add the remote owner-proof path for grant and policy changes in `plugin-remote-agents`
+- [x] 2.2 Add the remote owner-proof path for grant and policy changes in `plugin-remote-agents`
   admin/owner handling, calling the owning Host's `sessionSpawnAuthority` only after current owner
   proof verification. Add failing tests for valid owner proof, model/non-owner/peer refusal,
   revoked/stale/untrusted owner trust, replay/altered proof, and no mutation on unavailable proof
   (expected RED); implement, run the same Vitest file plus
   `packages/plugin-remote-agents/test/host/api.test.ts` (expected GREEN), then remove duplicate
   proof/routing paths and rerun.
-- [ ] 2.3 Add cross-plugin integration tests in
+- [x] 2.3 Add cross-plugin integration tests in
   `packages/plugin-remote-agents/test/host/root-session-tools-integration.test.ts` that load both
   plugins, exercise local-only with Remote agents disabled, remote granted spawn/prompt/wait/stop
   across two Hosts, ungranted child refusal, a depth-limited cross-PC chain whose forwarded child
@@ -118,7 +118,7 @@ Tracked tasks are implementation work only; planning review is recorded separate
   granting nothing, returned lineage, board/lead behavior
   unchanged, and the full-lifecycle multi-session load scenario; run the file with
   `DSH_SKIP_UPDATE=1` (expected GREEN) and record the verification result in the lane review.
-- [ ] 2.4 Update `packages/plugin-remote-agents/README.md` with the optional root-session transport,
+- [x] 2.4 Update `packages/plugin-remote-agents/README.md` with the optional root-session transport,
   owner-proof grant boundary, no-leader ordinary behavior, and explicit limitation that board and
   native UI behavior are unchanged; run
   `DSH_SKIP_UPDATE=1 pnpm exec biome check --write packages/plugin-remote-agents/README.md` and

@@ -422,6 +422,9 @@ importers:
       '@deepseek-ai/dsh-tool-registry-native':
         specifier: 0.4.0-rc.1
         version: 0.4.0-rc.1(@deepseek-ai/cordis@4.3.0)(@deepseek-ai/dsh-tools@0.4.0-rc.1(0dd12fc6e886996b895f3b35d567a6ea))
+      '@deepseek-ai/dsh-tool-schedule':
+        specifier: 0.4.0-rc.1
+        version: 0.4.0-rc.1(c8e79eae31caa0dfee03bafab9b5920e)
       '@deepseek-ai/dsh-tools':
         specifier: 0.4.0-rc.1
         version: 0.4.0-rc.1(0dd12fc6e886996b895f3b35d567a6ea)

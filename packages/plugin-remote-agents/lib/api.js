@@ -9,6 +9,7 @@ import { ownerTrustCommandBinding } from '@dsh-studio/mesh-core';
 import { LOCAL_OWNER_UI, membershipProofBinding, nodeRevokeProofBinding } from './cluster.js';
 import { REMOTE_AGENTS_RPC_METHODS } from './network.js';
 import { assertHostAddress, remoteInteractionProofBinding, } from './read-model.js';
+import { rootSessionOwnerCommandBinding } from './root-session-transport.js';
 export const API_BASE = '/api/plugins/dsh-studio-remote-agents';
 export const ROUTES = {
     state: `${API_BASE}/state`,
@@ -26,6 +27,7 @@ export const ROUTES = {
     relations: `${API_BASE}/relations`,
     admin: `${API_BASE}/admin`,
     adminBegin: `${API_BASE}/admin/begin`,
+    sessionTools: `${API_BASE}/session-tools`,
 };
 function json(status, body) {
     return new Response(JSON.stringify(body), {
@@ -38,11 +40,26 @@ function errorResponse(error, nodeId) {
         ? String(error.code)
         : 'remote-agents-error';
     const message = error instanceof Error ? error.message : 'remote-agents request failed';
-    const status = code === 'invalid-request' || code === 'invalid-decision'
+    const status = code === 'invalid-request' ||
+        code === 'invalid-decision' ||
+        code === 'invalid-delegation' ||
+        code === 'grant-required' ||
+        code === 'operation-not-allowed' ||
+        code === 'target-not-allowed'
         ? 400
-        : code === 'forbidden' || code === 'not-trusted' || code === 'owner-proof-required'
+        : code === 'forbidden' ||
+            code === 'not-trusted' ||
+            code === 'node-revoked' ||
+            code === 'unknown-node' ||
+            code === 'owner-proof-required' ||
+            code === 'invalid-proof' ||
+            code === 'proof-replayed' ||
+            code === 'trust-unconfirmed' ||
+            code === 'unknown-owner-device'
             ? 403
-            : code === 'session-not-found' || code === 'interaction-not-found'
+            : code === 'session-not-found' ||
+                code === 'interaction-not-found' ||
+                code === 'workspace-not-found'
                 ? 404
                 : code === 'interaction-closed' ||
                     code === 'request-id-conflict' ||
@@ -692,6 +709,43 @@ export function registerRemoteAgentsRoutes(ctx, runtime, owner) {
             return json(200, { ok: true, request: view });
         },
     };
+    const sessionToolsRoute = {
+        path: ROUTES.sessionTools,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        async fetch(request) {
+            try {
+                const body = await readJson(request);
+                const command = body.command;
+                if (typeof command !== 'object' || command === null || Array.isArray(command)) {
+                    throw Object.assign(new Error('owner command is required'), { code: 'invalid-request' });
+                }
+                if (body.proof === undefined || body.proof === null) {
+                    throw Object.assign(new Error('owner-device proof is required'), {
+                        code: 'owner-proof-required',
+                    });
+                }
+                const nodeId = typeof body.node === 'string' && body.node !== '' && body.node !== 'local'
+                    ? body.node
+                    : undefined;
+                if (nodeId === undefined) {
+                    const result = await runtime.applyRootSessionOwnerCommand(command, body.proof);
+                    return json(200, { ok: true, nodeId: localNodeId(), result });
+                }
+                const status = runtime.cluster.status();
+                if (!status.configured) {
+                    throw Object.assign(new Error('remote agents cluster is not configured'), {
+                        code: 'unconfigured',
+                    });
+                }
+                const result = await runtime.requestPeer(nodeId, REMOTE_AGENTS_RPC_METHODS.rootSessionOwnerCommand, { command, proof: body.proof }, 8_000);
+                return json(200, { ok: true, nodeId, result });
+            }
+            catch (error) {
+                return errorResponse(error);
+            }
+        },
+    };
     const ownerBeginRoute = {
         path: ROUTES.ownerBegin,
         methods: ['POST'],
@@ -1081,6 +1135,15 @@ export function registerRemoteAgentsRoutes(ctx, runtime, owner) {
                         endpoint: target.endpoint,
                     });
                 }
+                else if (action === 'sessionTools.command') {
+                    const targetNode = typeof body.node === 'string' && body.node !== '' && body.node !== 'local'
+                        ? body.node
+                        : status.nodeId;
+                    if (targetNode === undefined) {
+                        throw Object.assign(new Error('target node is required'), { code: 'unconfigured' });
+                    }
+                    binding = rootSessionOwnerCommandBinding(status.clusterId, targetNode, body.command);
+                }
                 else {
                     throw Object.assign(new Error(`unsupported admin verification action: ${action}`), {
                         code: 'invalid-request',
@@ -1101,7 +1164,11 @@ export function registerRemoteAgentsRoutes(ctx, runtime, owner) {
                             : action === 'join.approve'
                                 ? (runtime.onboarding?.approvalTarget?.(stringField(body, 'invitationId'))
                                     ?.nodeId ?? 'join-approval')
-                                : registrationCredentialId || status.clusterId;
+                                : action === 'sessionTools.command'
+                                    ? typeof body.node === 'string' && body.node !== '' && body.node !== 'local'
+                                        ? body.node
+                                        : status.clusterId
+                                    : registrationCredentialId || status.clusterId;
                 const handle = owner.beginAssertion({
                     device,
                     binding,
@@ -1135,6 +1202,7 @@ export function registerRemoteAgentsRoutes(ctx, runtime, owner) {
         relationsRoute,
         adminRoute,
         adminBeginRoute,
+        sessionToolsRoute,
     ];
     const disposers = [];
     for (const route of routes) {
