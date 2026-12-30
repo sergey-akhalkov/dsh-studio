@@ -71,8 +71,14 @@ describe('Host Hindsight activation runtime', () => {
       const url = new URL(request.url ?? '/', 'http://127.0.0.1')
       const parts = url.pathname.split('/').filter((part) => part !== '')
       if (request.method === 'GET' && url.pathname === '/v1/default/banks') {
+        const all = [...banks].map((bankId) => ({ bank_id: bankId }))
+        const limit = Number(url.searchParams.get('limit') ?? '100') || 100
+        const offset = Number(url.searchParams.get('offset') ?? '0') || 0
         send(response, 200, {
-          banks: [...banks].map((bankId) => ({ bank_id: bankId })),
+          banks: all.slice(offset, offset + limit),
+          total: all.length,
+          limit,
+          offset,
         })
         return
       }
@@ -129,23 +135,27 @@ describe('Host Hindsight activation runtime', () => {
         }
         if (request.method === 'GET' && parts[4] === 'audit-logs') {
           const items = auditByBank.get(bankId) ?? []
+          const limit = Number(url.searchParams.get('limit') ?? '100') || 100
+          const offset = Number(url.searchParams.get('offset') ?? '0') || 0
           send(response, 200, {
             bank_id: bankId,
             total: items.length,
-            limit: 100,
-            offset: 0,
-            items,
+            limit,
+            offset,
+            items: items.slice(offset, offset + limit),
           })
           return
         }
         if (request.method === 'GET' && parts[4] === 'llm-requests') {
           const items = llmByBank.get(bankId) ?? []
+          const limit = Number(url.searchParams.get('limit') ?? '100') || 100
+          const offset = Number(url.searchParams.get('offset') ?? '0') || 0
           send(response, 200, {
             bank_id: bankId,
             total: items.length,
-            limit: 100,
-            offset: 0,
-            items,
+            limit,
+            offset,
+            items: items.slice(offset, offset + limit),
           })
           return
         }
@@ -248,6 +258,52 @@ describe('Host Hindsight activation runtime', () => {
       )
       auditByBank.set('bank-1', savedAudit)
       expect(await runtime.verifyComposition(expected)).toEqual({ ok: true })
+
+      const largeAudit = Array.from({ length: 10_001 }, (_, index) => ({
+        id: `audit-${index}`,
+      }))
+      auditByBank.set('bank-1', largeAudit)
+      for (let index = 3; index <= 101; index += 1) banks.add(`bank-${index}`)
+      ;(
+        runtime as unknown as {
+          importMetadataByBank: Map<string, Record<string, unknown>>
+        }
+      ).importMetadataByBank.set('bank-101', {})
+      const bank101 = {
+        bankId: 'bank-101',
+        documents: 0,
+        facts: 0,
+        observations: 0,
+        mentalModels: 0,
+        knowledgePages: 0,
+        directives: 0,
+        attachments: 0,
+        finishedOperations: 0,
+        includesHistory: false,
+        configuration: {},
+        history: {
+          auditLogCount: 0,
+          llmRequestCount: 0,
+          auditLogIds: [],
+          llmRequestIds: [],
+        },
+      }
+      const large = {
+        inertOperations: 0,
+        banks: [
+          {
+            ...bank1,
+            history: {
+              ...bank1.history,
+              auditLogCount: largeAudit.length,
+              auditLogIds: largeAudit.map((entry) => entry.id),
+            },
+          },
+          bank2,
+          bank101,
+        ],
+      }
+      expect(await runtime.verifyComposition(large)).toEqual({ ok: true })
     } finally {
       await new Promise<void>((resolvePromise) => server.close(() => resolvePromise()))
     }

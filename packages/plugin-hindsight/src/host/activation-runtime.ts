@@ -221,21 +221,31 @@ export class HostHindsightActivationRuntime implements ActivationRuntime, Bootst
   async verifyComposition(expected: ExpectedComposition): Promise<CompositionVerification> {
     const errors: string[] = []
     try {
-      const listed = await fetch(`${this.apiUrl}/v1/default/banks?limit=100&offset=0`, {
-        headers: { accept: 'application/json' },
-        signal: AbortSignal.timeout(15_000),
-      })
-      if (!listed.ok) {
-        return { ok: false, errors: [`bank list answered HTTP ${listed.status}`] }
-      }
-      const document = await responseJson(listed)
-      const ids = new Set(
-        (Array.isArray(document.banks) ? document.banks : [])
+      const ids = new Set<string>()
+      for (let offset = 0, pages = 0; ; pages += 1) {
+        if (pages >= 10_000) {
+          return { ok: false, errors: ['bank list pagination made no progress'] }
+        }
+        const listed = await fetch(`${this.apiUrl}/v1/default/banks?limit=100&offset=${offset}`, {
+          headers: { accept: 'application/json' },
+          signal: AbortSignal.timeout(15_000),
+        })
+        if (!listed.ok) {
+          return { ok: false, errors: [`bank list answered HTTP ${listed.status}`] }
+        }
+        const document = await responseJson(listed)
+        const page = (Array.isArray(document.banks) ? document.banks : [])
           .map((entry) =>
             isRecord(entry) && typeof entry.bank_id === 'string' ? entry.bank_id : undefined,
           )
-          .filter((id): id is string => id !== undefined),
-      )
+          .filter((id): id is string => id !== undefined)
+        if (page.length === 0) break
+        const before = ids.size
+        for (const id of page) ids.add(id)
+        offset += page.length
+        const total = typeof document.total === 'number' ? document.total : undefined
+        if (total !== undefined ? ids.size >= total : ids.size === before) break
+      }
       if (ids.has('__dsh_hindsight_restore_anchor__')) {
         errors.push('restore anchor bank is still present in memory')
       }
@@ -326,8 +336,12 @@ export class HostHindsightActivationRuntime implements ActivationRuntime, Bootst
           if (!bank.includesHistory && historyCheck.count === 0) continue
           try {
             const items: unknown[] = []
+            const seenItems = new Set<string>()
             let total: number | undefined
-            for (let offset = 0; offset < 10_000; ) {
+            for (let offset = 0, pages = 0; ; pages += 1) {
+              if (pages >= 10_000) {
+                throw new Error('history pagination made no progress')
+              }
               const historyResponse = await fetch(
                 `${this.apiUrl}/v1/default/banks/${encodeURIComponent(bank.bankId)}/${historyCheck.suffix}?limit=100&offset=${offset}`,
                 { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(15_000) },
@@ -340,8 +354,16 @@ export class HostHindsightActivationRuntime implements ActivationRuntime, Bootst
                 throw new Error('response has no item array')
               }
               if (typeof historyBody.total === 'number') total = historyBody.total
-              items.push(...historyBody.items)
               if (historyBody.items.length === 0) break
+              let added = 0
+              for (const item of historyBody.items) {
+                const key = JSON.stringify(item)
+                if (seenItems.has(key)) continue
+                seenItems.add(key)
+                items.push(item)
+                added += 1
+              }
+              if (added === 0) throw new Error('history pagination made no progress')
               offset += historyBody.items.length
               if (total !== undefined && items.length >= total) break
             }
