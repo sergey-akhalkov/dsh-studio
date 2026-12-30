@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-question-timeout",
-  "version": "11.0.0-rc128",
+  "version": "11.0.0-rc129",
   "description": "Configurable question timeout: the setup derives the timed ask_user_question row of every preset from a watched settings file",
   "license": "MIT",
   "icon": "./icon.svg",
