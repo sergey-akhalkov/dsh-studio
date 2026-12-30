@@ -96,3 +96,23 @@ and separates `coreReady` required readiness from `degraded` optional webhook-si
 Descriptors persisted under `<stateDir>/plugin-secrets.json` contain no values. The manifest,
 fetch and acknowledgement RPC methods are `plugin.remote-agents.secret.*` and are filtered by the
 same trusted-non-revoked peer authorization as every other plugin RPC.
+
+### Capability ownership policy
+
+`@dsh-studio/mesh-core` exports `CapabilityFailoverController` for the shared memory-writer and
+Telegram-Hub failover rules. Defaults keep Hindsight memory direct for one voter, timeout-enabled
+only for two voters, and strict Raft majority for three or more; Telegram Hub enables timeout-based
+emergency ownership at every voter count with a five-minute default timeout. A multi-voter voter
+starts its quorum-absence timer at startup or when an active quorum leader disappears; only
+authenticated active-leader contact resets it, while peer reachability updates only the candidate
+set. Emergency selection uses the fixed voter roster order with node-id tie-break, lets the highest
+priority reachable voter serve and yields lower-priority reachable voters. Returning nodes with
+persisted absence longer than the timeout must complete the peer/owner check before serving or
+yielding to a newer owner. Worker-only nodes never claim voter-authority capabilities.
+
+The plugin service exposes `createCapabilityFailover(options)` using the current node id, voter
+roster and role, and `applyCapabilityFailover(snapshot)` to publish capability owners and modes for
+other plugins. Pass `timeoutMs` (default `300000`), optional `definitions`, clocks, `startupMono`,
+`startupWall` and `lastSeenWall`; durable state is required before emergency serving and is supplied
+with `setDurableReady(capability, true)`. The policy never weakens Raft control-plane authority and
+exposes partition state so concurrent emergency owners are observable.

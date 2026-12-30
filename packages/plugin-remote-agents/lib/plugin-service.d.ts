@@ -1,4 +1,4 @@
-import type { OwnerProof } from '@dsh-studio/mesh-core';
+import { CapabilityFailoverController, type CapabilityFailoverControllerOptions, type CapabilityFailoverSnapshot, type CapabilityNodeRole, type OwnerProof } from '@dsh-studio/mesh-core';
 import { type PluginSettingsEntry, type PluginSettingsState } from './plugin-settings.js';
 export type ClusterCapabilityMode = 'normal' | 'emergency' | 'none';
 /** Last known fixed owner for one capability. Null means no permitted owner. */
@@ -58,6 +58,9 @@ export interface PluginSettingsWriteInput {
     readonly expectedRevision: number;
     readonly proof: OwnerProof;
 }
+export type ClusterCapabilityFailoverOptions = Omit<CapabilityFailoverControllerOptions, 'localNodeId' | 'voters' | 'role' | 'nowWall'> & {
+    readonly role?: CapabilityNodeRole;
+};
 /**
  * Public host-plugin seam. It exposes read-only cluster observations, a single
  * owner-addressed RPC path, and explicitly registered `plugin.<id>.<method>`
@@ -81,6 +84,8 @@ export declare class ClusterPluginService {
     /** Trusted runtime policy updates the current capability owner; plugins only read it. */
     updateCapabilityOwnership(ownership: ClusterCapabilityOwnership): void;
     currentWriter(capability?: string): string | null;
+    createCapabilityFailover(options?: ClusterCapabilityFailoverOptions): CapabilityFailoverController;
+    applyCapabilityFailover(snapshot: CapabilityFailoverSnapshot): void;
     getPluginSettings<T = unknown>(namespace: string): PluginSettingsEntry<T> | undefined;
     setPluginSettings(input: PluginSettingsWriteInput): Promise<PluginSettingsEntry>;
     registerPeerRpc(method: string, handler: ClusterPeerRpcHandler): () => void;

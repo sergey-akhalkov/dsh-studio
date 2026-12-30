@@ -1,5 +1,6 @@
 /** Narrow cluster service exposed to other Host plugins. */
 import { randomUUID } from 'node:crypto';
+import { CapabilityFailoverController, } from '@dsh-studio/mesh-core';
 import { ClusterError } from './cluster.js';
 import { isPluginSettingsNamespace, pluginSettingsProofBinding, validatePluginSettingsUpdate, } from './plugin-settings.js';
 const PLUGIN_RPC_METHOD = /^plugin\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$/;
@@ -92,6 +93,41 @@ export class ClusterPluginService {
             return explicit.ownerNodeId;
         const base = this.host.status();
         return base.configured ? base.leaderId : null;
+    }
+    createCapabilityFailover(options = {}) {
+        const base = this.host.status();
+        if (base.nodeId === null) {
+            throw new ClusterError('not-configured', 'cluster plugin service is not configured');
+        }
+        const role = options.role ??
+            (base.role === 'worker' || base.role === 'both' || base.role === 'voter'
+                ? base.role
+                : 'voter');
+        return new CapabilityFailoverController({
+            ...options,
+            localNodeId: base.nodeId,
+            voters: base.voters,
+            role,
+            ...(this.host.now === undefined ? {} : { nowWall: this.host.now }),
+        });
+    }
+    applyCapabilityFailover(snapshot) {
+        const updatedAt = this.host.now?.() ?? Date.now();
+        for (const [capability, ownership] of Object.entries(snapshot.capabilities)) {
+            this.updateCapabilityOwnership({
+                capability,
+                ownerNodeId: ownership.ownerNodeId,
+                generation: ownership.generation,
+                mode: ownership.mode === 'emergency'
+                    ? 'emergency'
+                    : ownership.mode === 'none'
+                        ? 'none'
+                        : 'normal',
+                term: ownership.term,
+                epoch: ownership.epoch,
+                updatedAt,
+            });
+        }
     }
     getPluginSettings(namespace) {
         if (!isPluginSettingsNamespace(namespace)) {

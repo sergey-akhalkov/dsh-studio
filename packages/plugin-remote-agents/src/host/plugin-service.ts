@@ -1,6 +1,12 @@
 /** Narrow cluster service exposed to other Host plugins. */
 import { randomUUID } from 'node:crypto'
-import type { OwnerProof } from '@dsh-studio/mesh-core'
+import {
+  CapabilityFailoverController,
+  type CapabilityFailoverControllerOptions,
+  type CapabilityFailoverSnapshot,
+  type CapabilityNodeRole,
+  type OwnerProof,
+} from '@dsh-studio/mesh-core'
 import { ClusterError } from './cluster.js'
 import {
   isPluginSettingsNamespace,
@@ -82,6 +88,13 @@ export interface PluginSettingsWriteInput {
   readonly value: unknown
   readonly expectedRevision: number
   readonly proof: OwnerProof
+}
+
+export type ClusterCapabilityFailoverOptions = Omit<
+  CapabilityFailoverControllerOptions,
+  'localNodeId' | 'voters' | 'role' | 'nowWall'
+> & {
+  readonly role?: CapabilityNodeRole
 }
 
 interface RegisteredRpc {
@@ -190,6 +203,47 @@ export class ClusterPluginService {
     if (explicit !== undefined) return explicit.ownerNodeId
     const base = this.host.status()
     return base.configured ? base.leaderId : null
+  }
+
+  createCapabilityFailover(
+    options: ClusterCapabilityFailoverOptions = {},
+  ): CapabilityFailoverController {
+    const base = this.host.status()
+    if (base.nodeId === null) {
+      throw new ClusterError('not-configured', 'cluster plugin service is not configured')
+    }
+    const role: CapabilityNodeRole =
+      options.role ??
+      (base.role === 'worker' || base.role === 'both' || base.role === 'voter'
+        ? base.role
+        : 'voter')
+    return new CapabilityFailoverController({
+      ...options,
+      localNodeId: base.nodeId,
+      voters: base.voters,
+      role,
+      ...(this.host.now === undefined ? {} : { nowWall: this.host.now }),
+    })
+  }
+
+  applyCapabilityFailover(snapshot: CapabilityFailoverSnapshot): void {
+    const updatedAt = this.host.now?.() ?? Date.now()
+    for (const [capability, ownership] of Object.entries(snapshot.capabilities)) {
+      this.updateCapabilityOwnership({
+        capability,
+        ownerNodeId: ownership.ownerNodeId,
+        generation: ownership.generation,
+        mode:
+          ownership.mode === 'emergency'
+            ? 'emergency'
+            : ownership.mode === 'none'
+              ? 'none'
+              : 'normal',
+        term: ownership.term,
+        epoch: ownership.epoch,
+        updatedAt,
+      })
+    }
   }
 
   getPluginSettings<T = unknown>(namespace: string): PluginSettingsEntry<T> | undefined {
