@@ -203,14 +203,20 @@ interface GuardedMethodSlot {
   setter: () => void
 }
 
-const GUARD_SLOTS = Symbol('automation-policy-guard-slots')
+const guardedMethodSlots = new WeakMap<object, Map<string, GuardedMethodSlot>>()
+
+function rawService(service: object): object {
+  const original = (service as unknown as Record<PropertyKey, unknown>)[cordisSymbols.original]
+  return typeof original === 'object' && original !== null ? original : service
+}
 
 function guardedSlots(service: object): Map<string, GuardedMethodSlot> {
-  const record = service as unknown as Record<PropertyKey, unknown>
-  const existing = record[GUARD_SLOTS]
-  if (existing instanceof Map) return existing as Map<string, GuardedMethodSlot>
-  const slots = new Map<string, GuardedMethodSlot>()
-  Object.defineProperty(service, GUARD_SLOTS, { value: slots, configurable: true })
+  const key = rawService(service)
+  let slots = guardedMethodSlots.get(key)
+  if (slots === undefined) {
+    slots = new Map()
+    guardedMethodSlots.set(key, slots)
+  }
   return slots
 }
 

@@ -375,6 +375,7 @@ describe('Automation policy guard and pre-step binding', () => {
     )
     expect(h.authority.getGrant('session-a')).toMatchObject({ source: 'automation' })
     const wrappedEdit = h.schedule.edit
+    expect(Object.getOwnPropertySymbols(h.schedule)).toEqual([])
     expect(Object.getOwnPropertyDescriptor(h.schedule, 'edit')?.configurable).toBe(false)
     expect(() =>
       Object.defineProperty(h.schedule, 'edit', {

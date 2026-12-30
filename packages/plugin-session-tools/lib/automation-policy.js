@@ -128,14 +128,18 @@ function receiptInView(view, messageId, sessionId) {
     }
     return undefined;
 }
-const GUARD_SLOTS = Symbol('automation-policy-guard-slots');
+const guardedMethodSlots = new WeakMap();
+function rawService(service) {
+    const original = service[cordisSymbols.original];
+    return typeof original === 'object' && original !== null ? original : service;
+}
 function guardedSlots(service) {
-    const record = service;
-    const existing = record[GUARD_SLOTS];
-    if (existing instanceof Map)
-        return existing;
-    const slots = new Map();
-    Object.defineProperty(service, GUARD_SLOTS, { value: slots, configurable: true });
+    const key = rawService(service);
+    let slots = guardedMethodSlots.get(key);
+    if (slots === undefined) {
+        slots = new Map();
+        guardedMethodSlots.set(key, slots);
+    }
     return slots;
 }
 function replaceMethod(service, name, wrapper, onReplaced) {
