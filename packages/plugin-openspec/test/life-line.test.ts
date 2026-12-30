@@ -628,6 +628,67 @@ describe('OpenSpec life line component', () => {
     view.destroy()
   })
 
+  it('discards an older poll response that arrives after a cancel refresh', async () => {
+    vi.useFakeTimers()
+    const { client } = await importClient()
+    const gets: Array<(response: Response) => void> = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((_url: string, init?: RequestInit) => {
+        if (init?.method === 'POST') {
+          return Promise.resolve(jsonResponse({ ok: true, overlay: 'cancelled' }))
+        }
+        return new Promise<Response>((resolve) => gets.push(resolve))
+      }),
+    )
+    const view = mount(client.OpenSpecLifeLine, { sessionId: 's1', t } as never)
+    view.render()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(gets).toHaveLength(1)
+    gets[0]?.(
+      snapshot({
+        change: {
+          ...CHANGE_ROW,
+          review: { ...PENDING_REVIEW, overlay: 'reviewing', effective: 'reviewing' },
+        },
+      }),
+    )
+    await vi.advanceTimersByTimeAsync(0)
+    view.render()
+    expect(textOf(view.tree)).toContain('life.reviewingStatus')
+
+    await vi.advanceTimersByTimeAsync(2500)
+    expect(gets).toHaveLength(2)
+    click(button(view.tree, 'review.cancel'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(gets).toHaveLength(3)
+    gets[2]?.(
+      snapshot({
+        change: {
+          ...CHANGE_ROW,
+          review: { ...PENDING_REVIEW, overlay: 'cancelled', effective: 'cancelled' },
+        },
+      }),
+    )
+    await vi.advanceTimersByTimeAsync(0)
+    view.render()
+    expect(textOf(view.tree)).toContain('life.cancelledStatus')
+
+    gets[1]?.(
+      snapshot({
+        change: {
+          ...CHANGE_ROW,
+          review: { ...PENDING_REVIEW, overlay: 'reviewing', effective: 'reviewing' },
+        },
+      }),
+    )
+    await vi.advanceTimersByTimeAsync(0)
+    view.render()
+    expect(textOf(view.tree)).toContain('life.cancelledStatus')
+    expect(textOf(view.tree)).not.toContain('life.reviewingStatus')
+    view.destroy()
+  })
+
   it('keeps Verification active until tasks are complete and integration PASS is current', async () => {
     vi.useFakeTimers()
     const { client, panel } = await importClient()

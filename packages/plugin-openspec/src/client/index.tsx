@@ -5389,25 +5389,35 @@ export function OpenSpecLifeLine(props: OpenSpecLifeLineProps): ReactNode {
   >(undefined)
   const [error, setError] = useState(false)
   const lastAdmission = useRef<string | undefined>(undefined)
+  const loadSequence = useRef(0)
+  const publish = (
+    originSession: string,
+    next: Awaited<ReturnType<typeof requestLifeLine>>,
+  ): void => {
+    if (sessionRef.current !== originSession) return
+    const signature = lifeAdmissionSignature(next)
+    const previous = lastAdmission.current
+    lastAdmission.current = signature
+    if (previous !== undefined && previous !== signature) {
+      notifyAdmissionChanged(originSession, next.workspace)
+    }
+    setSnapshotState({ sessionId: originSession, value: next })
+    setError(false)
+  }
   useEffect(() => {
     let disposed = false
     lastAdmission.current = undefined
+    loadSequence.current += 1
     setSnapshotState(undefined)
     setError(false)
     const load = async (): Promise<void> => {
+      const seq = ++loadSequence.current
       try {
         const next = await requestLifeLine(sessionId, true)
-        if (disposed) return
-        const signature = lifeAdmissionSignature(next)
-        const previous = lastAdmission.current
-        lastAdmission.current = signature
-        if (previous !== undefined && previous !== signature) {
-          notifyAdmissionChanged(sessionId, next.workspace)
-        }
-        setSnapshotState({ sessionId, value: next })
-        setError(false)
+        if (disposed || seq !== loadSequence.current) return
+        publish(sessionId, next)
       } catch {
-        if (!disposed) setError(true)
+        if (!disposed && seq === loadSequence.current) setError(true)
       }
     }
     void load()
@@ -5416,6 +5426,7 @@ export function OpenSpecLifeLine(props: OpenSpecLifeLineProps): ReactNode {
     }, 2500)
     return () => {
       disposed = true
+      loadSequence.current += 1
       clearInterval(timer)
     }
   }, [sessionId])
@@ -5439,14 +5450,13 @@ export function OpenSpecLifeLine(props: OpenSpecLifeLineProps): ReactNode {
     const originName = name
     void requestReviewAction(sessionId, name, action).then(
       () => {
-        if (action === 'retry-review' && sessionRef.current === originSession) {
-          startReview(originSession, originName)
-        }
+        if (sessionRef.current !== originSession) return
+        if (action === 'retry-review') startReview(originSession, originName)
+        const seq = ++loadSequence.current
         requestLifeLine(sessionId, true).then(
           (next) => {
-            if (sessionRef.current === originSession) {
-              setSnapshotState({ sessionId: originSession, value: next })
-            }
+            if (seq !== loadSequence.current) return
+            publish(originSession, next)
           },
           () => {},
         )

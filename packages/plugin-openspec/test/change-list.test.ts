@@ -1222,6 +1222,80 @@ describe('change list route', () => {
     expect(result).toEqual({ version: 2, value: { completed: 3, version: 2 } })
   })
 
+  it('rebuilds the life snapshot at a stable version after repeated invalidations', async () => {
+    const cwd = workspace(true)
+    writeChange(cwd, 'add-auth', {
+      proposal: '# Why\n\nActive work.\n',
+      tasks: '- [ ] one\n- [ ] two\n',
+    })
+    const children = spawnQueue()
+    let harness: RouteHarness
+    let evaluations = 0
+    const gate = new ReviewGate({
+      workspaceOf: () => cwd,
+      changesOf: () => ['add-auth'],
+      evaluateCanonical: async () => {
+        evaluations += 1
+        if (evaluations <= 2) {
+          const before = children.length
+          const pending = harness.route.fetch(
+            new Request(
+              `http://localhost${CHANGES_ROUTE}?session=s2&totals=1&segment=specs&fresh=1&observe=save-${String(evaluations)}`,
+              { method: 'GET' },
+            ),
+          )
+          for (let index = 0; index < 200 && children.length <= before; index += 1) {
+            await Promise.resolve()
+          }
+          expect(children.length).toBeGreaterThan(before)
+          complete(children[before], 0, specsOutput(cwd, []))
+          expect((await pending).status).toBe(200)
+          return { state: 'pass', reason: 'pass before the plan changed' }
+        }
+        return { state: 'pending', reason: 'plan changed after review' }
+      },
+      isReviewerCallable: () => true,
+    })
+    gate.observeText('s1', '/openspec-apply-change add-auth')
+    harness = routeHarness(
+      new Map([
+        ['s1', cwd],
+        ['s2', cwd],
+      ]),
+      gate,
+    )
+    const waitForChildren = async (count: number): Promise<void> => {
+      for (let index = 0; index < 200 && children.length < count; index += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 0))
+      }
+      expect(children.length).toBeGreaterThanOrEqual(count)
+    }
+    const list = listOutput(cwd, [
+      { name: 'add-auth', completedTasks: 0, totalTasks: 2, status: 'in-progress' },
+    ])
+    const life = harness.route.fetch(
+      new Request(`http://localhost${CHANGES_ROUTE}?session=s1&life=1&fresh=1`, {
+        method: 'GET',
+      }),
+    )
+    await waitForChildren(1)
+    complete(children[0], 0, list)
+    await waitForChildren(3)
+    complete(children[2], 0, list)
+    await waitForChildren(5)
+    complete(children[4], 0, list)
+    const response = await life
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as {
+      version: number
+      session: { change?: { review?: { canonical: { state: string }; effective: string } } }
+    }
+    expect(evaluations).toBe(3)
+    expect(body.version).toBe(2)
+    expect(body.session.change?.review?.canonical.state).toBe('pending')
+    expect(body.session.change?.review?.effective).toBe('pending')
+  })
+
   it('scopes each session to its own workspace', async () => {
     const first = workspace(true)
     const second = workspace(true)

@@ -898,39 +898,44 @@ function registerRoutes(
             return jsonResponse(503, { error: 'Review gate is unavailable.' })
           }
           try {
-            reviewGate.reconcileSession(sessionId, workspace)
-            const state = reviewGate.sessionState(sessionId)
-            let change: WorkspaceChange | undefined
-            let integration: CanonicalAdmission | undefined
-            const boundChange = state.binding?.change
-            if (boundChange !== undefined) {
-              const active = await workspaceActiveRows(
-                reads,
-                workspace,
-                params.get('fresh') === '1',
-              )
-              const row = active.value.find((entry) => entry.name === boundChange)
-              if (row !== undefined) {
-                const [enriched] = await enrichActiveChanges(workspace, [row], {
-                  reviewOf: reviewOf(workspace, request),
-                })
-                change = enriched
-                integration = await readIntegrationAdmission(workspace, boundChange)
-              }
-            }
-            return jsonResponse(200, {
-              session: {
-                specFlow: state.specFlow,
-                ...(state.mode === undefined ? {} : { mode: state.mode }),
-                ...(state.binding === undefined ? {} : { binding: state.binding }),
-                ...(state.archivedChange === undefined
-                  ? {}
-                  : { archivedChange: state.archivedChange }),
-                archived: state.archivedChange !== undefined && state.binding?.change === undefined,
-                ...(change === undefined ? {} : { change }),
-                ...(integration === undefined ? {} : { integration }),
+            const result = await readStable(
+              reads,
+              workspace,
+              async (fresh) => {
+                reviewGate.reconcileSession(sessionId, workspace)
+                const state = reviewGate.sessionState(sessionId)
+                let change: WorkspaceChange | undefined
+                let integration: CanonicalAdmission | undefined
+                const boundChange = state.binding?.change
+                if (boundChange !== undefined) {
+                  const active = await workspaceActiveRows(reads, workspace, fresh)
+                  const row = active.value.find((entry) => entry.name === boundChange)
+                  if (row !== undefined) {
+                    const [enriched] = await enrichActiveChanges(workspace, [row], {
+                      reviewOf: reviewOf(workspace, request),
+                    })
+                    change = enriched
+                    integration = await readIntegrationAdmission(workspace, boundChange)
+                  }
+                }
+                return {
+                  specFlow: state.specFlow,
+                  ...(state.mode === undefined ? {} : { mode: state.mode }),
+                  ...(state.binding === undefined ? {} : { binding: state.binding }),
+                  ...(state.archivedChange === undefined
+                    ? {}
+                    : { archivedChange: state.archivedChange }),
+                  archived:
+                    state.archivedChange !== undefined && state.binding?.change === undefined,
+                  ...(change === undefined ? {} : { change }),
+                  ...(integration === undefined ? {} : { integration }),
+                }
               },
-              ...readResponse(workspace, reads.versionOf(workspace)),
+              params.get('fresh') === '1',
+            )
+            return jsonResponse(200, {
+              session: result.value,
+              ...readResponse(workspace, result.version),
             })
           } catch (error) {
             return errorResponse(error, 'The OpenSpec life line could not be read.')
