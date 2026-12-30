@@ -263,17 +263,22 @@ The plugin SHALL guarantee at most one admitted start per occurrence within one 
 
 ### Requirement: Acceptance window
 
-A scheduled occurrence SHALL be admitted only within a bounded window after its scheduled instant. A late delivery outside the window, including after a restart, SHALL be recorded skipped with its reason and MUST return no maintenance instructions. A manual Run now without an admissible scheduled occurrence SHALL be refused the same way and never used as catch-up.
+A scheduled occurrence SHALL be admitted only within a bounded window after its scheduled instant. A late delivery outside the window, including after a restart, SHALL be recorded skipped with its reason and MUST return no maintenance instructions. An explicit manual Run now SHALL be admitted as a separate manual occurrence with its own journal key and maintenance instructions when placement authorization and single-start checks pass; it MUST NOT consume or move the next scheduled occurrence, count as a scheduled miss, or become catch-up.
 
 #### Scenario: Late delivery is not caught up
 
 - **WHEN** Schedule delivers an occurrence after the allowed start window, including after a restart
 - **THEN** the Host records the occurrence as skipped and returns no maintenance instructions
 
-#### Scenario: Manual run outside the window
+#### Scenario: Manual run starts maintenance
 
-- **WHEN** an owner triggers Run now outside an admissible scheduled occurrence window
-- **THEN** the delivery is refused and recorded skipped without starting maintenance
+- **WHEN** an owner triggers Run now outside a scheduled occurrence window
+- **THEN** the Host admits a manual occurrence, records it separately with trigger `manual`, returns maintenance instructions, and leaves the next scheduled occurrence unchanged
+
+#### Scenario: Manual run is not a scheduled miss
+
+- **WHEN** a manual occurrence starts or finishes
+- **THEN** it does not satisfy, skip, or escalate any scheduled occurrence
 
 ### Requirement: Standalone missed occurrences
 

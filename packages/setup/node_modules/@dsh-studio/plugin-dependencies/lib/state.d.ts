@@ -39,6 +39,7 @@ export interface Occurrence {
     readonly confirmedByOwner?: boolean;
     readonly escalationKey?: string;
     readonly processId?: string;
+    readonly trigger?: 'manual';
 }
 export type EscalationStatus = 'pending' | 'published' | 'blocked' | 'dismissed';
 export interface EscalationRecord {
@@ -95,5 +96,7 @@ export declare function readIntents(stateDir: string): CreationIntent[];
 export declare function writeIntents(stateDir: string, intents: readonly CreationIntent[]): void;
 /** Incident and occurrence key: logical repository id plus scheduled UTC instant. */
 export declare function occurrenceKey(repoId: string, scheduledAt: string | number | Date): string;
+/** Manual occurrence key, kept distinct from scheduled occurrences at the same instant. */
+export declare function manualOccurrenceKey(repoId: string, deliveredAt: string | number | Date): string;
 /** Serialize state mutations for one state directory inside this Host process. */
 export declare function withStateLock<T>(key: string, task: () => Promise<T>): Promise<T>;

@@ -214,8 +214,7 @@ export function readIntents(stateDir) {
 export function writeIntents(stateDir, intents) {
     writeJsonAtomic(intentsPath(stateDir), { version: 1, intents });
 }
-/** Incident and occurrence key: logical repository id plus scheduled UTC instant. */
-export function occurrenceKey(repoId, scheduledAt) {
+function occurrenceInstant(scheduledAt) {
     let iso;
     if (scheduledAt instanceof Date) {
         iso = scheduledAt.toISOString();
@@ -227,7 +226,15 @@ export function occurrenceKey(repoId, scheduledAt) {
         const parsed = Date.parse(scheduledAt);
         iso = Number.isNaN(parsed) ? scheduledAt : new Date(parsed).toISOString();
     }
-    return `${repoId}|${iso}`;
+    return iso;
+}
+/** Incident and occurrence key: logical repository id plus scheduled UTC instant. */
+export function occurrenceKey(repoId, scheduledAt) {
+    return `${repoId}|${occurrenceInstant(scheduledAt)}`;
+}
+/** Manual occurrence key, kept distinct from scheduled occurrences at the same instant. */
+export function manualOccurrenceKey(repoId, deliveredAt) {
+    return `${repoId}|manual|${occurrenceInstant(deliveredAt)}`;
 }
 const LOCKS_KEY = Symbol.for('dsh-studio.dependencies.locks.v1');
 function stateLocks() {

@@ -46,6 +46,7 @@ export interface Occurrence {
   readonly confirmedByOwner?: boolean
   readonly escalationKey?: string
   readonly processId?: string
+  readonly trigger?: 'manual'
 }
 
 export type EscalationStatus = 'pending' | 'published' | 'blocked' | 'dismissed'
@@ -316,8 +317,7 @@ export function writeIntents(stateDir: string, intents: readonly CreationIntent[
   writeJsonAtomic(intentsPath(stateDir), { version: 1, intents })
 }
 
-/** Incident and occurrence key: logical repository id plus scheduled UTC instant. */
-export function occurrenceKey(repoId: string, scheduledAt: string | number | Date): string {
+function occurrenceInstant(scheduledAt: string | number | Date): string {
   let iso: string
   if (scheduledAt instanceof Date) {
     iso = scheduledAt.toISOString()
@@ -327,7 +327,17 @@ export function occurrenceKey(repoId: string, scheduledAt: string | number | Dat
     const parsed = Date.parse(scheduledAt)
     iso = Number.isNaN(parsed) ? scheduledAt : new Date(parsed).toISOString()
   }
-  return `${repoId}|${iso}`
+  return iso
+}
+
+/** Incident and occurrence key: logical repository id plus scheduled UTC instant. */
+export function occurrenceKey(repoId: string, scheduledAt: string | number | Date): string {
+  return `${repoId}|${occurrenceInstant(scheduledAt)}`
+}
+
+/** Manual occurrence key, kept distinct from scheduled occurrences at the same instant. */
+export function manualOccurrenceKey(repoId: string, deliveredAt: string | number | Date): string {
+  return `${repoId}|manual|${occurrenceInstant(deliveredAt)}`
 }
 
 const LOCKS_KEY = Symbol.for('dsh-studio.dependencies.locks.v1')
