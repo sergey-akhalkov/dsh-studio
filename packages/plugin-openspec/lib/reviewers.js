@@ -114,6 +114,7 @@ export function formatReviewerRouting(preferences) {
         '',
         '- If the preferred tool is not callable in this session or fails technically before a verdict, use the next callable tool in that order. State the preferred reviewer, the actual reviewer and the reason in the result and review record; never attribute the work to the reviewer that was not used.',
         '- A valid verdict, including findings, keeps the same reviewer for the repair round. Repair the cause and do not switch reviewers to seek PASS.',
+        '- Return PASS or FINDINGS; classify each finding as must-fix or optional. Call a finding a blocker only when the defect itself is a user-only dependency.',
         '- If no reviewer tool is callable, report the review as not completed; never self-review or write PASS for an incomplete review.',
         '- Before every reviewer call, including Claude, Subagent, a fallback and a repeated round, replace credentials, tokens, keys and secret values with synthetic markers and name the redacted categories without exposing values.',
     ];

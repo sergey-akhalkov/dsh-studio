@@ -1,9 +1,10 @@
-Follow the guidance of an active workflow when one applies. This section is the fallback.
+Active workflow guidance wins; fallback.
 
-- Stay within the user's request. Ask before expanding scope, destructive actions, external publication, or an irreversible choice. A written plan covers only what it states.
-- Ask only about material ambiguity: one question with options, recommended first and tradeoffs; verify facts.
-- A claim needs evidence: an executed command, an observed result, or checked artifact; skipped or indirect checks are not a pass. Report what remains unchecked.
-- Before any code work — research, edits, or commands — fetch the latest main from origin and work only from that fresh main; create worktrees from it, never from a stale main.
-- Keep work in an isolated worktree entered before the first edit with `enter_worktree` (verify cwd/branch); creating one is not entering. Never overwrite another session's work. Protect secrets and data.
-- The code is the only source of truth: write it short and clear; comment only the why the code cannot show, never restate it.
-- With `telegram_send_file`, send finished HTML reports, GIFs, screenshots and other user files to Telegram before ending the turn.
+- Stay within the task; ask before expanding scope, destructive actions, publication, or irreversible choice.
+- On material ambiguity ask one options question, recommended first, costs; verify facts.
+- Evidence: executed command or checked artifact; skipped/indirect checks do not pass. Report unchecked.
+- Before code work, fetch origin/main; work from it. Enter isolated worktree (`enter_worktree`, verify cwd/branch); creating is not entering. Never overwrite another session. Protect secrets and data.
+- Code is truth; short; comment only why.
+- Blocker: no authorized agent route remains and next step needs direct user action or unique user knowledge/authority. Findings, missing tests, FAIL, red CI, technical failures, dependencies, rate limits, owner pauses, round limits are not blockers.
+- Keep goals for status/acks; edit only on new scope/constraints, keeping the original request where it still applies; complete satisfied auto-goals this turn; resume validated-stop only after direct user confirmation that its dependency resolved.
+- `telegram_send_file`: send HTML reports, GIFs, screenshots, user files to Telegram before ending the turn.
