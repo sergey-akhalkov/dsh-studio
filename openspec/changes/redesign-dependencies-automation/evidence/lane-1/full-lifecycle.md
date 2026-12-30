@@ -53,4 +53,4 @@ pnpm exec vitest run packages/plugin-remote-agents/test/host/automation-placemen
 pnpm exec vitest run packages/mesh-core/test packages/plugin-remote-agents/test/host/automation-placement.test.ts packages/plugin-remote-agents/test/host/automation-placement-integration.test.ts packages/plugin-remote-agents/test/host/host-runtime.test.ts
 ```
 
-- 15 files passed, 171 tests passed.
+- 15 files passed, 172 tests passed.

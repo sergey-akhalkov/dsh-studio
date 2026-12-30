@@ -413,9 +413,17 @@ export interface LeadReplicationStatus {
   readonly stopped: boolean
 }
 
+// Longer than the default Raft election (2s) and lease (1.5s) windows so a
+// healthy follower's recent active-leader contact is accepted, but short enough
+// that a stale leaderId/contact after lost quorum fails closed.
+const LEADER_QUORUM_STALENESS_MS = 5_000
+
 export function leadershipSnapshotFromReplication(
   status: LeadReplicationStatus,
   nodeId: string,
+  replication?: {
+    readonly quorumConfirmedAt?: (maxStalenessMs: number) => number | null
+  },
 ): PlacementLeadershipSnapshot {
   if (status.stopped) return { activeLeader: false }
   if (status.role === 'leader') {
@@ -438,12 +446,20 @@ export function leadershipSnapshotFromReplication(
     }
   }
   if (status.role === 'follower' && status.leaderId !== null) {
-    return {
-      activeLeader: false,
-      quorum: true,
-      leaderNodeId: status.leaderId,
-      term: status.term,
-      epoch: null,
+    let confirmedAt: number | null = null
+    try {
+      confirmedAt = replication?.quorumConfirmedAt?.(LEADER_QUORUM_STALENESS_MS) ?? null
+    } catch {
+      confirmedAt = null
+    }
+    if (confirmedAt !== null) {
+      return {
+        activeLeader: false,
+        quorum: true,
+        leaderNodeId: status.leaderId,
+        term: status.term,
+        epoch: null,
+      }
     }
   }
   return { activeLeader: false, quorum: false, leaderNodeId: null, term: status.term, epoch: null }
@@ -454,6 +470,7 @@ export interface LeadReplicationHost {
   status(): LeadReplicationStatus
   readonly state: LeadReplicatedState
   propose(command: unknown): Promise<ProposalResult>
+  quorumConfirmedAt?(maxStalenessMs: number): number | null
 }
 
 export interface LeadRaftNodeOptions {
@@ -1440,7 +1457,11 @@ export class RemoteAgentsLeadService {
   }
 
   leadershipSnapshot(): PlacementLeadershipSnapshot {
-    return leadershipSnapshotFromReplication(this.replication.status(), this.nodeId)
+    return leadershipSnapshotFromReplication(
+      this.replication.status(),
+      this.nodeId,
+      this.replication,
+    )
   }
 
   boardState(): BoardState {

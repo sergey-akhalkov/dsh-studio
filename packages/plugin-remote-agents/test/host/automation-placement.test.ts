@@ -19,6 +19,10 @@ import {
   type ScheduleTaskLike,
 } from '../../src/host/automation-placement.js'
 import { apply as applyCanary } from '../../src/host/canary.js'
+import {
+  type LeadReplicationStatus,
+  leadershipSnapshotFromReplication,
+} from '../../src/host/lead.js'
 
 const tempDirs: string[] = []
 const contexts: Context[] = []
@@ -1252,6 +1256,41 @@ describe('automationPlacement suppression observations', () => {
     expect(withGetter.service.leadershipSnapshot()).toEqual(current)
     current = undefined
     expect(withGetter.service.leadershipSnapshot()).toEqual({ activeLeader: true })
+  })
+
+  it('does not attribute unconfirmed follower leader contact to an active leader', async () => {
+    const dir = tempDir()
+    const { schedule } = harness([{ id: 'leader-task' }])
+    const status: LeadReplicationStatus = {
+      id: 'w1',
+      role: 'follower',
+      term: 7,
+      leaderId: 'n1',
+      voters: ['n1', 'n2', 'n3'],
+      workers: ['w1'],
+      activeLeader: false,
+      lease: null,
+      stopped: false,
+    }
+    const { ctx, runtime } = installOnContext(
+      schedule,
+      dir,
+      () => false,
+      [],
+      undefined,
+      () => leadershipSnapshotFromReplication(status, 'w1', { quorumConfirmedAt: () => null }),
+    )
+    await runtime.service.setLeaderOnly('leader-task')
+    expect(
+      await runPreStep(ctx, testAgent('follower'), [oneShot('m-stale', 'leader-task')]),
+    ).toEqual({ kind: 'enter', messages: [] })
+    expect(runtime.service.suppressionObservations()).toMatchObject([
+      {
+        messageId: 'm-stale',
+        cause: 'no-quorum',
+        leadership: { activeLeader: false, quorum: false, leaderNodeId: null },
+      },
+    ])
   })
 
   it('records causes and leadership snapshots per suppressed reminder, replays after restart, and acknowledges', async () => {
