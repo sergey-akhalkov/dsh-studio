@@ -1,213 +1,147 @@
 /**
- * Dependency dashboard Host half: one read-only Fetch route serving the bundled
- * inventory and the once-per-run update check. The page needs no session and no
- * workspace, and this module never writes a pin, installs a package, or runs a
- * process at render time.
- *
- * The check is also exposed as the shared `checkInventory` contract, which takes
- * a checkout root and the inventory read from it, so another plugin can check a
- * fetched target tree against its own pins instead of this bundle's.
+ * Dependencies Host entry: local repository settings status, task
+ * reconciliation, run admission/finish, maintenance journal, incidents, and
+ * lifecycle cleanup. The Host never calls a forge directly.
  */
 
-import { readFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
 import type { Context } from '@deepseek-ai/cordis'
-import { type CheckOutcome, checkInventory } from './check.js'
-import type { Inventory } from './inventory.js'
-import type { PresenceResult } from './presence.js'
-import { systemPresenceEnvironment } from './presence.js'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { classifyDisposal, type LoaderEntryLike } from './lifecycle.js'
 import {
-  createDependenciesRoute,
-  DEPENDENCIES_ROUTE,
-  type DependenciesRouteOptions,
-  type FetchRoute,
-} from './routes.js'
-import { CheckBudget, type Fetcher } from './sources.js'
-import { validVersionText } from './version.js'
+  createDependenciesHost,
+  type DependenciesRuntime,
+  type HostContextLike,
+  type HostOptions,
+} from './runtime.js'
+import { createStatusRoute, type FetchRoute } from './status-route.js'
+import { createDependenciesTools } from './tools.js'
 
 /** Cordis plugin name, equal to the package name. */
 export const name = '@dsh-studio/plugin-dependencies'
 
-export type { CheckOutcome, CheckRow, InventoryCheckOptions } from './check.js'
-/** The shared read-only check contract and its per-row outcome types. */
-export { checkInventory } from './check.js'
-/** The shared inventory structure validation and normalization. */
-export { readInventory } from './inventory.js'
+/** Optional services are looked up dynamically so status works without Schedule. */
+export const inject: readonly string[] = []
 
-/** One target-checkout check over a parsed inventory document. */
-export interface CheckCheckoutInput {
-  readonly root: string
-  readonly inventory: unknown
-  readonly signal?: AbortSignal
-  readonly fetcher?: Fetcher
-  readonly now?: () => number
+export type { Config as DependenciesConfig } from './config.js'
+export { Config } from './config.js'
+export type { HostOptions } from './runtime.js'
+export { createDependenciesHost, DependenciesRuntime } from './runtime.js'
+export { DEPENDENCIES_STATUS_ROUTE } from './status-route.js'
+
+interface FetchRegistryLike {
+  register?: (route: FetchRoute) => unknown
 }
 
-/**
- * Run the shared check over a parsed target-checkout inventory with the real
- * request budget, runtime versions, and machine presence environment.
- */
-export async function checkCheckout(input: CheckCheckoutInput): Promise<CheckOutcome> {
-  const fetcher: Fetcher =
-    input.fetcher ??
-    ((url, init) => {
-      const signal = input.signal
-      return fetch(url, {
-        ...init,
-        ...(signal === undefined ? {} : { signal }),
-      })
-    })
-  const now = input.now ?? (() => Date.now())
-  const budget = new CheckBudget({ fetcher, now })
-  return checkInventory({
-    root: input.root,
-    inventory: input.inventory as Inventory | undefined,
-    budget,
-    runtimes: {
-      node: process.versions.node,
-      ...(resolveRuntimeVersion() === undefined ? {} : { dsh: resolveRuntimeVersion() }),
-    },
-    presence: systemPresenceEnvironment(),
-    now: () => new Date(now()),
-  })
+interface ConnectionLike {
+  readonly fetch?: FetchRegistryLike
 }
 
-/** The one read-only route the Client reads and refreshes. */
-export { DEPENDENCIES_ROUTE }
-
-interface FetchRegistry {
-  register(route: FetchRoute): () => void
-}
-
-interface ConnectionService {
-  readonly fetch?: FetchRegistry
-}
-
-/**
- * Resolve the running DSH version best-effort. The client also sends the boot
- * graph's release version; this fallback keeps the range row local when the
- * Host can read the app-boot manifest (the dev checkout), and reports
- * could-not-check when it cannot.
- */
-export function resolveRuntimeVersion(): string | undefined {
-  const fromEnvironment = process.env.DSH_VERSION
-  if (fromEnvironment !== undefined && validVersionText(fromEnvironment)) return fromEnvironment
-  try {
-    const require = createRequire(import.meta.url)
-    const manifestPath = require.resolve('@deepseek-ai/dsh-app-boot/package.json')
-    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { version?: unknown }
-    if (typeof manifest.version === 'string' && validVersionText(manifest.version)) {
-      return manifest.version
-    }
-  } catch {
-    // The app's internal packages are not resolvable from a profile install.
-  }
-  return undefined
-}
-
-function registerRoute(ctx: Context, options: DependenciesRouteOptions): boolean {
-  const connection = ctx.get('connection') as ConnectionService | undefined
-  const registry = connection?.fetch
-  if (registry === undefined || typeof registry.register !== 'function') return false
-  const host = createDependenciesRoute({
-    runtimeVersion: resolveRuntimeVersion(),
-    ...options,
-    ...(options.managedRuntime === undefined
-      ? { managedRuntime: () => observeOpenSpecRuntime(ctx) }
-      : {}),
-  })
-  if (typeof ctx.effect === 'function') ctx.effect(() => registry.register(host.route))
-  else registry.register(host.route)
-  return true
+interface ToolRegistryLike {
+  register?: (tool: ToolDefinition) => unknown
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-/**
- * Observe only the selected runtime service. This never starts a download,
- * refresh, version check, PATH change, or project-context synchronization.
- */
-function observeOpenSpecRuntime(ctx: Context): PresenceResult {
-  const service = ctx.get('openspecRuntime') as { readonly status?: () => unknown } | undefined
-  if (service === undefined || typeof service.status !== 'function') {
-    return {
-      state: 'could-not-check',
-      detail:
-        'The OpenSpec runtime service is unavailable. Enable the OpenSpec plugin and retry the check.',
+function registerStatusRoute(scope: HostContextLike, runtime: DependenciesRuntime): boolean {
+  const connection = scope.get('connection') as ConnectionLike | undefined
+  const registry = connection?.fetch
+  if (registry === undefined || typeof registry.register !== 'function') return false
+  const route = createStatusRoute(runtime)
+  const register = (): (() => void) => {
+    const dispose = registry.register?.(route)
+    return () => {
+      if (typeof dispose === 'function') dispose()
     }
   }
-  let status: unknown
-  try {
-    status = service.status()
-  } catch (error: unknown) {
-    return {
-      state: 'could-not-check',
-      detail: `The OpenSpec runtime service could not be observed: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
+  if (typeof scope.effect === 'function') scope.effect(register)
+  else register()
+  return true
+}
+
+function registerToolsOn(scope: HostContextLike, runtime: DependenciesRuntime): void {
+  const tools = scope.get('tools') as ToolRegistryLike | undefined
+  if (tools === undefined || typeof tools.register !== 'function') return
+  const register = (): (() => void) => {
+    const disposers = createDependenciesTools(runtime).map((tool) => tools.register?.(tool))
+    return () => {
+      for (const dispose of disposers) {
+        if (typeof dispose === 'function') dispose()
+      }
     }
   }
-  if (!isRecord(status)) {
-    return {
-      state: 'could-not-check',
-      detail: 'The OpenSpec runtime service returned no readable status. Retry the check.',
-    }
-  }
-  const selection = isRecord(status.selection) ? status.selection : undefined
-  if (
-    selection !== undefined &&
-    typeof selection.version === 'string' &&
-    typeof selection.executable === 'string'
-  ) {
-    const source = selection.source === 'external' ? 'external' : 'managed'
-    const warning =
-      typeof status.lastError === 'string' && status.lastError !== ''
-        ? ` Update warning: ${status.lastError}`
-        : ''
-    return {
-      state: 'installed',
-      path: selection.executable,
-      version: selection.version,
-      source,
-      detail: `OpenSpec ${selection.version} is available (${
-        source === 'external' ? 'external executable override' : 'plugin-managed private runtime'
-      }).${warning} Dashboard observation never installs or updates it.`,
-    }
-  }
-  const phase = typeof status.phase === 'string' ? status.phase : 'unavailable'
-  const lastError =
-    typeof status.lastError === 'string' && status.lastError !== '' ? status.lastError : undefined
-  let detail: string
-  if (phase === 'starting' || phase === 'installing' || phase === 'updating') {
-    detail = `The OpenSpec runtime is ${phase}. Retry after it becomes ready; the dashboard does not install it.`
-  } else if (phase === 'configuration-error') {
-    detail = `The OpenSpec runtime configuration is invalid${
-      lastError === undefined ? '' : `: ${lastError}`
-    }. Fix the runtime configuration and retry.`
-  } else if (phase === 'unsupported') {
-    detail = `The OpenSpec runtime does not support this platform${
-      lastError === undefined ? '' : `: ${lastError}`
-    }. Configure a native executable override or use a supported platform.`
-  } else {
-    detail = `No usable OpenSpec runtime is selected${
-      lastError === undefined ? '' : `: ${lastError}`
-    }. Configure or retry the OpenSpec runtime; the dashboard does not install or update it.`
-  }
-  return { state: 'not-installed', detail }
+  if (typeof scope.effect === 'function') scope.effect(register)
+  else register()
 }
 
 /**
- * Register the list route once the Host Connection service exists. A CLI, TUI,
- * or ACP host keeps the row inert; a Web host waits through cordis `inject`.
- * @param ctx - the Host plugin context.
- * @param options - test seams forwarded to the route factory.
+ * Register the read-only status route, the Host tools, and the task lifecycle.
+ * Shutdown and HMR replacement leave tasks untouched; live row disable pauses
+ * owned tasks and bundle removal deletes them without touching user tasks.
  */
-export function apply(ctx: Context, options: DependenciesRouteOptions = {}): void {
-  if (registerRoute(ctx, options)) return
-  if (typeof ctx.inject !== 'function') return
-  ctx.inject(['connection'], (serviceCtx) => {
-    registerRoute(serviceCtx, options)
+export function apply(ctx: Context, rawConfig: unknown = {}, options: HostOptions = {}): void {
+  const hostCtx = ctx as unknown as HostContextLike
+  const runtime = createDependenciesHost(hostCtx, rawConfig, options)
+  const log = (message: string): void => {
+    try {
+      if (options.log !== undefined) options.log(message)
+      else console.error(`[${name}] ${message}`)
+    } catch {
+      // Logging must never break plugin lifecycle.
+    }
+  }
+
+  if (!registerStatusRoute(hostCtx, runtime) && typeof hostCtx.inject === 'function') {
+    hostCtx.inject(['connection'], (scope) => {
+      registerStatusRoute(scope, runtime)
+    })
+  }
+  if (typeof hostCtx.inject === 'function') {
+    hostCtx.inject(['tools'], (scope) => {
+      registerToolsOn(scope, runtime)
+    })
+  } else {
+    registerToolsOn(hostCtx, runtime)
+  }
+
+  const entry = hostCtx.fiber?.entry as LoaderEntryLike | undefined
+  if (typeof hostCtx.effect !== 'function') {
+    void runtime.start().catch((error: unknown) => log(`startup failed: ${String(error)}`))
+    return
+  }
+  hostCtx.effect(() => {
+    void runtime.start().catch((error: unknown) => log(`startup failed: ${String(error)}`))
+    const on = hostCtx.on
+    const offConfig =
+      typeof on === 'function'
+        ? on.call(hostCtx, 'loader/volatile-update', () => {
+            void runtime
+              .reconcile()
+              .catch((error: unknown) => log(`config update failed: ${String(error)}`))
+          })
+        : undefined
+    const offSession =
+      typeof on === 'function'
+        ? on.call(hostCtx, 'session/event', (session: unknown, event: unknown) => {
+            if (!isRecord(event) || event.type !== 'turn/end') return
+            const id = isRecord(session) && typeof session.id === 'string' ? session.id : undefined
+            if (id === undefined) return
+            void runtime
+              .sessionEnded(id)
+              .catch((error: unknown) => log(`session end handling failed: ${String(error)}`))
+          })
+        : undefined
+    return async () => {
+      if (typeof offConfig === 'function') offConfig()
+      if (typeof offSession === 'function') offSession()
+      const kind = classifyDisposal(entry)
+      if (kind !== 'row-disabled' && kind !== 'bundle-removed') return
+      try {
+        await runtime.teardown(kind)
+      } catch (error: unknown) {
+        log(`lifecycle teardown failed: ${String(error)}`)
+      }
+    }
   })
 }
