@@ -924,6 +924,29 @@ export class GenerationPublisher {
             return [];
         return readdirSync(this.retainedDir).sort().reverse();
     }
+    /** Read every locally staged/unpublished generation in the independent retry queue. */
+    async listPendingGenerations() {
+        if (!existsSync(this.retryDir))
+            return [];
+        const result = [];
+        for (const name of readdirSync(this.retryDir).sort()) {
+            const queuePath = join(this.retryDir, name);
+            const files = readFilesFromDirectory(queuePath);
+            const manifestBytes = files.get(GENERATION_MANIFEST_FILE);
+            if (manifestBytes === undefined)
+                continue;
+            try {
+                const parsed = decodeJson(manifestBytes);
+                if (isGenerationManifest(parsed)) {
+                    result.push({ files, manifest: parsed, queuePath });
+                }
+            }
+            catch {
+                // An incomplete queued directory is not a generation candidate.
+            }
+        }
+        return result;
+    }
 }
 /** Read-only follower mirror: fetch updates only, never publishes or pushes. */
 export class FollowerMirror {

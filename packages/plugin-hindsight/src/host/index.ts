@@ -9,6 +9,7 @@ import type { ExportConfig } from './export-config.js'
 import { resolveExportConfig } from './export-config.js'
 import { createExportScheduler } from './export-scheduler.js'
 
+export * from './activation.js'
 export * from './backup-sanitizer.js'
 export * from './effective-config.js'
 export type {

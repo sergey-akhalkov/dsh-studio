@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { ExportConfig } from './export-config.js';
+export * from './activation.js';
 export * from './backup-sanitizer.js';
 export * from './effective-config.js';
 export type { ArchiveCounts, ArchiveScopeOptions, BankExportMetadata, RepositoryIndex, RepositoryIndexEntry, } from './export-archive.js';

@@ -91,6 +91,11 @@ export interface PublishGenerationResult {
     readonly reason?: string;
     readonly attempts: number;
 }
+export interface PendingGeneration {
+    readonly files: ReadonlyMap<string, Uint8Array>;
+    readonly manifest: GenerationManifest;
+    readonly queuePath: string;
+}
 /** Writer-side immutable publication with retry queue, quarantine and full-snapshot descendants. */
 export declare class GenerationPublisher {
     private readonly options;
@@ -114,6 +119,8 @@ export declare class GenerationPublisher {
     retryPending(): Promise<PublishGenerationResult[]>;
     /** List retained local generation directories (newest first). */
     listRetained(): string[];
+    /** Read every locally staged/unpublished generation in the independent retry queue. */
+    listPendingGenerations(): Promise<PendingGeneration[]>;
 }
 export interface FollowerMirrorOptions {
     readonly repoDir: string;

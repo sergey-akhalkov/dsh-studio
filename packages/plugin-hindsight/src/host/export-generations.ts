@@ -995,6 +995,12 @@ export interface PublishGenerationResult {
   readonly attempts: number
 }
 
+export interface PendingGeneration {
+  readonly files: ReadonlyMap<string, Uint8Array>
+  readonly manifest: GenerationManifest
+  readonly queuePath: string
+}
+
 /** Writer-side immutable publication with retry queue, quarantine and full-snapshot descendants. */
 export class GenerationPublisher {
   private readonly options: GenerationPublisherOptions
@@ -1220,6 +1226,27 @@ export class GenerationPublisher {
   listRetained(): string[] {
     if (!existsSync(this.retainedDir)) return []
     return readdirSync(this.retainedDir).sort().reverse()
+  }
+
+  /** Read every locally staged/unpublished generation in the independent retry queue. */
+  async listPendingGenerations(): Promise<PendingGeneration[]> {
+    if (!existsSync(this.retryDir)) return []
+    const result: PendingGeneration[] = []
+    for (const name of readdirSync(this.retryDir).sort()) {
+      const queuePath = join(this.retryDir, name)
+      const files = readFilesFromDirectory(queuePath)
+      const manifestBytes = files.get(GENERATION_MANIFEST_FILE)
+      if (manifestBytes === undefined) continue
+      try {
+        const parsed = decodeJson(manifestBytes)
+        if (isGenerationManifest(parsed)) {
+          result.push({ files, manifest: parsed, queuePath })
+        }
+      } catch {
+        // An incomplete queued directory is not a generation candidate.
+      }
+    }
+    return result
   }
 }
 
