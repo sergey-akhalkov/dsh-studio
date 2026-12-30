@@ -761,13 +761,21 @@ function installGoalServices(
       if (event.type === 'turn/start') {
         round = undefined
       } else if (event.type === 'user/message') {
-        const source = data.source as { kind?: string; goalId?: string; revision?: number } | undefined
+        const source = data.source as
+          | { kind?: string; goalId?: string; revision?: number }
+          | undefined
         if (source?.kind === 'goal')
           round = { ...(source.goalId ? { goalId: source.goalId } : {}), revision: source.revision }
       } else if (event.type === 'goal/change') {
         const operation = data.operation
         const g = data.goal as
-          | { id?: string; revision?: number; objective?: string; phase?: string; blockedReason?: { code?: string } }
+          | {
+              id?: string
+              revision?: number
+              objective?: string
+              phase?: string
+              blockedReason?: { code?: string }
+            }
           | undefined
         if (operation === 'clear') {
           goal = undefined
@@ -987,9 +995,7 @@ describe('automation task goals', () => {
       expect(services.created).toEqual([])
       expect(services.goals.get(agent)).toBe(foreign)
       await world.host.sessionEnded('sess-1', { kind: 'completed' })
-      expect(
-        readJournal(world.stateDir).occurrences[`${REPO_A}|${ANCHOR}`]?.state,
-      ).toBe('unknown')
+      expect(readJournal(world.stateDir).occurrences[`${REPO_A}|${ANCHOR}`]?.state).toBe('unknown')
     }
     if (world === undefined) throw new Error('world missing')
     const worldForPrompt = makeWorld()
@@ -1055,9 +1061,9 @@ describe('automation task goals', () => {
       kind: 'aborted',
       reason: { kind: 'user' },
     })
-    expect(
-      readJournal(ownerStop.stateDir).occurrences[`${REPO_A}|${ANCHOR}`]?.state,
-    ).toBe('unknown')
+    expect(readJournal(ownerStop.stateDir).occurrences[`${REPO_A}|${ANCHOR}`]?.state).toBe(
+      'unknown',
+    )
     const replay = (await ownerStop.host.finish('sess-1', { outcome: 'completed' })) as Record<
       string,
       unknown
@@ -1072,23 +1078,21 @@ describe('automation task goals', () => {
     terminalServices.continuation.recoverable = false
     terminalServices.continuation.reason = 'terminal'
     await terminal.host.sessionEnded('sess-1', { kind: 'completed' })
-    expect(
-      readJournal(terminal.stateDir).occurrences[`${REPO_A}|${ANCHOR}`]?.state,
-    ).toBe('unknown')
+    expect(readJournal(terminal.stateDir).occurrences[`${REPO_A}|${ANCHOR}`]?.state).toBe('unknown')
 
     const goalChanged = makeWorld()
     const changedServices = installGoalServices(goalChanged)
     changedServices.ensureAgent('sess-1')
     await admitReadyWorld(goalChanged)
     await goalChanged.host.goalChanged('sess-1', 'create')
-    expect(
-      readJournal(goalChanged.stateDir).occurrences[`${REPO_A}|${ANCHOR}`]?.state,
-    ).toBe('started')
+    expect(readJournal(goalChanged.stateDir).occurrences[`${REPO_A}|${ANCHOR}`]?.state).toBe(
+      'started',
+    )
     changedServices.continuation.recoverable = false
     await goalChanged.host.goalChanged('sess-1', 'pause')
-    expect(
-      readJournal(goalChanged.stateDir).occurrences[`${REPO_A}|${ANCHOR}`]?.state,
-    ).toBe('unknown')
+    expect(readJournal(goalChanged.stateDir).occurrences[`${REPO_A}|${ANCHOR}`]?.state).toBe(
+      'unknown',
+    )
 
     const reconciled = makeWorld()
     const reconcileServices = installGoalServices(reconciled)
@@ -1096,9 +1100,9 @@ describe('automation task goals', () => {
     await admitReadyWorld(reconciled)
     reconcileServices.continuation.recoverable = false
     await reconciled.host.reconcile()
-    expect(
-      readJournal(reconciled.stateDir).occurrences[`${REPO_A}|${ANCHOR}`]?.state,
-    ).toBe('unknown')
+    expect(readJournal(reconciled.stateDir).occurrences[`${REPO_A}|${ANCHOR}`]?.state).toBe(
+      'unknown',
+    )
   })
 
   it('recovers a started occurrence across restart only with a recoverable matching goal', async () => {
@@ -1191,10 +1195,9 @@ describe('automation task goals', () => {
       const occurrence = readJournal(restarted.stateDir).occurrences[`${REPO_A}|${ANCHOR}`]
       expect(occurrence?.state).toBe(item.recovered ? 'started' : 'unknown')
       if (item.recovered) {
-        const finished = (await restarted.host.finish('sess-1', { outcome: 'completed' })) as Record<
-          string,
-          unknown
-        >
+        const finished = (await restarted.host.finish('sess-1', {
+          outcome: 'completed',
+        })) as Record<string, unknown>
         expect(finished.recorded).toBe(true)
         expect(finished.occurrenceKey).toBe(`${REPO_A}|${ANCHOR}`)
       }
@@ -1234,9 +1237,7 @@ describe('automation task goals', () => {
         },
       ])
       await world.host.sessionEnded('sess-1', { kind: 'completed' })
-      expect(
-        readJournal(world.stateDir).occurrences[`${REPO_A}|${ANCHOR}`]?.state,
-      ).toBe('unknown')
+      expect(readJournal(world.stateDir).occurrences[`${REPO_A}|${ANCHOR}`]?.state).toBe('unknown')
       const finish = (await world.host.finish('sess-1', { outcome: 'completed' })) as Record<
         string,
         unknown
