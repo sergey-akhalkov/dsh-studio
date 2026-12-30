@@ -359,12 +359,20 @@ export class SessionToolsHost {
                     cwd.startsWith(`${workspace.path}\\`) ||
                     cwd.startsWith(`${workspace.path}/`)))?.id;
         }
+        const origin = typeof header.origin === 'string' ? header.origin : undefined;
+        const delegationDepth = typeof header.delegationDepth === 'number' &&
+            Number.isSafeInteger(header.delegationDepth) &&
+            header.delegationDepth >= 0
+            ? header.delegationDepth
+            : undefined;
         return {
             sessionId,
             createdAt: header.createdAt,
             ...(cwd === undefined ? {} : { cwd }),
             ...(workspaceId === undefined ? {} : { workspaceId }),
             ...(agentPreset === undefined ? {} : { agentPreset }),
+            ...(origin === undefined ? {} : { origin }),
+            ...(delegationDepth === undefined ? {} : { delegationDepth }),
         };
     }
     async list(callerSessionId, input = {}) {
@@ -448,6 +456,60 @@ export class SessionToolsHost {
     }
     async localCatalog() {
         return { nodeId: 'local', workspaces: this.localWorkspaces() };
+    }
+    async resolveConsentTarget(input) {
+        if (!isRecord(input) || !nonEmptyString(input.workspaceId)) {
+            throw new SessionToolsError('invalid-request', 'workspaceId is required');
+        }
+        const workspaceId = input.workspaceId.trim();
+        const rawNode = input.nodeId === undefined ? 'local' : input.nodeId;
+        if (!nonEmptyString(rawNode)) {
+            throw new SessionToolsError('invalid-request', 'nodeId is invalid');
+        }
+        const nodeId = rawNode.trim() === 'local' ? 'local' : rawNode.trim();
+        if (nodeId !== 'local') {
+            const transport = this.remoteTransport();
+            if (transport === undefined) {
+                throw new SessionToolsError('remote-unavailable', 'Remote agents transport is unavailable');
+            }
+            let targets;
+            try {
+                targets = await transport.listTargets();
+            }
+            catch (error) {
+                throw new SessionToolsError(codeOf(error, 'remote-unavailable'), messageOf(error, 'remote target list failed'));
+            }
+            const target = targets.find((candidate) => candidate.nodeId === nodeId);
+            if (target === undefined) {
+                throw new SessionToolsError('unknown-node', `target PC ${nodeId} is not available`);
+            }
+            if (!target.reachable) {
+                throw new SessionToolsError(target.error?.code ?? 'remote-unavailable', target.error?.message ?? 'target PC is unavailable');
+            }
+            const workspace = target.workspaces.find((candidate) => candidate.id === workspaceId);
+            if (workspace === undefined) {
+                throw new SessionToolsError('workspace-not-found', 'the requested workspace is not registered on this Host');
+            }
+            return {
+                nodeId,
+                ...(target.label === undefined ? {} : { nodeLabel: target.label }),
+                workspaceId,
+                ...(workspace.title === undefined ? {} : { workspaceTitle: workspace.title }),
+            };
+        }
+        const controller = this.controller();
+        if (controller?.create === undefined) {
+            throw new SessionToolsError('session-service-unavailable', 'the session controller cannot create sessions');
+        }
+        const workspace = this.localWorkspaces().find((candidate) => candidate.id === workspaceId);
+        if (workspace === undefined) {
+            throw new SessionToolsError('workspace-not-found', 'the requested workspace is not registered on this Host');
+        }
+        return {
+            nodeId: 'local',
+            workspaceId,
+            ...(workspace.title === undefined ? {} : { workspaceTitle: workspace.title }),
+        };
     }
     async spawn(callerSessionId, input, signal) {
         if (!nonEmptyString(callerSessionId)) {
@@ -1074,7 +1136,7 @@ const NODE_ID = {
     type: 'string',
     description: 'Target paired PC id; omit or use local for this Host.',
 };
-export function rootSessionToolDefinitions(host) {
+export function rootSessionToolDefinitions(host, options = {}) {
     return [
         {
             name: 'root_sessions_list',
@@ -1095,7 +1157,7 @@ export function rootSessionToolDefinitions(host) {
         },
         {
             name: 'root_sessions_spawn',
-            description: 'Spawn an ordinary root session in an existing registered workspace on this Host or a paired PC. Requires an active owner-issued grant with spawn scope and quota. Arbitrary cwd, workspace registry mutation, and grant arguments are forbidden; the new session receives no spawn grant unless the owner grant has a child policy.',
+            description: 'Spawn an ordinary root session in an existing registered workspace on this Host or a paired PC. Uses an active owner-issued grant with spawn scope and quota, or asks the owner for a bounded grant when none is active. Arbitrary cwd, workspace registry mutation, and grant arguments are forbidden; the new session receives no spawn grant unless the owner grant has a child policy.',
             parameters: {
                 type: 'object',
                 properties: {
@@ -1112,19 +1174,22 @@ export function rootSessionToolDefinitions(host) {
             },
             output: JSON_OUTPUT,
             execute: async (args, exec) => {
-                const caller = callerFromExec(exec);
                 const record = argumentsRecord(args);
                 rejectUnknown(record, ['nodeId', 'workspaceId', 'agentPreset', 'requestId']);
                 const nodeId = stringArg(record, 'nodeId', false);
                 const workspaceId = stringArg(record, 'workspaceId', true);
                 const agentPreset = stringArg(record, 'agentPreset', false);
                 const requestId = stringArg(record, 'requestId', false);
-                return await host.spawn(caller, {
+                const input = {
                     ...(nodeId === undefined ? {} : { nodeId }),
                     workspaceId,
                     ...(agentPreset === undefined ? {} : { agentPreset }),
                     ...(requestId === undefined ? {} : { requestId }),
-                }, exec.signal);
+                };
+                if (options.ownerConsent !== undefined) {
+                    return await options.ownerConsent.spawnFromTool(exec, input);
+                }
+                return await host.spawn(callerFromExec(exec), input, exec.signal);
             },
         },
         {
@@ -1257,9 +1322,9 @@ export function rootSessionToolDefinitions(host) {
         },
     ];
 }
-export function registerRootSessionTools(registry, host) {
+export function registerRootSessionTools(registry, host, options = {}) {
     const disposers = [];
-    for (const definition of rootSessionToolDefinitions(host)) {
+    for (const definition of rootSessionToolDefinitions(host, options)) {
         const result = registry.register(definition);
         if (typeof result === 'function')
             disposers.push(result);
