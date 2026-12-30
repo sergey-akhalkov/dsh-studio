@@ -400,24 +400,26 @@ const EN: Record<string, string> = {
   'review.cancelled': 'Review cancelled',
   'life.label': 'OpenSpec life line',
   'life.phase.explore': 'Explore',
-  'life.phase.plan': 'Plan',
+  'life.phase.propose': 'Propose',
   'life.phase.review': 'Review',
-  'life.phase.implementation': 'Implementation',
-  'life.phase.verification': 'Verification',
-  'life.phase.done': 'Done',
+  'life.phase.apply': 'Apply',
+  'life.phase.verify': 'Verify',
+  'life.phase.complete': 'Complete',
+  'life.phase.archive': 'Archive',
   'life.exploreStatus': 'Clarifying the task and boundaries; no change is created yet.',
-  'life.planStatus': 'Assembling the complete plan; review starts after it is complete.',
-  'life.pendingStatus': 'Independent review is pending; the plan stays closed.',
+  'life.proposeStatus': 'Assembling the complete plan; Review starts after it is complete.',
+  'life.pendingStatus': 'Review is pending; the plan stays closed.',
   'life.staleStatus': 'The plan changed after review; a fresh review is required.',
-  'life.reviewingStatus': 'The independent reviewer is checking the plan.',
+  'life.reviewingStatus': 'Review is running; the independent reviewer is checking the plan.',
   'life.findingsStatus': 'The reviewer returned findings; the plan stays closed.',
   'life.unavailableStatus': 'Review is not completed; discuss the draft or retry.',
   'life.draftStatus': 'Draft discussion is active; this is not an approval or handoff.',
   'life.cancelledStatus': 'Review was cancelled; restart it when ready.',
-  'life.readyStatus': 'PASS received; implementation can start.',
-  'life.applyingStatus': 'Implementation in progress.',
-  'life.verifyingStatus': 'All tasks are checked; verification needs a current integration PASS.',
-  'life.doneStatus': 'Done; all tasks and checks are complete.',
+  'life.readyStatus': 'Review PASS received; Apply can start.',
+  'life.applyingStatus': 'Apply in progress.',
+  'life.verifyingStatus': 'All tasks are checked; Verify needs a current integration PASS.',
+  'life.completeStatus': 'Complete; all tasks and checks are complete. Archive is available.',
+  'life.archivedStatus': 'Archive complete; the change is read-only.',
   'life.openPlan': 'Open plan',
   'life.openTasks': 'Open tasks',
   'life.viewFindings': 'View findings',
@@ -5275,65 +5277,79 @@ export interface OpenSpecLifeLineProps {
   readonly handoff?: PanelHandoff
 }
 
-type LifePhase = 'explore' | 'plan' | 'review' | 'implementation' | 'verification' | 'done'
+type LifePhase = 'explore' | 'propose' | 'review' | 'apply' | 'verify' | 'complete' | 'archive'
 type LifeMark = 'done' | 'active' | 'warn' | 'bad' | 'future'
 const LIFE_PHASES: readonly LifePhase[] = [
   'explore',
-  'plan',
+  'propose',
   'review',
-  'implementation',
-  'verification',
-  'done',
+  'apply',
+  'verify',
+  'complete',
+  'archive',
 ]
 
 function lifeMarks(state: string): Record<LifePhase, LifeMark> {
   const marks: Record<LifePhase, LifeMark> = {
     explore: 'future',
-    plan: 'future',
+    propose: 'future',
     review: 'future',
-    implementation: 'future',
-    verification: 'future',
-    done: 'future',
+    apply: 'future',
+    verify: 'future',
+    complete: 'future',
+    archive: 'future',
   }
   if (state === 'explore') return { ...marks, explore: 'active' }
-  if (state === 'planning') return { ...marks, explore: 'done', plan: 'active' }
+  if (state === 'planning') return { ...marks, explore: 'done', propose: 'active' }
   if (state === 'pending') {
-    return { ...marks, explore: 'done', plan: 'done', review: 'active' }
+    return { ...marks, explore: 'done', propose: 'done', review: 'active' }
   }
-  if (state === 'stale') return { ...marks, explore: 'done', plan: 'done', review: 'warn' }
+  if (state === 'stale') return { ...marks, explore: 'done', propose: 'done', review: 'warn' }
   if (state === 'reviewing') {
-    return { ...marks, explore: 'done', plan: 'done', review: 'active' }
+    return { ...marks, explore: 'done', propose: 'done', review: 'active' }
   }
-  if (state === 'findings') return { ...marks, explore: 'done', plan: 'done', review: 'bad' }
+  if (state === 'findings') return { ...marks, explore: 'done', propose: 'done', review: 'bad' }
   if (state === 'unavailable' || state === 'draft' || state === 'cancelled') {
-    return { ...marks, explore: 'done', plan: 'done', review: 'warn' }
+    return { ...marks, explore: 'done', propose: 'done', review: 'warn' }
   }
   if (state === 'implementation' || state === 'ready') {
     return {
       ...marks,
       explore: 'done',
-      plan: 'done',
+      propose: 'done',
       review: 'done',
-      implementation: 'active',
+      apply: 'active',
     }
   }
   if (state === 'verification') {
     return {
       ...marks,
       explore: 'done',
-      plan: 'done',
+      propose: 'done',
       review: 'done',
-      implementation: 'done',
-      verification: 'active',
+      apply: 'done',
+      verify: 'active',
+    }
+  }
+  if (state === 'complete') {
+    return {
+      ...marks,
+      explore: 'done',
+      propose: 'done',
+      review: 'done',
+      apply: 'done',
+      verify: 'done',
+      complete: 'active',
     }
   }
   return {
     explore: 'done',
-    plan: 'done',
+    propose: 'done',
     review: 'done',
-    implementation: 'done',
-    verification: 'done',
-    done: 'done',
+    apply: 'done',
+    verify: 'done',
+    complete: 'done',
+    archive: 'done',
   }
 }
 
@@ -5351,7 +5367,7 @@ function lifeState(session: {
   readonly archived: boolean
   readonly integration?: { readonly state: string }
 }): string {
-  if (session.archived) return 'done'
+  if (session.archived) return 'archived'
   if (session.change === undefined) {
     return session.mode === 'explore' ? 'explore' : 'planning'
   }
@@ -5364,7 +5380,7 @@ function lifeState(session: {
     if (!complete) {
       return session.change.completedTasks > 0 ? 'implementation' : 'ready'
     }
-    return session.integration?.state === 'pass' ? 'done' : 'verification'
+    return session.integration?.state === 'pass' ? 'complete' : 'verification'
   }
   if (overlay === 'reviewing') return 'reviewing'
   if (overlay === 'unavailable') return 'unavailable'
@@ -5378,7 +5394,7 @@ function lifeState(session: {
 
 function lifeStatusKey(state: string): string {
   if (state === 'explore') return 'life.exploreStatus'
-  if (state === 'planning') return 'life.planStatus'
+  if (state === 'planning') return 'life.proposeStatus'
   if (state === 'pending') return 'life.pendingStatus'
   if (state === 'stale') return 'life.staleStatus'
   if (state === 'reviewing') return 'life.reviewingStatus'
@@ -5389,8 +5405,9 @@ function lifeStatusKey(state: string): string {
   if (state === 'ready') return 'life.readyStatus'
   if (state === 'implementation') return 'life.applyingStatus'
   if (state === 'verification') return 'life.verifyingStatus'
-  if (state === 'done') return 'life.doneStatus'
-  return 'life.planStatus'
+  if (state === 'complete') return 'life.completeStatus'
+  if (state === 'archived') return 'life.archivedStatus'
+  return 'life.proposeStatus'
 }
 
 function lifeAdmissionSignature(snapshot: Awaited<ReturnType<typeof requestLifeLine>>): string {
@@ -5530,11 +5547,13 @@ export function OpenSpecLifeLine(props: OpenSpecLifeLineProps): ReactNode {
               ? 'review.cancelled'
               : state === 'ready' || state === 'implementation' || state === 'verification'
                 ? 'review.pass'
-                : state === 'done'
-                  ? 'life.phase.done'
-                  : state === 'pending'
-                    ? 'review.pending'
-                    : ''
+                : state === 'complete'
+                  ? 'life.phase.complete'
+                  : state === 'archived'
+                    ? 'life.phase.archive'
+                    : state === 'pending'
+                      ? 'review.pending'
+                      : ''
   const actionButton = (
     label: string,
     handler: () => void,
@@ -5554,7 +5573,7 @@ export function OpenSpecLifeLine(props: OpenSpecLifeLineProps): ReactNode {
       <div className="dsh-openspec-lifeline-head">
         <span className="dsh-openspec-lifeline-brand">◇ OpenSpec</span>
         <span className="dsh-openspec-lifeline-context">
-          {name ?? t(`life.phase.${session.mode === 'explore' ? 'explore' : 'plan'}`)}
+          {name ?? t(`life.phase.${session.mode === 'explore' ? 'explore' : 'propose'}`)}
         </span>
         {badgeKey === '' ? null : (
           <span className="dsh-openspec-lifeline-badge">{t(badgeKey)}</span>
@@ -5613,7 +5632,8 @@ export function OpenSpecLifeLine(props: OpenSpecLifeLineProps): ReactNode {
           {state === 'ready' ||
           state === 'implementation' ||
           state === 'verification' ||
-          state === 'done'
+          state === 'complete' ||
+          state === 'archived'
             ? actionButton(t('life.openPlan'), () => open())
             : null}
           {state === 'implementation' || state === 'verification'

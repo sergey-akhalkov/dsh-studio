@@ -253,20 +253,28 @@ describe('OpenSpec life line component', () => {
     await vi.advanceTimersByTimeAsync(2500)
     view.render()
     const text = textOf(view.tree)
-    for (const phase of ['explore', 'plan', 'review', 'implementation', 'verification', 'done']) {
+    for (const phase of [
+      'explore',
+      'propose',
+      'review',
+      'apply',
+      'verify',
+      'complete',
+      'archive',
+    ]) {
       expect(text).toContain(`life.phase.${phase}`)
     }
     expect(text).toContain('life.exploreStatus')
     const states = nodes(view.tree)
       .filter((node) => typeof node.props['data-state'] === 'string')
       .map((node) => node.props['data-state'])
-    expect(states).toEqual(['active', 'future', 'future', 'future', 'future', 'future'])
+    expect(states).toEqual(['active', 'future', 'future', 'future', 'future', 'future', 'future'])
     const style = nodes(view.tree).find((node) => node.type === 'style')
     expect(style?.props.children).toContain('.dsh-openspec-lifeline')
     view.destroy()
   })
 
-  it('marks Explore done and Plan active when Propose starts directly', async () => {
+  it('marks Explore done and Propose active when Propose starts directly', async () => {
     vi.useFakeTimers()
     const { client } = await importClient()
     vi.stubGlobal(
@@ -277,11 +285,11 @@ describe('OpenSpec life line component', () => {
     view.render()
     await vi.advanceTimersByTimeAsync(0)
     view.render()
-    expect(textOf(view.tree)).toContain('life.planStatus')
+    expect(textOf(view.tree)).toContain('life.proposeStatus')
     const states = nodes(view.tree)
       .filter((node) => typeof node.props['data-state'] === 'string')
       .map((node) => node.props['data-state'])
-    expect(states).toEqual(['done', 'active', 'future', 'future', 'future', 'future'])
+    expect(states).toEqual(['done', 'active', 'future', 'future', 'future', 'future', 'future'])
     view.destroy()
   })
 
@@ -382,7 +390,7 @@ describe('OpenSpec life line component', () => {
     view.destroy()
   })
 
-  it('shows Implementation progress after PASS and opens plan or tasks', async () => {
+  it('shows Apply progress after PASS and opens plan or tasks', async () => {
     vi.useFakeTimers()
     const { client, panel } = await importClient()
     const opened: string[] = []
@@ -446,7 +454,7 @@ describe('OpenSpec life line component', () => {
       nodes(view.tree)
         .filter((node) => typeof node.props['data-state'] === 'string')
         .map((node) => node.props['data-state']),
-    ).toEqual(['done', 'done', 'done', 'active', 'future', 'future'])
+    ).toEqual(['done', 'done', 'done', 'active', 'future', 'future', 'future'])
     expect(button(view.tree, 'life.openTasks')).toBeUndefined()
     click(button(view.tree, 'life.openPlan'))
     expect(opened).toEqual([panel.changeAddress('add-auth')])
@@ -825,7 +833,7 @@ describe('OpenSpec life line component', () => {
     view.destroy()
   })
 
-  it('keeps Verification active until tasks are complete and integration PASS is current', async () => {
+  it('keeps Verify active until tasks and integration PASS are complete, then Complete and Archive', async () => {
     vi.useFakeTimers()
     const { client, panel } = await importClient()
     const opened: string[] = []
@@ -854,7 +862,7 @@ describe('OpenSpec life line component', () => {
     let states = nodes(view.tree)
       .filter((node) => typeof node.props['data-state'] === 'string')
       .map((node) => node.props['data-state'])
-    expect(states).toEqual(['done', 'done', 'done', 'done', 'active', 'future'])
+    expect(states).toEqual(['done', 'done', 'done', 'done', 'active', 'future', 'future'])
 
     current = snapshot({
       change: {
@@ -868,23 +876,27 @@ describe('OpenSpec life line component', () => {
     view.render()
     await vi.advanceTimersByTimeAsync(2500)
     view.render()
-    expect(textOf(view.tree)).toContain('life.doneStatus')
+    expect(textOf(view.tree)).toContain('life.completeStatus')
     states = nodes(view.tree)
       .filter((node) => typeof node.props['data-state'] === 'string')
       .map((node) => node.props['data-state'])
-    expect(states).toEqual(['done', 'done', 'done', 'done', 'done', 'done'])
+    expect(states).toEqual(['done', 'done', 'done', 'done', 'done', 'active', 'future'])
 
     current = snapshot({ archived: true, archivedChange: '2026-01-01-add-auth' })
     view.render()
     await vi.advanceTimersByTimeAsync(2500)
     view.render()
-    expect(textOf(view.tree)).toContain('life.doneStatus')
+    expect(textOf(view.tree)).toContain('life.archivedStatus')
+    states = nodes(view.tree)
+      .filter((node) => typeof node.props['data-state'] === 'string')
+      .map((node) => node.props['data-state'])
+    expect(states).toEqual(['done', 'done', 'done', 'done', 'done', 'done', 'done'])
     click(button(view.tree, 'life.openPlan'))
     expect(opened).toEqual([panel.archivedChangeAddress('2026-01-01-add-auth')])
     view.destroy()
   })
 
-  it('returns to Verification when checked code changes while checkboxes stay checked', async () => {
+  it('returns to Verify when checked code changes while checkboxes stay checked', async () => {
     vi.useFakeTimers()
     const { client } = await importClient()
     vi.useFakeTimers()
@@ -918,11 +930,11 @@ describe('OpenSpec life line component', () => {
     view.render()
     await vi.advanceTimersByTimeAsync(0)
     view.render()
-    expect(textOf(view.tree)).toContain('life.doneStatus')
+    expect(textOf(view.tree)).toContain('life.completeStatus')
     await vi.advanceTimersByTimeAsync(2500)
     view.render()
     expect(textOf(view.tree)).toContain('life.verifyingStatus')
-    expect(textOf(view.tree)).not.toContain('life.doneStatus')
+    expect(textOf(view.tree)).not.toContain('life.completeStatus')
     view.destroy()
   })
 
@@ -970,7 +982,7 @@ describe('OpenSpec life line component', () => {
     view.render()
     expect(textOf(view.tree)).toContain('life.cancelledStatus')
     expect(button(view.tree, 'life.restart')).toBeDefined()
-    expect(textOf(view.tree)).not.toContain('life.planStatus')
+    expect(textOf(view.tree)).not.toContain('life.proposeStatus')
     view.destroy()
   })
 

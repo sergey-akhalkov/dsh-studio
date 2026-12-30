@@ -74,6 +74,9 @@ describe('OpenSpec rulebook', () => {
     expect(propose?.instructions).toContain('current target branch')
     expect(propose?.instructions).toContain('verifying no merge conflicts')
     expect(propose?.instructions).toContain('never merged by an agent')
+    expect(propose?.instructions).toContain('plan-only PR after current spec-review PASS')
+    expect(propose?.instructions).toContain('human owner merge before Apply')
+    expect(propose?.instructions).toContain('agents never merge')
     expect(propose?.instructions).toContain('complete plan before any handoff or implementation')
     expect(propose?.instructions).toContain(
       'no plan handoff without current independent spec-review PASS',
@@ -119,6 +122,9 @@ describe('OpenSpec rulebook', () => {
       'final rendered/interaction comparison against the approved prototype',
     )
     expect(apply?.instructions).toContain('never merged by an agent')
+    expect(apply?.instructions).toContain('separate implementation PR after integration PASS')
+    expect(apply?.instructions).toContain('human owner merge before Archive')
+    expect(apply?.instructions).toContain('agents never merge')
     expect(apply?.instructions).toContain('current spec-review PASS before implementation')
     expect(apply?.instructions).toContain('reviewer-neutral route and fallback')
     expect(apply?.instructions).toContain('unavailable draft-discussion rule')

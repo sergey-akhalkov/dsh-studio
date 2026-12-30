@@ -2315,6 +2315,25 @@ describe('OpenSpec panel registration', () => {
     expect(fake.locales[0]?.dictionary['phase.archived']).toBe('archived')
     expect(fake.locales[0]?.dictionary).not.toHaveProperty('phase.applying')
     expect(fake.locales[0]?.dictionary).not.toHaveProperty('phase.complete')
+    expect(
+      Object.entries(fake.locales[0]?.dictionary ?? {}).filter(([key]) =>
+        key.startsWith('life.phase.'),
+      ),
+    ).toEqual([
+      ['life.phase.explore', 'Explore'],
+      ['life.phase.propose', 'Propose'],
+      ['life.phase.review', 'Review'],
+      ['life.phase.apply', 'Apply'],
+      ['life.phase.verify', 'Verify'],
+      ['life.phase.complete', 'Complete'],
+      ['life.phase.archive', 'Archive'],
+    ])
+    expect(fake.locales[0]?.dictionary['life.completeStatus']).toBe(
+      'Complete; all tasks and checks are complete. Archive is available.',
+    )
+    expect(fake.locales[0]?.dictionary['life.archivedStatus']).toBe(
+      'Archive complete; the change is read-only.',
+    )
     // The plain task label and the planning action ship in this dictionary, with no review copy.
     expect(fake.locales[0]?.dictionary['change.tasks']).toBe('tasks')
     expect(fake.locales[0]?.dictionary['change.finishPlan']).toBe('Finish plan')

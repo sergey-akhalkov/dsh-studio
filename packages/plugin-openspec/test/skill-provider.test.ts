@@ -548,9 +548,9 @@ describe('openspec plugin skills', () => {
     expect(text).toContain('verify session cwd/branch')
     expect(text).toContain('The code is the only source of truth')
     expect(text).toContain("merging is the human owner's task")
-    expect(text).toContain('Agents MUST NOT merge the PR')
+    expect(text).toContain('Agents MUST NOT merge either PR')
     expect(text).toContain('enable auto-merge')
-    expect(text).toContain('report the PR link to the user')
+    expect(text).toContain('report PR links')
     expect(text).toContain('disjoint paths, state and environment')
     expect(text).toContain(
       'Use Git diffs against reviewed commit, not external services/JSON/portable approvals.',
@@ -636,29 +636,23 @@ describe('openspec plugin skills', () => {
   it('requires feasible design options and independent feasibility review', () => {
     const text = guidance.replace(/\s+/gu, ' ')
     expect(text).toContain(
-      "Before offering options or prototypes (including direct Propose/Update), verify each essential mechanism in the pinned target's source/contracts and allowed repositories.",
+      "Before options or prototypes (including direct Propose/Update), verify mechanisms in the pinned target's source/contracts and allowed repositories.",
     )
     expect(text).toContain('Only implementable options are selectable')
     expect(text).toContain(
       "ask one question with the recommended option first and each option's cost",
     )
     expect(text).toContain(
-      'missing capability, assumed/future API, unavailable source, critical assumption or unapproved external change (e.g. upstream DSH) is not selectable',
+      'missing capability/API/source, critical assumption or unapproved external change (e.g. upstream DSH) records an unresolved prerequisite',
     )
     expect(text).toContain('records an unresolved prerequisite')
     expect(text).not.toContain('unapproved external change (e.g. upstream DSH) blocks')
-    expect(text).toContain(
-      'Approval grants no out-of-scope work; in-scope tasks need verified feasibility.',
-    )
-    expect(text).toContain(
-      'Prototypes show only verified mechanisms, never impossible flows behind a label',
-    )
+    expect(text).toContain('Approval grants no out-of-scope work; verify feasibility within scope.')
+    expect(text).toContain('Prototypes show only verified mechanisms, never impossible flows')
     expect(text).toContain(
       '`design.md` records base, boundaries, mechanisms, evidence, dependencies, unresolved prerequisites and assumptions; reassess on base, scope or UX changes.',
     )
-    expect(text).toContain(
-      "platform feasibility in the pinned target's source/contracts within allowed scope",
-    )
+    expect(text).toContain("platform feasibility in the pinned target's source/contracts")
     expect(text).toContain(
       'It does not require runtime reproduction of not-yet-built behavior, but inspects existing contracts',
     )
@@ -776,7 +770,7 @@ describe('openspec plugin skills', () => {
     )
     expect(text).toContain('bugs name original-trigger regression')
     expect(text).toContain('Approved `tasks.md` authorizes only its tasks')
-    expect(text).toContain('reusing context when supported or a fresh non-author session')
+    expect(text).toContain('reusing context or a fresh non-author session')
     expect(text).toContain(
       'Reviewer gets lane tasks, diff, results and specs/design, never the checkbox',
     )
