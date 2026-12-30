@@ -64,3 +64,30 @@ No secret values, webhook URLs or HTTP configuration are ever copied into diagno
 When an outage exceeds the configured escalation threshold, the plugin exposes one external
 `hindsight.outage.escalation` event for future Observability; it never sends notifications itself.
 Merge outcomes expose `hindsight.conflict.merge` events without a manual conflict queue.
+
+## Hindsight settings schema
+
+Replicated namespace `hindsight-memory` uses schema version 1 with these exact keys and defaults:
+
+```json
+{
+  "schemaVersion": 1,
+  "enabled": true,
+  "remote": { "url": null, "branch": null },
+  "backup": { "scheduleMinutes": 5 },
+  "llm": { "provider": "deepseek", "model": "deepseek-chat" },
+  "failover": { "absenceTimeoutMs": 300000 },
+  "outage": { "escalationThresholdMs": 10800000 }
+}
+```
+
+`remote.url` accepts only `https://host[:port]/path`, `ssh://git@host[:port]/path` with the
+literal `git` username, or `git@host:path`; embedded passwords/other userinfo, queries, fragments,
+whitespace/control characters, `http://`, `file://`, and local paths are rejected before any owner
+request or storage. `remote.branch` must be a valid Git branch name; `backup.scheduleMinutes` is
+one of `5`, `15`, `60`; provider/model are nonempty; timeout fields are positive integer
+milliseconds. Unknown keys, secret-bearing fields, and machine-local keys (runtime root, activation
+or standalone directories, mirror path, port) are rejected atomically. Cluster writes require owner
+authorization and reject stale revisions with the latest effective settings. Standalone uses the
+same local non-secret shape without owner proof or a remote; configuring a cluster switches to
+replicated policy and never falls back to the standalone copy.
