@@ -1,14 +1,14 @@
 import { type CallableReviewer, type CanonicalAdmission, resolveEffectiveReviewState, SessionOverlayTable, type SessionReviewOverlay } from './review-admission.js';
 import { type ReviewerId } from './reviewers.js';
 export declare const GATE_NOTICES: {
-    readonly incomplete: "Полный план не собран. Завершите proposal, design, delta specs и tasks; до полного плана ревью не запускается.";
-    readonly pending: "Независимое ревью не пройдено. Запустите настроенного независимого ревьюера для текущего плана.";
-    readonly stale: "План изменился после ревью. Запустите новое независимое ревью текущего плана.";
-    readonly findings: "Ревьюер вернул FINDINGS. Исправьте замечания и повторите ревью с тем же ревьюером.";
-    readonly reviewing: "Идёт независимое ревью. План и Apply закрыты до PASS.";
-    readonly unavailable: "Ревью не завершено: независимый ревьюер недоступен. Можно обсудить черновик или повторить проверку.";
-    readonly draft: "Ревью не завершено · обсуждение черновика. Это не согласованный план и не допуск к Apply или реализации.\n\n";
-    readonly cancelled: "Ревью отменено. План остаётся черновиком до явного повторного запуска ревью.";
+    readonly incomplete: 'Полный план не собран. Завершите proposal, design, delta specs и tasks; до полного плана ревью не запускается.';
+    readonly pending: 'Независимое ревью не пройдено. Запустите настроенного независимого ревьюера для текущего плана.';
+    readonly stale: 'План изменился после ревью. Запустите новое независимое ревью текущего плана.';
+    readonly findings: 'Ревьюер вернул FINDINGS. Исправьте замечания и повторите ревью с тем же ревьюером.';
+    readonly reviewing: 'Идёт независимое ревью. План и Apply закрыты до PASS.';
+    readonly unavailable: 'Ревью не завершено: независимый ревьюер недоступен. Можно обсудить черновик или повторить проверку.';
+    readonly draft: 'Ревью не завершено · обсуждение черновика. Это не согласованный план и не допуск к Apply или реализации.\n\n';
+    readonly cancelled: 'Ревью отменено. План остаётся черновиком до явного повторного запуска ревью.';
 };
 type Role = 'author' | 'implementer' | 'reviewer';
 type Mode = 'explore' | 'plan';
