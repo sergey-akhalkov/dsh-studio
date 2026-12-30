@@ -636,7 +636,7 @@ describe('openspec plugin skills', () => {
   it('requires feasible design options and independent feasibility review', () => {
     const text = guidance.replace(/\s+/gu, ' ')
     expect(text).toContain(
-      "Before options or prototypes (including direct Propose/Update), verify mechanisms in the pinned target's source/contracts and allowed repositories.",
+      "Before options or prototypes (including direct Propose/Update), verify mechanisms in pinned target's source/contracts and allowed repositories.",
     )
     expect(text).toContain('Only implementable options are selectable')
     expect(text).toContain(
@@ -647,7 +647,7 @@ describe('openspec plugin skills', () => {
     )
     expect(text).toContain('records an unresolved prerequisite')
     expect(text).not.toContain('unapproved external change (e.g. upstream DSH) blocks')
-    expect(text).toContain('Approval grants no out-of-scope work; verify feasibility within scope.')
+    expect(text).toContain('Approval grants no out-of-scope work; verify in-scope feasibility.')
     expect(text).toContain('Prototypes show only verified mechanisms, never impossible flows')
     expect(text).toContain(
       '`design.md` records base, boundaries, mechanisms, evidence, dependencies, unresolved prerequisites and assumptions; reassess on base, scope or UX changes.',

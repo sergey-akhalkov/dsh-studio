@@ -62,6 +62,7 @@ describe('always-on change-delegation pointer budget', () => {
     expect(delivery).toContain('open a separate implementation PR')
     expect(delivery).toContain('commit with reviewer/session')
     expect(delivery).toContain('Record matrix and verdict in `reviews/integration-review.md`')
+    expect(delivery).toContain('Shared/generated files, full gates and contracts stay serial')
     expect(delivery).toContain('Spec sync and archive stay human-owned')
     expect(delivery).toContain('archive after merge')
     expect(explore).toContain('Capture hands off to Propose')
