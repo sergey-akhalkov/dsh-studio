@@ -94,16 +94,18 @@ function workspacePath(registry, workspace) {
     if (typeof workspace.defaultEnvironmentId === 'string' && workspace.defaultEnvironmentId !== '') {
         try {
             const mainDirectory = registry.environments?.mainDirectory?.(workspace.defaultEnvironmentId);
-            if (typeof mainDirectory === 'string' && mainDirectory.trim() !== '')
-                return mainDirectory;
+            if (typeof mainDirectory === 'string' && mainDirectory.trim() !== '') {
+                return { path: mainDirectory };
+            }
         }
         catch {
             // Fall back to the workspace path when the environment lookup fails.
         }
     }
-    if (typeof workspace.path === 'string' && workspace.path.trim() !== '')
-        return workspace.path;
-    return undefined;
+    if (typeof workspace.path === 'string' && workspace.path.trim() !== '') {
+        return { path: workspace.path };
+    }
+    return { unavailable: true };
 }
 async function runGit(git, cwd, args, log) {
     try {
@@ -157,6 +159,7 @@ export async function resolveRepositoryInventory(registry, repositories, git = d
     const selected = repositories === undefined ? undefined : new Set(repositories);
     const seen = new Set();
     const result = [];
+    let complete = true;
     for (const workspace of listed) {
         if (typeof workspace !== 'object' || workspace === null)
             continue;
@@ -165,9 +168,13 @@ export async function resolveRepositoryInventory(registry, repositories, git = d
             continue;
         if (isRemoteWorkspace(candidate))
             continue;
-        const path = workspacePath(registry, candidate);
-        if (path === undefined)
+        const resolvedPath = workspacePath(registry, candidate);
+        if ('unavailable' in resolvedPath) {
+            log(`workspace ${candidate.id} has no readable local directory`);
+            complete = false;
             continue;
+        }
+        const path = resolvedPath.path;
         const probed = await probeRepository(git, path, log);
         const isGit = probed.probe !== 'non-git';
         let sourceKey = normalizeRepositoryPath(path);
@@ -190,7 +197,7 @@ export async function resolveRepositoryInventory(registry, repositories, git = d
             probe: probed.probe,
         });
     }
-    return { repositories: result, complete: true };
+    return { repositories: result, complete };
 }
 export async function resolveRepositories(registry, repositories, git = defaultGitRunner, log = () => undefined) {
     return (await resolveRepositoryInventory(registry, repositories, git, log)).repositories;

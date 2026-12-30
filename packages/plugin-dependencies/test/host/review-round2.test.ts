@@ -332,6 +332,96 @@ describe('Lane 2 round 2 review fixes', () => {
     expect(world.placement?.isLeaderOnly(task.id)).toBe(true)
   })
 
+  it('does not duplicate an intent-only task when Git becomes unavailable before recovery', async () => {
+    let failBindings = true
+    let gitAvailable = true
+    const baseGit = git()
+    const world = makeWorld({
+      configured: 'cluster',
+      git: async (cwd, args) => {
+        if (!gitAvailable) throw new Error('git unavailable')
+        return baseGit(cwd, args)
+      },
+      options: {
+        writeBindings: (stateDir, bindings) => {
+          if (failBindings) throw new Error('injected binding write failure')
+          stateModule.writeBindings(stateDir, bindings)
+        },
+      },
+    })
+    await world.host.start()
+    expect(world.schedule.tasks).toHaveLength(1)
+    const taskId = world.schedule.tasks[0]?.id
+    expect(readBindings(world.stateDir)).toEqual([])
+    expect(readIntents(world.stateDir)).toHaveLength(1)
+
+    gitAvailable = false
+    await world.host.reconcile()
+    expect(world.schedule.tasks).toHaveLength(1)
+    expect(world.schedule.creates).toHaveLength(1)
+    expect(readBindings(world.stateDir)).toEqual([])
+    expect(readIntents(world.stateDir)).toHaveLength(1)
+
+    gitAvailable = true
+    failBindings = false
+    await world.host.reconcile()
+    expect(world.schedule.tasks).toHaveLength(1)
+    expect(world.schedule.tasks[0]?.id).toBe(taskId)
+    expect(world.schedule.creates).toHaveLength(1)
+    expect(readBindings(world.stateDir)).toHaveLength(1)
+    expect(readIntents(world.stateDir)).toEqual([])
+  })
+
+  it('removes an owned task when the repository identity changes under an explicit old selection', async () => {
+    const world = makeWorld({
+      configured: 'cluster',
+      config: { repositories: [REPO_A] },
+    })
+    await world.host.start()
+    expect(world.schedule.tasks).toHaveLength(1)
+    const oldTaskId = world.schedule.tasks[0]?.id as string
+    expect(world.placement?.isLeaderOnly(oldTaskId)).toBe(true)
+
+    ;(world.options as { git?: HostOptions['git'] }).git = fakeGit({
+      [winPath('C', '\\work\\repo-a')]: {
+        git: true,
+        remote: 'https://github.com/Org/RepoA2.git',
+      },
+    })
+    await world.host.reconcile()
+    expect(world.schedule.tasks).toHaveLength(0)
+    expect(readBindings(world.stateDir)).toEqual([])
+    expect(world.placement?.isLeaderOnly(oldTaskId)).toBe(false)
+
+    const newId = canonicalRepositoryId('github.com/org/repoa2')
+    world.config.repositories = [newId]
+    await world.host.reconcile()
+    expect(world.schedule.tasks).toHaveLength(1)
+    expect(readBindings(world.stateDir)[0]?.repoId).toBe(newId)
+  })
+
+  it('keeps owned tasks and fails status when a Workspace directory cannot be resolved', async () => {
+    const world = makeWorld({ configured: 'cluster' })
+    await world.host.start()
+    expect(world.schedule.tasks).toHaveLength(1)
+    const taskId = world.schedule.tasks[0]?.id
+
+    world.fake.setService('workspaceRegistry', {
+      list: () => [{ id: 'ws-a', title: 'Repo A', defaultEnvironmentId: 'env-offline' }],
+      environments: {
+        mainDirectory: () => {
+          throw new Error('environment lookup failed')
+        },
+      },
+    })
+    await world.host.reconcile()
+    expect(world.schedule.tasks).toHaveLength(1)
+    expect(world.schedule.tasks[0]?.id).toBe(taskId)
+    expect(world.schedule.creates).toHaveLength(1)
+    expect(readBindings(world.stateDir)).toHaveLength(1)
+    await expect(world.host.status()).rejects.toThrow(/Workspace registry is unavailable/)
+  })
+
   it('pauses an intent-only owned task under blocked placement while binding writes keep failing', async () => {
     let failBindings = true
     const world = makeWorld({

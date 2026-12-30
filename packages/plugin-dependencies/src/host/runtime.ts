@@ -768,6 +768,7 @@ export class DependenciesRuntime {
       }
     }
     const deferredIntentRepos = new Set<string>()
+    const deferredIntentWorkspaces = new Set<string>()
     if (catalog !== undefined) {
       const occupied = new Set(bindings.map((binding) => binding.taskId))
       for (const intent of [...intents]) {
@@ -784,6 +785,7 @@ export class DependenciesRuntime {
             `multiple owned Schedule tasks match the creation intent for ${intent.repoId}; leaving tasks and intent untouched`,
           )
           deferredIntentRepos.add(intent.repoId)
+          deferredIntentWorkspaces.add(intent.workspaceId)
           continue
         }
         const candidate = candidates[0] as ScheduleTask
@@ -798,6 +800,7 @@ export class DependenciesRuntime {
             )
           if (unavailable) {
             deferredIntentRepos.add(intent.repoId)
+            deferredIntentWorkspaces.add(intent.workspaceId)
             continue
           }
           if (schedule === undefined) continue
@@ -833,6 +836,7 @@ export class DependenciesRuntime {
           )
           bindingsChanged = true
           deferredIntentRepos.add(intent.repoId)
+          deferredIntentWorkspaces.add(intent.workspaceId)
         }
       }
     }
@@ -919,7 +923,7 @@ export class DependenciesRuntime {
           kept.push(binding)
           continue
         }
-        if (workspaceRepos.some((repo) => selected.has(repo.id))) {
+        if (workspaceRepos.some((repo) => repo.probe === 'git')) {
           if (await removeOwned(binding)) continue
         }
         kept.push(binding)
@@ -1048,7 +1052,11 @@ export class DependenciesRuntime {
             }
             if (
               deferredIntentRepos.has(repo.id) ||
-              (catalog === undefined && intents.some((intent) => intent.repoId === repo.id))
+              deferredIntentWorkspaces.has(repo.workspaceId) ||
+              (catalog === undefined &&
+                intents.some(
+                  (intent) => intent.repoId === repo.id || intent.workspaceId === repo.workspaceId,
+                ))
             ) {
               this.log(`creation intent for ${repo.title} is deferred by task recovery`)
               continue
@@ -1443,6 +1451,7 @@ export class DependenciesRuntime {
         this.gitRunner(),
         this.log,
       )
+      if (!inventory.complete) throw new Error('Workspace registry is unavailable')
       const repositories = this.normalizeUnavailableRepositories(
         inventory,
         bindings,

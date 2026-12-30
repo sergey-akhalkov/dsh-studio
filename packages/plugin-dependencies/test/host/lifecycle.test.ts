@@ -481,12 +481,14 @@ describe('Dependencies task provisioning and lifecycle', () => {
     expect(world.schedule.tasks.every((task) => task.status === 'active')).toBe(true)
     expect(readBindings(world.stateDir).map((binding) => binding.taskId)).toEqual(originalTaskIds)
     expect(world.schedule.creates).toHaveLength(2)
+    await expect(world.host.status()).rejects.toThrow(/Workspace registry is unavailable/)
 
     world.fake.setService('workspaceRegistry', registryOf(defaultRepos))
     await world.host.reconcile()
     expect(world.schedule.creates).toHaveLength(2)
     expect(world.schedule.tasks.map((task) => task.id)).toEqual(originalTaskIds)
     expect(readBindings(world.stateDir).map((binding) => binding.taskId)).toEqual(originalTaskIds)
+    expect((await world.host.status()).repositories).toHaveLength(2)
   })
 
   it('keeps owned tasks when Git probing fails or the checkout is missing', async () => {

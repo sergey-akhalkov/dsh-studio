@@ -367,8 +367,7 @@ export class DependenciesRuntime {
             return {
                 ...repo,
                 id: binding.repoId,
-                selected: repo.isGit &&
-                    (selectedConfig === undefined || selectedConfig.includes(binding.repoId)),
+                selected: repo.isGit && (selectedConfig === undefined || selectedConfig.includes(binding.repoId)),
             };
         });
     }
@@ -492,6 +491,7 @@ export class DependenciesRuntime {
             }
         }
         const deferredIntentRepos = new Set();
+        const deferredIntentWorkspaces = new Set();
         if (catalog !== undefined) {
             const occupied = new Set(bindings.map((binding) => binding.taskId));
             for (const intent of [...intents]) {
@@ -505,6 +505,7 @@ export class DependenciesRuntime {
                 if (candidates.length > 1) {
                     this.log(`multiple owned Schedule tasks match the creation intent for ${intent.repoId}; leaving tasks and intent untouched`);
                     deferredIntentRepos.add(intent.repoId);
+                    deferredIntentWorkspaces.add(intent.workspaceId);
                     continue;
                 }
                 const candidate = candidates[0];
@@ -515,6 +516,7 @@ export class DependenciesRuntime {
                             (repo.id === intent.repoId || repo.workspaceId === intent.workspaceId));
                     if (unavailable) {
                         deferredIntentRepos.add(intent.repoId);
+                        deferredIntentWorkspaces.add(intent.workspaceId);
                         continue;
                     }
                     if (schedule === undefined)
@@ -551,6 +553,7 @@ export class DependenciesRuntime {
                     this.log(`adopted binding for ${selectedRepo.title} could not be saved: ${errorText(error)}`);
                     bindingsChanged = true;
                     deferredIntentRepos.add(intent.repoId);
+                    deferredIntentWorkspaces.add(intent.workspaceId);
                 }
             }
         }
@@ -640,7 +643,7 @@ export class DependenciesRuntime {
                     kept.push(binding);
                     continue;
                 }
-                if (workspaceRepos.some((repo) => selected.has(repo.id))) {
+                if (workspaceRepos.some((repo) => repo.probe === 'git')) {
                     if (await removeOwned(binding))
                         continue;
                 }
@@ -754,7 +757,9 @@ export class DependenciesRuntime {
                             continue;
                         }
                         if (deferredIntentRepos.has(repo.id) ||
-                            (catalog === undefined && intents.some((intent) => intent.repoId === repo.id))) {
+                            deferredIntentWorkspaces.has(repo.workspaceId) ||
+                            (catalog === undefined &&
+                                intents.some((intent) => intent.repoId === repo.id || intent.workspaceId === repo.workspaceId))) {
                             this.log(`creation intent for ${repo.title} is deferred by task recovery`);
                             continue;
                         }
@@ -1117,6 +1122,8 @@ export class DependenciesRuntime {
             const placement = decidePlacement(setup, providerAvailable, config.standaloneConfirmedFor);
             const bindings = readBindings(stateDir);
             const inventory = await resolveRepositoryInventory(this.workspaceRegistry(), config.repositories, this.gitRunner(), this.log);
+            if (!inventory.complete)
+                throw new Error('Workspace registry is unavailable');
             const repositories = this.normalizeUnavailableRepositories(inventory, bindings, config.repositories);
             const journal = readJournal(stateDir);
             let earliest;
