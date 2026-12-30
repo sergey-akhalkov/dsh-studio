@@ -2,18 +2,18 @@
 
 ## Purpose
 
-Adds an owner-facing consent flow for root-session spawning: an ordinary session asks the owner through the Host approval seam, an explicit approval creates a short-lived bounded grant, and the owner can see and revoke active access.
+Adds an owner-facing consent flow for root-session spawning: an ordinary session asks the owner through the Host approval seam, an explicit approval creates a short-lived bounded grant, the owner can see and revoke active access, and managed children stay barred from consent across restarts on local and paired-PC targets.
 
 ## ADDED Requirements
 
 ### Requirement: Owner consent at spawn
 
-When an ordinary root session calls `root_sessions_spawn` without an active owner grant, the Host SHALL request one owner decision through the human approval seam before creating a grant or session. The request MUST name the target PC and registered workspace, show the fixed scope and limits, and accept only the owner's explicit allow action.
+When an ordinary root session calls `root_sessions_spawn` without an active spawn grant, the Host SHALL request one owner decision through the human approval seam before creating a grant or session. The request MUST name the validated target and fixed limits, accept only explicit owner allow, and have no automatic expiry timer.
 
 #### Scenario: Ungranted session requests consent
 
-- **WHEN** an ordinary root session with no active owner grant calls `root_sessions_spawn` for a registered workspace on reachable local or paired target
-- **THEN** the Host prompts the owner with the target and limits before any grant or session is created
+- **WHEN** an ordinary root session with no active spawn grant calls `root_sessions_spawn` for a registered workspace on a reachable local or paired target
+- **THEN** the Host prompts the owner with the target and limits before any grant or session is created, and the question carries no expiry timer
 
 #### Scenario: Owner allows access
 
@@ -25,10 +25,29 @@ When an ordinary root session calls `root_sessions_spawn` without an active owne
 - **WHEN** the owner rejects the request, the turn or signal is cancelled, or the approval seam is unavailable
 - **THEN** no grant and no session are created, and the tool fails closed with a named consent error
 
-#### Scenario: Active grant needs no new prompt
+#### Scenario: Active owner-consent grant needs no new prompt
 
 - **WHEN** the calling session already has an active owner-consent grant and calls `root_sessions_spawn` within its scope and limits
 - **THEN** the Host spawns without another prompt
+
+#### Scenario: Existing grant sources stay unchanged
+
+- **WHEN** the calling session holds an active automation or child grant
+- **THEN** the Host uses the existing grant path without an owner-consent prompt and returns its existing scope, quota, and expiry errors unchanged
+
+### Requirement: Consent target validation
+
+Before prompting, the Host SHALL validate that the requested local or paired target, its service, and the workspace are available and registered. Consent validation MUST NOT apply the scope of a revoked or expired grant; active-grant enforcement stays unchanged.
+
+#### Scenario: Changed target after revoked or expired grant
+
+- **WHEN** a revoked or expired grant was scoped to one PC and workspace, and the session requests a different registered, reachable workspace or paired target
+- **THEN** the Host does not reject the target from the inactive grant's scope, prompts the owner for the new target, and on approval grants and attempts only that new target
+
+#### Scenario: Invalid target before prompt
+
+- **WHEN** the requested node is unavailable or unknown, the workspace is not registered, or the remote transport is unavailable
+- **THEN** the Host refuses with the existing target error and shows no approval request
 
 ### Requirement: Fixed owner-consent grant
 
@@ -47,16 +66,68 @@ An owner-consent grant SHALL be memory-only and bound to the calling session, re
 #### Scenario: Host restarts
 
 - **WHEN** the Host restarts while an owner-consent grant exists
-- **THEN** the grant is gone and a later spawn requests consent again
+- **THEN** the grant is gone and a later ordinary spawn requests consent again
 
 #### Scenario: Model supplies grant authority
 
 - **WHEN** a model passes grant, limit, role, or approval fields in arguments or tries to answer its own request
 - **THEN** the Host ignores or rejects those fields and accepts only owner-issued Host state
 
-### Requirement: Owner access status and revocation
+### Requirement: Durable managed-child identification
 
-The Host SHALL expose an authenticated same-origin owner-access surface for the current session's owner-consent grant. The Client MUST show active access near the composer with remaining time, usage, target scope, and a revoke action; it MUST hide access when the grant expires or is revoked and MUST not be available to model tools.
+The Host MUST identify managed children across restart and unload on local and paired-PC targets while keeping grants memory-only. It MUST persist only actual spawned session ids from accepted spawns on caller and target Hosts and MUST recognize the deterministic legacy spawned-session id grammar for pre-upgrade children.
+
+#### Scenario: Local child after restart or unload
+
+- **WHEN** a locally spawned child has no active grant, the session-tools Host restarts or reloads, and the child calls `root_sessions_spawn`
+- **THEN** the Host refuses with `grant-required` without prompting the owner
+
+#### Scenario: Paired-PC child after target restart or unload
+
+- **WHEN** a child spawned on a paired target has no active grant, the target Host restarts or reloads, and the child calls `root_sessions_spawn`
+- **THEN** the target Host refuses with `grant-required` without prompting the owner
+
+#### Scenario: Legacy child without a registry record
+
+- **WHEN** a pre-upgrade child session has an id matching the deterministic spawned-session id grammar and no durable child record exists
+- **THEN** the Host still refuses with `grant-required` without prompting the owner
+
+### Requirement: Managed-child and subagent boundaries
+
+The Host MUST refuse owner consent without prompting for DSH subagents identified by persisted subagent origin or non-zero delegation depth. A corrupt, unreadable, or unwritable managed-child record MUST disable owner consent fail-closed without affecting existing active grants. Sessions without managed, legacy, or subagent provenance SHALL be treated as ordinary roots eligible for a fresh owner decision and never auto-granted.
+
+#### Scenario: Subagent asks for consent
+
+- **WHEN** a DSH subagent with persisted subagent origin or non-zero delegation depth calls `root_sessions_spawn`
+- **THEN** the Host refuses with `grant-required` without prompting the owner
+
+#### Scenario: Registry unavailable or corrupt
+
+- **WHEN** the durable managed-child record cannot be read, validated, or written
+- **THEN** owner consent fails closed for ungranted sessions without prompting, legacy spawned-id children are still refused, and existing active grants keep working
+
+#### Scenario: Ordinary session without managed provenance
+
+- **WHEN** an ordinary root session has no durable managed-child record, no legacy spawned id, and no subagent provenance
+- **THEN** the Host treats it as eligible for a fresh owner decision and never grants access without that decision
+
+### Requirement: Owner-wide owner-access routes
+
+The Host SHALL expose authenticated same-origin routes to read or revoke the matching active owner-consent grant for a selected session id. DSH authenticates the owner across the Host, so the id is a selector, not an isolation boundary. Routes MUST return only sanitized active owner-consent state and MUST NOT expose or mutate automation or child grants.
+
+#### Scenario: Unauthenticated access is refused
+
+- **WHEN** a request to the owner-access route lacks valid owner authentication or uses a wrong method or malformed input
+- **THEN** the Host refuses it without reading or changing grant state
+
+#### Scenario: Authenticated owner selects another session
+
+- **WHEN** an authenticated owner connection asks for the view or revoke of another session id
+- **THEN** the Host applies the documented owner-wide selection to that session's matching owner-consent grant only, and leaves automation and child grants untouched
+
+### Requirement: Active access visibility and recovery
+
+The Client MUST show active access near the composer with remaining time, usage, target scope, and revoke. It MUST hide access only after confirmed revocation or expiry or local expiry, keep the last known state with error and retry when polling or revocation fails, ignore stale responses after switching sessions, and remain unavailable to model tools.
 
 #### Scenario: Active access is visible
 
@@ -66,21 +137,21 @@ The Host SHALL expose an authenticated same-origin owner-access surface for the 
 #### Scenario: Owner revokes access
 
 - **WHEN** the owner activates revoke in the access details
-- **THEN** the Host revokes that owner-consent grant, the chip disappears, and a later spawn requests consent again without stopping existing sessions
+- **THEN** the Host revokes that owner-consent grant, the chip disappears after confirmation, and a later spawn requests consent again without stopping existing sessions
 
 #### Scenario: Access expires or is absent
 
 - **WHEN** the grant expires or no owner-consent grant exists
 - **THEN** the chip is hidden and the next ungranted spawn presents a fresh consent request
 
-#### Scenario: Unauthenticated access is refused
+#### Scenario: Polling or revocation fails
 
-- **WHEN** a request to the owner-access route lacks valid same-origin authentication or names another session
-- **THEN** the Host refuses it without reading or changing grant state
+- **WHEN** owner-access polling fails or the revoke request fails
+- **THEN** the Client keeps the last known active chip with a visible error and retry action instead of falsely claiming revocation, and responses from a previously selected session are ignored after the session changes
 
 ### Requirement: Approval card presentation
 
-The Client SHALL present a pending owner-consent request in the composer using the shared approval card with a warning strip, localized question and detail copy, risk explanation, scope and limits, and explicit reject and allow actions. The card MUST return exactly one owner decision and preserve the rest of the composer and conversation.
+The Client SHALL present a pending owner-consent request in the composer using the shared approval card with a warning strip, localized question and detail copy, risk explanation, scope and limits, and explicit reject and allow actions. The card MUST return exactly one owner decision, MUST NOT add a remember option or countdown, and MUST preserve the rest of the composer and conversation.
 
 #### Scenario: Pending request shows the warning card
 
@@ -95,23 +166,23 @@ The Client SHALL present a pending owner-consent request in the composer using t
 #### Scenario: English and Russian copy
 
 - **WHEN** the active Client locale is English or Russian
-- **THEN** the card title, detail, risk explanation, and action labels use that locale
+- **THEN** the card title, detail, risk explanation, scope, limits, and action labels use that locale, while the returned answer uses the exact canonical option label
 
 ### Requirement: Consent boundaries and recovery
 
-The Host MUST refuse owner-consent requests from managed spawned children and DSH subagents, and MUST refuse unknown workspaces, unreachable remote targets, and unknown nodes before prompting. After rejection, cancellation, revocation, expiry, or restart, the owner MUST be able to retry and receive a fresh consent request when the caller is otherwise eligible.
-
-#### Scenario: Child or subagent asks for consent
-
-- **WHEN** a session spawned by `root_sessions_spawn` or a DSH subagent without a grant calls `root_sessions_spawn`
-- **THEN** the Host refuses with `grant-required` without prompting the owner
-
-#### Scenario: Invalid target before prompt
-
-- **WHEN** the requested node is unavailable or the workspace is not registered
-- **THEN** the Host refuses with the existing target error and shows no approval request
+The Host MUST refuse unknown or unreachable targets and unregistered workspaces before prompting, reject a concurrent consent request from the same session without a second prompt, and present a fresh decision after rejection, cancellation, revocation, expiry, or restart. A missing live caller or answerer, and any non-exact answer, MUST fail closed without creating a grant or session.
 
 #### Scenario: Retry after refusal or revocation
 
 - **WHEN** the owner rejected an earlier request or revoked the previous grant and an eligible session calls again
 - **THEN** the Host presents a fresh consent request rather than reusing the old decision or grant
+
+#### Scenario: Concurrent consent request
+
+- **WHEN** a second consent request arrives for the same session while the first is waiting for the owner
+- **THEN** the Host refuses it with `owner-consent-pending` without showing another approval request
+
+#### Scenario: Missing caller or malformed answer
+
+- **WHEN** the calling agent is not a live authenticated root session, no answerer is available, or the returned answer is not exactly the single allow action
+- **THEN** the Host fails closed with a named consent error and creates no grant or session
