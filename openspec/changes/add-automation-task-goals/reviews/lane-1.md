@@ -4,8 +4,8 @@
 - Reviewer: preferred reviewer Codex (`subagent_codex`) was not callable in this session; earlier behavior review used fresh read-only Codex subagents, and the final repair rounds used fresh read-only Subagent fallback reviewers as permitted by reviewer routing (earlier Codex subagent sessions could not accept follow-ups). Latest review: Subagent fallback `agent-31`, read-only.
 - Redaction: no credentials, tokens, API keys, passwords, or secret values were present in the reviewed code or reviewer requests.
 - Reviewed commits: `1addfa184` (implementation), `762c6d680`, `41338637d`, `7cd2df582`, `becdcab8e`, `8e50ad316` (repairs and formatting), `be2975fb0` (final guard fixes), `4665cb685` (technical-pause restart backoff and fail-closed scheduled fallback)
-- Verdict: PASS at `3a37fc22c` (final source `4665cb685`, generated output `3a37fc22c`; fresh read-only reviewer `agent-31`, no findings)
-- Validation: 80 goal-loop tests passed across 4 files (runtime 54, pre-step 15, schedule-service 3, full-lifecycle 8); root TypeScript check `tsc -p tsconfig.check.json --incremental false` passed; Biome clean on changed goal-loop files; `pnpm gen:check` reports 928 generated files match; `pnpm validate:repo` scanned 2231 files with no problems; DSH remains pinned to `0.4.0-rc.1`.
+- Verdict: PASS at `3a37fc22c` (final source `4665cb685`, generated output `3a37fc22c`; fresh read-only reviewer `agent-31`, no findings). Goal-loop source and tests are unchanged by the later merge of `origin/main` (`1b49ea8e2`, rc125/DSH `0.4.0-rc.2`); the merged tree re-verified 80 goal-loop tests and the full gate on `d1edca6f9`.
+- Validation: 80 goal-loop tests passed across 4 files (runtime 54, pre-step 15, schedule-service 3, full-lifecycle 8); root TypeScript check `tsc -p tsconfig.check.json --incremental false` passed; Biome clean on changed goal-loop files; pre-merge `gen:check` reported 928 generated files match and `validate:repo` scanned 2231 files with no problems on DSH `0.4.0-rc.1`; post-merge gate on `d1edca6f9` reports 937 generated files match, 2261 files validated, build on DSH `0.4.0-rc.2`, and full affected suite exit 0.
 
 ## Findings and closure
 
