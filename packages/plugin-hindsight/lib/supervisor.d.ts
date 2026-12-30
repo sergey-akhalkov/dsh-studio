@@ -9,7 +9,7 @@ export interface StoreLayout {
 }
 export interface StoreProbeResult {
     readonly ok: boolean;
-    readonly reason?: 'corrupt' | 'locked' | 'unreadable';
+    readonly reason?: 'corrupt' | 'locked' | 'unreadable' | 'detached';
     readonly message?: string;
 }
 export interface ManagedChildProcess {
@@ -74,11 +74,17 @@ export interface HindsightSupervisorStatus {
 }
 export declare const STANDALONE_STORE_MARKER = ".dsh-hindsight-store.json";
 export declare const STANDALONE_LOCK_FILE = ".lock";
+export declare const STANDALONE_DETACHED_MARKER = ".dsh-hindsight-cluster-configured";
 export declare const CLUSTER_ACTIVATION_MARKER = "activation.json";
 export declare const MEMORY_PROVIDER_CREDENTIAL = "provider-credential";
 export declare const MEMORY_PROVIDER_QUOTA = "provider-quota";
 /** Resolve the mode-specific store without ever mixing standalone and cluster data. */
 export declare function resolveStoreLayout(rootDir: string, mode: HindsightMode, activationId?: string | null): StoreLayout;
+/** Preserve the standalone store untouched while explicitly detaching it for cluster mode. */
+export declare function detachStandaloneStore(rootDir: string, now?: () => Date): void;
+export declare function isStandaloneStoreDetached(rootDir: string): boolean;
+/** Explicit operator reconfiguration back to standalone; never called automatically. */
+export declare function clearStandaloneStoreDetachment(rootDir: string): boolean;
 /**
  * One plugin-owned Hindsight process. Cluster activations use fresh isolated
  * directories; standalone reopens its one durable store and never initializes

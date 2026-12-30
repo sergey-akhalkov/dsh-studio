@@ -7,6 +7,7 @@ import { resolveExportConfig } from './export-config.js';
 import { createExportScheduler } from './export-scheduler.js';
 export * from './activation.js';
 export * from './backup-sanitizer.js';
+export * from './bootstrap.js';
 export * from './effective-config.js';
 export { applyArchiveScope, BANK_METADATA_FILE, BANKS_DIR, bankFolderName, buildBankFiles, buildRepositoryIndex, INDEX_FILE, METADATA_SCHEMA_VERSION, parseBankMetadata, parseRepositoryIndex, sanitizeBankId, sha256Hex, TRANSFER_SCHEMA_VERSION, unsanitizeBankId, } from './export-archive.js';
 export { TransferClient } from './export-client.js';

@@ -1,11 +1,12 @@
 /** Hindsight process supervision, isolated stores and bounded health recovery. */
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, } from 'node:fs';
 import { connect } from 'node:net';
 import { join, resolve } from 'node:path';
 export const STANDALONE_STORE_MARKER = '.dsh-hindsight-store.json';
 export const STANDALONE_LOCK_FILE = '.lock';
+export const STANDALONE_DETACHED_MARKER = '.dsh-hindsight-cluster-configured';
 export const CLUSTER_ACTIVATION_MARKER = 'activation.json';
 export const MEMORY_PROVIDER_CREDENTIAL = 'provider-credential';
 export const MEMORY_PROVIDER_QUOTA = 'provider-quota';
@@ -53,6 +54,23 @@ export function resolveStoreLayout(rootDir, mode, activationId = null) {
         dataDir: join(base, 'data'),
         storeMarker: join(base, CLUSTER_ACTIVATION_MARKER),
     };
+}
+/** Preserve the standalone store untouched while explicitly detaching it for cluster mode. */
+export function detachStandaloneStore(rootDir, now = () => new Date()) {
+    const base = join(resolve(rootDir), 'standalone');
+    mkdirSync(base, { recursive: true });
+    writeFileSync(join(base, STANDALONE_DETACHED_MARKER), JSON.stringify({ schemaVersion: 1, mode: 'cluster', detachedAt: now().toISOString() }, null, 2), 'utf8');
+}
+export function isStandaloneStoreDetached(rootDir) {
+    return existsSync(join(resolve(rootDir), 'standalone', STANDALONE_DETACHED_MARKER));
+}
+/** Explicit operator reconfiguration back to standalone; never called automatically. */
+export function clearStandaloneStoreDetachment(rootDir) {
+    const marker = join(resolve(rootDir), 'standalone', STANDALONE_DETACHED_MARKER);
+    if (!existsSync(marker))
+        return false;
+    rmSync(marker, { force: true });
+    return true;
 }
 function defaultPortOccupied(host, port) {
     return new Promise((resolvePromise) => {
@@ -193,6 +211,13 @@ async function defaultHealthCheck(baseUrl, expectedVersion) {
 }
 function probeStandaloneStore(layout) {
     const standaloneRoot = resolve(layout.homeDir, '..');
+    if (existsSync(join(standaloneRoot, STANDALONE_DETACHED_MARKER))) {
+        return {
+            ok: false,
+            reason: 'detached',
+            message: 'standalone store is preserved but detached while this PC is configured for a cluster',
+        };
+    }
     const homeExists = existsSync(layout.homeDir);
     const dataExists = existsSync(layout.dataDir);
     if (!homeExists &&
@@ -316,6 +341,16 @@ export class HindsightSupervisor {
     }
     async prepareStandaloneLayout() {
         const layout = resolveStoreLayout(this.options.rootDir, 'standalone');
+        if (isStandaloneStoreDetached(this.options.rootDir)) {
+            return {
+                ok: false,
+                result: {
+                    ok: false,
+                    reason: 'detached',
+                    message: 'standalone store is preserved but detached while this PC is configured for a cluster',
+                },
+            };
+        }
         const probe = this.options.storeProbe ?? probeStandaloneStore;
         const exists = existsSync(join(resolve(this.options.rootDir), 'standalone'));
         if (!exists) {

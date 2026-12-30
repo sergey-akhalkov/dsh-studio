@@ -11,6 +11,7 @@ import { createExportScheduler } from './export-scheduler.js'
 
 export * from './activation.js'
 export * from './backup-sanitizer.js'
+export * from './bootstrap.js'
 export * from './effective-config.js'
 export type {
   ArchiveCounts,
