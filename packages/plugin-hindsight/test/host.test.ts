@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -2037,6 +2038,105 @@ describe('plugin-hindsight Host entry', () => {
       Object.assign(prototype, original)
       await controller.dispose()
       for (const dispose of disposers) dispose()
+    }
+  })
+
+  it('reports local Git helper access without a stored token and rejects a new node without access', async () => {
+    const root = tempDir()
+    const repoRoot = tempDir()
+    execFileSync('git', ['init', '--bare', join(repoRoot, 'remote.git')], { stdio: 'ignore' })
+    const uri = `file:///${join(repoRoot, 'remote.git').replaceAll('\\', '/')}`
+    const configPath = join(repoRoot, 'gitconfig')
+    writeFileSync(
+      configPath,
+      `[url "${uri}"]\n\tinsteadOf = https://github.com/acme/hindsight-memory.git\n`,
+      'utf8',
+    )
+    const previousGlobal = process.env.GIT_CONFIG_GLOBAL
+    const previousNoSystem = process.env.GIT_CONFIG_NOSYSTEM
+    process.env.GIT_CONFIG_GLOBAL = configPath
+    process.env.GIT_CONFIG_NOSYSTEM = '1'
+    const setupController = async (settings: typeof VALID_SETTINGS, nodeRoot: string) => {
+      const cluster = fakeCluster({ settings })
+      cluster.state.owners = {
+        'memory-writer': { ownerNodeId: 'pc-1', generation: 1, mode: 'normal' },
+      }
+      const secrets = new FakeSecrets()
+      secrets.addDescriptor('hindsight-memory/llm-api-key', true)
+      const { ctx, disposers, credentials } = fakeContext({
+        remoteAgentsCluster: cluster.service,
+        remoteAgentsSecrets: secrets,
+      })
+      const controller = new HindsightHostController(ctx, {
+        dataDir: nodeRoot,
+        gatewayPort: 0,
+        hindsightPort: 46_127,
+        autoStartRuntime: false,
+      })
+      await controller.prepare()
+      credentials.records.set(secretCredentialKey('hindsight-memory/llm-api-key'), {
+        kind: 'api-key',
+        key: 'sentinel-llm',
+      })
+      return { controller, disposers }
+    }
+    try {
+      const local = await setupController(VALID_SETTINGS, root)
+      try {
+        const raw = local.controller as unknown as {
+          activationReadiness(settings: typeof VALID_SETTINGS): Promise<{
+            llm: boolean
+            git: boolean
+            repository: boolean
+            runtime: boolean
+          }>
+        }
+        expect(await raw.activationReadiness(VALID_SETTINGS)).toEqual({
+          llm: true,
+          git: true,
+          repository: true,
+          runtime: true,
+        })
+        const status = await local.controller.workflow.getCredentialStatus()
+        expect(status.git).toMatchObject({ configured: true, source: 'local-helper' })
+      } finally {
+        await local.controller.dispose()
+        for (const dispose of local.disposers) dispose()
+      }
+
+      const missing = await setupController(
+        {
+          ...VALID_SETTINGS,
+          remote: { url: 'https://127.0.0.1:1/memory.git', branch: 'main' },
+        },
+        tempDir(),
+      )
+      try {
+        const raw = missing.controller as unknown as {
+          activationReadiness(settings: typeof VALID_SETTINGS): Promise<{
+            llm: boolean
+            git: boolean
+            repository: boolean
+            runtime: boolean
+          }>
+        }
+        expect(
+          await raw.activationReadiness({
+            ...VALID_SETTINGS,
+            remote: { url: 'https://127.0.0.1:1/memory.git', branch: 'main' },
+          }),
+        ).toMatchObject({ llm: true, git: false })
+        const status = await missing.controller.workflow.getCredentialStatus()
+        expect(status.git).toMatchObject({ configured: false })
+      } finally {
+        await missing.controller.dispose()
+        for (const dispose of missing.disposers) dispose()
+      }
+    } finally {
+      if (previousGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL
+      else process.env.GIT_CONFIG_GLOBAL = previousGlobal
+      if (previousNoSystem === undefined) delete process.env.GIT_CONFIG_NOSYSTEM
+      else process.env.GIT_CONFIG_NOSYSTEM = previousNoSystem
     }
   })
 

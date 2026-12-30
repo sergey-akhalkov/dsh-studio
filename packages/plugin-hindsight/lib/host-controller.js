@@ -92,6 +92,7 @@ export class HindsightHostController {
     mutationGateOwner;
     transitionQueue = Promise.resolve();
     disposed = false;
+    localGitAccessCache;
     lastPublished;
     mirrorLastSyncedAt;
     outageSince;
@@ -425,11 +426,49 @@ export class HindsightHostController {
             env.HINDSIGHT_API_LLM_API_KEY = llmKey;
         return env;
     }
-    async activationReadiness() {
-        const [llm, git] = await Promise.all([this.credentialValue('llm'), this.credentialValue('git')]);
+    async probeLocalGitAccess(settingsOverride, refresh = false) {
+        const settings = settingsOverride ?? this.activationSettings ?? this.workflowSettingsStore?.get().settings;
+        const url = settings?.remote.url;
+        const branch = settings?.remote.branch;
+        if (url == null || branch == null)
+            return { configured: false, source: 'none' };
+        const key = `${url}\u0000${branch}`;
+        const now = Date.now();
+        if (!refresh &&
+            this.localGitAccessCache?.key === key &&
+            now - this.localGitAccessCache.checkedAt < 15_000) {
+            return this.localGitAccessCache.value;
+        }
+        let value = { configured: false, source: 'none' };
+        try {
+            mkdirSync(join(this.dataRoot, 'state'), { recursive: true });
+            const result = await gitOutput(['ls-remote', '--heads', url, branch], {
+                cwd: join(this.dataRoot, 'state'),
+                timeoutMs: 10_000,
+                allowFailure: true,
+            });
+            if (result.code === 0) {
+                value = {
+                    configured: true,
+                    source: /^(?:ssh:\/\/|git@)/iu.test(url) ? 'ssh' : 'helper',
+                };
+            }
+        }
+        catch {
+            value = { configured: false, source: 'none' };
+        }
+        this.localGitAccessCache = { key, checkedAt: now, value };
+        return value;
+    }
+    async activationReadiness(settingsOverride) {
+        const [llm, gitToken] = await Promise.all([
+            this.credentialValue('llm'),
+            this.credentialValue('git'),
+        ]);
         return {
             llm: llm !== undefined,
-            git: git !== undefined,
+            git: gitToken !== undefined ||
+                (await this.probeLocalGitAccess(settingsOverride, true)).configured,
             repository: true,
             runtime: true,
         };
@@ -1310,7 +1349,7 @@ export class HindsightHostController {
             historyStore: this.historyStore,
             mergeApi: createHttpDocumentMergeApi(`http://127.0.0.1:${this.hindsightPort}`),
             resolveCommonAncestor: async (loser, winner) => await this.resolveCommonAncestor(deps.mirror, loser, winner),
-            requiredReadiness: async () => await this.activationReadiness(),
+            requiredReadiness: async () => await this.activationReadiness(settings),
             log: this.log,
         });
         const result = await bootstrap.bootstrap();
@@ -1450,7 +1489,7 @@ export class HindsightHostController {
             publisher: deps.publisher,
             webhookApi: deps.webhookApi,
             ownership: () => this.ownershipCheck(expectedOwner),
-            requiredReadiness: async () => await this.activationReadiness(),
+            requiredReadiness: async () => await this.activationReadiness(settings),
             historyStore: this.historyStore,
             mergeApi: createHttpDocumentMergeApi(`http://127.0.0.1:${this.hindsightPort}`),
             resolveCommonAncestor: async (loser, winner) => await this.resolveCommonAncestor(deps.mirror, loser, winner),
@@ -1653,6 +1692,7 @@ export class HindsightHostController {
             cluster: dynamicCluster,
             secrets: dynamicSecrets,
             secretValues: this.secretValueReader,
+            localGitAccess: async () => await this.probeLocalGitAccess(),
             runtimeReady: () => this.clusterMemoryServing(),
             repositoryReady: async () => ({ ok: this.clusterMemoryServing() }),
         });

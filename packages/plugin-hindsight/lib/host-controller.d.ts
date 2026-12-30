@@ -56,6 +56,7 @@ export declare class HindsightHostController {
     private mutationGateOwner;
     private transitionQueue;
     private disposed;
+    private localGitAccessCache;
     private lastPublished;
     private mirrorLastSyncedAt;
     private outageSince;
@@ -95,6 +96,7 @@ export declare class HindsightHostController {
     private withTransition;
     private credentialValue;
     private runtimeEnvironment;
+    private probeLocalGitAccess;
     private activationReadiness;
     private refreshDeliveredSidecars;
     private clusterDeps;
