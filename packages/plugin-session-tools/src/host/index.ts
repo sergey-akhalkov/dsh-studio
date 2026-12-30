@@ -3,6 +3,10 @@ import { join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { type AutomationPolicyRuntime, installAutomationPolicy } from './automation-policy.js'
 import { SessionSpawnAuthority } from './grant-authority.js'
+import {
+  type ConnectionLike,
+  registerOwnerAccessRoutes,
+} from './owner-access.js'
 import { OwnerConsentService, type UserQuestionsLike } from './owner-consent.js'
 import {
   registerRootSessionTools,
@@ -138,6 +142,18 @@ export function apply(rawCtx: Context, rawConfig?: unknown): void {
   }
   if (typeof ctx.inject === 'function') ctx.inject(['tools'], registerTools)
   else registerTools(ctx)
+
+  const setupOwnerAccessRoutes = (owner: HostContextLike): void => {
+    if (disposed) return
+    const connection = owner.get('connection') as ConnectionLike | undefined
+    if (connection?.fetch === undefined || typeof connection.fetch.register !== 'function') return
+    owner.effect?.(
+      () => registerOwnerAccessRoutes(connection, ownerConsent),
+      'session tools owner access routes',
+    )
+  }
+  if (typeof ctx.inject === 'function') ctx.inject(['connection'], setupOwnerAccessRoutes)
+  else setupOwnerAccessRoutes(ctx)
 
   ctx.effect?.(
     () => () => {
