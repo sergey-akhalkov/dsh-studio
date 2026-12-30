@@ -12,8 +12,10 @@ const MAX_OBJECTIVE_CHARS = 8_000;
 const MAX_DIRECT_EVIDENCE = 8;
 const MAX_SCHEDULE_EVIDENCE = 4;
 const GOAL_DEFERRED_MARKER = '<!-- dsh-studio:goal-deferred -->';
+const SCHEDULE_VIEW_TIMEOUT_MS = 2_000;
 const SCHEDULE_TASK_SUFFIX = 'Complete the entire scheduled task, including any follow-up instructions returned by tools and its completion contract.';
 const messageOf = (error) => error instanceof Error ? error.message : String(error);
+const signalAborted = (signal) => signal?.aborted === true;
 const delayFor = (failures) => Math.min(CAP_MS, BASE_MS * 2 ** Math.min(12, Math.max(0, failures - 1)));
 const isSubagent = (agent) => agent.session.header.origin === 'subagent' || agent.session.header.origin === 'side';
 const trim = (value, limit = 500) => value.length <= limit ? value : `${value.slice(0, limit)}…`;
@@ -1170,12 +1172,37 @@ export class GoalLoopRuntime {
         }
         yield* stream;
     }
-    async scheduleTargetKind(taskId) {
+    async scheduleTargetKind(taskId, signal) {
         const schedule = this.host.getSchedule?.();
         if (schedule === undefined || typeof schedule.view !== 'function')
             return undefined;
+        if (signal?.aborted === true)
+            return undefined;
+        let clearAbort = () => undefined;
+        let timer;
         try {
-            const view = await schedule.view({ id: taskId });
+            const boundary = new Promise((resolve) => {
+                timer = this.setTimer(() => resolve(undefined), SCHEDULE_VIEW_TIMEOUT_MS);
+                if (signal !== undefined) {
+                    const onAbort = () => resolve(undefined);
+                    signal.addEventListener('abort', onAbort, { once: true });
+                    clearAbort = () => signal.removeEventListener('abort', onAbort);
+                }
+            });
+            const view = await Promise.race([
+                Promise.resolve()
+                    .then(() => schedule.view?.({ id: taskId }))
+                    .catch((error) => {
+                    this.host.logger?.warn?.(`goal-loop: could not read Schedule task "${taskId}": ${messageOf(error)}`);
+                    return undefined;
+                }),
+                boundary,
+            ]);
+            if (timer !== undefined)
+                this.clearTimer(timer);
+            clearAbort();
+            if (signalAborted(signal))
+                return undefined;
             if (typeof view !== 'object' || view === null)
                 return undefined;
             const target = view.target;
@@ -1185,6 +1212,9 @@ export class GoalLoopRuntime {
             return typeof kind === 'string' ? kind : undefined;
         }
         catch (error) {
+            if (timer !== undefined)
+                this.clearTimer(timer);
+            clearAbort();
             this.host.logger?.warn?.(`goal-loop: could not read Schedule task "${taskId}": ${messageOf(error)}`);
             return undefined;
         }
@@ -1201,7 +1231,7 @@ export class GoalLoopRuntime {
             state.validating ||
             state.auditHold ||
             this.host.agents.get(agent.id) !== agent;
-        const kind = await this.scheduleTargetKind(trigger.taskId);
+        const kind = await this.scheduleTargetKind(trigger.taskId, signal);
         if (kind !== 'new' || stopped())
             return;
         const goal = this.readGoal(agent);
@@ -1242,7 +1272,7 @@ export class GoalLoopRuntime {
                 const parsed = parseScheduleReminder(outputText(message.content));
                 if (parsed === undefined)
                     continue;
-                if ((await this.scheduleTargetKind(parsed.taskId)) === 'new')
+                if ((await this.scheduleTargetKind(parsed.taskId, payload.signal)) === 'new')
                     candidates.push(parsed);
             }
             if (candidates.length === 0)
