@@ -454,6 +454,108 @@ describe('direct-message goal hook', () => {
     expect(nextCalled).toBe(1)
     expect(h.created).toEqual([])
   })
+
+  it('does not rearm after an owner Stop', async () => {
+    const h = new Harness()
+    await h.advance(0)
+    const resumes = h.resumes.length
+    h.current = goal({ activation: 'disarmed' })
+    h.roundStart()
+    h.roundEnd({ kind: 'aborted', reason: { kind: 'user' } })
+    h.direct('m1', 'status?')
+    h.model()
+    expect(h.resumes).toHaveLength(resumes)
+    expect(h.created).toEqual([])
+    expect(h.current.activation).toBe('disarmed')
+  })
+
+  it('keeps an in-flight audit hold and its retry wait across direct messages', async () => {
+    const h = new Harness()
+    await h.advance(0)
+    let resolveAudit!: (outcome: ValidatorOutcome) => void
+    h.validator = () =>
+      new Promise<ValidatorOutcome>((resolve) => {
+        resolveAudit = resolve
+      })
+    for (let i = 0; i < 8; i += 1) {
+      h.roundStart()
+      h.roundEnd()
+    }
+    await flush()
+    const resumes = h.resumes.length
+    expect(h.current.activation).toBe('disarmed')
+    h.direct('m1', 'status?')
+    h.model()
+    expect(h.resumes).toHaveLength(resumes)
+    expect(h.current.activation).toBe('disarmed')
+    resolveAudit({ kind: 'continue', reason: 'continue', nextAction: 'keep working' })
+    await flush()
+    expect(h.resumes).toHaveLength(resumes + 1)
+    expect(h.current.activation).toBe('armed')
+
+    const wait = new Harness()
+    await wait.advance(0)
+    wait.validator = async () => ({ kind: 'unavailable', detail: 'timeout' })
+    for (let i = 0; i < 8; i += 1) {
+      wait.roundStart()
+      wait.roundEnd()
+    }
+    await flush()
+    const waitingResumes = wait.resumes.length
+    expect(wait.current.activation).toBe('disarmed')
+    wait.direct('m1', 'status?')
+    wait.model()
+    expect(wait.resumes).toHaveLength(waitingResumes)
+    expect(wait.current.activation).toBe('disarmed')
+  })
+
+  it('bounds the pending trigger, objective, and turn evidence', () => {
+    const h = new Harness()
+    h.noGoal = true
+    h.direct('m1', 'x'.repeat(9_000))
+    h.model()
+    expect(h.created).toHaveLength(1)
+    expect(h.created[0]?.objective.length).toBeLessThanOrEqual(8_000)
+
+    const evidence = new Harness()
+    evidence.current = goal({
+      phase: 'blocked',
+      blockedReason: { code: 'validated-stop', message: 'Waiting for you: enter MFA' },
+    })
+    for (let i = 0; i < 10; i += 1) evidence.direct(`m${i}`, `message-${i}`)
+    evidence.model()
+    let captured: readonly string[] | undefined
+    evidence.validator = async (request) => {
+      captured = request.directMessages
+      return { kind: 'deny', reason: 'not resolved' }
+    }
+    return evidence.runtime
+      .preTool(
+        { name: 'update_goal', agent: evidence.agent, arguments: { action: 'resume' } } as never,
+        async () => ({ kind: 'enter', messages: [] }) as never,
+      )
+      .then(() => {
+        expect(captured).toHaveLength(8)
+        expect(captured).toContain('message-9')
+        expect(captured).not.toContain('message-0')
+      })
+  })
+
+  it('clears pending triggers on turn end and disposal', () => {
+    const ended = new Harness()
+    ended.noGoal = true
+    ended.direct('m1', 'do the work')
+    ended.event('turn/end', { reason: { kind: 'completed' } })
+    ended.model()
+    expect(ended.created).toEqual([])
+
+    const disposed = new Harness()
+    disposed.noGoal = true
+    disposed.direct('m1', 'do the work')
+    disposed.runtime.detach('session-1')
+    disposed.model()
+    expect(disposed.created).toEqual([])
+  })
 })
 
 describe('independent validation of model stops', () => {
@@ -816,6 +918,8 @@ describe('periodic independent audit', () => {
     expect(prompt).toContain('8 goal rounds completed since the last audit')
     expect(prompt).toContain('Verdict "continue" is required for difficulty')
     expect(prompt).toContain('Review findings, FAIL verdicts, missing tests')
+    expect(prompt).not.toContain('Completion with current evidence is also a stop')
+    expect(prompt).toContain('Completed work must use update_goal complete')
     expect(prompt).toContain('Fix flaky test')
     expect(prompt).toContain('write({"path":"a.ts"})')
     const message = correctiveMessage(continueVerdict, request.goal, request.diagnostics)

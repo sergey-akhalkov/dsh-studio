@@ -4,7 +4,10 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
+import * as CommandGoal from '@deepseek-ai/dsh-command-goal'
+import CommandRuntime from '@deepseek-ai/dsh-commands'
 import GoalService from '@deepseek-ai/dsh-goal'
+import * as GoalRoundDriver from '@deepseek-ai/dsh-goal-round-driver'
 import LlmRuntime, {
   createUserMessage,
   type GenerateOptions,
@@ -23,6 +26,7 @@ import {
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SessionStore from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import * as ToolGoal from '@deepseek-ai/dsh-tool-goal'
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -41,16 +45,46 @@ afterEach(async () => {
 class ScriptedAdapter extends LlmAdapter {
   readonly requests: GenerateOptions[] = []
   onRequest?: (options: GenerateOptions) => void
+  response?: (options: GenerateOptions, index: number) => readonly StreamChunk[]
 
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     this.requests.push(options)
     this.onRequest?.(options)
+    const chunks = this.response?.(options, this.requests.length - 1)
+    if (chunks !== undefined) {
+      for (const chunk of chunks) yield chunk
+      return
+    }
     yield { type: 'block-start', index: 0, blockType: 'text' }
     yield { type: 'text-delta', index: 0, text: 'Done.' }
     yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Done.' } }
     yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
     yield { type: 'finish', reason: { kind: 'stop' } }
   }
+}
+
+function textChunks(text: string): readonly StreamChunk[] {
+  return [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text },
+    { type: 'block-end', index: 0, block: { type: 'text', text } },
+    { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ]
+}
+
+function toolCallChunks(id: string, name: string, args: string): readonly StreamChunk[] {
+  return [
+    { type: 'block-start', index: 0, blockType: 'tool-call' },
+    { type: 'tool-call-delta', index: 0, id: id as never, name, argumentsDelta: args },
+    {
+      type: 'block-end',
+      index: 0,
+      block: { type: 'tool-call', id: id as never, name, arguments: args },
+    },
+    { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ]
 }
 
 class MemorySessionDataService extends SessionDataService {
@@ -75,7 +109,9 @@ class MemorySessionDataService extends SessionDataService {
   }
 }
 
-async function mountHost(): Promise<{
+async function mountHost(
+  options: { driver?: boolean; commands?: boolean; toolGoal?: boolean } = {},
+): Promise<{
   ctx: Context
   adapter: ScriptedAdapter
   dir: string
@@ -95,13 +131,36 @@ async function mountHost(): Promise<{
   await ctx.plugin(AgentLoop, {})
   const adapter = new ScriptedAdapter()
   ctx.llm.registerAdapter(['scripted'], adapter)
-  await ctx.plugin(GoalService, { defaultMaxGoalRounds: 1_000_000 })
+  await ctx.plugin(GoalService, { defaultMaxGoalRounds: 1 })
+  if (options.toolGoal === true) await ctx.plugin(ToolGoal, { blockedAfterConsecutiveRounds: 1 })
+  if (options.commands === true) {
+    await ctx.plugin(CommandRuntime)
+    await ctx.plugin(CommandGoal)
+  }
+  if (options.driver !== false) await ctx.plugin(GoalRoundDriver)
   await ctx.plugin(GoalLoop)
   return { ctx, adapter, dir }
 }
 
-async function addRoot(ctx: Context, dir: string) {
-  const sessionId = 'root-1' as SessionId
+function installAllowValidator(ctx: Context): void {
+  ;(ctx.provide as unknown as (name: string, value: unknown) => unknown)('subagents', {
+    getProvider: () => ({
+      name: 'spawn',
+      capabilities: { agentPreset: true, agentOptions: true },
+      inheritsParentContext: false,
+    }),
+    startActivation: async () => ({
+      result: Promise.resolve({
+        stopReason: 'completed',
+        output: [{ type: 'text', text: '{"verdict":"allow","reason":"user confirmed"}' }],
+      }),
+      dispose: async () => undefined,
+    }),
+  })
+}
+
+async function addRoot(ctx: Context, dir: string, id = 'root-1') {
+  const sessionId = id as SessionId
   await ctx.agents.create({
     sessionId,
     meta: { cwd: dir },
@@ -137,10 +196,10 @@ describe('published-message goal hook', () => {
 
     await sendDirect(agent, 'Do the work')
 
-    expect(adapter.requests).toHaveLength(1)
+    expect(adapter.requests).toHaveLength(2)
     expect(phaseAtRequest).toBe('active')
-    expect(ctx.goals.get(agent)?.phase).toBe('active')
-    expect(ctx.goals.get(agent)?.activation).toBe('armed')
+    expect(ctx.goals.get(agent)?.phase).toBe('blocked')
+    expect(ctx.goals.get(agent)?.blockedReason?.code).toBe('round-limit')
   })
 
   it('creates no goal when a downstream pre-step listener rejects the step', async () => {
@@ -198,5 +257,86 @@ describe('published-message goal hook', () => {
     expect(cancelled).toBe(true)
     expect(adapter.requests).toEqual([])
     expect(ctx.goals.get(agent)).toBeUndefined()
+  })
+
+  it('keeps two root sessions isolated', async () => {
+    const { ctx, adapter, dir } = await mountHost()
+    const first = await addRoot(ctx, dir, 'root-1')
+    const second = await addRoot(ctx, dir, 'root-2')
+
+    await sendDirect(first, 'First session work')
+
+    expect(ctx.goals.get(first)?.phase).toBe('blocked')
+    expect(ctx.goals.get(second)).toBeUndefined()
+    expect(adapter.requests.every((request) => request.sessionId === 'root-1')).toBe(true)
+  })
+
+  it('lets the explicit /goal resume command bypass the agent resume gate', async () => {
+    const { ctx, dir } = await mountHost({ driver: false, commands: true })
+    const agent = await addRoot(ctx, dir)
+    const created = ctx.goals.create(agent, { objective: 'Owner login task' })
+    ctx.goals.block(
+      agent,
+      { id: created.id, revision: created.revision },
+      {
+        code: 'validated-stop',
+        message: 'Waiting for you: enter MFA',
+      },
+    )
+    const execution = await (
+      ctx as unknown as {
+        commands: {
+          execute(
+            target: unknown,
+            line: string,
+            attachments: readonly unknown[],
+            signal: AbortSignal,
+          ): Promise<{ result: { kind: string } } | undefined>
+        }
+      }
+    ).commands.execute(agent, '/goal resume', [], new AbortController().signal)
+    expect(execution?.result.kind).toBe('success')
+    expect(ctx.goals.get(agent)?.phase).toBe('active')
+    expect(ctx.goals.get(agent)?.activation).toBe('armed')
+  })
+
+  it('keeps turn evidence through get_goal and a real update_goal resume', async () => {
+    const { ctx, adapter, dir } = await mountHost({ driver: false, toolGoal: true })
+    installAllowValidator(ctx)
+    const agent = await addRoot(ctx, dir)
+    const created = ctx.goals.create(agent, { objective: 'Owner login task' })
+    ctx.goals.block(
+      agent,
+      { id: created.id, revision: created.revision },
+      { code: 'validated-stop', message: 'Waiting for you: enter MFA' },
+    )
+    adapter.response = (_options, index) => {
+      if (index === 0) return toolCallChunks('call-get', 'get_goal', '{}')
+      if (index === 1) {
+        const current = ctx.goals.get(agent)
+        if (current === undefined) return textChunks('No goal')
+        return toolCallChunks(
+          'call-resume',
+          'update_goal',
+          JSON.stringify({
+            goal_id: current.id,
+            revision: current.revision,
+            action: 'resume',
+          }),
+        )
+      }
+      return textChunks('Resumed.')
+    }
+
+    await sendDirect(agent, 'I logged in; continue')
+
+    expect(adapter.requests).toHaveLength(3)
+    expect(ctx.goals.get(agent)?.phase).toBe('active')
+    expect(ctx.goals.get(agent)?.activation).toBe('armed')
+    const toolNames = agent.session
+      .snapshotEvents()
+      .filter((event) => event.type === 'tool/call')
+      .map((event) => (event.data as { name?: string }).name)
+    expect(toolNames).toEqual(expect.arrayContaining(['get_goal', 'update_goal']))
   })
 })

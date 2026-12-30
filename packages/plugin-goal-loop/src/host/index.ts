@@ -255,7 +255,8 @@ export function buildValidationPrompt(request: ValidationRequest): string {
     recent,
     '',
     'Rules:',
-    '- Verdict "stop" is valid ONLY if the next step truly needs a real user action or knowledge: a password/secret/2FA, payment, physical-world action, data held only by the user, or authority only the owner can grant; AND all independent work is exhausted. Completion with current evidence is also a stop.',
+    '- Verdict "stop" is valid ONLY if the next step truly needs a real user action or knowledge: a password/secret/2FA, payment, physical-world action, data held only by the user, or authority only the owner can grant; AND all independent work is exhausted.',
+    '- Completed work must use update_goal complete, not stop; if current evidence satisfies the objective, return continue with nextAction instructing the agent to mark it complete.',
     '- Review findings, FAIL verdicts, missing tests or scenarios, red CI, build failures, agent or task dependencies, rate limits, network/provider/tool errors, round limits, owner pause/Stop/clear, difficulty, uncertainty, and remaining work never justify a stop.',
     '- Verdict "continue" is required for difficulty, uncertainty, repeated failure, missing plan, context loss, rate limits, provider/tool/permission errors, wanting confirmation, or a long task. These never justify a stop.',
     '- For "continue", nextAction must be an exhaustive, concrete plan to resume now: what to do first, which tools/files to inspect, alternatives after the failed approach, what independent work is safe while waiting, and what not to repeat. Do not tell the model to pause or block.',
@@ -1006,7 +1007,12 @@ export class GoalLoopRuntime {
     if (sessionId === undefined) return next()
     const state = this.states.get(sessionId)
     if (state === undefined || state.disposed || state.pendingDirect.length === 0) return next()
-    if (options.signal?.aborted === true) {
+    if (
+      options.signal?.aborted === true ||
+      state.ownerStopped ||
+      state.validating ||
+      state.auditHold
+    ) {
       state.pendingDirect = []
       return next()
     }

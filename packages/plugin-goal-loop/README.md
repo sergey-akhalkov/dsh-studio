@@ -15,8 +15,8 @@ the plugin re-reads the current goal and owner controls:
   direct-message text;
 - `active` and `disarmed` -> `resume`;
 - `active` and `armed` -> leave unchanged;
-- `paused`, `validated-stop`, `round-limit`, and other technical blocks -> leave their
-  owner or retry policy intact.
+- `paused`, owner-stopped, audit-held, `validated-stop`, `round-limit`, and other technical
+  blocks -> leave their owner or retry policy intact.
 
 A rejected, removed, or failed pre-step publishes no direct message and creates no goal.
 An aborted model request is checked before mutation and clears the one-shot trigger.
