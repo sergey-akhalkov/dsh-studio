@@ -174,6 +174,6 @@ export declare class ReviewGate {
     }, next: () => AsyncIterable<T>): AsyncIterable<T>;
     onTurnStopping(agent: BridgeAgent): Promise<void>;
     dispose(): void;
-    archiveChange(change: string, archivedName?: string): void;
+    archiveChange(change: string, archivedName?: string, workspace?: string): void;
 }
 export {};

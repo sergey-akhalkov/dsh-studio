@@ -327,7 +327,12 @@ export class ReviewGate {
     }
     #restorePersistedOverlay(sessionId, change) {
         const overlay = this.#persistedOverlays.get(this.#overlayKey(sessionId, change));
-        if (overlay === undefined || this.overlays.get(sessionId, change) !== undefined)
+        if (overlay === undefined)
+            return;
+        const current = this.overlays.get(sessionId, change);
+        if (current === overlay)
+            return;
+        if (current !== undefined && current !== 'reviewing')
             return;
         this.overlays.restore(sessionId, change, overlay);
     }
@@ -1267,13 +1272,26 @@ export class ReviewGate {
         this.#seenChanges.clear();
         this.#archivedBySession.clear();
     }
-    archiveChange(change, archivedName) {
+    archiveChange(change, archivedName, workspace) {
+        const affected = [];
         for (const [sessionId, binding] of [...this.#bindings.entries()]) {
-            if (binding.change === change) {
-                this.clearSession(sessionId, archivedName ?? archivedNameFor(binding.workspace, change));
+            if (binding.change !== change)
+                continue;
+            if (workspace !== undefined && binding.workspace !== workspace)
+                continue;
+            affected.push(sessionId);
+            this.clearSession(sessionId, archivedName ?? archivedNameFor(binding.workspace, change));
+        }
+        if (workspace === undefined) {
+            this.overlays.clearChange(change);
+        }
+        else {
+            for (const entry of this.overlays.entries()) {
+                if (entry.change === change && affected.includes(entry.sessionId)) {
+                    this.overlays.clear(entry.sessionId, change);
+                }
             }
         }
-        this.overlays.clearChange(change);
     }
 }
 function listActiveChanges(workspace) {

@@ -56,4 +56,4 @@ export declare function registerRulebookRoute(ctx: Context, runtime: OpenSpecRun
  * owns the registrations. A host without `inject` (or an older host without
  * `connection.fetch`) keeps the runtime manager and registers no routes.
  */
-export declare function registerChangeRoute(ctx: Context, runtime: OpenSpecRuntimeManager, onArchived?: (name: string, archivedName?: string) => void, reviewGate?: ReviewGate): void;
+export declare function registerChangeRoute(ctx: Context, runtime: OpenSpecRuntimeManager, onArchived?: (name: string, archivedName?: string, workspace?: string) => void, reviewGate?: ReviewGate): void;

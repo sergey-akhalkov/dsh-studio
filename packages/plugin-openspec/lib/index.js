@@ -95,7 +95,7 @@ export function apply(ctx, config = {}) {
         },
         overlayStorage: createFileOverlayStorage(join(runtime.config?.cacheDir ?? join(tmpdir(), 'dsh-openspec-cache'), 'review-overlays.json')),
     });
-    registerChangeRoute(ctx, runtime, (name, archivedName) => reviewGate.archiveChange(name, archivedName), reviewGate);
+    registerChangeRoute(ctx, runtime, (name, archivedName, workspace) => reviewGate.archiveChange(name, archivedName, workspace), reviewGate);
     const agentsService = () => ctx.get('agents');
     const rebuildExisting = () => {
         try {
@@ -1314,7 +1314,7 @@ function registerRoutes(ctx, runtime, onArchived, reviewGate) {
                 catch {
                     archivedName = undefined;
                 }
-                onArchived?.(name, archivedName);
+                onArchived?.(name, archivedName, workspace);
                 return jsonResponse(200, {
                     ok: true,
                     version: reads.versionOf(workspace),
