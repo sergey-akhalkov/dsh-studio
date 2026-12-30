@@ -67,6 +67,8 @@ function sha256(bytes: string | Buffer): string {
 
 export interface FixtureOptions {
   includeHistory?: boolean
+  operations?: Array<Record<string, unknown>>
+  operationCount?: number
 }
 
 export interface FixtureBank {
@@ -111,6 +113,9 @@ function writeBank(
     webhook_count: 0,
     includes_history: options.includeHistory === true,
     attachment_count: 0,
+    ...(options.operations !== undefined
+      ? { operation_count: options.operationCount ?? options.operations.length }
+      : {}),
   }
   const files: Record<string, string> = {
     'manifest.json': JSON.stringify(manifest),
@@ -125,6 +130,9 @@ function writeBank(
   }
   if (options.includeHistory === true) {
     files['history/audit_log.json'] = '[]'
+  }
+  if (options.operations !== undefined) {
+    files['data/async_operations.json'] = JSON.stringify(options.operations)
   }
   for (const [path, content] of Object.entries(files)) {
     const absolute = join(dir, ...path.split('/'))
@@ -806,7 +814,45 @@ describe.skipIf(!hasPwsh)('restore-hindsight.ps1', () => {
         artifact: { schemaVersion: 1, entries: [{ ...validEntry, summary: null }] },
         message: 'operation-history.json contains an invalid inert entry',
       },
+      {
+        name: 'uppercase status value',
+        artifact: { schemaVersion: 1, entries: [{ ...validEntry, status: 'PENDING' }] },
+        message: 'operation-history.json contains an invalid inert entry',
+      },
+      {
+        name: 'wrong-case schema key',
+        artifact: { SchemaVersion: 1, entries: [] },
+        message: 'operation-history.json has an unsupported schema',
+      },
+      {
+        name: 'wrong-case entries key',
+        artifact: { schemaVersion: 1, Entries: [validEntry] },
+        message: 'operation-history.json has an unsupported schema',
+      },
     ]
+    for (const key of [
+      'operationId',
+      'taskType',
+      'bankId',
+      'createdAt',
+      'updatedAt',
+      'completedAt',
+      'attempts',
+      'webhookId',
+      'eventId',
+      'summary',
+      'status',
+    ]) {
+      const renamed: Record<string, unknown> = { ...validEntry }
+      const value = renamed[key]
+      delete renamed[key]
+      renamed[key.charAt(0).toUpperCase() + key.slice(1)] = value
+      cases.push({
+        name: `wrong-case ${key} key`,
+        artifact: { schemaVersion: 1, entries: [renamed] },
+        message: 'operation-history.json contains an invalid inert entry',
+      })
+    }
     for (const testCase of cases) {
       const root = tempDir()
       writeGeneration(root)
@@ -863,6 +909,41 @@ describe.skipIf(!hasPwsh)('restore-hindsight.ps1', () => {
       expect(api.banks.size).toBe(0)
       const deleted = api.requests.filter((request) => request.method === 'DELETE')
       expect(deleted).toHaveLength(1)
+    } finally {
+      await api.close()
+    }
+  })
+
+  it('restores a mixed legacy archive with finished and pending operations', async () => {
+    const root = tempDir()
+    writeFixture(root, [{ folder: 'bank-one', bankId: 'coding-agent::one' }], {
+      operations: [
+        {
+          operation_id: 'op-completed',
+          bank_id: 'coding-agent::one',
+          operation_type: 'retain',
+          status: 'completed',
+          created_at: '2026-10-29T12:00:00Z',
+        },
+        {
+          operation_id: 'op-pending',
+          bank_id: 'coding-agent::one',
+          operation_type: 'retain',
+          status: 'pending',
+          created_at: '2026-10-29T12:00:00Z',
+        },
+      ],
+      operationCount: 2,
+    })
+    const api = await startFakeApi({
+      banks: [],
+      counts: { operations_imported: 1 },
+    })
+    try {
+      const result = await runScript(['-From', root, '-ApiUrl', api.url])
+      expect(result.code, result.stderr).toBe(0)
+      expect(result.stdout).toContain("restored bank 'coding-agent::one' -> 'coding-agent::one'")
+      expect(importRequest(api)).toBeDefined()
     } finally {
       await api.close()
     }
