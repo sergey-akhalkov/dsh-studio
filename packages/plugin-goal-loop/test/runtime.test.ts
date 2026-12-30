@@ -67,6 +67,7 @@ class Harness {
   sent: Array<{ id: string; content: Array<{ text: string }>; source: { kind: string } }> = []
   events: Array<{ type: string; data: Record<string, unknown> }> = []
   scheduleKinds = new Map<string, string>()
+  scheduleView: ((request: { readonly id: string }) => Promise<unknown>) | undefined
   failScheduleView = false
   readEventsGate: Promise<void> | undefined
   failReadEvents = 0
@@ -166,6 +167,7 @@ class Harness {
         },
         getSchedule: () => ({
           view: async ({ id }: { readonly id: string }) => {
+            if (this.scheduleView !== undefined) return await this.scheduleView({ id })
             if (this.failScheduleView) throw new Error('schedule unavailable')
             const kind = this.scheduleKinds.get(id)
             return kind === undefined
@@ -1544,6 +1546,44 @@ describe('scheduled automation goals', () => {
     const objective = h.created[0]?.objective ?? ''
     expect(objective.length).toBeLessThanOrEqual(8_000)
     expect(objective).toContain('follow-up instructions returned by tools')
+  })
+
+  it('bounds Schedule lookup and cancels it without late mutation', async () => {
+    const timedOut = new Harness()
+    timedOut.noGoal = true
+    timedOut.scheduleView = () => new Promise(() => undefined)
+    timedOut.schedule('m1', 'task-1', occurrence, 'Do the work')
+    const pending = timedOut.modelAsync()
+    await flush()
+    await timedOut.advance(2_000)
+    const result = await pending
+    expect(result.nextCalled).toBe(1)
+    expect(timedOut.created).toEqual([])
+
+    let releaseLate!: (value: unknown) => void
+    const late = new Promise<unknown>((resolve) => {
+      releaseLate = resolve
+    })
+    const cancelled = new Harness()
+    cancelled.noGoal = true
+    cancelled.scheduleView = () => late
+    cancelled.schedule('m1', 'task-1', occurrence, 'Do the work')
+    const abort = new AbortController()
+    const stream = cancelled.runtime.onLlmStream(
+      { sessionId: 'session-1', signal: abort.signal },
+      () => (async function* () {})(),
+    )
+    const consumed = (async () => {
+      for await (const _chunk of stream) {
+        // consume
+      }
+    })()
+    await flush()
+    abort.abort()
+    await consumed
+    releaseLate({ id: 'task-1', target: { kind: 'new' } })
+    await flush()
+    expect(cancelled.created).toEqual([])
   })
 
   it('applies durable classification to an already-attached restored agent', async () => {

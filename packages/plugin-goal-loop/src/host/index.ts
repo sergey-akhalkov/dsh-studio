@@ -30,6 +30,7 @@ const MAX_OBJECTIVE_CHARS = 8_000
 const MAX_DIRECT_EVIDENCE = 8
 const MAX_SCHEDULE_EVIDENCE = 4
 const GOAL_DEFERRED_MARKER = '<!-- dsh-studio:goal-deferred -->'
+const SCHEDULE_VIEW_TIMEOUT_MS = 2_000
 const SCHEDULE_TASK_SUFFIX =
   'Complete the entire scheduled task, including any follow-up instructions returned by tools and its completion contract.'
 export interface GoalLoopHost {
@@ -176,6 +177,7 @@ interface Memory {
 
 const messageOf = (error: unknown): string =>
   error instanceof Error ? error.message : String(error)
+const signalAborted = (signal: AbortSignal | undefined): boolean => signal?.aborted === true
 const delayFor = (failures: number): number =>
   Math.min(CAP_MS, BASE_MS * 2 ** Math.min(12, Math.max(0, failures - 1)))
 const isSubagent = (agent: Agent): boolean =>
@@ -1410,19 +1412,48 @@ export class GoalLoopRuntime {
     yield* stream
   }
 
-  private async scheduleTargetKind(taskId: string): Promise<string | undefined> {
+  private async scheduleTargetKind(
+    taskId: string,
+    signal?: AbortSignal,
+  ): Promise<string | undefined> {
     const schedule = this.host.getSchedule?.() as
       | { view?: (request: { id: string }) => Promise<unknown> }
       | undefined
     if (schedule === undefined || typeof schedule.view !== 'function') return undefined
+    if (signal?.aborted === true) return undefined
+    let clearAbort = (): void => undefined
+    let timer: unknown
     try {
-      const view = await schedule.view({ id: taskId })
+      const boundary = new Promise<undefined>((resolve) => {
+        timer = this.setTimer(() => resolve(undefined), SCHEDULE_VIEW_TIMEOUT_MS)
+        if (signal !== undefined) {
+          const onAbort = (): void => resolve(undefined)
+          signal.addEventListener('abort', onAbort, { once: true })
+          clearAbort = () => signal.removeEventListener('abort', onAbort)
+        }
+      })
+      const view = await Promise.race([
+        Promise.resolve()
+          .then(() => schedule.view?.({ id: taskId }))
+          .catch((error: unknown) => {
+            this.host.logger?.warn?.(
+              `goal-loop: could not read Schedule task "${taskId}": ${messageOf(error)}`,
+            )
+            return undefined
+          }),
+        boundary,
+      ])
+      if (timer !== undefined) this.clearTimer(timer)
+      clearAbort()
+      if (signalAborted(signal)) return undefined
       if (typeof view !== 'object' || view === null) return undefined
       const target = (view as { target?: unknown }).target
       if (typeof target !== 'object' || target === null) return undefined
       const kind = (target as { kind?: unknown }).kind
       return typeof kind === 'string' ? kind : undefined
     } catch (error) {
+      if (timer !== undefined) this.clearTimer(timer)
+      clearAbort()
       this.host.logger?.warn?.(
         `goal-loop: could not read Schedule task "${taskId}": ${messageOf(error)}`,
       )
@@ -1446,7 +1477,7 @@ export class GoalLoopRuntime {
       state.validating ||
       state.auditHold ||
       this.host.agents.get(agent.id) !== agent
-    const kind = await this.scheduleTargetKind(trigger.taskId)
+    const kind = await this.scheduleTargetKind(trigger.taskId, signal)
     if (kind !== 'new' || stopped()) return
     const goal = this.readGoal(agent)
     if (goal?.phase === 'active' && goal.activation === 'disarmed') {
@@ -1488,7 +1519,8 @@ export class GoalLoopRuntime {
         if (message.source?.kind !== 'schedule') continue
         const parsed = parseScheduleReminder(outputText(message.content))
         if (parsed === undefined) continue
-        if ((await this.scheduleTargetKind(parsed.taskId)) === 'new') candidates.push(parsed)
+        if ((await this.scheduleTargetKind(parsed.taskId, payload.signal)) === 'new')
+          candidates.push(parsed)
       }
       if (candidates.length === 0) return next()
       const events = await readSessionEvents(payload.agent)
