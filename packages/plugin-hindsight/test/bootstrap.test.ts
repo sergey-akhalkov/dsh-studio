@@ -212,7 +212,7 @@ function fakePublisher(
 class FakeBootstrapRuntime implements BootstrapRuntime {
   readonly events: string[]
   readonly instanceIds: string[] = []
-  readonly imports: Array<{ bankId: string; entries: Map<string, Uint8Array> }> = []
+  readonly imports: Array<{ bankId: string; entries: ReadonlyMap<string, Uint8Array> }> = []
   readonly queueRows: unknown[] = []
   readonly workerDeliveries: unknown[] = []
   expected: ExpectedComposition | undefined

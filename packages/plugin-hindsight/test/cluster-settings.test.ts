@@ -214,7 +214,7 @@ function makeNode(
     isRevoked?: () => boolean
     localGitAccess?: () => LocalGitAccess
     runtimeReady?: () => boolean
-    repositoryReady?: () => { ok: boolean }
+    repositoryReady?: () => Promise<{ ok: boolean }>
   } = {},
 ) {
   const secrets = new FakeSecrets(hub, options.nodeId ?? 'pc-2')
@@ -228,7 +228,7 @@ function makeNode(
     secrets,
     secretValues: reader,
     runtimeReady: options.runtimeReady ?? (() => true),
-    repositoryReady: options.repositoryReady ?? (() => ({ ok: true })),
+    repositoryReady: options.repositoryReady ?? (async () => ({ ok: true })),
     ...(options.isRevoked === undefined ? {} : { isRevoked: options.isRevoked }),
     ...(options.localGitAccess === undefined ? {} : { localGitAccess: options.localGitAccess }),
     statePath: join(root, options.nodeId ?? 'pc-2', 'settings.json'),
@@ -331,7 +331,7 @@ describe('replicated Hindsight settings and secret readiness', () => {
         secret: 'sentinel-rotated-secret',
       }),
     ])
-    expect(after.retainedWebhookRefs.sort()).toEqual(['wd_ref1', 'wd_ref2'])
+    expect([...after.retainedWebhookRefs].sort()).toEqual(['wd_ref1', 'wd_ref2'])
     expect(after.unreferencedWebhookRefs).toEqual(['wd_ref2'])
     expect(after.required.coreReady).toBe(true)
 

@@ -252,7 +252,7 @@ function fakeMirror(
 class FakeRuntime implements ActivationRuntime {
   readonly events: string[] = []
   readonly instanceIds: string[] = []
-  readonly imports: Array<{ bankId: string; entries: Map<string, Uint8Array> }> = []
+  readonly imports: Array<{ bankId: string; entries: ReadonlyMap<string, Uint8Array> }> = []
   readonly hindsightRows: Record<string, unknown>[] = []
   readonly queueRows: Record<string, unknown>[] = []
   readonly workerDeliveries: Record<string, unknown>[] = []

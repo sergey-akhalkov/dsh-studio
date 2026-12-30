@@ -1,13 +1,14 @@
 import type { Context } from '@deepseek-ai/cordis';
-import type { ExportConfig } from './export-config.js';
+import { type HindsightHostConfig, HindsightHostController } from './host-controller.js';
 export * from './activation.js';
+export * from './activation-runtime.js';
+export * from './backup-cycle.js';
 export * from './backup-sanitizer.js';
 export * from './bootstrap.js';
 export * from './cluster-settings.js';
-export * from './diagnostics.js';
-export * from './settings-workflow.js';
-export * from './settings-routes.js';
 export * from './conflict-merge.js';
+export * from './credentials.js';
+export * from './diagnostics.js';
 export * from './effective-config.js';
 export type { ArchiveCounts, ArchiveScopeOptions, BankExportMetadata, RepositoryIndex, RepositoryIndexEntry, } from './export-archive.js';
 export { applyArchiveScope, BANK_METADATA_FILE, BANKS_DIR, bankFolderName, buildBankFiles, buildRepositoryIndex, INDEX_FILE, METADATA_SCHEMA_VERSION, parseBankMetadata, parseRepositoryIndex, sanitizeBankId, sha256Hex, TRANSFER_SCHEMA_VERSION, unsanitizeBankId, } from './export-archive.js';
@@ -29,55 +30,23 @@ export { acquireSnapshotLock, DEFAULT_LOCK_STALE_MS, LOCK_FILE, normalizedConten
 export type { ArchiveEntries } from './export-zip.js';
 export { packArchive, unpackArchive } from './export-zip.js';
 export * from './gateway.js';
+export * from './host-controller.js';
 export * from './runtime-manager.js';
+export * from './settings-routes.js';
 export * from './settings-schema.js';
+export * from './settings-workflow.js';
 export * from './snapshot-version.js';
 export * from './supervisor.js';
 export * from './webhook-delivery-sidecar.js';
 /** Cordis plugin name, equal to the package name. */
 export declare const name = "@dsh-studio/plugin-hindsight";
-/** The official plugin binds the agent lifecycle events. */
-export declare const inject: string[];
-export interface HindsightConfig {
-    serverMode?: 'cloud' | 'self-hosted' | 'daemon';
-    apiUrl?: string;
-    /** Start the installed local daemon when a local self-hosted server is down. Default true. */
-    autostart?: boolean;
-    /** Durable JSON export of every memory bank; on by default. */
-    export?: ExportConfig;
-}
-export interface MachineConfig {
-    serverMode?: string;
-    apiUrl?: string;
-    disabled?: boolean;
-    autostart?: boolean;
-    harnesses?: Record<string, MachineConfig>;
-    paths?: Record<string, MachineConfig>;
-    banks?: Record<string, MachineConfig>;
-}
-/** Whether a URL addresses the machine itself. */
-export declare function isLoopbackUrl(apiUrl: string | undefined): boolean;
-/** Whether a URL is the managed hindsight-embed default profile endpoint. */
-export declare function isManagedEndpoint(apiUrl: string | undefined): boolean;
+/** The official plugin binds the agent lifecycle events when dynamically loaded. */
+export declare const inject: readonly string[];
+export type HindsightConfig = HindsightHostConfig;
+export { HindsightHostController };
 /**
- * Autostart only for an explicitly local self-hosted connection, unless the
- * row or machine-local config disables it. The upstream file wins over the
- * environment and the row.
+ * Generate the effective loopback-gateway config before dynamically importing
+ * the official Hindsight client. The Host owns the managed runtime, gateway,
+ * replicated settings/readiness, routes and status-first Settings surface.
  */
-export declare function shouldAutostart(config: HindsightConfig, machine?: MachineConfig): boolean;
-/**
- * The command that starts the installed local daemon: the installer's start
- * script when it exists on Windows (it selects the default profile and the TLS
- * bundle even when the uv tool is off PATH), otherwise the tool itself.
- */
-export declare function daemonStartCommand(platform: NodeJS.Platform, startScript: string, scriptExists: boolean): {
-    command: string;
-    args: string[];
-};
-/**
- * Apply the row's connection defaults as environment fallbacks, then start the
- * official plugin. The upstream config file wins over these values, and an
- * explicit environment variable is never overwritten. The export scheduler is
- * a timer plus two lifecycle hooks: no tool, command, or prompt surface.
- */
-export declare function apply(ctx: Context, config?: HindsightConfig): void;
+export declare function apply(rawCtx: Context, config?: HindsightConfig): Promise<void>;

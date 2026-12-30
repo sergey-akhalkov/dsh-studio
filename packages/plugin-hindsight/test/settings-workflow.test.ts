@@ -180,18 +180,13 @@ describe('Hindsight settings workflow', () => {
     })
     expect(JSON.stringify(handle)).not.toContain('proof')
     expect(h.broker.beginCalls).toHaveLength(1)
+    const validatedProposed = validateHindsightSettings(proposed)
+    if (!validatedProposed.ok) throw new Error('invalid proposed fixture')
     expect(h.broker.beginCalls[0]).toMatchObject({
       action: 'hindsight.settings.update',
       targetNode: 'pc-1',
       revision: 1,
-      payloadHash: hindsightSettingsProofHash(
-        'home',
-        validateHindsightSettings(proposed).ok
-          ? (validateHindsightSettings(proposed) as { settings: never }).settings
-          : (undefined as never),
-        1,
-        'pc-1',
-      ),
+      payloadHash: hindsightSettingsProofHash('home', validatedProposed.settings, 1, 'pc-1'),
     })
     expect(h.broker.beginCalls[0]?.nonce).toBeTruthy()
     expect(h.cluster?.writes).toHaveLength(0)

@@ -61,7 +61,7 @@ export interface HindsightOwnerApprovalPort {
     authorize<T>(requestId: string, expectedInput: HindsightOwnerApprovalRequest, operation: (proof: unknown) => T | Promise<T>): Promise<T>;
 }
 export interface HindsightStatusSourceSnapshot {
-    readonly state?: Exclude<HindsightPageState, 'first-run'>;
+    readonly state?: HindsightPageState;
     readonly ready?: boolean;
     readonly health?: HindsightHealthState;
     readonly runtimeVersion?: string;

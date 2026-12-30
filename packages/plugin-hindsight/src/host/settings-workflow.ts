@@ -107,7 +107,7 @@ export interface HindsightOwnerApprovalPort {
 }
 
 export interface HindsightStatusSourceSnapshot {
-  readonly state?: Exclude<HindsightPageState, 'first-run'>
+  readonly state?: HindsightPageState
   readonly ready?: boolean
   readonly health?: HindsightHealthState
   readonly runtimeVersion?: string
@@ -541,7 +541,7 @@ export class HindsightSettingsWorkflow {
     let state: HindsightPageState
     let ready = false
     let stateReason = source.stateReason
-    if (!this.standalone && !settingsView.initialized) {
+    if (!this.standalone && (source.state === 'first-run' || !settingsView.initialized)) {
       state = 'first-run'
       ready = false
       stateReason = undefined

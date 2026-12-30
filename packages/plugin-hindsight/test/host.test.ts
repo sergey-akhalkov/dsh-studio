@@ -1,266 +1,282 @@
-import { spawn } from 'node:child_process'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+const officialState = vi.hoisted(() => ({
+  calls: 0,
+  configPathAtApply: '',
+  configAtApply: undefined as Record<string, unknown> | undefined,
+}))
+
+vi.mock('@vectorize-io/hindsight-coding-agents/dsh', () => ({
+  apply: async () => {
+    officialState.calls += 1
+    officialState.configPathAtApply = process.env.HINDSIGHT_CONFIG ?? ''
+    officialState.configAtApply = JSON.parse(
+      readFileSync(officialState.configPathAtApply, 'utf8'),
+    ) as Record<string, unknown>
+  },
+}))
+
 import {
   apply,
-  daemonStartCommand,
+  HindsightHostController,
+  type HindsightOwnerApprovalPort,
+  type HindsightOwnerApprovalRequest,
   inject,
-  isLoopbackUrl,
-  isManagedEndpoint,
   name,
-  shouldAutostart,
 } from '../lib/index.js'
+import { FakeOwnerBroker, VALID_SETTINGS } from './settings-harness.js'
 
-vi.mock('node:child_process', () => ({ spawn: vi.fn() }))
-
-const originalMode = process.env.HINDSIGHT_SERVER_MODE
-const originalUrl = process.env.HINDSIGHT_API_URL
-const originalDisabled = process.env.HINDSIGHT_DISABLED
+const tempDirs: string[] = []
 const originalConfig = process.env.HINDSIGHT_CONFIG
-const originalExportConfig = process.env.HINDSIGHT_EXPORT_CONFIG
-
-const exportConfigPath = join(
-  mkdtempSync(join(tmpdir(), 'hindsight-export-host-')),
-  'hindsight-export.json',
-)
-
-interface FakeContext {
-  listeners: Map<string, Array<(payload: { status: string }) => void>>
-  disposers: Array<() => void>
-  on(name: string, listener: (payload: { status: string }) => void): void
-  inject(): void
-  effect(execute: () => (() => void) | undefined): void
-}
-
-function fakeContext(): FakeContext {
-  const ctx: FakeContext = {
-    listeners: new Map(),
-    disposers: [],
-    on(name, listener) {
-      const list = ctx.listeners.get(name) ?? []
-      list.push(listener)
-      ctx.listeners.set(name, list)
-    },
-    inject: () => undefined,
-    effect(execute) {
-      const disposer = execute()
-      if (typeof disposer === 'function') ctx.disposers.push(disposer)
-    },
-  }
-  return ctx
-}
-
-function dispatchIdle(ctx: FakeContext): void {
-  for (const listener of ctx.listeners.get('agent/status') ?? []) listener({ status: 'idle' })
-}
-
-beforeEach(() => {
-  delete process.env.HINDSIGHT_SERVER_MODE
-  delete process.env.HINDSIGHT_API_URL
-  delete process.env.HINDSIGHT_DISABLED
-  process.env.HINDSIGHT_EXPORT_CONFIG = exportConfigPath
-  writeFileSync(exportConfigPath, JSON.stringify({ enabled: false }))
-  vi.clearAllMocks()
-})
 
 afterEach(() => {
-  if (originalMode === undefined) delete process.env.HINDSIGHT_SERVER_MODE
-  else process.env.HINDSIGHT_SERVER_MODE = originalMode
-  if (originalUrl === undefined) delete process.env.HINDSIGHT_API_URL
-  else process.env.HINDSIGHT_API_URL = originalUrl
-  if (originalDisabled === undefined) delete process.env.HINDSIGHT_DISABLED
-  else process.env.HINDSIGHT_DISABLED = originalDisabled
+  for (const directory of tempDirs.splice(0)) rmSync(directory, { recursive: true, force: true })
   if (originalConfig === undefined) delete process.env.HINDSIGHT_CONFIG
   else process.env.HINDSIGHT_CONFIG = originalConfig
-  if (originalExportConfig === undefined) delete process.env.HINDSIGHT_EXPORT_CONFIG
-  else process.env.HINDSIGHT_EXPORT_CONFIG = originalExportConfig
-  vi.useRealTimers()
-  vi.unstubAllGlobals()
+  officialState.calls = 0
+  officialState.configPathAtApply = ''
+  officialState.configAtApply = undefined
 })
 
-describe('plugin-hindsight', () => {
-  it('exports the package identity and the agent lifecycle dependency', () => {
+function tempDir(): string {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-hindsight-host-'))
+  tempDirs.push(directory)
+  return directory
+}
+
+class FakeCredentials {
+  readonly env = new Map<string, string>()
+  readonly records = new Map<string, { kind?: string; key?: string; payload?: unknown }>()
+
+  async describe(reference: string) {
+    return { configured: this.env.has(reference), writable: true }
+  }
+
+  async set(reference: string, value: string) {
+    this.env.set(reference, value)
+  }
+
+  async describeRecord(key: string) {
+    return { configured: this.records.has(key), writable: true }
+  }
+
+  async readRecord(key: string) {
+    return this.records.get(key)
+  }
+
+  async modifyRecord(
+    key: string,
+    mutate: (
+      current: { kind?: string; key?: string; payload?: unknown } | undefined,
+    ) =>
+      | Promise<{ kind?: string; key?: string; payload?: unknown } | undefined>
+      | { kind?: string; key?: string; payload?: unknown }
+      | undefined,
+  ) {
+    const next = await mutate(this.records.get(key))
+    if (next !== undefined) this.records.set(key, next)
+    return next
+  }
+}
+
+function fakeContext(services: Record<string, unknown> = {}) {
+  const routes: Array<{ kind: string; path: string; auth: string; handler: unknown }> = []
+  const disposers: Array<() => void> = []
+  const credentials = new FakeCredentials()
+  const ctx = {
+    get(name: string) {
+      if (name === 'credentials') return credentials
+      if (name === 'webServer') {
+        return {
+          register(route: { kind: string; path: string; auth: string; handler: unknown }) {
+            routes.push(route)
+            return () => undefined
+          },
+        }
+      }
+      return services[name]
+    },
+    effect(callback: () => (() => void) | undefined) {
+      const dispose = callback()
+      if (typeof dispose === 'function') disposers.push(dispose)
+      return dispose
+    },
+  }
+  return { ctx, routes, disposers, credentials }
+}
+
+describe('plugin-hindsight Host entry', () => {
+  it('writes effective loopback config before dynamically importing the official client and registers routes', async () => {
+    const root = tempDir()
+    const { ctx, routes, disposers, credentials } = fakeContext()
+    await apply(ctx as never, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_111,
+      autoStartRuntime: false,
+    })
     expect(name).toBe('@dsh-studio/plugin-hindsight')
-    expect(inject).toContain('agents')
-    expect(typeof apply).toBe('function')
-  })
-
-  it('applies the row defaults only when the environment is unset', () => {
-    apply(fakeContext() as never, {
+    expect(Array.isArray(inject)).toBe(true)
+    expect(officialState.calls).toBe(1)
+    expect(officialState.configPathAtApply.startsWith(root)).toBe(true)
+    expect(officialState.configAtApply).toMatchObject({
       serverMode: 'self-hosted',
-      apiUrl: 'http://127.0.0.1:8888',
-      autostart: false,
+      apiUrl: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+$/u),
+      autoUpdate: false,
     })
-    expect(process.env.HINDSIGHT_SERVER_MODE).toBe('self-hosted')
-    expect(process.env.HINDSIGHT_API_URL).toBe('http://127.0.0.1:8888')
+    expect(officialState.configAtApply?.apiToken).toBeUndefined()
+    expect(routes.some((route) => route.path === '/plugins/dsh-studio-hindsight/status')).toBe(true)
+    expect(routes.every((route) => route.kind === 'exact' && route.auth === 'required')).toBe(true)
+    expect(credentials.records.size).toBe(0)
+    for (const dispose of disposers) dispose()
+  })
 
-    process.env.HINDSIGHT_SERVER_MODE = 'cloud'
-    process.env.HINDSIGHT_API_URL = 'https://example.invalid'
-    apply(fakeContext() as never, {
-      serverMode: 'self-hosted',
-      apiUrl: 'http://127.0.0.1:8888',
-      autostart: false,
+  it('starts a loopback gateway and keeps status unavailable until the managed runtime verifies', async () => {
+    const root = tempDir()
+    const { ctx, disposers, credentials } = fakeContext()
+    const controller = new HindsightHostController(ctx, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_112,
+      autoStartRuntime: false,
     })
-    expect(process.env.HINDSIGHT_SERVER_MODE).toBe('cloud')
-    expect(process.env.HINDSIGHT_API_URL).toBe('https://example.invalid')
+    await controller.prepare()
+    try {
+      expect(controller.gatewayUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/u)
+      expect(controller.effectiveConfigPath).toContain(root)
+      const gateway = await fetch(`${controller.gatewayUrl}/v1/default/banks/demo/config`)
+      expect(gateway.status).toBe(503)
+      expect(await gateway.json()).toMatchObject({
+        ok: false,
+        error: { code: 'owner-unavailable' },
+      })
+      const status = await controller.workflow.getStatus()
+      expect(status).toMatchObject({
+        policy: 'standalone',
+        ready: false,
+        state: 'unavailable',
+        readOnly: false,
+      })
+      expect(status.fullBackupContents.length).toBeGreaterThan(0)
+      const credentialStatus = await controller.workflow.getCredentialStatus()
+      expect(credentialStatus.llm.configured).toBe(false)
+      expect(credentialStatus.git.configured).toBe(false)
+      const written = await controller.workflow.writeStandaloneCredential(
+        'llm',
+        'sentinel-host-llm',
+      )
+      expect(written.status.configured).toBe(true)
+      expect(credentials.env.get('HINDSIGHT_API_LLM_API_KEY')).toBe('sentinel-host-llm')
+      const saved = await controller.workflow.saveStandaloneSettings({
+        settings: {
+          ...VALID_SETTINGS,
+          remote: { url: null, branch: null },
+          backup: { scheduleMinutes: 5 },
+        },
+        expectedRevision: 0,
+      })
+      expect(saved).toMatchObject({ revision: 1, initialized: true })
+    } finally {
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
+    }
   })
 
-  it('recognizes loopback endpoints and the managed IPv4 default-profile endpoint', () => {
-    expect(isLoopbackUrl('http://127.0.0.1:8888')).toBe(true)
-    expect(isLoopbackUrl('http://localhost:8888')).toBe(true)
-    expect(isLoopbackUrl('http://[::1]:8888')).toBe(true)
-    expect(isLoopbackUrl('https://example.invalid')).toBe(false)
-    expect(isLoopbackUrl(undefined)).toBe(false)
-    expect(isManagedEndpoint('http://127.0.0.1:8888')).toBe(true)
-    expect(isManagedEndpoint('http://localhost:8888')).toBe(false)
-    expect(isManagedEndpoint('http://[::1]:8888')).toBe(false)
-    expect(isManagedEndpoint('http://127.0.0.1:9999')).toBe(false)
-    expect(isManagedEndpoint('https://127.0.0.1:8888')).toBe(false)
-    expect(isManagedEndpoint(undefined)).toBe(false)
-  })
-
-  it('autostarts only a self-hosted connection at the managed endpoint by default', () => {
-    const local = { serverMode: 'self-hosted' as const, apiUrl: 'http://127.0.0.1:8888' }
-    expect(shouldAutostart(local, {})).toBe(true)
-    expect(shouldAutostart({ ...local, autostart: false }, {})).toBe(false)
-    expect(shouldAutostart({ ...local, serverMode: 'cloud' }, {})).toBe(false)
-    expect(shouldAutostart({ ...local, serverMode: 'daemon' }, {})).toBe(false)
-    expect(shouldAutostart({ ...local, apiUrl: 'https://example.invalid' }, {})).toBe(false)
-    expect(shouldAutostart({ ...local, apiUrl: 'http://localhost:8888' }, {})).toBe(false)
-    expect(shouldAutostart({ ...local, apiUrl: 'http://[::1]:8888' }, {})).toBe(false)
-    expect(shouldAutostart({ ...local, apiUrl: 'http://127.0.0.1:9999' }, {})).toBe(false)
-    expect(shouldAutostart(local, { autostart: false })).toBe(false)
-    expect(shouldAutostart(local, { disabled: true })).toBe(false)
-    expect(shouldAutostart(local, { serverMode: 'cloud' })).toBe(false)
-  })
-
-  it('lets explicit environment values override row fallbacks', () => {
-    const local = { serverMode: 'self-hosted' as const, apiUrl: 'http://127.0.0.1:8888' }
-    process.env.HINDSIGHT_SERVER_MODE = 'cloud'
-    expect(shouldAutostart(local, {})).toBe(false)
-    process.env.HINDSIGHT_SERVER_MODE = 'self-hosted'
-    process.env.HINDSIGHT_API_URL = 'https://example.invalid'
-    expect(shouldAutostart(local, {})).toBe(false)
-    process.env.HINDSIGHT_API_URL = 'http://127.0.0.1:8888'
-    process.env.HINDSIGHT_DISABLED = ' true '
-    expect(shouldAutostart(local, {})).toBe(false)
-    process.env.HINDSIGHT_DISABLED = '0'
-    expect(shouldAutostart(local, {})).toBe(true)
-  })
-
-  it('prefers the installer start script on Windows and falls back to the tool', () => {
-    const script = '/repo/start-hindsight.ps1'
-    expect(daemonStartCommand('win32', script, true)).toEqual({
-      command: 'powershell.exe',
-      args: [
-        '-NoProfile',
-        '-NonInteractive',
-        '-WindowStyle',
-        'Hidden',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-File',
-        script,
-      ],
-    })
-    expect(daemonStartCommand('win32', script, false).args).toEqual(['daemon', 'start'])
-    expect(daemonStartCommand('linux', script, true).args).toEqual(['daemon', 'start'])
-  })
-
-  it('applies harness overrides and skips scoped path or bank overrides', () => {
-    const local = { serverMode: 'self-hosted' as const, apiUrl: 'http://127.0.0.1:8888' }
-    expect(shouldAutostart(local, { harnesses: { dsh: { serverMode: 'cloud' } } })).toBe(false)
-    expect(shouldAutostart(local, { harnesses: { dsh: { disabled: true } } })).toBe(false)
-    expect(shouldAutostart(local, { harnesses: { dsh: { autostart: false } } })).toBe(false)
-    expect(
-      shouldAutostart(local, { harnesses: { dsh: { apiUrl: 'https://example.invalid' } } }),
-    ).toBe(false)
-    expect(
-      shouldAutostart(local, {
-        paths: { 'remote-prefix': { apiUrl: 'https://example.invalid' } },
+  it('wires cluster settings, secret readiness and owner confirmations through the published services', async () => {
+    const root = tempDir()
+    const broker = new FakeOwnerBroker()
+    const settingsEntry: { value: unknown; revision: number } = { value: undefined, revision: 0 }
+    const cluster = {
+      status: () => ({
+        configured: true,
+        running: true,
+        nodeId: 'pc-1',
+        clusterId: 'home',
+        role: 'voter',
+        leaderId: 'pc-1',
+        activeLeader: true,
+        term: 1,
+        commitIndex: 1,
+        quorum: 1,
+        voters: ['pc-1'],
+        workers: [],
+        owners: {},
       }),
-    ).toBe(false)
-    expect(shouldAutostart(local, { banks: { 'coding-agent::repo': { disabled: true } } })).toBe(
-      false,
-    )
-    expect(
-      shouldAutostart(local, {
-        harnesses: { dsh: { paths: { 'remote-prefix': { apiUrl: 'https://example.invalid' } } } },
-      }),
-    ).toBe(false)
-    expect(
-      shouldAutostart(local, {
-        harnesses: { dsh: { banks: { 'coding-agent::repo': { disabled: true } } } },
-      }),
-    ).toBe(false)
-  })
-
-  it('probes health and starts no daemon when the managed daemon is healthy', async () => {
-    process.env.HINDSIGHT_CONFIG = join(tmpdir(), 'hindsight-missing-config-test.json')
-    const fetchMock = vi.fn().mockResolvedValue({ ok: true })
-    vi.stubGlobal('fetch', fetchMock)
-    apply(fakeContext() as never, {
-      serverMode: 'self-hosted',
-      apiUrl: 'http://127.0.0.1:8888',
-      autostart: true,
+      getPluginSettings: (namespace: string) =>
+        namespace === 'hindsight-memory' && settingsEntry.value !== undefined
+          ? {
+              namespace: 'hindsight-memory',
+              schemaVersion: 1,
+              value: settingsEntry.value,
+              revision: settingsEntry.revision,
+              updatedAt: 1000,
+              updatedBy: 'pc-1',
+              proofId: `proof-${settingsEntry.revision}`,
+            }
+          : undefined,
+      setPluginSettings: async (input: { value: unknown; expectedRevision: number }) => {
+        settingsEntry.value = input.value
+        settingsEntry.revision = input.expectedRevision + 1
+        return {
+          namespace: 'hindsight-memory',
+          schemaVersion: 1,
+          value: input.value,
+          revision: settingsEntry.revision,
+          updatedAt: 2000,
+          updatedBy: 'pc-1',
+          proofId: 'proof-new',
+        }
+      },
+      currentWriter: () => 'pc-1',
+      callCurrentWriter: async () => ({ status: 200, body: new Uint8Array() }),
+      registerPeerRpc: () => () => undefined,
+      subscribe: () => () => undefined,
+    }
+    const { ctx, disposers } = fakeContext({
+      remoteAgentsCluster: cluster,
+      remoteAgentsOwnerApprovals: broker as unknown as HindsightOwnerApprovalPort,
     })
-    await new Promise((resolve) => setTimeout(resolve, 20))
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-    expect(String(fetchMock.mock.calls[0]?.[0])).toBe('http://127.0.0.1:8888/health')
-    expect(spawn).not.toHaveBeenCalled()
-  })
-
-  it('restarts a down managed daemon without racing a start already in flight', async () => {
-    process.env.HINDSIGHT_CONFIG = join(tmpdir(), 'hindsight-missing-config-test.json')
-    const fetchMock = vi.fn().mockRejectedValue(new Error('down'))
-    vi.stubGlobal('fetch', fetchMock)
-    vi.mocked(spawn).mockReturnValue({ on: vi.fn(), unref: vi.fn() } as never)
-    vi.useFakeTimers()
-    const ctx = fakeContext()
-    apply(ctx as never, {
-      serverMode: 'self-hosted',
-      apiUrl: 'http://127.0.0.1:8888',
-      autostart: true,
+    const controller = new HindsightHostController(ctx, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_113,
+      autoStartRuntime: false,
     })
-    await vi.advanceTimersByTimeAsync(0)
-    expect(spawn).toHaveBeenCalledTimes(1)
-    const options = vi.mocked(spawn).mock.calls[0]?.[2] as
-      | { env: Record<string, string> }
-      | undefined
-    expect(options?.env.HINDSIGHT_EMBED_DAEMON_STARTUP_TIMEOUT).toBe('900')
-
-    // While the spawned start may still be initializing, the timer must not race it.
-    await vi.advanceTimersByTimeAsync(5 * 60_000)
-    expect(spawn).toHaveBeenCalledTimes(1)
-
-    // After the start window, a still-down daemon gets another attempt.
-    await vi.advanceTimersByTimeAsync(16 * 60_000)
-    expect(spawn).toHaveBeenCalledTimes(2)
-
-    for (const dispose of ctx.disposers) dispose()
-    vi.useRealTimers()
-  })
-
-  it('registers no export trigger when the effective configuration disables it', () => {
-    // The machine-local file in beforeEach says enabled:false and outranks the row.
-    const ctx = fakeContext()
-    apply(ctx as never, { autostart: false, export: { enabled: true, intervalMinutes: 1 } })
-    expect(ctx.listeners.has('agent/status')).toBe(false)
-  })
-
-  it('registers the interval timer and idle trigger only when export is enabled', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'hindsight-export-apply-'))
-    writeFileSync(exportConfigPath, JSON.stringify({ enabled: true, dir }))
-    // A closed port keeps the fire-and-forget idle cycle from touching memory.
-    process.env.HINDSIGHT_API_URL = 'http://127.0.0.1:1'
-    const ctx = fakeContext()
-    apply(ctx as never, { autostart: false })
-    expect(ctx.listeners.get('agent/status')?.length).toBeGreaterThan(0)
-    expect(ctx.disposers.length).toBeGreaterThan(0)
-    expect(() => dispatchIdle(ctx)).not.toThrow()
-    await new Promise((resolve) => setTimeout(resolve, 30))
-    for (const dispose of ctx.disposers) dispose()
+    await controller.prepare()
+    try {
+      expect(await controller.workflow.getStatus()).toMatchObject({
+        policy: 'cluster',
+        state: 'first-run',
+        ready: false,
+        readOnly: false,
+      })
+      const begin = await controller.workflow.beginOwnerApproval({
+        operation: 'settings.save',
+        settings: VALID_SETTINGS,
+        expectedRevision: 0,
+      })
+      expect(begin).toMatchObject({
+        operation: 'settings.save',
+        summary: { repository: VALID_SETTINGS.remote.url, branch: VALID_SETTINGS.remote.branch },
+      })
+      expect(broker.beginCalls).toHaveLength(1)
+      const call = broker.beginCalls[0] as HindsightOwnerApprovalRequest
+      expect(call.action).toBe('hindsight.settings.update')
+      broker.approve(begin.requestId)
+      const saved = await controller.workflow.consumeOwnerApproval(begin.requestId)
+      expect(saved).toMatchObject({ status: 'saved', revision: 1 })
+      expect(settingsEntry.revision).toBe(1)
+      expect(await controller.workflow.getStatus()).toMatchObject({
+        settingsInitialized: true,
+        settingsRevision: 1,
+      })
+      expect(officialState).toBeDefined()
+    } finally {
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
+    }
   })
 })

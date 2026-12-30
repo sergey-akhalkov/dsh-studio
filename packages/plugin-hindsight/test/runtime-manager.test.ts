@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  type RuntimeCandidateContext,
   type RuntimeCommandRunner,
   RuntimeError,
   RuntimeManager,
@@ -90,7 +91,7 @@ function manager(
 describe('Hindsight runtime manager', () => {
   it('selects the latest stable compatible pair and stages it without activating or serving', async () => {
     const root = tempDir()
-    const verify = vi.fn(async () => undefined)
+    const verify = vi.fn(async (_context: RuntimeCandidateContext) => undefined)
     const candidates: RuntimeReleaseCandidate[] = [
       A,
       { ...B },

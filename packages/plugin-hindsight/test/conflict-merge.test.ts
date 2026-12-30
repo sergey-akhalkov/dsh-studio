@@ -3,7 +3,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
-  type ArchiveEntries,
   createHttpDocumentMergeApi,
   type HindsightDocumentMergeApi,
   reconcileConflictMerge,
@@ -55,7 +54,10 @@ class MemoryCredentialStore implements WebhookCredentialStoreLike {
   }
 }
 
-function documentsArchive(bankId: string, documents: Record<string, unknown>[]): ArchiveEntries {
+function documentsArchive(
+  bankId: string,
+  documents: Record<string, unknown>[],
+): Map<string, Uint8Array> {
   const entries = new Map<string, Uint8Array>()
   const manifest = {
     schema_version: 1,

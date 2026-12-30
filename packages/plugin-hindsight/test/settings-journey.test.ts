@@ -118,7 +118,7 @@ function setup(standalone = false) {
 
 describe('integrated Hindsight settings journey', () => {
   it('completes first-run validation, credentials, owner confirmation, initialization, reconfigure, outage and restore recovery', async () => {
-    const { h, store, opened } = setup()
+    const { h, store, api, opened } = setup()
     await store.refresh()
     expect(store.getSnapshot().status?.state).toBe('first-run')
     store.openWizard('setup')
@@ -295,7 +295,7 @@ describe('integrated Hindsight settings journey', () => {
     await expect(store.refreshOwner()).resolves.toBeUndefined()
     expect(h.initializeCalls).toHaveLength(1)
     await expect(
-      store.api.consumeOwner(failedInitOwner.requestId, { operation: 'initialize' }),
+      api.consumeOwner(failedInitOwner.requestId, { operation: 'initialize' }),
     ).rejects.toMatchObject({ code: 'not-found' })
     view = viewFor(store)
     expect(view.text()).toContain('Memory was not initialized')
@@ -378,7 +378,7 @@ describe('integrated Hindsight settings journey', () => {
     expect(store.getSnapshot().wizardOpen).toBe(false)
     expect(store.getSnapshot().status?.state).toBe('ready')
     expect(store.getSnapshot().status?.ready).toBe(true)
-    const savedView = await store.api.getStatus()
+    const savedView = await api.getStatus()
     expect(savedView.settingsRevision).toBe(revisionBefore + 1)
     expect(savedView.settings.remote.branch).toBe('release-memory')
     expect(h.cluster?.writes).toHaveLength(1)
@@ -445,7 +445,7 @@ describe('integrated Hindsight settings journey', () => {
   })
 
   it('supports standalone local credentials and settings without a remote or cluster owner ceremony', async () => {
-    const { h, store } = setup(true)
+    const { h, store, api } = setup(true)
     await store.refresh()
     expect(store.getSnapshot().status).toMatchObject({
       state: 'standalone',
@@ -468,7 +468,7 @@ describe('integrated Hindsight settings journey', () => {
     expect(h.broker.beginCalls).toHaveLength(0)
     expect(h.credentials.values.get('git')).toBe('sentinel-standalone-git')
     expect(viewFor(store).text()).not.toContain('sentinel-standalone-llm')
-    const saved = await store.api.saveStandaloneSettings({
+    const saved = await api.saveStandaloneSettings({
       settings: {
         ...VALID_SETTINGS,
         remote: { url: null, branch: null },

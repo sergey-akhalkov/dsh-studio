@@ -1685,12 +1685,9 @@ window.__ModuleLoader__.load({
             statusLoading: false,
             statusError: void 0,
             credentials: status.credentials,
-            savedDraft
+            savedDraft,
+            ...!this.state.wizardOpen ? { draft: savedDraft, draftErrors: {} } : {}
           };
-          if (!this.state.wizardOpen) {
-            patch.draft = savedDraft;
-            patch.draftErrors = {};
-          }
           this.set(patch);
           return status;
         } catch (error) {
