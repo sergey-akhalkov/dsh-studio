@@ -44,9 +44,12 @@ import {
 } from './change-list.js'
 import { currentOpenSpecCli, invalidateOpenSpecCli, withOpenSpecCli } from './cli-context.js'
 import type { OpenSpecPluginConfig } from './config.js'
+import { type DeliveryFact, readDeliveryFact } from './delivery-record.js'
 import { loadExploreContextGuidance } from './explore-guidance.js'
 import {
   type CanonicalAdmission,
+  readArchivedCanonicalAdmission,
+  readArchivedIntegrationAdmission,
   readIntegrationAdmission,
   resolveEffectiveReviewState,
 } from './review-admission.js'
@@ -976,6 +979,7 @@ function registerRoutes(
                 const state = reviewGate.sessionState(sessionId)
                 let change: WorkspaceChange | undefined
                 let integration: CanonicalAdmission | undefined
+                let delivery: DeliveryFact | undefined
                 const boundChange = state.binding?.change
                 if (boundChange !== undefined) {
                   const active = await workspaceActiveRows(reads, workspace, fresh)
@@ -985,7 +989,48 @@ function registerRoutes(
                       reviewOf: reviewOf(workspace, request),
                     })
                     change = enriched
+                    delivery = enriched?.delivery
                     integration = await readIntegrationAdmission(workspace, boundChange)
+                  }
+                }
+                if (boundChange === undefined && state.archivedChange !== undefined) {
+                  const archivedName = state.archivedChange
+                  const archivedDelivery = await readDeliveryFact(
+                    workspace,
+                    archivedName,
+                    archivedName,
+                  )
+                  delivery = archivedDelivery
+                  const membership = await workspaceMembership(reads, workspace, fresh)
+                  const archivedRow = membership.value.archived.find(
+                    (entry) => entry.name === archivedName,
+                  )
+                  if (archivedRow !== undefined) {
+                    const [enriched] = await enrichArchivedChanges(workspace, [archivedRow])
+                    if (enriched !== undefined) {
+                      const baseName = archivedName.replace(/^\d{4}-\d{2}-\d{2}-/u, '')
+                      const canonical = await readArchivedCanonicalAdmission(
+                        workspace,
+                        archivedName,
+                        baseName,
+                      )
+                      change = {
+                        ...enriched,
+                        delivery: archivedDelivery,
+                        review: {
+                          canonical,
+                          effective: canonical.state,
+                          callableReviewer: null,
+                          sessionAvailable: false,
+                          hostAvailable: hostReviewerAvailable(),
+                        },
+                      }
+                      integration = await readArchivedIntegrationAdmission(
+                        workspace,
+                        archivedName,
+                        baseName,
+                      )
+                    }
                   }
                 }
                 return {
@@ -999,6 +1044,7 @@ function registerRoutes(
                     state.archivedChange !== undefined && state.binding?.change === undefined,
                   ...(change === undefined ? {} : { change }),
                   ...(integration === undefined ? {} : { integration }),
+                  ...(delivery === undefined ? {} : { delivery }),
                 }
               },
               params.get('fresh') === '1',
@@ -1355,12 +1401,22 @@ function registerRoutes(
                 const review = archived
                   ? undefined
                   : await reviewOf(workspace, request)?.(workspace, name, false)
+                const delivery = await readDeliveryFact(
+                  workspace,
+                  name,
+                  archived ? name : undefined,
+                )
                 return {
                   progress: {
                     status: row.status,
                     completedTasks: row.completedTasks,
                     totalTasks: row.totalTasks,
-                    phase: changePhase({ ...row, archived, reviewState: review?.canonical.state }),
+                    phase: changePhase({
+                      ...row,
+                      archived,
+                      reviewState: review?.canonical.state,
+                      delivery,
+                    }),
                   },
                 }
               }
@@ -1608,6 +1664,21 @@ function registerRoutes(
           return jsonResponse(409, {
             error: boundedReason(`The change "${name}" is not an active change in this workspace.`),
             code: 'absent',
+          })
+        }
+        const delivery = await readDeliveryFact(workspace, name)
+        if (delivery.mode === 'invalid') {
+          return jsonResponse(409, {
+            error: boundedReason(`The delivery record is invalid: ${delivery.error}`),
+            code: 'delivery',
+          })
+        }
+        if (delivery.mode === 'record' && delivery.record.implementationPr?.state !== 'merged') {
+          return jsonResponse(409, {
+            error: boundedReason(
+              `The implementation PR for "${name}" is not merged; record its merged state before archiving.`,
+            ),
+            code: 'delivery',
           })
         }
         if (change.totalTasks === 0 || change.completedTasks !== change.totalTasks) {

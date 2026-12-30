@@ -6,6 +6,7 @@
 
 import type { RelativeTimeUnit } from '@deepseek-ai/dsh-client-ui-primitives'
 import * as primitives from '@deepseek-ai/dsh-client-ui-primitives'
+import type { DeliveryFact } from '../host/delivery-record.ts'
 import type {
   CallableReviewer,
   CanonicalAdmission,
@@ -112,6 +113,7 @@ export interface ChangeRow {
   readonly modified?: string | null
   readonly commit?: CommitFact | null
   readonly review?: ReviewView
+  readonly delivery?: DeliveryFact
 }
 
 /** Admission facts the Host joins onto active changes for this session. */
@@ -137,6 +139,7 @@ export interface LifeLineSession {
   readonly archived: boolean
   readonly change?: ChangeRow
   readonly integration?: CanonicalAdmission
+  readonly delivery?: DeliveryFact
 }
 
 export interface LifeLineResponse {
@@ -327,6 +330,7 @@ export interface ChangeDetail {
   readonly workspace?: string
   readonly version?: number
   readonly review?: ReviewView
+  readonly delivery?: DeliveryFact
 }
 
 /** The fast change response: the header and artifacts, with the rest pending. */
@@ -692,7 +696,16 @@ export function isComplete(change: {
   readonly completedTasks: number
   readonly totalTasks: number
   readonly phase?: Phase
+  readonly delivery?: DeliveryFact
 }): boolean {
+  if (change.delivery?.mode === 'invalid') return false
+  if (change.delivery?.mode === 'record') {
+    return (
+      change.delivery.record.implementationPr?.state === 'merged' &&
+      change.totalTasks > 0 &&
+      change.completedTasks >= change.totalTasks
+    )
+  }
   if (change.totalTasks > 0) return change.completedTasks >= change.totalTasks
   return change.phase === 'complete'
 }

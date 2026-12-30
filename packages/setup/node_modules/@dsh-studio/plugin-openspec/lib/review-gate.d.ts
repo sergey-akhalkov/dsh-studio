@@ -1,3 +1,4 @@
+import { type DeliveryFact } from './delivery-record.js';
 import { type CallableReviewer, type CanonicalAdmission, resolveEffectiveReviewState, SessionOverlayTable, type SessionReviewOverlay } from './review-admission.js';
 import { type ReviewerId } from './reviewers.js';
 export declare const GATE_NOTICES: {
@@ -60,6 +61,7 @@ export interface ReviewGateOptions {
     readonly isReviewerCallable?: (sessionId: string, tool: string) => boolean;
     readonly reviewerPreference?: () => ReviewerId;
     readonly overlayStorage?: OverlayStorage;
+    readonly deliveryOf?: (workspace: string, change: string) => Promise<DeliveryFact>;
 }
 /** Overlays that persist until an explicit retry or a canonical PASS. */
 export type PersistentOverlay = 'unavailable' | 'draft' | 'cancelled';

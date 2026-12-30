@@ -1,9 +1,11 @@
 import { EventEmitter } from 'node:events'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, sep } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { readWorkspaceChangeHeader } from '../src/host/change-detail.ts'
 import {
+  changePhase,
   commitFor,
   commitWebBase,
   GIT_MAX_OUTPUT_BYTES,
@@ -19,6 +21,7 @@ import {
   TIMEOUT_MESSAGE,
 } from '../src/host/change-list.ts'
 import { invalidateOpenSpecCli, withOpenSpecCli } from '../src/host/cli-context.ts'
+import type { DeliveryFact } from '../src/host/delivery-record.ts'
 import { CHANGES_ROUTE, registerChangeRoute, SPECS_ROUTE } from '../src/host/index.ts'
 import { ReviewGate } from '../src/host/review-gate.ts'
 import { readStable, WorkspaceReads } from '../src/host/workspace-reads.ts'
@@ -214,6 +217,71 @@ function writeChange(
   return changeDirectory
 }
 
+function writeDelivery(changeDirectory: string, value: unknown): void {
+  mkdirSync(join(changeDirectory, 'reviews'), { recursive: true })
+  writeFileSync(
+    join(changeDirectory, 'reviews', 'delivery.json'),
+    typeof value === 'string' ? value : JSON.stringify(value, null, 2),
+  )
+}
+
+function mockPlanCommit(
+  workspaceRoot: string,
+  change: string,
+  content: Readonly<Record<string, string>>,
+): void {
+  const changeRel = `openspec/changes/${change}`
+  execFileMock.mockImplementation(
+    (
+      _file: string,
+      args: string[],
+      _options: unknown,
+      callback: (error: Error | null, stdout?: string | Buffer) => void,
+    ) => {
+      const git = args.slice(2)
+      if (git[0] === 'rev-parse') {
+        callback(null, 'abcdef0\n')
+        return
+      }
+      if (git[0] === 'ls-files') {
+        callback(null, '')
+        return
+      }
+      if (git[0] === 'ls-tree') {
+        callback(
+          null,
+          Object.keys(content)
+            .map((path) => `${changeRel}/${path}`)
+            .join('\0'),
+        )
+        return
+      }
+      if (git[0] === 'show' && git[1] !== undefined) {
+        const spec = git[1]
+        const path = spec.slice(spec.indexOf(':') + 1)
+        if (!path.startsWith(`${changeRel}/`)) {
+          callback(new Error('outside change'))
+          return
+        }
+        const relativePath = path.slice(changeRel.length + 1)
+        const body = content[relativePath]
+        if (body === undefined) callback(new Error('missing path'))
+        else callback(null, Buffer.from(body))
+        return
+      }
+      callback(new Error(`unexpected git read in ${workspaceRoot}`))
+    },
+  )
+}
+
+function currentPlanFiles(changeDirectory: string): Record<string, string> {
+  const files: Record<string, string> = {}
+  for (const relative of ['proposal.md', 'design.md', 'tasks.md', 'specs/cap/spec.md']) {
+    files[relative] = readFileSync(join(changeDirectory, ...relative.split('/')), 'utf8')
+  }
+  return files
+}
+
 function gitOutput(commits: readonly { short: string; paths: readonly string[] }[]): string {
   return commits
     .map(
@@ -347,6 +415,7 @@ describe('openspec change list', () => {
           subject: 'commit abc1234',
         },
         presence: { proposal: true, design: true, tasks: true, specs: 1 },
+        delivery: { mode: 'legacy' },
         review: PASS_REVIEW,
       },
     ])
@@ -459,6 +528,35 @@ describe('openspec change list', () => {
     ])
     expect(list.archived[0]?.phase).toBe('archived')
     expect(list.counts).toEqual({ active: 4, archived: 1, capabilities: 0 })
+  })
+
+  it('keeps delivery phases ready or applying only before the implementation PR merges', () => {
+    const record = (implementationPr?: {
+      url: string
+      state: 'open' | 'merged'
+      mergeCommit?: string
+    }): DeliveryFact => ({
+      mode: 'record',
+      planMerge: 'current',
+      record: {
+        schema: 1,
+        planPr: { url: 'https://github.com/o/r/pull/1', state: 'merged', mergeCommit: 'abcdef0' },
+        ...(implementationPr === undefined ? {} : { implementationPr }),
+      },
+    })
+    const base = { archived: false, totalTasks: 2, reviewState: 'pass' as const }
+    const open = record({ url: 'https://github.com/o/r/pull/2', state: 'open' })
+    const merged = record({
+      url: 'https://github.com/o/r/pull/2',
+      state: 'merged',
+      mergeCommit: 'abcdef1',
+    })
+    expect(changePhase({ ...base, completedTasks: 0, delivery: record() })).toBe('ready-to-apply')
+    expect(changePhase({ ...base, completedTasks: 1, delivery: open })).toBe('applying')
+    expect(changePhase({ ...base, completedTasks: 2, delivery: open })).toBe('applying')
+    expect(changePhase({ ...base, completedTasks: 0, delivery: merged })).toBe('planning')
+    expect(changePhase({ ...base, completedTasks: 1, delivery: merged })).toBe('planning')
+    expect(changePhase({ ...base, completedTasks: 2, delivery: merged })).toBe('complete')
   })
 
   it('keeps the active changes array free of archived rows', async () => {
@@ -1210,6 +1308,523 @@ describe('change list route', () => {
     const passedBody = await readLife()
     expect(passedBody.session.change?.review?.canonical.state).toBe('pass')
     expect(passedBody.session.integration?.state).toBe('pending')
+  })
+
+  it('returns delivery facts on life, active row and detail payloads without changing phase without a record', async () => {
+    const cwd = workspace(true)
+    const folder = writeChange(cwd, 'add-auth', {
+      proposal: '# Why\n\nActive work.\n',
+      design: '# Design\n\nApproach.\n',
+      tasks: '- [ ] one\n- [ ] two\n',
+      specs: { cap: '# Delta\n' },
+    })
+    writeDelivery(folder, {
+      schema: 1,
+      planPr: { url: 'https://github.com/o/r/pull/1', state: 'open' },
+    })
+    const gate = new ReviewGate({
+      workspaceOf: () => cwd,
+      changesOf: () => ['add-auth'],
+      evaluateCanonical: async () => ({ state: 'pass', reason: 'current independent review PASS' }),
+      isReviewerCallable: () => true,
+    })
+    gate.observeText('s1', '/openspec-apply-change add-auth')
+    const harness = routeHarness(new Map([['s1', cwd]]), gate)
+    const readLife = async (): Promise<{
+      session: {
+        delivery?: Record<string, unknown>
+        change?: { phase?: string; delivery?: Record<string, unknown> }
+      }
+    }> => {
+      const children = spawnQueue()
+      const pending = harness.route.fetch(
+        new Request(`http://localhost${CHANGES_ROUTE}?session=s1&life=1&fresh=1`, {
+          method: 'GET',
+        }),
+      )
+      complete(
+        children[0],
+        0,
+        listOutput(cwd, [
+          { name: 'add-auth', completedTasks: 0, totalTasks: 2, status: 'in-progress' },
+        ]),
+      )
+      const response = await pending
+      expect(response.status).toBe(200)
+      return (await response.json()) as never
+    }
+
+    const active = await readLife()
+    expect(active.session.delivery).toMatchObject({
+      mode: 'record',
+      record: { planPr: { state: 'open' } },
+    })
+    expect(active.session.change?.delivery).toMatchObject({ mode: 'record' })
+    expect(active.session.change?.phase).toBe('planning')
+
+    const rowChildren = spawnQueue()
+    const rowPending = harness.route.fetch(
+      new Request(`http://localhost${CHANGES_ROUTE}?session=s1&row=add-auth&fresh=1&version=0`, {
+        method: 'GET',
+      }),
+    )
+    complete(
+      rowChildren[0],
+      0,
+      listOutput(cwd, [
+        { name: 'add-auth', completedTasks: 0, totalTasks: 2, status: 'in-progress' },
+      ]),
+    )
+    const rowResponse = await rowPending
+    expect(rowResponse.status).toBe(200)
+    const rowBody = (await rowResponse.json()) as {
+      row?: { phase?: string; delivery?: Record<string, unknown> }
+    }
+    expect(rowBody.row?.delivery).toMatchObject({ mode: 'record' })
+    expect(rowBody.row?.phase).toBe('planning')
+
+    const detail = await readWorkspaceChangeHeader(cwd, 'add-auth', false, {
+      rows: Promise.resolve({
+        changes: [
+          {
+            name: 'add-auth',
+            completedTasks: 0,
+            totalTasks: 2,
+            status: 'in-progress',
+            modified: null,
+            archived: false,
+          },
+        ],
+        archived: [],
+      }),
+      artifact: 'tasks',
+    })
+    expect(detail.delivery).toMatchObject({ mode: 'record' })
+    expect(detail.phase).toBe('planning')
+
+    writeDelivery(folder, '{broken')
+    const invalid = await readLife()
+    expect(invalid.session.delivery).toMatchObject({ mode: 'invalid' })
+    expect(String(invalid.session.delivery?.error)).toContain('delivery.json')
+    expect(invalid.session.change?.phase).toBe('planning')
+
+    rmSync(join(folder, 'reviews', 'delivery.json'))
+    const legacy = await readLife()
+    expect(legacy.session.delivery).toEqual({ mode: 'legacy' })
+    expect(legacy.session.change?.phase).toBe('ready-to-apply')
+  })
+
+  it('derives current, mismatch and unverified plan-merge status on the life route', async () => {
+    const cwd = workspace(true)
+    const folder = writeChange(cwd, 'add-auth', {
+      proposal: '# Why\n\nActive work.\n',
+      design: '# Design\n\nApproach.\n',
+      tasks: '- [ ] one\n- [ ] two\n',
+      specs: { cap: '# Delta\n' },
+    })
+    const planFiles = currentPlanFiles(folder)
+    mockPlanCommit(cwd, 'add-auth', planFiles)
+    writeDelivery(folder, {
+      schema: 1,
+      planPr: {
+        url: 'https://github.com/o/r/pull/1',
+        state: 'merged',
+        mergeCommit: 'abcdef0',
+      },
+    })
+    const gate = new ReviewGate({
+      workspaceOf: () => cwd,
+      changesOf: () => ['add-auth'],
+      evaluateCanonical: async () => ({ state: 'pass', reason: 'current independent review PASS' }),
+      isReviewerCallable: () => true,
+    })
+    gate.observeText('s1', '/openspec-apply-change add-auth')
+    const harness = routeHarness(new Map([['s1', cwd]]), gate)
+    const readLife = async (): Promise<{
+      session: {
+        delivery?: { mode: string; planMerge?: string }
+        change?: { phase?: string }
+      }
+    }> => {
+      const children = spawnQueue()
+      const pending = harness.route.fetch(
+        new Request(`http://localhost${CHANGES_ROUTE}?session=s1&life=1&fresh=1`, {
+          method: 'GET',
+        }),
+      )
+      complete(
+        children[0],
+        0,
+        listOutput(cwd, [
+          { name: 'add-auth', completedTasks: 0, totalTasks: 2, status: 'in-progress' },
+        ]),
+      )
+      const response = await pending
+      expect(response.status).toBe(200)
+      return (await response.json()) as never
+    }
+
+    const current = await readLife()
+    expect(current.session.delivery).toMatchObject({ mode: 'record', planMerge: 'current' })
+    expect(current.session.change?.phase).toBe('ready-to-apply')
+
+    writeFileSync(join(folder, 'design.md'), '# Design\n\nChanged after merge.\n')
+    const mismatch = await readLife()
+    expect(mismatch.session.delivery).toMatchObject({ mode: 'record', planMerge: 'mismatch' })
+    expect(mismatch.session.change?.phase).toBe('planning')
+
+    execFileMock.mockImplementation(
+      (_file: string, _args: string[], _options: unknown, callback: (error: Error) => void) => {
+        callback(new Error('not a git repository'))
+      },
+    )
+    const unverified = await readLife()
+    expect(unverified.session.delivery).toMatchObject({ mode: 'record', planMerge: 'unverified' })
+    expect(unverified.session.change?.phase).toBe('planning')
+  })
+
+  it('returns an archived delivery record on the life session', async () => {
+    const cwd = workspace(true)
+    const folder = writeChange(
+      cwd,
+      '2026-12-30-done-change',
+      {
+        proposal: '# Why\n\nDone.\n',
+        design: '# Design\n\nApproach.\n',
+        tasks: '- [x] one\n',
+        specs: { cap: '# Delta\n' },
+      },
+      true,
+    )
+    writeDelivery(folder, {
+      schema: 1,
+      planPr: {
+        url: 'https://github.com/o/r/pull/1',
+        state: 'merged',
+        mergeCommit: 'abcdef0123456789abcdef0123456789abcdef01',
+      },
+      implementationPr: {
+        url: 'https://github.com/o/r/pull/2',
+        state: 'merged',
+        mergeCommit: 'abcdef0123456789abcdef0123456789abcdef02',
+      },
+      release: { state: 'released', version: 'v1.0.0' },
+      sync: true,
+    })
+    mkdirSync(join(folder, 'reviews'), { recursive: true })
+    writeFileSync(
+      join(folder, 'reviews', 'spec-review.md'),
+      [
+        '# Spec Review',
+        '- **Reviewer**: codex',
+        '- **Session**: reviewer-1',
+        '- **Reviewed Commit**: abcdef0123456789abcdef0123456789abcdef01',
+        '- **Verdict**: FINDINGS',
+        '- **Findings**: Missing rollback path',
+      ].join('\n'),
+    )
+    writeFileSync(
+      join(folder, 'reviews', 'integration-review.md'),
+      [
+        '# Integration Review',
+        '- **Reviewer**: codex',
+        '- **Session**: reviewer-2',
+        '- **Reviewed Commit**: abcdef0123456789abcdef0123456789abcdef02',
+        '- **Verdict**: FINDINGS',
+        '- **Findings**: Stale archive evidence',
+      ].join('\n'),
+    )
+    execFileMock.mockImplementation(
+      (
+        _file: string,
+        args: string[],
+        _options: unknown,
+        callback: (error: Error | null, stdout?: string) => void,
+      ) => {
+        const git = args.slice(2)
+        if (git[0] === 'status' || git[0] === 'ls-files') {
+          callback(null, '')
+          return
+        }
+        callback(new Error('not a git repository'))
+      },
+    )
+    const gate = new ReviewGate({
+      workspaceOf: () => cwd,
+      changesOf: () => ['done-change'],
+      evaluateCanonical: async () => ({ state: 'pass', reason: 'current independent review PASS' }),
+      isReviewerCallable: () => true,
+    })
+    gate.observeText('s1', '/openspec-apply-change done-change')
+    gate.archiveChange('done-change', '2026-12-30-done-change', cwd)
+    const harness = routeHarness(new Map([['s1', cwd]]), gate)
+    const children = spawnQueue()
+    const pending = harness.route.fetch(
+      new Request(`http://localhost${CHANGES_ROUTE}?session=s1&life=1&fresh=1`, { method: 'GET' }),
+    )
+    for (let index = 0; index < 200 && children.length === 0; index += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    }
+    expect(children.length).toBeGreaterThan(0)
+    complete(
+      children[0],
+      0,
+      listOutput(cwd, [
+        {
+          name: '2026-12-30-done-change',
+          completedTasks: 1,
+          totalTasks: 1,
+          status: 'complete',
+          archived: true,
+        },
+      ]),
+    )
+    const response = await pending
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as {
+      session: {
+        archived?: boolean
+        archivedChange?: string
+        delivery?: Record<string, unknown>
+        change?: {
+          completedTasks?: number
+          totalTasks?: number
+          delivery?: Record<string, unknown>
+          review?: { canonical?: { state?: string } }
+        }
+        integration?: { state?: string }
+      }
+    }
+    expect(body.session.archived).toBe(true)
+    expect(body.session.archivedChange).toBe('2026-12-30-done-change')
+    expect(body.session.delivery).toMatchObject({
+      mode: 'record',
+      record: { sync: true, release: { state: 'released', version: 'v1.0.0' } },
+    })
+    expect(body.session.change?.completedTasks).toBe(1)
+    expect(body.session.change?.totalTasks).toBe(1)
+    expect(body.session.change?.delivery).toMatchObject({ mode: 'record' })
+    expect(body.session.change?.review?.canonical?.state).toBe('findings')
+    expect(body.session.integration?.state).toBe('findings')
+  })
+
+  it('returns archived task and invalid-record facts without pretending tasks are complete', async () => {
+    const cwd = workspace(true)
+    const folder = writeChange(
+      cwd,
+      '2026-12-30-bad-change',
+      {
+        proposal: '# Why\n\nIncomplete archive.\n',
+        design: '# Design\n\nApproach.\n',
+        tasks: '- [ ] one\n- [ ] two\n',
+        specs: { cap: '# Delta\n' },
+      },
+      true,
+    )
+    writeDelivery(folder, '{broken')
+    writeFileSync(
+      join(folder, 'reviews', 'integration-review.md'),
+      [
+        '# Integration Review',
+        '- **Reviewer**: codex',
+        '- **Session**: reviewer-3',
+        '- **Reviewed Commit**: abcdef0123456789abcdef0123456789abcdef01',
+        '- **Verdict**: FINDINGS',
+        '- **Findings**: Integration findings remain',
+      ].join('\n'),
+    )
+    execFileMock.mockImplementation(
+      (
+        _file: string,
+        args: string[],
+        _options: unknown,
+        callback: (error: Error | null, stdout?: string) => void,
+      ) => {
+        const git = args.slice(2)
+        if (git[0] === 'status') {
+          callback(null, '')
+          return
+        }
+        callback(new Error('not a git repository'))
+      },
+    )
+    const gate = new ReviewGate({
+      workspaceOf: () => cwd,
+      changesOf: () => ['bad-change'],
+      evaluateCanonical: async () => ({ state: 'pass', reason: 'current independent review PASS' }),
+      isReviewerCallable: () => true,
+    })
+    gate.observeText('s1', '/openspec-apply-change bad-change')
+    gate.archiveChange('bad-change', '2026-12-30-bad-change', cwd)
+    const harness = routeHarness(new Map([['s1', cwd]]), gate)
+    const children = spawnQueue()
+    const pending = harness.route.fetch(
+      new Request(`http://localhost${CHANGES_ROUTE}?session=s1&life=1&fresh=1`, { method: 'GET' }),
+    )
+    for (let index = 0; index < 200 && children.length === 0; index += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    }
+    expect(children.length).toBeGreaterThan(0)
+    complete(
+      children[0],
+      0,
+      listOutput(cwd, [
+        {
+          name: '2026-12-30-bad-change',
+          completedTasks: 0,
+          totalTasks: 2,
+          status: 'in-progress',
+          archived: true,
+        },
+      ]),
+    )
+    const response = await pending
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as {
+      session: {
+        archived?: boolean
+        delivery?: { mode?: string; error?: string }
+        change?: { completedTasks?: number; totalTasks?: number }
+        integration?: { state?: string }
+      }
+    }
+    expect(body.session.archived).toBe(true)
+    expect(body.session.delivery).toMatchObject({ mode: 'invalid' })
+    expect(body.session.delivery?.error).toContain('bad-change/reviews/delivery.json')
+    expect(body.session.change?.completedTasks).toBe(0)
+    expect(body.session.change?.totalTasks).toBe(2)
+    expect(body.session.integration?.state).toBe('findings')
+  })
+
+  it('keeps archived integration stale for untracked implementation inputs after its reviewed commit', async () => {
+    const cwd = workspace(true)
+    const folder = writeChange(
+      cwd,
+      '2026-12-30-done-change',
+      {
+        proposal: '# Why\n\nDone.\n',
+        design: '# Design\n\nChanged after review.\n',
+        tasks: '- [x] one\n',
+        specs: { cap: '# Delta\n' },
+      },
+      true,
+    )
+    writeDelivery(folder, {
+      schema: 1,
+      planPr: {
+        url: 'https://github.com/o/r/pull/1',
+        state: 'merged',
+        mergeCommit: 'abcdef0123456789abcdef0123456789abcdef01',
+      },
+      implementationPr: {
+        url: 'https://github.com/o/r/pull/2',
+        state: 'merged',
+        mergeCommit: 'abcdef0123456789abcdef0123456789abcdef02',
+      },
+      release: { state: 'released', version: 'v1.0.0' },
+      sync: true,
+    })
+    writeFileSync(
+      join(folder, 'reviews', 'integration-review.md'),
+      [
+        '# Integration Review',
+        '- **Reviewer**: codex',
+        '- **Session**: reviewer-4',
+        '- **Reviewed Commit**: abcdef0123456789abcdef0123456789abcdef01',
+        '- **Verdict**: PASS',
+      ].join('\n'),
+    )
+    const committed: Record<string, string> = {
+      'proposal.md': '# Why\n\nDone.\n',
+      'design.md': '# Design\n\nChanged after review.\n',
+      'tasks.md': '- [x] one\n',
+      'specs/cap/spec.md': '# Delta\n',
+    }
+    const commit = 'abcdef0123456789abcdef0123456789abcdef01'
+    const changeRel = 'openspec/changes/done-change'
+    execFileMock.mockImplementation(
+      (
+        _file: string,
+        args: string[],
+        _options: unknown,
+        callback: (error: Error | null, stdout?: string | Buffer) => void,
+      ) => {
+        const git = args.slice(2)
+        if (git[0] === 'status' || git[0] === 'diff') {
+          callback(null, '')
+          return
+        }
+        if (git[0] === 'ls-files') {
+          callback(null, git[1] === '--others' ? 'src/untracked-implementation.ts\0' : '')
+          return
+        }
+        if (git[0] === 'rev-parse') {
+          callback(null, `${commit}\n`)
+          return
+        }
+        if (git[0] === 'ls-tree') {
+          callback(
+            null,
+            Object.keys(committed)
+              .map((path) => `${changeRel}/${path}`)
+              .join('\0'),
+          )
+          return
+        }
+        if (git[0] === 'show' && git[1] !== undefined) {
+          const spec = git[1]
+          const path = spec.slice(spec.indexOf(':') + 1)
+          const relativePath = path.slice(changeRel.length + 1)
+          const body = committed[relativePath]
+          if (body === undefined) callback(new Error('missing path'))
+          else callback(null, Buffer.from(body))
+          return
+        }
+        callback(new Error('not a git repository'))
+      },
+    )
+    const gate = new ReviewGate({
+      workspaceOf: () => cwd,
+      changesOf: () => ['done-change'],
+      evaluateCanonical: async () => ({ state: 'pass', reason: 'current independent review PASS' }),
+      isReviewerCallable: () => true,
+    })
+    gate.observeText('s1', '/openspec-apply-change done-change')
+    gate.archiveChange('done-change', '2026-12-30-done-change', cwd)
+    const harness = routeHarness(new Map([['s1', cwd]]), gate)
+    const children = spawnQueue()
+    const pending = harness.route.fetch(
+      new Request(`http://localhost${CHANGES_ROUTE}?session=s1&life=1&fresh=1`, { method: 'GET' }),
+    )
+    for (let index = 0; index < 200 && children.length === 0; index += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    }
+    expect(children.length).toBeGreaterThan(0)
+    complete(
+      children[0],
+      0,
+      listOutput(cwd, [
+        {
+          name: '2026-12-30-done-change',
+          completedTasks: 1,
+          totalTasks: 1,
+          status: 'complete',
+          archived: true,
+        },
+      ]),
+    )
+    const response = await pending
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as {
+      session: {
+        delivery?: { mode?: string }
+        integration?: { state?: string }
+        change?: { completedTasks?: number; totalTasks?: number }
+      }
+    }
+    expect(body.session.delivery).toMatchObject({ mode: 'record' })
+    expect(body.session.change).toMatchObject({ completedTasks: 1, totalTasks: 1 })
+    expect(body.session.integration?.state).toBe('stale')
   })
 
   it('applies session-scoped review overlay actions through the existing change route', async () => {

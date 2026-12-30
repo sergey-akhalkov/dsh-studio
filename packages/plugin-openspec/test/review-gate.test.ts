@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { DeliveryFact } from '../src/host/delivery-record.ts'
 import {
   type CanonicalAdmission,
   collectPlanInputs,
@@ -131,14 +132,22 @@ function makeGate(
     callable?: (sessionId: string, tool: string) => boolean
     workspace?: string
     overlayStorage?: OverlayStorage
+    delivery?: DeliveryFact | ((workspace: string, change: string) => Promise<DeliveryFact>)
   } = {},
 ) {
   const workspace = options.workspace ?? makeWorkspace()
+  const delivery = options.delivery
   return new ReviewGate({
     workspaceOf: () => workspace,
     changesOf: () => ['change-a', 'change-b'],
     evaluateCanonical: options.evaluate ?? (async (_ws, change) => states[change] ?? pending),
     isReviewerCallable: options.callable ?? (() => true),
+    ...(delivery === undefined
+      ? {}
+      : {
+          deliveryOf: async (workspace: string, change: string) =>
+            typeof delivery === 'function' ? delivery(workspace, change) : delivery,
+        }),
     ...(options.overlayStorage === undefined ? {} : { overlayStorage: options.overlayStorage }),
   })
 }
@@ -752,6 +761,215 @@ describe('binding and roles', () => {
     expect(incompleteDenied.kind).toBe('deny')
     expect(incompleteDenied.reason).toContain('Полный план')
     expect((await gateIncomplete.stateFor('s')).overlay).toBeUndefined()
+  })
+
+  it('requires a merged current plan PR for Apply at the Host managed-write gate', async () => {
+    const planOpen: DeliveryFact = {
+      mode: 'record',
+      record: {
+        schema: 1,
+        planPr: { url: 'https://github.com/o/r/pull/1', state: 'open' },
+      },
+    }
+    const gate = makeGate({ 'change-a': pass }, { delivery: planOpen })
+    gate.observeText('s', '/openspec-apply-change change-a')
+    const denied = await gate.preTool(
+      { agent: { id: 's' }, name: 'write', arguments: { file_path: 'src/a.ts' } },
+      allow,
+    )
+    expect(denied.kind).toBe('deny')
+    expect(denied.reason).toContain('merged plan PR')
+    expect(
+      await gate.preTool(
+        {
+          agent: { id: 's' },
+          name: 'write',
+          arguments: { file_path: 'openspec/changes/change-a/proposal.md' },
+        },
+        allow,
+      ),
+    ).toMatchObject({ kind: 'allow' })
+    expect(
+      await gate.preTool(
+        {
+          agent: { id: 's' },
+          name: 'write',
+          arguments: { file_path: 'openspec/changes/change-a/reviews/delivery.json' },
+        },
+        allow,
+      ),
+    ).toMatchObject({ kind: 'allow' })
+    gate.observeSubagentStart({
+      id: 'worker',
+      parentSessionId: 's',
+      provider: 'spawn',
+      label: 'Worker',
+      name: 'worker',
+    })
+    const workerDenied = await gate.preTool(
+      { agent: { id: 'worker' }, name: 'edit', arguments: { file_path: 'src/a.ts' } },
+      allow,
+    )
+    expect(workerDenied.kind).toBe('deny')
+    expect(workerDenied.reason).toContain('merged plan PR')
+
+    const mismatch = makeGate(
+      { 'change-a': pass },
+      {
+        delivery: {
+          mode: 'record',
+          record: {
+            schema: 1,
+            planPr: {
+              url: 'https://github.com/o/r/pull/1',
+              state: 'merged',
+              mergeCommit: 'abcdef0',
+            },
+          },
+          planMerge: 'mismatch',
+        },
+      },
+    )
+    mismatch.observeText('s', '/openspec-apply-change change-a')
+    const changed = await mismatch.preTool(
+      { agent: { id: 's' }, name: 'write', arguments: { file_path: 'src/a.ts' } },
+      allow,
+    )
+    expect(changed.kind).toBe('deny')
+    expect(changed.reason).toContain('plan changed after merge')
+
+    const unverified = makeGate(
+      { 'change-a': pass },
+      {
+        delivery: {
+          mode: 'record',
+          record: {
+            schema: 1,
+            planPr: {
+              url: 'https://github.com/o/r/pull/1',
+              state: 'merged',
+              mergeCommit: 'abcdef0',
+            },
+          },
+          planMerge: 'unverified',
+        },
+      },
+    )
+    unverified.observeText('s', '/openspec-apply-change change-a')
+    const unresolved = await unverified.preTool(
+      { agent: { id: 's' }, name: 'write', arguments: { file_path: 'src/a.ts' } },
+      allow,
+    )
+    expect(unresolved.kind).toBe('deny')
+    expect(unresolved.reason).toContain('verified plan PR merge commit')
+
+    const current = makeGate(
+      { 'change-a': pass },
+      {
+        delivery: {
+          mode: 'record',
+          record: {
+            schema: 1,
+            planPr: {
+              url: 'https://github.com/o/r/pull/1',
+              state: 'merged',
+              mergeCommit: 'abcdef0',
+            },
+          },
+          planMerge: 'current',
+        },
+      },
+    )
+    current.observeText('s', '/openspec-apply-change change-a')
+    expect(
+      await current.preTool(
+        { agent: { id: 's' }, name: 'write', arguments: { file_path: 'src/a.ts' } },
+        allow,
+      ),
+    ).toMatchObject({ kind: 'allow' })
+
+    const invalid = makeGate(
+      { 'change-a': pass },
+      {
+        delivery: {
+          mode: 'invalid',
+          error: 'openspec/changes/change-a/reviews/delivery.json: schema must be 1',
+        },
+      },
+    )
+    invalid.observeText('s', '/openspec-apply-change change-a')
+    const invalidDenied = await invalid.preTool(
+      { agent: { id: 's' }, name: 'write', arguments: { file_path: 'src/a.ts' } },
+      allow,
+    )
+    expect(invalidDenied.kind).toBe('deny')
+    expect(invalidDenied.reason).toContain('delivery record is invalid')
+    expect(invalidDenied.reason).toContain('schema must be 1')
+
+    const legacy = makeGate({ 'change-a': pass })
+    legacy.observeText('s', '/openspec-apply-change change-a')
+    expect(
+      await legacy.preTool(
+        { agent: { id: 's' }, name: 'write', arguments: { file_path: 'src/a.ts' } },
+        allow,
+      ),
+    ).toMatchObject({ kind: 'allow' })
+  })
+
+  it('keeps stale review and overlays denied for a delegated implementer after plan merge', async () => {
+    const mergedPlan: DeliveryFact = {
+      mode: 'record',
+      record: {
+        schema: 1,
+        planPr: {
+          url: 'https://github.com/o/r/pull/1',
+          state: 'merged',
+          mergeCommit: 'abcdef0',
+        },
+      },
+      planMerge: 'current',
+    }
+    const gate = makeGate(
+      { 'change-a': { state: 'stale', reason: 'plan changed' } },
+      {
+        delivery: mergedPlan,
+      },
+    )
+    gate.observeText('parent', '/openspec-apply-change change-a')
+    gate.observeSubagentStart({
+      id: 'worker',
+      parentSessionId: 'parent',
+      provider: 'spawn',
+      label: 'Worker',
+      name: 'worker',
+    })
+    const denied = await gate.preTool(
+      { agent: { id: 'worker' }, name: 'write', arguments: { file_path: 'src/a.ts' } },
+      allow,
+    )
+    expect(denied.kind).toBe('deny')
+    expect(denied.reason).toContain('spec review has not passed')
+    expect(
+      await gate.preTool(
+        {
+          agent: { id: 'worker' },
+          name: 'write',
+          arguments: { file_path: 'openspec/changes/change-a/reviews/delivery.json' },
+        },
+        allow,
+      ),
+    ).toMatchObject({ kind: 'allow' })
+
+    const pendingGate = makeGate({ 'change-a': pending }, { delivery: mergedPlan })
+    pendingGate.observeText('s', '/openspec-apply-change change-a')
+    pendingGate.transition('s', 'review-unavailable', 'change-a')
+    const overlayDenied = await pendingGate.preTool(
+      { agent: { id: 's' }, name: 'write', arguments: { file_path: 'src/a.ts' } },
+      allow,
+    )
+    expect(overlayDenied.kind).toBe('deny')
+    expect(overlayDenied.reason).toContain('spec review has not passed')
+    expect((await pendingGate.stateFor('s')).overlay).toBe('unavailable')
   })
 
   it('rebuilds from the session log and clears bindings on archive', async () => {

@@ -2404,7 +2404,7 @@ describe('OpenSpec panel registration', () => {
     expect(fake.slotOptions[1]).toMatchObject({
       name: 'conversation.input.dock',
       id: OPENSPEC_ID,
-      order: 30,
+      order: 5,
       locale: 'dsh-studio-openspec-panel',
     })
   })
@@ -3736,6 +3736,213 @@ describe('OpenSpec root view', () => {
     const archive = rowButton(card, 'Archive')
     expect(archive.props.disabled).toBe(false)
     expect(archive.props.title).toBeUndefined()
+  })
+
+  it('gates milestone card actions by delivery record state with inert reasons', () => {
+    const onApply = vi.fn()
+    const onArchiveChange = vi.fn()
+    const planOpen = {
+      mode: 'record' as const,
+      record: {
+        schema: 1 as const,
+        planPr: { url: 'https://github.com/o/r/pull/1', state: 'open' as const },
+      },
+    }
+    const open = row('milestone-open', 'in-progress', 0, 2, EMPTY_PRESENCE, {
+      phase: 'planning',
+      delivery: planOpen,
+    })
+    let tree = RootView(
+      rootProps({
+        changes: { phase: 'ready', value: listOf([open]) },
+        onApply,
+        onArchiveChange,
+      }),
+    )
+    let card = cardButtons(tree)[0]
+    if (card === undefined) throw new Error('card missing')
+    let apply = rowButton(card, 'Apply')
+    let archive = rowButton(card, 'Archive')
+    expect(apply.props.disabled).toBe(true)
+    expect(apply.props.title).toBe('change.applyPlanNotMerged')
+    expect(archive.props.disabled).toBe(true)
+    expect(archive.props.title).toBe('change.archiveImplementationOpen')
+    ;(apply.props.onClick as (event: { stopPropagation(): void }) => void)({
+      stopPropagation: () => {},
+    })
+    expect(onApply).not.toHaveBeenCalled()
+
+    const planMerged = {
+      mode: 'record' as const,
+      record: {
+        schema: 1 as const,
+        planPr: {
+          url: 'https://github.com/o/r/pull/1',
+          state: 'merged' as const,
+          mergeCommit: 'abcdef0',
+        },
+      },
+      planMerge: 'current' as const,
+    }
+    const ready = row('milestone-ready', 'in-progress', 0, 2, EMPTY_PRESENCE, {
+      phase: 'ready-to-apply',
+      delivery: planMerged,
+    })
+    tree = RootView(
+      rootProps({
+        changes: { phase: 'ready', value: listOf([ready]) },
+        onApply,
+        onArchiveChange,
+      }),
+    )
+    card = cardButtons(tree)[0]
+    if (card === undefined) throw new Error('card missing')
+    apply = rowButton(card, 'Apply')
+    archive = rowButton(card, 'Archive')
+    expect(apply.props.disabled).toBe(false)
+    expect(archive.props.disabled).toBe(true)
+    expect(archive.props.title).toBe('change.archiveImplementationOpen')
+    ;(apply.props.onClick as (event: { stopPropagation(): void }) => void)({
+      stopPropagation: () => {},
+    })
+    expect(onApply).toHaveBeenCalledTimes(1)
+
+    const invalid = row('milestone-invalid', 'in-progress', 0, 2, EMPTY_PRESENCE, {
+      phase: 'planning',
+      delivery: {
+        mode: 'invalid',
+        error: 'openspec/changes/milestone-invalid/reviews/delivery.json: schema must be 1',
+      },
+    })
+    tree = RootView(
+      rootProps({
+        changes: { phase: 'ready', value: listOf([invalid]) },
+        onApply,
+        onArchiveChange,
+      }),
+    )
+    card = cardButtons(tree)[0]
+    if (card === undefined) throw new Error('card missing')
+    apply = rowButton(card, 'Apply')
+    archive = rowButton(card, 'Archive')
+    expect(apply.props.disabled).toBe(true)
+    expect(apply.props.title).toContain('change.deliveryInvalid')
+    expect(apply.props.title).toContain('schema must be 1')
+    expect(archive.props.disabled).toBe(true)
+    expect(archive.props.title).toContain('change.deliveryInvalid')
+
+    const mergedDelivery = {
+      mode: 'record' as const,
+      record: {
+        schema: 1 as const,
+        planPr: {
+          url: 'https://github.com/o/r/pull/1',
+          state: 'merged' as const,
+          mergeCommit: 'abcdef0',
+        },
+        implementationPr: {
+          url: 'https://github.com/o/r/pull/2',
+          state: 'merged' as const,
+          mergeCommit: 'abcdef1',
+        },
+      },
+    }
+    const done = row('milestone-done', 'complete', 2, 2, EMPTY_PRESENCE, {
+      phase: 'complete',
+      delivery: mergedDelivery,
+      review: {
+        ...PASS_REVIEW,
+        canonical: { state: 'stale', reason: 'later stale review' },
+        effective: 'stale',
+      },
+    })
+    tree = RootView(
+      rootProps({
+        changes: { phase: 'ready', value: listOf([done]) },
+        onApply,
+        onArchiveChange,
+      }),
+    )
+    card = cardButtons(tree)[0]
+    if (card === undefined) throw new Error('card missing')
+    apply = rowButton(card, 'Apply')
+    archive = rowButton(card, 'Archive')
+    expect(apply.props.disabled).toBe(true)
+    expect(apply.props.title).toBe('the change is complete')
+    expect(archive.props.disabled).toBe(false)
+    ;(archive.props.onClick as (event: { stopPropagation(): void }) => void)({
+      stopPropagation: () => {},
+    })
+    expect(onArchiveChange).toHaveBeenCalledTimes(1)
+  })
+
+  it('gates detail actions by milestone delivery and keeps later warnings from disabling Archive', () => {
+    const applied: string[] = []
+    const archived: string[] = []
+    const planOpen = {
+      mode: 'record' as const,
+      record: {
+        schema: 1 as const,
+        planPr: { url: 'https://github.com/o/r/pull/1', state: 'open' as const },
+      },
+    }
+    const locked = ChangeView(
+      changeViewProps({
+        change: { ...FULL, delivery: planOpen },
+        onApply: () => applied.push('apply'),
+      }),
+    )
+    let apply = buttonByText(locked, 'Apply change')
+    expect(apply.props.disabled).toBe(true)
+    expect(apply.props.title).toBe('change.applyPlanNotMerged')
+    expect(apply.props.onClick).toBeUndefined()
+
+    const mergedDelivery = {
+      mode: 'record' as const,
+      record: {
+        schema: 1 as const,
+        planPr: {
+          url: 'https://github.com/o/r/pull/1',
+          state: 'merged' as const,
+          mergeCommit: 'abcdef0',
+        },
+        implementationPr: {
+          url: 'https://github.com/o/r/pull/2',
+          state: 'merged' as const,
+          mergeCommit: 'abcdef1',
+        },
+      },
+    }
+    const remaining = ChangeView(
+      changeViewProps({
+        change: { ...FULL, delivery: mergedDelivery },
+        onApply: () => applied.push('apply'),
+      }),
+    )
+    apply = buttonByText(remaining, 'Apply change')
+    expect(apply.props.disabled).toBe(true)
+    expect(apply.props.title).toBe('change.applyImplementationMerged')
+    expect(apply.props.onClick).toBeUndefined()
+
+    const complete = ChangeView(
+      changeViewProps({
+        change: {
+          ...COMPLETE,
+          delivery: mergedDelivery,
+          review: {
+            ...PASS_REVIEW,
+            canonical: { state: 'stale', reason: 'later stale review' },
+            effective: 'stale',
+          },
+        },
+        onArchive: () => archived.push('archive'),
+      }),
+    )
+    const archive = buttonByText(complete, 'Archive')
+    expect(archive.props.disabled).toBe(false)
+    click(archive)
+    expect(archived).toEqual(['archive'])
+    expect(applied).toEqual([])
   })
 
   it('groups unfinished changes before complete ones', () => {

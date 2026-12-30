@@ -1,3 +1,4 @@
+import { type DeliveryFact } from './delivery-record.js';
 import type { CallableReviewer, CanonicalAdmission, CanonicalReviewState, EffectiveReviewState, SessionReviewOverlay } from './review-admission.js';
 import type { WorkspaceChangeRows } from './workspace-reads.js';
 /**
@@ -49,6 +50,8 @@ export interface WorkspaceChange extends WorkspaceChangeRow {
     readonly deltaCapabilities: readonly string[];
     readonly commit: CommitFact | null;
     readonly presence: ChangePresence;
+    /** Parsed delivery record fact: record, legacy (missing) or invalid. */
+    readonly delivery: DeliveryFact;
     /** Canonical admission and the requesting session's overlay; active rows only. */
     readonly review?: ReviewView;
 }
@@ -217,6 +220,7 @@ export declare function changePhase(change: {
     readonly completedTasks: number;
     readonly totalTasks: number;
     readonly reviewState?: CanonicalReviewState;
+    readonly delivery?: DeliveryFact;
 }): ChangePhase;
 /**
  * The one-line change summary: the first paragraph of the proposal's `Why`,

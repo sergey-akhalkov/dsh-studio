@@ -25,6 +25,7 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ReactNode } from 'react'
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
+import type { DeliveryFact } from '../host/delivery-record.ts'
 import {
   isReviewerId,
   REVIEW_KINDS,
@@ -340,6 +341,13 @@ const EN: Record<string, string> = {
   'change.archiveRefused': 'Archive refused',
   'change.applyComplete': 'the change is complete',
   'change.applyNeedsReview': 'spec review has not passed',
+  'change.deliveryInvalid': 'delivery record is invalid',
+  'change.applyPlanNotMerged': 'the plan PR is not merged',
+  'change.applyPlanChanged':
+    'the plan changed after its merge; merge an updated plan PR and record it',
+  'change.applyPlanUnverified': 'the merged plan PR cannot be verified',
+  'change.applyImplementationMerged': 'the implementation PR is merged; finish the remaining tasks',
+  'change.archiveImplementationOpen': 'the implementation PR is not merged',
   'change.archiveIncomplete': 'every task must be complete before archiving',
   'change.tasks': 'tasks',
   'change.finishPlan': 'Finish plan',
@@ -420,6 +428,54 @@ const EN: Record<string, string> = {
   'life.verifyingStatus': 'All tasks are checked; Verify needs a current integration PASS.',
   'life.completeStatus': 'Complete; all tasks and checks are complete. Archive is available.',
   'life.archivedStatus': 'Archive complete; the change is read-only.',
+  'life.recordInvalidStatus': 'Delivery record is invalid; Apply and Archive stay closed.',
+  'life.recordInvalidHint':
+    'Fix openspec/changes/<name>/reviews/delivery.json using the delivery guidance.',
+  'life.recordArchivedHint':
+    'The change is archived under openspec/changes/archive/; fix its archived delivery.json there.',
+  'life.doneDone': 'Done-Done',
+  'life.doneDoneStatus':
+    'Done-Done: both PRs are merged, release is confirmed, specs synced and the change archived.',
+  'life.releasePending': 'Release pending',
+  'life.releasePendingStatus': 'All seven stages are done; release is pending.',
+  'life.proposeReadyStatus': 'Spec review PASS received; open the plan-only PR and record it.',
+  'life.reviewStatus': 'Plan PR awaits the owner to merge it; Review completes when merged.',
+  'life.verifyStatus':
+    'Implementation PR awaits the owner to merge it; Verify completes when merged.',
+  'life.applyReviewNeededStatus':
+    'Apply is open, but implementation waits for current spec-review PASS.',
+  'life.applyPlanChangedStatus':
+    'The plan changed after its recorded merge; merge an updated plan PR and record it before Apply.',
+  'life.applyPlanUnverifiedStatus':
+    'The recorded plan PR merge commit cannot be verified; update the delivery record before Apply.',
+  'life.completeTasksStatus': 'Implementation PR is merged; finish and check the remaining tasks.',
+  'life.archivePendingStatus':
+    'All tasks are checked; sync the delta specs and archive the change.',
+  'life.syncPendingStatus': 'Change is archived; spec sync is not confirmed.',
+  'life.integrationFindingsStatus':
+    'Integration review returned findings; refresh it before the PR merges.',
+  'life.integrationFindingsMergedStatus':
+    'Integration review returned findings; refresh it for the merged implementation.',
+  'life.integrationStaleStatus': 'Integration review is stale; refresh it before the PR merges.',
+  'life.integrationStaleMergedStatus':
+    'Integration review is stale; refresh it for the merged implementation.',
+  'life.integrationPendingStatus':
+    'Integration review is missing or pending; Verify needs current integration PASS before the PR merges.',
+  'life.integrationPendingMergedStatus':
+    'Integration review is missing or pending; record a current integration PASS for the merged implementation.',
+  'life.badge.proposing': 'Proposing',
+  'life.badge.ready': 'Ready to apply',
+  'life.badge.applying': 'Applying',
+  'life.badge.awaitingPlanMerge': 'Awaiting plan merge',
+  'life.badge.awaitingImplementationMerge': 'Awaiting PR merge',
+  'life.badge.tasksRemaining': 'Tasks remaining',
+  'life.badge.archivePending': 'Archive pending',
+  'life.badge.syncPending': 'Sync pending',
+  'life.badge.invalidRecord': 'Record invalid',
+  'life.badge.planChanged': 'Plan PR update needed',
+  'life.badge.planUnverified': 'Plan merge unverified',
+  'life.badge.integrationStale': 'Integration stale',
+  'life.badge.integrationPending': 'Integration pending',
   'life.openPlan': 'Open plan',
   'life.openTasks': 'Open tasks',
   'life.viewFindings': 'View findings',
@@ -584,7 +640,7 @@ export function registerPanel(ctx: ClientContext): void {
   ctx.effect(() =>
     slots.inject('conversation.input.dock', () =>
       slots.register(
-        { name: 'conversation.input.dock', id: OPENSPEC_ID, order: 30, locale: NS },
+        { name: 'conversation.input.dock', id: OPENSPEC_ID, order: 5, locale: NS },
         (props) => (
           <OpenSpecLifeLine sessionId={props.sessionId} t={props.t ?? t} handoff={handoff} />
         ),
@@ -4124,11 +4180,84 @@ function ChangeGutter(props: { readonly row: ChangeRow; readonly t: Translate })
   )
 }
 
+interface DeliveryActionGate {
+  readonly enabled: boolean
+  readonly reason?: string
+}
+
+interface DeliveryActionChange {
+  readonly delivery?: DeliveryFact
+  readonly completedTasks: number
+  readonly totalTasks: number
+  readonly review?: { readonly canonical?: { readonly state: string } }
+}
+
+function allTasksChecked(change: DeliveryActionChange): boolean {
+  return change.totalTasks > 0 && change.completedTasks >= change.totalTasks
+}
+
+/** Apply availability for legacy changes and milestone delivery records. */
+function applyGate(change: DeliveryActionChange, t: Translate): DeliveryActionGate {
+  const delivery = change.delivery
+  if (delivery === undefined || delivery.mode === 'legacy') {
+    if (allTasksChecked(change)) return { enabled: false, reason: t('change.applyComplete') }
+    if (change.review?.canonical?.state !== 'pass') {
+      return { enabled: false, reason: t('change.applyNeedsReview') }
+    }
+    return { enabled: true }
+  }
+  if (delivery.mode === 'invalid') {
+    return { enabled: false, reason: `${t('change.deliveryInvalid')}: ${delivery.error}` }
+  }
+  const record = delivery.record
+  if (record.implementationPr?.state === 'merged') {
+    return {
+      enabled: false,
+      reason: allTasksChecked(change)
+        ? t('change.applyComplete')
+        : t('change.applyImplementationMerged'),
+    }
+  }
+  if (record.planPr?.state !== 'merged') {
+    return { enabled: false, reason: t('change.applyPlanNotMerged') }
+  }
+  if (delivery.planMerge === 'mismatch') {
+    return { enabled: false, reason: t('change.applyPlanChanged') }
+  }
+  if (delivery.planMerge !== 'current') {
+    return { enabled: false, reason: t('change.applyPlanUnverified') }
+  }
+  if (change.review?.canonical?.state !== 'pass') {
+    return { enabled: false, reason: t('change.applyNeedsReview') }
+  }
+  return { enabled: true }
+}
+
+/** Archive availability for legacy changes and milestone delivery records. */
+function archiveGate(change: DeliveryActionChange, t: Translate): DeliveryActionGate {
+  const delivery = change.delivery
+  if (delivery === undefined || delivery.mode === 'legacy') {
+    return allTasksChecked(change)
+      ? { enabled: true }
+      : { enabled: false, reason: t('change.archiveIncomplete') }
+  }
+  if (delivery.mode === 'invalid') {
+    return { enabled: false, reason: `${t('change.deliveryInvalid')}: ${delivery.error}` }
+  }
+  if (delivery.record.implementationPr?.state !== 'merged') {
+    return { enabled: false, reason: t('change.archiveImplementationOpen') }
+  }
+  return allTasksChecked(change)
+    ? { enabled: true }
+    : { enabled: false, reason: t('change.archiveIncomplete') }
+}
+
 /** An active change: a completion gutter, then name, purpose, optional repair and navigation. */
 function activeChangeCard(props: ChangeCardProps): ReactNode {
   const { row, t } = props
   const complete = isComplete(row)
-  const reviewPass = row.review?.canonical?.state === 'pass'
+  const apply = applyGate(row, t)
+  const archive = archiveGate(row, t)
   const updated = relativeLabel(row.modified, props.now)
   const purpose = summaryText(row.why ?? row.summary) === null ? null : (row.why ?? row.summary)
   const head = (
@@ -4171,15 +4300,11 @@ function activeChangeCard(props: ChangeCardProps): ReactNode {
           type="button"
           variant={complete ? 'ghost' : 'outline'}
           size="sm"
-          disabled={complete || !reviewPass || props.onApply === undefined}
-          {...(complete
-            ? { title: t('change.applyComplete') }
-            : !reviewPass
-              ? { title: t('change.applyNeedsReview') }
-              : {})}
+          disabled={!apply.enabled || props.onApply === undefined}
+          {...(apply.reason === undefined ? {} : { title: apply.reason })}
           onClick={(event) => {
             event.stopPropagation()
-            props.onApply?.()
+            if (apply.enabled && props.onApply !== undefined) props.onApply()
           }}
         >
           {t('change.applyShort')}
@@ -4188,11 +4313,11 @@ function activeChangeCard(props: ChangeCardProps): ReactNode {
           type="button"
           variant={complete ? 'outline' : 'ghost'}
           size="sm"
-          disabled={!complete || props.archiving === true}
-          {...(complete ? {} : { title: t('change.archiveIncomplete') })}
+          disabled={!archive.enabled || props.archiving === true}
+          {...(archive.reason === undefined ? {} : { title: archive.reason })}
           onClick={(event) => {
             event.stopPropagation()
-            props.onArchive?.()
+            if (archive.enabled && props.archiving !== true) props.onArchive?.()
           }}
         >
           {props.archiving === true ? t('change.archiving') : t('change.archive')}
@@ -4492,6 +4617,8 @@ export function ChangeView(props: ChangeViewProps): ReactNode {
   const archived = change.archived === true
   const complete = !archived && isComplete(change)
   const reviewPass = change.review?.canonical?.state === 'pass'
+  const apply = applyGate(change, t)
+  const archive = archiveGate(change, t)
   const locked = !archived && !reviewPass
   const reviewState = change.review?.effective ?? change.review?.canonical.state ?? 'pending'
   const findings = change.review?.canonical?.findings ?? null
@@ -4535,8 +4662,9 @@ export function ChangeView(props: ChangeViewProps): ReactNode {
               type="button"
               variant="outline"
               size="sm"
-              disabled={props.archiving === true}
-              onClick={props.onArchive}
+              disabled={!archive.enabled || props.archiving === true}
+              {...(archive.reason === undefined ? {} : { title: archive.reason })}
+              onClick={archive.enabled && props.archiving !== true ? props.onArchive : undefined}
             >
               {props.archiving === true ? t('change.archiving') : t('change.archive')}
             </Button>
@@ -4545,9 +4673,9 @@ export function ChangeView(props: ChangeViewProps): ReactNode {
               type="button"
               variant="outline"
               size="sm"
-              disabled={!reviewPass}
-              {...(reviewPass ? {} : { title: t('change.applyNeedsReview') })}
-              onClick={reviewPass ? props.onApply : undefined}
+              disabled={!apply.enabled}
+              {...(apply.reason === undefined ? {} : { title: apply.reason })}
+              onClick={apply.enabled ? props.onApply : undefined}
             >
               {t('change.apply')}
             </Button>
@@ -5410,6 +5538,326 @@ function lifeStatusKey(state: string): string {
   return 'life.proposeStatus'
 }
 
+interface LifeWarning {
+  readonly statusKey: string
+  readonly badgeKey: string
+  readonly mark: LifeMark
+}
+
+interface MilestoneLifeView {
+  readonly marks: Record<LifePhase, LifeMark>
+  readonly state: string
+  readonly statusKey: string
+  readonly badgeKey: string
+  readonly warningKeys: readonly string[]
+  readonly doneDone: boolean
+  readonly showCounts: boolean
+  readonly error?: string
+  readonly stage?: LifePhase
+}
+
+interface MilestoneSessionLike {
+  readonly mode?: 'explore' | 'plan'
+  readonly archived: boolean
+  readonly archivedChange?: string
+  readonly change?: {
+    readonly completedTasks: number
+    readonly totalTasks: number
+    readonly review?: {
+      readonly canonical: { readonly state: string }
+      readonly overlay?: string
+    }
+    readonly delivery?: DeliveryFact
+  }
+  readonly integration?: { readonly state: string }
+  readonly delivery?: DeliveryFact
+}
+
+function reviewTechnicalWarning(
+  review: NonNullable<MilestoneSessionLike['change']>['review'],
+  includeIncomplete: boolean,
+): LifeWarning | undefined {
+  const canonical = review?.canonical.state ?? 'incomplete'
+  const overlay = review?.overlay
+  if (canonical === 'pass') return undefined
+  if (overlay === 'reviewing') {
+    return { statusKey: 'life.reviewingStatus', badgeKey: 'review.reviewing', mark: 'active' }
+  }
+  if (overlay === 'unavailable') {
+    return {
+      statusKey: 'life.unavailableStatus',
+      badgeKey: 'review.unavailable',
+      mark: 'warn',
+    }
+  }
+  if (overlay === 'draft') {
+    return { statusKey: 'life.draftStatus', badgeKey: 'review.unavailable', mark: 'warn' }
+  }
+  if (overlay === 'cancelled') {
+    return { statusKey: 'life.cancelledStatus', badgeKey: 'review.cancelled', mark: 'warn' }
+  }
+  if (canonical === 'findings') {
+    return { statusKey: 'life.findingsStatus', badgeKey: 'review.findingsState', mark: 'bad' }
+  }
+  if (canonical === 'stale') {
+    return { statusKey: 'life.staleStatus', badgeKey: 'review.stale', mark: 'warn' }
+  }
+  if (canonical === 'pending') {
+    return { statusKey: 'life.pendingStatus', badgeKey: 'review.pending', mark: 'warn' }
+  }
+  if (includeIncomplete) {
+    return { statusKey: 'life.pendingStatus', badgeKey: 'review.pending', mark: 'warn' }
+  }
+  return undefined
+}
+
+function integrationTechnicalWarning(
+  state: string | undefined,
+  postMerge: boolean,
+): LifeWarning | undefined {
+  if (state === 'pass') return undefined
+  if (state === 'findings') {
+    return {
+      statusKey: postMerge
+        ? 'life.integrationFindingsMergedStatus'
+        : 'life.integrationFindingsStatus',
+      badgeKey: 'review.findingsState',
+      mark: 'bad',
+    }
+  }
+  if (state === 'stale') {
+    return {
+      statusKey: postMerge ? 'life.integrationStaleMergedStatus' : 'life.integrationStaleStatus',
+      badgeKey: 'life.badge.integrationStale',
+      mark: 'warn',
+    }
+  }
+  return {
+    statusKey: postMerge ? 'life.integrationPendingMergedStatus' : 'life.integrationPendingStatus',
+    badgeKey: 'life.badge.integrationPending',
+    mark: 'warn',
+  }
+}
+
+/** Milestone-mode life line view; undefined for legacy/absent records. */
+function milestoneLifeView(
+  session: MilestoneSessionLike,
+  delivery: DeliveryFact,
+): MilestoneLifeView | undefined {
+  if (delivery.mode === 'legacy') return undefined
+  const marks: Record<LifePhase, LifeMark> = {
+    explore: 'future',
+    propose: 'future',
+    review: 'future',
+    apply: 'future',
+    verify: 'future',
+    complete: 'future',
+    archive: 'future',
+  }
+  const change = session.change
+  const archived = session.archived || session.archivedChange !== undefined
+  const started = change !== undefined || archived || session.mode === 'plan'
+  const includeIncomplete = change !== undefined
+  if (delivery.mode === 'invalid') {
+    if (!started) {
+      return {
+        marks: { ...marks, explore: 'active' },
+        state: 'stale',
+        statusKey: 'life.recordInvalidStatus',
+        badgeKey: 'life.badge.invalidRecord',
+        warningKeys: ['life.recordInvalidHint'],
+        doneDone: false,
+        showCounts: false,
+        error: delivery.error,
+      }
+    }
+    const reviewWarning = reviewTechnicalWarning(change?.review, includeIncomplete)
+    const integrationWarning =
+      session.integration === undefined
+        ? undefined
+        : // Archived records no longer await a pre-merge action either.
+          integrationTechnicalWarning(session.integration.state, archived)
+    const warningKeys = [
+      ...(reviewWarning === undefined ? [] : [reviewWarning.statusKey]),
+      ...(integrationWarning === undefined ? [] : [integrationWarning.statusKey]),
+      ...(archived ? ['life.recordArchivedHint'] : []),
+      'life.recordInvalidHint',
+    ]
+    const invalidMark =
+      reviewWarning?.mark === 'bad' || integrationWarning?.mark === 'bad' ? 'bad' : 'warn'
+    return {
+      marks: { ...marks, explore: 'done', propose: invalidMark },
+      state: 'stale',
+      statusKey: 'life.recordInvalidStatus',
+      badgeKey: 'life.badge.invalidRecord',
+      warningKeys,
+      doneDone: false,
+      showCounts: change !== undefined && change.totalTasks > 0,
+      error: delivery.error,
+      stage: 'propose',
+    }
+  }
+
+  const record = delivery.record
+  const total = change?.totalTasks ?? 0
+  const done = change?.completedTasks ?? 0
+  const allTasks = total > 0 && done >= total
+  const planState = record.planPr?.state
+  const implementationState = record.implementationPr?.state
+  const exploreDone = started
+  const proposeDone = planState === 'open' || planState === 'merged'
+  const reviewDone = planState === 'merged'
+  const applyDone = implementationState === 'open' || implementationState === 'merged'
+  const verifyDone = implementationState === 'merged'
+  const completeDone = verifyDone && allTasks
+  const archiveDone = completeDone && archived && record.sync === true
+  const doneDone = archiveDone && record.release?.state === 'released'
+  const completed: Record<LifePhase, boolean> = {
+    explore: exploreDone,
+    propose: proposeDone,
+    review: reviewDone,
+    apply: applyDone,
+    verify: verifyDone,
+    complete: completeDone,
+    archive: archiveDone,
+  }
+  for (const phase of LIFE_PHASES) {
+    if (completed[phase]) marks[phase] = 'done'
+  }
+  const stage = LIFE_PHASES.find((phase) => !completed[phase])
+  const reviewWarning = reviewTechnicalWarning(change?.review, includeIncomplete)
+  const integrationWarning =
+    applyDone && (session.integration !== undefined || !archived)
+      ? integrationTechnicalWarning(
+          session.integration?.state ?? 'incomplete',
+          implementationState === 'merged',
+        )
+      : undefined
+  const technicalKeys = [
+    ...(reviewWarning === undefined ? [] : [reviewWarning.statusKey]),
+    ...(integrationWarning === undefined ? [] : [integrationWarning.statusKey]),
+  ]
+  const showCounts =
+    change !== undefined && total > 0 && (stage === 'apply' || stage === 'complete')
+
+  if (stage === undefined) {
+    return {
+      marks,
+      state: doneDone ? 'done' : 'stale',
+      statusKey: doneDone ? 'life.doneDoneStatus' : 'life.releasePendingStatus',
+      badgeKey: doneDone ? 'life.doneDone' : 'life.releasePending',
+      warningKeys: technicalKeys,
+      doneDone,
+      showCounts: false,
+    }
+  }
+
+  let state: string = stage
+  let statusKey: string
+  let badgeKey: string
+  let warningKeys: string[] = []
+  let activeMark: LifeMark = 'active'
+
+  if (stage === 'propose') {
+    state =
+      reviewWarning === undefined
+        ? 'planning'
+        : reviewWarning.badgeKey === 'review.pending'
+          ? 'pending'
+          : reviewWarning.badgeKey === 'review.findingsState'
+            ? 'findings'
+            : reviewWarning.mark === 'active'
+              ? 'reviewing'
+              : 'stale'
+    statusKey =
+      reviewWarning?.statusKey ??
+      (planState === undefined && change !== undefined && change.review?.canonical.state === 'pass'
+        ? 'life.proposeReadyStatus'
+        : 'life.proposeStatus')
+    if (change === undefined && session.mode === 'plan') statusKey = 'life.proposeStatus'
+    badgeKey = reviewWarning?.badgeKey ?? 'life.badge.proposing'
+    activeMark = reviewWarning?.mark ?? 'active'
+  } else if (stage === 'review') {
+    state =
+      reviewWarning === undefined
+        ? 'ready'
+        : reviewWarning.mark === 'bad'
+          ? 'findings'
+          : reviewWarning.mark === 'active'
+            ? 'reviewing'
+            : 'stale'
+    statusKey = reviewWarning?.statusKey ?? 'life.reviewStatus'
+    badgeKey = reviewWarning?.badgeKey ?? 'life.badge.awaitingPlanMerge'
+    activeMark = reviewWarning?.mark ?? 'active'
+  } else if (stage === 'apply') {
+    if (delivery.planMerge !== 'current') {
+      state = 'stale'
+      statusKey =
+        delivery.planMerge === 'mismatch'
+          ? 'life.applyPlanChangedStatus'
+          : 'life.applyPlanUnverifiedStatus'
+      badgeKey =
+        delivery.planMerge === 'mismatch' ? 'life.badge.planChanged' : 'life.badge.planUnverified'
+      warningKeys = reviewWarning === undefined ? [] : [reviewWarning.statusKey]
+      activeMark = reviewWarning?.mark === 'bad' ? 'bad' : 'warn'
+    } else if (reviewWarning !== undefined) {
+      state =
+        reviewWarning.mark === 'bad'
+          ? 'findings'
+          : reviewWarning.mark === 'active'
+            ? 'reviewing'
+            : 'stale'
+      statusKey = 'life.applyReviewNeededStatus'
+      badgeKey = reviewWarning.badgeKey
+      warningKeys = [reviewWarning.statusKey]
+      activeMark = reviewWarning.mark === 'bad' ? 'bad' : 'warn'
+    } else {
+      state = done > 0 ? 'implementation' : 'ready'
+      statusKey = done > 0 ? 'life.applyingStatus' : 'life.readyStatus'
+      badgeKey = done > 0 ? 'life.badge.applying' : 'life.badge.ready'
+    }
+  } else if (stage === 'verify') {
+    state =
+      integrationWarning === undefined
+        ? 'verification'
+        : integrationWarning.mark === 'bad'
+          ? 'findings'
+          : 'stale'
+    statusKey = 'life.verifyStatus'
+    badgeKey = integrationWarning?.badgeKey ?? 'life.badge.awaitingImplementationMerge'
+    warningKeys = technicalKeys
+    activeMark = integrationWarning?.mark ?? 'active'
+  } else if (stage === 'complete') {
+    state = 'implementation'
+    statusKey = 'life.completeTasksStatus'
+    badgeKey = 'life.badge.tasksRemaining'
+    warningKeys = technicalKeys
+  } else {
+    if (archived && record.sync !== true) {
+      state = 'stale'
+      statusKey = 'life.syncPendingStatus'
+      badgeKey = 'life.badge.syncPending'
+      activeMark = 'warn'
+    } else {
+      state = 'verification'
+      statusKey = 'life.archivePendingStatus'
+      badgeKey = 'life.badge.archivePending'
+    }
+    warningKeys = technicalKeys
+  }
+  marks[stage] = activeMark
+  return {
+    marks,
+    state,
+    statusKey,
+    badgeKey,
+    warningKeys,
+    doneDone,
+    showCounts,
+    stage,
+  }
+}
+
 function lifeAdmissionSignature(snapshot: Awaited<ReturnType<typeof requestLifeLine>>): string {
   const session = snapshot.session
   const review = session.change?.review
@@ -5422,6 +5870,7 @@ function lifeAdmissionSignature(snapshot: Awaited<ReturnType<typeof requestLifeL
     String(session.change?.totalTasks ?? ''),
     session.archived ? '1' : '0',
     session.archivedChange ?? '',
+    JSON.stringify(session.delivery ?? session.change?.delivery ?? null),
   ].join('|')
 }
 
@@ -5487,11 +5936,13 @@ export function OpenSpecLifeLine(props: OpenSpecLifeLineProps): ReactNode {
   if (snapshot === undefined) return null
   const session = snapshot.session
   if (!session.specFlow) return null
-  const state = lifeState(session)
-  const marks = lifeMarks(state)
+  const delivery = session.delivery ?? session.change?.delivery
+  const milestone = delivery === undefined ? undefined : milestoneLifeView(session, delivery)
+  const state = milestone?.state ?? lifeState(session)
+  const marks = milestone?.marks ?? lifeMarks(state)
   const change = session.change
   const name = change?.name ?? session.archivedChange ?? session.binding?.change
-  const status = lifeStatusKey(state)
+  const status = milestone?.statusKey ?? lifeStatusKey(state)
   const startReview = (originSession: string, originName: string): void => {
     const prompt = reviewPrompt(originName)
     if (handoff?.startReview !== undefined) handoff.startReview(originSession, prompt)
@@ -5534,7 +5985,7 @@ export function OpenSpecLifeLine(props: OpenSpecLifeLineProps): ReactNode {
     if (name === undefined) return
     handoff?.draft(sessionId, repairDraft('repair-findings', name))
   }
-  const badgeKey =
+  const legacyBadgeKey =
     state === 'reviewing'
       ? 'review.reviewing'
       : state === 'findings'
@@ -5554,6 +6005,27 @@ export function OpenSpecLifeLine(props: OpenSpecLifeLineProps): ReactNode {
                     : state === 'pending'
                       ? 'review.pending'
                       : ''
+  const badgeKey = milestone?.badgeKey ?? legacyBadgeKey
+  const archivedSession = session.archived || session.archivedChange !== undefined
+  const canonical = change?.review?.canonical.state ?? 'incomplete'
+  const overlay = change?.review?.overlay
+  const reviewActionState = canonical === 'pass' ? 'pass' : (overlay ?? canonical)
+  const canOpenPlan =
+    milestone === undefined
+      ? state === 'ready' ||
+        state === 'implementation' ||
+        state === 'verification' ||
+        state === 'complete' ||
+        state === 'archived'
+      : archivedSession || (change !== undefined && canonical === 'pass')
+  const canOpenTasks =
+    milestone === undefined
+      ? state === 'implementation' || state === 'verification'
+      : change !== undefined &&
+        (milestone.stage === 'apply' ||
+          milestone.stage === 'verify' ||
+          milestone.stage === 'complete' ||
+          milestone.stage === 'archive')
   const actionButton = (
     label: string,
     handler: () => void,
@@ -5602,43 +6074,80 @@ export function OpenSpecLifeLine(props: OpenSpecLifeLineProps): ReactNode {
       <div className="dsh-openspec-lifeline-status">
         <p>
           {t(status)}
-          {state === 'implementation' && change !== undefined
+          {(milestone === undefined ? state === 'implementation' : milestone.showCounts) &&
+          change !== undefined
             ? ` ${String(change.completedTasks)} / ${String(change.totalTasks)}`
             : ''}
+          {milestone?.error === undefined ? '' : ` ${milestone.error}`}
+          {milestone === undefined || milestone.warningKeys.length === 0
+            ? ''
+            : ` · ${milestone.warningKeys.map((key) => t(key)).join(' · ')}`}
           {error ? ' · connection unavailable' : ''}
         </p>
         <div className="dsh-openspec-lifeline-actions">
-          {state === 'reviewing'
-            ? actionButton(t('review.cancel'), () => act('cancel-review'))
-            : null}
-          {state === 'findings'
+          {milestone === undefined
             ? [
-                actionButton(t('life.viewFindings'), () => open()),
-                actionButton(t('review.repair'), repair, 'primary'),
+                state === 'reviewing'
+                  ? actionButton(t('review.cancel'), () => act('cancel-review'))
+                  : null,
+                state === 'findings'
+                  ? [
+                      actionButton(t('life.viewFindings'), () => open()),
+                      actionButton(t('review.repair'), repair, 'primary'),
+                    ]
+                  : null,
+                state === 'unavailable' || state === 'draft'
+                  ? actionButton(t('review.draft'), () => act('discuss-draft'), 'primary')
+                  : null,
+                state === 'pending' ||
+                state === 'stale' ||
+                state === 'unavailable' ||
+                state === 'draft' ||
+                state === 'cancelled'
+                  ? actionButton(
+                      state === 'cancelled' ? t('life.restart') : t('review.retry'),
+                      () => act('retry-review'),
+                    )
+                  : null,
+                state === 'ready' ||
+                state === 'implementation' ||
+                state === 'verification' ||
+                state === 'complete' ||
+                state === 'archived'
+                  ? actionButton(t('life.openPlan'), () => open())
+                  : null,
+                state === 'implementation' || state === 'verification'
+                  ? actionButton(t('life.openTasks'), () => open('tasks'))
+                  : null,
               ]
-            : null}
-          {state === 'unavailable' || state === 'draft'
-            ? actionButton(t('review.draft'), () => act('discuss-draft'), 'primary')
-            : null}
-          {state === 'pending' ||
-          state === 'stale' ||
-          state === 'unavailable' ||
-          state === 'draft' ||
-          state === 'cancelled'
-            ? actionButton(state === 'cancelled' ? t('life.restart') : t('review.retry'), () =>
-                act('retry-review'),
-              )
-            : null}
-          {state === 'ready' ||
-          state === 'implementation' ||
-          state === 'verification' ||
-          state === 'complete' ||
-          state === 'archived'
-            ? actionButton(t('life.openPlan'), () => open())
-            : null}
-          {state === 'implementation' || state === 'verification'
-            ? actionButton(t('life.openTasks'), () => open('tasks'))
-            : null}
+            : [
+                !archivedSession && reviewActionState === 'reviewing'
+                  ? actionButton(t('review.cancel'), () => act('cancel-review'))
+                  : null,
+                !archivedSession && reviewActionState === 'findings'
+                  ? [
+                      actionButton(t('life.viewFindings'), () => open()),
+                      actionButton(t('review.repair'), repair, 'primary'),
+                    ]
+                  : null,
+                !archivedSession &&
+                (reviewActionState === 'unavailable' || reviewActionState === 'draft')
+                  ? actionButton(t('review.draft'), () => act('discuss-draft'), 'primary')
+                  : null,
+                !archivedSession &&
+                (reviewActionState === 'pending' ||
+                  reviewActionState === 'stale' ||
+                  reviewActionState === 'unavailable' ||
+                  reviewActionState === 'draft' ||
+                  reviewActionState === 'cancelled')
+                  ? actionButton(
+                      reviewActionState === 'cancelled' ? t('life.restart') : t('review.retry'),
+                      () => act('retry-review'),
+                    )
+                  : null,
+                canOpenPlan ? actionButton(t('life.openPlan'), () => open()) : null,
+                canOpenTasks ? actionButton(t('life.openTasks'), () => open('tasks')) : null,
+              ]}
         </div>
       </div>
     </div>

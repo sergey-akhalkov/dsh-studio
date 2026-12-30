@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve, sep } from 'node:path'
+import { type DeliveryFact, readDeliveryFact } from './delivery-record.js'
 import {
   type CallableReviewer,
   type CanonicalAdmission,
@@ -96,6 +97,7 @@ export interface ReviewGateOptions {
   readonly isReviewerCallable?: (sessionId: string, tool: string) => boolean
   readonly reviewerPreference?: () => ReviewerId
   readonly overlayStorage?: OverlayStorage
+  readonly deliveryOf?: (workspace: string, change: string) => Promise<DeliveryFact>
 }
 
 /** Overlays that persist until an explicit retry or a canonical PASS. */
@@ -381,6 +383,7 @@ export class ReviewGate {
   readonly #isReviewerCallable?: (sessionId: string, tool: string) => boolean
   readonly #reviewerPreference: () => ReviewerId
   readonly #overlayStorage?: OverlayStorage
+  readonly #deliveryOf: (workspace: string, change: string) => Promise<DeliveryFact>
   readonly #persistedOverlays = new Map<string, SessionReviewOverlay>()
   #replaying = 0
   #disposed = false
@@ -393,6 +396,7 @@ export class ReviewGate {
     this.#evaluateCanonical = options.evaluateCanonical ?? readCanonicalAdmission
     this.#isReviewerCallable = options.isReviewerCallable
     this.#reviewerPreference = options.reviewerPreference ?? (() => 'codex')
+    this.#deliveryOf = options.deliveryOf ?? readDeliveryFact
     if (this.#overlayStorage !== undefined) {
       for (const entry of this.#overlayStorage.load()) {
         if (isPersistentOverlay(entry.overlay)) {
@@ -1265,7 +1269,6 @@ export class ReviewGate {
     }
     const state = await this.stateFor(sessionId)
     if (state.binding === undefined) return next()
-    if (state.canonical?.state === 'pass') return next()
     const paths = toolPaths(exec.name, exec.arguments)
     const changeDir =
       binding.change === undefined
@@ -1282,10 +1285,43 @@ export class ReviewGate {
       )
     }
     if (paths.length > 0 && paths.every(allowed)) return next()
-    return {
-      kind: 'deny',
-      reason: `Spec-review gate: spec review has not passed for ${binding.change ?? 'the pending change'}.`,
+    if (state.canonical?.state !== 'pass') {
+      return {
+        kind: 'deny',
+        reason: `Spec-review gate: spec review has not passed for ${binding.change ?? 'the pending change'}.`,
+      }
     }
+    if (binding.change === undefined) return next()
+    const delivery = await this.#deliveryOf(binding.workspace, binding.change)
+    if (delivery.mode === 'legacy') return next()
+    if (delivery.mode === 'invalid') {
+      return {
+        kind: 'deny',
+        reason: `Spec-review gate: delivery record is invalid (${delivery.error}).`,
+      }
+    }
+    if (delivery.record.planPr?.state !== 'merged') {
+      const planState = delivery.record.planPr?.state ?? 'not recorded'
+      return {
+        kind: 'deny',
+        reason: `Spec-review gate: Apply requires a merged plan PR; plan PR is ${planState}.`,
+      }
+    }
+    if (delivery.planMerge === 'mismatch') {
+      return {
+        kind: 'deny',
+        reason:
+          'Spec-review gate: Apply requires a merged plan PR matching the current plan; the plan changed after merge. Merge an updated or new plan PR and record it in reviews/delivery.json.',
+      }
+    }
+    if (delivery.planMerge !== 'current') {
+      return {
+        kind: 'deny',
+        reason:
+          'Spec-review gate: Apply requires a verified plan PR merge commit; the recorded plan merge commit is missing or unreadable.',
+      }
+    }
+    return next()
   }
 
   private noticeFor(sessionId: string, state: Awaited<ReturnType<ReviewGate['stateFor']>>): string {

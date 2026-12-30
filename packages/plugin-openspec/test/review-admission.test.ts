@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,6 +9,7 @@ import {
   evaluateCanonicalAdmission,
   hashPlanInputs,
   parseSpecReviewRecord,
+  planInputDigestAtCommit,
   readCanonicalAdmission,
   resolveEffectiveReviewState,
   SessionOverlayTable,
@@ -37,6 +39,28 @@ afterEach(() => {
 })
 
 describe('plan input digest', () => {
+  it('accepts only commit objects when reading the plan at a recorded commit', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-openspec-plan-merge-'))
+    temporary.push(root)
+    const changeDir = join(root, 'openspec', 'changes', 'add-auth')
+    mkdirSync(join(changeDir, 'specs', 'cap'), { recursive: true })
+    writeFileSync(join(changeDir, 'proposal.md'), '# Proposal\n')
+    writeFileSync(join(changeDir, 'design.md'), '# Design\n')
+    writeFileSync(join(changeDir, 'tasks.md'), '- [ ] 1.1 Do work\n')
+    writeFileSync(join(changeDir, 'specs', 'cap', 'spec.md'), '# Delta\n')
+    const git = (...args: string[]): string =>
+      execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim()
+    git('init')
+    git('config', 'user.email', 'review-test@example.com')
+    git('config', 'user.name', 'Review Test')
+    git('add', '-A')
+    git('commit', '-m', 'plan')
+    const commit = git('rev-parse', 'HEAD')
+    const tree = git('rev-parse', 'HEAD^{tree}')
+    expect(await planInputDigestAtCommit(root, 'add-auth', commit)).toMatch(/^[0-9a-f]{64}$/u)
+    expect(await planInputDigestAtCommit(root, 'add-auth', tree)).toBeNull()
+  })
+
   it('allows only plan inputs, normalizes checkboxes and preserves all other bytes', () => {
     const base = new Map<string, string>([
       ['proposal.md', 'p'],

@@ -35,6 +35,7 @@ import {
   type WorkspaceChangeRow,
   type WorkspaceReadOptions,
 } from './change-list.js'
+import { type DeliveryFact, readDeliveryFact } from './delivery-record.js'
 
 /**
  * Read one change's planning artifacts and the workspace's capability specs.
@@ -97,6 +98,7 @@ export interface WorkspaceChangeDetail {
   readonly modified: string | null
   readonly commit: CommitFact | null
   readonly presence: ChangePresence
+  readonly delivery: DeliveryFact
   readonly artifacts: {
     readonly proposal: string | null
     readonly design: string | null
@@ -862,10 +864,13 @@ async function readChangeHeader(
     archived,
   )
   const review = archived ? undefined : await options.reviewOf?.(workspace, name, false)
+  const delivery: DeliveryFact = archived
+    ? { mode: 'legacy' }
+    : await readDeliveryFact(workspace, name)
   return {
     name: row.name,
     status: row.status,
-    phase: changePhase({ ...row, archived, reviewState: review?.canonical.state }),
+    phase: changePhase({ ...row, archived, reviewState: review?.canonical.state, delivery }),
     completedTasks: row.completedTasks,
     totalTasks: row.totalTasks,
     archived,
@@ -877,6 +882,7 @@ async function readChangeHeader(
       ...taskFacts.map((fact) => fact.modified),
     ]),
     presence,
+    delivery,
     artifacts: loaded.artifacts,
     specs: loaded.specs,
     initial: first,

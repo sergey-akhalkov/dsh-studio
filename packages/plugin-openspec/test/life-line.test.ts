@@ -216,6 +216,89 @@ const CHANGE_ROW = {
   review: PENDING_REVIEW,
 }
 
+const MERGED_SHA = 'abcdef0123456789abcdef0123456789abcdef01'
+
+function milestoneSnapshot(
+  options: {
+    plan?: 'open' | 'merged'
+    impl?: 'open' | 'merged'
+    planMerge?: 'current' | 'mismatch' | 'unverified'
+    release?: boolean
+    sync?: boolean
+    completed?: number
+    total?: number
+    review?: unknown
+    integration?: string
+    archived?: boolean
+    archivedChange?: string
+    delivery?: unknown
+    change?: boolean
+    mode?: 'explore' | 'plan'
+  } = {},
+): Response {
+  const {
+    plan = 'open',
+    impl,
+    planMerge = 'current',
+    release = false,
+    sync,
+    completed = 0,
+    total = 12,
+    review = PASS_REVIEW,
+    integration,
+    archived = false,
+    archivedChange,
+    delivery: deliveryOverride,
+    change: includeChange,
+    mode = 'plan',
+  } = options
+  const record: Record<string, unknown> = { schema: 1 }
+  if (plan !== undefined) {
+    record.planPr =
+      plan === 'merged'
+        ? { url: 'https://github.com/o/r/pull/1', state: 'merged', mergeCommit: MERGED_SHA }
+        : { url: 'https://github.com/o/r/pull/1', state: 'open' }
+  }
+  if (impl !== undefined) {
+    record.implementationPr =
+      impl === 'merged'
+        ? {
+            url: 'https://github.com/o/r/pull/2',
+            state: 'merged',
+            mergeCommit: 'abcdef0123456789abcdef0123456789abcdef02',
+          }
+        : { url: 'https://github.com/o/r/pull/2', state: 'open' }
+  }
+  if (release) record.release = { state: 'released', version: 'v1.0.0' }
+  if (sync !== undefined) record.sync = sync
+  const delivery = deliveryOverride ?? {
+    mode: 'record',
+    record,
+    ...(plan === 'merged' ? { planMerge } : {}),
+  }
+  const session: Record<string, unknown> = {
+    specFlow: true,
+    mode,
+    archived,
+    delivery,
+  }
+  const includeChangeView = archived ? includeChange === true : includeChange !== false
+  if (archived) session.archivedChange = archivedChange ?? '2026-12-30-add-auth'
+  if (includeChangeView) {
+    session.change = {
+      name: 'add-auth',
+      status: completed >= total ? 'complete' : 'in-progress',
+      completedTasks: completed,
+      totalTasks: total,
+      presence: { proposal: true, design: true, tasks: true, specs: 1 },
+      review,
+      delivery,
+    }
+  }
+  if (integration !== undefined) session.integration = { state: integration }
+  return snapshot(session)
+}
+
 const temporary: string[] = []
 afterEach(() => {
   vi.useRealTimers()
@@ -228,6 +311,26 @@ async function importClient() {
   const client = await import('../src/client/index.tsx')
   const panel = await import('../src/client/panel.ts')
   return { client, panel }
+}
+
+async function renderMilestone(body: Response) {
+  vi.useFakeTimers()
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => body),
+  )
+  const { client } = await importClient()
+  const view = mount(client.OpenSpecLifeLine, { sessionId: 's1', t } as never)
+  view.render()
+  await vi.advanceTimersByTimeAsync(0)
+  view.render()
+  return view
+}
+
+function lifeMarksOf(tree: unknown): string[] {
+  return nodes(tree)
+    .filter((node) => typeof node.props['data-state'] === 'string')
+    .map((node) => node.props['data-state'] as string)
 }
 
 describe('OpenSpec life line component', () => {
@@ -1065,12 +1168,542 @@ describe('OpenSpec life line component', () => {
     expect(fetchMock.mock.calls.length).toBe(count)
   })
 
+  it('marks the seven official milestones from the delivery record chain', async () => {
+    let view = await renderMilestone(milestoneSnapshot({ plan: 'open' }))
+    expect(lifeMarksOf(view.tree)).toEqual([
+      'done',
+      'done',
+      'active',
+      'future',
+      'future',
+      'future',
+      'future',
+    ])
+    let text = textOf(view.tree)
+    expect(text).toContain('life.reviewStatus')
+    expect(text).toContain('life.badge.awaitingPlanMerge')
+    expect(button(view.tree, 'life.openPlan')).toBeDefined()
+    view.destroy()
+
+    view = await renderMilestone(milestoneSnapshot({ plan: 'merged' }))
+    expect(lifeMarksOf(view.tree)).toEqual([
+      'done',
+      'done',
+      'done',
+      'active',
+      'future',
+      'future',
+      'future',
+    ])
+    text = textOf(view.tree)
+    expect(text).toContain('life.readyStatus')
+    expect(text).toContain('life.badge.ready')
+    view.destroy()
+
+    view = await renderMilestone(milestoneSnapshot({ plan: 'merged', completed: 4 }))
+    expect(lifeMarksOf(view.tree)).toEqual([
+      'done',
+      'done',
+      'done',
+      'active',
+      'future',
+      'future',
+      'future',
+    ])
+    text = textOf(view.tree)
+    expect(text).toContain('life.applyingStatus')
+    expect(text).toContain('4 / 12')
+    view.destroy()
+
+    view = await renderMilestone(
+      milestoneSnapshot({ plan: 'merged', impl: 'open', completed: 4, integration: 'pass' }),
+    )
+    expect(lifeMarksOf(view.tree)).toEqual([
+      'done',
+      'done',
+      'done',
+      'done',
+      'active',
+      'future',
+      'future',
+    ])
+    text = textOf(view.tree)
+    expect(text).toContain('life.verifyStatus')
+    expect(text).toContain('life.badge.awaitingImplementationMerge')
+    expect(button(view.tree, 'life.openTasks')).toBeDefined()
+    view.destroy()
+
+    view = await renderMilestone(
+      milestoneSnapshot({ plan: 'merged', impl: 'merged', completed: 4, integration: 'pass' }),
+    )
+    expect(lifeMarksOf(view.tree)).toEqual([
+      'done',
+      'done',
+      'done',
+      'done',
+      'done',
+      'active',
+      'future',
+    ])
+    text = textOf(view.tree)
+    expect(text).toContain('life.completeTasksStatus')
+    expect(text).toContain('4 / 12')
+    view.destroy()
+
+    view = await renderMilestone(
+      milestoneSnapshot({ plan: 'merged', impl: 'merged', completed: 12, integration: 'pass' }),
+    )
+    expect(lifeMarksOf(view.tree)).toEqual([
+      'done',
+      'done',
+      'done',
+      'done',
+      'done',
+      'done',
+      'active',
+    ])
+    text = textOf(view.tree)
+    expect(text).toContain('life.archivePendingStatus')
+    expect(text).toContain('life.badge.archivePending')
+    view.destroy()
+  })
+
+  it('separates archive, sync, release pending and Done-Done outcomes', async () => {
+    let view = await renderMilestone(
+      milestoneSnapshot({
+        plan: 'merged',
+        impl: 'merged',
+        completed: 12,
+        archived: true,
+        change: true,
+      }),
+    )
+    expect(lifeMarksOf(view.tree)).toEqual(['done', 'done', 'done', 'done', 'done', 'done', 'warn'])
+    let text = textOf(view.tree)
+    expect(text).toContain('life.syncPendingStatus')
+    expect(text).toContain('life.badge.syncPending')
+    expect(text).not.toContain('life.doneDone')
+    view.destroy()
+
+    view = await renderMilestone(
+      milestoneSnapshot({
+        plan: 'merged',
+        impl: 'merged',
+        completed: 12,
+        archived: true,
+        change: true,
+        sync: true,
+      }),
+    )
+    expect(lifeMarksOf(view.tree)).toEqual(['done', 'done', 'done', 'done', 'done', 'done', 'done'])
+    text = textOf(view.tree)
+    expect(text).toContain('life.releasePendingStatus')
+    expect(text).toContain('life.releasePending')
+    expect(text).not.toContain('life.doneDone')
+    view.destroy()
+
+    view = await renderMilestone(
+      milestoneSnapshot({
+        plan: 'merged',
+        impl: 'merged',
+        completed: 12,
+        archived: true,
+        change: true,
+        sync: true,
+        release: true,
+      }),
+    )
+    text = textOf(view.tree)
+    expect(text).toContain('life.doneDoneStatus')
+    expect(text).toContain('life.doneDone')
+    view.destroy()
+
+    view = await renderMilestone(
+      milestoneSnapshot({
+        plan: 'merged',
+        impl: 'merged',
+        completed: 12,
+        archived: true,
+        change: true,
+        sync: true,
+        release: true,
+        integration: 'stale',
+      }),
+    )
+    expect(lifeMarksOf(view.tree)).toEqual(['done', 'done', 'done', 'done', 'done', 'done', 'done'])
+    text = textOf(view.tree)
+    expect(text).toContain('life.doneDoneStatus')
+    expect(text).toContain('life.integrationStaleMergedStatus')
+    view.destroy()
+  })
+
+  it('uses archived task and review facts for milestones, warnings and invalid records', async () => {
+    let view = await renderMilestone(
+      milestoneSnapshot({
+        plan: 'merged',
+        impl: 'merged',
+        completed: 1,
+        total: 2,
+        archived: true,
+        change: true,
+        sync: true,
+        release: true,
+      }),
+    )
+    expect(lifeMarksOf(view.tree)).toEqual([
+      'done',
+      'done',
+      'done',
+      'done',
+      'done',
+      'active',
+      'future',
+    ])
+    let text = textOf(view.tree)
+    expect(text).toContain('life.completeTasksStatus')
+    expect(text).toContain('1 / 2')
+    expect(text).not.toContain('life.doneDone')
+    view.destroy()
+
+    const findingsReview = {
+      ...PASS_REVIEW,
+      canonical: {
+        state: 'findings',
+        reason: 'blocking review findings remain',
+        findings: 'Missing rollback path',
+      },
+      effective: 'findings',
+    }
+    view = await renderMilestone(
+      milestoneSnapshot({
+        plan: 'merged',
+        impl: 'merged',
+        completed: 2,
+        total: 2,
+        archived: true,
+        change: true,
+        sync: true,
+        release: true,
+        review: findingsReview,
+        integration: 'stale',
+      }),
+    )
+    expect(lifeMarksOf(view.tree)).toEqual(['done', 'done', 'done', 'done', 'done', 'done', 'done'])
+    text = textOf(view.tree)
+    expect(text).toContain('life.doneDoneStatus')
+    expect(text).toContain('life.doneDone')
+    expect(text).toContain('life.findingsStatus')
+    expect(text).toContain('life.integrationStaleMergedStatus')
+    view.destroy()
+
+    const invalidError =
+      'openspec/changes/archive/2026-12-30-add-auth/reviews/delivery.json: schema must be 1'
+    view = await renderMilestone(
+      milestoneSnapshot({
+        completed: 2,
+        total: 2,
+        archived: true,
+        change: true,
+        integration: 'stale',
+        delivery: { mode: 'invalid', error: invalidError },
+      }),
+    )
+    expect(lifeMarksOf(view.tree)).toEqual([
+      'done',
+      'warn',
+      'future',
+      'future',
+      'future',
+      'future',
+      'future',
+    ])
+    text = textOf(view.tree)
+    expect(text).toContain('life.recordInvalidStatus')
+    expect(text).toContain(invalidError)
+    expect(text).toContain('life.integrationStaleMergedStatus')
+    expect(text).toContain('2 / 2')
+    expect(text).not.toContain('life.doneDone')
+    view.destroy()
+  })
+
+  it('keeps confirmed PR milestones done when later spec or integration evidence warns', async () => {
+    const staleReview = {
+      ...PASS_REVIEW,
+      canonical: { state: 'stale', reason: 'plan changed after PASS' },
+      effective: 'stale',
+    }
+    let view = await renderMilestone(milestoneSnapshot({ plan: 'open', review: staleReview }))
+    expect(lifeMarksOf(view.tree)).toEqual([
+      'done',
+      'done',
+      'warn',
+      'future',
+      'future',
+      'future',
+      'future',
+    ])
+    let text = textOf(view.tree)
+    expect(text).toContain('life.staleStatus')
+    expect(text).toContain('review.stale')
+    expect(button(view.tree, 'review.retry')).toBeDefined()
+    view.destroy()
+
+    const findingsReview = {
+      ...PASS_REVIEW,
+      canonical: {
+        state: 'findings',
+        reason: 'blocking review findings remain',
+        findings: 'Missing rollback path',
+      },
+      effective: 'findings',
+    }
+    view = await renderMilestone(milestoneSnapshot({ plan: 'open', review: findingsReview }))
+    expect(lifeMarksOf(view.tree)).toEqual([
+      'done',
+      'done',
+      'bad',
+      'future',
+      'future',
+      'future',
+      'future',
+    ])
+    text = textOf(view.tree)
+    expect(text).toContain('life.findingsStatus')
+    expect(text).toContain('review.findingsState')
+    expect(button(view.tree, 'life.viewFindings')).toBeDefined()
+    expect(button(view.tree, 'review.repair')).toBeDefined()
+    view.destroy()
+
+    view = await renderMilestone(milestoneSnapshot({ plan: 'merged', review: staleReview }))
+    expect(lifeMarksOf(view.tree)).toEqual([
+      'done',
+      'done',
+      'done',
+      'warn',
+      'future',
+      'future',
+      'future',
+    ])
+    text = textOf(view.tree)
+    expect(text).toContain('life.applyReviewNeededStatus')
+    expect(text).toContain('life.staleStatus')
+    expect(text).toContain('review.stale')
+    expect(button(view.tree, 'review.retry')).toBeDefined()
+    expect(button(view.tree, 'life.openPlan')).toBeUndefined()
+    view.destroy()
+
+    view = await renderMilestone(
+      milestoneSnapshot({ plan: 'merged', planMerge: 'mismatch', completed: 4 }),
+    )
+    expect(lifeMarksOf(view.tree)).toEqual([
+      'done',
+      'done',
+      'done',
+      'warn',
+      'future',
+      'future',
+      'future',
+    ])
+    text = textOf(view.tree)
+    expect(text).toContain('life.applyPlanChangedStatus')
+    expect(text).toContain('life.badge.planChanged')
+    view.destroy()
+
+    view = await renderMilestone(
+      milestoneSnapshot({
+        plan: 'merged',
+        impl: 'open',
+        completed: 4,
+        integration: 'stale',
+      }),
+    )
+    expect(lifeMarksOf(view.tree)).toEqual([
+      'done',
+      'done',
+      'done',
+      'done',
+      'warn',
+      'future',
+      'future',
+    ])
+    text = textOf(view.tree)
+    expect(text).toContain('life.verifyStatus')
+    expect(text).toContain('life.integrationStaleStatus')
+    expect(text).toContain('life.badge.integrationStale')
+    view.destroy()
+
+    view = await renderMilestone(
+      milestoneSnapshot({
+        plan: 'merged',
+        impl: 'merged',
+        completed: 4,
+        integration: 'stale',
+      }),
+    )
+    expect(lifeMarksOf(view.tree)).toEqual([
+      'done',
+      'done',
+      'done',
+      'done',
+      'done',
+      'active',
+      'future',
+    ])
+    text = textOf(view.tree)
+    expect(text).toContain('life.completeTasksStatus')
+    expect(text).toContain('life.integrationStaleMergedStatus')
+    view.destroy()
+
+    const unavailableReview = {
+      ...PENDING_REVIEW,
+      overlay: 'unavailable',
+      effective: 'unavailable',
+    }
+    view = await renderMilestone(milestoneSnapshot({ plan: 'open', review: unavailableReview }))
+    expect(lifeMarksOf(view.tree)).toEqual([
+      'done',
+      'done',
+      'warn',
+      'future',
+      'future',
+      'future',
+      'future',
+    ])
+    text = textOf(view.tree)
+    expect(text).toContain('life.unavailableStatus')
+    expect(button(view.tree, 'review.draft')).toBeDefined()
+    expect(button(view.tree, 'life.openPlan')).toBeUndefined()
+    view.destroy()
+
+    const draftWithPass = { ...PASS_REVIEW, overlay: 'draft', effective: 'draft' }
+    view = await renderMilestone(milestoneSnapshot({ plan: 'open', review: draftWithPass }))
+    expect(lifeMarksOf(view.tree)).toEqual([
+      'done',
+      'done',
+      'active',
+      'future',
+      'future',
+      'future',
+      'future',
+    ])
+    expect(button(view.tree, 'review.draft')).toBeUndefined()
+    expect(textOf(view.tree)).toContain('life.reviewStatus')
+    view.destroy()
+  })
+
+  it('uses post-merge wording for integration warnings after the implementation PR merges', async () => {
+    for (const [integration, key] of [
+      ['stale', 'life.integrationStaleMergedStatus'],
+      ['findings', 'life.integrationFindingsMergedStatus'],
+      ['pending', 'life.integrationPendingMergedStatus'],
+    ] as const) {
+      const view = await renderMilestone(
+        milestoneSnapshot({ plan: 'merged', impl: 'merged', completed: 12, integration }),
+      )
+      expect(textOf(view.tree)).toContain(key)
+      view.destroy()
+    }
+    const openView = await renderMilestone(
+      milestoneSnapshot({ plan: 'merged', impl: 'open', integration: 'findings' }),
+    )
+    expect(textOf(openView.tree)).toContain('life.integrationFindingsStatus')
+    openView.destroy()
+  })
+
+  it('uses archived-context integration warnings while keeping invalid records dominant', async () => {
+    for (const [integration, key] of [
+      ['stale', 'life.integrationStaleMergedStatus'],
+      ['findings', 'life.integrationFindingsMergedStatus'],
+      ['pending', 'life.integrationPendingMergedStatus'],
+    ] as const) {
+      const view = await renderMilestone(
+        milestoneSnapshot({
+          completed: 2,
+          total: 2,
+          archived: true,
+          change: true,
+          integration,
+          delivery: {
+            mode: 'invalid',
+            error: 'openspec/changes/add-auth/reviews/delivery.json: broken',
+          },
+        }),
+      )
+      const marks = lifeMarksOf(view.tree)
+      const text = textOf(view.tree)
+      expect(text).toContain(key)
+      expect(text).toContain('life.recordInvalidStatus')
+      expect(text).toContain('life.recordInvalidHint')
+      expect(text).toContain('life.recordArchivedHint')
+      expect(text).not.toContain('life.doneDone')
+      expect(marks[0]).toBe('done')
+      expect(marks.slice(2)).toEqual(['future', 'future', 'future', 'future', 'future'])
+      view.destroy()
+    }
+  })
+
+  it('shows invalid-record diagnostics and legacy fallback without false Done-Done', async () => {
+    const invalidError = 'openspec/changes/add-auth/reviews/delivery.json: schema must be 1'
+    let view = await renderMilestone(
+      milestoneSnapshot({
+        completed: 12,
+        total: 12,
+        integration: 'stale',
+        delivery: { mode: 'invalid', error: invalidError },
+      }),
+    )
+    expect(lifeMarksOf(view.tree)).toEqual([
+      'done',
+      'warn',
+      'future',
+      'future',
+      'future',
+      'future',
+      'future',
+    ])
+    let text = textOf(view.tree)
+    expect(text).toContain('life.recordInvalidStatus')
+    expect(text).toContain(invalidError)
+    expect(text).toContain('life.integrationStaleStatus')
+    expect(text).toContain('life.recordInvalidHint')
+    expect(text).not.toContain('life.recordArchivedHint')
+    expect(text).toContain('12 / 12')
+    expect(text).toContain('life.badge.invalidRecord')
+    expect(text).not.toContain('life.doneDone')
+    view.destroy()
+
+    view = await renderMilestone(
+      milestoneSnapshot({
+        delivery: { mode: 'legacy' },
+        completed: 12,
+        total: 12,
+        review: PASS_REVIEW,
+      }),
+    )
+    expect(lifeMarksOf(view.tree)).toEqual([
+      'done',
+      'done',
+      'done',
+      'done',
+      'active',
+      'future',
+      'future',
+    ])
+    text = textOf(view.tree)
+    expect(text).toContain('life.verifyingStatus')
+    expect(text).not.toContain('life.doneDone')
+    expect(text).not.toContain('life.recordInvalidStatus')
+    view.destroy()
+  })
+
   it('registers through the existing conversation.input.dock slot for the session', async () => {
     const { client, panel } = await importClient()
     const injections: string[] = []
     const registrations: Array<{
       readonly name: string
       readonly id: string
+      readonly order?: number
+      readonly locale?: string
       readonly component: (props: Record<string, unknown>) => unknown
     }> = []
     const services: Record<string, unknown> = {
@@ -1083,10 +1716,15 @@ describe('OpenSpec life line component', () => {
           injections.push(key)
           return callback()
         },
-        register: (options: { name: string; id: string }, component: never) => {
+        register: (
+          options: { name: string; id: string; order?: number; locale?: string },
+          component: never,
+        ) => {
           registrations.push({
             name: options.name,
             id: options.id,
+            ...(options.order === undefined ? {} : { order: options.order }),
+            ...(options.locale === undefined ? {} : { locale: options.locale }),
             component: component as never,
           })
           return () => {}
@@ -1105,6 +1743,9 @@ describe('OpenSpec life line component', () => {
     expect(injections).toContain('conversation.input.dock')
     const dock = registrations.find((entry) => entry.name === 'conversation.input.dock')
     expect(dock?.id).toBe(panel.OPENSPEC_ID)
+    expect(dock?.order).toBe(5)
+    // Todo=0, OpenSpec=5, Goal=10, Timeline=20 in the shared dock list.
+    expect(dock?.order).toBeLessThan(10)
     const rendered = dock?.component({ sessionId: 's1', t }) as {
       type: unknown
       props: Record<string, unknown>
