@@ -7495,7 +7495,8 @@ describe('OpenSpec change view', () => {
     const design = options.find((option) => option.value === 'design')
     expect(design?.disabled).toBe(true)
     expect(design?.title).toBe('Not written yet.')
-    expect(design?.label).toContain('Not written yet.')
+    expect(design?.label).toBe('Design')
+    expect(textOf(tree)).toContain('Design: Not written yet.')
     // A disabled option cannot be selected; the view also refuses a keyboard
     // change that lands on a missing artifact kind.
     ;(tabControl(tree).props.onChange as (value: string) => void)('design')
