@@ -29,7 +29,7 @@
     "cordis.fragment.yml"
   ],
   "engines": {
-    "dsh": ">=0.4.0-rc.1"
+    "dsh": ">=0.4.0-rc.2"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.3.0"

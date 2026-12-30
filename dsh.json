@@ -1,6 +1,6 @@
 {
-  "runtime": "0.4.0-rc.1",
-  "enginesDsh": ">=0.4.0-rc.1",
+  "runtime": "0.4.0-rc.2",
+  "enginesDsh": ">=0.4.0-rc.2",
   "repository": "https://github.com/sergey-akhalkov/dsh-studio",
   "installBundles": {
     "shipped": [
@@ -14,9 +14,9 @@
     ],
     "registry": ["@deepseek-ai/dsh-subagent-codex"],
     "git": [
-      "github:alchaincyf/huashu-design#937113133ae446a69ea19d4ceed6cbd2ed3c7735",
+      "github:alchaincyf/huashu-design#186aea4961e30b8104580717fddaa034828336b8",
       "github:QingYunA/answer-me-with-html#0cb929d89232ab64a70c96620410f026a43b087a",
-      "github:chromoany/dsh-notify-me#7c76c685f199935f6740e4923e992036bc34a37c"
+      "github:chromoany/dsh-notify-me#d3f472ce0d35c4079846c3903223d7136f411237"
     ]
   }
 }

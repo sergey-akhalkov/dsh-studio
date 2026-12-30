@@ -142,13 +142,16 @@ describe('recorder Client observer', () => {
   it('marks chrome visible on hover and occlusion when another element is on top', async () => {
     const panel = await harness(previewMarkup())
     const section = document.querySelector('section')!
-    section.matches = (selector: string) => selector === ':hover'
+    Object.defineProperty(section, 'matches', {
+      configurable: true,
+      value: (selector: string) => selector === ':hover',
+    })
     await new Promise((resolve) => setTimeout(resolve, 260))
     const latest = panel.calls[panel.calls.length - 1] as {
       previews: Array<Record<string, unknown>>
     }
     expect(latest.previews[0]!.chromeHidden).toBe(false)
-    section.matches = () => false
+    Object.defineProperty(section, 'matches', { configurable: true, value: () => false })
     document.elementFromPoint = () => document.createElement('div')
     await new Promise((resolve) => setTimeout(resolve, 260))
     const occluded = panel.calls[panel.calls.length - 1] as {

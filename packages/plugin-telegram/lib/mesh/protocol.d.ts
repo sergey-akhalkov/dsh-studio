@@ -155,9 +155,9 @@ export type ConnectorQuestionResult = {
     readonly notice: string;
 };
 /** RPC methods served by a Connector on every machine. */
-export declare const CONNECTOR_METHODS: readonly ["connector.status", "connector.list", "connector.create", "connector.prompt", "connector.stop"];
+export declare const CONNECTOR_METHODS: readonly ['connector.status', 'connector.list', 'connector.create', 'connector.prompt', 'connector.stop'];
 /** RPC methods served by the active Hub. */
-export declare const HUB_METHODS: readonly ["hub.events", "hub.fileShare", "hub.interactionReport", "hub.interactionPoll", "hub.interactionClose", "hub.heartbeat"];
+export declare const HUB_METHODS: readonly ['hub.events', 'hub.fileShare', 'hub.interactionReport', 'hub.interactionPoll', 'hub.interactionClose', 'hub.heartbeat'];
 /** One callback action stored in replicated Hub state. */
 export type HubAction = {
     readonly kind: 'select-session';

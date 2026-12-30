@@ -1,9 +1,9 @@
 import type { Context } from '@deepseek-ai/cordis';
 /** The official OpenSpec workflow skills the panel hands off to. */
 export declare const OFFICIAL_WORKFLOWS: {
-    readonly explore: "openspec-explore";
-    readonly propose: "openspec-propose";
-    readonly applyChange: "openspec-apply-change";
+    readonly explore: 'openspec-explore';
+    readonly propose: 'openspec-propose';
+    readonly applyChange: 'openspec-apply-change';
 };
 export type OfficialWorkflowName = keyof typeof OFFICIAL_WORKFLOWS;
 export type OfficialWorkflowState = 'available' | 'missing' | 'overridden' | 'unknown';

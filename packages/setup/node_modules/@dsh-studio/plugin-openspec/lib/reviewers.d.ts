@@ -1,7 +1,7 @@
 /** Reviewer choices, Host-effective fallback order and generated routing guidance. */
-export declare const REVIEWER_IDS: readonly ["codex", "claude", "subagent"];
+export declare const REVIEWER_IDS: readonly ['codex', 'claude', 'subagent'];
 export type ReviewerId = (typeof REVIEWER_IDS)[number];
-export declare const REVIEW_KINDS: readonly ["spec", "lane", "integration"];
+export declare const REVIEW_KINDS: readonly ['spec', 'lane', 'integration'];
 export type ReviewKind = (typeof REVIEW_KINDS)[number];
 export interface ReviewerPreferences {
     readonly spec: ReviewerId;
