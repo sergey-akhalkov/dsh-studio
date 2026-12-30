@@ -1567,7 +1567,7 @@ describe('plugin-hindsight Host entry', () => {
       releaseDisposeBackup()
       await Promise.all([activeTransition, queuedTransition, disposing])
       expect(disposeBackups).toBe(1)
-      expect(activatedModels.length).toBe(activatedBeforeDispose + 1)
+      expect(activatedModels.length).toBe(activatedBeforeDispose)
       expect((raw as unknown as { activationAdapter?: unknown }).activationAdapter).toBeUndefined()
       expect((raw as unknown as { backupTimer?: unknown }).backupTimer).toBeUndefined()
       expect(raw.runtimeReady).toBe(false)
@@ -1675,6 +1675,87 @@ describe('plugin-hindsight Host entry', () => {
     } finally {
       await controller.dispose()
       for (const dispose of disposers) dispose()
+    }
+  })
+
+  it('serializes manual recovery and initialization with dispose and queued lifecycle ticks', async () => {
+    for (const kind of ['restore', 'initialize'] as const) {
+      const root = tempDir()
+      const cluster = fakeCluster({ settings: VALID_SETTINGS })
+      cluster.state.owners = {
+        'memory-writer': { ownerNodeId: 'pc-1', generation: 1, mode: 'normal' },
+      }
+      const { ctx, disposers } = fakeContext({ remoteAgentsCluster: cluster.service })
+      const controller = new HindsightHostController(ctx, {
+        dataDir: root,
+        gatewayPort: 0,
+        hindsightPort: 46_124,
+        autoStartRuntime: false,
+      })
+      await controller.prepare()
+      try {
+        let releaseDeps!: () => void
+        let depsStarted!: () => void
+        const started = new Promise<void>((resolvePromise) => {
+          depsStarted = resolvePromise
+        })
+        const release = new Promise<void>((resolvePromise) => {
+          releaseDeps = resolvePromise
+        })
+        const raw = controller as unknown as {
+          clusterDeps(): Promise<unknown>
+          syncLifecycle(): Promise<void>
+          initializeMemoryLocked(
+            settings: typeof VALID_SETTINGS,
+            expectedRevision: number,
+            proof: unknown,
+          ): Promise<{ status: string; reason?: string }>
+          statusSource(): { retryRestore(): Promise<{ ok: boolean; message?: string }> }
+          runtimeReady: boolean
+          gatewayAdmitted: boolean
+          activationAdapter?: unknown
+          backupTimer?: unknown
+        }
+        raw.clusterDeps = async () => {
+          depsStarted()
+          await release
+          return undefined
+        }
+        const active =
+          kind === 'restore'
+            ? raw.statusSource().retryRestore()
+            : raw.initializeMemoryLocked(VALID_SETTINGS, 0, undefined)
+        await started
+        const queuedManual =
+          kind === 'restore'
+            ? raw.statusSource().retryRestore()
+            : raw.initializeMemoryLocked(VALID_SETTINGS, 0, undefined)
+        const queuedLifecycle = raw.syncLifecycle()
+        let disposeFinished = false
+        const disposing = controller.dispose().then(() => {
+          disposeFinished = true
+        })
+        await new Promise((resolvePromise) => setTimeout(resolvePromise, 10))
+        expect(disposeFinished).toBe(false)
+        releaseDeps()
+        await Promise.all([active, queuedManual, queuedLifecycle, disposing])
+        const queuedResult = await queuedManual
+        if (kind === 'restore') {
+          expect(queuedResult).toMatchObject({ ok: false, message: 'Host is stopping.' })
+        } else {
+          expect(queuedResult).toMatchObject({
+            status: 'blocked',
+            reason: 'Host is stopping.',
+          })
+        }
+        expect(raw.activationAdapter).toBeUndefined()
+        expect(raw.backupTimer).toBeUndefined()
+        expect(raw.runtimeReady).toBe(false)
+        expect(raw.gatewayAdmitted).toBe(false)
+      } finally {
+        await controller.dispose()
+        for (const dispose of disposers) dispose()
+      }
     }
   })
 

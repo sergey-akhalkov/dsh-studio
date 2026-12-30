@@ -113,6 +113,7 @@ export declare class HindsightHostController {
     private setWebhookRefs;
     private ownershipCheck;
     private initializeCluster;
+    private initializeMemoryLocked;
     private activateClusterIfPossible;
     private resolveCommonAncestor;
     private noteActivatedManifest;

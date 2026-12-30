@@ -361,18 +361,18 @@ export class HindsightHostController {
     }
     async withTransition(task) {
         if (this.disposed)
-            return;
+            return undefined;
         const run = this.transitionQueue.then(async () => {
             if (this.disposed)
-                return;
-            await task();
+                return undefined;
+            return await task();
         }, async () => {
             if (this.disposed)
-                return;
-            await task();
+                return undefined;
+            return await task();
         });
         this.transitionQueue = run.then(() => undefined, () => undefined);
-        await run;
+        return await run;
     }
     async credentialValue(kind) {
         if (kind === 'llm') {
@@ -832,85 +832,91 @@ export class HindsightHostController {
                 }
             },
             backupLocal: async () => {
-                return await this.runBackup();
+                const result = await this.withTransition(async () => await this.runBackup());
+                return result ?? { ok: false, message: 'Host is stopping.' };
             },
             checkRemote: async () => {
-                if (!this.clusterConfigured())
-                    return { ok: true };
-                const settings = this.activationSettings ?? this.workflowSettingsStore?.get().settings;
-                if (settings === undefined)
-                    return { ok: false, message: 'Settings are unavailable.' };
-                const owner = this.currentOwner();
-                const expectedOwner = owner !== null && owner.nodeId === this.localNodeId() ? owner : undefined;
-                const deps = await this.clusterDeps(settings, expectedOwner);
-                if (deps === undefined)
-                    return { ok: false, message: 'No backup remote is configured.' };
-                try {
-                    const synced = await deps.mirror.sync();
-                    this.mirrorLastSyncedAt = Date.now();
-                    if (synced.manifest !== undefined)
-                        this.setWebhookRefs(synced.manifest);
-                    if (this.activationResult?.status !== 'ready') {
-                        const activated = await this.activateClusterIfPossible(true);
-                        if (activated.status !== 'ready') {
-                            return { ok: false, message: activated.reason ?? 'Restore is still blocked.' };
+                const result = await this.withTransition(async () => {
+                    if (!this.clusterConfigured())
+                        return { ok: true };
+                    const settings = this.activationSettings ?? this.workflowSettingsStore?.get().settings;
+                    if (settings === undefined)
+                        return { ok: false, message: 'Settings are unavailable.' };
+                    const owner = this.currentOwner();
+                    const expectedOwner = owner !== null && owner.nodeId === this.localNodeId() ? owner : undefined;
+                    const deps = await this.clusterDeps(settings, expectedOwner);
+                    if (deps === undefined)
+                        return { ok: false, message: 'No backup remote is configured.' };
+                    try {
+                        const synced = await deps.mirror.sync();
+                        this.mirrorLastSyncedAt = Date.now();
+                        if (synced.manifest !== undefined)
+                            this.setWebhookRefs(synced.manifest);
+                        if (this.activationResult?.status !== 'ready') {
+                            const activated = await this.activateClusterIfPossible(true);
+                            if (activated.status !== 'ready') {
+                                return { ok: false, message: activated.reason ?? 'Restore is still blocked.' };
+                            }
                         }
-                    }
-                    const currentOwner = this.currentOwner();
-                    const localWriter = currentOwner !== null &&
-                        currentOwner.nodeId === this.localNodeId() &&
-                        this.isOwnerNode();
-                    let pending = [];
-                    if (localWriter) {
-                        let readyOwner;
-                        try {
-                            readyOwner = this.requireReadyWriter();
+                        const currentOwner = this.currentOwner();
+                        const localWriter = currentOwner !== null &&
+                            currentOwner.nodeId === this.localNodeId() &&
+                            this.isOwnerNode();
+                        let pending = [];
+                        if (localWriter) {
+                            let readyOwner;
+                            try {
+                                readyOwner = this.requireReadyWriter();
+                            }
+                            catch {
+                                return {
+                                    ok: false,
+                                    message: 'Memory writer activation is not ready for the current generation.',
+                                };
+                            }
+                            const publishDeps = expectedOwner !== undefined &&
+                                expectedOwner.nodeId === readyOwner.nodeId &&
+                                expectedOwner.generation === readyOwner.generation
+                                ? deps
+                                : await this.clusterDeps(settings, readyOwner);
+                            if (publishDeps === undefined) {
+                                return { ok: false, message: 'No backup remote is configured.' };
+                            }
+                            pending = await publishDeps.publisher.retryPending();
                         }
-                        catch {
-                            return {
-                                ok: false,
-                                message: 'Memory writer activation is not ready for the current generation.',
+                        const deferred = pending.find((entry) => entry.status === 'deferred');
+                        if (deferred !== undefined) {
+                            return { ok: false, message: deferred.reason ?? 'Remote is still unavailable.' };
+                        }
+                        const published = pending.find((entry) => entry.status === 'published');
+                        if (published !== undefined) {
+                            this.outageSince = undefined;
+                            this.lastPublished = {
+                                ...(published.commit === undefined ? {} : { commit: published.commit }),
+                                ...(published.generationId === undefined
+                                    ? {}
+                                    : { generationId: published.generationId }),
+                                completedAt: new Date().toISOString(),
                             };
+                            await this.publishManifestWebhookSidecars(published.manifest);
                         }
-                        const publishDeps = expectedOwner !== undefined &&
-                            expectedOwner.nodeId === readyOwner.nodeId &&
-                            expectedOwner.generation === readyOwner.generation
-                            ? deps
-                            : await this.clusterDeps(settings, readyOwner);
-                        if (publishDeps === undefined) {
-                            return { ok: false, message: 'No backup remote is configured.' };
+                        else if (this.mirrorLastSyncedAt !== undefined) {
+                            this.outageSince = undefined;
                         }
-                        pending = await publishDeps.publisher.retryPending();
+                        return { ok: true };
                     }
-                    const deferred = pending.find((entry) => entry.status === 'deferred');
-                    if (deferred !== undefined) {
-                        return { ok: false, message: deferred.reason ?? 'Remote is still unavailable.' };
+                    catch {
+                        return { ok: false, message: 'Memory remote is still unavailable.' };
                     }
-                    const published = pending.find((entry) => entry.status === 'published');
-                    if (published !== undefined) {
-                        this.outageSince = undefined;
-                        this.lastPublished = {
-                            ...(published.commit === undefined ? {} : { commit: published.commit }),
-                            ...(published.generationId === undefined
-                                ? {}
-                                : { generationId: published.generationId }),
-                            completedAt: new Date().toISOString(),
-                        };
-                        await this.publishManifestWebhookSidecars(published.manifest);
-                    }
-                    else if (this.mirrorLastSyncedAt !== undefined) {
-                        this.outageSince = undefined;
-                    }
-                    return { ok: true };
-                }
-                catch {
-                    return { ok: false, message: 'Memory remote is still unavailable.' };
-                }
+                });
+                return result ?? { ok: false, message: 'Host is stopping.' };
             },
             retryRestore: async () => {
                 if (!this.clusterConfigured())
                     return { ok: true };
-                const result = await this.activateClusterIfPossible(true);
+                const result = await this.withTransition(async () => this.activateClusterIfPossible(true));
+                if (result === undefined)
+                    return { ok: false, message: 'Host is stopping.' };
                 return result.status === 'ready'
                     ? { ok: true }
                     : { ok: false, message: result.reason ?? 'Restore is still blocked.' };
@@ -918,6 +924,8 @@ export class HindsightHostController {
         };
     }
     async runBackup(settingsOverride) {
+        if (this.disposed)
+            return { ok: false, message: 'Host is stopping.' };
         if (!this.clusterConfigured())
             return { ok: false, message: 'Standalone memory has no backup remote.' };
         const settings = settingsOverride ?? this.activationSettings ?? this.workflowSettingsStore?.get().settings;
@@ -1210,6 +1218,15 @@ export class HindsightHostController {
     async initializeCluster(settings, expectedRevision, proof) {
         void expectedRevision;
         void proof;
+        if (this.disposed) {
+            return {
+                status: 'blocked',
+                code: 'runtime-unavailable',
+                reason: 'Host is stopping.',
+                created: false,
+                restored: false,
+            };
+        }
         if (!this.clusterConfigured()) {
             return {
                 status: 'blocked',
@@ -1312,7 +1329,27 @@ export class HindsightHostController {
         }
         return result;
     }
+    async initializeMemoryLocked(settings, expectedRevision, proof) {
+        const result = await this.withTransition(async () => this.initializeCluster(settings, expectedRevision, proof));
+        return (result ?? {
+            status: 'blocked',
+            code: 'runtime-unavailable',
+            reason: 'Host is stopping.',
+            created: false,
+            restored: false,
+        });
+    }
     async activateClusterIfPossible(force = false, settingsOverride) {
+        if (this.disposed) {
+            return {
+                status: 'blocked',
+                code: 'runtime-unavailable',
+                reason: 'Host is stopping.',
+                quarantinedLocalGenerations: [],
+                historyEntries: 0,
+                webhooks: [],
+            };
+        }
         const settings = settingsOverride ?? this.workflowSettingsStore?.get().settings;
         if (settings === undefined || !this.clusterConfigured() || !settings.enabled) {
             return {
@@ -1649,7 +1686,7 @@ export class HindsightHostController {
             credentials: credentialPort,
             ownerApprovals,
             statusSource: this.statusSource(),
-            initializeMemory: async (input) => await this.initializeCluster(input.settings, input.expectedRevision, input.proof),
+            initializeMemory: async (input) => await this.initializeMemoryLocked(input.settings, input.expectedRevision, input.proof),
             webhookRefs: async () => [
                 ...this.webhookRefsValue,
             ],
@@ -1682,8 +1719,12 @@ export class HindsightHostController {
         };
     }
     async startStandaloneRuntime() {
-        if (this.clusterConfigured() || this.supervisor !== undefined || this.standaloneStarting)
+        if (this.disposed ||
+            this.clusterConfigured() ||
+            this.supervisor !== undefined ||
+            this.standaloneStarting) {
             return;
+        }
         this.standaloneStarting = true;
         try {
             const runtimeDirectory = await this.ensureRuntimeDirectory('standalone');
