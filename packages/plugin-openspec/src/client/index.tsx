@@ -431,6 +431,8 @@ const EN: Record<string, string> = {
   'life.recordInvalidStatus': 'Delivery record is invalid; Apply and Archive stay closed.',
   'life.recordInvalidHint':
     'Fix openspec/changes/<name>/reviews/delivery.json using the delivery guidance.',
+  'life.recordArchivedHint':
+    'The change is archived under openspec/changes/archive/; fix its archived delivery.json there.',
   'life.doneDone': 'Done-Done',
   'life.doneDoneStatus':
     'Done-Done: both PRs are merged, release is confirmed, specs synced and the change archived.',
@@ -5678,6 +5680,7 @@ function milestoneLifeView(
     const warningKeys = [
       ...(reviewWarning === undefined ? [] : [reviewWarning.statusKey]),
       ...(integrationWarning === undefined ? [] : [integrationWarning.statusKey]),
+      ...(archived ? ['life.recordArchivedHint'] : []),
       'life.recordInvalidHint',
     ]
     const invalidMark =

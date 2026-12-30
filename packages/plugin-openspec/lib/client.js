@@ -1716,6 +1716,7 @@ window.__ModuleLoader__.load({
       "life.archivedStatus": "Archive complete; the change is read-only.",
       "life.recordInvalidStatus": "Delivery record is invalid; Apply and Archive stay closed.",
       "life.recordInvalidHint": "Fix openspec/changes/<name>/reviews/delivery.json using the delivery guidance.",
+      "life.recordArchivedHint": "The change is archived under openspec/changes/archive/; fix its archived delivery.json there.",
       "life.doneDone": "Done-Done",
       "life.doneDoneStatus": "Done-Done: both PRs are merged, release is confirmed, specs synced and the change archived.",
       "life.releasePending": "Release pending",
@@ -5352,6 +5353,7 @@ window.__ModuleLoader__.load({
         const warningKeys2 = [
           ...reviewWarning2 === void 0 ? [] : [reviewWarning2.statusKey],
           ...integrationWarning2 === void 0 ? [] : [integrationWarning2.statusKey],
+          ...archived ? ["life.recordArchivedHint"] : [],
           "life.recordInvalidHint"
         ];
         const invalidMark = reviewWarning2?.mark === "bad" || integrationWarning2?.mark === "bad" ? "bad" : "warn";
