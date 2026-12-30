@@ -39,3 +39,15 @@
   `design/approved/approval.md`). The rejected top strip from variant C is not implemented.
 - Live path, state captures and sanitized GIF are audited under task 4.6; until then this file
   records reference parity from code/tests, not a visual pass.
+
+## Live inspection blocker (2026-12-30)
+
+An isolated dev-host attempt used throwaway `DSH_HOME`/`DSH_DEV_HOME` directories under `%TEMP%`
+and Microsoft Edge (the only permitted browser), first with the setup bundle and then with
+`--plugin plugin-openspec`. The Host life-line route returned HTTP 200 with `specFlow: true`
+for the test session in a temporary OpenSpec workspace, but the dev Web page did not mount the
+OpenSpec client bundle (`document.body` contained no `.dsh-openspec-lifeline`; resource entries
+showed no plugin client load) and no approved state could be captured. No screenshots or GIF from
+the final tree were produced, the narrow life-line layout was not visually inspected, and visual
+PASS is blocked. This is an environment/tooling blocker for the required live/GIF evidence, not a
+claim that the automated state tests fail.

@@ -865,6 +865,9 @@ function routeHarness(
         const directory = workspaces.get(id)
         return directory === undefined ? undefined : { session: { directory } }
       },
+      list() {
+        return [...workspaces.values()].map((directory) => ({ session: { directory } }))
+      },
     },
     workingDirectory: {
       get(session: { directory: string }) {
@@ -1111,6 +1114,13 @@ describe('change list route', () => {
       hostAvailable: true,
     })
     expect(panel.changes[0]?.review?.overlay).toBeUndefined()
+    const refused = await harness.route.fetch(
+      new Request(
+        `http://localhost${CHANGES_ROUTE}?workspace=${encodeURIComponent(join(cwd, 'unknown-workspace'))}&active=1`,
+        { method: 'GET' },
+      ),
+    )
+    expect(refused.status).toBe(403)
 
     const session = await readActive('session=s1')
     expect(session.changes[0]?.review).toMatchObject({

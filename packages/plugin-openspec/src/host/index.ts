@@ -384,6 +384,7 @@ interface ChangeRouteServices {
   }
   readonly agents: {
     get(id: string): { readonly session: unknown } | undefined
+    list?(): readonly { readonly session?: unknown }[]
   }
   readonly workingDirectory: {
     get(session: unknown): string
@@ -568,6 +569,30 @@ function readWorkspaceOf(
         }
       }
       const workspace = canonicalWorkspace(explicit)
+      let live = false
+      try {
+        for (const agent of services.agents.list?.() ?? []) {
+          if (agent.session === undefined) continue
+          try {
+            if (canonicalWorkspace(services.workingDirectory.get(agent.session)) === workspace) {
+              live = true
+              break
+            }
+          } catch {
+            // Ignore a session whose workspace cannot be resolved.
+          }
+        }
+      } catch {
+        live = false
+      }
+      if (!live) {
+        return {
+          response: jsonResponse(403, {
+            error: 'The workspace is not open in a live session of this host.',
+            code: 'workspace',
+          }),
+        }
+      }
       try {
         if (statSync(join(workspace, 'openspec')).isDirectory()) return { workspace }
       } catch {
