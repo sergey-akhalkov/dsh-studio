@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process'
 import {
   closeSync,
   mkdirSync,
@@ -18,6 +19,7 @@ import {
   type RuntimeReleaseCandidate,
   readRuntimeManifest,
 } from '../lib/index.js'
+import { terminateProcessesReferencingDirectory } from '../lib/runtime-manager.js'
 
 const tempDirs: string[] = []
 
@@ -188,6 +190,25 @@ describe('Hindsight runtime manager', () => {
       if (held !== undefined) closeSync(held)
     }
   })
+
+  it.skipIf(process.platform !== 'win32')(
+    'stops detached processes whose command line references the temporary database',
+    async () => {
+      const directory = tempDir()
+      const child = spawn(
+        'cmd.exe',
+        ['/D', '/S', '/C', `ping -n 60 127.0.0.1 > nul & rem ${directory}`],
+        { stdio: 'ignore', windowsHide: true },
+      )
+      try {
+        await new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 500))
+        await terminateProcessesReferencingDirectory(directory)
+        await expect.poll(() => child.exitCode, { timeout: 10_000 }).not.toBeNull()
+      } finally {
+        if (child.exitCode === null) child.kill()
+      }
+    },
+  )
 
   it('retains the previous working generation when a newer candidate fails verification', async () => {
     const root = tempDir()

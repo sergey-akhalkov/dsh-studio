@@ -86,6 +86,12 @@ export interface RuntimeManagerOptions {
     readonly now?: () => Date;
 }
 /**
+ * Stop the detached cmd/postgres processes pg0 leaves behind when the
+ * candidate API is terminated. Their command lines name our unique temporary
+ * database directory, so only processes started for this verification match.
+ */
+export declare function terminateProcessesReferencingDirectory(directory: string): Promise<void>;
+/**
  * Owns plugin-private runtime generations, the latest-stable selection, staging
  * verification, activation pointers and schema-safe data backups.
  */

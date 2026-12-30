@@ -14,7 +14,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { createServer } from 'node:net'
-import { dirname, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { unzipSync } from 'fflate'
 
 export type RuntimeErrorCode =
@@ -62,7 +62,7 @@ export interface RuntimeCommandRunner {
 /** Default process runner; output is bounded and failures are reported by exit code. */
 export function createRuntimeCommandRunner(
   spawnImpl: typeof spawn = spawn,
-  defaultTimeoutMs = 15 * 60_000,
+  defaultTimeoutMs = 60 * 60_000,
 ): RuntimeCommandRunner {
   return {
     run(command, args, options = {}) {
@@ -423,6 +423,41 @@ async function renameDirectoryWithRetry(from: string, to: string): Promise<void>
   }
 }
 
+/**
+ * Stop the detached cmd/postgres processes pg0 leaves behind when the
+ * candidate API is terminated. Their command lines name our unique temporary
+ * database directory, so only processes started for this verification match.
+ */
+export async function terminateProcessesReferencingDirectory(directory: string): Promise<void> {
+  if (process.platform !== 'win32') return
+  // pg0 forwards the data directory with forward slashes; the unique basename
+  // matches either separator and cannot collide with another verification.
+  const needle = basename(directory).replaceAll("'", "''")
+  const script = [
+    `$needle = '${needle}'`,
+    "Get-CimInstance Win32_Process -Filter \"Name='postgres.exe' OR Name='cmd.exe'\" |",
+    '  Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } |',
+    '  ForEach-Object { taskkill /PID $_.ProcessId /T /F | Out-Null }',
+  ].join('\n')
+  await new Promise<void>((resolvePromise) => {
+    const killer = spawn(
+      'powershell.exe',
+      ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
+      { stdio: 'ignore', windowsHide: true },
+    )
+    const timer = setTimeout(() => {
+      killer.kill()
+      resolvePromise()
+    }, 15_000)
+    const done = () => {
+      clearTimeout(timer)
+      resolvePromise()
+    }
+    killer.once('exit', done)
+    killer.once('error', done)
+  })
+}
+
 /** Verify the staged candidate by opening a real temporary Hindsight DB and checking health/version. */
 async function verifyCandidateOnTemporaryDatabase(context: RuntimeCandidateContext): Promise<void> {
   const executableName = process.platform === 'win32' ? 'hindsight-api.exe' : 'hindsight-api'
@@ -533,6 +568,7 @@ async function verifyCandidateOnTemporaryDatabase(context: RuntimeCandidateConte
         })
       }
     }
+    await terminateProcessesReferencingDirectory(context.tempDatabaseDirectory)
   }
 }
 
