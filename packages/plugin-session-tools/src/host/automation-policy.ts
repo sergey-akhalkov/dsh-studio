@@ -291,6 +291,20 @@ export function installAutomationPolicy(
       signal.addEventListener('abort', finish, { once: true })
     })
 
+  const policyVersion = (value: {
+    readonly approvedAt: number
+    readonly createdAt: number
+    readonly targetPin: ScheduleTargetPin
+  }): string =>
+    JSON.stringify([
+      value.approvedAt,
+      value.createdAt,
+      value.targetPin.kind,
+      value.targetPin.workspaceId,
+      value.targetPin.agentPreset ?? null,
+      value.targetPin.kind === 'new_once' ? value.targetPin.sessionId : null,
+    ])
+
   const checkOnce = async (
     candidate: {
       readonly taskId: string
@@ -299,7 +313,11 @@ export function installAutomationPolicy(
     },
     deadline: number,
     signal: AbortSignal,
-  ): Promise<'confirmed' | 'rejected' | 'unconfirmed'> => {
+  ): Promise<
+    | { readonly status: 'confirmed'; readonly version: string; readonly deliveredAt: number }
+    | { readonly status: 'rejected' }
+    | { readonly status: 'unconfirmed' }
+  > => {
     type ReadResult<T> =
       | { readonly kind: 'ok'; readonly value: T }
       | { readonly kind: 'error'; readonly error: unknown }
@@ -332,40 +350,29 @@ export function installAutomationPolicy(
         )
       })
     }
-    const policyVersion = (value: {
-      readonly approvedAt: number
-      readonly createdAt: number
-      readonly targetPin: ScheduleTargetPin
-    }): string =>
-      JSON.stringify([
-        value.approvedAt,
-        value.createdAt,
-        value.targetPin.kind,
-        value.targetPin.workspaceId,
-        value.targetPin.agentPreset ?? null,
-        value.targetPin.kind === 'new_once' ? value.targetPin.sessionId : null,
-      ])
     while (!disposed && !signal.aborted && Date.now() < deadline) {
       const policy = authority.getPolicy(candidate.taskId)
       if (policy === undefined || policy.suspended || !authority.isGuardActive()) {
-        return 'rejected'
+        return { status: 'rejected' }
       }
       const version = policyVersion(policy)
       const current = options.getSchedule()
-      if (current === undefined) return 'unconfirmed'
+      if (current === undefined) return { status: 'unconfirmed' }
       const viewResult = await readWithinDeadline(() => current.view({ id: candidate.taskId }))
-      if (viewResult.kind === 'stopped' || viewResult.kind === 'error') return 'unconfirmed'
+      if (viewResult.kind === 'stopped' || viewResult.kind === 'error') {
+        return { status: 'unconfirmed' }
+      }
       const view = viewResult.value
-      if (!isRecord(view) || view.code === 'schedule_not_found') return 'rejected'
-      if (!matchesPin(view.target, policy.targetPin)) return 'rejected'
-      if (disposed || signal.aborted || Date.now() >= deadline) return 'unconfirmed'
+      if (!isRecord(view) || view.code === 'schedule_not_found') return { status: 'rejected' }
+      if (!matchesPin(view.target, policy.targetPin)) return { status: 'rejected' }
+      if (disposed || signal.aborted || Date.now() >= deadline) return { status: 'unconfirmed' }
       let receipt: Record<string, unknown> | undefined
       const historyFn = current.history
       if (typeof historyFn === 'function') {
         const history = await readWithinDeadline(() =>
           historyFn.call(current, { id: candidate.taskId, limit: 20 }),
         )
-        if (history.kind === 'stopped') return 'unconfirmed'
+        if (history.kind === 'stopped') return { status: 'unconfirmed' }
         if (history.kind === 'ok') {
           receipt = receiptInHistory(history.value, candidate.messageId, candidate.sessionId)
         }
@@ -373,26 +380,26 @@ export function installAutomationPolicy(
       receipt ??= receiptInView(view, candidate.messageId, candidate.sessionId)
       if (receipt === undefined) {
         const remaining = deadline - Date.now()
-        if (remaining <= 0) return 'unconfirmed'
+        if (remaining <= 0) return { status: 'unconfirmed' }
         await waitForChange(Math.min(remaining, RECEIPT_POLL_MS), signal)
         continue
       }
       const deliveredAt = Date.parse(String(receipt.deliveredAt))
-      if (!Number.isFinite(deliveredAt)) return 'rejected'
-      if (disposed || signal.aborted || Date.now() >= deadline) return 'unconfirmed'
+      if (!Number.isFinite(deliveredAt)) return { status: 'rejected' }
+      if (disposed || signal.aborted || Date.now() >= deadline) return { status: 'unconfirmed' }
       const bindingResult = await readWithinDeadline(() =>
         options.host.sessionBinding(candidate.sessionId),
       )
-      if (bindingResult.kind === 'stopped') return 'unconfirmed'
-      if (bindingResult.kind === 'error') return 'unconfirmed'
+      if (bindingResult.kind === 'stopped') return { status: 'unconfirmed' }
+      if (bindingResult.kind === 'error') return { status: 'unconfirmed' }
       const binding = bindingResult.value
-      if (disposed || signal.aborted || Date.now() >= deadline) return 'unconfirmed'
+      if (disposed || signal.aborted || Date.now() >= deadline) return { status: 'unconfirmed' }
       const latest = authority.getPolicy(candidate.taskId)
       if (latest === undefined || latest.suspended || !authority.isGuardActive()) {
-        return 'rejected'
+        return { status: 'rejected' }
       }
       if (policyVersion(latest) !== version) continue
-      if (deliveredAt <= latest.approvedAt) return 'rejected'
+      if (deliveredAt <= latest.approvedAt) return { status: 'rejected' }
       if (
         binding === undefined ||
         binding.workspaceId !== latest.targetPin.workspaceId ||
@@ -400,14 +407,14 @@ export function installAutomationPolicy(
           binding.sessionId !== latest.targetPin.sessionId) ||
         !samePreset(binding.agentPreset, latest.targetPin.agentPreset)
       ) {
-        return 'rejected'
+        return { status: 'rejected' }
       }
       if (latest.targetPin.kind === 'new' && binding.createdAt <= latest.approvedAt) {
-        return 'rejected'
+        return { status: 'rejected' }
       }
-      return 'confirmed'
+      return { status: 'confirmed', version, deliveredAt }
     }
-    return 'unconfirmed'
+    return { status: 'unconfirmed' }
   }
 
   const onPreStep = async (
@@ -447,8 +454,18 @@ export function installAutomationPolicy(
       })),
     )
     for (const { candidate, outcome } of evaluated) {
-      if (outcome !== 'confirmed' || disposed || signal.aborted) continue
+      if (outcome.status !== 'confirmed' || disposed || signal.aborted) continue
       try {
+        const latest = authority.getPolicy(candidate.taskId)
+        if (
+          latest === undefined ||
+          latest.suspended ||
+          !authority.isGuardActive() ||
+          policyVersion(latest) !== outcome.version ||
+          outcome.deliveredAt <= latest.approvedAt
+        ) {
+          continue
+        }
         authority.attachAutomationGrant({
           taskId: candidate.taskId,
           sessionId: candidate.sessionId,

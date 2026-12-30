@@ -5,7 +5,11 @@ import {
   rootSessionToolDefinitions,
   SessionToolsHost,
 } from '../../src/host/session-tools.js'
-import { type OwnerGrantRequest, ROOT_SESSION_OPERATIONS } from '../../src/host/types.js'
+import {
+  type OwnerGrantRequest,
+  type RemoteRootSessionTransport,
+  ROOT_SESSION_OPERATIONS,
+} from '../../src/host/types.js'
 
 function event(seq: number, type: string, data: unknown) {
   return {
@@ -47,7 +51,13 @@ function turnEvents(requestId: string, text = 'Hello'): unknown[] {
   ]
 }
 
-function makeHarness(options: { grant?: boolean; overrides?: Partial<OwnerGrantRequest> } = {}) {
+function makeHarness(
+  options: {
+    grant?: boolean
+    overrides?: Partial<OwnerGrantRequest>
+    remoteTransport?: RemoteRootSessionTransport
+  } = {},
+) {
   let clock = 1_000
   const authority = new SessionSpawnAuthority({ now: () => clock })
   let waitHandler: (request: Record<string, unknown>) => Promise<unknown> = async () => ({
@@ -126,6 +136,7 @@ function makeHarness(options: { grant?: boolean; overrides?: Partial<OwnerGrantR
     workspaceRegistry,
     sessions,
     sessionQuery,
+    ...(options.remoteTransport === undefined ? {} : { remoteTransport: options.remoteTransport }),
   })
   if (options.grant !== false) {
     authority.grant({
@@ -369,6 +380,89 @@ describe('SessionToolsHost', () => {
     ).rejects.toMatchObject({ code: 'quota-exhausted' })
   })
 
+  it('serializes concurrent active-quota reservations and treats generic remote errors as unknown', async () => {
+    const h = makeHarness({ overrides: { maxActiveChildren: 2, maxTotalSpawns: 5 } })
+    const initial = await h.host.spawn('caller', { workspaceId: 'ws1', requestId: 'race-0' })
+    expect(initial.outcome).toBe('accepted')
+    let releaseFirst: () => void = () => undefined
+    const gate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    let listCalls = 0
+    h.controller.list.mockImplementation(async () => {
+      listCalls += 1
+      const items = [...h.sessionRecords.keys()].map((sessionId) => ({
+        sessionId,
+        running: false,
+      }))
+      if (listCalls === 1) await gate
+      return { items }
+    })
+    const first = h.host.spawn('caller', { workspaceId: 'ws1', requestId: 'race-1' })
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    const second = h.host.spawn('caller', { workspaceId: 'ws1', requestId: 'race-2' })
+    releaseFirst()
+    const results = await Promise.allSettled([first, second])
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1)
+    expect(results.filter((result) => result.status === 'rejected')).toHaveLength(1)
+    expect(h.authority.lineageChildren('caller')).toHaveLength(2)
+
+    const transport: RemoteRootSessionTransport = {
+      listTargets: vi.fn(async () => []),
+      spawn: vi.fn(async () => {
+        throw new Error('connection reset after dispatch')
+      }),
+      prompt: vi.fn(async () => {
+        throw new Error('connection reset after dispatch')
+      }),
+      wait: vi.fn(async () => ({})),
+      stop: vi.fn(async () => {
+        throw new Error('connection reset after dispatch')
+      }),
+    }
+    const remote = makeHarness({
+      overrides: {
+        allowedNodeIds: ['local', 'n2'],
+        foreignSessionIds: ['remote-existing'],
+        maxTotalSpawns: 1,
+        maxActiveChildren: 1,
+        maxSpawnsPerMinute: 1,
+      },
+      remoteTransport: transport,
+    })
+    const unknown = await remote.host.spawn('caller', {
+      nodeId: 'n2',
+      workspaceId: 'ws1',
+      requestId: 'remote-error-1',
+    })
+    expect(unknown).toMatchObject({ outcome: 'unknown', code: 'delivery-unknown' })
+    expect(remote.authority.getGrant('caller')).toMatchObject({
+      totalSpawns: 1,
+      reservedSpawns: 1,
+    })
+    await expect(
+      remote.host.spawn('caller', {
+        nodeId: 'n2',
+        workspaceId: 'ws1',
+        requestId: 'remote-error-2',
+      }),
+    ).rejects.toMatchObject({ code: 'quota-exhausted' })
+    expect(transport.spawn).toHaveBeenCalledTimes(1)
+    const prompt = await remote.host.prompt('caller', {
+      nodeId: 'n2',
+      sessionId: 'remote-existing',
+      text: 'work',
+      requestId: 'remote-prompt-errored',
+    })
+    expect(prompt).toMatchObject({ outcome: 'unknown', code: 'delivery-unknown' })
+    const stop = await remote.host.stop('caller', {
+      nodeId: 'n2',
+      sessionId: 'remote-existing',
+      requestId: 'remote-stop-errored',
+    })
+    expect(stop).toMatchObject({ outcome: 'unknown', code: 'delivery-unknown' })
+  })
+
   it('refuses ungranted children, foreign sessions, and unknown workspaces', async () => {
     const h = makeHarness()
     await expect(
@@ -583,6 +677,62 @@ describe('SessionToolsHost', () => {
       timeoutMs: 1_000,
     })
     expect(second).toMatchObject({ reason: 'completed', answer: 'Retried answer' })
+
+    await h.host.prompt('caller', { sessionId, text: 'big', requestId: 'big-event-1' })
+    h.setEvents(sessionId, [event(20, 'big', { values: Array(200_000).fill(1) })])
+    const big = await h.host.wait('caller', {
+      sessionId,
+      promptRequestId: 'big-event-1',
+      afterSeq: 0,
+      timeoutMs: 1_000,
+      limit: 1,
+    })
+    expect(big.truncated).toBe(true)
+    expect(JSON.stringify(big.events[0]).length).toBeLessThan(100_000)
+
+    await h.host.prompt('caller', { sessionId, text: 'seq', requestId: 'seq-1' })
+    h.setEvents(sessionId, [
+      event(30, 'turn/start', { turn: 10 }),
+      event(31, 'user/message', {
+        id: 'u-seq',
+        content: [{ type: 'text', text: 'seq' }],
+        source: { kind: 'user', rpcId: 'seq-1' },
+      }),
+    ])
+    h.setWait(async () => ({
+      reason: 'timeout',
+      state: { active: true, running: true, cursor: 31, queue: [], pendingInput: [] },
+      output: { records: [], truncated: false },
+    }))
+    const firstWait = await h.host.wait('caller', {
+      sessionId,
+      promptRequestId: 'seq-1',
+      timeoutMs: 1_000,
+    })
+    expect(firstWait).toMatchObject({ reason: 'timeout', cursor: 31 })
+    const record = h.sessionRecords.get(sessionId)
+    if (record === undefined) throw new Error('missing session')
+    record.events = [
+      ...record.events,
+      event(32, 'assistant/message', {
+        turn: 10,
+        step: 1,
+        message: { content: [{ type: 'text', text: 'final answer' }] },
+      }),
+      event(33, 'turn/end', { turn: 10, reason: { kind: 'stop' } }),
+    ]
+    h.setWait(async () => ({
+      reason: 'idle',
+      state: { active: true, running: false, cursor: 33, queue: [], pendingInput: [] },
+      output: { records: [], truncated: false },
+    }))
+    const continued = await h.host.wait('caller', {
+      sessionId,
+      promptRequestId: 'seq-1',
+      afterSeq: firstWait.cursor,
+      timeoutMs: 1_000,
+    })
+    expect(continued).toMatchObject({ reason: 'completed', answer: 'final answer', cursor: 33 })
   })
 
   it('registers tools with caller context validation and rejects arbitrary cwd or grant arguments', async () => {

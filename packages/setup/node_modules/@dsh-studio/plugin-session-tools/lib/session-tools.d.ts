@@ -112,7 +112,9 @@ export declare class SessionToolsHost implements RootSessionToolsService {
     private readonly options;
     private readonly promptBaselines;
     private readonly spawnInFlight;
+    private readonly spawnLocks;
     constructor(options: SessionToolsHostOptions);
+    private withSpawnLock;
     private controller;
     private workspaceRegistry;
     private sessions;
@@ -131,6 +133,14 @@ export declare class SessionToolsHost implements RootSessionToolsService {
     list(callerSessionId: string, input?: {
         readonly nodeId?: string;
     }): Promise<unknown>;
+    localCatalog(): Promise<{
+        readonly nodeId: 'local';
+        readonly workspaces: readonly {
+            readonly id: string;
+            readonly title?: string;
+            readonly path?: string;
+        }[];
+    }>;
     spawn(callerSessionId: string, input: {
         readonly nodeId?: string;
         readonly workspaceId: string;

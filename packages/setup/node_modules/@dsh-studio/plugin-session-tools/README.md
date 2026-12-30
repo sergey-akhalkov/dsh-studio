@@ -13,8 +13,8 @@ is no Client UI or CLI surface in this change.
   grant or policy mutation. Grants are memory-only, bind one exact session, and carry finite scope,
   operations, active/total/rate limits, expiry, and remaining delegation depth. A child grant is
   derived only from an owner-configured child policy and never widens the parent.
-- `sessionToolsHost` (`SessionToolsHost`) exposes `list`, `spawn`, `prompt`, `wait`, `stop`, and
-  `sessionBinding`. Local spawn uses `sessionController.create` with an existing registered
+- `sessionToolsHost` (`SessionToolsHost`) exposes `list`, `localCatalog`, `spawn`, `prompt`, `wait`,
+  `stop`, and `sessionBinding`. Local spawn uses `sessionController.create` with an existing registered
   workspace and a deterministic session id namespaced by profile, instance, caller, and request id;
   arbitrary `cwd`, workspace mutation, and subagent parentage are refused. Managed children count
   against the active quota until their sessions are gone. Remote targets require the optional
@@ -25,7 +25,9 @@ is no Client UI or CLI surface in this change.
 Automation policy state is durable at `<stateDir>/policies.json` (default
 `$DSH_HOME/session-tools/policies.json`). Every policy loaded on start or reload is first marked
 suspended; corrupt state fails closed and is not overwritten. Config keys: `stateDir`,
-`receiptTimeoutMs` (default 10000).
+`receiptTimeoutMs` (default 10000), and optional `profileId`/`instanceId` (otherwise read from
+`DSH_PROFILE`/`DSH_INSTANCE_ID`); the Host's profile and instance identity is used for every grant
+namespace.
 
 ## Model tools
 

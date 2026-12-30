@@ -616,4 +616,49 @@ describe('Automation policy guard and pre-step binding', () => {
     await waiting
     expect(unloading.authority.getGrant('u1')).toBeUndefined()
   })
+
+  it('invalidates a confirmed batch candidate when the owner reapproves after another candidate waits', async () => {
+    const h = makeHarness({ receiptTimeoutMs: 50 })
+    h.session('s1', 1_500)
+    h.task('t-a', { kind: 'new', create: { workspaceId: 'ws1' } })
+    h.task('t-b', { kind: 'new', create: { workspaceId: 'ws1' } })
+    h.authority.setPolicy(policy('t-a', { kind: 'new', workspaceId: 'ws1' }))
+    h.authority.setPolicy(policy('t-b', { kind: 'new', workspaceId: 'ws1' }))
+    h.deliver('t-a', 's1', 'batch-1', '1970-01-01T00:00:01.100Z')
+    const originalView = h.schedule.view.getMockImplementation()
+    if (originalView === undefined) throw new Error('missing view implementation')
+    let releaseView: () => void = () => undefined
+    const gate = new Promise<void>((resolve) => {
+      releaseView = resolve
+    })
+    let enteredView: () => void = () => undefined
+    const viewEntered = new Promise<void>((resolve) => {
+      enteredView = resolve
+    })
+    h.schedule.view.mockImplementation(async (request: { readonly id: string }) => {
+      if (request.id === 't-b') {
+        enteredView()
+        await gate
+      }
+      return await originalView(request)
+    })
+    const originalBinding = h.host.sessionBinding.bind(h.host)
+    const bindingSpy = vi
+      .spyOn(h.host, 'sessionBinding')
+      .mockImplementation(async (sessionId) => await originalBinding(sessionId))
+    const batch = message('batch-1', ['t-a', 't-b'], true)
+    const pending = h.runtime.onPreStep({ agent: { id: 's1' }, messages: [batch] }, async () => ({
+      kind: 'enter',
+      messages: [batch],
+    }))
+    await viewEntered
+    while (bindingSpy.mock.calls.length === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 1))
+    }
+    h.setNow(2_000)
+    h.authority.approvePolicy('t-a')
+    releaseView()
+    await pending
+    expect(h.authority.getGrant('s1')).toBeUndefined()
+  })
 })

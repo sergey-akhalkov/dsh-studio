@@ -17,7 +17,7 @@ const MAX_WAIT_MS = 300_000
 const DEFAULT_EVENT_LIMIT = 100
 const MAX_EVENT_LIMIT = 500
 const MAX_ANSWER_CHARS = 8_000
-const MAX_EVENT_CHARS = 64 * 1024
+const MAX_EVENT_CHARS = 32 * 1024
 const MAX_STRING_CHARS = 4_000
 const DEFINITE_CREATE_REFUSALS = new Set([
   'workspace/not-found',
@@ -26,6 +26,41 @@ const DEFINITE_CREATE_REFUSALS = new Set([
   'invalid-request',
   'agent-preset/conflict',
   'session/conflict',
+])
+const DEFINITE_REMOTE_REFUSALS = new Set([
+  'not-trusted',
+  'node-revoked',
+  'unknown-node',
+  'not-configured',
+  'unconfigured',
+  'address-mismatch',
+  'invalid-request',
+  'invalid-delegation',
+  'grant-required',
+  'grant-expired',
+  'grant-revoked',
+  'operation-not-allowed',
+  'target-not-allowed',
+  'workspace-not-found',
+  'session-not-found',
+  'session-service-unavailable',
+  'schedule-guard-unavailable',
+  'policy-not-found',
+  'policy-expired',
+  'policy-suspended',
+  'policy-state-corrupt',
+  'policy-state-persist-failed',
+  'owner-proof-required',
+  'invalid-proof',
+  'proof-replayed',
+  'trust-unconfirmed',
+  'unknown-owner-device',
+  'origin-mismatch',
+  'cluster-mismatch',
+  'forbidden',
+  'payload-too-large',
+  'node-offline',
+  'remote-unavailable',
 ])
 
 interface RawEvent {
@@ -183,28 +218,48 @@ interface BoundState {
 }
 
 function boundValue(value: unknown, state: BoundState, depth = 0): unknown {
-  if (typeof value === 'string') {
-    if (state.remaining <= 0) {
+  const spend = (amount: number): boolean => {
+    if (state.remaining < amount) {
       state.truncated = true
-      return undefined
+      state.remaining = 0
+      return false
     }
+    state.remaining -= amount
+    return true
+  }
+  if (typeof value === 'string') {
+    if (state.remaining <= 0) return undefined
     const limit = Math.min(MAX_STRING_CHARS, state.remaining)
     if (value.length > limit) {
       state.truncated = true
-      state.remaining -= limit
+      spend(limit)
       return `${value.slice(0, limit)}…[truncated]`
     }
-    state.remaining -= value.length
+    if (!spend(value.length)) return undefined
     return value
+  }
+  if (value === null || typeof value === 'number' || typeof value === 'boolean') {
+    return spend(String(value).length) ? value : undefined
   }
   if (depth >= 8) {
     state.truncated = true
     return undefined
   }
-  if (Array.isArray(value)) return value.map((item) => boundValue(item, state, depth + 1))
+  if (Array.isArray(value)) {
+    const result: unknown[] = []
+    for (const item of value) {
+      if (state.remaining <= 0) {
+        state.truncated = true
+        break
+      }
+      result.push(boundValue(item, state, depth + 1))
+    }
+    return result
+  }
   if (isRecord(value)) {
     const result: Record<string, unknown> = {}
     for (const [key, item] of Object.entries(value)) {
+      if (!spend(key.length)) break
       const bounded = boundValue(item, state, depth + 1)
       if (bounded !== undefined) result[key] = bounded
     }
@@ -220,11 +275,13 @@ function sanitizeEvent(
   if (typeof event.seq !== 'number' || typeof event.type !== 'string') return undefined
   return {
     seq: event.seq,
-    type: event.type,
+    type: event.type.slice(0, 128),
     ...(typeof event.time === 'number' ? { time: event.time } : {}),
     ...('data' in event ? { data: boundValue(event.data, state) } : {}),
-    ...(event.surfaceOp === undefined ? {} : { surfaceOp: event.surfaceOp }),
-    ...(event.sourceEventSeqs === undefined ? {} : { sourceEventSeqs: event.sourceEventSeqs }),
+    ...(event.surfaceOp === undefined ? {} : { surfaceOp: boundValue(event.surfaceOp, state) }),
+    ...(event.sourceEventSeqs === undefined
+      ? {}
+      : { sourceEventSeqs: boundValue(event.sourceEventSeqs, state) }),
     ...(event.ignorable === true ? { ignorable: true } : {}),
   }
 }
@@ -312,10 +369,30 @@ export class SessionToolsHost implements RootSessionToolsService {
   private readonly options: SessionToolsHostOptions
   private readonly promptBaselines = new Map<string, number>()
   private readonly spawnInFlight = new Map<string, Promise<SpawnOutcome>>()
+  private readonly spawnLocks = new Map<string, Promise<void>>()
 
   constructor(options: SessionToolsHostOptions) {
     this.options = options
     this.authority = options.authority
+  }
+
+  private async withSpawnLock<T>(callerSessionId: string, work: () => Promise<T>): Promise<T> {
+    const previous = this.spawnLocks.get(callerSessionId) ?? Promise.resolve()
+    let release: () => void = () => undefined
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const tail = previous.then(() => gate)
+    this.spawnLocks.set(callerSessionId, tail)
+    await previous.catch(() => undefined)
+    try {
+      return await work()
+    } finally {
+      release()
+      if (this.spawnLocks.get(callerSessionId) === tail) {
+        this.spawnLocks.delete(callerSessionId)
+      }
+    }
   }
 
   private controller(): SessionControllerLike | undefined {
@@ -399,7 +476,15 @@ export class SessionToolsHost implements RootSessionToolsService {
     }
     if (!observed) return childIds.size
     let active = 0
-    for (const sessionId of childIds) if (live.has(sessionId)) active += 1
+    const remoteChildren = new Set(
+      this.authority
+        .lineageChildren(callerSessionId)
+        .filter((record) => record.nodeId !== 'local')
+        .map((record) => record.sessionId),
+    )
+    for (const sessionId of childIds) {
+      if (remoteChildren.has(sessionId) || live.has(sessionId)) active += 1
+    }
     return active
   }
 
@@ -531,6 +616,17 @@ export class SessionToolsHost implements RootSessionToolsService {
     }
   }
 
+  async localCatalog(): Promise<{
+    readonly nodeId: 'local'
+    readonly workspaces: readonly {
+      readonly id: string
+      readonly title?: string
+      readonly path?: string
+    }[]
+  }> {
+    return { nodeId: 'local', workspaces: this.localWorkspaces() }
+  }
+
   async spawn(
     callerSessionId: string,
     input: {
@@ -603,14 +699,16 @@ export class SessionToolsHost implements RootSessionToolsService {
         )
       }
     }
-    const activeChildren = await this.activeChildren(callerSessionId)
-    const reserved = this.authority.reserveSpawn({
-      callerSessionId,
-      requestId: input.requestId,
-      nodeId: input.nodeId,
-      workspaceId: input.workspaceId,
-      ...(input.agentPreset === undefined ? {} : { agentPreset: input.agentPreset }),
-      activeChildren,
+    const reserved = await this.withSpawnLock(callerSessionId, async () => {
+      const activeChildren = await this.activeChildren(callerSessionId)
+      return this.authority.reserveSpawn({
+        callerSessionId,
+        requestId: input.requestId,
+        nodeId: input.nodeId,
+        workspaceId: input.workspaceId,
+        ...(input.agentPreset === undefined ? {} : { agentPreset: input.agentPreset }),
+        activeChildren,
+      })
     })
     if (reserved.kind === 'replay') return reserved.outcome
     const reservation = reserved.reservation
@@ -681,7 +779,8 @@ export class SessionToolsHost implements RootSessionToolsService {
             typeof result.message === 'string' ? result.message : 'remote spawn outcome is unknown',
         })
       } catch (error) {
-        if (uncertain(error)) {
+        const code = codeOf(error, 'delivery-unknown')
+        if (uncertain(error) || !DEFINITE_REMOTE_REFUSALS.has(code)) {
           return this.authority.completeSpawn(input.requestId, {
             outcome: 'unknown',
             code: 'delivery-unknown',
@@ -690,7 +789,7 @@ export class SessionToolsHost implements RootSessionToolsService {
         }
         return this.authority.completeSpawn(input.requestId, {
           outcome: 'refused',
-          code: codeOf(error, 'create-refused'),
+          code,
           message: messageOf(error, 'remote spawn refused'),
         })
       }
@@ -790,17 +889,30 @@ export class SessionToolsHost implements RootSessionToolsService {
         throw new SessionToolsError('remote-unavailable', 'Remote agents transport is unavailable')
       }
       const grant = this.authority.getGrant(callerSessionId)
-      const result = await transport.prompt(
-        {
-          nodeId,
-          sessionId,
-          text: input.text,
+      let result: Record<string, unknown>
+      try {
+        result = await transport.prompt(
+          {
+            nodeId,
+            sessionId,
+            text: input.text,
+            requestId,
+            callerSessionId,
+            ...(grant === undefined ? {} : { callerGrant: grant }),
+          },
+          signal,
+        )
+      } catch (error) {
+        const code = codeOf(error, 'delivery-unknown')
+        return {
           requestId,
-          callerSessionId,
-          ...(grant === undefined ? {} : { callerGrant: grant }),
-        },
-        signal,
-      )
+          sessionId,
+          outcome: !uncertain(error) && DEFINITE_REMOTE_REFUSALS.has(code) ? 'refused' : 'unknown',
+          code: !uncertain(error) && DEFINITE_REMOTE_REFUSALS.has(code) ? code : 'delivery-unknown',
+          message: messageOf(error, 'prompt delivery outcome is unknown'),
+          cursorBeforePrompt: 0,
+        }
+      }
       if (!isRecord(result) || typeof result.outcome !== 'string') {
         throw new SessionToolsError('invalid-response', 'remote prompt returned no valid outcome')
       }
@@ -989,8 +1101,8 @@ export class SessionToolsHost implements RootSessionToolsService {
         'the session controller cannot wait',
       )
     }
-    const afterSeq =
-      input.afterSeq ?? this.promptBaselines.get(`${sessionId}\u0000${promptRequestId}`) ?? 0
+    const baseline = this.promptBaselines.get(`${sessionId}\u0000${promptRequestId}`)
+    const afterSeq = input.afterSeq ?? baseline ?? 0
     let waitResult: WaitValueLike
     try {
       const timeoutSignal = AbortSignal.timeout(timeoutMs + 1_000)
@@ -1049,7 +1161,7 @@ export class SessionToolsHost implements RootSessionToolsService {
     const queue = Array.isArray(rawState?.queue) ? rawState.queue : []
     const queuedPrompt = queue.some((item) => isRecord(item) && item.rpcId === promptRequestId)
     const events = await this.readEvents(sessionId)
-    const evidence = completionEvidence(events, afterSeq, promptRequestId, maxMessages)
+    const evidence = completionEvidence(events, baseline ?? 0, promptRequestId, maxMessages)
     const freshAll = events.filter(
       (event): event is RawEvent & { readonly seq: number } =>
         typeof event.seq === 'number' && event.seq > afterSeq,
@@ -1114,16 +1226,28 @@ export class SessionToolsHost implements RootSessionToolsService {
         throw new SessionToolsError('remote-unavailable', 'Remote agents transport is unavailable')
       }
       const grant = this.authority.getGrant(callerSessionId)
-      const result = await transport.stop(
-        {
-          nodeId,
+      let result: Record<string, unknown>
+      try {
+        result = await transport.stop(
+          {
+            nodeId,
+            sessionId,
+            ...(requestId === undefined ? {} : { requestId }),
+            callerSessionId,
+            ...(grant === undefined ? {} : { callerGrant: grant }),
+          },
+          signal,
+        )
+      } catch (error) {
+        const code = codeOf(error, 'delivery-unknown')
+        return {
           sessionId,
           ...(requestId === undefined ? {} : { requestId }),
-          callerSessionId,
-          ...(grant === undefined ? {} : { callerGrant: grant }),
-        },
-        signal,
-      )
+          outcome: !uncertain(error) && DEFINITE_REMOTE_REFUSALS.has(code) ? 'refused' : 'unknown',
+          code: !uncertain(error) && DEFINITE_REMOTE_REFUSALS.has(code) ? code : 'delivery-unknown',
+          message: messageOf(error, 'stop outcome is unknown'),
+        }
+      }
       if (!isRecord(result) || typeof result.outcome !== 'string') {
         throw new SessionToolsError('invalid-response', 'remote stop returned no valid outcome')
       }

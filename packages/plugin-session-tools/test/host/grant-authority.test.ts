@@ -658,4 +658,36 @@ describe('SessionSpawnAuthority', () => {
       }),
     ).toThrowError(expect.objectContaining({ code: 'grant-revoked' }))
   })
+
+  it('namespaces Automation session ids by the trusted Host profile and instance', () => {
+    const first = new SessionSpawnAuthority({
+      now: () => 1_000,
+      profileId: 'profile-a',
+      instanceId: 'instance-a',
+    })
+    const second = new SessionSpawnAuthority({
+      now: () => 1_000,
+      profileId: 'profile-b',
+      instanceId: 'instance-a',
+    })
+    const reserve = (authority: SessionSpawnAuthority) => {
+      authority.setGuardActive(true)
+      authority.setPolicy(policy())
+      authority.attachAutomationGrant({
+        taskId: 'task-1',
+        sessionId: 'automation-session',
+        occurrenceKey: 'msg-1',
+      })
+      const result = authority.reserveSpawn({
+        callerSessionId: 'automation-session',
+        requestId: 'same-request',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        activeChildren: 0,
+      })
+      if (result.kind !== 'reserved') throw new Error('expected reservation')
+      return result.reservation.sessionId
+    }
+    expect(reserve(first)).not.toBe(reserve(second))
+  })
 })

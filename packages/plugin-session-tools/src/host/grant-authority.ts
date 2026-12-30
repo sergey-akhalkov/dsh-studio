@@ -74,6 +74,8 @@ interface StoredPolicyFile {
 export interface SessionSpawnAuthorityOptions {
   readonly statePath?: string
   readonly now?: () => number
+  readonly profileId?: string
+  readonly instanceId?: string
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -334,6 +336,8 @@ function normalizeStoredPolicy(value: unknown): PolicyRecord {
 export class SessionSpawnAuthority {
   private readonly now: () => number
   private readonly statePath?: string
+  private readonly profileId: string
+  private readonly instanceId: string
   private readonly grants = new Map<string, GrantRecord>()
   private readonly requests = new Map<string, SpawnRequestRecord>()
   private readonly lineages = new Map<string, SpawnLineageRecord>()
@@ -344,6 +348,8 @@ export class SessionSpawnAuthority {
   constructor(options: SessionSpawnAuthorityOptions = {}) {
     this.now = options.now ?? Date.now
     this.statePath = options.statePath === undefined ? undefined : resolve(options.statePath)
+    this.profileId = nonEmptyString(options.profileId) ? options.profileId.trim() : 'default'
+    this.instanceId = nonEmptyString(options.instanceId) ? options.instanceId.trim() : 'default'
     this.loadPolicies()
   }
 
@@ -430,7 +436,8 @@ export class SessionSpawnAuthority {
       }
     }
     const foreignSessionIds =
-      input.foreignSessionIds === undefined
+      input.foreignSessionIds === undefined ||
+      (Array.isArray(input.foreignSessionIds) && input.foreignSessionIds.length === 0)
         ? []
         : (stringList(input.foreignSessionIds, 'foreignSessionIds') ?? [])
     const base = normalizeLimits(input, 'grant', true, this.now())
@@ -440,8 +447,8 @@ export class SessionSpawnAuthority {
         : normalizeChildPolicy(input.childPolicy, 'grant.childPolicy', base, this.now())
     return {
       sessionId: input.sessionId.trim(),
-      profileId: nonEmptyString(input.profileId) ? input.profileId.trim() : 'default',
-      instanceId: nonEmptyString(input.instanceId) ? input.instanceId.trim() : 'default',
+      profileId: this.profileId,
+      instanceId: this.instanceId,
       ...(nonEmptyString(input.campaign) ? { campaign: input.campaign.trim() } : {}),
       foreignSessionIds,
       ...(childPolicy === undefined ? {} : { childPolicy }),
@@ -695,8 +702,8 @@ export class SessionSpawnAuthority {
       .update(
         JSON.stringify([
           'session-tools',
-          grant.profileId,
-          grant.instanceId,
+          this.profileId,
+          this.instanceId,
           callerSessionId,
           input.requestId,
         ]),
@@ -1026,8 +1033,8 @@ export class SessionSpawnAuthority {
       policy.childPolicy === undefined ? undefined : clampChildPolicy(policy.childPolicy, expiresAt)
     const grant: GrantRecord = {
       sessionId: request.sessionId,
-      profileId: 'default',
-      instanceId: 'default',
+      profileId: this.profileId,
+      instanceId: this.instanceId,
       campaign: `schedule:${policy.taskId}`,
       taskId: policy.taskId,
       foreignSessionIds: [],

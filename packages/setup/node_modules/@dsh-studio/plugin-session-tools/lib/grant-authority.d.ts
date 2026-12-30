@@ -2,10 +2,14 @@ import { type AttachAutomationGrantRequest, type AutomationPolicyView, type Comp
 export interface SessionSpawnAuthorityOptions {
     readonly statePath?: string;
     readonly now?: () => number;
+    readonly profileId?: string;
+    readonly instanceId?: string;
 }
 export declare class SessionSpawnAuthority {
     private readonly now;
     private readonly statePath?;
+    private readonly profileId;
+    private readonly instanceId;
     private readonly grants;
     private readonly requests;
     private readonly lineages;

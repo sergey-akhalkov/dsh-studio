@@ -21,6 +21,8 @@ function resolveConfig(raw) {
             raw.receiptTimeoutMs > 0
             ? { receiptTimeoutMs: raw.receiptTimeoutMs }
             : {}),
+        ...(nonEmptyString(raw.profileId) ? { profileId: raw.profileId.trim() } : {}),
+        ...(nonEmptyString(raw.instanceId) ? { instanceId: raw.instanceId.trim() } : {}),
     };
 }
 function defaultStateDir() {
@@ -33,8 +35,14 @@ export function apply(rawCtx, rawConfig) {
     const config = resolveConfig(rawConfig);
     const logger = ctx.logger?.('dsh-studio-session-tools') ?? {};
     const stateDir = resolve(config.stateDir ?? defaultStateDir());
+    const profileId = config.profileId ??
+        (nonEmptyString(process.env.DSH_PROFILE) ? process.env.DSH_PROFILE.trim() : 'default');
+    const instanceId = config.instanceId ??
+        (nonEmptyString(process.env.DSH_INSTANCE_ID) ? process.env.DSH_INSTANCE_ID.trim() : 'default');
     const authority = new SessionSpawnAuthority({
         statePath: join(stateDir, 'policies.json'),
+        profileId,
+        instanceId,
     });
     const host = new SessionToolsHost({
         authority,
