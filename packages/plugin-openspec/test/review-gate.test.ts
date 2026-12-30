@@ -194,6 +194,8 @@ const allow = async () => ({ kind: 'allow' })
 interface HostAgent {
   readonly id: string
   readonly events: unknown[]
+  readonly steerMessages: unknown[]
+  steer(message: unknown): void
   readonly session: {
     readonly header?: Readonly<Record<string, unknown>>
     readonly snapshotEvents: () => readonly unknown[]
@@ -206,9 +208,14 @@ function hostAgent(
   initial: readonly unknown[] = [],
 ): HostAgent {
   const events = [...initial]
+  const steerMessages: unknown[] = []
   return {
     id,
     events,
+    steerMessages,
+    steer(message: unknown) {
+      steerMessages.push(message)
+    },
     session: {
       ...(header === undefined ? {} : { header }),
       snapshotEvents: () => events,
@@ -272,6 +279,12 @@ function hostHarness(workspace: string, agents: Map<string, HostAgent>) {
       await listener(...(args as never[]))
     }
   }
+  const publish = (event: string, ...args: unknown[]): void => {
+    for (const listener of [...(listeners.get(event) ?? [])]) {
+      void Promise.resolve(listener(...(args as never[]))).catch(() => {})
+    }
+  }
+  const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
   const preStep = async (agent: HostAgent, text: string): Promise<void> => {
     agent.events.push({
       type: 'user/message',
@@ -314,6 +327,8 @@ function hostHarness(workspace: string, agents: Map<string, HostAgent>) {
     preTool,
     stream,
     emit,
+    publish,
+    flush,
     unload: () => {
       for (const cleanup of cleanups.splice(0)) cleanup()
     },
@@ -462,6 +477,45 @@ describe('binding and roles', () => {
     expect(gate.binding('s')?.pendingNewChange).toBe(true)
   })
 
+  it('does not restore an old PASS from the worktree when Propose is steered', async () => {
+    const root = makeRoot()
+    const worktree = join(root, '.agents', 'worktrees', 'change-a')
+    mkdirSync(join(worktree, 'openspec', 'changes', 'change-a'), { recursive: true })
+    writeFileSync(
+      join(worktree, 'openspec', 'changes', 'change-a', '.openspec.yaml'),
+      'schema: spec-driven\n',
+    )
+    const gate = makeGate({ 'change-a': pass }, { workspace: worktree })
+    gate.observeText('s', '/openspec-apply-change change-a')
+    expect(gate.binding('s')?.change).toBe('change-a')
+    gate.observeText('s', '/openspec-propose')
+    expect(gate.binding('s')).toMatchObject({ pendingNewChange: true })
+    expect(gate.binding('s')?.change).toBeUndefined()
+    gate.observeText('s', GATE_NOTICES.incomplete)
+    expect(gate.binding('s')?.change).toBeUndefined()
+    expect(gate.binding('s')?.pendingNewChange).toBe(true)
+    gate.observePreStep({
+      agent: { id: 's' },
+      messages: [{ content: [{ type: 'text', text: 'change-a' }] }],
+    })
+    expect(gate.binding('s')?.change).toBeUndefined()
+    const output = await collect(
+      stream(gate, 's', async function* () {
+        yield* textChunks('новый план')
+      }),
+    )
+    expect(emittedText(output)).not.toContain('новый план')
+    expect(emittedText(output)).toContain('Полный план')
+    expect(
+      (
+        await gate.preTool(
+          { agent: { id: 's' }, name: 'write', arguments: { file_path: 'src/a.ts' } },
+          allow,
+        )
+      ).kind,
+    ).toBe('deny')
+  })
+
   it('binds a read of an existing change before a later source edit', async () => {
     const gate = makeGate({ 'change-a': pending })
     gate.observeToolIntent('reader', 'read', { file_path: 'openspec/changes/change-a/proposal.md' })
@@ -585,7 +639,7 @@ describe('binding and roles', () => {
           arguments: {
             description: 'Apply reviewer feedback',
             name: 'feedback-worker',
-            prompt: 'Implement the changes requested by the reviewer.',
+            prompt: 'Implement the changes requested by the spec reviewer.',
           },
         },
         allow,
@@ -1258,7 +1312,7 @@ describe('implementation guard and multi-session lifecycle', () => {
               version: 3,
               childId: 'reviewer-child',
               childCreatedAt: 2,
-              mode: 'one-shot',
+              mode: 'continuable',
               label: 'Spec review',
               name: 'spec-reviewer',
             },
@@ -1269,7 +1323,7 @@ describe('implementation guard and multi-session lifecycle', () => {
               version: 3,
               childId: 'later-generic',
               childCreatedAt: 9,
-              mode: 'one-shot',
+              mode: 'continuable',
               label: 'Research contracts',
               name: 'researcher',
             },
@@ -1337,7 +1391,7 @@ describe('implementation guard and multi-session lifecycle', () => {
               version: 3,
               childId: 'child-old',
               childCreatedAt: 2,
-              mode: 'one-shot',
+              mode: 'continuable',
               label: 'Spec review',
               name: 'spec-reviewer-old',
             },
@@ -1360,7 +1414,7 @@ describe('implementation guard and multi-session lifecycle', () => {
               version: 3,
               childId: 'child-current',
               childCreatedAt: 8,
-              mode: 'one-shot',
+              mode: 'continuable',
               label: 'Spec review',
               name: 'spec-reviewer-current',
             },
@@ -1394,6 +1448,92 @@ describe('implementation guard and multi-session lifecycle', () => {
     })
     expect(gate.binding('parent')?.change).toBe('change-a')
     expect((await gate.stateFor('parent')).overlay).toBe('reviewing')
+  })
+
+  it('keeps a new review attempt pending across reload until its own child starts', async () => {
+    const workspace = makeWorkspace()
+    const states: Record<string, CanonicalAdmission> = { 'change-a': pending }
+    const repeatedArgs = {
+      description: 'Spec review',
+      prompt:
+        'Fresh read-only reviewer: run independent spec review and return verdict PASS or FINDINGS.',
+    }
+    const parent = {
+      id: 'parent',
+      session: {
+        header: { createdAt: 1 },
+        snapshotEvents: () => [
+          {
+            type: 'user/message',
+            data: { content: [{ type: 'text', text: '/openspec-apply-change change-a' }] },
+          },
+          {
+            type: 'tool/call',
+            data: {
+              callId: 'call-old',
+              name: 'subagent_codex',
+              arguments: JSON.stringify(reviewArgs),
+            },
+          },
+          {
+            type: 'subagent/catalog',
+            data: {
+              version: 3,
+              childId: 'child-old',
+              childCreatedAt: 2,
+              mode: 'continuable',
+              label: 'Spec review',
+              name: 'spec-reviewer-old',
+            },
+          },
+          {
+            type: 'tool/result',
+            data: { message: { toolCallId: 'call-old' } },
+          },
+          {
+            type: 'tool/call',
+            data: {
+              callId: 'call-new',
+              name: 'subagent_codex',
+              arguments: JSON.stringify(repeatedArgs),
+            },
+          },
+        ],
+      },
+    }
+    const oldChild = {
+      id: 'child-old',
+      session: {
+        header: { parentSession: 'parent', origin: 'subagent', createdAt: 2 },
+        snapshotEvents: () => [],
+      },
+    }
+    const gate = makeGate(states, { workspace })
+    gate.rebuildFromAgents([parent, oldChild])
+    expect(gate.binding('child-old')).toMatchObject({
+      change: 'change-a',
+      role: 'implementer',
+    })
+    expect((await gate.stateFor('parent')).overlay).toBe('reviewing')
+    gate.observeSubagentStart({
+      id: 'child-new',
+      parentSessionId: 'parent',
+      provider: 'codex',
+      label: 'Spec review',
+      name: 'spec-reviewer-new',
+    })
+    expect(gate.binding('child-new')?.role).toBe('reviewer')
+    await gate.observeSubagentEnd({
+      id: 'child-new',
+      parentSessionId: 'parent',
+      provider: 'codex',
+      stopReason: 'completed',
+    })
+    expect((await gate.stateFor('parent')).overlay).toBe('reviewing')
+    const steer = vi.fn()
+    await gate.onTurnStopping({ id: 'parent', steer })
+    expect(steer).toHaveBeenCalledTimes(1)
+    expect(JSON.stringify(steer.mock.calls[0]?.[0])).toContain('Независимое ревью')
   })
 
   it('runs the full-lifecycle multi-session scenario with real admission and archive', async () => {
@@ -1527,7 +1667,7 @@ describe('implementation guard and multi-session lifecycle', () => {
                     version: 3,
                     childId: 'child-b',
                     childCreatedAt: 2,
-                    mode: 'one-shot',
+                    mode: 'continuable',
                     label: 'Spec review',
                     name: 'spec-reviewer',
                   },
@@ -1544,7 +1684,7 @@ describe('implementation guard and multi-session lifecycle', () => {
         snapshotEvents: () => [
           {
             type: 'subagent/descriptor',
-            data: { version: 3, mode: 'one-shot', provider: 'codex', label: 'Spec review' },
+            data: { version: 3, mode: 'continuable', provider: 'codex', label: 'Spec review' },
           },
         ],
       },
@@ -1649,16 +1789,16 @@ describe('implementation guard and multi-session lifecycle', () => {
 
     b.events.push({
       type: 'tool/call',
-      data: { callId: 'call-b', name: 'subagent_codex', arguments: JSON.stringify(reviewArgs) },
+      data: { callId: 'call-b', name: 'subagent', arguments: JSON.stringify(reviewArgs) },
     })
-    expect((await harness.preTool('b', 'subagent_codex', reviewArgs)).kind).toBe('allow')
+    expect((await harness.preTool('b', 'subagent', reviewArgs)).kind).toBe('allow')
     b.events.push({
       type: 'subagent/catalog',
       data: {
         version: 3,
         childId: 'child-b',
         childCreatedAt: 2,
-        mode: 'one-shot',
+        mode: 'continuable',
         label: 'Spec review',
         name: 'spec-reviewer',
       },
@@ -1666,15 +1806,16 @@ describe('implementation guard and multi-session lifecycle', () => {
     const child = hostAgent('child-b', { parentSession: 'b', origin: 'subagent', createdAt: 2 }, [
       {
         type: 'subagent/descriptor',
-        data: { version: 3, mode: 'one-shot', provider: 'codex', label: 'Spec review' },
+        data: { version: 3, mode: 'continuable', provider: 'spawn', label: 'Spec review' },
       },
     ])
     agents.set('child-b', child)
-    await harness.emit('subagent/start', {
+    harness.publish('subagent/start', {
       id: 'child-b',
       parentSessionId: 'b',
-      provider: 'codex',
+      provider: 'spawn',
     })
+    await harness.flush()
     expect(
       emittedText(
         await collect(
@@ -1736,17 +1877,21 @@ describe('implementation guard and multi-session lifecycle', () => {
     expect(reviewerWrite.reason).toContain('read-only')
 
     b.events.push({ type: 'tool/result', data: { message: { toolCallId: 'call-b' } } })
-    await reloaded.emit(
+    reloaded.publish(
       'tools/result',
-      { agent: { id: 'b' }, name: 'subagent_codex', arguments: reviewArgs },
+      { agent: { id: 'b' }, name: 'subagent', arguments: reviewArgs },
       { isError: false },
     )
-    await reloaded.emit('subagent/end', {
+    reloaded.publish('subagent/end', {
       id: 'child-b',
       parentSessionId: 'b',
-      provider: 'codex',
+      provider: 'spawn',
       stopReason: 'completed',
     })
+    await reloaded.flush()
+    await reloaded.emit('agent/turn-stopping', { agent: b })
+    expect(b.steerMessages).toHaveLength(1)
+    expect(JSON.stringify(b.steerMessages[0])).toContain('Независимое ревью')
     await writeReviewRecord(root, changeBDir, commitB)
     expect(
       emittedText(
@@ -1757,6 +1902,8 @@ describe('implementation guard and multi-session lifecycle', () => {
         ),
       ),
     ).toBe('allowed b')
+    await reloaded.emit('agent/turn-stopping', { agent: b })
+    expect(b.steerMessages).toHaveLength(1)
 
     writeFileSync(join(changeBDir, 'tasks.md'), '- [x] 1.1 B work\n')
     git(root, 'add', '.')

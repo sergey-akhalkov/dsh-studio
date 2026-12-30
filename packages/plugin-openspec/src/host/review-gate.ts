@@ -52,12 +52,6 @@ interface PendingReview {
   readonly childId?: string
 }
 
-interface CatalogEntry {
-  readonly childId: string
-  readonly label?: string
-  readonly name?: string
-}
-
 export interface GateChunk {
   readonly type: string
   readonly index?: number
@@ -110,11 +104,15 @@ const NAMED_COMMAND_RE = /^\s*\/openspec-(?:update-change|apply-change)\s+([a-z0
 const NEW_CHANGE_RE = /\bopenspec\s+new\s+change(?:\s+([a-z0-9][a-z0-9-]*))?/iu
 const CHANGE_PATH_RE = /openspec[\\/]+changes[\\/]+([a-z0-9][a-z0-9-]*)(?:[\\/]|$)/iu
 const WORKTREE_RE = /[\\/]\.agents[\\/]+worktrees[\\/]+([^\\/]+)/iu
-const SPEC_REVIEW_PHRASE_RE = /\b(?:spec|lane|integration)[-\s]?review(?:er)?\b/iu
-const INDEPENDENT_RE =
-  /\b(?:independent|fresh|read-only)\b|независим|свеж|только чтение|только для чтения/iu
-const REVIEW_WORD_RE = /\breview(?:er|ing)?\b|ревью|вердикт|\bverdict\b/iu
-const VERDICT_PAIR_RE = /\bPASS\b[\s\S]{0,60}\bFINDINGS\b|\bFINDINGS\b[\s\S]{0,60}\bPASS\b/u
+const REVIEW_LABEL_RE =
+  /^\s*(?:(?:independent|fresh|read-only)\s+)?(?:spec|lane|integration)\s+review\s*$/iu
+const REVIEW_ROLE_RE = /(?:^|\n)\s*(?:you are|ты\s*[—-])\s+[^\n.]{0,80}(?:reviewer|ревьюер)/iu
+const REVIEW_ASSIGN_RE =
+  /\b(?:run|perform|conduct|do|start)\s+(?:a\s+)?(?:(?:fresh|read-only|independent)\s+)*(?:(?:spec|lane|integration)[-\s]+)?review\b|(?:запусти|проведи|выполни)\s+(?:независимое\s+)?ревью/iu
+const REVIEW_VERDICT_RE =
+  /\b(?:return|give|provide|write|record)\s+(?:a\s+)?(?:verdict|PASS\b|FINDINGS\b)|\bPASS\s*(?:\/|or)\s*FINDINGS\b|(?:верни|возвращаешь|return)[^.\n]{0,30}(?:verdict|вердикт|PASS|FINDINGS)/iu
+const REVIEW_ROLE_PHRASE_RE =
+  /\b(?:fresh|read-only|independent)[-\s]+(?:(?:spec|lane|integration)[-\s]+)?reviewer\b/iu
 const SHELL_TOOL_RE = /^(?:bash|shell|exec|run_command|powershell|pwsh)$/iu
 const WORKFLOW_SKILLS = new Set([
   'openspec-explore',
@@ -238,30 +236,17 @@ function reviewAttemptInfo(
   const label = typeof labelValue === 'string' ? labelValue.trim() : undefined
   const name = typeof nameValue === 'string' ? nameValue.trim() : undefined
   const text = argumentText(args)
-  const combined = `${label ?? ''}\n${text}`
   const intent =
-    SPEC_REVIEW_PHRASE_RE.test(combined) ||
-    VERDICT_PAIR_RE.test(combined) ||
-    (INDEPENDENT_RE.test(combined) && REVIEW_WORD_RE.test(combined))
+    (label !== undefined && REVIEW_LABEL_RE.test(label)) ||
+    REVIEW_ROLE_RE.test(text) ||
+    REVIEW_ASSIGN_RE.test(text) ||
+    REVIEW_VERDICT_RE.test(text) ||
+    REVIEW_ROLE_PHRASE_RE.test(text)
   if (!intent) return null
   return {
     ...(label === undefined || label === '' ? {} : { label }),
     ...(name === undefined || name === '' ? {} : { name }),
   }
-}
-
-function catalogEntries(agent: BridgeAgent): CatalogEntry[] {
-  const entries: CatalogEntry[] = []
-  for (const raw of agent.session?.snapshotEvents?.() ?? []) {
-    const event = raw as { type?: string; data?: Record<string, unknown> }
-    if (event.type !== 'subagent/catalog') continue
-    const data = event.data ?? {}
-    if (typeof data.childId !== 'string') continue
-    const label = typeof data.label === 'string' && data.label !== '' ? data.label : undefined
-    const name = typeof data.name === 'string' && data.name !== '' ? data.name : undefined
-    entries.push({ childId: data.childId, ...(label ? { label } : {}), ...(name ? { name } : {}) })
-  }
-  return entries
 }
 
 function childDescriptor(agent: BridgeAgent): {
@@ -443,6 +428,7 @@ export class ReviewGate {
   ): Binding | undefined {
     if (this.#modes.get(sessionId) === 'explore') return undefined
     const existing = this.#bindings.get(sessionId)
+    if (existing?.pendingNewChange === true && existing.change === undefined) return undefined
     const worktree = WORKTREE_RE.exec(workspace)?.[1]
     const active = this.#changesOf(workspace)
     if (text.trim() === '') return undefined
@@ -561,7 +547,16 @@ export class ReviewGate {
     }
     const paths = toolPaths(name, args)
     const planningWrite = MANAGED_MUTATIONS.has(name)
-    if (paths.length > 0 && (this.#modes.get(sessionId) !== 'explore' || planningWrite)) {
+    const currentBinding = this.#bindings.get(sessionId)
+    const awaitingNewChange =
+      currentBinding?.pendingNewChange === true &&
+      currentBinding.change === undefined &&
+      !planningWrite
+    if (
+      paths.length > 0 &&
+      !awaitingNewChange &&
+      (this.#modes.get(sessionId) !== 'explore' || planningWrite)
+    ) {
       for (const path of paths) {
         const change = CHANGE_PATH_RE.exec(path.replaceAll('\\', '/'))?.[1]
         if (change === undefined) continue
@@ -809,25 +804,8 @@ export class ReviewGate {
       const pending = this.#pendingReviewer.get(parent.id)
       const parentBinding = this.#bindings.get(parent.id)
       if (pending === undefined || parentBinding?.change === undefined) continue
-      let childId = pending.childId
-      if (childId === undefined) {
-        const entries = catalogEntries(parent)
-        const matches = entries.filter(
-          (entry) =>
-            (pending.name === undefined || entry.name === pending.name) &&
-            (pending.label === undefined || entry.label === pending.label) &&
-            (pending.name !== undefined || pending.label !== undefined),
-        )
-        if (matches.length === 1) childId = matches[0]?.childId
-        else if (matches.length > 1) {
-          this.#pendingReviewer.delete(parent.id)
-          this.overlays.transition(parent.id, parentBinding.change, 'review-unavailable')
-          continue
-        }
-      }
-      if (childId === undefined) {
-        continue
-      }
+      const childId = pending.childId
+      if (childId === undefined) continue
       this.#pendingReviewer.delete(parent.id)
       const child = this.#bindings.get(childId)
       if (child !== undefined) {
