@@ -19,7 +19,8 @@
     "huashu-design",
     "answer-me-with-html",
     "dsh-notify-me",
-    "@dsh-studio/setup"
+    "@dsh-studio/setup",
+    "@deepseek-ai/dsh-subagent-codex"
   ],
   "plugins": {
     "dsh-studio-admin-indicator": true,
