@@ -46,3 +46,28 @@ verifying pending turn-stopping and no steer before release and exactly one stee
 The final review at `373a71332` confirmed no blocking findings. Static lane review only; tests,
 build, installation and servers were not run by the reviewer. Working-tree lane 3 edits were
 excluded from this lane review.
+
+## Post-lane delta review
+
+After lane 2 PASS, lane 3 and integration review extended the gate with persisted session overlays
+(`review-overlays.json`), replay-safe restoration, delivery-evidence exclusion and session-less
+panel reads. Fresh read-only lane-2 delta reviews checked the combined result:
+
+- `61f739ae1`: found one blocker — replay A → B → A cleared the persisted overlay for the final A
+  during historical binding resets, so `onTurnStopping` could steer without explicit retry. Fixed in
+  `fc4c28723` by keeping persisted overlays separately from the active table, suppressing deletions
+  during replay and restoring idempotently after the final binding; added A → B → A/repeated-rebuild
+  tests for `unavailable`, `draft` and `cancelled`.
+- `51364dd6c`: found one blocker — a normal-mode clear/retry for one session deleted all persisted
+  entries absent from the active table, erasing an un-restored overlay of another session. Fixed in
+  `b5c08a6f6` by emitting address-scoped `SessionOverlayChange` events (`transition`/`clear`/
+  `clear-change`) and deleting persisted state only for the affected session/change (or change);
+  added the two-session isolation test “keeps another session persisted overlay when one session
+  retries”.
+
+The fresh delta reviewer on `a17b7caa7` returned PASS: address-scoped clears preserve the other
+session's overlay, replay restoration is idempotent, PASS/archive/reset cleanup still works, prior
+delivery-evidence/session-less/life-route/guard/publication checks are unchanged, and generated/vendored
+outputs match the fix. The reviewer read sources/diff and ran read-only in-memory checks on built
+`lib`; it did not run Vitest, installation or build. Visual/GIF and integration acceptance remain
+separate.

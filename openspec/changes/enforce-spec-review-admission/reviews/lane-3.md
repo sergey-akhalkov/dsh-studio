@@ -70,3 +70,16 @@ blocking regressions or weakened tests were found.
 
 The reviewer did not run Vitest, installation, build or servers, and did not verify live UI/GIF or
 the final rendered visuals; those remain in tasks 4.4–4.6 and the integration review.
+
+## Post-lane delta review
+
+After the lane-3 PASS, integration review changes touched delivery guidance (portable record field
+format while staying at 11259 ≤ 11264 bytes), the change's `reviews/spec-review.md` record format
+and review/conformance evidence. A fresh read-only reviewer `lane3-reviewer-final-admission`
+checked final HEAD `61f739ae1` and returned PASS: guidance preserves full-plan, independent
+review, fallback, unavailable/draft, GIF and PR rules; `parseSpecReviewRecord` accepts the shipped
+record with single bare SHA `5ca028c6c6ebd08adb783af8853f7b1afcd331e0` and `readCanonicalAdmission`
+returns `pass`; approved E `ready`/`applying`, overlay precedence, lifecycle/sequence/readStable,
+panel/Apply lock, archived reads and life-line states remain intact; conformance/UI docs honestly
+record the live/GIF blocker and do not claim visual PASS. The reviewer did not run Vitest, build,
+servers or live UI/GIF; visual/integration acceptance remains separate.
