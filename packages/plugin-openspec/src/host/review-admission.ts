@@ -596,6 +596,27 @@ export async function readIntegrationAdmission(
     mismatched = true
     break
   }
+  if (!mismatched) {
+    const untracked = await runGit(['ls-files', '--others', '--exclude-standard', '-z'], workspace)
+    if (untracked === null) {
+      return evaluateCanonicalAdmission({
+        complete: true,
+        currentDigest: '',
+        record,
+        recordCommitted: true,
+        reviewedDigest: null,
+        reviewedCommitResolved: false,
+      })
+    }
+    for (const entry of String(untracked)
+      .split('\0')
+      .filter((path) => path !== '')) {
+      if (isImplementationInputPath(entry)) {
+        mismatched = true
+        break
+      }
+    }
+  }
   return evaluateCanonicalAdmission({
     complete: true,
     currentDigest: mismatched ? 'changed' : 'clean',

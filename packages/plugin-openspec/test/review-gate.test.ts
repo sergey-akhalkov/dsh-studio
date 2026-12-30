@@ -766,9 +766,9 @@ describe('binding and roles', () => {
       },
     })
     expect(gate.binding('reloaded')?.change).toBe('change-a')
-    gate.archiveChange('change-a')
+    gate.archiveChange('change-a', '2026-12-30-change-a')
     expect(gate.binding('reloaded')).toBeUndefined()
-    expect(gate.archivedChange('reloaded')).toBe('change-a')
+    expect(gate.archivedChange('reloaded')).toBe('2026-12-30-change-a')
   })
 })
 
@@ -1327,18 +1327,19 @@ describe('implementation guard and multi-session lifecycle', () => {
     const gate = makeGate({ 'change-a': pending }, { workspace })
     gate.observeText('s', '/openspec-apply-change change-a')
     expect((await gate.stateFor('s')).binding?.change).toBe('change-a')
+    mkdirSync(join(workspace, 'openspec', 'changes', 'archive'), { recursive: true })
     const released = await collect(
       stream(gate, 's', async function* () {
-        rmSync(join(workspace, 'openspec', 'changes', 'change-a'), {
-          recursive: true,
-          force: true,
-        })
+        renameSync(
+          join(workspace, 'openspec', 'changes', 'change-a'),
+          join(workspace, 'openspec', 'changes', 'archive', '2026-12-30-change-a'),
+        )
         yield* textChunks('изменение исчезло')
       }),
     )
     expect(emittedText(released)).toBe('изменение исчезло')
     expect(gate.binding('s')).toBeUndefined()
-    expect(gate.archivedChange('s')).toBe('change-a')
+    expect(gate.archivedChange('s')).toBe('2026-12-30-change-a')
     const reused = await collect(
       stream(gate, 's', async function* () {
         yield* textChunks('без гейта')
@@ -1787,9 +1788,9 @@ describe('implementation guard and multi-session lifecycle', () => {
         ),
       ),
     ).toBe('разрешённый ответ b')
-    reloaded.archiveChange('change-a')
+    reloaded.archiveChange('change-a', '2026-12-30-change-a')
     expect(reloaded.binding('a')).toBeUndefined()
-    expect(reloaded.archivedChange('a')).toBe('change-a')
+    expect(reloaded.archivedChange('a')).toBe('2026-12-30-change-a')
   })
 
   it('runs the lifecycle through Host-registered callbacks and listeners with real archive', async () => {

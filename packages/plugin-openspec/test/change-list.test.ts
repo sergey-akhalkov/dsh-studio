@@ -1159,6 +1159,46 @@ describe('change list route', () => {
     expect(invalid.status).toBe(400)
   })
 
+  it('keeps forced refresh and invalidation working with the review gate attached', async () => {
+    const cwd = workspace(true)
+    writeChange(cwd, 'add-auth', { tasks: '- [ ] one\n- [ ] two\n' })
+    const gate = new ReviewGate({
+      workspaceOf: () => cwd,
+      changesOf: () => ['add-auth'],
+      evaluateCanonical: async () => ({ state: 'pending', reason: 'review pending' }),
+      isReviewerCallable: () => true,
+    })
+    gate.observeText('s1', '/openspec-apply-change add-auth')
+    const harness = routeHarness(new Map([['s1', cwd]]), gate)
+    const read = async (
+      query: string,
+      completed: number,
+    ): Promise<{ changes: Array<{ completedTasks: number; phase: string }>; version: number }> => {
+      const children = spawnQueue()
+      const pending = harness.route.fetch(
+        new Request(`http://localhost${CHANGES_ROUTE}?session=s1&active=1${query}`, {
+          method: 'GET',
+        }),
+      )
+      complete(
+        children[0],
+        0,
+        listOutput(cwd, [
+          { name: 'add-auth', completedTasks: completed, totalTasks: 2, status: 'in-progress' },
+        ]),
+      )
+      const response = await pending
+      expect(response.status).toBe(200)
+      return (await response.json()) as never
+    }
+    const first = await read('', 0)
+    expect(first.version).toBe(0)
+    expect(first.changes[0]).toMatchObject({ completedTasks: 0, phase: 'planning' })
+    const second = await read('&fresh=1', 1)
+    expect(second.version).toBe(1)
+    expect(second.changes[0]).toMatchObject({ completedTasks: 1, phase: 'planning' })
+  })
+
   it('scopes each session to its own workspace', async () => {
     const first = workspace(true)
     const second = workspace(true)

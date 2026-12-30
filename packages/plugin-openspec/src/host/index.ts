@@ -150,7 +150,12 @@ export function apply(ctx: Context, config: OpenSpecPluginConfig = {}): void {
       }
     },
   })
-  registerChangeRoute(ctx, runtime, (name) => reviewGate.archiveChange(name), reviewGate)
+  registerChangeRoute(
+    ctx,
+    runtime,
+    (name, archivedName) => reviewGate.archiveChange(name, archivedName),
+    reviewGate,
+  )
   const agentsService = (): { list?(): readonly never[] } | undefined =>
     ctx.get('agents') as { list?(): readonly never[] } | undefined
   const rebuildExisting = (): void => {
@@ -617,7 +622,28 @@ function routeRead<T>(
   bypassCache = false,
 ): Promise<VersionedRead<T>> {
   if (bypassCache) {
-    return run(false).then((value) => ({ value, version: reads.versionOf(workspace) }))
+    const params = new URL(request.url).searchParams
+    const fresh = params.get('fresh') === '1'
+    const observe = params.get('observe')
+    let freshRun = false
+    if (fresh && observe !== null) {
+      if (reads.applyObservation(workspace, observe)) {
+        reads.invalidate(workspace, keep)
+        freshRun = true
+      }
+    } else {
+      freshRun = forcedReadReconciles(reads, workspace, request)
+      if (freshRun) reads.invalidate(workspace, keep)
+    }
+    const readCurrent = async (useFresh: boolean, attempt: number): Promise<VersionedRead<T>> => {
+      const version = reads.versionOf(workspace)
+      const value = await run(useFresh)
+      if (reads.versionOf(workspace) !== version && attempt < 1) {
+        return readCurrent(false, attempt + 1)
+      }
+      return { value, version: reads.versionOf(workspace) }
+    }
+    return readCurrent(freshRun, 0)
   }
   const params = new URL(request.url).searchParams
   const fresh = params.get('fresh') === '1'
@@ -735,7 +761,7 @@ function readResponse(workspace: string, version: number): Record<string, number
 function registerRoutes(
   ctx: Context,
   runtime: OpenSpecRuntimeManager,
-  onArchived?: (name: string) => void,
+  onArchived?: (name: string, archivedName?: string) => void,
   reviewGate?: ReviewGate,
 ): void {
   const services = changeRouteServices(ctx)
@@ -1531,7 +1557,6 @@ function registerRoutes(
             error: boundedReason(error instanceof Error ? error.message : String(error)),
           })
         }
-        onArchived?.(name)
         // Every session of this workspace must see the row leave Changes and
         // enter Archive: the write advances the shared version and drops the
         // data read before it. The real version is reported to the client so it
@@ -1549,6 +1574,7 @@ function registerRoutes(
         } catch {
           archivedName = undefined
         }
+        onArchived?.(name, archivedName)
         return jsonResponse(200, {
           ok: true,
           version: reads.versionOf(workspace),
@@ -1666,7 +1692,7 @@ export function registerRulebookRoute(
 export function registerChangeRoute(
   ctx: Context,
   runtime: OpenSpecRuntimeManager,
-  onArchived?: (name: string) => void,
+  onArchived?: (name: string, archivedName?: string) => void,
   reviewGate?: ReviewGate,
 ): void {
   if (changeRouteServices(ctx) !== undefined) {

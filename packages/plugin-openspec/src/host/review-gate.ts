@@ -364,7 +364,7 @@ export class ReviewGate {
     if (this.changeExists(workspace, binding.change)) {
       this.markSeen(sessionId, binding.change)
     } else if (this.hasSeen(sessionId, binding.change)) {
-      this.clearSession(sessionId, binding.change)
+      this.clearSession(sessionId, archivedNameFor(workspace, binding.change))
     }
   }
 
@@ -941,7 +941,7 @@ export class ReviewGate {
       if (this.changeExists(binding.workspace, binding.change)) {
         this.markSeen(sessionId, binding.change)
       } else if (this.hasSeen(sessionId, binding.change)) {
-        this.clearSession(sessionId, binding.change)
+        this.clearSession(sessionId, archivedNameFor(binding.workspace, binding.change))
         return {}
       }
     }
@@ -1283,9 +1283,11 @@ export class ReviewGate {
     this.#archivedBySession.clear()
   }
 
-  archiveChange(change: string): void {
+  archiveChange(change: string, archivedName?: string): void {
     for (const [sessionId, binding] of [...this.#bindings.entries()]) {
-      if (binding.change === change) this.clearSession(sessionId, change)
+      if (binding.change === change) {
+        this.clearSession(sessionId, archivedName ?? archivedNameFor(binding.workspace, change))
+      }
     }
     this.overlays.clearChange(change)
   }
@@ -1299,6 +1301,17 @@ function listActiveChanges(workspace: string): string[] {
       .map((entry) => entry.name)
   } catch {
     return []
+  }
+}
+
+function archivedNameFor(workspace: string, change: string): string | undefined {
+  try {
+    const dir = join(workspace, 'openspec', 'changes', 'archive')
+    return readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && entry.name.endsWith(`-${change}`))
+      .map((entry) => entry.name)[0]
+  } catch {
+    return undefined
   }
 }
 

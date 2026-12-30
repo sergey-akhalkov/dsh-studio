@@ -407,9 +407,137 @@ describe('OpenSpec life line component', () => {
     view.destroy()
   })
 
-  it('keeps Verification active until tasks are complete and integration PASS is current', async () => {
+  it('starts the review workflow from retry and never replaces an occupied draft', async () => {
     vi.useFakeTimers()
     const { client } = await importClient()
+    const current = snapshot({
+      change: {
+        ...CHANGE_ROW,
+        review: { ...PENDING_REVIEW, overlay: 'unavailable', effective: 'unavailable' },
+      },
+    })
+    const calls: Array<{ url: string; method: string; body?: string }> = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        calls.push({
+          url: String(url),
+          method: init?.method ?? 'GET',
+          ...(typeof init?.body === 'string' ? { body: init.body } : {}),
+        })
+        if (init?.method === 'POST') return jsonResponse({ ok: true, overlay: 'reviewing' })
+        return current
+      }),
+    )
+    const drafts: string[] = []
+    const setDraft = vi.fn()
+    const submit = vi.fn()
+    let input = { draft: '', phase: 'plain' }
+    const view = mount(client.OpenSpecLifeLine, {
+      sessionId: 's1',
+      t,
+      handoff: { draft: (_sessionId: string, text: string) => drafts.push(text), open: () => {} },
+      inputActions: { setDraft, submit },
+      useInput: (select: (state: { draft: string; phase: string }) => unknown): unknown =>
+        select(input),
+    } as never)
+    view.render()
+    await vi.advanceTimersByTimeAsync(0)
+    view.render()
+    click(button(view.tree, 'review.retry'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(
+      calls.some((call) => call.method === 'POST' && call.body?.includes('retry-review')),
+    ).toBe(true)
+    expect(setDraft).toHaveBeenCalledTimes(1)
+    expect(String(setDraft.mock.calls[0]?.[0])).toContain('independent spec review')
+    expect(submit).toHaveBeenCalledTimes(1)
+    expect(drafts).toEqual([])
+
+    input = { draft: 'my own notes', phase: 'plain' }
+    view.render()
+    click(button(view.tree, 'review.retry'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(setDraft).toHaveBeenCalledTimes(1)
+    expect(submit).toHaveBeenCalledTimes(1)
+    expect(drafts).toHaveLength(1)
+    expect(drafts[0]).toContain('independent spec review')
+    view.destroy()
+  })
+
+  it('drops the previous session snapshot as soon as the session changes', async () => {
+    vi.useFakeTimers()
+    const { client } = await importClient()
+    const responses: Array<{ session: string; resolve: (value: Response) => void }> = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        (url: string) =>
+          new Promise<Response>((resolve) => {
+            responses.push({
+              session: String(url).includes('session=two') ? 'two' : 'one',
+              resolve,
+            })
+          }),
+      ),
+    )
+    const view = mount(client.OpenSpecLifeLine, { sessionId: 'one', t } as never)
+    view.render()
+    responses
+      .find((entry) => entry.session === 'one')
+      ?.resolve(
+        snapshot({
+          change: { ...CHANGE_ROW, completedTasks: 4, totalTasks: 12, review: PASS_REVIEW },
+        }),
+      )
+    await vi.advanceTimersByTimeAsync(0)
+    view.render()
+    expect(textOf(view.tree)).toContain('life.applyingStatus')
+
+    view.render({ sessionId: 'two', t } as never)
+    expect(view.tree).toBeNull()
+    responses.find((entry) => entry.session === 'two')?.resolve(snapshot({ mode: 'explore' }))
+    await vi.advanceTimersByTimeAsync(0)
+    view.render()
+    expect(textOf(view.tree)).toContain('life.exploreStatus')
+    expect(textOf(view.tree)).not.toContain('life.applyingStatus')
+    view.destroy()
+  })
+
+  it('notifies panel views when canonical review state changes between polls', async () => {
+    vi.useFakeTimers()
+    const { client, panel } = await importClient()
+    let current = snapshot({
+      change: { ...CHANGE_ROW, completedTasks: 4, totalTasks: 12, review: PENDING_REVIEW },
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => current),
+    )
+    const notices: unknown[] = []
+    const dispose = panel.onBindingNotice((notice) => notices.push(notice))
+    const view = mount(client.OpenSpecLifeLine, { sessionId: 's1', t } as never)
+    view.render()
+    await vi.advanceTimersByTimeAsync(0)
+    view.render()
+    const invalidated = (): unknown[] =>
+      notices.filter((notice) => (notice as { kind?: string }).kind === 'invalidated')
+    expect(invalidated()).toEqual([])
+
+    current = snapshot({
+      change: { ...CHANGE_ROW, completedTasks: 4, totalTasks: 12, review: PASS_REVIEW },
+    })
+    await vi.advanceTimersByTimeAsync(2500)
+    view.render()
+    expect(invalidated()).toEqual([{ kind: 'invalidated', sessionId: 's1', workspace: 'w' }])
+    dispose()
+    view.destroy()
+  })
+
+  it('keeps Verification active until tasks are complete and integration PASS is current', async () => {
+    vi.useFakeTimers()
+    const { client, panel } = await importClient()
+    const opened: string[] = []
     let current = snapshot({
       change: {
         ...CHANGE_ROW,
@@ -423,7 +551,11 @@ describe('OpenSpec life line component', () => {
       'fetch',
       vi.fn(async () => current),
     )
-    const view = mount(client.OpenSpecLifeLine, { sessionId: 's1', t } as never)
+    const view = mount(client.OpenSpecLifeLine, {
+      sessionId: 's1',
+      t,
+      handoff: { draft: () => {}, open: (address: string) => opened.push(address) },
+    } as never)
     view.render()
     await vi.advanceTimersByTimeAsync(0)
     view.render()
@@ -456,6 +588,8 @@ describe('OpenSpec life line component', () => {
     await vi.advanceTimersByTimeAsync(2500)
     view.render()
     expect(textOf(view.tree)).toContain('life.doneStatus')
+    click(button(view.tree, 'life.openPlan'))
+    expect(opened).toEqual([panel.archivedChangeAddress('2026-01-01-add-auth')])
     view.destroy()
   })
 
@@ -655,6 +789,14 @@ describe('OpenSpec integration admission', () => {
     })
     git(root, 'add', '.')
     git(root, 'commit', '-q', '-m', 'review evidence')
+    await expect(readIntegrationAdmission(root, 'change-a')).resolves.toMatchObject({
+      state: 'pass',
+    })
+    writeFileSync(join(root, 'new-code.ts'), 'export const added = 1\n')
+    await expect(readIntegrationAdmission(root, 'change-a')).resolves.toMatchObject({
+      state: 'stale',
+    })
+    rmSync(join(root, 'new-code.ts'))
     await expect(readIntegrationAdmission(root, 'change-a')).resolves.toMatchObject({
       state: 'pass',
     })

@@ -626,6 +626,10 @@ export function changeWatchPaths(
       changeArtifactPath(name, 'proposal'),
       changeArtifactPath(name, 'design'),
       changeArtifactPath(name, 'tasks'),
+      `openspec/changes/${name}/reviews/spec-review.md`,
+      `openspec/changes/${name}/reviews/integration-review.md`,
+      `openspec/changes/${name}/reviews`,
+      `openspec/changes/${name}/design/approved`,
       ...capabilities.map((capability) => deltaSpecPath(name, capability)),
       ...taskPaths,
     ]),
@@ -1600,6 +1604,15 @@ export function notifyRowChanged(
     sessionId,
     ...(workspace === undefined ? {} : { workspace }),
     name,
+  })
+}
+
+/** Tell mounted views of one session that canonical or overlay admission changed. */
+export function notifyAdmissionChanged(sessionId: string, workspace?: string): void {
+  notifyBinding({
+    kind: 'invalidated',
+    sessionId,
+    ...(workspace === undefined ? {} : { workspace }),
   })
 }
 

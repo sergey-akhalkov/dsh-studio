@@ -82,6 +82,7 @@ import {
   mergeCapabilityDetail,
   mergeChangeDetail,
   mergeChangeParts,
+  notifyAdmissionChanged,
   notifyRowChanged,
   OPENSPEC_ID,
   OPENSPEC_KIND,
@@ -363,6 +364,7 @@ const EN: Record<string, string> = {
   'review.pending': 'Review pending',
   'review.reviewing': 'Review running',
   'review.pass': 'PASS',
+  'review.passCopy': 'Current independent spec review PASS; the plan is open and Apply is enabled.',
   'review.stale': 'Review stale',
   'review.findingsState': 'FINDINGS',
   'review.unavailable': 'Review not completed',
@@ -547,9 +549,26 @@ export function registerPanel(ctx: ClientContext): void {
   )
   ctx.effect(() =>
     slots.inject('conversation.input.dock', () =>
-      slots.register({ name: 'conversation.input.dock', key: OPENSPEC_ID, locale: NS }, (props) => (
-        <OpenSpecLifeLine sessionId={props.sessionId} t={props.t ?? t} handoff={handoff} />
-      )),
+      slots.register({ name: 'conversation.input.dock', key: OPENSPEC_ID, locale: NS }, (props) => {
+        const dockProps = props as unknown as {
+          readonly inputActions?: {
+            readonly setDraft: (text: string) => void
+            readonly submit: () => void
+          }
+          readonly useInput?: (
+            select: (state: { readonly draft: string; readonly phase: string }) => unknown,
+          ) => unknown
+        }
+        return (
+          <OpenSpecLifeLine
+            sessionId={props.sessionId}
+            t={props.t ?? t}
+            handoff={handoff}
+            inputActions={dockProps.inputActions}
+            useInput={dockProps.useInput}
+          />
+        )
+      }),
     ),
   )
   ctx.effect(() =>
@@ -1503,6 +1522,8 @@ function isDirectoryWatch(address: string): boolean {
   return (
     path === 'openspec/changes' ||
     path.endsWith('/specs') ||
+    path.endsWith('/reviews') ||
+    path.endsWith('/design/approved') ||
     /^openspec\/changes\/[^/]+$/u.test(path)
   )
 }
@@ -4442,11 +4463,15 @@ export function ChangeView(props: ChangeViewProps): ReactNode {
           </p>
         )}
       </header>
-      {locked ? (
+      {archived ? null : (
         <section className="dsh-openspec-gate" aria-label={t('review.title')}>
           <div className="dsh-openspec-gate-head">
             <h3>{t('review.title')}</h3>
-            <Tag tone={reviewState === 'findings' ? 'danger' : 'warning'}>
+            <Tag
+              tone={
+                reviewState === 'pass' ? 'info' : reviewState === 'findings' ? 'danger' : 'warning'
+              }
+            >
               {t(reviewStateKey(reviewState))}
             </Tag>
           </div>
@@ -4455,71 +4480,75 @@ export function ChangeView(props: ChangeViewProps): ReactNode {
             <li>{t('review.independent')}</li>
             <li>{t('review.access')}</li>
           </ol>
-          <p className="dsh-openspec-gate-copy">{t('review.locked')}</p>
+          <p className="dsh-openspec-gate-copy">
+            {t(reviewPass ? 'review.passCopy' : 'review.locked')}
+          </p>
           {findings === null ? null : (
             <div className="dsh-openspec-gate-findings">
               <strong>{t('review.findings')}</strong>
               <p>{findings}</p>
             </div>
           )}
-          <div className="dsh-openspec-gate-actions">
-            {reviewState === 'reviewing' ? (
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                onClick={() => props.onReviewAction?.('cancel-review')}
-              >
-                {t('review.cancel')}
-              </Button>
-            ) : null}
-            {reviewState === 'findings' ? (
-              <Button
-                type="button"
-                variant="primary"
-                size="sm"
-                disabled={props.onRepairFindings === undefined}
-                onClick={props.onRepairFindings}
-              >
-                {t('review.repair')}
-              </Button>
-            ) : null}
-            {reviewState === 'unavailable' || reviewState === 'draft' ? (
-              <Button
-                type="button"
-                variant="primary"
-                size="sm"
-                onClick={() => props.onReviewAction?.('discuss-draft')}
-              >
-                {t('review.draft')}
-              </Button>
-            ) : null}
-            {reviewState === 'pending' ||
-            reviewState === 'stale' ||
-            reviewState === 'unavailable' ||
-            reviewState === 'draft' ||
-            reviewState === 'cancelled' ? (
+          {locked ? (
+            <div className="dsh-openspec-gate-actions">
+              {reviewState === 'reviewing' ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => props.onReviewAction?.('cancel-review')}
+                >
+                  {t('review.cancel')}
+                </Button>
+              ) : null}
+              {reviewState === 'findings' ? (
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  disabled={props.onRepairFindings === undefined}
+                  onClick={props.onRepairFindings}
+                >
+                  {t('review.repair')}
+                </Button>
+              ) : null}
+              {reviewState === 'unavailable' || reviewState === 'draft' ? (
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  onClick={() => props.onReviewAction?.('discuss-draft')}
+                >
+                  {t('review.draft')}
+                </Button>
+              ) : null}
+              {reviewState === 'pending' ||
+              reviewState === 'stale' ||
+              reviewState === 'unavailable' ||
+              reviewState === 'draft' ||
+              reviewState === 'cancelled' ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => props.onReviewAction?.('retry-review')}
+                >
+                  {t('review.retry')}
+                </Button>
+              ) : null}
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
-                onClick={() => props.onReviewAction?.('retry-review')}
+                disabled
+                title={t('change.applyNeedsReview')}
               >
-                {t('review.retry')}
+                {t('change.apply')}
               </Button>
-            ) : null}
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled
-              title={t('change.applyNeedsReview')}
-            >
-              {t('change.apply')}
-            </Button>
-          </div>
+            </div>
+          ) : null}
         </section>
-      ) : null}
+      )}
       <SegmentedControl
         id={baseId}
         value={artifact}
@@ -5137,6 +5166,13 @@ export interface OpenSpecLifeLineProps {
   readonly sessionId: string
   readonly t: Translate
   readonly handoff?: PanelHandoff
+  readonly inputActions?: {
+    readonly setDraft: (text: string) => void
+    readonly submit: () => void
+  }
+  readonly useInput?: (
+    select: (state: { readonly draft: string; readonly phase: string }) => unknown,
+  ) => unknown
 }
 
 type LifePhase = 'explore' | 'plan' | 'review' | 'implementation' | 'verification' | 'done'
@@ -5254,21 +5290,49 @@ function lifeStatusKey(state: string): string {
   return 'life.planStatus'
 }
 
+function lifeAdmissionSignature(snapshot: Awaited<ReturnType<typeof requestLifeLine>>): string {
+  const session = snapshot.session
+  const review = session.change?.review
+  return [
+    review?.canonical.state ?? '',
+    review?.overlay ?? '',
+    review?.effective ?? '',
+    session.integration?.state ?? '',
+    String(session.change?.completedTasks ?? ''),
+    String(session.change?.totalTasks ?? ''),
+    session.archived ? '1' : '0',
+    session.archivedChange ?? '',
+  ].join('|')
+}
+
 /** Session-scoped OpenSpec life line contributed to the chat composer dock. */
 export function OpenSpecLifeLine(props: OpenSpecLifeLineProps): ReactNode {
-  const { sessionId, t, handoff } = props
+  const { sessionId, t, handoff, inputActions } = props
   useSessionHold(sessionId)
-  const [snapshot, setSnapshot] = useState<Awaited<ReturnType<typeof requestLifeLine>> | undefined>(
-    undefined,
-  )
+  const sessionRef = useRef(sessionId)
+  sessionRef.current = sessionId
+  const [snapshotState, setSnapshotState] = useState<
+    | { readonly sessionId: string; readonly value: Awaited<ReturnType<typeof requestLifeLine>> }
+    | undefined
+  >(undefined)
   const [error, setError] = useState(false)
+  const lastAdmission = useRef<string | undefined>(undefined)
   useEffect(() => {
     let disposed = false
+    lastAdmission.current = undefined
+    setSnapshotState(undefined)
+    setError(false)
     const load = async (): Promise<void> => {
       try {
         const next = await requestLifeLine(sessionId, true)
         if (disposed) return
-        setSnapshot(next)
+        const signature = lifeAdmissionSignature(next)
+        const previous = lastAdmission.current
+        lastAdmission.current = signature
+        if (previous !== undefined && previous !== signature) {
+          notifyAdmissionChanged(sessionId, next.workspace)
+        }
+        setSnapshotState({ sessionId, value: next })
         setError(false)
       } catch {
         if (!disposed) setError(true)
@@ -5283,6 +5347,7 @@ export function OpenSpecLifeLine(props: OpenSpecLifeLineProps): ReactNode {
       clearInterval(timer)
     }
   }, [sessionId])
+  const snapshot = snapshotState?.sessionId === sessionId ? snapshotState.value : undefined
   if (snapshot === undefined) return null
   const session = snapshot.session
   if (!session.specFlow) return null
@@ -5291,15 +5356,45 @@ export function OpenSpecLifeLine(props: OpenSpecLifeLineProps): ReactNode {
   const change = session.change
   const name = change?.name ?? session.archivedChange ?? session.binding?.change
   const status = lifeStatusKey(state)
+  const inputState = props.useInput?.((value) => value) as
+    | { readonly draft?: string; readonly phase?: string }
+    | undefined
+  const startReview = (originSession: string, originName: string): void => {
+    const prompt = `Continue the OpenSpec change ${originName}: run the configured independent spec review for the current plan and return the verdict.`
+    const canSubmit =
+      inputActions !== undefined &&
+      (inputState === undefined ||
+        ((inputState.draft ?? '') === '' && inputState.phase === 'plain'))
+    if (canSubmit) {
+      inputActions.setDraft(prompt)
+      queueMicrotask(() => {
+        if (sessionRef.current === originSession) inputActions.submit()
+      })
+    } else {
+      handoff?.draft(originSession, prompt)
+    }
+  }
   const act = (action: ReviewAction): void => {
     if (name === undefined) return
+    const originSession = sessionId
+    const originName = name
     void requestReviewAction(sessionId, name, action).then(
-      () =>
+      () => {
+        if (action === 'retry-review' && sessionRef.current === originSession) {
+          startReview(originSession, originName)
+        }
         requestLifeLine(sessionId, true).then(
-          (next) => setSnapshot(next),
+          (next) => {
+            if (sessionRef.current === originSession) {
+              setSnapshotState({ sessionId: originSession, value: next })
+            }
+          },
           () => {},
-        ),
-      () => setError(true),
+        )
+      },
+      () => {
+        if (sessionRef.current === originSession) setError(true)
+      },
     )
   }
   const open = (artifact?: ArtifactKind): void => {

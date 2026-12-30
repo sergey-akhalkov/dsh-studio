@@ -153,6 +153,7 @@ import {
   isRootSegment,
   LOADING,
   matchesQuery,
+  notifyAdmissionChanged,
   OPENSPEC_ID,
   OPENSPEC_KIND,
   observationContinuous,
@@ -1375,12 +1376,50 @@ describe('spec-review gate in change detail and cards', () => {
     const applied: string[] = []
     const tree = ChangeView(changeViewProps({ onApply: () => applied.push('apply') }))
     const text = textOf(tree)
-    expect(text).not.toContain('review.title')
+    expect(text).toContain('review.title')
+    expect(text).toContain('review.pass')
+    expect(text).toContain('review.passCopy')
     expect(typed(tree, 'MarkdownText')[0]?.props.text).toBe('# Why')
     const apply = buttonByText(tree, 'Apply change')
     expect(apply.props.disabled).toBe(false)
     click(apply)
     expect(applied).toEqual(['apply'])
+  })
+
+  it('repaints an open change and unlocks Apply after an admission invalidation', async () => {
+    let pass = false
+    const fetchMock = vi.fn(async () =>
+      response({
+        change: { ...FULL, review: pass ? PASS_REVIEW : PENDING_REVIEW },
+        workspace: 'w',
+        version: pass ? 1 : 0,
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const tab = fakeTab(changeAddress('add-auth'))
+    const body = mount(ChangeBody as never, changeProps({ tab: tab.tab }) as never)
+    body.render()
+    await settle()
+    body.render()
+    const locked = ChangeView(viewProps(body.tree, ChangeView) as never)
+    expect(textOf(locked)).toContain('review.pending')
+    expect(typed(locked, 'MarkdownText')).toHaveLength(0)
+    expect(buttonByText(locked, 'Apply change').props.disabled).toBe(true)
+
+    pass = true
+    notifyAdmissionChanged('s1', 'w')
+    await settle()
+    body.render()
+    const unlocked = ChangeView(viewProps(body.tree, ChangeView) as never)
+    expect(textOf(unlocked)).toContain('review.pass')
+    expect(typed(unlocked, 'MarkdownText')[0]?.props.text).toBe('# Why')
+    expect(buttonByText(unlocked, 'Apply change').props.disabled).toBe(false)
+    expect(
+      fetchMock.mock.calls.some(
+        ([url]) => String(url).includes('session=s1') && String(url).includes('fresh=1'),
+      ),
+    ).toBe(true)
+    body.destroy()
   })
 
   it('offers draft discussion and retry when the session overlay is unavailable', () => {
@@ -1548,6 +1587,10 @@ describe('OpenSpec panel data layer', () => {
       fileAddress('s1', 'openspec/changes/add-auth/proposal.md'),
       fileAddress('s1', 'openspec/changes/add-auth/design.md'),
       fileAddress('s1', 'openspec/changes/add-auth/tasks.md'),
+      fileAddress('s1', 'openspec/changes/add-auth/reviews/spec-review.md'),
+      fileAddress('s1', 'openspec/changes/add-auth/reviews/integration-review.md'),
+      fileAddress('s1', 'openspec/changes/add-auth/reviews'),
+      fileAddress('s1', 'openspec/changes/add-auth/design/approved'),
       fileAddress('s1', 'openspec/changes/add-auth/specs/auth/spec.md'),
       fileAddress('s1', 'openspec/changes/add-auth/specs/identity/auth/spec.md'),
     ])
@@ -1559,6 +1602,10 @@ describe('OpenSpec panel data layer', () => {
       fileAddress('s1', 'openspec/changes/older/proposal.md'),
       fileAddress('s1', 'openspec/changes/older/design.md'),
       fileAddress('s1', 'openspec/changes/older/tasks.md'),
+      fileAddress('s1', 'openspec/changes/older/reviews/spec-review.md'),
+      fileAddress('s1', 'openspec/changes/older/reviews/integration-review.md'),
+      fileAddress('s1', 'openspec/changes/older/reviews'),
+      fileAddress('s1', 'openspec/changes/older/design/approved'),
     ])
     // Archived rows contribute no address.
     expect(changeListWatchAddresses('s1', [ARCHIVED_ROW])).toEqual([])
@@ -8280,7 +8327,7 @@ describe('OpenSpec live observation', () => {
       ...changeListDirectoryAddresses('s1', [activeRow]),
     ]
     expect(addresses).toEqual(expected)
-    expect(addresses).toHaveLength(7)
+    expect(addresses).toHaveLength(11)
     expect(addresses).toContain(fileAddress('s1', 'openspec/changes'))
     expect(addresses).toContain(fileAddress('s1', 'openspec/changes/add-auth/specs'))
     expect(addresses).not.toContain(
@@ -8382,7 +8429,7 @@ describe('OpenSpec live observation', () => {
       // The list is re-reading; the observation and its shown rows stay mounted.
       body.render()
       expect(observationOf(body.tree).props.rows).toEqual([activeRow])
-      expect(watchesOf(mounted.tree)).toHaveLength(6)
+      expect(watchesOf(mounted.tree)).toHaveLength(10)
       await settle()
       body.render()
       expect(fetchMock).toHaveBeenCalledTimes(2)
@@ -8963,7 +9010,7 @@ describe('OpenSpec live observation', () => {
       body.render()
       expect(fetchMock).toHaveBeenCalledTimes(1)
       const addresses = watchesOf(body.tree).map((node) => node.props.address as string)
-      expect(addresses).toHaveLength(4)
+      expect(addresses).toHaveLength(8)
       const watches = new Map<string, WatchMount>()
 
       // Every address but the last settles without a check: the batch is open.
@@ -9577,6 +9624,10 @@ describe('OpenSpec live observation', () => {
         'openspec/changes/add-auth/proposal.md',
         'openspec/changes/add-auth/design.md',
         'openspec/changes/add-auth/tasks.md',
+        'openspec/changes/add-auth/reviews/spec-review.md',
+        'openspec/changes/add-auth/reviews/integration-review.md',
+        'openspec/changes/add-auth/reviews',
+        'openspec/changes/add-auth/design/approved',
         'openspec/changes/add-auth/specs/auth/spec.md',
         'openspec/changes/add-auth/specs/billing/spec.md',
         'openspec/changes/add-auth/specs',
