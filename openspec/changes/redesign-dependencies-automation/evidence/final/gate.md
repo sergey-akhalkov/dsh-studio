@@ -1,6 +1,6 @@
 # Final gate
 
-Tree: `2aaae51df` on `redesign-dependencies-automation` (later commits are review/task records only).
+Tree: `a244c1033` on `redesign-dependencies-automation` (later commits are review/task records only).
 
 Environment: Windows, Node 24 from the DSH primary runtime, pnpm 12.23.0, declared DSH runtime
 `0.4.0-rc.1` (`dsh.json`).
@@ -12,7 +12,7 @@ Environment: Windows, Node 24 from the DSH primary runtime, pnpm 12.23.0, declar
 | `node scripts/generate.ts --check` | exit 0 (`909 generated files match (26 plugin(s), 1 library(ies))`) |
 | `node scripts/validate-repo.ts` | exit 0 (`2176 file(s) scanned, 26 plugin package(s), AGENTS.md 13275 bytes (budget 16000), no problems`) |
 | `node scripts/validate-composition.ts` | exit 0 (`setup bundle composes on DSH pnpm dlx @deepseek-ai/dsh@0.4.0-rc.2`) |
-| `pnpm exec vitest run` | exit 0: `Test Files 288 passed | 1 skipped (289)`, `Tests 3700 passed | 5 skipped (3705)`, 111.47s |
+| `pnpm exec vitest run` | exit 0: `Test Files 288 passed | 1 skipped (289)`, `Tests 3701 passed | 5 skipped (3706)`, 88.46s |
 | `node scripts/build.ts && git diff --exit-code` | exit 0 (`26 workspace package(s), DSH 0.4.0-rc.1`; `10 client bundle(s) written`; clean diff) |
 | `DSH_VERSION=0.4.0-rc.1 node scripts/validate-installer.ts` | exit 0 (all install/profile/registry/bundle steps `ok`; final line `validate-installer: install.ps1 enables the setup on DSH 0.4.0-rc.1`) |
 
