@@ -156,7 +156,9 @@ export class HindsightSettingsStore {
         status,
         statusLoading: false,
         statusError: undefined,
-        credentials: status.credentials,
+        ...(this.state.wizardOpen && this.state.step !== 'repository'
+          ? {}
+          : { credentials: status.credentials }),
         savedDraft,
         ...(!this.state.wizardOpen ? { draft: savedDraft, draftErrors: {} } : {}),
       }

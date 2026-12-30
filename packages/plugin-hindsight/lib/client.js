@@ -1790,7 +1790,7 @@ window.__ModuleLoader__.load({
             status,
             statusLoading: false,
             statusError: void 0,
-            credentials: status.credentials,
+            ...this.state.wizardOpen && this.state.step !== "repository" ? {} : { credentials: status.credentials },
             savedDraft,
             ...!this.state.wizardOpen ? { draft: savedDraft, draftErrors: {} } : {}
           };

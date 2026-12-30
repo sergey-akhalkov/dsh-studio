@@ -2062,11 +2062,12 @@ describe('plugin-hindsight Host entry', () => {
     cluster.state.owners = {
       'memory-writer': { ownerNodeId: 'pc-1', generation: 1, mode: 'normal' },
     }
+    const broker = new FakeOwnerBroker()
     const secrets = new FakeSecrets()
-    secrets.addDescriptor('hindsight-memory/llm-api-key', true)
-    const { ctx, disposers, credentials } = fakeContext({
+    const { ctx, disposers } = fakeContext({
       remoteAgentsCluster: cluster.service,
       remoteAgentsSecrets: secrets,
+      remoteAgentsOwnerApprovals: broker as unknown as HindsightOwnerApprovalPort,
     })
     const controller = new HindsightHostController(ctx, {
       dataDir: root,
@@ -2075,10 +2076,6 @@ describe('plugin-hindsight Host entry', () => {
       autoStartRuntime: false,
     })
     await controller.prepare()
-    credentials.records.set(secretCredentialKey('hindsight-memory/llm-api-key'), {
-      kind: 'api-key',
-      key: 'sentinel-llm',
-    })
     const store = createHindsightSettingsStore(createWorkflowClientApi(controller.workflow), {
       pollIntervalMs: 0,
       openPage: () => ({ opened: true }),
@@ -2095,6 +2092,22 @@ describe('plugin-hindsight Host entry', () => {
         configured: true,
         source: 'local-helper',
       })
+      expect(store.getSnapshot().credentials?.llm.configured).toBe(false)
+      store.beginCredentialEdit('llm')
+      store.setCredentialValue('sentinel-llm')
+      await store.submitCredential()
+      const owner = store.getSnapshot().owner
+      if (owner === undefined) throw new Error('missing credential owner')
+      broker.approve(owner.requestId)
+      await store.refreshOwner()
+      expect(store.getSnapshot().owner).toBeUndefined()
+      expect(store.getSnapshot().notice?.text).toContain('credential was saved')
+      expect(store.getSnapshot().credentials?.git).toMatchObject({
+        configured: true,
+        source: 'local-helper',
+      })
+      expect(store.getSnapshot().credentials?.llm).toMatchObject({ configured: true })
+      await store.closeCredentialDialog()
       expect(await store.nextWizardStep()).toBe(true)
       expect(store.getSnapshot().step).toBe('summary')
     } finally {
