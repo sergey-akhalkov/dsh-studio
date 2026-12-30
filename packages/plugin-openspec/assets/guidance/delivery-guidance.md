@@ -8,7 +8,7 @@
 - Enter the change worktree (`enter_worktree`; verify session cwd/branch: creating it is not entering) before editing; keep work there, never main checkout.
 - The code is the only source of truth: concise; comment only why.
 
-### Interface and feasibility
+### Interface
 
 Interface design: Don't Make Me Think; clear next action/recovery; cover first-run/empty/loading/success/error states; errors name cause/next action, preserve input/state, retry/undo; reuse shipped components/tokens/patterns and product-consistent pixel-perfect UI.
 
@@ -19,14 +19,14 @@ Before options or prototypes (including direct Propose/Update), verify mechanism
 
 Copy approved prototype, required local assets and state captures to tracked `openspec/changes/<name>/design/approved/` (`index.html`); `design.md` links approved states/flows, revision and approval. Scratch/ignored paths never suffice. Direction choice approves neither plan nor elaboration. Reference/UX changes need renewed user approval and stale spec PASS; retain it for a user-approved deviation.
 
-### Author/reviewer independence
+### Author/reviewer
 
 - Lead authors/repairs plan unless user names one; reviewer fresh read-only non-author (Codex plan: lead or another fresh context review); Codex may research/review.
 - Before any Codex call and before every reviewer call, including Claude, Subagent, a fallback and a repeated round, replace credentials, tokens, keys and secret values with synthetic markers and name the redacted categories without exposing values.
 - Reviewers never edit or write PASS for failed/unreviewed work.
 - Reviewers return PASS or FINDINGS; classify each finding as must-fix or optional. A finding is called a blocker only when the defect itself is a user-only dependency.
 
-### Spec review before the human
+### Spec review
 
 1. Commit planning artifacts; `skip_specs: true` reviews proposal, design and tasks.
 2. Reviewer checks outcome/non-goals, requirement/failure-path traceability, pinned interfaces/values, platform feasibility in the pinned target's source/contracts, lane shape, conformance/review tasks, data/security/compatibility/migration risks, recorded journey and user-choice evidence, and approved prototype references (present, self-contained, matching approval). It does not require runtime reproduction of not-yet-built behavior, but inspects existing contracts and returns FINDINGS for missing capability, unresolved mandatory prerequisite or unapproved/unavailable external change even when recorded upstream.
@@ -47,12 +47,12 @@ Copy approved prototype, required local assets and state captures to tracked `op
 
 ### Review records
 
-- Review records under `openspec/changes/<name>/reviews/` (`spec-review.md`, `lane-<N>.md`, `integration-review.md`) record reviewer/session, commit, verdict, findings, closure; missing/non-PASS/stale records stop the next gate.
+- Review records under `openspec/changes/<name>/reviews/` (`spec-review.md`, `lane-<N>.md`, `integration-review.md`) commit with reviewer/session, commit, verdict, findings, closure; missing/non-PASS/stale records stop the next gate.
 - GIF-delivery bookkeeping changes do not stale a record. Reviewed code/requirements/design/tasks/tests or comparison evidence changes, or newly added contradictory evidence, invalidate PASS and reopen the review. Use Git diffs against reviewed commit, not external services/JSON/portable approvals. A changed pinned/installed platform base, allowed scope or approved prototype/UX invalidates feasibility review.
 
-### Plan and implementation PRs
+### PR delivery
 
-After Propose spec-review PASS, open plan-only PR (planning artifacts, references, review records; no code). The human owner merges it before Apply; Apply starts from refreshed target in a new branch. Agents MUST NOT merge either PR or enable auto-merge; report PR links. Plan edits stale PASS; need fresh review and a merged updated/new plan PR.
+After Propose spec-review PASS, open plan-only PR (planning artifacts, references, review records; no code) linking the change and `reviews/spec-review.md`. The human owner merges it before Apply; Apply starts from refreshed target in a new branch. Agents MUST NOT merge either PR or enable auto-merge; report PR links. Plan edits stale PASS; need fresh review and merged updated/new plan PR.
 
 Final serial group: seam pass, conformance, full gate, integration review, conditional GIF and implementation PR. Both PRs fetch the target branch, merge or rebase it into the working branch, resolve conflicts, rerun required checks if code/base changed, push, and confirm the PR is mergeable with no merge conflicts; every change's `tasks.md` final serial group MUST include this branch-update and mergeability task.
 
@@ -60,6 +60,6 @@ Before conformance, run a bounded seam pass over the merged diff: remove duplica
 
 1. **Conformance.** Map every delta requirement/scenario, proposal goal, design decision, and every approved prototype state and flow to implementation, code/test and final rendered/interaction evidence; fix gaps. Capture approved-state evidence under `reviews/ui/` with commit, viewport/theme, scenario; missing evidence or unavailable visual inspection blocks visual PASS, not source-inferred.
 2. **Full gate.** Run build, generated-file check, affected tests, repo validation, typecheck, lint and release validators on pinned tree; fix failures and rerun.
-3. **Integration review.** An independent reviewer checks the combined tree after lane reviews, merges and full-gate PASS for `met`/`gap` evidence per requirement/scenario; any gap, missing row or proposal/design contradiction blocks PASS. It compares final visual/interaction evidence with the approved reference; missing evidence or unexplained differences block PASS unless the user approved the deviation in `design.md` and current spec review covers it. It audits final rendered UI and whole user journey for Don't Make Me Think and product consistency; concrete visible defects and in-scope simplifications required to fix a defect or requirement violation block PASS and need repair/re-review after code changes. Code, merge, conflict, base or comparison-evidence changes invalidate PASS. Record verdict in `reviews/integration-review.md`; no implementation PR before PASS.
+3. **Integration review.** An independent reviewer checks the combined tree after lane reviews, merges and full-gate PASS for `met`/`gap` evidence per requirement/scenario; any gap, missing row or proposal/design contradiction blocks PASS. It compares final visual/interaction evidence with the approved reference; missing evidence or unexplained differences block PASS unless the user approved the deviation in `design.md` and current spec review covers it. It audits final rendered UI and whole user journey for Don't Make Me Think and product consistency; concrete visible defects and in-scope simplifications required to fix a defect or requirement violation block PASS and need repair/re-review after code changes. Code, merge, conflict, base or comparison-evidence changes invalidate PASS. Record matrix and verdict in `reviews/integration-review.md`; no implementation PR before PASS.
 4. **GIF.** Visible behavior: the GIF pass is a final first-time-user audit: inspect live path and saved GIF for alignment, spacing, typography, control states, copy, feedback, steps, waits, handoffs and recovery; fix findings, rerun checks, repeat integration review after code changes, re-record the final GIF before PR. Never hide rough steps or attach a stale GIF; apply the same rule to PR updates. Attach a sanitized final-tree GIF of the approved scenario; for none, state why GIF is not applicable. A local path is not an attachment: leave PR task open until authorized upload.
 5. **Implementation PR.** After Apply, Verify, integration PASS and GIF, open a separate implementation PR (implementation, tests, generated outputs, task progress, review records; no unmerged plan). Include change link, review records, gate results, GIF, deferred findings; keep worktree; merging is the human owner's task. Spec sync and archive stay human-owned; archive after merge.
