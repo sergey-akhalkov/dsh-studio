@@ -856,6 +856,66 @@ describe('persistent session overlays across reload', () => {
     reload(third)
     expect((await third.stateFor('s')).overlay).not.toBe('draft')
   })
+
+  it('restores unavailable, draft and cancelled overlays after an A to B to A replay and repeated rebuilds', async () => {
+    const events = [
+      {
+        type: 'user/message',
+        data: { content: [{ type: 'text', text: '/openspec-apply-change change-a' }] },
+      },
+      {
+        type: 'user/message',
+        data: { content: [{ type: 'text', text: '/openspec-apply-change change-b' }] },
+      },
+      {
+        type: 'user/message',
+        data: { content: [{ type: 'text', text: '/openspec-apply-change change-a' }] },
+      },
+    ]
+    for (const overlay of ['unavailable', 'draft', 'cancelled'] as const) {
+      const storage = memoryStorage()
+      const states: Record<string, CanonicalAdmission> = {
+        'change-a': pending,
+        'change-b': pending,
+      }
+      const workspace = makeWorkspace()
+      const first = makeGate(states, { workspace, overlayStorage: storage })
+      first.observeText('s', '/openspec-apply-change change-a')
+      if (overlay === 'cancelled') {
+        first.transition('s', 'start-review', 'change-a')
+        first.transition('s', 'cancel-review', 'change-a')
+      } else {
+        first.transition('s', 'review-unavailable', 'change-a')
+        if (overlay === 'draft') first.transition('s', 'discuss-draft', 'change-a')
+      }
+      expect((await first.stateFor('s')).overlay).toBe(overlay)
+
+      const second = makeGate(states, { workspace, overlayStorage: storage })
+      const rebuild = (): void => {
+        second.rebuildFromSession({ id: 's', session: { snapshotEvents: () => events } })
+      }
+      rebuild()
+      expect((await second.stateFor('s')).binding?.change).toBe('change-a')
+      expect((await second.stateFor('s')).overlay).toBe(overlay)
+      const steer = vi.fn()
+      await second.onTurnStopping({ id: 's', steer })
+      expect(steer).not.toHaveBeenCalled()
+
+      rebuild()
+      expect((await second.stateFor('s')).overlay).toBe(overlay)
+      const steerAgain = vi.fn()
+      await second.onTurnStopping({ id: 's', steer: steerAgain })
+      expect(steerAgain).not.toHaveBeenCalled()
+      expect(
+        storage
+          .load()
+          .some(
+            (entry) =>
+              entry.sessionId === 's' && entry.change === 'change-a' && entry.overlay === overlay,
+          ),
+      ).toBe(true)
+    }
+  })
 })
 
 describe('controlled publication, overlays and reviewer fallback', () => {

@@ -380,10 +380,12 @@ export class ReviewGate {
   readonly #isReviewerCallable?: (sessionId: string, tool: string) => boolean
   readonly #reviewerPreference: () => ReviewerId
   readonly #overlayStorage?: OverlayStorage
+  readonly #persistedOverlays = new Map<string, SessionReviewOverlay>()
+  #replaying = 0
   #disposed = false
 
   constructor(options: ReviewGateOptions = {}) {
-    this.overlays = new SessionOverlayTable(() => this.#saveOverlays())
+    this.overlays = new SessionOverlayTable(() => this.#syncOverlays())
     this.#overlayStorage = options.overlayStorage
     this.#workspaceOf = options.workspaceOf
     this.#changesOf = options.changesOf ?? ((workspace) => listActiveChanges(workspace))
@@ -393,17 +395,49 @@ export class ReviewGate {
     if (this.#overlayStorage !== undefined) {
       for (const entry of this.#overlayStorage.load()) {
         if (isPersistentOverlay(entry.overlay)) {
-          this.overlays.restore(entry.sessionId, entry.change, entry.overlay)
+          this.#persistedOverlays.set(
+            this.#overlayKey(entry.sessionId, entry.change),
+            entry.overlay,
+          )
         }
       }
     }
   }
 
-  #saveOverlays(): void {
+  #overlayKey(sessionId: string, change: string): string {
+    return `${sessionId}\0${change}`
+  }
+
+  #syncOverlays(): void {
     if (this.#overlayStorage === undefined) return
+    const present = new Set<string>()
+    for (const entry of this.overlays.entries()) {
+      if (!isPersistentOverlay(entry.overlay)) continue
+      const key = this.#overlayKey(entry.sessionId, entry.change)
+      this.#persistedOverlays.set(key, entry.overlay)
+      present.add(key)
+    }
+    if (this.#replaying === 0) {
+      for (const key of [...this.#persistedOverlays.keys()]) {
+        if (!present.has(key)) this.#persistedOverlays.delete(key)
+      }
+    }
     this.#overlayStorage.save(
-      this.overlays.entries().filter((entry) => isPersistentOverlay(entry.overlay)),
+      [...this.#persistedOverlays.entries()].map(([key, overlay]) => {
+        const separator = key.indexOf('\0')
+        return {
+          sessionId: key.slice(0, separator),
+          change: key.slice(separator + 1),
+          overlay,
+        }
+      }),
     )
+  }
+
+  #restorePersistedOverlay(sessionId: string, change: string): void {
+    const overlay = this.#persistedOverlays.get(this.#overlayKey(sessionId, change))
+    if (overlay === undefined || this.overlays.get(sessionId, change) !== undefined) return
+    this.overlays.restore(sessionId, change, overlay)
   }
 
   get disposed(): boolean {
@@ -916,13 +950,29 @@ export class ReviewGate {
       }
       return
     }
-    this.replaySession(agent)
+    this.#replaying += 1
+    try {
+      this.replaySession(agent)
+    } finally {
+      this.#replaying -= 1
+    }
+    const binding = this.#bindings.get(agent.id)
+    if (binding?.change !== undefined) this.#restorePersistedOverlay(agent.id, binding.change)
   }
 
   rebuildFromAgents(agents: readonly BridgeAgent[]): void {
     if (this.#disposed) return
     const topLevel = agents.filter((agent) => !isSubagentSession(agent))
-    for (const agent of topLevel) this.replaySession(agent)
+    this.#replaying += 1
+    try {
+      for (const agent of topLevel) this.replaySession(agent)
+    } finally {
+      this.#replaying -= 1
+    }
+    for (const agent of topLevel) {
+      const binding = this.#bindings.get(agent.id)
+      if (binding?.change !== undefined) this.#restorePersistedOverlay(agent.id, binding.change)
+    }
     const children = agents
       .filter((agent) => isSubagentSession(agent))
       .sort(
@@ -999,6 +1049,7 @@ export class ReviewGate {
     canonical: CanonicalAdmission,
   ): SessionReviewOverlay | undefined {
     const key = binding.change ?? `pending:${sessionId}`
+    if (binding.change !== undefined) this.#restorePersistedOverlay(sessionId, binding.change)
     const stored = this.overlays.get(sessionId, key)
     if (stored !== undefined) return stored
     if (
@@ -1068,6 +1119,7 @@ export class ReviewGate {
     const target = change ?? binding?.change
     if (binding === undefined && target === undefined) return undefined
     const key = target ?? `pending:${sessionId}`
+    if (target !== undefined) this.#restorePersistedOverlay(sessionId, target)
     let current = this.overlays.get(sessionId, key)
     if (
       action === 'discuss-draft' &&
@@ -1092,6 +1144,7 @@ export class ReviewGate {
     change: string,
     canonical: CanonicalAdmission,
   ): SessionReviewOverlay | undefined {
+    this.#restorePersistedOverlay(sessionId, change)
     const stored = this.overlays.get(sessionId, change)
     if (stored !== undefined) return stored
     if (canonical.state === 'pass' || canonical.state === 'incomplete') return undefined
