@@ -54,7 +54,7 @@ The plugin SHALL mutate a scheduled goal only after the `user/message` is publis
 
 ### Requirement: Scheduled goal state policy
 
-For an eligible scheduled delivery the plugin SHALL create a goal when none exists, resume an active disarmed goal, leave an active armed goal unchanged, and never reopen a paused goal, `validated-stop`, `round-limit`, or technical blocked goal. Direct-message and scheduled traffic MUST remain isolated per session.
+For an eligible scheduled delivery the plugin SHALL create a goal when none exists, leave an active armed goal unchanged, and resume an active disarmed goal only when durable continuation classification is recoverable. It MUST NOT reopen a paused goal, owner-stopped goal, `validated-stop`, `round-limit`, or technical blocked goal. Direct-message and scheduled traffic MUST remain isolated per session.
 
 #### Scenario: Existing active goal is preserved
 
@@ -63,13 +63,18 @@ For an eligible scheduled delivery the plugin SHALL create a goal when none exis
 
 #### Scenario: Owner controls stay closed
 
-- **WHEN** the current goal is paused, waiting at `validated-stop`, or blocked by a policy or technical stop
+- **WHEN** the current goal is paused, owner-stopped, waiting at `validated-stop`, or blocked by a policy or technical stop
 - **THEN** the scheduled delivery does not pause, resume, clear, complete, or replace it
 
 #### Scenario: Disarmed active goal is resumed
 
-- **WHEN** the current goal is active and disarmed and the delivery is eligible
+- **WHEN** the current goal is active and disarmed, classified recoverable, and the delivery is eligible
 - **THEN** the plugin resumes the existing goal without changing its objective
+
+#### Scenario: Later delivery does not revive an owner-stopped active goal
+
+- **WHEN** owner Stop left the durable goal active and disarmed, durable classification is non-recoverable, and a later eligible scheduled delivery arrives
+- **THEN** the hook does not resume the goal, create a replacement, or change its objective or phase
 
 #### Scenario: Sessions stay independent
 

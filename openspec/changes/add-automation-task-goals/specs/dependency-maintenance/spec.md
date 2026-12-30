@@ -119,11 +119,11 @@ On Host startup or reconciliation, a `started` occurrence from a previous Host p
 
 ### Requirement: Restart interruption without recoverable goal
 
-Owner-stopped, paused, cleared, complete, round-limited, or otherwise non-recoverable matching goals and started occurrences without a matching goal SHALL become `unknown` with reason `interrupted` on Host restart reconciliation.
+Owner-stopped, owner-paused, cleared, complete, round-limited, or otherwise non-recoverable matching goals and started occurrences without a matching goal SHALL become `unknown` with reason `interrupted` on Host restart reconciliation. Recoverable technical pauses are excluded.
 
 #### Scenario: Restart after terminal owner stop stays interrupted
 
-- **WHEN** the Host restarts with a started occurrence whose goal is paused, cleared, complete, or otherwise not recoverable
+- **WHEN** the Host restarts with a started occurrence whose goal is owner-paused, cleared, complete, or otherwise not recoverable
 - **THEN** reconciliation records the occurrence `unknown` with reason `interrupted`
 
 ### Requirement: Recorded outcome satisfies occurrence goal
@@ -137,13 +137,19 @@ Owner-stopped, paused, cleared, complete, round-limited, or otherwise non-recove
 
 ### Requirement: Already-finished finish returns persisted outcome
 
-A repeated finish for an already terminal occurrence SHALL return `recorded: false` with reason `already-finished` and the persisted occurrence outcome, so a resumed agent can complete the standard goal round without rerunning work.
+A repeated finish SHALL return `recorded: false` with reason `already-finished` and the persisted occurrence outcome only when the matching occurrence has a recorded terminal finish (`completed`, `failed`, `blocked`, or `skipped`). An `unknown` or `interrupted` occurrence MUST NOT be reported as already finished or provide completion evidence.
 
 #### Scenario: Crash after persistence before tool result recovers
 
 - **WHEN** the journal persisted a terminal outcome but the Host crashed before delivering the `dependencies_finish` result, and a resumed agent calls finish again
 - **THEN** finish returns `recorded: false` with reason `already-finished` and the authoritative persisted occurrence outcome
 - **AND** the standard goal round may complete without repeating work
+
+#### Scenario: Interrupted occurrence is not finish evidence
+
+- **WHEN** the matching occurrence is `unknown` with reason `interrupted` and the resumed agent calls `dependencies_finish`
+- **THEN** finish returns `recorded: false` with reason `interrupted` and without recorded outcome evidence
+- **AND** the standard goal round MUST NOT complete from that replay
 
 ### Requirement: Unsuccessful finish leaves work open
 
