@@ -1776,7 +1776,7 @@ export class RemoteAgentsCluster {
       status: 'unconfigured',
       previouslyConfigured,
       ...(priorClusterId === undefined ? {} : { clusterId: priorClusterId }),
-      removalId: randomUUID(),
+      ...(previouslyConfigured ? { removalId: randomUUID() } : {}),
     })
   }
 

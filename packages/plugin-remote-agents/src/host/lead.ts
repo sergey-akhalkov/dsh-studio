@@ -37,6 +37,7 @@ import {
   type RaftStorage,
   type RaftTransport,
 } from '@dsh-studio/mesh-core'
+import type { PlacementLeadershipSnapshot } from './automation-placement.js'
 import {
   applyBoardCommand,
   type BoardCommand,
@@ -410,6 +411,42 @@ export interface LeadReplicationStatus {
   readonly activeLeader: boolean
   readonly lease: LeaderLease | null
   readonly stopped: boolean
+}
+
+export function leadershipSnapshotFromReplication(
+  status: LeadReplicationStatus,
+  nodeId: string,
+): PlacementLeadershipSnapshot {
+  if (status.stopped) return { activeLeader: false }
+  if (status.role === 'leader') {
+    const lease = status.lease
+    if (status.activeLeader && lease !== null && lease.leaderId === nodeId) {
+      return {
+        activeLeader: true,
+        quorum: true,
+        leaderNodeId: nodeId,
+        term: status.term,
+        epoch: lease.epoch,
+      }
+    }
+    return {
+      activeLeader: false,
+      quorum: false,
+      leaderNodeId: null,
+      term: status.term,
+      epoch: null,
+    }
+  }
+  if (status.role === 'follower' && status.leaderId !== null) {
+    return {
+      activeLeader: false,
+      quorum: true,
+      leaderNodeId: status.leaderId,
+      term: status.term,
+      epoch: null,
+    }
+  }
+  return { activeLeader: false, quorum: false, leaderNodeId: null, term: status.term, epoch: null }
 }
 
 /** Structural subset of a shared Raft node used by the lead service. */
@@ -1400,6 +1437,10 @@ export class RemoteAgentsLeadService {
       epoch: active && status.lease !== null ? status.lease.epoch : null,
       leaderNodeId: this.activeLeaderId(status, active),
     }
+  }
+
+  leadershipSnapshot(): PlacementLeadershipSnapshot {
+    return leadershipSnapshotFromReplication(this.replication.status(), this.nodeId)
   }
 
   boardState(): BoardState {

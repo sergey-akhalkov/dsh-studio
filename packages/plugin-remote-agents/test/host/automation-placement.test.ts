@@ -1423,9 +1423,107 @@ describe('automationPlacement suppression observations', () => {
     await runtime.service.setLeaderOnly('leader-task')
     const decision = await runPreStep(ctx, testAgent('follower'), [oneShot('m-one', 'leader-task')])
     expect(decision).toEqual({ kind: 'enter', messages: [] })
-    expect(runtime.service.suppressionObservations()).toEqual([])
+    expect(runtime.service.suppressionObservations()).toMatchObject([
+      { taskId: 'leader-task', messageId: 'm-one' },
+    ])
     expect(warnings.some((message) => message.includes('suppression observation'))).toBe(true)
     expect(JSON.stringify([...tasks.values()])).toBe(before)
+  })
+
+  it('retains old observations across a temporary read failure and merges new ones after recovery', async () => {
+    const dir = tempDir()
+    const { schedule } = harness([{ id: 'leader-task' }])
+    const snapshot = () => ({ activeLeader: false, quorum: true, leaderNodeId: 'leader-node' })
+    const first = createAutomationPlacement({
+      stateDir: dir,
+      getSchedule: () => schedule,
+      isActiveLeader: () => false,
+      getLeadershipSnapshot: snapshot,
+      warn: () => undefined,
+    })
+    await first.service.setLeaderOnly('leader-task')
+    const oldMessage = oneShot('m-old', 'leader-task')
+    expect(
+      await first.onPreStep({ messages: [oldMessage] }, async () => ({
+        kind: 'enter',
+        messages: [oldMessage],
+      })),
+    ).toEqual({ kind: 'enter', messages: [] })
+    const oldObservation = first.service.suppressionObservations()[0]
+    expect(oldObservation).toMatchObject({ messageId: 'm-old' })
+    if (oldObservation === undefined) return
+    const file = join(dir, 'placement-observations.json')
+    const original = readFileSync(file, 'utf8')
+    expect(JSON.parse(original)).toMatchObject({
+      version: 1,
+      observations: [expect.objectContaining({ messageId: 'm-old' })],
+    })
+
+    rmSync(file)
+    mkdirSync(file)
+    const warnings: string[] = []
+    const second = createAutomationPlacement({
+      stateDir: dir,
+      getSchedule: () => schedule,
+      isActiveLeader: () => false,
+      getLeadershipSnapshot: snapshot,
+      warn: (message) => warnings.push(message),
+    })
+    expect(second.service.suppressionObservations()).toEqual([])
+    expect(warnings.some((message) => message.includes('suppression observation'))).toBe(true)
+
+    const duringMessage = oneShot('m-during', 'leader-task')
+    expect(
+      await second.onPreStep({ messages: [duringMessage] }, async () => ({
+        kind: 'enter',
+        messages: [duringMessage],
+      })),
+    ).toEqual({ kind: 'enter', messages: [] })
+    expect(second.service.suppressionObservations().map((item) => item.messageId)).toEqual([
+      'm-during',
+    ])
+
+    await second.service.acknowledgeSuppressions([oldObservation.id])
+    expect(warnings.some((message) => message.includes('suppression observation'))).toBe(true)
+
+    rmSync(file, { recursive: true, force: true })
+    writeFileSync(file, original, 'utf8')
+    const newMessage = oneShot('m-new', 'leader-task')
+    expect(
+      await second.onPreStep({ messages: [newMessage] }, async () => ({
+        kind: 'enter',
+        messages: [newMessage],
+      })),
+    ).toEqual({ kind: 'enter', messages: [] })
+    const recovered = second.service.suppressionObservations()
+    expect(recovered.map((item) => item.messageId)).toEqual(['m-old', 'm-during', 'm-new'])
+    const persisted = readFileSync(file, 'utf8')
+    expect(persisted).toContain('m-old')
+    expect(persisted).toContain('m-during')
+    expect(persisted).toContain('m-new')
+
+    const replayed = createAutomationPlacement({
+      stateDir: dir,
+      getSchedule: () => schedule,
+      isActiveLeader: () => false,
+      warn: () => undefined,
+    })
+    expect(replayed.service.suppressionObservations()).toEqual(recovered)
+    await replayed.service.acknowledgeSuppressions([oldObservation.id])
+    expect(replayed.service.suppressionObservations().map((item) => item.messageId)).toEqual([
+      'm-during',
+      'm-new',
+    ])
+    const replayedAgain = createAutomationPlacement({
+      stateDir: dir,
+      getSchedule: () => schedule,
+      isActiveLeader: () => false,
+      warn: () => undefined,
+    })
+    expect(replayedAgain.service.suppressionObservations().map((item) => item.messageId)).toEqual([
+      'm-during',
+      'm-new',
+    ])
   })
 
   it('retains unacknowledged observations when acknowledgement persistence fails', async () => {

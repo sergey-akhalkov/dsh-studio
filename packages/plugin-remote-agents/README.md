@@ -51,6 +51,8 @@ Each suppressed leader-only reminder records one observation in
 restart, replay until acknowledged, and acknowledgement persists the remaining records; an
 unacknowledged record is never dropped on write failure. A failing snapshot getter, observation
 read, or observation write warns and leaves the suppression decision and Schedule state unchanged.
+A temporary journal read failure keeps new observations pending without overwriting the file and
+merges them with the retained records once the file is readable again.
 
 ## Cluster setup status
 
@@ -61,7 +63,14 @@ write `configured`; disable and local reset write `unconfigured` with prior-conf
 and a new `removalId`, and reset keeps the record file. Restart/start does not rewrite an existing
 record. Consumers read it through `readClusterSetupStatus(stateDir)` without activating this plugin;
 valid `cluster.json`/`identity.json` state derives `configured` when the record is absent, and
-corrupt or inconsistent state reads `unknown`.
+corrupt or inconsistent state reads `unknown`. Cluster files are validated with the runtime's
+required fields and matching identity key pair; contradictory records and writes fail closed.
+
+`runtime.leadershipSnapshot()` and the lead service expose observed leadership from replication
+state: an active local leader reports `activeLeader: true`, `quorum: true` and its own node id; a
+follower observing an active leader reports `activeLeader: false`, `quorum: true` and the leader id;
+lost quorum reports `quorum: false`, and an unavailable/stopped runtime reports no quorum
+observation.
 
 For live acceptance only, `@dsh-studio/plugin-remote-agents/canary` exports a Host entry that
 creates `canary-leader` and `canary-all` tasks with `new_once` and 60-second-or-longer `every`

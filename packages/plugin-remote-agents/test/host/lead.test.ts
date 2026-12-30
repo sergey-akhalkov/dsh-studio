@@ -1487,6 +1487,43 @@ describe('lead-session binding and authority', () => {
   })
 })
 
+describe('observed leadership snapshots', () => {
+  it('distinguishes an active leader, a follower observing an active leader, and lost quorum', async () => {
+    const cluster = newCluster({ timing: CLUSTER_TIMING })
+    await cluster.createVoterCluster()
+    const n1 = cluster.requireNode('n1')
+    const n2 = cluster.requireNode('n2')
+    const n3 = cluster.requireNode('n3')
+    const leaderSnapshot = n1.service.leadershipSnapshot()
+    expect(leaderSnapshot).toMatchObject({
+      activeLeader: true,
+      quorum: true,
+      leaderNodeId: 'n1',
+    })
+    expect(typeof leaderSnapshot.term).toBe('number')
+    expect(leaderSnapshot.epoch).not.toBeNull()
+    for (const follower of [n2, n3]) {
+      expect(follower.service.leadershipSnapshot()).toMatchObject({
+        activeLeader: false,
+        quorum: true,
+        leaderNodeId: 'n1',
+        epoch: null,
+      })
+    }
+
+    for (const id of ['n1', 'n2', 'n3']) cluster.isolated.add(id)
+    await cluster.advance(1500)
+    await cluster.waitFor(() => !n1.raft.status().activeLeader)
+    for (const record of [n1, n2, n3]) {
+      expect(record.service.leadershipSnapshot()).toMatchObject({
+        activeLeader: false,
+        quorum: false,
+        leaderNodeId: null,
+      })
+    }
+  })
+})
+
 describe('owner-device proof replication, lease fencing and failover', () => {
   it('enrolls a worker-role owner UI, lets it bind and replace, propagates roles and revokes with terminal rejection', async () => {
     const cluster = newCluster({ timing: CLUSTER_TIMING })
