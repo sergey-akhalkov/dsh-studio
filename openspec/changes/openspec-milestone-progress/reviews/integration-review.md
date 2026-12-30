@@ -3,8 +3,8 @@
 - **Change**: `openspec-milestone-progress`
 - **Reviewer**: fresh independent read-only Codex CLI session (`codex-cli 0.164.0`, ephemeral
   snapshot review); author is `lead`
-- **Session**: `codex-integration-review-milestones-round-6`
-- **Reviewed Commit**: 3aba9ad57f62eaa531f6e071b1fec1ad757636fa
+- **Session**: `codex-integration-review-milestones-round-7`
+- **Reviewed Commit**: 0cd97f408753bad5c5e069f37a47b43869950632
 - **Verdict**: PASS
 - **Scope**: final implementation and handoff inputs against `proposal.md`, `design.md` D1–D10,
   delta specs under `specs/`, `design/approved/approval.md`, parent migration record
@@ -37,3 +37,7 @@
    tests. The reviewer returned PASS with no blocking findings. The reviewer noted the UI captures
    are from an earlier commit; the later wording and archived-hint changes are documented in
    `reviews/ui/comparison.md` and covered by tests.
+7. Round 7 rechecked the final PR head after merging latest `origin/main` (rc132–rc134 Hindsight
+   runtime fixes) in `02081ed81`: all prior fixes, requirements, D1–D10, migration record,
+   evidence, gate record and tests were reviewed again. The reviewer returned PASS with no
+   blocking findings at `0cd97f408753bad5c5e069f37a47b43869950632`.
