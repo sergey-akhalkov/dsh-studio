@@ -443,6 +443,14 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 .sheet p { margin: 0 0 12px; color: var(--muted); font-size: 12.5px; line-height: 1.5; }
 .sheet-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
 .sheet .credential-box { margin-top: 10px; }
+.sheet.owner-sheet { width: min(510px, 100%); }
+.owner-kicker { display: block; margin-bottom: 6px; color: var(--subtle); font-size: 10.5px; font-weight: 650; letter-spacing: .05em; text-transform: uppercase; }
+.owner-summary { display: flex; flex-direction: column; gap: 4px; margin-top: 12px; padding: 11px 12px; border: 1px solid var(--line-soft); border-radius: 10px; background: var(--soft); font-size: 12px; }
+.owner-summary b { color: var(--ink); font-weight: 650; }
+.owner-summary span { color: var(--muted); line-height: 1.5; overflow-wrap: anywhere; }
+.owner-status { display: flex; align-items: center; gap: 8px; margin-top: 14px; padding: 9px 11px; border: 1px solid var(--info-line); border-radius: 9px; background: var(--info-bg); color: var(--info); font-size: 12px; font-weight: 550; }
+.sheet .owner-note { margin: 10px 0 0; font-size: 11.5px; line-height: 1.45; }
+.owner-browser { border-color: var(--info-line); }
 
 .plain-list { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line-soft); }
 .plain-list li { display: flex; align-items: flex-start; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--line-soft); font-size: 12px; color: var(--muted); }
@@ -523,18 +531,20 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
   const state = {
     variant: document.body.dataset.variant || 'A',
     view: 'ready',
-    repo: DEFAULT_REPO,
-    branch: DEFAULT_BRANCH,
-    schedule: '5',
+    saved: { repo: DEFAULT_REPO, branch: DEFAULT_BRANCH, schedule: '5' },
+    draft: { repo: DEFAULT_REPO, branch: DEFAULT_BRANCH, schedule: '5' },
     notice: null,
     busy: null,
     fieldError: null,
+    fieldErrorField: null,
     lastBackup: '2 min ago',
     wizard: { open: false, mode: 'setup', step: 1 },
     sheet: null,
     credentials: { llm: true, git: true },
     credentialEdit: null,
     credentialError: null,
+    credentialBusy: null,
+    owner: null,
   };
   let actionTimer = null;
 
@@ -558,9 +568,10 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
   const icon = (name) =>
     `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ''}</svg>`;
 
-  const scheduleLabel = () => SCHEDULES.find(([value]) => value === state.schedule)?.[1] || SCHEDULES[0][1];
-  const scheduleOptions = () =>
-    SCHEDULES.map(([value, label]) => `<option value="${value}"${value === state.schedule ? ' selected' : ''}>${label}</option>`).join('');
+  const scheduleLabel = (values = state.saved) =>
+    SCHEDULES.find(([value]) => value === values.schedule)?.[1] || SCHEDULES[0][1];
+  const scheduleOptions = (values = state.draft) =>
+    SCHEDULES.map(([value, label]) => `<option value="${value}"${value === values.schedule ? ' selected' : ''}>${label}</option>`).join('');
   const missingCredentials = () => !state.credentials.llm || !state.credentials.git;
 
   const CREDENTIAL_COPY = {
@@ -587,8 +598,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
               ? copy.description
               : 'No DeepSeek API key is configured in DSH Credentials.'
             : configured
-              ? `Git credential helper or stored token for ${hostOf(state.repo)}`
-              : `No Git credential helper or access token for ${hostOf(state.repo)}`;
+              ? `Git credential helper or stored token for ${hostOf(state.draft.repo)}`
+              : `No Git credential helper or access token for ${hostOf(state.draft.repo)}`;
         return `<div class="credential-row">
           <div class="cred-main"><b>${copy.title}</b><small>${esc(hint)}</small></div>
           <span class="${configured ? 'badge-ok' : 'badge-err'}">${configured ? 'Configured' : 'Not configured'}</span>
@@ -601,7 +612,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
     const copy = CREDENTIAL_COPY[kind];
     const configured = state.credentials[kind];
     if (configured && state.credentialEdit !== kind) {
-      const hint = kind === 'llm' ? 'Stored write-only in DSH Credentials' : `Git credential helper or stored token for ${hostOf(state.repo)}`;
+      const hint = kind === 'llm' ? 'Stored write-only in DSH Credentials' : `Git credential helper or stored token for ${hostOf(state.draft.repo)}`;
       return `<div class="credential-row">
         <div class="cred-main"><b>${copy.title}</b><small>${esc(hint)}</small></div>
         <span class="badge-ok">Configured</span>
@@ -659,6 +670,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
       ['outage', 'Remote outage'],
       ['error', 'Restore error'],
       ...(state.variant === 'C' ? [['credentials-missing', 'Credentials missing']] : []),
+      ...(state.variant === 'C' ? [['owner-expired', 'Owner expired']] : []),
     ];
     const buttons = viewButtons
       .map(
@@ -739,23 +751,28 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
   }
 
   function repoForm({ primaryLabel = 'Save & verify', firstRun = false } = {}) {
-    const invalid = state.fieldError ? ' invalid' : '';
-    const error = state.fieldError ? `<span class="field-error">${esc(state.fieldError)}</span>` : '';
+    const repoInvalid = state.fieldErrorField === 'repo' ? 'invalid' : '';
+    const branchInvalid = state.fieldErrorField === 'branch' ? 'invalid' : '';
+    const repoError = state.fieldErrorField === 'repo' ? `<span class="field-error" role="alert">${esc(state.fieldError)}</span>` : '';
+    const branchError = state.fieldErrorField === 'branch' ? `<span class="field-error" role="alert">${esc(state.fieldError)}</span>` : '';
+    const scheduleError = state.fieldErrorField === 'schedule' ? `<span class="field-error" role="alert">${esc(state.fieldError)}</span>` : '';
     return `<div class="form-grid">
       <div class="field full">
         <label for="repo-url">Repository URL</label>
-        <input id="repo-url" class="${invalid.trim()}" type="text" value="${esc(state.repo)}" autocomplete="off" spellcheck="false" aria-invalid="${state.fieldError ? 'true' : 'false'}">
-        ${error || '<span class="field-hint">Private GitHub or OneDev remote. Credentials come from DSH Credentials or your Git credential helper.</span>'}
+        <input id="repo-url" class="${repoInvalid}" type="text" value="${esc(state.draft.repo)}" autocomplete="off" spellcheck="false" aria-invalid="${state.fieldErrorField === 'repo' ? 'true' : 'false'}">
+        ${repoError || '<span class="field-hint">Private GitHub or OneDev remote. Use https://, ssh://, or git@host:path. Credentials come from DSH Credentials or Git Credential Manager.</span>'}
       </div>
       <div class="field">
         <label for="branch">Branch</label>
-        <input id="branch" type="text" value="${esc(state.branch)}" autocomplete="off" spellcheck="false">
+        <input id="branch" class="${branchInvalid}" type="text" value="${esc(state.draft.branch)}" autocomplete="off" spellcheck="false" aria-invalid="${state.fieldErrorField === 'branch' ? 'true' : 'false'}">
+        ${branchError}
       </div>
       <div class="field">
         <label for="schedule">Backup schedule</label>
         <select id="schedule">
-          ${scheduleOptions()}
+          ${scheduleOptions(state.draft)}
         </select>
+        ${scheduleError}
       </div>
     </div>
     <div class="credentials-line">
@@ -808,7 +825,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
     } else {
       body += `<section class="section">
         <div class="section-head"><h3>Backup repository</h3></div>
-        <p class="section-sub">Every PC keeps a local copy of this repository. PC-1 publishes complete memory backups ${esc(scheduleLabel().toLowerCase())}.</p>
+        <p class="section-sub">Every PC keeps a local copy of this repository. PC-1 publishes complete memory backups ${esc(scheduleLabel(state.saved).toLowerCase())}.</p>
         ${repoForm()}
       </section>
       <section class="section">
@@ -914,25 +931,31 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
         </div>
       </div>`;
     } else if (step === 1) {
-      const invalid = state.fieldError ? ' invalid' : '';
+      const repoInvalid = state.fieldErrorField === 'repo' ? ' invalid' : '';
+      const branchInvalid = state.fieldErrorField === 'branch' ? ' invalid' : '';
+      const repoError = state.fieldErrorField === 'repo' ? `<span class="field-error" role="alert">${esc(state.fieldError)}</span>` : '<span class="field-hint">Private GitHub or OneDev remote. Use https://, ssh://, or git@host:path. Credentials come from DSH Credentials or Git Credential Manager.</span>';
+      const branchError = state.fieldErrorField === 'branch' ? `<span class="field-error" role="alert">${esc(state.fieldError)}</span>` : '';
+      const scheduleError = state.fieldErrorField === 'schedule' ? `<span class="field-error" role="alert">${esc(state.fieldError)}</span>` : '';
       panel = `<div class="wizard-panel">
         <h3>Backup repository</h3>
         <p>Choose the private Git remote where the cluster publishes complete memory backups. Every PC keeps a local copy of this repository.</p>
         <div class="form-grid">
           <div class="field full">
             <label for="repo-url">Repository URL</label>
-            <input id="repo-url" class="${invalid.trim()}" type="text" value="${esc(state.repo)}" autocomplete="off" spellcheck="false" aria-invalid="${state.fieldError ? 'true' : 'false'}">
-            ${state.fieldError ? `<span class="field-error">${esc(state.fieldError)}</span>` : '<span class="field-hint">Private GitHub or OneDev remote. Credentials are read from DSH Credentials or your Git credential helper.</span>'}
+            <input id="repo-url" class="${repoInvalid.trim()}" type="text" value="${esc(state.draft.repo)}" autocomplete="off" spellcheck="false" aria-invalid="${state.fieldErrorField === 'repo' ? 'true' : 'false'}">
+            ${repoError}
           </div>
           <div class="field">
             <label for="branch">Branch</label>
-            <input id="branch" type="text" value="${esc(state.branch)}" autocomplete="off" spellcheck="false">
+            <input id="branch" class="${branchInvalid.trim()}" type="text" value="${esc(state.draft.branch)}" autocomplete="off" spellcheck="false" aria-invalid="${state.fieldErrorField === 'branch' ? 'true' : 'false'}">
+            ${branchError}
           </div>
           <div class="field">
             <label for="schedule">Backup schedule</label>
             <select id="schedule">
-          ${scheduleOptions()}
+          ${scheduleOptions(state.draft)}
             </select>
+            ${scheduleError}
           </div>
         </div>
         <div class="wizard-actions">
@@ -958,9 +981,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
         <p>${mode === 'edit' ? 'Hindsight will save these settings, verify repository access, and keep the current memory running.' : 'Hindsight will create a fresh database on PC-1 and publish the first complete backup. No empty memory is opened during failover.'}</p>
         <div class="summary-box">
           <dl>
-            <div class="summary-row"><dt>Repository</dt><dd class="mono">${esc(state.repo)}</dd></div>
-            <div class="summary-row"><dt>Branch</dt><dd class="mono">${esc(state.branch)}</dd></div>
-            <div class="summary-row"><dt>Schedule</dt><dd>${esc(scheduleLabel())}</dd></div>
+            <div class="summary-row"><dt>Repository</dt><dd class="mono">${esc(state.draft.repo)}</dd></div>
+            <div class="summary-row"><dt>Branch</dt><dd class="mono">${esc(state.draft.branch)}</dd></div>
+            <div class="summary-row"><dt>Schedule</dt><dd>${esc(scheduleLabel(state.draft))}</dd></div>
             <div class="summary-row"><dt>Backup contents</dt><dd>Memory, bank settings, history, pages, attachments</dd></div>
             <div class="summary-row"><dt>Credentials</dt><dd>${missingCredentials() ? '<span class="badge-err">Not configured</span>' : '<span class="badge-ok">Configured</span>'} in DSH Credentials</dd></div>
           </dl>
@@ -1101,9 +1124,139 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
     renderSheet();
   }
 
+  function ownerOperation() {
+    const owner = state.owner;
+    if (owner.type === 'credential') {
+      const copy = CREDENTIAL_COPY[owner.kind];
+      return {
+        title: `Replace ${copy.title}`,
+        detail: `PC-1 · Write-only credential · Applies only to ${copy.title}. The secret value is never included in the approval request.`,
+      };
+    }
+    if (owner.type === 'save') {
+      return {
+        title: 'Save Hindsight memory settings',
+        detail: `PC-1 · ${state.draft.repo} · ${state.draft.branch} · ${scheduleLabel(state.draft)} · replaces settings revision 7; memory stays available.`,
+      };
+    }
+    return {
+      title: 'Initialize Hindsight cluster memory',
+      detail: `PC-1 · ${state.draft.repo} · ${state.draft.branch} · ${scheduleLabel(state.draft)} · memory opens only after the first complete backup is verified.`,
+    };
+  }
+
+  function renderOwnerSheet() {
+    const owner = state.owner;
+    const info = ownerOperation();
+    if (owner.phase === 'waiting') {
+      return `<div class="sheet-layer">
+        <section class="sheet owner-sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+          <span class="owner-kicker">Owner confirmation</span>
+          <h3 id="sheet-title">Owner confirmation required</h3>
+          <p>This change needs approval from an enrolled owner device on PC-1. Nothing is saved or initialized until you approve.</p>
+          <div class="owner-summary"><b>${esc(info.title)}</b><span>${esc(info.detail)}</span></div>
+          <div class="owner-status" role="status"><span class="spinner"></span><span>Waiting for owner confirmation…</span></div>
+          <p class="owner-note">A verification page opens in your system browser. The request expires after 2 minutes and the proof applies only to this exact operation.</p>
+          <div class="sheet-actions">
+            <button class="btn btn-ghost" type="button" data-action="owner-cancel">Cancel</button>
+            <button class="btn btn-primary" type="button" data-action="owner-open-browser">Open verification page</button>
+          </div>
+        </section>
+      </div>`;
+    }
+    if (owner.phase === 'browser') {
+      return `<div class="sheet-layer">
+        <section class="sheet owner-sheet owner-browser" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+          <span class="owner-kicker">System browser · simulated owner verification</span>
+          <h3 id="sheet-title">Approve this Hindsight change?</h3>
+          <p>Review the exact operation. Only an enrolled owner device on PC-1 can approve it; the single-use proof is valid only for this operation.</p>
+          <div class="owner-summary"><b>${esc(info.title)}</b><span>${esc(info.detail)}</span></div>
+          <p class="owner-note">Secret values are never shown here. Denying or closing this page leaves settings and memory unchanged.</p>
+          <div class="sheet-actions">
+            <button class="btn btn-ghost" type="button" data-action="owner-deny">Deny</button>
+            <button class="btn btn-primary" type="button" data-action="owner-approve">Approve with owner device</button>
+          </div>
+        </section>
+      </div>`;
+    }
+    const expired = owner.phase === 'expired';
+    return `<div class="sheet-layer">
+      <section class="sheet owner-sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+        <span class="owner-kicker">Owner confirmation</span>
+        <h3 id="sheet-title">${expired ? 'Owner confirmation expired' : 'Owner confirmation was denied'}</h3>
+        <p>${expired ? 'The verification request expired after 2 minutes. Nothing was saved or initialized.' : 'The owner denied this request. Nothing was saved or initialized.'}</p>
+        <div class="owner-summary"><b>${esc(info.title)}</b><span>${esc(info.detail)}</span></div>
+        <p class="owner-note">${owner.type === 'credential' ? 'For your security, re-enter the credential before requesting a new confirmation.' : 'Your draft is still here. Request a new confirmation when you are ready.'}</p>
+        <div class="sheet-actions">
+          <button class="btn btn-ghost" type="button" data-action="owner-dismiss">Close</button>
+          ${owner.type === 'credential' ? '' : '<button class="btn btn-primary" type="button" data-action="owner-retry">Try again</button>'}
+        </div>
+      </section>
+    </div>`;
+  }
+
+  function requestOwnerVerification(operation) {
+    state.owner = { ...operation, phase: 'waiting' };
+    renderSheet();
+    live('Waiting for owner confirmation.');
+  }
+
+  function cancelOwnerConfirmation() {
+    const owner = state.owner;
+    if (!owner) return null;
+    state.owner = null;
+    if (owner.type === 'credential') {
+      state.credentialEdit = null;
+      state.credentialError = null;
+      state.credentialBusy = null;
+    }
+    renderSheet();
+    return owner;
+  }
+
+  function approveOwner() {
+    const owner = state.owner;
+    if (!owner || owner.phase !== 'browser') return;
+    state.owner = null;
+    if (owner.type === 'credential') {
+      const kind = owner.kind;
+      state.credentialBusy = kind;
+      renderSheet();
+      live('Owner approved. Saving credential in DSH Credentials.');
+      clearTimeout(actionTimer);
+      actionTimer = setTimeout(() => {
+        actionTimer = null;
+        state.credentialBusy = null;
+        state.credentials[kind] = true;
+        state.credentialEdit = null;
+        state.credentialError = null;
+        render();
+        live(kind === 'llm' ? 'API key saved in DSH Credentials.' : 'Git access token saved in DSH Credentials.');
+      }, 800);
+      return;
+    }
+    runInitialize(owner.type === 'save' ? 'edit' : 'setup');
+  }
+
   function renderSheet() {
     const root = $('sheet-root');
+    if (state.owner) {
+      root.innerHTML = renderOwnerSheet();
+      return;
+    }
     if (state.sheet === 'credentials') {
+      if (state.credentialBusy) {
+        root.innerHTML = `<div class="sheet-layer">
+          <section class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+            <h3 id="sheet-title">Credentials</h3>
+            <div class="wizard-wait">
+              <div class="wait-head"><span class="spinner"></span>Saving credential in DSH Credentials…</div>
+              <p>Only the updated status will be shown after the local store confirms the write.</p>
+            </div>
+          </section>
+        </div>`;
+        return;
+      }
       root.innerHTML = `<div class="sheet-layer">
         <section class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
           <h3 id="sheet-title">Credentials</h3>
@@ -1118,7 +1271,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
       root.innerHTML = `<div class="sheet-layer">
         <section class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
           <h3 id="sheet-title">Initialize cluster memory?</h3>
-          <p>Hindsight will create a new memory database on PC-1, publish the first complete backup to <span class="mono">${esc(state.repo)}</span>, and share it with every PC in this cluster.</p>
+          <p>Hindsight will create a new memory database on PC-1, publish the first complete backup to <span class="mono">${esc(state.draft.repo)}</span>, and share it with every PC in this cluster.</p>
           <p>Existing memory on other PCs is not merged automatically.</p>
           <div class="sheet-actions">
             <button class="btn btn-ghost" type="button" data-action="close-sheet">Cancel</button>
@@ -1142,12 +1295,20 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
     state.notice = null;
     state.busy = null;
     state.fieldError = null;
+    state.fieldErrorField = null;
     state.sheet = null;
     state.wizard = { open: false, mode: 'setup', step: 1 };
+    state.owner = null;
+    state.credentialBusy = null;
     state.credentials = view === 'credentials-missing' ? { llm: false, git: false } : { llm: true, git: true };
     state.credentialEdit = null;
     state.credentialError = null;
+    state.draft = { ...state.saved };
     if (view === 'credentials-missing') state.wizard = { open: true, mode: 'setup', step: 2 };
+    if (view === 'owner-expired') {
+      state.wizard = { open: true, mode: 'edit', step: 3 };
+      state.owner = { type: 'save', phase: 'expired' };
+    }
     if (view === 'ready') state.lastBackup = '2 min ago';
     render();
     live(`Demo state: ${view}`);
@@ -1157,17 +1318,46 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
     const repoEl = $('repo-url');
     const branchEl = $('branch');
     const scheduleEl = $('schedule');
-    if (repoEl) state.repo = repoEl.value.trim();
-    if (branchEl && branchEl.value.trim()) state.branch = branchEl.value.trim();
-    if (scheduleEl) state.schedule = scheduleEl.value;
+    if (repoEl) state.draft.repo = repoEl.value.trim();
+    if (branchEl) state.draft.branch = branchEl.value.trim();
+    if (scheduleEl) state.draft.schedule = scheduleEl.value;
   }
 
-  function validateRepo() {
-    if (state.repo.length === 0) return 'Enter a repository URL.';
-    if (!/^(https?:\/\/|ssh:\/\/|git@|file:\/\/)/.test(state.repo)) {
-      return 'Use an https://, ssh://, git@host:path, or file:// repository URL.';
+  function isValidRemoteUrl(value) {
+    if (/^git@[^:\s]+:[^\s]+$/.test(value)) return true;
+    if (!/^(https:\/\/|ssh:\/\/)/.test(value)) return false;
+    try {
+      const url = new URL(value);
+      if (!url.hostname || url.pathname === '/' || url.pathname === '') return false;
+      if (url.protocol === 'https:' && (url.username !== '' || url.password !== '')) return false;
+      return url.protocol === 'https:' || url.protocol === 'ssh:';
+    } catch {
+      return false;
     }
+  }
+
+  function isValidBranch(value) {
+    if (!value || value.length > 255 || value === '@' || value.startsWith('-') || value.startsWith('/') || value.endsWith('/') || value.endsWith('.')) return false;
+    if (value.includes('..') || value.includes('@{') || value.includes('//')) return false;
+    if (/[\s\x00-\x1f\x7f~^:?*\[\\]/.test(value)) return false;
+    return !value.split('/').some((part) => part === '' || part.startsWith('.') || part.endsWith('.lock'));
+  }
+
+  function validateInputs() {
+    const { repo, branch, schedule } = state.draft;
+    if (repo.length === 0) return { field: 'repo', message: 'Enter a repository URL.' };
+    if (!isValidRemoteUrl(repo)) {
+      return { field: 'repo', message: 'Use an https://, ssh://, or git@host:path repository URL. Local paths and file:// are not supported.' };
+    }
+    if (branch.length === 0) return { field: 'branch', message: 'Enter a branch name.' };
+    if (!isValidBranch(branch)) return { field: 'branch', message: 'Use a valid Git branch name without spaces, “..”, or a leading dash.' };
+    if (!SCHEDULES.some(([value]) => value === schedule)) return { field: 'schedule', message: 'Choose a supported backup schedule.' };
     return null;
+  }
+
+  function setFieldError(error) {
+    state.fieldError = error ? error.message : null;
+    state.fieldErrorField = error ? error.field : null;
   }
 
   function scheduleBusy(kind, ms, done) {
@@ -1175,6 +1365,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
     state.busy = kind;
     state.notice = null;
     state.fieldError = null;
+    state.fieldErrorField = null;
     render();
     live(busyText(kind));
     actionTimer = setTimeout(() => {
@@ -1187,6 +1378,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 
   function runInitialize(mode) {
     scheduleBusy('init', 1200, () => {
+      state.saved = { ...state.draft };
       state.wizard = { open: false, mode: 'setup', step: 1 };
       state.view = 'ready';
       state.lastBackup = 'just now';
@@ -1207,6 +1399,42 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
     const action = target.dataset.action;
     if (action === 'view') {
       switchView(target.dataset.view);
+      return;
+    }
+    if (action === 'owner-open-browser') {
+      if (state.owner) {
+        state.owner.phase = 'browser';
+        renderSheet();
+      }
+      return;
+    }
+    if (action === 'owner-cancel') {
+      if (cancelOwnerConfirmation()) live('Owner confirmation cancelled. Nothing was saved.');
+      return;
+    }
+    if (action === 'owner-deny') {
+      if (state.owner) {
+        state.owner.phase = 'denied';
+        state.credentialEdit = null;
+        renderSheet();
+        live('Owner confirmation denied. Nothing was saved.');
+      }
+      return;
+    }
+    if (action === 'owner-dismiss') {
+      cancelOwnerConfirmation();
+      return;
+    }
+    if (action === 'owner-retry') {
+      if (state.owner && state.owner.type !== 'credential') {
+        state.owner.phase = 'waiting';
+        renderSheet();
+        live('Waiting for owner confirmation.');
+      }
+      return;
+    }
+    if (action === 'owner-approve') {
+      approveOwner();
       return;
     }
     if (action === 'close-sheet') {
@@ -1248,6 +1476,10 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
         requestAnimationFrame(() => document.querySelector(`[data-credential-input="${kind}"]`)?.focus());
         return;
       }
+      if (state.variant === 'C') {
+        requestOwnerVerification({ type: 'credential', kind });
+        return;
+      }
       state.credentials[kind] = true;
       state.credentialEdit = null;
       state.credentialError = null;
@@ -1257,13 +1489,13 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
     }
     if (action === 'open-confirm') {
       readForm();
-      const error = validateRepo();
+      const error = validateInputs();
       if (error) {
-        state.fieldError = error;
+        setFieldError(error);
         render();
         return;
       }
-      state.fieldError = null;
+      setFieldError(null);
       render();
       state.sheet = 'confirm';
       renderSheet();
@@ -1276,13 +1508,14 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
     }
     if (action === 'verify') {
       readForm();
-      const error = validateRepo();
+      const error = validateInputs();
       if (error) {
-        state.fieldError = error;
+        setFieldError(error);
         render();
         return;
       }
       scheduleBusy('verify', 900, () => {
+        state.saved = { ...state.draft };
         if (state.view === 'outage') {
           state.view = 'ready';
           state.notice = { kind: 'ok', text: 'Remote connection restored. Queued local backups are publishing.' };
@@ -1326,14 +1559,16 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
     if (action === 'start-setup') {
       state.wizard = { open: true, mode: 'setup', step: 1 };
       state.notice = null;
-      state.fieldError = null;
+      state.draft = { ...state.saved };
+      setFieldError(null);
       render();
       return;
     }
     if (action === 'reconfigure') {
       state.wizard = { open: true, mode: 'edit', step: 1 };
       state.notice = null;
-      state.fieldError = null;
+      state.draft = { ...state.saved };
+      setFieldError(null);
       render();
       return;
     }
@@ -1342,22 +1577,23 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
         switchView('first-run');
         return;
       }
+      state.draft = { ...state.saved };
       state.wizard = { open: false, mode: 'setup', step: 1 };
       state.notice = null;
-      state.fieldError = null;
+      setFieldError(null);
       render();
       return;
     }
     if (action === 'wizard-next') {
       if (state.wizard.step === 1) {
         readForm();
-        const error = validateRepo();
+        const error = validateInputs();
         if (error) {
-          state.fieldError = error;
+          setFieldError(error);
           render();
           return;
         }
-        state.fieldError = null;
+        setFieldError(null);
       }
       if (state.wizard.step === 2 && missingCredentials()) {
         render();
@@ -1368,7 +1604,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
       return;
     }
     if (action === 'wizard-back') {
-      state.fieldError = null;
+      setFieldError(null);
       state.wizard.step = Math.max(1, state.wizard.step - 1);
       render();
       return;
@@ -1380,14 +1616,19 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
         return;
       }
       readForm();
-      const error = validateRepo();
+      const error = validateInputs();
       if (error) {
-        state.fieldError = error;
+        setFieldError(error);
         state.wizard.step = 1;
         render();
         return;
       }
-      runInitialize(state.wizard.mode);
+      setFieldError(null);
+      if (state.variant === 'C') {
+        requestOwnerVerification({ type: state.wizard.mode === 'edit' ? 'save' : 'initialize' });
+      } else {
+        runInitialize(state.wizard.mode);
+      }
     }
   });
 
@@ -1395,6 +1636,10 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
     if (event.key === 'Enter' && event.target.matches?.('[data-credential-input]')) {
       event.preventDefault();
       document.querySelector(`[data-action="save-credential"][data-kind="${event.target.dataset.credentialInput}"]`)?.click();
+      return;
+    }
+    if (event.key === 'Escape' && state.owner) {
+      if (cancelOwnerConfirmation()) live('Owner confirmation cancelled. Nothing was saved.');
       return;
     }
     if (event.key === 'Escape' && state.sheet) {

@@ -26,6 +26,45 @@ Remote Agents SHALL expose a narrow cluster service to other plugins with curren
 - **WHEN** a plugin uses the cluster service
 - **THEN** it receives no owner-device private key, signing capability, or cluster administrative authority
 
+### Requirement: Owner approval broker for plugin capabilities
+
+Remote Agents SHALL expose an owner-approval broker for allowlisted plugin actions using enrolled owner devices and the existing system-browser WebAuthn ceremony. It MUST bind each single-use proof to cluster, action, target node, canonical payload hash, settings revision or operation nonce, and expiry. Plugins receive only ceremony handles and status and no signing capability; proof consumption MUST be durable and atomic with the authorized operation.
+
+#### Scenario: Allowlisted plugin action starts owner verification
+
+- **WHEN** a plugin requests approval for a declared action with its target node, canonical payload hash, revision or nonce, and context summary
+- **THEN** the broker starts the owner-device ceremony and returns only the request id, verification URL, expiry, device label, and status context
+
+#### Scenario: Undeclared plugin action is refused
+
+- **WHEN** a plugin requests an action outside the broker allowlist
+- **THEN** no ceremony, proof, or operation authorization is created
+
+#### Scenario: Owner approval returns a bound proof to the plugin Host
+
+- **WHEN** the enrolled owner device approves the system-browser request
+- **THEN** the broker returns a verified single-use proof bound to the requested cluster, action, target, payload hash, revision or nonce, and expiry only to the requesting Host
+
+#### Scenario: Cancel, denial, or expiry yields no proof
+
+- **WHEN** the request is cancelled, denied on the verification page, or passes its expiry
+- **THEN** no usable proof is issued and the plugin operation is not authorized
+
+#### Scenario: Mismatched or replayed proof is rejected
+
+- **WHEN** a proof has a different action, target, payload hash, revision, nonce, cluster, or expiry, or its proof id was already consumed
+- **THEN** authorization fails without applying or repeating the operation
+
+#### Scenario: Owner verification is unavailable
+
+- **WHEN** no enrolled owner device exists on the Host, the verification service is unavailable, or the system browser cannot be opened
+- **THEN** the request returns a concrete cause and next action and starts no mutation
+
+#### Scenario: Credential approval carries no secret
+
+- **WHEN** a plugin requests approval for a credential write
+- **THEN** the request, verification page, proof, and broker records contain the credential kind and mode but no secret value or secret-derived hash
+
 ### Requirement: Replicated plugin settings
 
 Remote Agents SHALL store versioned non-secret settings for each plugin capability in replicated cluster state. Authorized changes MUST validate the complete namespaced settings object, record a new revision, and become available to every current and newly joined node; settings MUST NOT contain credentials or machine-local paths.

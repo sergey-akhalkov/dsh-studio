@@ -113,6 +113,16 @@ Before publication, owner acceptance SHALL pass against the release candidate in
 - **WHEN** the release-candidate acceptance fails
 - **THEN** the release tag is not pushed and no new market version is published
 
+#### Scenario: Live runtime and full archive round-trip
+
+- **WHEN** the isolated Windows acceptance runs with the managed latest stable compatible Hindsight runtime and a real LLM key
+- **THEN** a session retains and a fresh session recalls memory, the published full generation restores into an empty profile with data, bank configuration, history, pages, and attachment bytes verified, embeddings rebuild, unfinished operations are not replayed, and unique documents merge without a manual queue
+
+#### Scenario: Missing live prerequisite blocks release
+
+- **WHEN** a real Hindsight server, LLM key, owner test remote, or required test PC is unavailable for acceptance
+- **THEN** the acceptance task remains open or blocked with recorded evidence, and no PR-ready PASS, release tag, or market publication is claimed
+
 ## REMOVED Requirements
 
 ### Requirement: Local-only connection default
@@ -645,12 +655,17 @@ The plugin SHALL register a DSH Settings section labeled “Hindsight memory” 
 
 ### Requirement: Three-step cluster memory wizard
 
-For a configured cluster, setup and reconfiguration SHALL use a three-step Repository → Credentials → Initialize/Save wizard. Repository fields MUST validate URL, branch, and schedule inline and preserve input across errors, retries, Back navigation, and credential-sheet detours. Continue MUST remain unavailable until both required credentials are reported Configured. Cancel MUST leave saved settings and memory unchanged.
+For a configured cluster, setup and reconfiguration SHALL use a three-step Repository → Credentials → Initialize/Save wizard over a separate draft. Remote URL MUST be `https://`, `ssh://`, or `git@host:path`; branch and schedule MUST validate. Inline errors MUST keep displayed input, Back and credential detours MUST retain the draft, Cancel MUST restore saved values unchanged, and Continue MUST require both credentials Configured.
 
 #### Scenario: Invalid repository values stay in step one
 
-- **WHEN** the owner continues with an empty repository URL, a local path, an invalid branch, or an unsupported schedule
-- **THEN** an inline error names the cause, the wizard stays on Repository, and every entered value is retained
+- **WHEN** the owner continues with an empty URL, an `http://` or `file://` URL, a local path, an empty or invalid Git branch, or an unsupported schedule
+- **THEN** an inline error names the cause, the wizard stays on Repository, and the displayed value is retained rather than reverting to an older value
+
+#### Scenario: Back retains the draft while Cancel restores saved values
+
+- **WHEN** the owner edits the schedule or branch during Reconfigure, advances, goes Back, and then selects Cancel
+- **THEN** Back retains the edited draft, Cancel restores the last saved values unchanged, and reopening shows only those saved values
 
 #### Scenario: Missing credentials block Continue
 
@@ -664,13 +679,62 @@ For a configured cluster, setup and reconfiguration SHALL use a three-step Repos
 
 #### Scenario: Reconfigure keeps memory available
 
-- **WHEN** the owner opens Reconfigure, reviews prefilled values, and selects Save changes
-- **THEN** the Host verifies and commits the new revision while current memory stays available, and Cancel returns to the unchanged status page
+- **WHEN** the owner opens Reconfigure, reviews prefilled values, selects Save changes, and approves the owner confirmation
+- **THEN** the Host verifies and commits the new revision while current memory stays available, and Cancel before saving returns to the unchanged status page
 
 #### Scenario: Save failure preserves the draft
 
-- **WHEN** verification or the settings write fails or conflicts
-- **THEN** the wizard remains open with the draft preserved, shows the cause and next action, disables duplicate submission while busy, and effective settings and memory remain unchanged
+- **WHEN** verification or the settings write fails or conflicts after approval
+- **THEN** the wizard remains open with the draft preserved, shows the cause and next action, requires a fresh owner confirmation for retry, and effective settings and memory remain unchanged
+
+### Requirement: Owner confirmation for Hindsight mutations
+
+Cluster settings save, explicit initialization, and credential writes MUST require a single-use owner-device proof from the Remote Agents owner-approval ceremony for the exact operation before any mutation. The UI MUST show the operation, waiting, system-browser handoff, Cancel, and denial/expiry recovery. Cancel, denial, expiry, mismatch, tamper, or replay MUST make no change, and every retry MUST start a fresh ceremony.
+
+#### Scenario: Owner confirmation waits before any mutation
+
+- **WHEN** the owner activates Initialize memory, Save changes, or credential Save/Replace in a configured cluster
+- **THEN** the UI summarizes the exact target PC, settings revision or credential kind/mode, repository, branch and schedule, shows waiting, and performs no write or initialization before approval
+
+#### Scenario: Owner approval applies the bound operation once
+
+- **WHEN** the enrolled owner device approves the system-browser verification page
+- **THEN** the Host verifies the single-use proof bound to action, target node, cluster, payload hash, revision or nonce and expiry, consumes it with the operation, then shows the normal busy and result states
+
+#### Scenario: Cancel during waiting leaves everything unchanged
+
+- **WHEN** the owner selects Cancel while owner confirmation is waiting
+- **THEN** the pending ceremony is failed or cancelled, nothing is saved or initialized, the wizard summary or credential dialog returns, non-secret drafts remain, and a credential draft is cleared
+
+#### Scenario: Owner denial leaves everything unchanged
+
+- **WHEN** the owner denies the request on the verification page
+- **THEN** the UI shows the denied state and that nothing was saved, no mutation occurs, the non-secret draft remains for retry, and a credential must be re-entered
+
+#### Scenario: Owner request expiry requires a new ceremony
+
+- **WHEN** the 120-second confirmation request expires without approval
+- **THEN** the UI shows the expired state, no mutation occurs, no automatic retry starts, non-secret drafts remain, a credential must be re-entered, and Try again starts a fresh ceremony and proof
+
+#### Scenario: Tampered, mismatched, or replayed proof is refused
+
+- **WHEN** a proof has the wrong signature, action, target, cluster, payload hash, revision, nonce, or expiry, or its proof id was already consumed
+- **THEN** the Host rejects it without mutation and a consumed proof can never authorize another operation
+
+#### Scenario: Owner verification is unavailable
+
+- **WHEN** no enrolled owner device exists on PC-1, the owner-verification service is unavailable, or the system browser cannot be opened
+- **THEN** the UI names the cause and next action, starts no operation, and preserves the non-secret draft
+
+#### Scenario: Credential secret stays out of owner confirmation
+
+- **WHEN** owner confirmation is requested for a credential Save or Replace
+- **THEN** the approval page, proof, logs, and cluster state contain the credential kind and mode but no secret value or secret-derived hash, and the value stays only in the masked input until the single-use approval allows its one-time Host write
+
+#### Scenario: Non-owner and standalone authority boundaries
+
+- **WHEN** a non-owner attempts a cluster mutation or a standalone owner edits local settings
+- **THEN** the non-owner cannot start owner confirmation or mutate cluster state, while standalone local settings require no cluster owner ceremony
 
 ### Requirement: Explicit initialization from Settings
 
@@ -683,7 +747,7 @@ The Initialize memory action SHALL submit one explicit owner-authorized bootstra
 
 #### Scenario: Successful initialization shows verified result
 
-- **WHEN** the owner activates Initialize memory on an empty reachable cluster repository
+- **WHEN** the owner approves Initialize memory on an empty reachable cluster repository
 - **THEN** the button and wizard actions are busy and disabled, the first complete generation is published and verified, and only then does the page report Ready
 
 #### Scenario: Initialization failure leaves memory closed
@@ -703,7 +767,7 @@ The Initialize memory action SHALL submit one explicit owner-authorized bootstra
 
 ### Requirement: Write-only credentials dialog
 
-Open DSH Credentials SHALL open a dialog reporting DeepSeek API key and Git access as Configured or Not configured with cause and no secret values. It MUST accept masked write-only entry and replacement stored in DSH Credentials, reject blank input inline, clear successful input, update status, and preserve the wizard draft. Store failure MUST preserve the masked draft only in the open dialog and announce recovery; close MUST discard it.
+Open DSH Credentials SHALL report DeepSeek API key and Git access as Configured or Not configured with cause and no secret values. It MUST accept masked write-only entry/replacement in DSH Credentials, reject blank input inline, require owner approval for cluster writes, clear successful input, update status, and preserve the wizard draft. Store failure MUST keep the masked draft only in the open dialog and announce recovery; close MUST discard it.
 
 #### Scenario: Configured credentials expose no values
 
@@ -722,13 +786,13 @@ Open DSH Credentials SHALL open a dialog reporting DeepSeek API key and Git acce
 
 #### Scenario: Successful save clears the secret input
 
-- **WHEN** a non-empty credential is saved through the dialog
+- **WHEN** a non-empty credential is saved through the dialog and, in cluster mode, the owner approves the write
 - **THEN** only Configured status remains, the input value is cleared and absent from DOM text, responses, logs, and backups, completion is announced, and closing returns to the same wizard step with repository values intact
 
 #### Scenario: Credential store write fails
 
-- **WHEN** the local credential store refuses or fails a write
-- **THEN** the row remains Not configured, the cause and retry guidance are shown, the masked draft stays only in the open input, and closing discards it
+- **WHEN** the local credential store refuses or fails a write after owner approval
+- **THEN** the proof is consumed, the stored credential and status stay unchanged, the cause and new-confirmation guidance are shown, the masked draft stays only in the open input, and closing discards it
 
 #### Scenario: Git helper or SSH provides node-local access
 

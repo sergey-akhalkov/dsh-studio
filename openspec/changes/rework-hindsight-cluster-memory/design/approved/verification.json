@@ -63,17 +63,22 @@
   },
   {
     "variant": "C",
-    "name": "first-run status and complete wizard path with validation and sheet",
+    "name": "first-run validation, repository rules and owner-confirmed initialization",
     "ok": true
   },
   {
     "variant": "C",
-    "name": "missing credentials, write-only entry and return to wizard",
+    "name": "missing credentials, owner-approved write-only save and return to wizard",
     "ok": true
   },
   {
     "variant": "C",
-    "name": "reconfigure edit flow, cancel, save, schedule persisted",
+    "name": "reconfigure draft, Back, Cancel and owner-confirmed save",
+    "ok": true
+  },
+  {
+    "variant": "C",
+    "name": "owner verification expiry and retry path",
     "ok": true
   },
   {

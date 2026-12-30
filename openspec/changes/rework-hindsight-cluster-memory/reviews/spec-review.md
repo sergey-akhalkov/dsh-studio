@@ -1,12 +1,15 @@
 # Spec Review
 
 - **Change**: `rework-hindsight-cluster-memory`
-- **Reviewer**: fresh read-only `subagent_codex` session `spec-reviewer-hindsight`; plan author is `lead`
-- **Reviewed commit**: `f245ed554`
-- **Verdict**: FINDINGS
-- **Scope**: `proposal.md`, `design.md`, `specs/cluster-capability-failover/spec.md`, `specs/hindsight-memory/spec.md`, `specs/remote-agents/spec.md`, `specs/telegram-bridge/spec.md`, `specs/portable-setup/spec.md`, `tasks.md`, existing specs/contracts/source as needed.
+- **Plan author**: `lead`
+- **Latest verdict**: FINDINGS (round 2); repairs awaiting fresh round 3
+- **Current status**: Open — no PASS recorded
 
-## Blocking findings
+## Round 1 — reviewer `spec-reviewer-hindsight`, commit `f245ed554`
+
+Fresh read-only `subagent_codex` session; scope: `proposal.md`, `design.md`, all delta specs, `tasks.md`, existing specs/contracts/source as needed. Verdict: FINDINGS.
+
+### Blocking findings
 
 1. **No executable first-initialization path.** `hindsight-memory` requires every writer to restore from remote before serving and allows export only after restore, while fresh standalone/cluster setups have no existing generation and "explicit initialization" has no operation, authorization, or task. Repair: define an owner-authorized first bootstrap that creates and publishes the first verified generation, defines standalone without remote, and forbids bootstrap during failover.
 2. **Mandatory fast-forward blocks recovery after an expected divergence.** An offline writer may hold unpublished commits while another writer advances remote; activation must reconcile the histories before restore. Repair: fetch both histories, retain local generations, select the winner, and publish a full-snapshot descendant of the current remote head without force or snapshot rebase.
@@ -16,6 +19,17 @@
 6. **Tasks do not meet the executable task contract and gate ordering.** Behavioral tasks only say "verify with tests" without failing test first, expected RED, and concrete command/result; the cross-package suite is created after the full gate and docs follow it. Repair: name RED tests, commands and expected results in each behavior task, distribute lane tests into the owning lanes, and place integration-suite creation before conformance and the final gate.
 7. **Required user settings and first-run path is undefined.** Removing installer prompts leaves no specified accessible surface for configuring remote/credentials, initializing memory, or recovering from errors; the plan also lacks the interface journey, chosen variant, and approved-reference evidence required by the delivery contract. Repair: define the user-facing settings flow, concrete config schema, owner decisions, and required references before re-review.
 
-## Status
+## Round 2 — reviewer `spec-reviewer-hindsight-r2`, commit `b7f0a8ace`
 
-Open — repairs in progress; no PASS recorded.
+Fresh read-only `subagent_codex` session; scope: full current plan at `b7f0a8ace` including all changed inputs since round 1 and the tracked approved prototype. Verdict: FINDINGS. Round 1 findings were addressed by the prior repairs; the following four blockers remained.
+
+### Blocking findings and repairs
+
+1. **Executable owner-approval path was undefined.** The plan required owner authority for settings, credentials, and bootstrap but named only peer authentication and an owner-check hook; it lacked the owner-device ceremony, handoff, waiting, cancel, and expiry in the new journey. Repair: reuse the shipped `OwnerVerificationService`/WebAuthn system-browser ceremony through an allowlisted Remote Agents owner-approval broker; bind single-use proofs to action, target, cluster, payload hash, revision/nonce, expiry; consume proofs atomically; define waiting/cancel/deny/expiry/retry/unavailable behavior and secret exclusion in `design.md`, both delta specs, and tasks 1.5, 2.13–2.15. Revised owner-confirmation prototype revision `c-2026-12-30.3` was shown and approved by the owner at 2026-12-30T13:04:40+03:00.
+2. **Approved prototype contradicted validation and Cancel requirements.** Prototype accepted `http://`/`file://`, did not validate branch or preserve empty input correctly, wrote edits directly to shared state, and did not restore saved values on Cancel. Repair: prototype now accepts only `https://`, `ssh://`, `git@host:path`, validates branch and empty inputs while preserving displayed values, and separates saved settings from the draft so Back retains and Cancel restores the last saved revision. Captures, 19/19 verification results, revision, and hash were refreshed; owner approved the changed journey.
+3. **Final tasks lacked required visual evidence and delivery gates.** Conformance did not cover approved states/flows with final rendered evidence, integration review did not require reference comparison/whole-journey audit, GIF had no mandatory inspection/actual attachment, base updates did not force re-review, and bounded simplification/seam passes were absent. Repair: tasks 5.3–5.8 now add bounded seam/simplification, conformance with `reviews/ui/` captures and approved-reference matrix, full gate, reference-and-journey integration review with invalidation rules, final GIF inspection/actual PR attachment, and target-branch update with repeat gate/review.
+4. **Real Hindsight acceptance had no executable task.** Live verification required real Windows runtime/full-archive round-trip but tasks supplied only fakes. Repair: task 5.2 adds `scripts/accept-hindsight.ts` with a fresh `%TEMP%` `DSH_HOME`, real latest stable compatible embed/API runtime and LLM key, standalone retain/recall, full remote generation/restore with counts/checksums, merge, owner-confirmed Settings flow, two-voter failover/return, sanitized report, and an explicit failed/blocked gate blocking conformance PASS, PR, tag, and publication.
+
+## Current status
+
+Open — all four round 2 repairs are in the working tree awaiting commit and a fresh round 3 read-only review. No PASS is recorded.
