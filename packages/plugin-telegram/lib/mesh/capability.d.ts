@@ -102,7 +102,9 @@ export declare class HubCapabilityManager {
     private refreshing;
     private replaying;
     private reconciliationBarrier;
-    private acceptReplayInFlight;
+    private reconciliationPending;
+    private reconciliationQueue;
+    private foreignBatchVersion;
     private pendingForeignBatch;
     private readonly lastForwardSyncAt;
     private retryUnknownAfterReplay;
@@ -130,6 +132,9 @@ export declare class HubCapabilityManager {
     private replayPendingToRaft;
     private replayPendingToOwner;
     private syncForwardedBranch;
+    private mergeForeignBatch;
+    private serializeReconciliation;
+    private drainForeignBatch;
     private applyForeignBatch;
     /** Refresh leadership observation, reachable voters, return check and journal replay. */
     refresh(): Promise<CapabilityFailoverSnapshot | undefined>;

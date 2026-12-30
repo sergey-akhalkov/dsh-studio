@@ -212,8 +212,11 @@ before normal ownership resumes, without overwriting unconfirmed work. A journal
 durable copy acknowledgement (`forwarded` to another emergency owner) separate from Raft-applied
 confirmation; the local branch stays applied until Raft application/base-state sync confirms it.
 A receiver stops Telegram I/O behind a reconciliation barrier while replaying a foreign journal,
-including after a replay error until a re-transfer completes. Durable journal write failures are
-reported explicitly instead of advancing state.
+including after a replay error until a re-transfer completes; overlapping replays are serialized so
+the barrier clears only after the whole reconciliation finishes. The journal persists one
+reconciliation identity across replay errors, retries and restarts so candidates confirmed in the
+same recovery still compete by priority while bindings confirmed in an earlier period stay ahead.
+Durable journal write failures are reported explicitly instead of advancing state.
 
 ### Topics across partitions
 

@@ -312,14 +312,19 @@ export class EventRecoveryStore {
     receipts: Map<string, RecoveryReceipt>,
     completedEvents: Set<string>,
   ): void {
+    // Snapshot inputs first: callers may pass the live maps/sets stored on this instance.
+    const eventEntries = [...events.entries()]
+    const partEntries = [...parts.entries()]
+    const receiptEntries = [...receipts.entries()]
+    const completedIds = [...completedEvents]
     this.events.clear()
-    for (const [id, record] of events) this.events.set(id, record)
+    for (const [id, record] of eventEntries) this.events.set(id, record)
     this.parts.clear()
-    for (const [id, part] of parts) this.parts.set(id, part)
+    for (const [id, part] of partEntries) this.parts.set(id, part)
     this.receipts.clear()
-    for (const [id, receipt] of receipts) this.receipts.set(id, receipt)
+    for (const [id, receipt] of receiptEntries) this.receipts.set(id, receipt)
     this.completedEvents.clear()
-    for (const id of completedEvents) this.completedEvents.add(id)
+    for (const id of completedIds) this.completedEvents.add(id)
   }
 
   private resolvedByMaps(
