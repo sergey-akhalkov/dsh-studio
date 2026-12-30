@@ -12,8 +12,10 @@
  */
 
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process'
-import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto'
+import { createHash, createHmac, randomBytes } from 'node:crypto'
+import { createSocket } from 'node:dgram'
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -45,6 +47,30 @@ import {
   isHindsightOwnerCeremonyEvidence,
   REQUIRED_LIVE_CHECKS,
 } from './lib/hindsight-acceptance-contract.ts'
+import { DshCredentialFileStore } from './lib/hindsight-acceptance-credentials.ts'
+import {
+  type FailoverNodeControl,
+  type FailoverNodeSnapshot,
+  runTwoVoterFailover,
+} from './lib/hindsight-acceptance-failover.ts'
+import {
+  type AcceptanceNodeHandle,
+  type AcceptanceNodeStatus,
+  startAcceptanceNode,
+} from './lib/hindsight-acceptance-node.ts'
+import {
+  deriveOperatorKey,
+  OPERATOR_KEY_ENV,
+  type OperatorChannel,
+  OperatorController,
+  openMeshOperatorChannel,
+  parseAcceptancePeerSpec,
+} from './lib/hindsight-acceptance-operator.ts'
+import {
+  createAcceptanceOwnerVerification,
+  OwnerCeremonyBlockedError,
+  registerAcceptanceOwnerDevice,
+} from './lib/hindsight-acceptance-owner.ts'
 import { readDshVersions, rootDir } from './lib/workspace.ts'
 
 type PluginLib = typeof import('../packages/plugin-hindsight/lib/index.js')
@@ -71,7 +97,8 @@ Options:
                            Never the real ~/.dsh, ~/.hindsight, or ~/.pg0.
   --profile <name>         Throwaway custom profile to create (never desktop/web/headless).
   --test-remote <url>      Owner-supplied private Git test repository (strict URL form).
-  --cluster-pcs <list>     Comma/space separated owner test PC identifiers (at least 2).
+  --cluster-pcs <list>     First entry is this PC's node id; each additional owner test PC
+                           is <node-id>=<host>:<port> for scripts/accept-hindsight-peer.ts.
   --report <path>          Sanitized report path (default: ${DEFAULT_REPORT}).
   --branch <name>          Test remote branch (default: ${DEFAULT_BRANCH}).
   --llm-provider <name>    Hindsight LLM provider (default: ${DEFAULT_PROVIDER}).
@@ -80,7 +107,12 @@ Options:
 
 The real LLM key is discovered from HINDSIGHT_API_LLM_API_KEY / DEEPSEEK_API_KEY
 or the fresh throwaway DSH credential store and is passed only through child
-process environments. Exit codes: 0 pass, 1 blocked/failed, 2 usage error.`
+process environments. For two-voter failover, set ${OPERATOR_KEY_ENV} to the
+same >=32-character secret in this process and on each peer agent; it is never
+printed or reported. A private HTTPS test remote can supply its Git access token
+to the two-voter cluster through HINDSIGHT_ACCEPT_GIT_TOKEN; otherwise the host
+Git credential helper or SSH key must allow the remote operations. Exit codes:
+0 pass, 1 blocked/failed, 2 usage error.`
 
 export interface CliOptions {
   readonly help: boolean
@@ -576,8 +608,8 @@ function parseClusterPcs(raw: string | undefined): { pcs?: string[]; reason?: st
   const unique: string[] = []
   const seen = new Set<string>()
   for (const part of parts) {
-    if (!/^[A-Za-z0-9._:[\]-]+$/u.test(part) || part.length > 255) {
-      return { reason: 'cluster-pcs contains an invalid PC identifier or endpoint' }
+    if (part.length > 255 || parseAcceptancePeerSpec(part) === undefined) {
+      return { reason: 'cluster-pcs contains an invalid PC identifier or operator endpoint' }
     }
     const key = part.toLowerCase()
     if (seen.has(key)) continue
@@ -585,6 +617,16 @@ function parseClusterPcs(raw: string | undefined): { pcs?: string[]; reason?: st
     unique.push(part)
   }
   if (unique.length < 2) return { reason: 'at least two distinct owner test PCs are required' }
+  const specs = unique.map((entry) => parseAcceptancePeerSpec(entry))
+  if (specs[0]?.host !== undefined || specs[0]?.port !== undefined) {
+    return { reason: 'the first --cluster-pcs entry must be this PC node id without an endpoint' }
+  }
+  if (specs.slice(1).some((spec) => spec?.host === undefined || spec.port === undefined)) {
+    return {
+      reason:
+        'each additional --cluster-pcs entry must be <node-id>=<host>:<port> for the peer operator agent',
+    }
+  }
   return { pcs: unique }
 }
 
@@ -862,8 +904,8 @@ function buildReport(
     checks: checkList,
     summary: summarize(checkList),
     limitations: [
-      'settings-owner-flow requires an interactive owner WebAuthn registration and approval ceremony in Microsoft Edge; an automated run without the owner completing it stays blocked and the acceptance never fabricates owner approval.',
-      'two-voter-failover-return requires a real authenticated remote peer control transport to the supplied PCs; when that transport is absent the check stays blocked and in-process capability controllers are not acceptance evidence.',
+      'settings-owner-flow requires an interactive owner WebAuthn registration and approval ceremony in Microsoft Edge; an automated run without the owner completing it stays blocked. It drives the production Settings routes/workflow and OwnerApprovalBroker against an isolated temporary cluster settings port; replicated Raft settings and secret delivery are exercised by two-voter-failover-return.',
+      'two-voter-failover-return requires exactly two --cluster-pcs entries with a peer operator endpoint (<local-id>,<peer-id>=<host>:<port>), a clean candidate checkout at the same commit on the peer PC, owner-started scripts/accept-hindsight-peer.ts, and an interactive owner WebAuthn ceremony. In-process capability controllers are never acceptance evidence.',
       ...(live.limitations ?? []),
     ],
   }
@@ -1243,6 +1285,117 @@ function openOwnerCeremonyPage(url: string, prompt: string): void {
   }
 }
 
+function localAddressToward(host: string): Promise<string> {
+  if (host === '127.0.0.1' || host === 'localhost') return Promise.resolve('127.0.0.1')
+  const normalized = host.replace(/^\[|\]$/gu, '')
+  if (normalized === '::1') return Promise.resolve('::1')
+  return new Promise((resolvePromise) => {
+    const socket = createSocket(normalized.includes(':') ? 'udp6' : 'udp4')
+    let settled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const done = (value: string): void => {
+      if (settled) return
+      settled = true
+      if (timer !== undefined) clearTimeout(timer)
+      try {
+        socket.close()
+      } catch {
+        // The probe socket may already be closed.
+      }
+      resolvePromise(value)
+    }
+    timer = setTimeout(() => done('127.0.0.1'), 3000)
+    timer.unref?.()
+    socket.once('error', () => done('127.0.0.1'))
+    try {
+      socket.connect(9, normalized, () => {
+        const address = socket.address()
+        done(
+          typeof address === 'object' && address !== null && typeof address.address === 'string'
+            ? address.address
+            : '127.0.0.1',
+        )
+      })
+    } catch {
+      done('127.0.0.1')
+    }
+  })
+}
+
+function failoverSnapshotFromStatus(status: AcceptanceNodeStatus): FailoverNodeSnapshot {
+  return {
+    nodeId: status.nodeId,
+    running: true,
+    cluster: {
+      configured: status.cluster.configured,
+      nodeId: status.cluster.nodeId,
+      clusterId: status.cluster.clusterId,
+      fingerprint: status.cluster.fingerprint,
+      voters: [...status.cluster.voters],
+      leaderId: status.cluster.leaderId,
+      activeLeader: status.cluster.activeLeader,
+      quorum: status.cluster.quorum,
+      raftRole: status.cluster.raftRole,
+      currentWriter: status.cluster.currentWriter,
+      ownerConfigured: status.cluster.ownerConfigured,
+      owners: status.cluster.owners,
+    },
+    hindsight: {
+      state: status.hindsight.state,
+      ready: status.hindsight.ready,
+      health: status.hindsight.health,
+      policy: status.hindsight.policy,
+      ...(status.hindsight.writer === undefined ? {} : { writer: status.hindsight.writer }),
+      settingsInitialized: status.hindsight.settingsInitialized,
+      mirrorCommit: status.hindsight.mirrorCommit,
+      mirrorInSync: status.hindsight.mirrorInSync,
+      ...(status.hindsight.lastCompleteRemoteGeneration === undefined
+        ? {}
+        : {
+            lastCompleteRemoteGeneration: status.hindsight.lastCompleteRemoteGeneration,
+          }),
+    },
+    localServing: {
+      healthy: status.probe.localHindsightHealthy,
+      recallMatched: status.probe.localRecallMatched,
+    },
+  }
+}
+
+function stoppedFailoverSnapshot(nodeId: string): FailoverNodeSnapshot {
+  return {
+    nodeId,
+    running: false,
+    cluster: {
+      configured: true,
+      nodeId,
+      clusterId: null,
+      fingerprint: null,
+      voters: [],
+      leaderId: null,
+      activeLeader: false,
+      quorum: 0,
+      raftRole: null,
+      currentWriter: null,
+      ownerConfigured: false,
+      owners: {},
+    },
+    hindsight: {
+      state: 'stopped',
+      ready: false,
+      health: 'stopped',
+      policy: 'cluster',
+      settingsInitialized: false,
+      mirrorCommit: null,
+      mirrorInSync: false,
+    },
+    localServing: {
+      healthy: false,
+      recallMatched: false,
+    },
+  }
+}
+
 function canConnect(host: string, port: number, timeoutMs = 1500): Promise<boolean> {
   return new Promise((resolvePromise) => {
     const socket = connect({ host, port })
@@ -1491,95 +1644,6 @@ function findSentinelInGitObjects(repoDir: string, sentinels: readonly string[])
     if (sentinel !== '' && bytes.includes(Buffer.from(sentinel, 'utf8'))) return true
   }
   return false
-}
-
-interface CredentialDocument {
-  version: 1
-  refs: Record<string, string>
-  records: Record<string, Record<string, unknown>>
-}
-
-class DshCredentialFileStore {
-  private readonly filePath: string
-
-  constructor(filePath: string) {
-    this.filePath = filePath
-  }
-
-  private readDocument(): CredentialDocument {
-    if (!existsSync(this.filePath)) return { version: 1, refs: {}, records: {} }
-    const parsed = parseYaml(readFileSync(this.filePath, 'utf8')) as unknown
-    const body = record(parsed)
-    const refs: Record<string, string> = {}
-    const rawRefs = record(body.refs)
-    for (const [key, value] of Object.entries(rawRefs)) {
-      if (typeof value === 'string') refs[key] = value
-    }
-    const records: Record<string, Record<string, unknown>> = {}
-    const rawRecords = record(body.records)
-    for (const [key, value] of Object.entries(rawRecords)) {
-      records[key] = record(value)
-    }
-    return { version: 1, refs, records }
-  }
-
-  private writeDocument(document: CredentialDocument): void {
-    mkdirSync(dirname(this.filePath), { recursive: true })
-    const temporary = `${this.filePath}.${randomUUID()}.tmp`
-    writeFileSync(temporary, stringifyYaml(document), { encoding: 'utf8', mode: 0o600 })
-    try {
-      rmSync(this.filePath, { force: true })
-      writeFileSync(this.filePath, readFileSync(temporary))
-    } finally {
-      rmSync(temporary, { force: true })
-    }
-  }
-
-  getRef(reference: string): string | undefined {
-    return this.readDocument().refs[reference]
-  }
-
-  setRef(reference: string, value: string): void {
-    const document = this.readDocument()
-    document.refs[reference] = value
-    this.writeDocument(document)
-  }
-
-  removeRef(reference: string): void {
-    const document = this.readDocument()
-    delete document.refs[reference]
-    this.writeDocument(document)
-  }
-
-  get(reference: string): string | undefined {
-    return this.getRef(reference)
-  }
-
-  async readRecord(key: string): Promise<Record<string, unknown> | undefined> {
-    const value = this.readDocument().records[key]
-    return value === undefined
-      ? undefined
-      : (JSON.parse(JSON.stringify(value)) as Record<string, unknown>)
-  }
-
-  async modifyRecord(
-    key: string,
-    mutate: (
-      current: Record<string, unknown> | undefined,
-    ) => Promise<Record<string, unknown> | undefined> | Record<string, unknown> | undefined,
-  ): Promise<Record<string, unknown> | undefined> {
-    const document = this.readDocument()
-    const current = document.records[key]
-    const next = await mutate(
-      current === undefined
-        ? undefined
-        : (JSON.parse(JSON.stringify(current)) as Record<string, unknown>),
-    )
-    if (next === undefined) return current
-    document.records[key] = JSON.parse(JSON.stringify(next)) as Record<string, unknown>
-    this.writeDocument(document)
-    return JSON.parse(JSON.stringify(next)) as Record<string, unknown>
-  }
 }
 
 class HindsightClient {
@@ -3797,7 +3861,7 @@ async function runClusterPipeline(
       },
     })
     harness.state.limitations.push(
-      'settings-owner-flow uses the production Hindsight Settings routes and workflow, OwnerApprovalBroker and OwnerVerificationService in-process with an isolated temporary credential file and cluster settings port; the Remote Agents cluster wiring and DSH credential store are covered by unit/integration tests, not by this live check.',
+      'settings-owner-flow uses the production Hindsight Settings routes and workflow, OwnerApprovalBroker and OwnerVerificationService in-process with an isolated temporary credential file and in-memory cluster settings port; real Remote Agents Raft settings replication, secret delivery and owner trust are exercised by two-voter-failover-return, and the DSH credential store is represented by the same file-backed acceptance adapter.',
     )
     try {
       const settingsRoutes = new plugin.HindsightSettingsRoutes({
@@ -4135,24 +4199,485 @@ async function runClusterPipeline(
   })
 
   await harness.step('two-voter-failover-return', 'failover', async () => {
-    if (pre.clusterPcs.length < 2) {
+    const specs = pre.clusterPcs.map((entry) => parseAcceptancePeerSpec(entry))
+    if (specs.some((spec) => spec === undefined) || specs.length !== 2) {
+      throw new BlockedError(
+        'two-voter failover requires exactly two --cluster-pcs entries: <local-id>,<peer-id>=<host>:<port>',
+      )
+    }
+    const localSpec = specs[0]
+    const peerSpec = specs[1]
+    if (localSpec === undefined || peerSpec === undefined) {
       throw new BlockedError('two distinct cluster PCs are required')
     }
-    const state = harness.state.failover
-    const reason =
-      'real cross-PC orchestration is unavailable: the two supplied --cluster-pcs identifiers have no authenticated peer control transport in this acceptance harness; in-process capability controllers are not counted as acceptance evidence'
-    state.status = 'blocked'
-    state.reason = reason
-    state.timeline.push({
-      at: nowIso(),
-      phase: 'failover',
-      event: 'real peer transport unavailable; two-voter failover remains blocked',
-      status: 'blocked',
+    if (peerSpec.host === undefined || peerSpec.port === undefined) {
+      throw new BlockedError(
+        'the second --cluster-pcs entry needs an authenticated peer operator endpoint',
+      )
+    }
+    const localId = localSpec.id
+    const peerId = peerSpec.id
+    const peerHost = peerSpec.host
+    const peerPort = peerSpec.port
+    const operatorKey = deriveOperatorKey(process.env[OPERATOR_KEY_ENV])
+    if (operatorKey === undefined) {
+      throw new BlockedError(
+        `two-voter failover requires ${OPERATOR_KEY_ENV} (at least 32 characters) shared with the peer operator agent`,
+      )
+    }
+    const localGit = gitInfo()
+    if (localGit.head === null || localGit.dirty !== false) {
+      throw new BlockedError('two-voter failover requires a clean committed candidate checkout')
+    }
+    const expectedCommit = localGit.head
+    const baseChannel = await openMeshOperatorChannel({
+      repoRoot: rootDir,
+      key: operatorKey,
+      peers: [{ id: peerId, host: peerHost, port: peerPort }],
+      requestTimeoutMs: 30_000,
     })
-    harness.state.limitations.push(
-      'two-voter-failover-return requires a real authenticated remote peer control transport to both supplied PCs; when that transport is absent the check is blocked and no in-process simulation can pass it.',
+    let remoteRequests = 0
+    const countingChannel: OperatorChannel = {
+      request: async <T = unknown>(
+        nodeId: string,
+        method: string,
+        params?: unknown,
+        timeoutMs?: number,
+      ): Promise<T> => {
+        remoteRequests += 1
+        return await baseChannel.request<T>(nodeId, method, params, timeoutMs)
+      },
+      close: async () => await baseChannel.close(),
+    }
+    const operator = new OperatorController(countingChannel)
+    harness.cleanups.push(async () => {
+      try {
+        await operator.stop(peerId)
+      } catch {
+        // The peer may not be prepared or reachable after a failed run.
+      }
+      await operator.dispose().catch(() => undefined)
+    })
+    const peerInfo = await operator.describe<{
+      readonly nodeId: string
+      readonly repoHead: string | null
+      readonly repoDirty: boolean | null
+      readonly clusterPort?: number
+    }>(peerId)
+    if (
+      peerInfo.nodeId !== peerId ||
+      peerInfo.repoHead !== expectedCommit ||
+      peerInfo.repoDirty !== false ||
+      typeof peerInfo.clusterPort !== 'number'
+    ) {
+      throw new BlockedError(
+        'peer operator agent is not running the same clean candidate commit or did not advertise a cluster port',
+      )
+    }
+    const peerClusterPort = peerInfo.clusterPort
+    const ownerPort = await freePort()
+    const ownerOrigin = `http://localhost:${String(ownerPort)}`
+    const rpId = 'localhost'
+    const verification = await createAcceptanceOwnerVerification({
+      repoRoot: rootDir,
+      origin: ownerOrigin,
+      rpId,
+      requestTtlMs: 180_000,
+    })
+    const verificationStatus = await verification.start()
+    if (verificationStatus.state !== 'running') {
+      throw new BlockedError(
+        `owner WebAuthn verification service could not start: ${verificationStatus.error?.message ?? verificationStatus.state}`,
+      )
+    }
+    harness.cleanups.push(() => verification.stop())
+    let ownerRegistration: Awaited<ReturnType<typeof registerAcceptanceOwnerDevice>>
+    try {
+      ownerRegistration = await registerAcceptanceOwnerDevice({
+        verification,
+        label: 'acceptance-owner',
+        openPage: openOwnerCeremonyPage,
+      })
+    } catch (error) {
+      if (error instanceof OwnerCeremonyBlockedError) throw new BlockedError(error.message)
+      throw error
+    }
+    const clusterId = `acceptance-two-voter-${nonce}`
+    const networkPsk = randomBytes(32).toString('base64')
+    const localClusterPort = await freePort()
+    const localHost = await localAddressToward(peerHost)
+    const localListenHost = localHost === '127.0.0.1' || localHost === '::1' ? localHost : '0.0.0.0'
+    const absenceTimeoutMs = 45_000
+    const twoVoterRoot = join(paths.ownedRoot, 'two-voter')
+    const nodeAStateDir = join(twoVoterRoot, 'node-a-cluster')
+    const nodeADataDir = join(twoVoterRoot, 'node-a-hindsight')
+    const nodeACredentialFile = join(twoVoterRoot, 'node-a-credentials.yaml')
+    protectedCredentialFiles.add(canonicalPath(nodeACredentialFile))
+    mkdirSync(nodeADataDir, { recursive: true })
+    const sourceRuntimeRoot =
+      pre.home === undefined ? undefined : join(pre.home.path, 'hindsight', 'runtime')
+    if (
+      sourceRuntimeRoot !== undefined &&
+      existsSync(sourceRuntimeRoot) &&
+      !existsSync(join(nodeADataDir, 'runtime'))
+    ) {
+      try {
+        cpSync(sourceRuntimeRoot, join(nodeADataDir, 'runtime'), { recursive: true })
+      } catch {
+        // The controller can stage its own runtime when the copy is unavailable.
+      }
+    }
+    const [nodeAGatewayPort, nodeAHindsightPort] = await Promise.all([freePort(), freePort()])
+    const memoryToken = `two-voter-memory-${randomBytes(8).toString('hex')}`
+    redactor.add(memoryToken)
+    const failoverProbe = {
+      bankId: 'coding-agent',
+      query: 'What is the two-voter acceptance memory token?',
+      expectedText: memoryToken,
+    }
+    let nodeA: AcceptanceNodeHandle | undefined
+    const launchNodeA = async (electionTimeoutMs: number): Promise<AcceptanceNodeHandle> => {
+      const handle = await startAcceptanceNode({
+        repoRoot: rootDir,
+        nodeId: localId,
+        clusterId,
+        voters: [localId, peerId],
+        network: {
+          listenHost: localListenHost,
+          listenPort: localClusterPort,
+          pskKeyBase64: networkPsk,
+          peers: [{ id: peerId, host: peerHost, port: peerClusterPort }],
+          requestTimeoutMs: 5000,
+        },
+        stateDir: nodeAStateDir,
+        dataDir: nodeADataDir,
+        gatewayPort: nodeAGatewayPort,
+        hindsightPort: nodeAHindsightPort,
+        rpId,
+        origin: ownerOrigin,
+        ownerBootstrap: ownerRegistration,
+        hasOwnerUi: true,
+        ownerBroker: true,
+        verification,
+        credentialFile: nodeACredentialFile,
+        absenceTimeoutMs,
+        raft: { electionTimeoutMs },
+        probe: failoverProbe,
+      })
+      nodeA = handle
+      return handle
+    }
+    const localControl: FailoverNodeControl = {
+      nodeId: localId,
+      async prepare() {
+        if (nodeA === undefined) await launchNodeA(400)
+        if (nodeA === undefined) throw new Error('local voter did not start')
+        return failoverSnapshotFromStatus(await nodeA.status())
+      },
+      async stop() {
+        const handle = nodeA
+        nodeA = undefined
+        if (handle !== undefined) await handle.stop()
+      },
+      async start() {
+        if (nodeA !== undefined) return failoverSnapshotFromStatus(await nodeA.status())
+        const handle = await launchNodeA(5000)
+        return failoverSnapshotFromStatus(await handle.status())
+      },
+      async snapshot() {
+        if (nodeA === undefined) return stoppedFailoverSnapshot(localId)
+        return failoverSnapshotFromStatus(await nodeA.status())
+      },
+    }
+    harness.cleanups.push(async () => {
+      const handle = nodeA
+      nodeA = undefined
+      if (handle !== undefined) await handle.stop().catch(() => undefined)
+    })
+    type PeerStatus =
+      | AcceptanceNodeStatus
+      | { readonly nodeId: string; readonly running?: false; readonly disposed?: boolean }
+    const mapPeerStatus = (status: PeerStatus): FailoverNodeSnapshot =>
+      'cluster' in status
+        ? failoverSnapshotFromStatus(status)
+        : stoppedFailoverSnapshot(status.nodeId)
+    const peerConfig = {
+      expectedCommit,
+      nodeId: peerId,
+      clusterId,
+      voters: [localId, peerId],
+      network: {
+        listenHost: '0.0.0.0',
+        listenPort: peerClusterPort,
+        pskKeyBase64: networkPsk,
+        peers: [{ id: localId, host: localHost, port: localClusterPort }],
+        requestTimeoutMs: 5000,
+      },
+      rpId,
+      origin: ownerOrigin,
+      absenceTimeoutMs,
+      raft: { electionTimeoutMs: 400 },
+      probe: failoverProbe,
+    }
+    const peerControl: FailoverNodeControl = {
+      nodeId: peerId,
+      async prepare() {
+        return mapPeerStatus(await operator.prepare<PeerStatus>(peerId, peerConfig))
+      },
+      async stop() {
+        await operator.stop<unknown>(peerId)
+      },
+      async start() {
+        return mapPeerStatus(await operator.start<PeerStatus>(peerId))
+      },
+      async snapshot() {
+        return mapPeerStatus(await operator.status<PeerStatus>(peerId))
+      },
+    }
+    await localControl.prepare()
+    await peerControl.prepare()
+    const initialLeader = await waitForAsync(
+      async () => {
+        const [a, b] = await Promise.all([localControl.snapshot(), peerControl.snapshot()])
+        return (
+          a.cluster.configured &&
+          a.cluster.activeLeader &&
+          a.cluster.leaderId === localId &&
+          a.cluster.quorum >= 2 &&
+          a.cluster.currentWriter === localId &&
+          b.cluster.configured &&
+          b.cluster.leaderId === localId
+        )
+      },
+      120_000,
+      250,
     )
-    throw new BlockedError(reason)
+    if (!initialLeader) throw new Error('two-voter cluster did not elect the initial writer')
+    const nodeAHandle = nodeA
+    if (nodeAHandle === undefined) throw new Error('local voter is not running')
+    const workflow = nodeAHandle.controller.workflow as unknown as InstanceType<
+      PluginLib['HindsightSettingsWorkflow']
+    >
+    const routes = new plugin.HindsightSettingsRoutes({
+      workflow,
+      log: (line) => {
+        void redactor.redact(line)
+      },
+    })
+    const routeBody = async (
+      method: string,
+      url: string,
+      body?: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> => {
+      const response = await routes.handle({
+        method,
+        url,
+        ...(body === undefined ? {} : { body }),
+        authenticated: true,
+        sameOrigin: true,
+      })
+      const parsed = record(response.body)
+      if (response.status !== 200 || parsed.ok !== true) {
+        const error = record(parsed.error)
+        throw new Error(
+          `two-voter Hindsight setup route ${method} ${url.split('?')[0] ?? url} returned ${String(response.status)}${typeof error.code === 'string' ? ` (${error.code})` : ''}`,
+        )
+      }
+      return parsed
+    }
+    const approveOwner = async (
+      input: Record<string, unknown>,
+      prompt: string,
+    ): Promise<Record<string, unknown>> => {
+      const handle = await routeBody('POST', plugin.HINDSIGHT_ROUTES.ownerBegin, input)
+      const requestId = handle.requestId
+      const url = handle.url
+      const expiresAt = handle.expiresAt
+      if (
+        typeof requestId !== 'string' ||
+        typeof url !== 'string' ||
+        typeof expiresAt !== 'number'
+      ) {
+        throw new Error('two-voter owner approval route returned an incomplete handle')
+      }
+      openOwnerCeremonyPage(url, prompt)
+      for (;;) {
+        const status = await routeBody(
+          'GET',
+          `${plugin.HINDSIGHT_ROUTES.ownerStatus}?requestId=${encodeURIComponent(requestId)}`,
+        )
+        if (status.state === 'approved') return handle
+        if (status.state !== 'pending') {
+          const error = record(status.error)
+          throw new BlockedError(
+            `owner WebAuthn approval for ${prompt} ended as ${String(status.state)}${typeof error.message === 'string' ? `: ${error.message}` : ''}`,
+          )
+        }
+        if (Date.now() >= expiresAt) {
+          throw new BlockedError(
+            `owner WebAuthn approval for ${prompt} was not completed before expiry`,
+          )
+        }
+        await sleep(500)
+      }
+    }
+    const firstStatus = await nodeAHandle.controller.workflow.getStatus()
+    const baseSettings = record(firstStatus.settings) as unknown as HindsightSettingsV1
+    const failoverBranch = `acceptance-two-voter-${nonce}`
+    const initialSettings: HindsightSettingsV1 = {
+      ...baseSettings,
+      remote: { url: remote, branch: failoverBranch },
+      backup: { scheduleMinutes: 15 },
+    }
+    const gitToken =
+      process.env.HINDSIGHT_ACCEPT_GIT_TOKEN?.trim() || `acceptance-git-token-${nonce}`
+    redactor.add(gitToken)
+    const llmHandle = await approveOwner(
+      { operation: 'credential.write', credentialKind: 'llm', credentialMode: 'set', revision: 0 },
+      'save the Hindsight LLM API key for the two-voter cluster',
+    )
+    const llmSaved = await routeBody('POST', plugin.HINDSIGHT_ROUTES.credentials, {
+      requestId: String(llmHandle.requestId),
+      kind: 'llm',
+      value: llmKey,
+    })
+    if (llmSaved.status !== 'saved') throw new Error('two-voter LLM credential write failed')
+    const gitHandle = await approveOwner(
+      { operation: 'credential.write', credentialKind: 'git', credentialMode: 'set', revision: 0 },
+      'save the Hindsight Git access token for the two-voter cluster',
+    )
+    const gitSaved = await routeBody('POST', plugin.HINDSIGHT_ROUTES.credentials, {
+      requestId: String(gitHandle.requestId),
+      kind: 'git',
+      value: gitToken,
+    })
+    if (gitSaved.status !== 'saved') throw new Error('two-voter Git credential write failed')
+    const initHandle = await approveOwner(
+      { operation: 'initialize', settings: initialSettings, expectedRevision: 0 },
+      'initialize Hindsight cluster memory for the two-voter cluster',
+    )
+    const initResult = await routeBody('POST', plugin.HINDSIGHT_ROUTES.initialize, {
+      requestId: String(initHandle.requestId),
+    })
+    if (initResult.status !== 'ready') {
+      throw new Error('owner-confirmed two-voter cluster initialization did not succeed')
+    }
+    const writerReady = await waitForAsync(
+      async () => {
+        const a = await localControl.snapshot()
+        return (
+          a.hindsight.ready &&
+          a.hindsight.health === 'healthy' &&
+          a.localServing.healthy &&
+          a.hindsight.writer?.nodeId === localId
+        )
+      },
+      300_000,
+      1000,
+    )
+    if (!writerReady) {
+      throw new Error('two-voter initial writer did not become healthy after initialization')
+    }
+    const localClient = new HindsightClient(nodeAHindsightPort)
+    await localClient.retain('coding-agent', [
+      {
+        content: `The two-voter acceptance memory token is ${memoryToken}. Keep it verbatim.`,
+        document_id: 'two-voter-token',
+        context: 'acceptance two-voter failover',
+      },
+    ])
+    const recalledBeforeBackup = await waitForAsync(
+      async () => {
+        const texts = await localClient.recallText('coding-agent', failoverProbe.query)
+        return texts.some((text) => text.includes(memoryToken))
+      },
+      180_000,
+      1000,
+    )
+    if (!recalledBeforeBackup) {
+      throw new Error('two-voter writer did not recall its retained token before publication')
+    }
+    const beforeBackupCommit =
+      (await nodeAHandle.status()).hindsight.lastCompleteRemoteGeneration?.commit ?? null
+    const backup = await workflow.runRecovery('backup-local')
+    if (backup.ok !== true) {
+      throw new Error(
+        `two-voter local backup did not publish: ${backup.message ?? backup.code ?? 'unknown'}`,
+      )
+    }
+    const backupPublished = await waitForAsync(
+      async () => {
+        const a = await localControl.snapshot()
+        const commit = a.hindsight.lastCompleteRemoteGeneration?.commit ?? a.hindsight.mirrorCommit
+        return a.hindsight.mirrorInSync && commit !== null && commit !== beforeBackupCommit
+      },
+      180_000,
+      1000,
+    )
+    if (!backupPublished) {
+      throw new Error('two-voter backup did not publish a new complete generation')
+    }
+    const peerSynced = await waitForAsync(
+      async () => {
+        const status = await operator.status<PeerStatus>(peerId)
+        return (
+          'cluster' in status &&
+          status.hindsight.settingsInitialized &&
+          status.hindsight.credentials.llm &&
+          status.hindsight.credentials.git &&
+          status.hindsight.writer?.nodeId === localId &&
+          status.cluster.currentWriter === localId &&
+          status.hindsight.mirrorInSync &&
+          status.hindsight.mirrorCommit !== null
+        )
+      },
+      180_000,
+      1000,
+    )
+    if (!peerSynced) {
+      throw new Error('second voter did not inherit settings, credentials and writer ownership')
+    }
+    const evidence = await runTwoVoterFailover({
+      writer: localControl,
+      peer: peerControl,
+      absenceTimeoutMs,
+      takeoverTimeoutMs: 15 * 60_000,
+      returnTimeoutMs: 10 * 60_000,
+      pollIntervalMs: 500,
+      remoteRequests: () => remoteRequests,
+      record: (event) => {
+        harness.timelineEvent('failover', event.event, event.status, event.detail)
+      },
+    })
+    const failoverState = harness.state.failover
+    failoverState.status = 'passed'
+    failoverState.timeline.push(
+      ...evidence.timeline.map((entry) => ({
+        at: entry.at,
+        phase: 'failover',
+        event: entry.event,
+        status: entry.status as TimelineEntry['status'],
+        ...(entry.detail === undefined ? {} : { detail: entry.detail }),
+      })),
+    )
+    harness.state.limitations.push(
+      'two-voter-failover-return runs two candidate processes with production RemoteAgentsHostRuntime (PSK mesh and Raft) and HindsightHostController on the local PC and the owner-started peer agent, which must already have the same clean candidate commit checked out; the DSH desktop UI is not part of this check, and the quorum-absence timeout is configured to 45 seconds for acceptance instead of the default five minutes.',
+    )
+    harness.setDetails('two-voter-failover-return', {
+      pcCount: 2,
+      implementation:
+        'RemoteAgentsHostRuntime+MeshTransport+CapabilityFailoverController+HindsightHostController',
+      transitions: evidence.timeline.map((entry) => entry.event),
+      restoreBeforeServingVerified: true,
+      yieldingVerified: true,
+      crossPcRemovalAutomated: true,
+      failoverEvidence: evidence,
+    })
+    harness.timelineEvent(
+      'failover',
+      'two-voter writer removal, emergency restore-before-serving and returning-node yield verified across real peer processes',
+      'passed',
+    )
   })
 
   await harness.step('sentinel-absence', 'sanitization', async () => {

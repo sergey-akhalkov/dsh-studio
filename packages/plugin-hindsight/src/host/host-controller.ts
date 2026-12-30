@@ -120,6 +120,7 @@ interface ClusterServiceLike extends HindsightClusterServicePort {
     method: string,
     handler: (params: unknown, from: string) => unknown | Promise<unknown>,
   ): () => void
+  setCapabilityDurableReady?(capability: string, ready: boolean): void
 }
 
 interface SecretsServiceLike extends HindsightSecretProvisionerPort {}
@@ -247,6 +248,7 @@ export class HindsightHostController {
   private runtimeManager: RuntimeManager | undefined
   private backupTimer: ReturnType<typeof setInterval> | undefined
   private backupTimerKey: string | undefined
+  private durableReadyValue: boolean | undefined
   private disposers: Array<() => void> = []
   private readonly diagnostics: HindsightDiagnostics
   private readonly log: (line: string) => void
@@ -343,6 +345,12 @@ export class HindsightHostController {
       // Fall through to the persisted cluster observation.
     }
     return this.clusterWasObserved || this.clusterMarker !== undefined
+  }
+
+  private syncCapabilityDurableReady(ready: boolean): void {
+    if (this.durableReadyValue === ready) return
+    this.durableReadyValue = ready
+    this.clusterService()?.setCapabilityDurableReady?.(MEMORY_CAPABILITY, ready)
   }
 
   private localNodeId(): string {
@@ -2267,6 +2275,7 @@ export class HindsightHostController {
     let gateToken: symbol | undefined
     try {
       if (!this.clusterConfigured()) {
+        this.syncCapabilityDurableReady(false)
         const standaloneView = this.workflowSettingsStore?.get()
         if (standaloneView !== undefined && !standaloneView.settings.enabled) {
           if (this.supervisor !== undefined) {
@@ -2301,7 +2310,10 @@ export class HindsightHostController {
         }
       }
       const view = this.workflowSettingsStore?.get()
-      if (view === undefined || !view.initialized) return
+      if (view === undefined || !view.initialized) {
+        this.syncCapabilityDurableReady(false)
+        return
+      }
       const settings = view.settings
       const transition = await this.applyEffectiveSettings(settings)
       if (transition.paused) gateToken = transition.token
@@ -2315,19 +2327,26 @@ export class HindsightHostController {
           this.activationResult?.status === 'ready' &&
           ownerKey !== undefined &&
           this.lastActivatedOwnerKey === ownerKey
-        if (stillServingSameOwner) return
+        if (stillServingSameOwner) {
+          this.syncCapabilityDurableReady(true)
+          return
+        }
         if (this.activationAdapter !== undefined || this.activationResult !== undefined) {
           await this.resetClusterRuntime()
         }
         this.deferredSettingsKey = undefined
       }
       if (!settings.enabled) {
+        this.syncCapabilityDurableReady(false)
         if (this.activationAdapter !== undefined || this.activationResult !== undefined) {
           await this.resetClusterRuntime()
         }
         return
       }
-      if (settings.remote.url === null || settings.remote.branch === null) return
+      if (settings.remote.url === null || settings.remote.branch === null) {
+        this.syncCapabilityDurableReady(false)
+        return
+      }
       if (localWriter) {
         if (this.activating) return
         if (
@@ -2370,11 +2389,13 @@ export class HindsightHostController {
         } finally {
           this.activating = false
         }
+        this.syncCapabilityDurableReady(this.activationResult?.status === 'ready')
       } else {
         if (this.activationAdapter !== undefined || this.activationResult !== undefined) {
           await this.resetClusterRuntime()
         }
         this.lastActivatedOwnerKey = undefined
+        this.syncCapabilityDurableReady(false)
         const deps = await this.clusterDeps(settings)
         if (deps !== undefined) {
           try {
@@ -2383,8 +2404,10 @@ export class HindsightHostController {
             this.currentMirror = deps.mirror
             if (synced.manifest !== undefined) this.setWebhookRefs(synced.manifest)
             await this.refreshDeliveredSidecars()
+            this.syncCapabilityDurableReady(synced.manifest !== undefined)
           } catch {
             // Mirror catch-up retries on the next lifecycle/maintenance tick.
+            this.syncCapabilityDurableReady(false)
           }
         }
       }
@@ -2469,6 +2492,7 @@ export class HindsightHostController {
   /** Stop owned timers, processes, gateway and RPC registration; data is preserved. */
   async dispose(): Promise<void> {
     if (this.disposed) return
+    this.syncCapabilityDurableReady(false)
     this.disposed = true
     if (this.lifecycleTimer !== undefined) {
       clearInterval(this.lifecycleTimer)

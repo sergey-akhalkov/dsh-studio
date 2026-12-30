@@ -201,6 +201,7 @@ function fakeCluster(options: { configured?: boolean; settings?: unknown } = {})
     currentWriter: string | null
     entry: { value: unknown; revision: number } | undefined
     writerReadiness: 'ready' | 'unavailable' | 'mismatch' | 'throw'
+    durableReady: Record<string, boolean>
   } = {
     configured: options.configured ?? true,
     clusterId: 'home',
@@ -210,6 +211,7 @@ function fakeCluster(options: { configured?: boolean; settings?: unknown } = {})
     owners: {},
     currentWriter: 'pc-1',
     writerReadiness: 'ready',
+    durableReady: {},
     entry: options.settings === undefined ? undefined : { value: options.settings, revision: 1 },
   }
   const listeners: Array<() => void> = []
@@ -259,6 +261,9 @@ function fakeCluster(options: { configured?: boolean; settings?: unknown } = {})
     },
     currentWriter: (capability?: string) =>
       capability === 'memory-writer' ? state.currentWriter : null,
+    setCapabilityDurableReady: (capability: string, ready: boolean) => {
+      state.durableReady[capability] = ready
+    },
     callCurrentWriter: async (capability: string, method: string, params: unknown) => {
       if (capability === 'memory-writer' && method === 'plugin.hindsight.readiness') {
         if (state.writerReadiness === 'throw') throw new Error('writer unavailable')
@@ -731,6 +736,52 @@ describe('plugin-hindsight Host entry', () => {
       await controller.dispose()
       for (const dispose of disposers) dispose()
       expect(cluster.unsubscribe).toHaveBeenCalled()
+    }
+  })
+
+  it('marks the memory-writer capability durable-ready only after a verified mirror sync or activation', async () => {
+    const root = tempDir()
+    const cluster = fakeCluster({ settings: VALID_SETTINGS })
+    cluster.state.owners = {
+      'memory-writer': { ownerNodeId: 'pc-2', generation: 1, mode: 'normal' },
+    }
+    const { ctx, disposers } = fakeContext({ remoteAgentsCluster: cluster.service })
+    const controller = new HindsightHostController(ctx, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_120,
+      autoStartRuntime: false,
+    })
+    await controller.prepare()
+    try {
+      const raw = controller as unknown as {
+        clusterDeps(settings: unknown): Promise<unknown>
+        syncLifecycle(): Promise<void>
+      }
+      let manifest: unknown
+      raw.clusterDeps = async () => ({
+        mirror: {
+          sync: async () => ({ manifest }),
+        },
+        publisher: {},
+        webhookApi: {},
+      })
+      await raw.syncLifecycle()
+      expect(cluster.state.durableReady['memory-writer']).toBe(false)
+      manifest = {
+        snapshot: { generationId: 'generation-1', createdAt: new Date().toISOString() },
+        banks: [],
+      }
+      await raw.syncLifecycle()
+      expect(cluster.state.durableReady['memory-writer']).toBe(true)
+      manifest = undefined
+      await raw.syncLifecycle()
+      expect(cluster.state.durableReady['memory-writer']).toBe(false)
+      await controller.dispose()
+      expect(cluster.state.durableReady['memory-writer']).toBe(false)
+    } finally {
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
     }
   })
 

@@ -107,6 +107,7 @@ export class HindsightHostController {
     runtimeManager;
     backupTimer;
     backupTimerKey;
+    durableReadyValue;
     disposers = [];
     diagnostics;
     log;
@@ -184,6 +185,12 @@ export class HindsightHostController {
             // Fall through to the persisted cluster observation.
         }
         return this.clusterWasObserved || this.clusterMarker !== undefined;
+    }
+    syncCapabilityDurableReady(ready) {
+        if (this.durableReadyValue === ready)
+            return;
+        this.durableReadyValue = ready;
+        this.clusterService()?.setCapabilityDurableReady?.(MEMORY_CAPABILITY, ready);
     }
     localNodeId() {
         const cluster = this.clusterService();
@@ -1958,6 +1965,7 @@ export class HindsightHostController {
         let gateToken;
         try {
             if (!this.clusterConfigured()) {
+                this.syncCapabilityDurableReady(false);
                 const standaloneView = this.workflowSettingsStore?.get();
                 if (standaloneView !== undefined && !standaloneView.settings.enabled) {
                     if (this.supervisor !== undefined) {
@@ -1994,8 +2002,10 @@ export class HindsightHostController {
                 }
             }
             const view = this.workflowSettingsStore?.get();
-            if (view === undefined || !view.initialized)
+            if (view === undefined || !view.initialized) {
+                this.syncCapabilityDurableReady(false);
                 return;
+            }
             const settings = view.settings;
             const transition = await this.applyEffectiveSettings(settings);
             if (transition.paused)
@@ -2008,21 +2018,26 @@ export class HindsightHostController {
                     this.activationResult?.status === 'ready' &&
                     ownerKey !== undefined &&
                     this.lastActivatedOwnerKey === ownerKey;
-                if (stillServingSameOwner)
+                if (stillServingSameOwner) {
+                    this.syncCapabilityDurableReady(true);
                     return;
+                }
                 if (this.activationAdapter !== undefined || this.activationResult !== undefined) {
                     await this.resetClusterRuntime();
                 }
                 this.deferredSettingsKey = undefined;
             }
             if (!settings.enabled) {
+                this.syncCapabilityDurableReady(false);
                 if (this.activationAdapter !== undefined || this.activationResult !== undefined) {
                     await this.resetClusterRuntime();
                 }
                 return;
             }
-            if (settings.remote.url === null || settings.remote.branch === null)
+            if (settings.remote.url === null || settings.remote.branch === null) {
+                this.syncCapabilityDurableReady(false);
                 return;
+            }
             if (localWriter) {
                 if (this.activating)
                     return;
@@ -2060,12 +2075,14 @@ export class HindsightHostController {
                 finally {
                     this.activating = false;
                 }
+                this.syncCapabilityDurableReady(this.activationResult?.status === 'ready');
             }
             else {
                 if (this.activationAdapter !== undefined || this.activationResult !== undefined) {
                     await this.resetClusterRuntime();
                 }
                 this.lastActivatedOwnerKey = undefined;
+                this.syncCapabilityDurableReady(false);
                 const deps = await this.clusterDeps(settings);
                 if (deps !== undefined) {
                     try {
@@ -2075,9 +2092,11 @@ export class HindsightHostController {
                         if (synced.manifest !== undefined)
                             this.setWebhookRefs(synced.manifest);
                         await this.refreshDeliveredSidecars();
+                        this.syncCapabilityDurableReady(synced.manifest !== undefined);
                     }
                     catch {
                         // Mirror catch-up retries on the next lifecycle/maintenance tick.
+                        this.syncCapabilityDurableReady(false);
                     }
                 }
             }
@@ -2169,6 +2188,7 @@ export class HindsightHostController {
     async dispose() {
         if (this.disposed)
             return;
+        this.syncCapabilityDurableReady(false);
         this.disposed = true;
         if (this.lifecycleTimer !== undefined) {
             clearInterval(this.lifecycleTimer);
