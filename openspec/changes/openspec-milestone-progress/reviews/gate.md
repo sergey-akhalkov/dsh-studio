@@ -1,17 +1,18 @@
 # Gate Record — Final Implementation Tree
 
 - **Change**: `openspec-milestone-progress`
-- **Reviewed tree**: `691e0726d5069d9802004dd9beb177bdb4def249` (implementation branch merged with
+- **Reviewed tree**: `a34b4cecd466fad2631a1eaafcf7666e0a85d672` (implementation branch merged with
   latest `origin/main`, plus integration review fixes for commit-only plan merge verification,
   post-merge integration warning wording, archived invalid-record wording and archived-folder fact,
-  and exact-only repo guard matching for `reviews/delivery.json`)
+  exact-only repo guard matching for `reviews/delivery.json`, and merged-implementation phase
+  gating)
 - **Result**: PASS
 
 ## Commands and results
 
 | Command | Result | Evidence |
 | --- | --- | --- |
-| `pnpm check` | PASS | `typecheck`, `lint`, `build`, `test` exit 0. 338 test files passed, 1 skipped (`windows-acceptance.test.ts`); 4283 tests passed, 5 skipped, 0 failed. |
+| `pnpm check` | PASS | `typecheck`, `lint`, `build`, `test` exit 0. 338 test files passed, 1 skipped (`windows-acceptance.test.ts`); 4284 tests passed, 5 skipped, 0 failed. |
 | `pnpm gen:check` | PASS | `gen:check: 998 generated files match (27 plugin(s), 1 library(ies))` |
 | `pnpm validate:repo` | PASS | `validate-repo: 2461 file(s) scanned, 27 plugin package(s), AGENTS.md 13275 bytes (budget 16000), no problems` |
 | `pnpm validate:composition` | PASS | All 17 checks ok; `validate-composition: setup bundle composes on DSH pnpm dlx @deepseek-ai/dsh@0.4.0-rc.2` |
@@ -38,7 +39,10 @@
   this record were rerun on the final tree. Round 4 found the repo guard exception also admitted
   suffixed JSON names such as `reviews/delivery.json-approval.json`; `691e0726d` matches only the
   exact `reviews/delivery.json` token (including trailing sentence punctuation) and adds suffixed
-  rejection tests.
+  rejection tests. Round 5 found `changePhase` could still return `applying` after the
+  implementation PR merged with unchecked tasks; `a34b4cecd` keeps merged-implementation changes
+  out of `ready-to-apply`/`applying` and adds direct phase tests (`planning` with unchecked tasks,
+  `complete` only when all tasks are checked).
 - Earlier pre-merge full runs hit one unrelated timing flake in
   `packages/plugin-telegram/test/mesh-emergency-hub.test.ts` (`not the active Hub; current owner is
   desk`); the file passed standalone and the final full `pnpm check` passed it.
