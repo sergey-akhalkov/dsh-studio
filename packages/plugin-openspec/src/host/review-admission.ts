@@ -581,13 +581,82 @@ export async function readArchivedCanonicalAdmission(
   })
 }
 
+async function archivedImplementationMatches(
+  workspace: string,
+  change: string,
+  archivedName: string,
+  commit: string,
+): Promise<boolean | null> {
+  const activeRel = `openspec/changes/${change}`
+  const archiveDir = join(workspace, 'openspec', 'changes', 'archive', archivedName)
+  const keep = (relativePath: string): boolean =>
+    !isDeliveryEvidencePath(`${activeRel}/${relativePath}`)
+  const list = await runGit(
+    ['ls-tree', '-r', '-z', '--name-only', commit, '--', activeRel],
+    workspace,
+  )
+  if (list === null) return null
+  const committedPaths = String(list)
+    .split('\0')
+    .filter((path) => path.startsWith(`${activeRel}/`))
+    .map((path) => path.slice(activeRel.length + 1))
+    .filter(keep)
+  for (const relativePath of committedPaths) {
+    const committed = await runGit(
+      ['show', `${commit}:${activeRel}/${relativePath}`],
+      workspace,
+      true,
+    )
+    if (!(committed instanceof Buffer)) return null
+    let current: Buffer
+    try {
+      current = await readFile(join(archiveDir, ...relativePath.split('/')))
+    } catch {
+      return false
+    }
+    if (relativePath === 'tasks.md') {
+      if (Buffer.compare(normalizeTaskBytes(committed), normalizeTaskBytes(current)) !== 0) {
+        return false
+      }
+    } else if (Buffer.compare(committed, current) !== 0) {
+      return false
+    }
+  }
+  const committedSet = new Set(committedPaths)
+  const currentFiles = await listFiles(archiveDir, '', keep)
+  for (const relativePath of currentFiles) {
+    if (!committedSet.has(relativePath)) return false
+  }
+  const diff = await runGit(['diff', '--name-only', '-z', commit, '--'], workspace)
+  if (diff === null) return null
+  const archiveRel = `openspec/changes/archive/${archivedName}`
+  for (const entry of String(diff)
+    .split('\0')
+    .filter((path) => path !== '')) {
+    const path = normalizePath(entry)
+    if (!isImplementationInputPath(path)) continue
+    if (
+      path === activeRel ||
+      path.startsWith(`${activeRel}/`) ||
+      path === archiveRel ||
+      path.startsWith(`${archiveRel}/`)
+    ) {
+      continue
+    }
+    return false
+  }
+  return true
+}
+
 /**
- * Archived changes are read-only: their integration record's verdict is the
- * retained fact, without rechecking it against the moved archive path.
+ * Archived integration admission compares the reviewed active tree with the
+ * working archive folder (so the archive move itself is not a stale change),
+ * and checks implementation-input changes outside that folder normally.
  */
 export async function readArchivedIntegrationAdmission(
   workspace: string,
   archivedName: string,
+  change: string,
 ): Promise<CanonicalAdmission> {
   const changeDir = join(workspace, 'openspec', 'changes', 'archive', archivedName)
   let record: ReviewRecordParse | null = null
@@ -600,6 +669,11 @@ export async function readArchivedIntegrationAdmission(
   }
   if (record === null) return { state: 'incomplete', reason: 'no integration review record exists' }
   if (!record.ok) return { state: 'pending', reason: record.reason }
+  const recordRel = `openspec/changes/archive/${archivedName}/reviews/integration-review.md`
+  const status = await runGit(['status', '--porcelain', '--', recordRel], workspace)
+  if (!(typeof status === 'string' && status.trim() === '')) {
+    return { state: 'pending', reason: 'the review record is not committed' }
+  }
   if (record.verdict === 'FINDINGS') {
     return {
       state: 'findings',
@@ -607,6 +681,40 @@ export async function readArchivedIntegrationAdmission(
       reviewer: record.reviewer,
       reviewedCommit: record.reviewedCommit,
       findings: record.findings,
+    }
+  }
+  const resolved = await runGit(
+    ['rev-parse', '--verify', `${record.reviewedCommit}^{commit}`],
+    workspace,
+  )
+  if (resolved === null) {
+    return {
+      state: 'pending',
+      reason: 'the reviewed commit cannot be resolved or read',
+      reviewer: record.reviewer,
+      reviewedCommit: record.reviewedCommit,
+    }
+  }
+  const matches = await archivedImplementationMatches(
+    workspace,
+    change,
+    archivedName,
+    String(resolved).trim(),
+  )
+  if (matches === null) {
+    return {
+      state: 'pending',
+      reason: 'the reviewed commit cannot be resolved or read',
+      reviewer: record.reviewer,
+      reviewedCommit: record.reviewedCommit,
+    }
+  }
+  if (!matches) {
+    return {
+      state: 'stale',
+      reason: 'implementation inputs changed after the reviewed commit',
+      reviewer: record.reviewer,
+      reviewedCommit: record.reviewedCommit,
     }
   }
   return {

@@ -1025,7 +1025,11 @@ function registerRoutes(
                           hostAvailable: hostReviewerAvailable(),
                         },
                       }
-                      integration = await readArchivedIntegrationAdmission(workspace, archivedName)
+                      integration = await readArchivedIntegrationAdmission(
+                        workspace,
+                        archivedName,
+                        baseName,
+                      )
                     }
                   }
                 }

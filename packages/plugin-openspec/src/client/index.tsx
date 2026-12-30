@@ -5660,12 +5660,19 @@ function milestoneLifeView(
       }
     }
     const reviewWarning = reviewTechnicalWarning(change?.review, includeIncomplete)
+    const integrationWarning =
+      session.integration === undefined
+        ? undefined
+        : integrationTechnicalWarning(session.integration.state)
     const warningKeys = [
       ...(reviewWarning === undefined ? [] : [reviewWarning.statusKey]),
+      ...(integrationWarning === undefined ? [] : [integrationWarning.statusKey]),
       'life.recordInvalidHint',
     ]
+    const invalidMark =
+      reviewWarning?.mark === 'bad' || integrationWarning?.mark === 'bad' ? 'bad' : 'warn'
     return {
-      marks: { ...marks, explore: 'done', propose: reviewWarning?.mark ?? 'warn' },
+      marks: { ...marks, explore: 'done', propose: invalidMark },
       state: 'stale',
       statusKey: 'life.recordInvalidStatus',
       badgeKey: 'life.badge.invalidRecord',

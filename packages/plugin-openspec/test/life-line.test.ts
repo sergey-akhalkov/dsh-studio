@@ -1404,6 +1404,7 @@ describe('OpenSpec life line component', () => {
         total: 2,
         archived: true,
         change: true,
+        integration: 'stale',
         delivery: { mode: 'invalid', error: invalidError },
       }),
     )
@@ -1419,6 +1420,7 @@ describe('OpenSpec life line component', () => {
     text = textOf(view.tree)
     expect(text).toContain('life.recordInvalidStatus')
     expect(text).toContain(invalidError)
+    expect(text).toContain('life.integrationStaleStatus')
     expect(text).toContain('2 / 2')
     expect(text).not.toContain('life.doneDone')
     view.destroy()
@@ -1595,6 +1597,7 @@ describe('OpenSpec life line component', () => {
       milestoneSnapshot({
         completed: 12,
         total: 12,
+        integration: 'stale',
         delivery: { mode: 'invalid', error: invalidError },
       }),
     )
@@ -1610,6 +1613,7 @@ describe('OpenSpec life line component', () => {
     let text = textOf(view.tree)
     expect(text).toContain('life.recordInvalidStatus')
     expect(text).toContain(invalidError)
+    expect(text).toContain('life.integrationStaleStatus')
     expect(text).toContain('life.recordInvalidHint')
     expect(text).toContain('12 / 12')
     expect(text).toContain('life.badge.invalidRecord')
