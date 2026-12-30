@@ -310,7 +310,7 @@ describe('dependencies_admit', () => {
     expect(readJournal(late.stateDir).occurrences[`${REPO_A}|${ANCHOR}`]?.startedAt).toBeUndefined()
   })
 
-  it('refuses a manual Run now that matches no scheduled occurrence', async () => {
+  it('admits a manual Run now as a separate occurrence without consuming the schedule', async () => {
     const world = makeWorld()
     await world.host.start()
     const binding = readBindings(world.stateDir)[0]
@@ -320,16 +320,41 @@ describe('dependencies_admit', () => {
       scheduledAt: manualAt,
       deliveredAt: manualAt,
       targetSessionId: 'sess-1',
+      messageId: 'manual-1',
     })
     world.now = IN_WINDOW
     const result = (await world.host.admit('sess-1')) as Record<string, unknown>
-    expectNoInstructions(result)
-    expect(result.reason).toBe('not-scheduled-occurrence')
-    expect(readJournal(world.stateDir).occurrences[`${REPO_A}|${manualAt}`]).toMatchObject({
-      state: 'skipped',
-      reason: 'not-scheduled-occurrence',
+    expect(result.admitted).toBe(true)
+    expect(result.manual).toBe(true)
+    expect(result.occurrenceKey).toBe(`${REPO_A}|manual|${manualAt}`)
+    expect(result.instructions).toBe(maintenancePrompt())
+    const journal = readJournal(world.stateDir)
+    expect(journal.occurrences[`${REPO_A}|manual|${manualAt}`]).toMatchObject({
+      state: 'started',
+      trigger: 'manual',
       scheduledAt: manualAt,
+      repoId: REPO_A,
+      repository: 'Repo A',
+      sessionId: 'sess-1',
+      messageId: 'manual-1',
     })
+    expect(journal.occurrences[`${REPO_A}|${ANCHOR}`]).toBeUndefined()
+    expect(journal.escalations).toEqual({})
+
+    const replay = (await world.host.admit('sess-1')) as Record<string, unknown>
+    expectNoInstructions(replay)
+    expect(replay.reason).toBe('already-recorded')
+
+    world.schedule.deliver(binding.taskId, {
+      scheduledAt: ANCHOR,
+      targetSessionId: 'sess-2',
+      messageId: 'scheduled-1',
+    })
+    const scheduled = (await world.host.admit('sess-2')) as Record<string, unknown>
+    expect(scheduled.admitted).toBe(true)
+    expect(scheduled.occurrenceKey).toBe(`${REPO_A}|${ANCHOR}`)
+    expect(scheduled.manual).toBeUndefined()
+    expect(scheduled.instructions).toBe(maintenancePrompt())
   })
 
   it('refuses unidentifiable deliveries: missing session, no history, history errors, and ambiguity', async () => {
