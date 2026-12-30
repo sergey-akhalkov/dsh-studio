@@ -140,16 +140,19 @@ Archive happens after the implementation PR is merged.
 
 ### Requirement: Plan PR after Propose
 
-After Propose completes the full plan and Review records a current independent spec-review PASS,
-the workflow SHALL open a separate plan PR before Apply. The plan PR SHALL target the current target
-branch, contain only the change's planning artifacts, tracked approved references and review
-records, and include the change and review links. It MUST NOT contain implementation code. Before
-opening or updating it, the task SHALL refresh the planning branch from the current target branch,
-resolve conflicts, verify no merge conflicts and rerun spec review if plan inputs changed. Merging
-the plan PR is the human owner's task; agents MUST NOT merge it or enable auto-merge. Apply MUST
-NOT start until the plan PR is merged; Apply then starts in a fresh implementation branch from the
-refreshed target branch. Plan changes after PASS stale the review; plan changes after the plan PR
-merged require fresh PASS and a new merged plan PR before Apply continues.
+For a change that enters Propose under this contract, after Propose completes the full plan and
+Review records a current independent spec-review PASS, the workflow SHALL open a separate plan PR
+before Apply. The plan PR SHALL target the current target branch, contain only the change's
+planning artifacts, tracked approved references and review records, and include the change and
+review links. It MUST NOT contain implementation code. Before opening or updating it, the task
+SHALL refresh the planning branch from the current target branch, resolve conflicts, verify no
+merge conflicts and rerun spec review if plan inputs changed. Merging the plan PR is the human
+owner's task; agents MUST NOT merge it or enable auto-merge. Apply MUST NOT start until the plan PR
+is merged; Apply then starts in a fresh implementation branch from the refreshed target branch.
+Plan changes after PASS stale the review; plan changes after the plan PR merged require fresh PASS
+and a new merged plan PR before Apply continues. A change already in Apply with an open PR before
+this contract takes effect continues its in-flight delivery under the prior contract; the plan and
+implementation PR gates apply to every change that starts Propose afterward.
 
 #### Scenario: Plan PR opens only after spec-review PASS
 

@@ -295,6 +295,13 @@ human sees the plan and keeping every merge human-owned:
   merge-before-Apply and merge-before-Archive rules are workflow commitments in delivery guidance,
   rulebook and tasks, not a new runtime PR service. A missing or unmerged plan PR blocks Apply by
   policy rather than an invented local approval record.
+- **Migration for this change.** This contract is introduced while
+  `enforce-spec-review-admission` is already in Apply with open implementation PR #106 from the
+  prior single-PR contract. Its already-applied plan and implementation scope is not retroactively
+  split: the remaining plan revision, implementation and evidence update continue in PR #106 as
+  the in-flight delivery, while the new plan-PR → owner merge → implementation-PR sequence applies
+  to changes that enter Propose after this contract lands. This migration boundary does not exempt
+  future changes from either PR gate.
 
 ## Risks / Trade-offs
 
