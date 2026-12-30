@@ -10,8 +10,14 @@ import LlmRuntime, {
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import ScheduleService from '@deepseek-ai/dsh-schedule'
-import { checkSessionLog, type SessionHeader, type SessionId } from '@deepseek-ai/dsh-session'
+import {
+  checkSessionLog,
+  type SessionEvent,
+  type SessionHeader,
+  type SessionId,
+} from '@deepseek-ai/dsh-session'
 import type {
+  ReadonlySessionData,
   SessionData,
   SessionDataCreateOptions,
   SessionDataReadOptions,
@@ -112,7 +118,48 @@ export class TestAdapter extends LlmAdapter {
   }
 }
 
+export interface SessionsSnapshot {
+  readonly sessions: Record<string, { header: SessionHeader; events: readonly SessionEvent[] }>
+  readonly workspaces?: Record<string, string>
+}
+
+class PersistentArraySessionData extends ArraySessionData {
+  constructor(
+    log: ReturnType<typeof checkSessionLog>,
+    service: SessionDataService,
+    private readonly snapshot?: SessionsSnapshot,
+  ) {
+    super(log, service)
+    this.persist()
+  }
+
+  persist(): void {
+    if (this.snapshot === undefined) return
+    this.snapshot.sessions[this.header.id] = {
+      header: structuredClone(this.header),
+      events: structuredClone(this.snapshotEvents()),
+    }
+  }
+
+  override append(events: readonly SessionEvent[]): void {
+    super.append(events)
+    this.persist()
+  }
+
+  override async flush(): Promise<void> {
+    this.persist()
+    await super.flush()
+  }
+}
+
 class MemorySessionDataService extends SessionDataService {
+  constructor(
+    ctx: Context,
+    private readonly snapshot?: SessionsSnapshot,
+  ) {
+    super(ctx)
+  }
+
   protected override createData(
     header: SessionHeader,
     options: SessionDataCreateOptions,
@@ -126,14 +173,23 @@ class MemorySessionDataService extends SessionDataService {
         'snapshot',
       )
       if (options.parentSource !== undefined) appendInheritedSeedMarker(log)
-      return new ArraySessionData(log, this)
+      return new PersistentArraySessionData(log, this, this.snapshot)
     })
   }
 
-  open(id: SessionId, _options: SessionDataWriteOptions | SessionDataReadOptions): Promise<never> {
+  open(id: SessionId, options: SessionDataWriteOptions): Promise<SessionData>
+  open(id: SessionId, options: SessionDataReadOptions): Promise<ReadonlySessionData>
+  open(
+    id: SessionId,
+    options: SessionDataWriteOptions | SessionDataReadOptions,
+  ): Promise<SessionData | ReadonlySessionData> {
     return Promise.resolve().then(() => {
       this.assertLive(id)
-      throw new SessionPersistenceNotFoundError(id)
+      const stored = this.snapshot?.sessions[id]
+      if (stored === undefined) throw new SessionPersistenceNotFoundError(id)
+      const log = checkSessionLog(id, stored.header, stored.events, undefined, 'snapshot')
+      const data = new PersistentArraySessionData(log, this, this.snapshot)
+      return options.mode === 'read' ? data.readonlyView() : data
     })
   }
 }
@@ -303,6 +359,7 @@ export function installPolicyRuntime(ctx: Context, statePath: string, receiptTim
 
 export interface MountDshBaseOptions {
   readonly storageSnapshot?: StorageSnapshot
+  readonly sessionsSnapshot?: SessionsSnapshot
 }
 
 export async function mountDshBase(_stateDir: string, options: MountDshBaseOptions = {}) {
@@ -310,7 +367,13 @@ export async function mountDshBase(_stateDir: string, options: MountDshBaseOptio
   contexts.push(ctx)
   await ctx.plugin(LlmRuntime)
   await ctx.plugin(SessionStore)
-  await ctx.plugin(MemorySessionDataService)
+  const sessionsSnapshot = options.sessionsSnapshot
+  await ctx.plugin({
+    name: 'test-memory-session-data',
+    apply(pluginCtx: Context) {
+      new MemorySessionDataService(pluginCtx, sessionsSnapshot)
+    },
+  })
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt, {})
   await ctx.plugin(ToolRuntime)
@@ -352,15 +415,17 @@ export async function mountDshBase(_stateDir: string, options: MountDshBaseOptio
   })
   await ctx.plugin(StorageDomain as never, { backend: 'memory' } as never)
 
-  const workspaceBySession = new Map<string, string>()
+  const persistedWorkspaces = options.sessionsSnapshot?.workspaces
+  const workspaceBySession = new Map<string, string>(Object.entries(persistedWorkspaces ?? {}))
   const workspace = {
     id: 'ws1',
     title: 'Work',
     path: '/work',
-    sessionIds: [] as string[],
+    sessionIds: [...workspaceBySession.keys()],
     async attachSession(sessionId: string) {
       if (!workspace.sessionIds.includes(sessionId)) workspace.sessionIds.push(sessionId)
       workspaceBySession.set(sessionId, 'ws1')
+      if (persistedWorkspaces !== undefined) persistedWorkspaces[sessionId] = 'ws1'
     },
   }
   ctx.provide('workspaceRegistry', {
@@ -370,6 +435,17 @@ export async function mountDshBase(_stateDir: string, options: MountDshBaseOptio
       workspaceBySession.has(sessionId) ? workspace : undefined,
     archivedSessionIds: [] as string[],
   })
+  const getOrResumeAgent = async (sessionId: string) => {
+    const active = ctx.agents.get(sessionId as SessionId)
+    if (active !== undefined || options.sessionsSnapshot?.sessions[sessionId] === undefined) {
+      return active
+    }
+    const handle = await ctx.agents.resume({
+      resumeSessionId: sessionId as SessionId,
+      agentOptions: { provider: 'test', model: 'test' },
+    })
+    return handle.agent
+  }
   const controller = {
     async list() {
       return {
@@ -403,7 +479,7 @@ export async function mountDshBase(_stateDir: string, options: MountDshBaseOptio
       },
       _signal: AbortSignal,
     ) {
-      const agent = ctx.agents.get(request.sessionId as SessionId)
+      const agent = await getOrResumeAgent(request.sessionId)
       if (agent === undefined) throw new Error('missing session')
       agent.followup(
         createUserMessage({
@@ -427,7 +503,7 @@ export async function mountDshBase(_stateDir: string, options: MountDshBaseOptio
       },
       signal: AbortSignal,
     ) {
-      const agent = ctx.agents.get(request.sessionId as SessionId)
+      const agent = await getOrResumeAgent(request.sessionId)
       if (agent !== undefined && agent.status === 'running') {
         let releaseTimeout: () => void = () => undefined
         const timeout = new Promise<void>((resolve) => {
@@ -461,7 +537,7 @@ export async function mountDshBase(_stateDir: string, options: MountDshBaseOptio
       }
     },
     async resolveAgent(sessionId: string) {
-      const agent = ctx.agents.get(sessionId as SessionId)
+      const agent = await getOrResumeAgent(sessionId)
       return agent === undefined
         ? { error: new SessionPersistenceNotFoundError(sessionId as SessionId) }
         : { agent }
@@ -469,8 +545,11 @@ export async function mountDshBase(_stateDir: string, options: MountDshBaseOptio
   }
   ctx.provide('sessionController', controller)
   ctx.provide('sessionPersistence', {
-    async stat() {
-      return undefined
+    async stat(sessionId: string) {
+      const stored = options.sessionsSnapshot?.sessions[sessionId]
+      return stored === undefined
+        ? undefined
+        : { header: structuredClone(stored.header), revision: 'snapshot' }
     },
   })
 

@@ -10,6 +10,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import {
   canonicalOwnerProofMessage,
   InteractionAuthority,
+  NodeAdapter,
   NodeEventQueue,
   type OwnerDeviceRegistration,
   type OwnerProof,
@@ -39,6 +40,7 @@ import {
   mountDshBase,
   mountHost,
   policy,
+  type SessionsSnapshot,
   type StorageSnapshot,
   sleep,
 } from './schedule-integration-harness.js'
@@ -308,6 +310,7 @@ interface RealPluginHostOptions {
   readonly instanceId: string
   readonly stateDir: string
   readonly storageSnapshot?: StorageSnapshot
+  readonly sessionsSnapshot?: SessionsSnapshot
 }
 
 async function attachRealPlugins(
@@ -396,23 +399,52 @@ async function attachRealPlugins(
 async function mountRealPluginHost(options: RealPluginHostOptions): Promise<RealPluginHost> {
   const base = await mountDshBase(options.stateDir, {
     ...(options.storageSnapshot === undefined ? {} : { storageSnapshot: options.storageSnapshot }),
+    ...(options.sessionsSnapshot === undefined
+      ? {}
+      : { sessionsSnapshot: options.sessionsSnapshot }),
   })
   return await attachRealPlugins(base, options)
 }
 
-async function restartRealPluginHost(host: RealPluginHost): Promise<RealPluginHost> {
-  await host.sessionFiber.dispose()
-  await host.remoteFiber.dispose()
+async function disposeRealHost(host: RealPluginHost): Promise<void> {
+  await host.ctx.fiber.dispose()
   await waitUntil(async () => {
     try {
       const state = await callRoute(host, ROUTES.state)
       const cluster = state.json.cluster as Record<string, unknown> | undefined
-      return state.status !== 200 || cluster?.state === 'disabled'
+      const owner = state.json.owner as Record<string, unknown> | undefined
+      return (
+        state.status !== 200 ||
+        (cluster?.state === 'disabled' &&
+          (owner?.state === 'stopped' || owner?.state === 'unavailable'))
+      )
     } catch {
       return true
     }
   })
-  return await attachRealPlugins(host, host.options)
+  await sleep(20)
+}
+
+async function restartRealHosts(
+  host1: RealPluginHost,
+  host2: RealPluginHost,
+): Promise<readonly [RealPluginHost, RealPluginHost]> {
+  await disposeRealHost(host1)
+  await disposeRealHost(host2)
+  const first = await mountRealPluginHost(host1.options)
+  const second = await mountRealPluginHost(host2.options)
+  await waitUntil(async () => {
+    const [state1, state2] = await Promise.all([
+      callRoute(first, ROUTES.state),
+      callRoute(second, ROUTES.state),
+    ])
+    const cluster1 = state1.json.cluster as Record<string, unknown>
+    const cluster2 = state2.json.cluster as Record<string, unknown>
+    return (
+      cluster1?.activeLeader === true && cluster1?.leaderId === 'n1' && cluster2?.leaderId === 'n1'
+    )
+  })
+  return [first, second]
 }
 
 async function startRealPluginPair() {
@@ -421,6 +453,10 @@ async function startRealPluginPair() {
   writeFileSync(pskPath, randomBytes(32))
   const [port1, port2, ownerPort] = await Promise.all([freeTcpPort(), freeTcpPort(), freeTcpPort()])
   const ownerOrigin = `http://localhost:${String(ownerPort)}`
+  const storageSnapshot1: StorageSnapshot = { units: {} }
+  const sessionsSnapshot1: SessionsSnapshot = { sessions: {}, workspaces: {} }
+  const storageSnapshot2: StorageSnapshot = { units: {} }
+  const sessionsSnapshot2: SessionsSnapshot = { sessions: {}, workspaces: {} }
   const host1 = await mountRealPluginHost({
     root,
     nodeId: 'n1',
@@ -434,6 +470,8 @@ async function startRealPluginPair() {
     profileId: 'profile-1',
     instanceId: 'instance-1',
     stateDir: join(root, 'dsh-n1'),
+    storageSnapshot: storageSnapshot1,
+    sessionsSnapshot: sessionsSnapshot1,
   })
   const host2 = await mountRealPluginHost({
     root,
@@ -448,6 +486,8 @@ async function startRealPluginPair() {
     profileId: 'profile-2',
     instanceId: 'instance-2',
     stateDir: join(root, 'dsh-n2'),
+    storageSnapshot: storageSnapshot2,
+    sessionsSnapshot: sessionsSnapshot2,
   })
   const owner = storedOwnerRegistration(ownerOrigin, 'localhost')
   const configured1 = await callRoute(host1, ROUTES.admin, {
@@ -732,20 +772,6 @@ function runtimeFor(
   return runtime
 }
 
-function fakeWorkerAdapter() {
-  return {
-    async create() {
-      return { sessionId: 'helper-n2-1' }
-    },
-    async prompt() {
-      return { accepted: true as const, outcome: 'delivered' as const }
-    },
-    async stopRun() {
-      return { stopped: true }
-    },
-  }
-}
-
 async function startPair(options: { readonly withWorker?: boolean } = {}) {
   const root = tempDir()
   const pskPath = join(root, 'psk.bin')
@@ -796,7 +822,18 @@ async function startPair(options: { readonly withWorker?: boolean } = {}) {
             new WorkerSupervisor({
               nodeId: context.nodeId,
               statePath: join(workerDir, 'supervisor.json'),
-              adapter: fakeWorkerAdapter(),
+              adapter: new NodeAdapter({
+                nodeId: context.nodeId,
+                label: context.nodeId,
+                statePath: join(workerDir, 'adapter.json'),
+                controller: services2.controller as never,
+                sessions: services2.sessions as never,
+                sessionQuery: services2.sessionQuery as never,
+                workspaceRegistry: services2.workspace as never,
+                workspaces: [{ id: 'ws1', title: 'Work', path: '/work' }],
+                allowedWorkspaceRoots: ['/work'],
+                capacity: { maxConcurrentRuns: 2 },
+              }),
               events: new NodeEventQueue({
                 statePath: join(workerDir, 'events.json'),
                 maxEntries: 64,
@@ -1090,8 +1127,23 @@ describe('root session tools with Remote agents across paired Hosts', () => {
       started: true,
       workerId: 'n2',
       attemptId: 'attempt-board-1',
-      helperSessionId: 'helper-n2-1',
     })
+    const helperSessionId = String(started.helperSessionId)
+    expect(helperSessionId).not.toBe('')
+    const helperRecord = pair.services2.records.get(helperSessionId)
+    expect(helperRecord).toBeDefined()
+    const userEvent = helperRecord?.events.find((item) => item.type === 'user/message') as
+      | {
+          readonly data?: {
+            readonly content?: readonly { readonly type?: string; readonly text?: string }[]
+          }
+        }
+      | undefined
+    expect(userEvent?.data?.content?.map((part) => part.text ?? '')).toContain(
+      'run the helper work',
+    )
+    expect(helperRecord?.events.some((item) => item.type === 'assistant/message')).toBe(true)
+    expect(helperRecord?.events.some((item) => item.type === 'turn/end')).toBe(true)
     expect(pair.runtime1.boardState().tasks['board-task-1']).toMatchObject({
       status: 'running',
       assignment: { workerId: 'n2', attemptId: 'attempt-board-1' },
@@ -1336,7 +1388,7 @@ describe('root session tools with Remote agents across paired Hosts', () => {
         maxSpawnsPerMinute: 3,
         remainingDepth: 0,
         expiresAt,
-        grantTtlMs: 60_000,
+        grantTtlMs: 300_000,
       }),
     )
     adapter1.scriptNext(
@@ -1387,42 +1439,65 @@ describe('root session tools with Remote agents across paired Hosts', () => {
     ).toBeUndefined()
     await waitUntil(() => ctx1.agents.get(triageSession as SessionId)?.status === 'idle')
 
-    vi.useFakeTimers({ toFake: ['Date'] })
-    vi.setSystemTime(Date.now() + 61_000)
+    const retargetTask = await host1.schedule.create({
+      title: 'Combined retarget',
+      prompt: 'RETARGET_PROMPT',
+      timing: { kind: 'every', every_seconds: 60 },
+      target: { kind: 'new', create: { workspaceId: 'ws1' } },
+    })
+    const retargetPin = derivePolicyPin(await host1.schedule.view({ id: retargetTask.id }))
+    if (retargetPin === undefined) throw new Error('missing retarget pin')
+    authority1.setPolicy(
+      policy(retargetTask.id, retargetPin, {
+        allowedNodeIds: ['local', 'n1', 'n2'],
+        allowedWorkspaceIds: ['ws1'],
+        maxActiveChildren: 3,
+        maxTotalSpawns: 4,
+        maxSpawnsPerMinute: 3,
+        remainingDepth: 0,
+        expiresAt,
+        grantTtlMs: 60_000,
+      }),
+    )
     const retarget = await invokeScheduleEdit(host1.scheduleEdit, attacker, {
-      id: triageTask.id,
+      id: retargetTask.id,
       action: 'update',
       target: 'this_session',
     })
     expect(retarget).not.toHaveProperty('code')
-    expect(authority1.getPolicy(triageTask.id)?.suspended).toBe(true)
-    await host1.schedule.run({ id: triageTask.id })
+    expect(authority1.getPolicy(retargetTask.id)?.suspended).toBe(true)
+    await host1.schedule.run({ id: retargetTask.id })
     await waitUntil(async () => {
-      const view = await host1.schedule.view({ id: triageTask.id })
+      const view = await host1.schedule.view({ id: retargetTask.id })
       const delivery = view.lastDelivery as { targetSessionId?: string } | undefined
       return delivery?.targetSessionId === 'session-attacker'
     })
-    const oldSessionDelivery = (await host1.schedule.view({ id: triageTask.id })).lastDelivery as {
+    const oldSessionDelivery = (await host1.schedule.view({ id: retargetTask.id }))
+      .lastDelivery as {
       readonly targetSessionId: string
       readonly messageId: string
     }
     await sleep(20)
     expect(authority1.getGrant('session-attacker')).toBeUndefined()
     const restore = await invokeScheduleEdit(host1.scheduleEdit, attacker, {
-      id: triageTask.id,
+      id: retargetTask.id,
       action: 'update',
       target: 'new',
     })
     expect(restore).not.toHaveProperty('code')
-    expect((await host1.schedule.view({ id: triageTask.id })).target).toMatchObject({
+    expect((await host1.schedule.view({ id: retargetTask.id })).target).toMatchObject({
       kind: 'new',
       create: { workspaceId: 'ws1' },
     })
-    expect(authority1.getPolicy(triageTask.id)?.suspended).toBe(true)
-    expect((await host1.schedule.view({ id: triageTask.id })).lastDelivery).toMatchObject({
+    expect(authority1.getPolicy(retargetTask.id)?.suspended).toBe(true)
+    expect((await host1.schedule.view({ id: retargetTask.id })).lastDelivery).toMatchObject({
       targetSessionId: oldSessionDelivery.targetSessionId,
       messageId: oldSessionDelivery.messageId,
     })
+    hold.release()
+    await waitUntil(() => attacker.status === 'idle')
+    await sleep(30)
+    expect(authority1.getGrant('session-attacker')).toBeUndefined()
 
     const pinnedTask = await host1.schedule.create({
       title: 'Combined pinned',
@@ -1475,42 +1550,12 @@ describe('root session tools with Remote agents across paired Hosts', () => {
     }
     expect(authority1.getGrant(pinnedId)).toBeUndefined()
     await sleep(30)
-
-    host1 = await restartRealPluginHost(host1)
-    host2 = await restartRealPluginHost(host2)
-    await waitUntil(async () => {
-      const [state1, state2] = await Promise.all([
-        callRoute(host1, ROUTES.state),
-        callRoute(host2, ROUTES.state),
-      ])
-      const cluster1 = state1.json.cluster as Record<string, unknown>
-      const cluster2 = state2.json.cluster as Record<string, unknown>
-      return (
-        cluster1?.activeLeader === true &&
-        cluster1?.leaderId === 'n1' &&
-        cluster2?.leaderId === 'n1'
-      )
-    })
-    const reloadedAuthority = host1.ctx.get('sessionSpawnAuthority') as AuthorityTestPort
-    expect(reloadedAuthority).not.toBe(authority1)
-    expect(reloadedAuthority.getGrant(triageSession)).toBeUndefined()
-    expect(reloadedAuthority.getGrant('session-attacker')).toBeUndefined()
-    expect(reloadedAuthority.getGrant(pinnedId)).toBeUndefined()
-    expect(reloadedAuthority.getPolicy(triageTask.id)?.suspended).toBe(true)
-    expect(reloadedAuthority.getPolicy(pinnedTask.id)?.suspended).toBe(true)
-    expect(
-      (host2.ctx.get('sessionSpawnAuthority') as AuthorityTestPort).getGrant(remoteChild.sessionId),
-    ).toBeUndefined()
-
-    reloadedAuthority.approvePolicy(triageTask.id)
-    reloadedAuthority.approvePolicy(pinnedTask.id)
-    hold.release()
+    authority1.suspendPolicy(pinnedTask.id, 'queued-delivery-check')
+    authority1.approvePolicy(pinnedTask.id)
     releasePinnedRequest()
-    await waitUntil(() => attacker.status === 'idle')
     await waitUntil(() => pinned.status === 'idle')
     await sleep(30)
-    expect(reloadedAuthority.getGrant('session-attacker')).toBeUndefined()
-    expect(reloadedAuthority.getGrant(pinnedId)).toBeUndefined()
+    expect(authority1.getGrant(pinnedId)).toBeUndefined()
     expect(oldSessionDelivery).toMatchObject({ targetSessionId: 'session-attacker' })
     expect(oldPinnedDelivery.targetSessionId).toBe(pinnedId)
     expect(observed).toEqual(
@@ -1534,10 +1579,97 @@ describe('root session tools with Remote agents across paired Hosts', () => {
       ]),
     )
 
+    const restartExpiresAt = Date.now() + 180_000
+    const sessionToolsHost1 = host1.ctx.get('sessionToolsHost') as RootSessionHostPort
+    authority1.grant(
+      grant('restart-owner-caller', {
+        expiresAt: restartExpiresAt,
+        maxActiveChildren: 2,
+        maxTotalSpawns: 2,
+        maxSpawnsPerMinute: 2,
+        remainingDepth: 1,
+        childPolicy: {
+          operations: ['spawn'],
+          allowedNodeIds: ['local', 'n1', 'n2'],
+          allowedWorkspaceIds: ['ws1'],
+          maxActiveChildren: 1,
+          maxTotalSpawns: 1,
+          maxSpawnsPerMinute: 1,
+          remainingDepth: 0,
+          expiresAt: restartExpiresAt - 30_000,
+        },
+      }),
+    )
+    const activeLocalChild = (await sessionToolsHost1.spawn('restart-owner-caller', {
+      workspaceId: 'ws1',
+      requestId: 'restart-local-child',
+    })) as Record<string, unknown>
+    const activeRemoteChild = (await sessionToolsHost1.spawn('restart-owner-caller', {
+      nodeId: 'n2',
+      workspaceId: 'ws1',
+      requestId: 'restart-remote-child',
+    })) as Record<string, unknown>
+    expect(activeLocalChild).toMatchObject({ outcome: 'accepted' })
+    expect(activeRemoteChild).toMatchObject({ outcome: 'accepted' })
+    const localRestartChildId = String(activeLocalChild.sessionId)
+    const remoteRestartChildId = String(activeRemoteChild.sessionId)
+    const oldAuthority2 = host2.ctx.get('sessionSpawnAuthority') as AuthorityTestPort
+    expect(authority1.getGrant('restart-owner-caller')).toMatchObject({
+      source: 'owner',
+    })
+    expect(authority1.getGrant(localRestartChildId)).toMatchObject({ source: 'child' })
+    expect(oldAuthority2.getGrant(remoteRestartChildId)).toMatchObject({ source: 'child' })
+    expect(authority1.getGrant(triageSession)).toMatchObject({
+      source: 'automation',
+      taskId: triageTask.id,
+    })
+    expect(authority1.getPolicy(triageTask.id)?.suspended).toBe(false)
+    expect(authority1.getPolicy(retargetTask.id)?.suspended).toBe(true)
+    expect(authority1.getPolicy(pinnedTask.id)?.suspended).toBe(false)
+
+    const oldCtx1 = ctx1
+    const oldCtx2 = host2.ctx
+    const [restartedHost1, restartedHost2] = await restartRealHosts(host1, host2)
+    host1 = restartedHost1
+    host2 = restartedHost2
+    expect(host1.ctx).not.toBe(oldCtx1)
+    expect(host2.ctx).not.toBe(oldCtx2)
+    const restoredObserved: { readonly sessionId: string; readonly kinds: readonly string[] }[] = []
+    host1.ctx.on('agent/pre-step', (async (
+      payload: {
+        readonly agent?: { readonly id?: string }
+        readonly messages?: readonly { readonly source?: { readonly kind?: string } }[]
+      },
+      next: () => Promise<unknown>,
+    ) => {
+      const decision = await next()
+      restoredObserved.push({
+        sessionId: String(payload.agent?.id ?? ''),
+        kinds: (payload.messages ?? []).map((message) => String(message.source?.kind ?? 'unknown')),
+      })
+      return decision
+    }) as never)
+    const reloadedAuthority = host1.ctx.get('sessionSpawnAuthority') as AuthorityTestPort
+    expect(reloadedAuthority).not.toBe(authority1)
+    expect(host1.ctx.agents.get(pinnedId as SessionId)).toBeUndefined()
+    expect(reloadedAuthority.getGrant('restart-owner-caller')).toBeUndefined()
+    expect(reloadedAuthority.getGrant(localRestartChildId)).toBeUndefined()
+    expect(reloadedAuthority.getGrant(triageSession)).toBeUndefined()
+    expect(reloadedAuthority.getGrant(pinnedId)).toBeUndefined()
+    expect(reloadedAuthority.getPolicy(triageTask.id)?.suspended).toBe(true)
+    expect(reloadedAuthority.getPolicy(retargetTask.id)?.suspended).toBe(true)
+    expect(reloadedAuthority.getPolicy(pinnedTask.id)?.suspended).toBe(true)
+    const reloadedAuthority2 = host2.ctx.get('sessionSpawnAuthority') as AuthorityTestPort
+    expect(reloadedAuthority2).not.toBe(oldAuthority2)
+    expect(reloadedAuthority2.getGrant(remoteRestartChildId)).toBeUndefined()
+
+    reloadedAuthority.approvePolicy(retargetTask.id)
+    reloadedAuthority.approvePolicy(pinnedTask.id)
+    vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(Date.now() + 61_000)
-    await host1.schedule.run({ id: triageTask.id })
+    await host1.schedule.run({ id: retargetTask.id })
     await waitUntil(async () => {
-      const view = await host1.schedule.view({ id: triageTask.id })
+      const view = await host1.schedule.view({ id: retargetTask.id })
       const delivery = view.lastDelivery as { targetSessionId?: string } | undefined
       const sessionId = delivery?.targetSessionId
       return (
@@ -1558,18 +1690,36 @@ describe('root session tools with Remote agents across paired Hosts', () => {
         reloadedAuthority.getGrant(pinnedId) !== undefined
       )
     })
-    const freshView = await host1.schedule.view({ id: triageTask.id })
+    const freshView = await host1.schedule.view({ id: retargetTask.id })
     const freshSession = (freshView.lastDelivery as { targetSessionId: string }).targetSessionId
     expect(freshSession).not.toBe(triageSession)
     expect(freshSession).not.toBe('session-attacker')
     expect(reloadedAuthority.getGrant(freshSession)).toMatchObject({
       source: 'automation',
-      taskId: triageTask.id,
+      taskId: retargetTask.id,
     })
     expect(reloadedAuthority.getGrant(pinnedId)).toMatchObject({
       source: 'automation',
       taskId: pinnedTask.id,
     })
+    const resumedPinned = host1.ctx.agents.get(pinnedId as SessionId)
+    expect(resumedPinned).toBeDefined()
+    expect(
+      resumedPinned?.session
+        .snapshotEvents()
+        .some(
+          (event) =>
+            event.type === 'user/message' && JSON.stringify(event.data).includes('PINNED_BUSY'),
+        ),
+    ).toBe(true)
+    expect(restoredObserved).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          sessionId: pinnedId,
+          kinds: expect.arrayContaining(['schedule']),
+        }),
+      ]),
+    )
     const freshHost = host1.ctx.get('sessionToolsHost') as RootSessionHostPort
     const freshWorker = await freshHost.spawn(freshSession, {
       workspaceId: 'ws1',
