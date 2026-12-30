@@ -391,6 +391,7 @@ function probeStandaloneStore(layout: StoreLayout): StoreProbeResult {
 export class HindsightSupervisor {
   private readonly options: HindsightSupervisorOptions
   private readonly launcher: ProcessLauncher
+  private readonly cleansDetachedProcesses: boolean
   private readonly portOccupied: (host: string, port: number) => Promise<boolean>
   private readonly healthFailureThreshold: number
   private readonly healthIntervalMs: number
@@ -412,6 +413,7 @@ export class HindsightSupervisor {
   private version: string | undefined
   private stopping = false
   private startingPromise: Promise<boolean> | undefined
+  private restartCleanup: Promise<void> | undefined
 
   constructor(options: HindsightSupervisorOptions) {
     if (typeof options.rootDir !== 'string' || options.rootDir.trim() === '') {
@@ -423,6 +425,7 @@ export class HindsightSupervisor {
     this.options = options
     this.mode = options.mode
     this.launcher = options.launcher ?? defaultProcessLauncher()
+    this.cleansDetachedProcesses = options.launcher === undefined
     this.portOccupied = options.portOccupied ?? defaultPortOccupied
     this.healthFailureThreshold = Math.max(1, options.healthFailureThreshold ?? 3)
     this.healthIntervalMs = options.healthIntervalMs ?? 30_000
@@ -616,6 +619,12 @@ export class HindsightSupervisor {
   private scheduleRestart(): void {
     this.clearHealthTimer()
     this.stopOwnedProcess()
+    const layout = this.layoutValue
+    if (layout !== undefined && this.cleansDetachedProcesses) {
+      this.restartCleanup = terminateProcessesReferencingDirectory(layout.dataDir).catch(
+        () => undefined,
+      )
+    }
     this.consecutiveFailures = 0
     if (this.restartAttempts === 0) this.restartAttempts = 1
     else this.restartAttempts += 1
@@ -636,6 +645,10 @@ export class HindsightSupervisor {
   }
 
   private async restartAfterBackoff(): Promise<void> {
+    if (this.stopping || this.state !== 'restarting') return
+    const cleanup = this.restartCleanup
+    this.restartCleanup = undefined
+    if (cleanup !== undefined) await cleanup
     if (this.stopping || this.state !== 'restarting') return
     const layout = this.layoutValue
     if (layout === undefined) return
@@ -813,9 +826,15 @@ export class HindsightSupervisor {
     this.clearHealthTimer()
     this.clearRestartTimer()
     const hadChild = this.child !== undefined
+    const restartCleanup = this.restartCleanup
+    this.restartCleanup = undefined
     this.stopOwnedProcess()
     const layout = this.layoutValue
-    if (hadChild && layout !== undefined) {
+    if (
+      layout !== undefined &&
+      this.cleansDetachedProcesses &&
+      (hadChild || restartCleanup !== undefined)
+    ) {
       await terminateProcessesReferencingDirectory(layout.dataDir)
     }
     this.state = 'stopped'

@@ -96,6 +96,7 @@ export declare function clearStandaloneStoreDetachment(rootDir: string): boolean
 export declare class HindsightSupervisor {
     private readonly options;
     private readonly launcher;
+    private readonly cleansDetachedProcesses;
     private readonly portOccupied;
     private readonly healthFailureThreshold;
     private readonly healthIntervalMs;
@@ -117,6 +118,7 @@ export declare class HindsightSupervisor {
     private version;
     private stopping;
     private startingPromise;
+    private restartCleanup;
     constructor(options: HindsightSupervisorOptions);
     get modeValue(): HindsightMode;
     get storeLayout(): StoreLayout | undefined;
