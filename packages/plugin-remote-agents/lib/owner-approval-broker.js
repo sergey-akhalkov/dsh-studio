@@ -160,6 +160,14 @@ export class OwnerApprovalBroker {
     }
     browserUnavailable(requestId, message = 'system browser is not available') {
         const record = this.requireRecord(requestId);
+        const linkedProofId = record.proof?.proofId;
+        if (record.consumed || (linkedProofId !== undefined && this.consumed.has(linkedProofId))) {
+            throw new ClusterError('proof-replayed', 'owner approval was already consumed');
+        }
+        if (this.inFlight.has(`request:${requestId}`) ||
+            (linkedProofId !== undefined && this.inFlight.has(linkedProofId))) {
+            throw new ClusterError('owner-approval-pending', 'owner approval is being applied');
+        }
         try {
             this.verification.failRequest(requestId, 'missing-browser', message);
         }
@@ -203,12 +211,10 @@ export class OwnerApprovalBroker {
             throw new ClusterError('invalid-proof', 'owner verification returned no proof');
         }
         const now = this.now();
-        if (this.consumed.has(proof.proofId) ||
-            this.consumed.has(`request:${requestId}`)) {
+        if (this.consumed.has(proof.proofId) || this.consumed.has(`request:${requestId}`)) {
             throw new ClusterError('proof-replayed', 'owner proof was already consumed');
         }
-        if (this.inFlight.has(proof.proofId) ||
-            this.inFlight.has(`request:${requestId}`)) {
+        if (this.inFlight.has(proof.proofId) || this.inFlight.has(`request:${requestId}`)) {
             throw new ClusterError('owner-approval-pending', 'owner approval is being applied');
         }
         if (now > record.expiresAt || now > proof.expiresAt) {

@@ -280,6 +280,16 @@ export class OwnerApprovalBroker {
     message = 'system browser is not available',
   ): OwnerApprovalStatus {
     const record = this.requireRecord(requestId)
+    const linkedProofId = record.proof?.proofId
+    if (record.consumed || (linkedProofId !== undefined && this.consumed.has(linkedProofId))) {
+      throw new ClusterError('proof-replayed', 'owner approval was already consumed')
+    }
+    if (
+      this.inFlight.has(`request:${requestId}`) ||
+      (linkedProofId !== undefined && this.inFlight.has(linkedProofId))
+    ) {
+      throw new ClusterError('owner-approval-pending', 'owner approval is being applied')
+    }
     try {
       this.verification.failRequest(requestId, 'missing-browser', message)
     } catch {

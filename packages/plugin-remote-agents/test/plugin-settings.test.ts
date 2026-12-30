@@ -752,6 +752,9 @@ describe('ClusterPluginService settings API', () => {
       broker.authorize(handle.requestId, approvalInput, reauthorize),
     ).rejects.toMatchObject({ code: 'owner-approval-pending' })
     expect(reauthorize).not.toHaveBeenCalled()
+    expect(() => broker.browserUnavailable(handle.requestId)).toThrow(
+      expect.objectContaining({ code: 'owner-approval-pending' }),
+    )
     expect(() => broker.cancelApproval(handle.requestId)).toThrow(
       expect.objectContaining({ code: 'owner-approval-pending' }),
     )
