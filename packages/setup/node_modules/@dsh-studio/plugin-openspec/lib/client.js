@@ -5068,7 +5068,7 @@ window.__ModuleLoader__.load({
       if (state === "unavailable" || state === "draft" || state === "cancelled") {
         return { ...marks, explore: "done", plan: "done", review: "warn" };
       }
-      if (state === "implementation") {
+      if (state === "implementation" || state === "ready") {
         return {
           ...marks,
           explore: "done",
@@ -5106,7 +5106,9 @@ window.__ModuleLoader__.load({
       const overlay = review?.overlay;
       if (canonical === "pass") {
         const complete = session.change.totalTasks > 0 && session.change.completedTasks >= session.change.totalTasks;
-        if (!complete) return "implementation";
+        if (!complete) {
+          return session.change.completedTasks > 0 ? "implementation" : "ready";
+        }
         return session.integration?.state === "pass" ? "done" : "verification";
       }
       if (overlay === "reviewing") return "reviewing";
@@ -5128,6 +5130,7 @@ window.__ModuleLoader__.load({
       if (state === "unavailable") return "life.unavailableStatus";
       if (state === "draft") return "life.draftStatus";
       if (state === "cancelled") return "life.cancelledStatus";
+      if (state === "ready") return "life.readyStatus";
       if (state === "implementation") return "life.applyingStatus";
       if (state === "verification") return "life.verifyingStatus";
       if (state === "done") return "life.doneStatus";
@@ -5247,7 +5250,7 @@ window.__ModuleLoader__.load({
         if (name === void 0) return;
         handoff?.draft(sessionId, repairDraft("repair-findings", name));
       };
-      const badgeKey = state === "reviewing" ? "review.reviewing" : state === "findings" ? "review.findingsState" : state === "stale" ? "review.stale" : state === "unavailable" || state === "draft" ? "review.unavailable" : state === "cancelled" ? "review.cancelled" : state === "implementation" || state === "verification" ? "review.pass" : state === "done" ? "life.phase.done" : state === "pending" ? "review.pending" : "";
+      const badgeKey = state === "reviewing" ? "review.reviewing" : state === "findings" ? "review.findingsState" : state === "stale" ? "review.stale" : state === "unavailable" || state === "draft" ? "review.unavailable" : state === "cancelled" ? "review.cancelled" : state === "ready" || state === "implementation" || state === "verification" ? "review.pass" : state === "done" ? "life.phase.done" : state === "pending" ? "review.pending" : "";
       const actionButton = (label, handler, variant = "ghost") => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
         "button",
         {
@@ -5292,7 +5295,7 @@ window.__ModuleLoader__.load({
               state === "cancelled" ? t("life.restart") : t("review.retry"),
               () => act("retry-review")
             ) : null,
-            state === "implementation" || state === "verification" || state === "done" ? actionButton(t("life.openPlan"), () => open()) : null,
+            state === "ready" || state === "implementation" || state === "verification" || state === "done" ? actionButton(t("life.openPlan"), () => open()) : null,
             state === "implementation" || state === "verification" ? actionButton(t("life.openTasks"), () => open("tasks")) : null
           ] })
         ] })
