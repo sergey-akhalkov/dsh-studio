@@ -206,23 +206,23 @@ A complete synthetic example — aggregates, a repository condition, and a synth
 ```markdown
 ## What
 
-The dependency panel renders a blank range cell when a package manifest declares no Node runtime
-window, so a reader cannot tell an undeclared window from an unloaded panel.
+The Dependencies settings page renders an empty repository list when the Host returns no local Git
+repositories, so a reader cannot tell an empty registry from an unloaded status.
 
 ## Evidence
 
 Two completed windows and three direct owner corrections name the same trigger. The
-synthetic condition: a manifest without an `engines.node` field renders the blank cell.
+synthetic condition: a status payload with no repositories renders an empty list without a message.
 
 ## Proposed change
 
-Render `not declared` when the manifest has no `engines.node` field; the change belongs in
-`packages/plugin-dependencies/src/client/page.tsx`, where the row's range cell is rendered.
+Render the empty-registry message when the status payload has no repositories; the change belongs in
+`packages/plugin-dependencies/src/client/page.tsx`, where the repository list is rendered.
 
 ## Acceptance
 
-The fixture `packages/plugin-dependencies/test/acceptance.test.ts` gains a manifest without an
-`engines.node` field and expects `not declared`; the fixture fails before the change and passes after
+The fixture `packages/plugin-dependencies/test/client/page.test.ts` gains a status payload with an
+empty repository list and expects the message; the fixture fails before the change and passes after
 it.
 
 ## Environment

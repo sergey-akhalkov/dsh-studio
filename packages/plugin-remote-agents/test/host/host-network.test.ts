@@ -399,7 +399,14 @@ describe('remote-agents Host network composition', () => {
     expect(n2.networkPort).toBe(port2)
     expect(n1.discoveryListening).toBe(true)
     await waitUntil(() => n1.cluster.status().activeLeader)
-    await waitUntil(() => n2.cluster.status().leaderId === 'n1')
+    await waitUntil(() => {
+      const snapshot = n2.leadershipSnapshot()
+      return (
+        n2.cluster.status().leaderId === 'n1' &&
+        snapshot.quorum === true &&
+        snapshot.leaderNodeId === 'n1'
+      )
+    })
     expect(n1.leadershipSnapshot()).toMatchObject({
       activeLeader: true,
       quorum: true,
