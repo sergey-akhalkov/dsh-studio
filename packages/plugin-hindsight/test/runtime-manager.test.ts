@@ -124,6 +124,9 @@ describe('Hindsight runtime manager', () => {
     expect(calls.some((call) => call.args[0] === 'daemon')).toBe(false)
     expect(calls.some((call) => call.args.includes('hindsight-embed==1.2.0'))).toBe(true)
     expect(calls.some((call) => call.args.includes('hindsight-api==1.2.0'))).toBe(true)
+    expect(
+      calls.some((call) => call.args[0] === 'venv' && call.args.includes('--relocatable')),
+    ).toBe(true)
   })
 
   it('rejects a candidate whose files no longer match the checksummed manifest', async () => {

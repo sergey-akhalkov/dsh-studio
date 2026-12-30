@@ -115,6 +115,25 @@ function makeProof(
   return { ...unsigned, signature: owner.sign(canonicalOwnerProofMessage(unsigned)), ...mutate }
 }
 
+function makeInitializeProof(
+  subject: PluginSettingsUpdateSubject,
+  proofId: string,
+  actorNodeId = 'pc-1',
+): OwnerProof {
+  const unsigned: OwnerProof = {
+    version: 1,
+    proofId,
+    nonce: `nonce-${proofId}`,
+    credentialId: OWNER_CREDENTIAL,
+    ...pluginInitializationSettingsProofBinding(CLUSTER, subject, actorNodeId),
+    issuedAt: 1000,
+    expiresAt: 2000,
+    userVerified: true,
+    signature: 'pending',
+  }
+  return { ...unsigned, signature: owner.sign(canonicalOwnerProofMessage(unsigned)) }
+}
+
 function command(
   subject: PluginSettingsUpdateSubject,
   proof: OwnerProof,
@@ -755,6 +774,38 @@ describe('ClusterPluginService settings API', () => {
     })
     expect(propose).toHaveBeenCalledTimes(1)
     expect(state.ownerTrust.consumedProofIds).toContain(`initialize-proof-${handle.requestId}`)
+  })
+
+  it('rejects initialization proofs for another namespace or schema version at service and reducer', async () => {
+    const h = settingsHarness()
+    for (const subject of [
+      { ...VALID_SUBJECT, namespace: 'other-plugin' },
+      { ...VALID_SUBJECT, schemaVersion: 2 },
+    ]) {
+      const proof = makeInitializeProof(
+        subject,
+        `bad-init-${subject.namespace}-${subject.schemaVersion}`,
+      )
+      await expect(
+        h.service.setPluginSettings({
+          namespace: subject.namespace,
+          schemaVersion: subject.schemaVersion,
+          value: subject.value,
+          expectedRevision: 0,
+          proof,
+        }),
+      ).rejects.toMatchObject({ code: 'binding-mismatch' })
+      const before = makeState()
+      const after = await applyPluginSettingsCommand(
+        before,
+        { index: 1, term: 1, command: command(subject, proof) },
+        command(subject, proof),
+        CONFIG,
+        verifier,
+      )
+      expect(after).toBe(before)
+    }
+    expect(h.propose).not.toHaveBeenCalled()
   })
 
   it('refuses a settings proof revoked by the shared approval revocation checker', async () => {

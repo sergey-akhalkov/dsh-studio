@@ -1,4 +1,5 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -135,6 +136,57 @@ describe('Hindsight supervisor', () => {
     await second.supervisor.start()
     expect(second.supervisor.storeLayout?.activationId).not.toBe(layout?.activationId)
     expect(second.supervisor.storeLayout?.dataDir).not.toBe(layout?.dataDir)
+  })
+
+  it.skipIf(
+    spawnSync(process.env.PYTHON ?? 'python', ['--version'], { stdio: 'ignore' }).status !== 0,
+  )('keeps a verified runtime tree free of Python bytecode cache files', async () => {
+    const root = tempDir()
+    const runtimeDirectory = join(root, 'runtime')
+    mkdirSync(runtimeDirectory, { recursive: true })
+    writeFileSync(join(runtimeDirectory, 'helper_mod.py'), 'VALUE = 1\n')
+    const script = join(root, 'server.py')
+    writeFileSync(
+      script,
+      [
+        'import json, sys',
+        'from http.server import BaseHTTPRequestHandler, HTTPServer',
+        'sys.path.insert(0, sys.argv[1])',
+        'import helper_mod',
+        'class Handler(BaseHTTPRequestHandler):',
+        '    def log_message(self, *args): pass',
+        '    def do_GET(self):',
+        '        body = {"version": "1.2.0"} if self.path == "/version" else {"status": "healthy", "database": "connected"}',
+        '        raw = json.dumps(body).encode()',
+        '        self.send_response(200)',
+        '        self.send_header("content-type", "application/json")',
+        '        self.send_header("content-length", str(len(raw)))',
+        '        self.end_headers()',
+        '        self.wfile.write(raw)',
+        'HTTPServer(("127.0.0.1", int(sys.argv[2])), Handler).serve_forever()',
+      ].join('\n'),
+      'utf8',
+    )
+    const probe = createServer()
+    await new Promise<void>((resolvePromise) => probe.listen(0, '127.0.0.1', resolvePromise))
+    const port = (probe.address() as AddressInfo).port
+    await new Promise<void>((resolvePromise) => probe.close(() => resolvePromise()))
+    const supervisor = new HindsightSupervisor({
+      rootDir: root,
+      mode: 'cluster',
+      port,
+      runtimeVersion: '1.2.0',
+      runtimeDirectory,
+      processCommand: process.env.PYTHON ?? 'python',
+      processArgs: [script, runtimeDirectory, String(port)],
+      healthIntervalMs: 0,
+    })
+    try {
+      expect(await supervisor.start()).toMatchObject({ state: 'ready' })
+      expect(existsSync(join(runtimeDirectory, '__pycache__'))).toBe(false)
+    } finally {
+      await supervisor.stop()
+    }
   })
 
   it('restarts its own process with bounded exponential backoff and caps the delay', async () => {

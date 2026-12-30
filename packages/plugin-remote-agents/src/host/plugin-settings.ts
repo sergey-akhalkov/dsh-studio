@@ -209,6 +209,8 @@ export function pluginInitializationSettingsProofBinding(
       kind: 'hindsight.initialize',
       clusterId,
       targetNode: actorNodeId,
+      namespace: subject.namespace,
+      schemaVersion: subject.schemaVersion,
       settings: subject.value,
       expectedRevision: subject.expectedRevision,
     }),
@@ -277,6 +279,12 @@ export async function applyPluginSettingsCommand<T extends PluginSettingsCarrier
   if (subject.expectedRevision !== currentRevision) return state
 
   const proof = command.proof
+  if (
+    proof.action === 'hindsight.initialize' &&
+    (subject.namespace !== 'hindsight-memory' || subject.schemaVersion !== 1)
+  ) {
+    return state
+  }
   const binding =
     proof.action === 'hindsight.initialize'
       ? pluginInitializationSettingsProofBinding(config.clusterId, subject, command.actorNodeId)

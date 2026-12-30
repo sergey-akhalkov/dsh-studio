@@ -304,6 +304,10 @@ export class ClusterPluginService {
         const initializationProof = typeof proof === 'object' &&
             proof !== null &&
             proof.action === 'hindsight.initialize';
+        if (initializationProof &&
+            (input.namespace !== 'hindsight-memory' || input.schemaVersion !== 1)) {
+            throw new ClusterError('binding-mismatch', 'owner proof does not match this settings update');
+        }
         const binding = initializationProof
             ? pluginInitializationSettingsProofBinding(base.clusterId, subject, base.nodeId)
             : pluginSettingsProofBinding(base.clusterId, subject, base.nodeId);

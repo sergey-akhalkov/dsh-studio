@@ -416,6 +416,7 @@ async function verifyCandidateOnTemporaryDatabase(context: RuntimeCandidateConte
     HINDSIGHT_DATA_DIR: context.tempDatabaseDirectory,
     HINDSIGHT_API_RUN_MIGRATIONS_ON_STARTUP: 'true',
     HINDSIGHT_API_WORKER_ENABLED: 'false',
+    PYTHONDONTWRITEBYTECODE: '1',
   }
   const child = spawn(apiExecutable, ['--host', '127.0.0.1', '--port', String(port)], {
     cwd: context.directory,
@@ -686,7 +687,15 @@ export class RuntimeManager {
     const venvDir = join(stageDir, 'venv')
     const venv = await this.runner.run(
       uv.path,
-      ['venv', venvDir, '--python', pythonVersion, '--python-preference', 'only-managed'],
+      [
+        'venv',
+        venvDir,
+        '--python',
+        pythonVersion,
+        '--python-preference',
+        'only-managed',
+        '--relocatable',
+      ],
       { cwd: stageDir, env: uvEnv },
     )
     if (venv.code !== 0) {

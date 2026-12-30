@@ -392,6 +392,7 @@ export class HindsightSupervisor {
             HINDSIGHT_API_ENABLE_DOCUMENT_EXPORT_API: 'true',
             HINDSIGHT_API_ENABLE_DOCUMENT_IMPORT_API: 'true',
             HINDSIGHT_API_WORKER_ENABLED: 'true',
+            PYTHONDONTWRITEBYTECODE: '1',
         };
     }
     launchProcess(layout) {

@@ -1024,6 +1024,8 @@ export class HindsightSettingsWorkflow {
             kind: 'hindsight.initialize',
             clusterId: this.options.clusterId,
             targetNode,
+            namespace: HINDSIGHT_SETTINGS_NAMESPACE,
+            schemaVersion: 1,
             settings,
             expectedRevision,
           }),

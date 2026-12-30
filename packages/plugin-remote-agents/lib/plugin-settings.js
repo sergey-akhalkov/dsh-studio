@@ -138,6 +138,8 @@ export function pluginInitializationSettingsProofBinding(clusterId, subject, act
             kind: 'hindsight.initialize',
             clusterId,
             targetNode: actorNodeId,
+            namespace: subject.namespace,
+            schemaVersion: subject.schemaVersion,
             settings: subject.value,
             expectedRevision: subject.expectedRevision,
         }),
@@ -191,6 +193,10 @@ export async function applyPluginSettingsCommand(state, _entry, commandInput, co
     if (subject.expectedRevision !== currentRevision)
         return state;
     const proof = command.proof;
+    if (proof.action === 'hindsight.initialize' &&
+        (subject.namespace !== 'hindsight-memory' || subject.schemaVersion !== 1)) {
+        return state;
+    }
     const binding = proof.action === 'hindsight.initialize'
         ? pluginInitializationSettingsProofBinding(config.clusterId, subject, command.actorNodeId)
         : pluginSettingsProofBinding(config.clusterId, subject, command.actorNodeId);
