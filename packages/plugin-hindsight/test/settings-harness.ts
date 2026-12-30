@@ -88,6 +88,7 @@ export class MemorySettingsCluster implements HindsightClusterSettingsPort {
 export class FakeCredentialStore implements HindsightCredentialStorePort {
   readonly values = new Map<'llm' | 'git', string>()
   failWrite = false
+  writeGate: Promise<void> | undefined
   writes: Array<'llm' | 'git'> = []
 
   status(kind: 'llm' | 'git'): HindsightCredentialView {
@@ -102,6 +103,7 @@ export class FakeCredentialStore implements HindsightCredentialStorePort {
 
   async write(kind: 'llm' | 'git', value: string): Promise<void> {
     this.writes.push(kind)
+    if (this.writeGate !== undefined) await this.writeGate
     if (this.failWrite) throw new Error('synthetic credential store failure')
     this.values.set(kind, value)
   }
