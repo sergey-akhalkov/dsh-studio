@@ -83,7 +83,8 @@ Covered scenarios:
   user tasks/data and unregistering tools, replacement/shutdown untouched.
 - `admission.test.ts`: tool schemas, bootstrap-only task prompt, valid in-window admission ignoring
   model-supplied values and recording `started` before instructions, 15-minute boundary and late
-  delivery after restart, manual-run refusal (`not-scheduled-occurrence`), missing session/no
+  delivery after restart, manual-run admission as a separate occurrence without moving the schedule,
+  missing session/no
   history/history error/ambiguity refusals without instructions, replay and existing-escalation
   refusals, cluster leader-only/active-leader authorization, blocked modes vs confirmed standalone,
   finish outcomes with filtered string links, idempotent finish, other-session isolation, interrupted

@@ -75,7 +75,7 @@ describe('maintenance prompt asset', () => {
     ])
   })
 
-  it('requires evidence-backed replacement issues without automatic removal', () => {
+  it('requires mandatory evidence-backed replacement research without automatic removal', () => {
     expectAll(maintenance, [
       /`dependencies`/,
       /issue/i,
@@ -85,6 +85,20 @@ describe('maintenance prompt asset', () => {
       /cost/i,
       /acceptance criteria/i,
       /do not automatically remove|never automatically remove|no automatic removal/i,
+      /every maintenance run/i,
+      /dedicated replacement review/i,
+      /own code/i,
+      /not only dependency manifests/i,
+      /external third-party library, framework, or tool/i,
+      /popular/i,
+      /widely adopted/i,
+      /actively maintained/i,
+      /well-tested/i,
+      /usage, release activity, documentation, and test coverage/i,
+      /adoption and maintenance evidence/i,
+      /proposed alternative with its popularity and maintenance evidence/i,
+      /record that conclusion/i,
+      /do not create an empty issue/i,
     ])
   })
 

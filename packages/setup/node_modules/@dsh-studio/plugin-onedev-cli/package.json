@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-onedev-cli",
-  "version": "11.0.0-rc121",
+  "version": "11.0.0-rc123",
   "description": "OneDev CLI workflow: managed tod runtime, sanitized configuration status, bounded argv execution, change-request status and on-demand upstream capability guidance",
   "license": "MIT",
   "icon": "./icon.svg",
@@ -35,17 +35,17 @@
     "@deepseek-ai/schemastery": "~3.18.5"
   },
   "engines": {
-    "dsh": ">=0.4.0-rc.1"
+    "dsh": ">=0.4.0-rc.2"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.3.0"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.3.0",
-    "@deepseek-ai/dsh-experimental-forge": "0.4.0-rc.1",
-    "@deepseek-ai/dsh-experimental-forge-session": "0.4.0-rc.1",
-    "@deepseek-ai/dsh-skill": "0.4.0-rc.1",
-    "@deepseek-ai/dsh-tools": "0.4.0-rc.1"
+    "@deepseek-ai/dsh-experimental-forge": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-experimental-forge-session": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-skill": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-tools": "0.4.0-rc.2"
   },
   "dsh": {
     "bundle": {

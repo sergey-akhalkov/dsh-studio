@@ -6,7 +6,7 @@ import { decidePlacement, placementServiceAvailable, } from './placement.js';
 import { bootstrapPrompt, escalationPrompt, isBootstrapPrompt, maintenancePrompt, promptHash, taskTitleFor, } from './prompts.js';
 import { defaultGitRunner, resolveRepositoryInventory, } from './repositories.js';
 import { ACCEPTANCE_WINDOW_MS, buildTiming, isExpectedOccurrence, isValidTimeZone, localTimeZone, nextOccurrence, occurrencesUpTo, scheduleRevision, } from './schedule-rule.js';
-import { occurrenceKey, readBindings, readIntents, readJournal, withStateLock, writeBindings as writeBindingsFile, writeIntents as writeIntentsFile, writeJournal as writeJournalFile, } from './state.js';
+import { manualOccurrenceKey, occurrenceKey, readBindings, readIntents, readJournal, withStateLock, writeBindings as writeBindingsFile, writeIntents as writeIntentsFile, writeJournal as writeJournalFile, } from './state.js';
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -1243,6 +1243,7 @@ export class DependenciesRuntime {
                 return this.refusal('invalid-delivery', 'The Schedule receipt time is invalid.');
             }
             const scheduledIso = new Date(scheduledMs).toISOString();
+            const scheduledOccurrence = isExpectedOccurrence(binding.frequency, binding.timeZone, binding.anchorAt, scheduledMs);
             const base = {
                 repoId: binding.repoId,
                 repository: binding.title,
@@ -1250,25 +1251,12 @@ export class DependenciesRuntime {
                 scheduleRevision: binding.scheduleRevision,
                 sessionId,
                 messageId: record.messageId,
+                ...(scheduledOccurrence ? {} : { trigger: 'manual' }),
             };
-            const key = occurrenceKey(binding.repoId, scheduledMs);
-            if (!isExpectedOccurrence(binding.frequency, binding.timeZone, binding.anchorAt, scheduledMs)) {
-                if (journal.occurrences[key] === undefined && journal.escalations[key] === undefined) {
-                    const occurrence = {
-                        occurrenceKey: key,
-                        ...base,
-                        state: 'skipped',
-                        reason: 'not-scheduled-occurrence',
-                        scope: 'local',
-                        localEvidence: true,
-                        updatedAt: nowIso,
-                    };
-                    this.persistJournalChange(stateDir, journal, {
-                        occurrences: { ...journal.occurrences, [key]: occurrence },
-                    });
-                }
-                return this.refusal('not-scheduled-occurrence', 'This delivery does not match a scheduled maintenance occurrence.');
-            }
+            const manual = !scheduledOccurrence;
+            const key = manual
+                ? manualOccurrenceKey(binding.repoId, scheduledMs)
+                : occurrenceKey(binding.repoId, scheduledMs);
             const existingOccurrence = journal.occurrences[key];
             const existingEscalation = journal.escalations[key];
             const promotable = existingOccurrence !== undefined &&
@@ -1357,6 +1345,7 @@ export class DependenciesRuntime {
                 occurrenceKey: key,
                 repository: binding.title,
                 scheduledAt: scheduledIso,
+                ...(manual ? { manual: true } : {}),
                 instructions: maintenancePrompt(),
             };
         });

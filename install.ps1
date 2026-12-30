@@ -148,7 +148,7 @@ $ErrorActionPreference = 'Stop'
 # BEGIN REPOSITORY METADATA
 # Kept in sync with dsh.json by scripts/validate-repo.ts. A standalone copy of
 # this script has no repository to read these from.
-$DshEngineRange = '>=0.4.0-rc.1'
+$DshEngineRange = '>=0.4.0-rc.2'
 $ShippedBundles = @(
   '@deepseek-ai/dsh-experimental-tool-worktree',
   '@deepseek-ai/dsh-experimental-plugin-market-bundle',

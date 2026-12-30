@@ -16,8 +16,11 @@ Dependencies; there is no dashboard, right-sidebar tab, or composer handoff.
 
 - Creates real dependency-update pull requests with the required code adaptation, lockfile and
   generated-output updates, and the repository's checks; no empty PR when nothing changed.
-- Files evidence-backed issues with the `dependencies` label proposing maintained replacements
-  for bespoke implementations, without removing the bespoke code.
+- In every run, also performs a dedicated review of the repository's own code (not just dependency
+  manifests) for bespoke implementations replaceable by popular, widely adopted, actively
+  maintained, well-tested third-party libraries or tools, with current adoption/maintenance
+  evidence. Files evidence-backed issues with the `dependencies` label, without removing the
+  bespoke code; when no credible candidate is found it records that conclusion and opens no issue.
 - Continues open update PRs while preserving human changes, handles closed PRs by their stated
   closure reason, and reuses an existing Renovate/Dependabot PR instead of duplicating it.
 - Never merges, enables auto-merge, publishes releases, or tags.
@@ -39,7 +42,9 @@ selected automatically. A repository's own policy may only narrow these rules.
 
 Each run starts with a small bootstrap prompt that only calls `dependencies_admit`. The Host
 derives the occurrence itself, records it, and returns the full maintenance instructions only
-after admission; late or manual runs outside the scheduled window are refused and never catch up.
+after admission; late scheduled runs outside the window are refused and never catch up. An
+explicit manual Run now starts maintenance immediately as a separate manual occurrence without
+moving or consuming the next scheduled occurrence.
 `dependencies_finish` records the outcome. The local journal allows at most one admitted start per
 occurrence on that PC; across PCs duplicate external effects are reconciled through stable keys and
 forge search, without a cluster-wide single-start guarantee.

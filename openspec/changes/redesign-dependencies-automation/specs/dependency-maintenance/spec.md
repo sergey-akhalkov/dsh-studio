@@ -130,7 +130,7 @@ On plugin disable or removal the plugin SHALL pause or remove every task it owns
 
 ### Requirement: Weekly PR and replacement-issue outputs
 
-A scheduled run SHALL prepare real dependency-update pull requests with required code adaptation, lockfile and generated-output updates, and repository checks. It SHALL file evidence-backed issues with the `dependencies` label proposing maintained replacements. It MUST NOT merge pull requests, publish releases, or create an empty update PR.
+A scheduled run SHALL prepare real dependency-update pull requests with required code adaptation, lockfile and generated-output updates, and repository checks. In every maintenance run it SHALL conduct a dedicated replacement review of the repository's own code, not only dependency manifests, for concrete bespoke implementations replaceable by an external third-party library, framework, or tool; it SHALL consider only popular, widely adopted, actively maintained, and well-tested alternatives with current adoption and maintenance evidence. It SHALL file or update evidence-backed issues with the `dependencies` label proposing credible replacements and record the review conclusion when none is found, without opening an empty issue. It MUST NOT merge pull requests, publish releases, or create an empty update PR.
 
 #### Scenario: Dependency update PR
 
@@ -139,13 +139,18 @@ A scheduled run SHALL prepare real dependency-update pull requests with required
 
 #### Scenario: Replacement issue
 
-- **WHEN** a concrete bespoke implementation has a maintained alternative with evidence of coverage and remaining gaps
+- **WHEN** a concrete bespoke implementation has a popular, widely adopted, actively maintained, well-tested third-party alternative with evidence of coverage and remaining gaps
 - **THEN** the run files or updates an issue with the `dependencies` label in the affected repository
+
+#### Scenario: Replacement review runs every time
+
+- **WHEN** any maintenance run finishes dependency updates
+- **THEN** it performs the dedicated replacement review of the repository's own code and records the findings; when a credible candidate exists it files or updates the issue, otherwise it records the no-candidate conclusion without an empty issue
 
 #### Scenario: No update available
 
-- **WHEN** no dependency update or replacement idea needs publishing
-- **THEN** no empty PR is opened and the run records its checks
+- **WHEN** no dependency update or credible replacement candidate needs publishing
+- **THEN** no empty PR or issue is opened and the run records its checks and replacement review conclusion
 
 #### Scenario: No merge or release
 
@@ -263,17 +268,22 @@ The plugin SHALL guarantee at most one admitted start per occurrence within one 
 
 ### Requirement: Acceptance window
 
-A scheduled occurrence SHALL be admitted only within a bounded window after its scheduled instant. A late delivery outside the window, including after a restart, SHALL be recorded skipped with its reason and MUST return no maintenance instructions. A manual Run now without an admissible scheduled occurrence SHALL be refused the same way and never used as catch-up.
+A scheduled occurrence SHALL be admitted only within a bounded window after its scheduled instant. A late delivery outside the window, including after a restart, SHALL be recorded skipped with its reason and MUST return no maintenance instructions. An explicit manual Run now SHALL be admitted as a separate manual occurrence with its own journal key and maintenance instructions when placement authorization and single-start checks pass; it MUST NOT consume or move the next scheduled occurrence, count as a scheduled miss, or become catch-up.
 
 #### Scenario: Late delivery is not caught up
 
 - **WHEN** Schedule delivers an occurrence after the allowed start window, including after a restart
 - **THEN** the Host records the occurrence as skipped and returns no maintenance instructions
 
-#### Scenario: Manual run outside the window
+#### Scenario: Manual run starts maintenance
 
-- **WHEN** an owner triggers Run now outside an admissible scheduled occurrence window
-- **THEN** the delivery is refused and recorded skipped without starting maintenance
+- **WHEN** an owner triggers Run now outside a scheduled occurrence window
+- **THEN** the Host admits a manual occurrence, records it separately with trigger `manual`, returns maintenance instructions, and leaves the next scheduled occurrence unchanged
+
+#### Scenario: Manual run is not a scheduled miss
+
+- **WHEN** a manual occurrence starts or finishes
+- **THEN** it does not satisfy, skip, or escalate any scheduled occurrence
 
 ### Requirement: Standalone missed occurrences
 

@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-rtk",
-  "version": "11.0.0-rc121",
+  "version": "11.0.0-rc123",
   "description": "RTK token workflow: a managed fresh rtk CLI plus automatic output compression before shell results enter context",
   "license": "MIT",
   "icon": "./icon.svg",
@@ -34,16 +34,16 @@
     "fflate": "0.8.3"
   },
   "engines": {
-    "dsh": ">=0.4.0-rc.1"
+    "dsh": ">=0.4.0-rc.2"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.3.0"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.3.0",
-    "@deepseek-ai/dsh-skill": "0.4.0-rc.1",
-    "@deepseek-ai/dsh-system-prompt": "0.4.0-rc.1",
-    "@deepseek-ai/dsh-tools": "0.4.0-rc.1"
+    "@deepseek-ai/dsh-skill": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-system-prompt": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-tools": "0.4.0-rc.2"
   },
   "dsh": {
     "bundle": {

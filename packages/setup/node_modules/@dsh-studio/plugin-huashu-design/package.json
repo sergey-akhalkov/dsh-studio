@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-huashu-design",
-  "version": "11.0.0-rc121",
+  "version": "11.0.0-rc123",
   "description": "English catalog entry and interface contract for the pinned third-party huashu-design 3.5.0 skill (MIT, by 花叔, github.com/alchaincyf/huashu-design): an English description and trigger words, a working-language directive, a DSH interface contract over the installed upstream body, and a bounded always-on interface rule; alwaysOn: false keeps the installed skill and contract and drops only the section",
   "license": "MIT",
   "icon": "./icon.svg",
@@ -27,17 +27,17 @@
     "cordis.fragment.yml"
   ],
   "engines": {
-    "dsh": ">=0.4.0-rc.1"
+    "dsh": ">=0.4.0-rc.2"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.3.0"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.3.0",
-    "@deepseek-ai/dsh-llm": "0.4.0-rc.1",
-    "@deepseek-ai/dsh-scope": "0.4.0-rc.1",
-    "@deepseek-ai/dsh-skill": "0.4.0-rc.1",
-    "@deepseek-ai/dsh-system-prompt": "0.4.0-rc.1"
+    "@deepseek-ai/dsh-llm": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-scope": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-skill": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-system-prompt": "0.4.0-rc.2"
   },
   "dsh": {
     "bundle": {
