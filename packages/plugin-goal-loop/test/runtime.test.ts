@@ -687,22 +687,38 @@ describe('independent validation of model stops', () => {
     expect(nextTurn.kind).toBe('deny')
   })
 
-  it('caches an invalid stop verdict for the same goal revision and reason', async () => {
+  it('reviews every repeated block proposal freshly with current validator evidence', async () => {
     const h = new Harness()
-    h.validator = async () => ({
-      kind: 'continue',
-      reason: 'Not blocked.',
-      nextAction: 'Use a different diagnostic command.',
-    })
+    await h.advance(0)
+    let calls = 0
+    h.validator = async () => {
+      calls += 1
+      return calls === 1
+        ? {
+            kind: 'continue',
+            reason: 'Not blocked.',
+            nextAction: 'Use a different diagnostic command.',
+          }
+        : { kind: 'stop', reason: 'Only the owner can enter the MFA code now.' }
+    }
     const exec = {
       name: 'update_goal',
       agent: h.agent,
       arguments: { action: 'blocked', blocked_reason: 'same failure' },
     } as never
     const next = async () => ({ kind: 'enter', messages: [] }) as never
-    await h.runtime.preTool(exec, next)
-    await h.runtime.preTool(exec, next)
+    const first = await h.runtime.preTool(exec, next)
     expect(h.validateCalls).toHaveLength(1)
+    expect(first.kind).toBe('deny')
+    if (first.kind === 'deny') expect(first.reason).toContain('Use a different diagnostic command.')
+    expect(h.current.phase).toBe('active')
+
+    const second = await h.runtime.preTool(exec, next)
+    expect(h.validateCalls).toHaveLength(2)
+    expect(second.kind).toBe('deny')
+    if (second.kind === 'deny') expect(second.reason).toContain('waiting for the user')
+    expect(h.blocks[0]?.reason.code).toBe('validated-stop')
+    expect(h.current.phase).toBe('blocked')
   })
 
   it('refuses a stop when the validator is unavailable', async () => {
