@@ -3,7 +3,7 @@
 - **Reviewer**: Codex (`subagent_codex`), fresh independent read-only sessions
 - **Preferred reviewer**: Codex (`subagent_codex`); **actual reviewer**: Codex (`subagent_codex`); no fallback
 - **Session**: fresh subagent sessions per round (no UUID exposed)
-- **Reviewed commit**: `094f29b5e`
+- **Reviewed Commit**: 094f29b5e
 - **Verdict**: PASS
 - **Findings**: none in round 3; rounds 1–2 must-fix findings closed
 - **Redaction**: reviewer requests and reviewed artifacts contained no credentials, tokens, keys or secret values; no redaction was required
