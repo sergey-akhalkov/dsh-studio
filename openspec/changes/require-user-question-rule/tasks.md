@@ -30,7 +30,7 @@
   task-scoped simplification pass over the changed guidance, metadata and tests, keep
   behavior/contracts/tests, and record the result or "no safe task-scoped simplification" in the
   task progress note without adding an artifact.
-- [ ] 1.3 Lane review — a fresh read-only reviewer checks tasks 1.1–1.2 against the delta specs and
+- [x] 1.3 Lane review — a fresh read-only reviewer checks tasks 1.1–1.2 against the delta specs and
   design, confirms the precedence wording, universal rule conditions, marker, budget, metadata and
   test evidence, and records PASS or blockers in
   `openspec/changes/require-user-question-rule/reviews/lane-1.md`.
