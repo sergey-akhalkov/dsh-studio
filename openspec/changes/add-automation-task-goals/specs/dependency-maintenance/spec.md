@@ -53,7 +53,7 @@ A refused admission SHALL leave no goal for the refused occurrence. A Goal Servi
 
 ### Requirement: Occurrence survives continuable goal turns
 
-A `started` occurrence SHALL remain `started` across a normal or technical `turn/end` while the session's matching goal has phase `active`, or phase `blocked` with reason `validated-stop` while waiting for the user. A foreign goal MUST NOT be treated as the matching goal.
+A `started` occurrence SHALL remain `started` across a normal or technical `turn/end` while its matching goal remains recoverable under goal-loop's durable continuation classification, or while the goal is blocked at `validated-stop` waiting for the user. Recoverable technical pauses and retryable `queue-failed`/`prompt-rejected` blocks count as continuation. A foreign goal MUST NOT be treated as the matching goal.
 
 #### Scenario: Normal turn end preserves an active occurrence
 
@@ -64,6 +64,12 @@ A `started` occurrence SHALL remain `started` across a normal or technical `turn
 
 - **WHEN** the turn ends from `max-tokens`, provider error, or a technical abort while the matching goal remains recoverable
 - **THEN** the occurrence remains `started` and goal-loop recovery continues the same occurrence
+
+#### Scenario: Technical pause and retryable block preserve continuation
+
+- **WHEN** the stock driver pauses a cancelled goal round or blocks it with `queue-failed` or `prompt-rejected`
+- **THEN** the occurrence remains `started` while the matching goal is classified recoverable
+- **AND** resumed goal rounds can still record `dependencies_finish`
 
 #### Scenario: Validated stop waits without losing the occurrence
 
@@ -81,6 +87,11 @@ An owner Stop, owner pause, clear, terminal round limit, or matching-goal comple
 - **THEN** the still-started occurrence becomes `unknown` with reason `interrupted`
 - **AND** a later Schedule delivery does not resume that goal or rerun the occurrence
 
+#### Scenario: Owner Stop during the initial admitted turn survives restart
+
+- **WHEN** the owner abort occurs before any goal-round attempt, the host restarts with the durable goal phase still active, and the occurrence interruption was not yet persisted
+- **THEN** durable owner-stop provenance prevents goal continuation, the occurrence becomes `unknown` with reason `interrupted`, and no resumed round runs maintenance
+
 #### Scenario: Completion without finish is interrupted
 
 - **WHEN** the matching goal becomes `complete` or is cleared while the occurrence is still `started`
@@ -88,7 +99,7 @@ An owner Stop, owner pause, clear, terminal round limit, or matching-goal comple
 
 ### Requirement: Restart recovery keeps the same occurrence
 
-On Host startup or reconciliation, a `started` occurrence from a previous Host process whose session has a persisted matching goal in phase `active` or `blocked` with `validated-stop` SHALL remain `started`. The resumed standard goal round SHALL record `dependencies_finish` for that same occurrence once, without a second admission or start. A started occurrence without a recoverable matching goal SHALL become `unknown` with reason `interrupted`.
+On Host startup or reconciliation, a `started` occurrence from a previous Host process whose session has a persisted matching goal classified recoverable by goal-loop SHALL remain `started`. The resumed standard goal round SHALL record `dependencies_finish` for that same occurrence once, without a second admission or start.
 
 #### Scenario: Restart during admitted work resumes and finishes
 
@@ -96,28 +107,51 @@ On Host startup or reconciliation, a `started` occurrence from a previous Host p
 - **THEN** reconciliation keeps the occurrence `started`
 - **AND** the resumed goal round records one truthful `dependencies_finish` outcome for the same occurrence
 
-#### Scenario: Restart after terminal owner stop stays interrupted
+#### Scenario: Restart after technical pause or retryable block resumes
 
-- **WHEN** the Host restarts with a started occurrence whose goal is paused, cleared, complete, or otherwise not recoverable
-- **THEN** reconciliation records the occurrence `unknown` with reason `interrupted`
+- **WHEN** the matching goal was technically paused or blocked by `queue-failed`/`prompt-rejected` before restart and is classified recoverable
+- **THEN** reconciliation keeps the occurrence `started` and the recovered goal round can record the outcome
 
 #### Scenario: No second admission on recovery
 
 - **WHEN** restart recovery resumes the occurrence goal
 - **THEN** `dependencies_admit` refuses a replay and no second start or duplicate maintenance work begins
 
-### Requirement: Truthful finish outcome under standard goal round
+### Requirement: Restart interruption without recoverable goal
 
-`dependencies_finish` SHALL keep its outcome contract for `completed`, `failed`, `blocked`, and `skipped`, including links, summary, and blocker. Any recorded outcome satisfies the occurrence objective; the standard next goal round closes the goal after verifying that recorded outcome. A `recorded: false` result or a still-started occurrence does not satisfy completion.
+Owner-stopped, paused, cleared, complete, round-limited, or otherwise non-recoverable matching goals and started occurrences without a matching goal SHALL become `unknown` with reason `interrupted` on Host restart reconciliation.
+
+#### Scenario: Restart after terminal owner stop stays interrupted
+
+- **WHEN** the Host restarts with a started occurrence whose goal is paused, cleared, complete, or otherwise not recoverable
+- **THEN** reconciliation records the occurrence `unknown` with reason `interrupted`
+
+### Requirement: Recorded outcome satisfies occurrence goal
+
+`dependencies_finish` SHALL keep its outcome contract for `completed`, `failed`, `blocked`, and `skipped`, including links, summary, and blocker. Any recorded outcome satisfies the occurrence objective; the standard next goal round closes the goal after verifying that recorded outcome.
 
 #### Scenario: Recorded non-success outcome satisfies the occurrence goal
 
 - **WHEN** `dependencies_finish` records `failed`, `blocked`, or `skipped` with its details
 - **THEN** the next standard goal round may complete the goal because the occurrence has a truthful recorded outcome
 
-#### Scenario: Recorded false finish leaves work open
+### Requirement: Already-finished finish returns persisted outcome
 
-- **WHEN** `dependencies_finish` returns `recorded: false`
+A repeated finish for an already terminal occurrence SHALL return `recorded: false` with reason `already-finished` and the persisted occurrence outcome, so a resumed agent can complete the standard goal round without rerunning work.
+
+#### Scenario: Crash after persistence before tool result recovers
+
+- **WHEN** the journal persisted a terminal outcome but the Host crashed before delivering the `dependencies_finish` result, and a resumed agent calls finish again
+- **THEN** finish returns `recorded: false` with reason `already-finished` and the authoritative persisted occurrence outcome
+- **AND** the standard goal round may complete without repeating work
+
+### Requirement: Unsuccessful finish leaves work open
+
+Other unsuccessful finish writes or a still-started occurrence MUST leave the occurrence and goal open for repair or an explicit stop and MUST NOT fabricate success.
+
+#### Scenario: Unsuccessful finish leaves work open
+
+- **WHEN** `dependencies_finish` fails with `invalid-outcome`, `session-unavailable`, or `no-started-occurrence`
 - **THEN** the occurrence and goal remain open for repair or an explicit stop; no success is fabricated
 
 ### Requirement: No completion shortcut in Dependencies

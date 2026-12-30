@@ -78,17 +78,18 @@ For an eligible scheduled delivery the plugin SHALL create a goal when none exis
 
 ### Requirement: Scheduled occurrence non-extension and idempotence
 
-The hook MUST NOT replace, extend, or append to an existing active goal for a new scheduled occurrence. A repeated delivery of the same Schedule task id and occurrence instant in the same session MUST NOT create a second goal or repeat work.
+The hook MUST NOT replace, extend, or append to an existing active goal for a new scheduled occurrence. For a target-`new` Schedule reminder whose task id and occurrence instant already exist as a published Schedule `user/message` in the session's durable history, the plugin MUST reject or remove the duplicate before model dispatch so no repeated task work and no second goal occur, including after restart.
 
 #### Scenario: New occurrence does not extend an active goal
 
 - **WHEN** another scheduled occurrence arrives in a session whose goal is active armed
 - **THEN** the existing objective and goal state remain unchanged
 
-#### Scenario: Duplicate occurrence is idempotent
+#### Scenario: Duplicate occurrence has no repeated work
 
-- **WHEN** the same Schedule task id and occurrence instant is delivered again in the same session
-- **THEN** no second goal is created and the existing goal or completion state is unchanged
+- **WHEN** a target-`new` Schedule reminder repeats the Schedule task id and occurrence instant already present in the session's durable history, including after a Host restart
+- **THEN** the duplicate is rejected or removed before model dispatch, no second goal is created, and no repeated task effects occur
+- **AND** the existing goal or completion state remains unchanged
 
 ### Requirement: Scheduled trigger evidence isolation
 
@@ -128,3 +129,31 @@ The plugin MUST NOT complete, clear, or block a scheduled goal on its own, MUST 
 
 - **WHEN** the `dsh-studio-goal-loop` row is disabled
 - **THEN** no schedule hook, re-arm, audit, or validator contribution is active and stock DSH goal behavior remains
+
+### Requirement: Durable owner-control classification
+
+The plugin SHALL classify owner Stop (`turn/end` aborted with user reason), owner pause, clear, complete, and round limit as non-recoverable from durable session events. These states MUST NOT be auto-resumed after restart until an explicit user resume or a new goal. The same classification SHALL govern cold recovery, technical re-arm, and the read-only continuation query used by task plugins.
+
+#### Scenario: Owner Stop survives restart
+
+- **WHEN** the owner aborts an automation turn, including the initial admitted turn before any goal-round attempt, and the Host restarts while the durable goal phase still appears active
+- **THEN** the durable classification is non-recoverable and cold recovery does not resume the goal until an explicit user resume or a new goal
+
+#### Scenario: Explicit user resume clears owner-stop classification
+
+- **WHEN** the owner explicitly resumes a stopped or paused goal after restart
+- **THEN** the durable classification clears the owner-stop state and normal continuation rules apply
+
+### Requirement: Recoverable continuation classification
+
+The plugin SHALL classify technical pauses from a cancelled goal-round attempt, retryable `queue-failed`/`prompt-rejected` blocks, and `validated-stop` waiting for the user as recoverable from durable session events under the existing recovery rules.
+
+#### Scenario: Technical pause recovers after restart
+
+- **WHEN** a goal-round attempt is cancelled by a technical abort and the stock driver pauses the goal, then the Host restarts
+- **THEN** the durable classification is recoverable and goal-loop re-arms the goal with backoff
+
+#### Scenario: Retryable block recovers after restart
+
+- **WHEN** the current goal is blocked with `queue-failed` or `prompt-rejected`, then the Host restarts
+- **THEN** the durable classification is recoverable and continuation follows the existing retry policy
