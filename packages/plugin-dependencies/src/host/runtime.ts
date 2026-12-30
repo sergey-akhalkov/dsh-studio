@@ -430,119 +430,6 @@ interface OccurrenceGoalState {
   readonly recoverable: boolean
   readonly objective?: string
 }
-
-/** Durable goal continuation classification over persisted session events. */
-export function classifyPersistedGoalEvents(events: readonly unknown[]): OccurrenceGoalState {
-  let goal:
-    | { id?: string; revision?: number; objective?: string; phase?: string; blockedCode?: string }
-    | undefined
-  let ownerStopped = false
-  let ownerPaused = false
-  let technicalPause = false
-  let goalRound: { goalId?: string; revision?: number } | undefined
-  let technicalRoundGoal: { goalId?: string; revision?: number } | undefined
-  for (const raw of events) {
-    if (!isRecord(raw)) continue
-    const type = raw.type
-    const data = isRecord(raw.data) ? raw.data : {}
-    if (type === 'turn/start') {
-      goalRound = undefined
-      continue
-    }
-    if (type === 'user/message') {
-      const source = isRecord(data.source) ? data.source : undefined
-      if (source?.kind === 'goal') {
-        goalRound = {
-          ...(typeof source.goalId === 'string' ? { goalId: source.goalId } : {}),
-          ...(typeof source.revision === 'number' ? { revision: source.revision } : {}),
-        }
-      }
-      continue
-    }
-    if (type === 'goal/change') {
-      const operation = typeof data.operation === 'string' ? data.operation : undefined
-      const previous = goal
-      if (operation === 'clear') {
-        goal = undefined
-        ownerStopped = false
-        ownerPaused = false
-        technicalPause = false
-        goalRound = undefined
-        technicalRoundGoal = undefined
-        continue
-      }
-      const next = isRecord(data.goal) ? data.goal : undefined
-      if (next !== undefined) {
-        const blocked = isRecord(next.blockedReason) ? next.blockedReason : undefined
-        goal = {
-          ...(typeof next.id === 'string' ? { id: next.id } : {}),
-          ...(typeof next.revision === 'number' ? { revision: next.revision } : {}),
-          ...(typeof next.objective === 'string' ? { objective: next.objective } : {}),
-          ...(typeof next.phase === 'string' ? { phase: next.phase } : {}),
-          ...(typeof blocked?.code === 'string' ? { blockedCode: blocked.code } : {}),
-        }
-      }
-      if (operation === 'create' || operation === 'resume') {
-        ownerStopped = false
-        ownerPaused = false
-        technicalPause = false
-        goalRound = undefined
-        technicalRoundGoal = undefined
-      } else if (operation === 'pause') {
-        const matchingRound =
-          technicalRoundGoal?.goalId !== undefined &&
-          technicalRoundGoal.goalId === previous?.id &&
-          technicalRoundGoal.revision === previous?.revision
-        if (ownerStopped) technicalPause = false
-        else if (matchingRound) technicalPause = true
-        else ownerPaused = true
-        technicalRoundGoal = undefined
-      }
-      continue
-    }
-    if (type === 'turn/end') {
-      const reason = isRecord(data.reason) ? data.reason : undefined
-      const cause = isRecord(reason?.reason) ? reason.reason : undefined
-      if (reason?.kind === 'completed') goalRound = undefined
-      else if (reason?.kind === 'aborted' && cause?.kind === 'user') {
-        ownerStopped = true
-        ownerPaused = false
-        technicalPause = false
-        goalRound = undefined
-        technicalRoundGoal = undefined
-      } else if (reason?.kind === 'aborted' && cause?.kind === 'disposed') {
-        goalRound = undefined
-      } else {
-        if (
-          goalRound?.goalId !== undefined &&
-          goalRound.revision !== undefined &&
-          goal?.id === goalRound.goalId &&
-          goal.revision === goalRound.revision
-        ) {
-          technicalRoundGoal = goalRound
-        }
-        goalRound = undefined
-      }
-    }
-  }
-  if (goal === undefined) return { present: false, recoverable: false }
-  const recoverable =
-    ownerStopped || ownerPaused
-      ? false
-      : goal.phase === 'active'
-        ? true
-        : goal.phase === 'paused'
-          ? technicalPause
-          : goal.phase === 'blocked'
-            ? goal.blockedCode !== 'round-limit'
-            : false
-  return {
-    present: true,
-    recoverable,
-    ...(goal.objective === undefined ? {} : { objective: goal.objective }),
-  }
-}
-
 const PROCESS_ID_KEY = Symbol.for('dsh-studio.plugin-dependencies.process-id')
 
 function processScopedIdentifier(): string {
@@ -694,11 +581,26 @@ export class DependenciesRuntime {
     try {
       const observation = await query.observeSession(sessionId)
       try {
-        return classifyPersistedGoalEvents(observation.events ?? [])
+        const loop = this.serviceOf('goalLoop') as
+          | { classify?: (events: readonly unknown[]) => unknown }
+          | undefined
+        if (loop === undefined || typeof loop.classify !== 'function')
+          return { present: false, recoverable: false }
+        const classified = loop.classify(observation.events ?? [])
+        if (!isRecord(classified) || classified.present !== true)
+          return { present: false, recoverable: false }
+        return {
+          present: true,
+          recoverable: classified.recoverable === true,
+          ...(typeof classified.objective === 'string'
+            ? { objective: classified.objective }
+            : {}),
+        }
       } finally {
         observation[Symbol.dispose]?.()
       }
-    } catch {
+    } catch (error) {
+      this.log(`persisted goal inspection failed for ${sessionId}: ${errorText(error)}`)
       return { present: false, recoverable: false }
     }
   }
@@ -726,13 +628,11 @@ export class DependenciesRuntime {
           this.log(`goal continuation query failed for ${occurrence.sessionId}: ${errorText(error)}`)
         }
       }
-      const waitingUser =
-        live.phase === 'blocked' &&
-        isRecord(live.blockedReason) &&
-        live.blockedReason.code === 'validated-stop'
-      const recoverable =
-        (live.phase === 'active' && live.activation === 'armed') || waitingUser
-      return { present: true, recoverable, objective: expected }
+      const persisted = await this.persistedGoalFor(occurrence.sessionId)
+      if (persisted.present && persisted.objective === expected) {
+        return { present: true, recoverable: persisted.recoverable, objective: expected }
+      }
+      return { present: true, recoverable: false, objective: expected }
     }
     const persisted = await this.persistedGoalFor(occurrence.sessionId)
     if (!persisted.present || persisted.objective !== expected)
@@ -780,6 +680,24 @@ export class DependenciesRuntime {
     } catch (error) {
       this.log(`could not create occurrence goal for ${sessionId}: ${errorText(error)}`)
     }
+  }
+
+  private interruptedOccurrence(occurrence: Occurrence, nowIso: string): Occurrence {
+    return {
+      ...occurrence,
+      state: 'unknown',
+      reason: 'interrupted',
+      updatedAt: nowIso,
+    }
+  }
+
+  private async shouldInterruptOccurrence(
+    occurrence: Occurrence,
+    ownerStopped: boolean,
+  ): Promise<boolean> {
+    if (ownerStopped) return true
+    const goalState = await this.occurrenceGoalState(occurrence)
+    return !goalState.recoverable
   }
 
   private scheduleService(): ScheduleApi | undefined {
@@ -1486,7 +1404,6 @@ export class DependenciesRuntime {
     for (const [key, occurrence] of Object.entries(occurrences)) {
       if (occurrence.state !== 'started') continue
       const goalAware = this.goalServicesAvailable()
-      const goalState = goalAware ? await this.occurrenceGoalState(occurrence) : undefined
       let stale = false
       if (occurrence.processId !== undefined) {
         stale = occurrence.processId !== this.processId
@@ -1507,22 +1424,17 @@ export class DependenciesRuntime {
         }
       }
       if (stale) {
-        if (goalState?.recoverable === true) continue
+        if (!(await this.shouldInterruptOccurrence(occurrence, false))) continue
       } else {
         if (!goalAware) continue
-        if (goalState?.recoverable === true) continue
         const live =
           occurrence.sessionId === undefined ? undefined : this.liveAgent(occurrence.sessionId)
         const status =
           isRecord(live) && typeof live.status === 'string' ? live.status : undefined
         if (live !== undefined && status === 'running') continue
+        if (!(await this.shouldInterruptOccurrence(occurrence, false))) continue
       }
-      occurrences[key] = {
-        ...occurrence,
-        state: 'unknown',
-        reason: 'interrupted',
-        updatedAt: input.nowIso,
-      }
+      occurrences[key] = this.interruptedOccurrence(occurrence, input.nowIso)
       changed = true
     }
     const acknowledge: string[] = []
@@ -2093,16 +2005,8 @@ export class DependenciesRuntime {
       const ownerStopped = isOwnerAbortReason(reason)
       for (const [key, occurrence] of Object.entries(occurrences)) {
         if (occurrence.sessionId !== sessionId || occurrence.state !== 'started') continue
-        if (!ownerStopped) {
-          const goalState = await this.occurrenceGoalState(occurrence)
-          if (goalState.recoverable) continue
-        }
-        occurrences[key] = {
-          ...occurrence,
-          state: 'unknown',
-          reason: 'interrupted',
-          updatedAt: nowIso,
-        }
+        if (!(await this.shouldInterruptOccurrence(occurrence, ownerStopped))) continue
+        occurrences[key] = this.interruptedOccurrence(occurrence, nowIso)
         changed = true
       }
       if (!changed) return
@@ -2119,14 +2023,8 @@ export class DependenciesRuntime {
       const nowIso = new Date(this.now()).toISOString()
       for (const [key, occurrence] of Object.entries(occurrences)) {
         if (occurrence.sessionId !== sessionId || occurrence.state !== 'started') continue
-        const goalState = await this.occurrenceGoalState(occurrence)
-        if (goalState.recoverable) continue
-        occurrences[key] = {
-          ...occurrence,
-          state: 'unknown',
-          reason: 'interrupted',
-          updatedAt: nowIso,
-        }
+        if (!(await this.shouldInterruptOccurrence(occurrence, false))) continue
+        occurrences[key] = this.interruptedOccurrence(occurrence, nowIso)
         changed = true
       }
       if (!changed) return

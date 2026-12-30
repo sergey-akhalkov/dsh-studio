@@ -695,7 +695,12 @@ describe('dependencies_finish and interrupted sessions', () => {
 
 function installGoalServices(
   world: World,
-  options: { readonly failCreate?: boolean; readonly persistedOnly?: boolean } = {},
+  options: {
+    readonly failCreate?: boolean
+    readonly persistedOnly?: boolean
+    readonly continuationThrows?: boolean
+    readonly missingContinuation?: boolean
+  } = {},
 ) {
   const agents = new Map<string, Record<string, unknown>>()
   const goals = new Map<object, Record<string, unknown>>()
@@ -741,7 +746,108 @@ function installGoalServices(
     get: (id: string) => (options.persistedOnly === true ? undefined : agents.get(id)),
   })
   world.fake.setService('goals', goalService)
-  world.fake.setService('goalLoop', { continuation: async () => ({ ...continuation }) })
+  const classify = (input: readonly unknown[]) => {
+    let goal: { objective?: string; phase?: string; blockedCode?: string } | undefined
+    let ownerStopped = false
+    let ownerPaused = false
+    let technicalPause = false
+    let round: { goalId?: string; revision?: number } | undefined
+    let technicalRound: { goalId?: string; revision?: number } | undefined
+    let revision: number | undefined
+    for (const raw of input) {
+      if (typeof raw !== 'object' || raw === null) continue
+      const event = raw as { type?: unknown; data?: Record<string, unknown> }
+      const data = event.data ?? {}
+      if (event.type === 'turn/start') {
+        round = undefined
+      } else if (event.type === 'user/message') {
+        const source = data.source as { kind?: string; goalId?: string; revision?: number } | undefined
+        if (source?.kind === 'goal')
+          round = { ...(source.goalId ? { goalId: source.goalId } : {}), revision: source.revision }
+      } else if (event.type === 'goal/change') {
+        const operation = data.operation
+        const g = data.goal as
+          | { id?: string; revision?: number; objective?: string; phase?: string; blockedReason?: { code?: string } }
+          | undefined
+        if (operation === 'clear') {
+          goal = undefined
+        } else if (g !== undefined) {
+          const previous = { revision }
+          goal = {
+            ...(g.objective === undefined ? {} : { objective: g.objective }),
+            ...(g.phase === undefined ? {} : { phase: g.phase }),
+            ...(g.blockedReason?.code === undefined ? {} : { blockedCode: g.blockedReason.code }),
+          }
+          revision = g.revision ?? revision
+          if (operation === 'create' || operation === 'resume') {
+            ownerStopped = false
+            ownerPaused = false
+            technicalPause = false
+            round = undefined
+            technicalRound = undefined
+          } else if (operation === 'pause') {
+            const match =
+              technicalRound?.goalId !== undefined &&
+              technicalRound.goalId === g.id &&
+              technicalRound.revision === previous.revision
+            if (ownerStopped) technicalPause = false
+            else if (match) technicalPause = true
+            else ownerPaused = true
+            technicalRound = undefined
+          } else if (operation === 'block' && g.phase === 'blocked') {
+            // blocked state already captured from snapshot
+          }
+        }
+      } else if (event.type === 'turn/end') {
+        const reason = data.reason as { kind?: string; reason?: { kind?: string } } | undefined
+        if (reason?.kind === 'completed') round = undefined
+        else if (reason?.kind === 'aborted' && reason.reason?.kind === 'user') {
+          ownerStopped = true
+          ownerPaused = false
+          technicalPause = false
+          round = undefined
+          technicalRound = undefined
+        } else if (reason?.kind === 'aborted' && reason.reason?.kind === 'disposed') {
+          round = undefined
+        } else {
+          if (
+            round?.goalId !== undefined &&
+            round.revision !== undefined &&
+            round.revision === revision
+          )
+            technicalRound = round
+          round = undefined
+        }
+      }
+    }
+    if (goal === undefined) return { present: false, recoverable: false }
+    const recoverable =
+      ownerStopped || ownerPaused
+        ? false
+        : goal.phase === 'active'
+          ? true
+          : goal.phase === 'paused'
+            ? technicalPause
+            : goal.phase === 'blocked'
+              ? goal.blockedCode !== 'round-limit'
+              : false
+    return {
+      present: true,
+      recoverable,
+      ...(goal.objective === undefined ? {} : { objective: goal.objective }),
+    }
+  }
+  world.fake.setService('goalLoop', {
+    ...(options.missingContinuation === true
+      ? {}
+      : {
+          continuation: async () => {
+            if (options.continuationThrows === true) throw new Error('continuation unavailable')
+            return { ...continuation }
+          },
+        }),
+    classify,
+  })
   world.fake.setService('sessionQuery', {
     observeSession: async (id: string) => ({
       events: events.get(id) ?? [],
@@ -1065,6 +1171,51 @@ describe('automation task goals', () => {
         expect(finished.recorded).toBe(true)
         expect(finished.occurrenceKey).toBe(`${REPO_A}|${ANCHOR}`)
       }
+    }
+  })
+
+  it('fails closed on owner stop when continuation lookup throws or is unavailable', async () => {
+    for (const mode of ['throws', 'missing'] as const) {
+      const world = makeWorld()
+      const services = installGoalServices(world, {
+        continuationThrows: mode === 'throws',
+        missingContinuation: mode === 'missing',
+      })
+      const agent = services.ensureAgent('sess-1')
+      await admitReadyWorld(world)
+      const occurrence = readJournal(world.stateDir).occurrences[`${REPO_A}|${ANCHOR}`]
+      if (occurrence === undefined) throw new Error('occurrence missing')
+      const objective = occurrenceGoalObjective(occurrence)
+      services.goals.set(agent, {
+        id: 'goal-1',
+        revision: 1,
+        objective,
+        phase: 'active',
+        activation: 'armed',
+      })
+      services.events.set('sess-1', [
+        {
+          type: 'goal/change',
+          data: {
+            operation: 'create',
+            goal: { id: 'goal-1', revision: 1, objective, phase: 'active' },
+          },
+        },
+        {
+          type: 'turn/end',
+          data: { reason: { kind: 'aborted', reason: { kind: 'user' } } },
+        },
+      ])
+      await world.host.sessionEnded('sess-1', { kind: 'completed' })
+      expect(
+        readJournal(world.stateDir).occurrences[`${REPO_A}|${ANCHOR}`]?.state,
+      ).toBe('unknown')
+      const finish = (await world.host.finish('sess-1', { outcome: 'completed' })) as Record<
+        string,
+        unknown
+      >
+      expect(finish).toMatchObject({ recorded: false, reason: 'interrupted' })
+      expect(finish.outcome).toBeUndefined()
     }
   })
 })
