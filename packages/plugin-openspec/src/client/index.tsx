@@ -102,6 +102,7 @@ import {
   type ReadView,
   type RepairAction,
   type Requirement,
+  type ReviewAction,
   ROOT_ADDRESS,
   ROOT_SEGMENTS,
   type RootSegment,
@@ -127,7 +128,9 @@ import {
   requestChangeProgress,
   requestChangeRest,
   requestChangeTasks,
+  requestLifeLine,
   requestPreview,
+  requestReviewAction,
   requestTotalSegment,
   type SegmentStorage,
   SessionLostError,
@@ -309,6 +312,7 @@ const EN: Record<string, string> = {
   'change.archiving': 'Archiving…',
   'change.archiveRefused': 'Archive refused',
   'change.applyComplete': 'the change is complete',
+  'change.applyNeedsReview': 'spec review has not passed',
   'change.archiveIncomplete': 'every task must be complete before archiving',
   'change.tasks': 'tasks',
   'change.finishPlan': 'Finish plan',
@@ -345,6 +349,49 @@ const EN: Record<string, string> = {
   'markdown.copy': 'Copy',
   'markdown.copied': 'Copied',
   'markdown.footnotes': 'Footnotes',
+  'review.title': 'Spec-review gate',
+  'review.plan': 'Full plan',
+  'review.independent': 'Independent review',
+  'review.access': 'Plan and Apply',
+  'review.locked':
+    'Independent spec review is required before plan artifacts and Apply become available.',
+  'review.findings': 'Blocking findings',
+  'review.repair': 'Repair and re-review',
+  'review.draft': 'Discuss draft',
+  'review.retry': 'Retry review',
+  'review.cancel': 'Cancel review',
+  'review.pending': 'Review pending',
+  'review.reviewing': 'Review running',
+  'review.pass': 'PASS',
+  'review.stale': 'Review stale',
+  'review.findingsState': 'FINDINGS',
+  'review.unavailable': 'Review not completed',
+  'review.draftState': 'Draft discussion',
+  'review.cancelled': 'Review cancelled',
+  'life.label': 'OpenSpec life line',
+  'life.phase.explore': 'Explore',
+  'life.phase.plan': 'Plan',
+  'life.phase.review': 'Review',
+  'life.phase.implementation': 'Implementation',
+  'life.phase.verification': 'Verification',
+  'life.phase.done': 'Done',
+  'life.exploreStatus': 'Clarifying the task and boundaries; no change is created yet.',
+  'life.planStatus': 'Assembling the complete plan; review starts after it is complete.',
+  'life.pendingStatus': 'Independent review is pending; the plan stays closed.',
+  'life.staleStatus': 'The plan changed after review; a fresh review is required.',
+  'life.reviewingStatus': 'The independent reviewer is checking the plan.',
+  'life.findingsStatus': 'The reviewer returned findings; the plan stays closed.',
+  'life.unavailableStatus': 'Review is not completed; discuss the draft or retry.',
+  'life.draftStatus': 'Draft discussion is active; this is not an approval or handoff.',
+  'life.cancelledStatus': 'Review was cancelled; restart it when ready.',
+  'life.readyStatus': 'PASS received; implementation can start.',
+  'life.applyingStatus': 'Implementation in progress.',
+  'life.verifyingStatus': 'All tasks are checked; verification needs a current integration PASS.',
+  'life.doneStatus': 'Done; all tasks and checks are complete.',
+  'life.openPlan': 'Open plan',
+  'life.openTasks': 'Open tasks',
+  'life.viewFindings': 'View findings',
+  'life.restart': 'Restart review',
 }
 
 type Translate = (key: string) => string
@@ -495,6 +542,13 @@ export function registerPanel(ctx: ClientContext): void {
     slots.inject('sidebar.right.pane.tab', () =>
       slots.register({ name: 'sidebar.right.pane.tab', key: OPENSPEC_ID, locale: NS }, (props) => (
         <OpenSpecTab {...props} handoff={handoff} />
+      )),
+    ),
+  )
+  ctx.effect(() =>
+    slots.inject('conversation.input.dock', () =>
+      slots.register({ name: 'conversation.input.dock', key: OPENSPEC_ID, locale: NS }, (props) => (
+        <OpenSpecLifeLine sessionId={props.sessionId} t={props.t ?? t} handoff={handoff} />
       )),
     ),
   )
@@ -3052,6 +3106,13 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
             onDelta={setDelta}
             onRequirementQuery={setRequirementQuery}
             onApply={() => draft(applyDraft(change.name))}
+            onRepairFindings={() => draft(repairDraft('repair-findings', change.name))}
+            onReviewAction={(action) => {
+              void requestReviewAction(sessionId, change.name, action).then(
+                () => read.reload('verify'),
+                () => {},
+              )
+            }}
             onArchive={archive}
             archiving={archiveState.busy}
             {...(archiveState.reason === undefined ? {} : { archiveReason: archiveState.reason })}
@@ -3947,6 +4008,7 @@ function ChangeGutter(props: { readonly row: ChangeRow; readonly t: Translate })
 function activeChangeCard(props: ChangeCardProps): ReactNode {
   const { row, t } = props
   const complete = isComplete(row)
+  const reviewPass = row.review?.canonical?.state === 'pass'
   const updated = relativeLabel(row.modified, props.now)
   const purpose = summaryText(row.why ?? row.summary) === null ? null : (row.why ?? row.summary)
   const head = (
@@ -3989,8 +4051,12 @@ function activeChangeCard(props: ChangeCardProps): ReactNode {
           type="button"
           variant={complete ? 'ghost' : 'outline'}
           size="sm"
-          disabled={complete || props.onApply === undefined}
-          {...(complete ? { title: t('change.applyComplete') } : {})}
+          disabled={complete || !reviewPass || props.onApply === undefined}
+          {...(complete
+            ? { title: t('change.applyComplete') }
+            : !reviewPass
+              ? { title: t('change.applyNeedsReview') }
+              : {})}
           onClick={(event) => {
             event.stopPropagation()
             props.onApply?.()
@@ -4284,7 +4350,20 @@ export interface ChangeViewProps {
   onApply(): void
   /** Archive the completed change; the click is the authorization. */
   onArchive?(): void
+  onReviewAction?(action: ReviewAction): void
+  onRepairFindings?(): void
   onOpenCapability(id: string): void
+}
+
+function reviewStateKey(state: string | undefined): string {
+  if (state === 'reviewing') return 'review.reviewing'
+  if (state === 'findings') return 'review.findingsState'
+  if (state === 'pass') return 'review.pass'
+  if (state === 'stale') return 'review.stale'
+  if (state === 'unavailable') return 'review.unavailable'
+  if (state === 'draft') return 'review.draftState'
+  if (state === 'cancelled') return 'review.cancelled'
+  return 'review.pending'
 }
 
 /** Change view: header, artifact tabs, and the selected readable body. */
@@ -4292,6 +4371,10 @@ export function ChangeView(props: ChangeViewProps): ReactNode {
   const { change, artifact, delta, t, labels } = props
   const archived = change.archived === true
   const complete = !archived && isComplete(change)
+  const reviewPass = change.review?.canonical?.state === 'pass'
+  const locked = !archived && !reviewPass
+  const reviewState = change.review?.effective ?? change.review?.canonical.state ?? 'pending'
+  const findings = change.review?.canonical?.findings ?? null
   const deltas = change.deltas ?? []
   const baseId = `dsh-openspec-artifacts-${archived ? 'archived' : 'active'}-${encodeURIComponent(change.name)}`
   const options = ARTIFACT_KINDS.map((kind): SegmentedControlOption<ArtifactKind> => {
@@ -4300,7 +4383,7 @@ export function ChangeView(props: ChangeViewProps): ReactNode {
     return {
       value: kind,
       label: available ? label : `${label} (${t('artifact.notWritten')})`,
-      disabled: !available,
+      disabled: !available || locked,
       ...(available ? {} : { title: t('artifact.notWritten') }),
     }
   })
@@ -4335,7 +4418,14 @@ export function ChangeView(props: ChangeViewProps): ReactNode {
               {props.archiving === true ? t('change.archiving') : t('change.archive')}
             </Button>
           ) : (
-            <Button type="button" variant="outline" size="sm" onClick={props.onApply}>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={!reviewPass}
+              {...(reviewPass ? {} : { title: t('change.applyNeedsReview') })}
+              onClick={reviewPass ? props.onApply : undefined}
+            >
               {t('change.apply')}
             </Button>
           )}
@@ -4352,6 +4442,84 @@ export function ChangeView(props: ChangeViewProps): ReactNode {
           </p>
         )}
       </header>
+      {locked ? (
+        <section className="dsh-openspec-gate" aria-label={t('review.title')}>
+          <div className="dsh-openspec-gate-head">
+            <h3>{t('review.title')}</h3>
+            <Tag tone={reviewState === 'findings' ? 'danger' : 'warning'}>
+              {t(reviewStateKey(reviewState))}
+            </Tag>
+          </div>
+          <ol className="dsh-openspec-gate-steps">
+            <li>{t('review.plan')}</li>
+            <li>{t('review.independent')}</li>
+            <li>{t('review.access')}</li>
+          </ol>
+          <p className="dsh-openspec-gate-copy">{t('review.locked')}</p>
+          {findings === null ? null : (
+            <div className="dsh-openspec-gate-findings">
+              <strong>{t('review.findings')}</strong>
+              <p>{findings}</p>
+            </div>
+          )}
+          <div className="dsh-openspec-gate-actions">
+            {reviewState === 'reviewing' ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => props.onReviewAction?.('cancel-review')}
+              >
+                {t('review.cancel')}
+              </Button>
+            ) : null}
+            {reviewState === 'findings' ? (
+              <Button
+                type="button"
+                variant="primary"
+                size="sm"
+                disabled={props.onRepairFindings === undefined}
+                onClick={props.onRepairFindings}
+              >
+                {t('review.repair')}
+              </Button>
+            ) : null}
+            {reviewState === 'unavailable' || reviewState === 'draft' ? (
+              <Button
+                type="button"
+                variant="primary"
+                size="sm"
+                onClick={() => props.onReviewAction?.('discuss-draft')}
+              >
+                {t('review.draft')}
+              </Button>
+            ) : null}
+            {reviewState === 'pending' ||
+            reviewState === 'stale' ||
+            reviewState === 'unavailable' ||
+            reviewState === 'draft' ||
+            reviewState === 'cancelled' ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => props.onReviewAction?.('retry-review')}
+              >
+                {t('review.retry')}
+              </Button>
+            ) : null}
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled
+              title={t('change.applyNeedsReview')}
+            >
+              {t('change.apply')}
+            </Button>
+          </div>
+        </section>
+      ) : null}
       <SegmentedControl
         id={baseId}
         value={artifact}
@@ -4368,7 +4536,13 @@ export function ChangeView(props: ChangeViewProps): ReactNode {
         role="tabpanel"
         aria-labelledby={`${baseId}-${artifact}`}
       >
-        {artifactBody(change, artifact, delta, deltas, t, labels, props)}
+        {locked ? (
+          <div className="dsh-openspec-locked">
+            <p className="dsh-openspec-gate-copy">{t('review.locked')}</p>
+          </div>
+        ) : (
+          artifactBody(change, artifact, delta, deltas, t, labels, props)
+        )}
       </div>
     </div>
   )
@@ -4959,6 +5133,291 @@ function HistoryList(props: {
 }
 
 /** Layout only: the host owns colour, type, controls, and focus rings. */
+export interface OpenSpecLifeLineProps {
+  readonly sessionId: string
+  readonly t: Translate
+  readonly handoff?: PanelHandoff
+}
+
+type LifePhase = 'explore' | 'plan' | 'review' | 'implementation' | 'verification' | 'done'
+type LifeMark = 'done' | 'active' | 'warn' | 'bad' | 'future'
+const LIFE_PHASES: readonly LifePhase[] = [
+  'explore',
+  'plan',
+  'review',
+  'implementation',
+  'verification',
+  'done',
+]
+
+function lifeMarks(state: string): Record<LifePhase, LifeMark> {
+  const marks: Record<LifePhase, LifeMark> = {
+    explore: 'future',
+    plan: 'future',
+    review: 'future',
+    implementation: 'future',
+    verification: 'future',
+    done: 'future',
+  }
+  if (state === 'explore') return { ...marks, explore: 'active' }
+  if (state === 'planning') return { ...marks, explore: 'done', plan: 'active' }
+  if (state === 'pending') {
+    return { ...marks, explore: 'done', plan: 'done', review: 'active' }
+  }
+  if (state === 'stale') return { ...marks, explore: 'done', plan: 'done', review: 'warn' }
+  if (state === 'reviewing') {
+    return { ...marks, explore: 'done', plan: 'done', review: 'active' }
+  }
+  if (state === 'findings') return { ...marks, explore: 'done', plan: 'done', review: 'bad' }
+  if (state === 'unavailable' || state === 'draft' || state === 'cancelled') {
+    return { ...marks, explore: 'done', plan: 'done', review: 'warn' }
+  }
+  if (state === 'implementation') {
+    return {
+      ...marks,
+      explore: 'done',
+      plan: 'done',
+      review: 'done',
+      implementation: 'active',
+    }
+  }
+  if (state === 'verification') {
+    return {
+      ...marks,
+      explore: 'done',
+      plan: 'done',
+      review: 'done',
+      implementation: 'done',
+      verification: 'active',
+    }
+  }
+  return {
+    explore: 'done',
+    plan: 'done',
+    review: 'done',
+    implementation: 'done',
+    verification: 'done',
+    done: 'done',
+  }
+}
+
+function lifeState(session: {
+  readonly mode?: 'explore' | 'plan'
+  readonly change?: {
+    readonly presence: { readonly tasks: boolean }
+    readonly completedTasks: number
+    readonly totalTasks: number
+    readonly review?: {
+      readonly canonical: { readonly state: string }
+      readonly overlay?: string
+    }
+  }
+  readonly archived: boolean
+  readonly integration?: { readonly state: string }
+}): string {
+  if (session.archived) return 'done'
+  if (session.change === undefined) {
+    return session.mode === 'explore' ? 'explore' : 'planning'
+  }
+  const review = session.change.review
+  const canonical = review?.canonical.state ?? 'incomplete'
+  const overlay = review?.overlay
+  if (canonical === 'incomplete') return 'planning'
+  if (canonical === 'pass') {
+    const complete =
+      session.change.totalTasks > 0 && session.change.completedTasks >= session.change.totalTasks
+    if (!complete) return 'implementation'
+    return session.integration?.state === 'pass' ? 'done' : 'verification'
+  }
+  if (overlay === 'reviewing') return 'reviewing'
+  if (overlay === 'unavailable') return 'unavailable'
+  if (overlay === 'draft') return 'draft'
+  if (overlay === 'cancelled') return 'cancelled'
+  if (canonical === 'findings') return 'findings'
+  if (canonical === 'stale') return 'stale'
+  return 'pending'
+}
+
+function lifeStatusKey(state: string): string {
+  if (state === 'explore') return 'life.exploreStatus'
+  if (state === 'planning') return 'life.planStatus'
+  if (state === 'pending') return 'life.pendingStatus'
+  if (state === 'stale') return 'life.staleStatus'
+  if (state === 'reviewing') return 'life.reviewingStatus'
+  if (state === 'findings') return 'life.findingsStatus'
+  if (state === 'unavailable') return 'life.unavailableStatus'
+  if (state === 'draft') return 'life.draftStatus'
+  if (state === 'cancelled') return 'life.cancelledStatus'
+  if (state === 'implementation') return 'life.applyingStatus'
+  if (state === 'verification') return 'life.verifyingStatus'
+  if (state === 'done') return 'life.doneStatus'
+  return 'life.planStatus'
+}
+
+/** Session-scoped OpenSpec life line contributed to the chat composer dock. */
+export function OpenSpecLifeLine(props: OpenSpecLifeLineProps): ReactNode {
+  const { sessionId, t, handoff } = props
+  useSessionHold(sessionId)
+  const [snapshot, setSnapshot] = useState<Awaited<ReturnType<typeof requestLifeLine>> | undefined>(
+    undefined,
+  )
+  const [error, setError] = useState(false)
+  useEffect(() => {
+    let disposed = false
+    const load = async (): Promise<void> => {
+      try {
+        const next = await requestLifeLine(sessionId, true)
+        if (disposed) return
+        setSnapshot(next)
+        setError(false)
+      } catch {
+        if (!disposed) setError(true)
+      }
+    }
+    void load()
+    const timer = setInterval(() => {
+      void load()
+    }, 2500)
+    return () => {
+      disposed = true
+      clearInterval(timer)
+    }
+  }, [sessionId])
+  if (snapshot === undefined) return null
+  const session = snapshot.session
+  if (!session.specFlow) return null
+  const state = lifeState(session)
+  const marks = lifeMarks(state)
+  const change = session.change
+  const name = change?.name ?? session.archivedChange ?? session.binding?.change
+  const status = lifeStatusKey(state)
+  const act = (action: ReviewAction): void => {
+    if (name === undefined) return
+    void requestReviewAction(sessionId, name, action).then(
+      () =>
+        requestLifeLine(sessionId, true).then(
+          (next) => setSnapshot(next),
+          () => {},
+        ),
+      () => setError(true),
+    )
+  }
+  const open = (artifact?: ArtifactKind): void => {
+    if (name === undefined) return
+    handoff?.open(
+      session.archived || session.archivedChange !== undefined
+        ? archivedChangeAddress(name, artifact)
+        : changeAddress(name, artifact),
+    )
+  }
+  const repair = (): void => {
+    if (name === undefined) return
+    handoff?.draft(sessionId, repairDraft('repair-findings', name))
+  }
+  const badgeKey =
+    state === 'reviewing'
+      ? 'review.reviewing'
+      : state === 'findings'
+        ? 'review.findingsState'
+        : state === 'stale'
+          ? 'review.stale'
+          : state === 'unavailable' || state === 'draft'
+            ? 'review.unavailable'
+            : state === 'cancelled'
+              ? 'review.cancelled'
+              : state === 'implementation' || state === 'verification'
+                ? 'review.pass'
+                : state === 'done'
+                  ? 'life.phase.done'
+                  : state === 'pending'
+                    ? 'review.pending'
+                    : ''
+  const actionButton = (
+    label: string,
+    handler: () => void,
+    variant: 'primary' | 'ghost' = 'ghost',
+  ): ReactNode => (
+    <button
+      type="button"
+      className={`dsh-openspec-lifeline-action dsh-openspec-lifeline-${variant}`}
+      onClick={handler}
+    >
+      {label}
+    </button>
+  )
+  return (
+    <div className={`dsh-openspec-lifeline dsh-openspec-lifeline-${state}`}>
+      <div className="dsh-openspec-lifeline-head">
+        <span className="dsh-openspec-lifeline-brand">◇ OpenSpec</span>
+        <span className="dsh-openspec-lifeline-context">
+          {name ?? t(`life.phase.${session.mode === 'explore' ? 'explore' : 'plan'}`)}
+        </span>
+        {badgeKey === '' ? null : (
+          <span className="dsh-openspec-lifeline-badge">{t(badgeKey)}</span>
+        )}
+      </div>
+      <div className="dsh-openspec-lifeline-steps">
+        {LIFE_PHASES.map((phase) => (
+          <span
+            key={phase}
+            className={`dsh-openspec-lifeline-step dsh-openspec-life-${marks[phase]}`}
+            data-state={marks[phase]}
+          >
+            <span className="dsh-openspec-lifeline-mark" aria-hidden="true">
+              {marks[phase] === 'done'
+                ? '✓'
+                : marks[phase] === 'active'
+                  ? '●'
+                  : marks[phase] === 'warn' || marks[phase] === 'bad'
+                    ? '!'
+                    : ''}
+            </span>
+            {t(`life.phase.${phase}`)}
+          </span>
+        ))}
+      </div>
+      <div className="dsh-openspec-lifeline-status">
+        <p>
+          {t(status)}
+          {state === 'implementation' && change !== undefined
+            ? ` ${String(change.completedTasks)} / ${String(change.totalTasks)}`
+            : ''}
+          {error ? ' · connection unavailable' : ''}
+        </p>
+        <div className="dsh-openspec-lifeline-actions">
+          {state === 'reviewing'
+            ? actionButton(t('review.cancel'), () => act('cancel-review'))
+            : null}
+          {state === 'findings'
+            ? [
+                actionButton(t('life.viewFindings'), () => open()),
+                actionButton(t('review.repair'), repair, 'primary'),
+              ]
+            : null}
+          {state === 'unavailable' || state === 'draft'
+            ? actionButton(t('review.draft'), () => act('discuss-draft'), 'primary')
+            : null}
+          {state === 'pending' ||
+          state === 'stale' ||
+          state === 'unavailable' ||
+          state === 'draft' ||
+          state === 'cancelled'
+            ? actionButton(state === 'cancelled' ? t('life.restart') : t('review.retry'), () =>
+                act('retry-review'),
+              )
+            : null}
+          {state === 'implementation' || state === 'verification' || state === 'done'
+            ? actionButton(t('life.openPlan'), () => open())
+            : null}
+          {state === 'implementation' || state === 'verification'
+            ? actionButton(t('life.openTasks'), () => open('tasks'))
+            : null}
+        </div>
+      </div>
+    </div>
+  )
+}
+
 export const PANEL_CSS = `
 .dsh-openspec-panel {
   display: flex;
@@ -5764,5 +6223,128 @@ export const PANEL_CSS = `
   .dsh-openspec-spinner {
     animation: none;
   }
+}
+.dsh-openspec-gate {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--dsw-alias-border-default);
+  border-radius: var(--dsw-alias-radius-m);
+  background: var(--dsw-alias-bg-subtle);
+}
+.dsh-openspec-gate-head,
+.dsh-openspec-lifeline-head,
+.dsh-openspec-lifeline-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.dsh-openspec-gate-head h3 {
+  margin: 0;
+  font: var(--dsw-font-m-14);
+}
+.dsh-openspec-gate-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  padding-left: 18px;
+  color: var(--dsw-alias-label-secondary);
+}
+.dsh-openspec-gate-copy {
+  margin: 0;
+  color: var(--dsw-alias-label-secondary);
+}
+.dsh-openspec-gate-findings p {
+  margin: 4px 0 0;
+}
+.dsh-openspec-gate-actions,
+.dsh-openspec-lifeline-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.dsh-openspec-locked {
+  padding: 16px 12px;
+  border: 1px dashed var(--dsw-alias-border-default);
+  border-radius: var(--dsw-alias-radius-m);
+}
+.dsh-openspec-lifeline {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  box-sizing: border-box;
+  margin: 0 12px 6px;
+  padding: 8px 12px;
+  border: 1px solid var(--dsw-alias-border-default);
+  border-radius: var(--dsw-alias-radius-m);
+  background: var(--dsw-alias-bg-subtle);
+  color: var(--dsw-alias-label-primary);
+  font-size: 12px;
+}
+.dsh-openspec-lifeline-brand {
+  font-weight: 600;
+}
+.dsh-openspec-lifeline-context {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-secondary);
+}
+.dsh-openspec-lifeline-badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-muted);
+  color: var(--dsw-alias-label-secondary);
+}
+.dsh-openspec-lifeline-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  align-items: center;
+}
+.dsh-openspec-lifeline-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-life-done {
+  color: var(--dsw-alias-label-secondary);
+}
+.dsh-openspec-life-active {
+  color: var(--dsw-alias-label-primary);
+  font-weight: 600;
+}
+.dsh-openspec-life-warn,
+.dsh-openspec-life-bad {
+  color: var(--dsw-alias-label-warning);
+  font-weight: 600;
+}
+.dsh-openspec-lifeline-status p {
+  margin: 0;
+  flex: 1;
+  min-width: 160px;
+  color: var(--dsw-alias-label-secondary);
+}
+.dsh-openspec-lifeline-action {
+  padding: 2px 8px;
+  border: 1px solid var(--dsw-alias-border-default);
+  border-radius: var(--dsw-alias-radius-s);
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  cursor: pointer;
+  font: inherit;
+}
+.dsh-openspec-lifeline-primary {
+  background: var(--dsw-alias-bg-inverse);
+  color: var(--dsw-alias-label-inverse);
 }
 `

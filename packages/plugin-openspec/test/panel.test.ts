@@ -413,6 +413,14 @@ const BILLING_DELTA: Delta = {
   ],
 }
 
+const PASS_REVIEW = {
+  canonical: { state: 'pass' as const, reason: 'current independent review PASS' },
+  effective: 'pass' as const,
+  callableReviewer: { reviewer: 'codex' as const, tool: 'subagent_codex', fallback: false },
+  sessionAvailable: true,
+  hostAvailable: true,
+}
+
 const FULL: ChangeDetail = {
   name: 'add-auth',
   status: 'in-progress',
@@ -426,6 +434,7 @@ const FULL: ChangeDetail = {
   commit: COMMIT,
   phase: 'applying',
   presence: { proposal: true, design: true, tasks: true, specs: 1 },
+  review: PASS_REVIEW,
 }
 
 const LATER: ChangeDetail = {
@@ -548,7 +557,7 @@ function row(
   presence: ChangePresence = EMPTY_PRESENCE,
   extra: Partial<ChangeRow> = {},
 ): ChangeRow {
-  return { name, status, completedTasks, totalTasks, presence, ...extra }
+  return { name, status, completedTasks, totalTasks, presence, review: PASS_REVIEW, ...extra }
 }
 
 function listOf(
@@ -1311,6 +1320,132 @@ describe('OpenSpec panel addresses', () => {
   })
 })
 
+describe('spec-review gate in change detail and cards', () => {
+  const PENDING_REVIEW = {
+    canonical: { state: 'pending' as const, reason: 'review pending' },
+    effective: 'pending' as const,
+    callableReviewer: { reviewer: 'codex' as const, tool: 'subagent_codex', fallback: false },
+    sessionAvailable: true,
+    hostAvailable: true,
+  }
+
+  it('locks artifact content and Apply before current PASS and explains independent review', () => {
+    const tree = ChangeView(changeViewProps({ change: { ...FULL, review: PENDING_REVIEW } }))
+    const text = textOf(tree)
+    expect(text).toContain('review.title')
+    expect(text).toContain('review.locked')
+    expect(text).not.toContain('# Why')
+    expect(typed(tree, 'MarkdownText')).toHaveLength(0)
+    const apply = buttonByText(tree, 'Apply change')
+    expect(apply.props.disabled).toBe(true)
+    expect(apply.props.title).toBe('change.applyNeedsReview')
+    const tasks = (
+      segmented(tree).props.options as Array<{ value: string; disabled?: boolean }>
+    ).find((option) => option.value === 'tasks')
+    expect(tasks?.disabled).toBe(true)
+  })
+
+  it('shows findings and a repair/re-review action while keeping the plan closed', () => {
+    const repaired: string[] = []
+    const findingsReview = {
+      ...PENDING_REVIEW,
+      canonical: {
+        state: 'findings' as const,
+        reason: 'blocking review findings remain',
+        findings: 'Missing rollback path',
+      },
+      effective: 'findings' as const,
+    }
+    const tree = ChangeView(
+      changeViewProps({
+        change: { ...FULL, review: findingsReview },
+        onRepairFindings: () => repaired.push('repair'),
+      }),
+    )
+    const text = textOf(tree)
+    expect(text).toContain('review.findings')
+    expect(text).toContain('Missing rollback path')
+    expect(text).not.toContain('# Why')
+    click(buttonByText(tree, 'review.repair'))
+    expect(repaired).toEqual(['repair'])
+    expect(buttonByText(tree, 'Apply change').props.disabled).toBe(true)
+  })
+
+  it('opens readable tabs and Apply on current PASS', () => {
+    const applied: string[] = []
+    const tree = ChangeView(changeViewProps({ onApply: () => applied.push('apply') }))
+    const text = textOf(tree)
+    expect(text).not.toContain('review.title')
+    expect(typed(tree, 'MarkdownText')[0]?.props.text).toBe('# Why')
+    const apply = buttonByText(tree, 'Apply change')
+    expect(apply.props.disabled).toBe(false)
+    click(apply)
+    expect(applied).toEqual(['apply'])
+  })
+
+  it('offers draft discussion and retry when the session overlay is unavailable', () => {
+    const actions: string[] = []
+    const unavailableReview = {
+      ...PENDING_REVIEW,
+      overlay: 'unavailable' as const,
+      effective: 'unavailable' as const,
+    }
+    const tree = ChangeView(
+      changeViewProps({
+        change: { ...FULL, review: unavailableReview },
+        onReviewAction: (action) => actions.push(action),
+      }),
+    )
+    const text = textOf(tree)
+    expect(text).toContain('review.unavailable')
+    expect(text).not.toContain('# Why')
+    click(buttonByText(tree, 'review.draft'))
+    click(buttonByText(tree, 'review.retry'))
+    expect(actions).toEqual(['discuss-draft', 'retry-review'])
+    expect(buttonByText(tree, 'Apply change').props.disabled).toBe(true)
+  })
+
+  it('relocks a stale PASS', () => {
+    const staleReview = {
+      ...PENDING_REVIEW,
+      canonical: { state: 'stale' as const, reason: 'plan inputs changed after review' },
+      effective: 'stale' as const,
+    }
+    const tree = ChangeView(changeViewProps({ change: { ...FULL, review: staleReview } }))
+    expect(textOf(tree)).toContain('review.stale')
+    expect(textOf(tree)).not.toContain('# Why')
+    expect(buttonByText(tree, 'Apply change').props.disabled).toBe(true)
+  })
+
+  it('keeps archived changes readable without requiring any recognized review record', () => {
+    for (const review of [undefined, PENDING_REVIEW] as const) {
+      const tree = ChangeView(
+        changeViewProps({
+          change: { ...ARCHIVED, review },
+          artifact: 'proposal',
+        }),
+      )
+      expect(textOf(tree)).not.toContain('review.title')
+      expect(typed(tree, 'MarkdownText')[0]?.props.text).toBe('# Why')
+    }
+  })
+
+  it('disables Apply on cards without current PASS and explains the reason', () => {
+    const pendingRow = row('add-auth', 'in-progress', 4, 12, EMPTY_PRESENCE, {
+      phase: 'planning',
+      review: PENDING_REVIEW,
+    })
+    const tree = RootView(rootProps({ changes: { phase: 'ready', value: listOf([pendingRow]) } }))
+    const card = cardButtons(tree)[0]
+    if (card === undefined) throw new Error('card missing')
+    const apply = typed(card, 'Button').find((node) => node.props.children === 'Apply')
+    expect(apply?.props.disabled).toBe(true)
+    expect(apply?.props.title).toBe('change.applyNeedsReview')
+    const gutter = nodes(card).find((node) => node.props.className === 'dsh-openspec-change-gutter')
+    expect(textOf(gutter)).not.toContain('review.')
+  })
+})
+
 describe('OpenSpec panel data layer', () => {
   it('decodes a legacy list response and derives the missing totals', async () => {
     const fetchMock = vi.fn(async () =>
@@ -1986,7 +2121,11 @@ describe('OpenSpec panel registration', () => {
     })
     expect(definition?.guide?.[0]?.title()).toBe('OpenSpec')
     expect(definition?.guide?.[0]?.description?.()).toContain('OpenSpec')
-    expect(fake.injections).toEqual(['sidebar.right.pane.tab', 'plugins.row.config'])
+    expect(fake.injections).toEqual([
+      'sidebar.right.pane.tab',
+      'conversation.input.dock',
+      'plugins.row.config',
+    ])
     expect(fake.slotOptions[0]).toMatchObject({
       name: 'sidebar.right.pane.tab',
       key: OPENSPEC_ID,
@@ -2012,8 +2151,9 @@ describe('OpenSpec panel registration', () => {
     expect(fake.commands).toEqual([])
     expect(fake.locales).toHaveLength(1)
     expect(fake.tabs).toHaveLength(1)
-    expect(fake.bodies).toHaveLength(3)
+    expect(fake.bodies).toHaveLength(4)
     expect(fake.slotOptions.map((option) => option.key)).toEqual([
+      OPENSPEC_ID,
       OPENSPEC_ID,
       '@dsh-studio/setup#dsh-studio-openspec',
       '@dsh-studio/plugin-openspec#dsh-studio-openspec',
@@ -5019,6 +5159,7 @@ describe('OpenSpec panel snapshot paint', () => {
         presence: { proposal: true, design: true, tasks: true, specs: 1 },
         taskFilePaths: ['openspec/changes/add-auth/tasks.md'],
         initial: 'proposal',
+        review: PASS_REVIEW,
         ...overrides,
       },
       pending: ['bodies', 'deltas', 'tasks', 'commit'],
@@ -5082,6 +5223,7 @@ describe('OpenSpec panel snapshot paint', () => {
         initial: 'proposal',
         workspace,
         version: 0,
+        review: PASS_REVIEW,
       },
       pending: ['bodies', 'commit'],
       parts: true,
@@ -6236,6 +6378,7 @@ describe('OpenSpec panel snapshot paint', () => {
         presence: { proposal: true, design: false, tasks: false, specs: 0 },
         taskFilePaths: [],
         initial: 'proposal',
+        review: PASS_REVIEW,
       },
       pending: ['bodies', 'deltas', 'tasks', 'commit'],
       parts: true,
@@ -6523,6 +6666,7 @@ describe('OpenSpec panel snapshot paint', () => {
         modified: '2026-11-05T14:03:00',
         presence: { proposal: true, design: true, tasks: true, specs: 1 },
         initial: requested === 'design' ? 'design' : 'proposal',
+        review: PASS_REVIEW,
       },
       pending: ['bodies', 'deltas', 'tasks', 'commit'],
       parts: true,
@@ -6890,6 +7034,7 @@ describe('OpenSpec panel snapshot paint', () => {
                 modified: saved ? '2026-11-05T15:20:00' : '2026-11-05T14:03:00',
                 presence: { proposal: true, design: false, tasks: false, specs: 0 },
                 initial: 'tasks',
+                review: PASS_REVIEW,
               },
               pending: saved
                 ? ['bodies', 'deltas', 'tasks', 'commit', 'progress']

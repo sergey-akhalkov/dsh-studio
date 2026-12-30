@@ -555,6 +555,20 @@ describe('openspec plugin skills', () => {
     expect(text).toContain(
       'Use Git diffs against reviewed commit, not external services/JSON/portable approvals.',
     )
+    expect(text).toContain('Complete plan: proposal, design, delta specs and tasks')
+    expect(text).toContain(
+      'No handoff or implementation without current independent spec-review PASS',
+    )
+    expect(text).toContain('Apply and `openspec-apply-change` MUST refuse without it')
+    expect(text).toContain('Reviewer-neutral routing: use the configured route and fallback order')
+    expect(text).toContain(
+      'use the next callable candidate and record preferred, actual reviewer and reason',
+    )
+    expect(text).toContain('review-incomplete, never self-review or PASS')
+    expect(text).toContain(
+      'Explicit draft discussion carries the leading «Ревью не завершено» notice',
+    )
+    expect(text).toContain('draft/cancelled persist until explicit retry starts a fresh review')
   })
 
   it('derives update polish audit from current customizations without duplicating policy', () => {

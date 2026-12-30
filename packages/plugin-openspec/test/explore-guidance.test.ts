@@ -134,6 +134,12 @@ describe('managed Explore guidance asset', () => {
     expect(guidance).not.toContain('Make several distinct prototype versions')
     expect(guidance).toContain("Don't Make Me Think")
     expect(guidance).toContain('product-consistent pixel-perfect UI')
+    expect(guidance).toContain('Capture hands off to Propose')
+    expect(guidance).toContain('load `openspec-propose`')
+    expect(guidance).toContain('references/create-change.md')
+    expect(guidance).toContain('not terminal')
+    expect(guidance).toContain('before independent spec-review PASS and user handoff')
+    expect(guidance).toContain('Cached upstream skill files stay untouched')
     expect(guidance).toContain(
       'Pixel perfect means product consistency, not a fixed matrix of window sizes and themes',
     )

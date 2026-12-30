@@ -10,6 +10,11 @@ const bytes = Buffer.byteLength(asset, 'utf8')
 const estimatedTokens = bytes / 4
 const BUDGET_TOKENS = 200
 const MAX_BYTES = BUDGET_TOKENS * 4
+const delivery = readFileSync(
+  join(packageDir, 'assets', 'guidance', 'delivery-guidance.md'),
+  'utf8',
+)
+const explore = readFileSync(join(packageDir, 'assets', 'guidance', 'explore-context.md'), 'utf8')
 
 describe('always-on change-delegation pointer budget', () => {
   it('stays inside the documented 200 estimated-token budget', () => {
@@ -41,5 +46,16 @@ describe('always-on change-delegation pointer budget', () => {
     expect(asset).not.toMatch(/gpt-|deepseek-|claude-/u)
     expect(asset).not.toContain('\r')
     expect(asset.endsWith('\n')).toBe(true)
+  })
+
+  it('keeps delivery and explore guidance within budget with capture and reviewer rules', () => {
+    expect(Buffer.byteLength(delivery, 'utf8')).toBeLessThanOrEqual(11264)
+    expect(Buffer.byteLength(explore, 'utf8')).toBeLessThanOrEqual(20480)
+    expect(delivery).not.toContain('\r')
+    expect(explore).not.toContain('\r')
+    expect(delivery).toContain('Reviewer-neutral routing')
+    expect(delivery).toContain('Ревью не завершено')
+    expect(explore).toContain('Capture hands off to Propose')
+    expect(explore).toContain('references/create-change.md')
   })
 })

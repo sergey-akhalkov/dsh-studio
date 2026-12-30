@@ -358,6 +358,16 @@ export class ReviewGate {
     }
   }
 
+  reconcileSession(sessionId: string, workspace: string): void {
+    const binding = this.#bindings.get(sessionId)
+    if (binding?.change === undefined || binding.workspace !== workspace) return
+    if (this.changeExists(workspace, binding.change)) {
+      this.markSeen(sessionId, binding.change)
+    } else if (this.hasSeen(sessionId, binding.change)) {
+      this.clearSession(sessionId, binding.change)
+    }
+  }
+
   binding(sessionId: string):
     | Readonly<{
         workspace: string
@@ -894,6 +904,10 @@ export class ReviewGate {
       this.#reviewerPreference(),
       (tool) => failed?.has(tool) !== true && this.reviewerCallable(sessionId, tool),
     )
+  }
+
+  admission(workspace: string, change: string): Promise<CanonicalAdmission> {
+    return this.#evaluateCanonical(workspace, change)
   }
 
   private overlayFor(

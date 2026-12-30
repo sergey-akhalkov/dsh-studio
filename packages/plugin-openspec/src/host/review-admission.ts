@@ -488,3 +488,120 @@ export async function readCanonicalAdmission(
     reviewedCommitResolved: resolved !== null && reviewedDigest !== null,
   })
 }
+
+/** Review records and delivery evidence never make an integration result stale. */
+export function isImplementationInputPath(path: string): boolean {
+  const normalized = normalizePath(path)
+  return (
+    normalized !== '' && !normalized.startsWith('.git/') && !/(^|\/)reviews\//u.test(normalized)
+  )
+}
+
+async function tasksCheckboxOnlyDiffers(
+  workspace: string,
+  commit: string,
+  path: string,
+): Promise<boolean> {
+  const before = await runGit(['show', `${commit}:${path}`], workspace, true)
+  if (!(before instanceof Buffer)) return false
+  let after: Uint8Array
+  try {
+    after = await readFile(join(workspace, path))
+  } catch {
+    return false
+  }
+  return Buffer.compare(normalizeTaskBytes(before), normalizeTaskBytes(after)) === 0
+}
+
+/**
+ * Read integration-review admission against the reviewed working-tree commit.
+ * Currentness is equivalent to an implementation-input digest comparison: every
+ * tracked code/test/spec/task-text/asset difference (committed or uncommitted)
+ * stales, while `reviews/**`, delivery evidence and checkbox-only task changes
+ * are excluded.
+ */
+export async function readIntegrationAdmission(
+  workspace: string,
+  change: string,
+): Promise<CanonicalAdmission> {
+  const changeDir = join(workspace, 'openspec', 'changes', change)
+  const recordPath = join(changeDir, 'reviews', 'integration-review.md')
+  let record: ReviewRecordParse | null = null
+  try {
+    record = parseSpecReviewRecord(await readFile(recordPath, 'utf8'))
+  } catch {
+    record = null
+  }
+  if (record === null || !record.ok) {
+    return evaluateCanonicalAdmission({
+      complete: true,
+      currentDigest: '',
+      record,
+      recordCommitted: false,
+      reviewedDigest: null,
+      reviewedCommitResolved: false,
+    })
+  }
+  const recordRel = `openspec/changes/${change}/reviews/integration-review.md`
+  const status = await runGit(['status', '--porcelain', '--', recordRel], workspace)
+  const recordCommitted = typeof status === 'string' && status.trim() === ''
+  if (!recordCommitted) {
+    return evaluateCanonicalAdmission({
+      complete: true,
+      currentDigest: '',
+      record,
+      recordCommitted: false,
+      reviewedDigest: null,
+      reviewedCommitResolved: false,
+    })
+  }
+  const resolved = await runGit(
+    ['rev-parse', '--verify', `${record.reviewedCommit}^{commit}`],
+    workspace,
+  )
+  if (resolved === null) {
+    return evaluateCanonicalAdmission({
+      complete: true,
+      currentDigest: '',
+      record,
+      recordCommitted: true,
+      reviewedDigest: null,
+      reviewedCommitResolved: false,
+    })
+  }
+  const commit = String(resolved).trim()
+  const diff = await runGit(['diff', '--name-only', '-z', commit, '--'], workspace)
+  if (diff === null) {
+    return evaluateCanonicalAdmission({
+      complete: true,
+      currentDigest: '',
+      record,
+      recordCommitted: true,
+      reviewedDigest: null,
+      reviewedCommitResolved: false,
+    })
+  }
+  let mismatched = false
+  for (const entry of String(diff)
+    .split('\0')
+    .filter((path) => path !== '')) {
+    const path = normalizePath(entry)
+    if (!isImplementationInputPath(path)) continue
+    if (
+      /(^|\/)tasks\.md$/u.test(path) &&
+      (await tasksCheckboxOnlyDiffers(workspace, commit, path))
+    ) {
+      continue
+    }
+    mismatched = true
+    break
+  }
+  return evaluateCanonicalAdmission({
+    complete: true,
+    currentDigest: mismatched ? 'changed' : 'clean',
+    record,
+    recordCommitted: true,
+    reviewedDigest: 'clean',
+    reviewedCommitResolved: true,
+  })
+}
