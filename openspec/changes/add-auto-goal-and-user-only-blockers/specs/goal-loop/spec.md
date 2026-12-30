@@ -35,6 +35,20 @@ For a root agent's direct human message (`source.kind === "user"`), the plugin S
 - **WHEN** a root agent with a validated user-only stop receives another direct human message
 - **THEN** the goal remains waiting until an explicit owner resume or an agent action supported by a direct human confirmation that resolves the dependency
 
+### Requirement: Goal creation timing and reentrancy
+
+The plugin SHALL create or resume a goal at the `agent/pre-step` boundary after the direct user message is committed and before the next model step. It MUST NOT append goal state reentrantly while a `session/event` is being published.
+
+#### Scenario: Goal exists before model step
+
+- **WHEN** a root agent's direct human message is claimed for a model step
+- **THEN** the plugin creates or arms the goal before the step's model request and still passes the step messages to later listeners
+
+#### Scenario: No reentrant append
+
+- **WHEN** a session event is being published
+- **THEN** the plugin performs no Goal Service append inside that publication
+
 ### Requirement: Direct-message eligibility and isolation
 
 The hook MUST consider only root-agent `user/message` events whose source is a direct human message. It MUST NOT create or arm a goal from goal rounds, notices, runtime context, skill invocations, subagent or side-session messages, native command lifecycle events, or another session's traffic.
@@ -135,6 +149,30 @@ A model-proposed goal stop SHALL be accepted only when no authorized agent-execu
 
 - **WHEN** one route needs the user but another authorized safe step remains
 - **THEN** the goal stays active and the agent receives the independent next action
+
+### Requirement: Validated-stop resume confirmation
+
+An agent's `update_goal resume` on a goal blocked with `validated-stop` SHALL be allowed only after a fresh read-only validator confirms that the direct human messages of the current turn resolve the required dependency. A non-resolving message or unavailable validator MUST leave the goal waiting; explicit `/goal resume` remains owner control.
+
+#### Scenario: Non-resolving message stays waiting
+
+- **WHEN** the goal is `validated-stop` and the direct human messages of the current turn do not confirm the dependency is resolved
+- **THEN** the resume tool call is denied and the goal remains waiting
+
+#### Scenario: Resolving confirmation resumes
+
+- **WHEN** the direct human messages of the current turn confirm the required user action is complete and the validator confirms it
+- **THEN** the agent may resume the goal and it becomes active and armed
+
+#### Scenario: Explicit owner resume
+
+- **WHEN** the owner runs `/goal resume` for a validated stop
+- **THEN** the goal resumes without the agent resume gate
+
+#### Scenario: Validator unavailable
+
+- **WHEN** the resume validator is unavailable
+- **THEN** the agent resume is denied and the goal remains waiting
 
 ### Requirement: Blocker presentation
 

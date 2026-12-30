@@ -1,24 +1,5 @@
 # Spec Delta
 
-## MODIFIED Requirements
-
-### Requirement: Bounded prompt cost
-
-Each always-on contribution SHALL stay within its documented budget: fallback contract with footer
-1,200 UTF-8 bytes and 300 estimated tokens; RTK 300; change-delegation 800 bytes and 200 tokens;
-answer-page 150. One estimated token is one quarter of the rendered UTF-8 byte count.
-Validation or the owning plugin's test MUST fail over budget and report the owner and size.
-
-#### Scenario: Within budget
-
-- **WHEN** validation measures each packaged always-on contribution after rendering
-- **THEN** it passes and reports each measured size
-
-#### Scenario: Over budget
-
-- **WHEN** an edit grows an always-on contribution past its documented budget
-- **THEN** validation fails and reports the owning plugin and the measured size
-
 ## ADDED Requirements
 
 ### Requirement: Blocker definition in the always-on contract
@@ -42,7 +23,7 @@ The fallback contract SHALL define a blocker only as a state where no authorized
 
 ### Requirement: Direct-message goal reconciliation in the contract
 
-The fallback contract SHALL instruct an agent to preserve an existing goal for status questions and acknowledgements, edit the objective only when a direct message changes scope or constraints, and mark a fully satisfied auto-created goal complete in the same turn.
+The fallback contract SHALL instruct an agent to preserve an existing goal for status questions and acknowledgements, edit the objective only when a direct message changes scope or constraints, mark a fully satisfied auto-created goal complete in the same turn, and not resume a validated stop without direct confirmation that its dependency is resolved.
 
 #### Scenario: Status question preserves the goal
 
@@ -58,3 +39,8 @@ The fallback contract SHALL instruct an agent to preserve an existing goal for s
 
 - **WHEN** a direct reply fully satisfies a goal created from that message
 - **THEN** the contract requires the agent to complete the goal in that turn
+
+#### Scenario: Unresolved validated stop stays waiting
+
+- **WHEN** the goal is `validated-stop` and a direct message does not confirm that the dependency is resolved
+- **THEN** the contract requires the agent to keep the goal waiting rather than calling resume
