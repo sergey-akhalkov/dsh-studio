@@ -54,7 +54,8 @@ element; the existing 6px stack gap supplies spacing without an extra bottom mar
 
 Use `position: relative; isolation: isolate`, `border: 0`,
 `--dsw-elevation-stroke-color: var(--dsw-alias-border-l1)`, `border-radius: var(--dsw-radius-md)`,
-`box-shadow: var(--dsw-elevation-panel)`, and a `::before` layer with `inset: 0`,
+`box-shadow: var(--dsw-elevation-panel)`, and a `::before` layer with `position: absolute`,
+`content: ''`, `inset: 0`,
 `border-radius: inherit`, `z-index: -1`, `background: var(--dsw-specific-menu)`,
 `backdrop-filter: var(--dsw-menu-backdrop-filter)`, and `pointer-events: none`. Set the card to
 13px/20px and the brand label to weight 500. No new colours or invented tokens.
