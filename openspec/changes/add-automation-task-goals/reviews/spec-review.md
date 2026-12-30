@@ -2,7 +2,7 @@
 
 - **Reviewer**: Subagent (`spec-reviewer-1`; fresh read-only Subagent fallback in this session because the preferred Codex tool `subagent_codex` was not callable)
 - **Session**: `spec-reviewer-1` (same reviewer for the repair round; earlier rounds used fresh read-only Codex subagents that could not accept follow-ups)
-- **Reviewed commit**: `4e3e29114` (planning artifacts; latest repair `proposal.md:16`)
+- **Reviewed commit**: 4e3e29114
 - **Verdict**: PASS
 - **Findings**: none open
 - **Redaction**: no credentials, tokens, API keys, passwords, or other secret values were present in the reviewed artifacts or reviewer requests; nothing secret was transmitted or repeated.
