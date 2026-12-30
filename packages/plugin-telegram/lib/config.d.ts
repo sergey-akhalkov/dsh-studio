@@ -19,6 +19,8 @@ export interface Config {
     approvalWaitMs?: number;
     /** How long a question message stays answerable (default 900000 ms). */
     questionTtlMs?: number;
+    /** Quorum-absence timeout before emergency Hub ownership (default 300000 ms). */
+    failoverTimeoutMs?: number;
     /** An object selects the static certificate mesh; omitting it uses automatic LAN mesh. */
     mesh?: MeshConfig;
 }
@@ -31,12 +33,14 @@ export interface ResolvedConfig {
     readonly pollTimeoutSec: number;
     readonly approvalWaitMs: number;
     readonly questionTtlMs: number;
+    readonly failoverTimeoutMs: number;
 }
 /** Defaults match the package README. */
 export declare const DEFAULT_CONFIG: {
     readonly pollTimeoutSec: 30;
     readonly approvalWaitMs: 120000;
     readonly questionTtlMs: 900000;
+    readonly failoverTimeoutMs: 300000;
 };
 /** Node's maximum timer delay; a longer `setTimeout` fires immediately. */
 export declare const MAX_TIMER_MS = 2147483647;

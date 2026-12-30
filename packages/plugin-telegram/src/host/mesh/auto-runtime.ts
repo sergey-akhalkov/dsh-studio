@@ -27,6 +27,7 @@ export interface AutoMeshTiming {
   readonly handoffDelayMs?: number
   readonly rpcTimeoutMs?: number
   readonly pollTimeoutSec?: number
+  readonly failoverTimeoutMs?: number
 }
 
 export interface AutoMeshDeps {
@@ -188,6 +189,9 @@ export class AutoMeshMember {
         boundOwnerId: options.ownerId,
       },
       cluster: { add: (nodeId) => this.addCandidate(nodeId) },
+      ...(timing.failoverTimeoutMs === undefined
+        ? {}
+        : { failoverTimeoutMs: timing.failoverTimeoutMs }),
       ...deps,
     })
   }

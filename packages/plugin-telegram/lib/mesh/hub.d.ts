@@ -1,10 +1,14 @@
 /** Active elected Hub: single Telegram poller, replicated state driver and outbox sender. */
 import type { BridgeLogger } from '../surfaces.js';
 import { type InlineKeyboard, type TelegramChatMember, type TelegramFileUpload, type TelegramMessage, type TelegramUpdate } from '../telegram-client.js';
-import { type HubStateMachine } from './model.js';
-import { type HubCommand, type InteractionDecision } from './protocol.js';
+import type { EventRecoveryStore } from './event-recovery.js';
+import { type ConnectorEvent, type HubCommand, type HubState, type InteractionDecision } from './protocol.js';
 /** Raised when this process no longer owns a valid leader lease. */
 export declare class LeaderFencedError extends Error {
+    constructor(message?: string);
+}
+/** Raised when a topic creation previously had an unknown outcome and must not be retried blindly. */
+export declare class TopicCreationPendingError extends Error {
     constructor(message?: string);
 }
 /** Minimal leader-lease surface supplied by the consensus runtime. */
@@ -16,6 +20,14 @@ export interface HubLeadership {
         readonly epoch: number;
     } | undefined;
     term(): number;
+    /** Capability emergency mode for disclosure and notification retry semantics. */
+    emergency?(): boolean;
+    /** Emergency ownership may retry notifications whose outcome is unknown. */
+    retryUnknownOutbox?(): boolean;
+    ownerNodeId?(): string | null;
+    returning?(): boolean;
+    /** Called after this lease token has recovered stale outbox claims. */
+    onLeaseRecovered?(): void;
 }
 /** Commit a deterministic Hub command through Raft. */
 export interface HubProposer {
@@ -66,15 +78,19 @@ export interface HubOptions {
     readonly now?: () => number;
     readonly sleep?: (ms: number) => Promise<void>;
     readonly logger?: BridgeLogger;
-    readonly state: HubStateMachine;
+    readonly state: HubStateView;
     readonly leadership: HubLeadership;
     readonly proposer: HubProposer;
     readonly peers: HubPeers;
     readonly telegram: HubTelegram;
+    readonly recovery?: EventRecoveryStore;
     /** Automatic LAN cluster enrollment; absent when only static membership is available. */
     readonly cluster?: {
         add(nodeId: string): Promise<string>;
     };
+}
+export interface HubStateView {
+    readonly state: HubState;
 }
 /** The Hub runs on every candidate but only does I/O and commits while its lease is Active. */
 export declare class Hub {
@@ -102,10 +118,34 @@ export declare class Hub {
     private silentBacklogPruned;
     private topicTitlesRefreshing;
     private lastTopicTitleRefreshAt;
+    private currentLeaseToken;
+    private conflictUntil;
+    private lastConflictAt;
+    private lastRecoveryError;
     constructor(options: HubOptions);
     private get state();
     private get term();
     private active;
+    private retryUnknownOutbox;
+    private recordRecoveryError;
+    private currentLease;
+    private trackLeaseChange;
+    /** Observable Telegram conflict backoff state. */
+    conflictState(): {
+        readonly active: boolean;
+        readonly lastConflictAt?: number;
+        readonly retryAt?: number;
+    };
+    /** Diagnostics including emergency mode, ownership and recovery state. */
+    status(): {
+        readonly nodeId: string;
+        readonly active: boolean;
+        readonly emergency: boolean;
+        readonly ownerNodeId: string | null;
+        readonly returning: boolean;
+        readonly conflict: ReturnType<Hub['conflictState']>;
+        readonly recoveryError?: string;
+    };
     private assertActive;
     /** Run one Telegram call only with a valid lease before AND after it. */
     private gated;
@@ -127,6 +167,7 @@ export declare class Hub {
     /** Fetch peer status and sessions concurrently; offline machines remain visible as offline. */
     private machineViews;
     private enqueue;
+    private recordOutboxParts;
     private allowTurnEnd;
     private discardSilentTurnBacklog;
     /**
@@ -143,6 +184,7 @@ export declare class Hub {
     private updateTopicTitle;
     private syncTopicTitles;
     private topicByThread;
+    private threadOf;
     private pinTopicMessage;
     private setOwnerReaction;
     private settleOwnerPrompt;
@@ -187,7 +229,13 @@ export declare class Hub {
     private resolveOutboxMessageId;
     /** Claim and execute at most one pending outbox item while the lease is valid. */
     private flushOneOutbox;
+    private recordOutboxSettlement;
     private interactionView;
+    /**
+     * Offers durable event copies from the recovery store to the active Hub.
+     * Only locally persisted copies are admitted; resolved events are skipped.
+     */
+    ingestRecoveredEvents(events: readonly ConnectorEvent[]): Promise<readonly string[]>;
     /** RPC dispatch for connector-to-Hub calls; every call is authenticated by the transport's `from` id. */
     handleRpc(from: string, method: string, params: unknown): Promise<unknown>;
 }

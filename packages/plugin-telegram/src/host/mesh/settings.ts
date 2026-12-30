@@ -27,6 +27,8 @@ export interface MeshConfig {
   readonly pollTimeoutSec?: number
   readonly questionTtlMs?: number
   readonly approvalWaitMs?: number
+  /** Timeout without an active quorum leader before emergency Hub ownership (default 300000 ms). */
+  readonly failoverTimeoutMs?: number
 }
 
 export type MeshConfigResult =
@@ -86,6 +88,7 @@ export function resolveMeshConfig(value: unknown, nodeId: string): MeshConfigRes
     ['pollTimeoutSec', 'pollTimeoutSec'],
     ['questionTtlMs', 'questionTtlMs'],
     ['approvalWaitMs', 'approvalWaitMs'],
+    ['failoverTimeoutMs', 'failoverTimeoutMs'],
   ]
   const timings: Partial<Record<string, number>> = {}
   for (const [key, label] of optional) {

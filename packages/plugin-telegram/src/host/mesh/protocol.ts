@@ -238,6 +238,9 @@ export interface HubOutboxItem {
   readonly replyMarkup?: InlineKeyboard
   readonly purpose: 'message' | 'card' | 'card-outcome' | 'panel' | 'notice'
   readonly interactionKey?: string
+  /** Durable event and part identifiers used for delivery receipts. */
+  readonly eventId?: string
+  readonly partId?: string
   readonly priority: number
   readonly createdAt: number
   readonly notBefore?: number
@@ -292,12 +295,21 @@ export interface HubAttention {
 export interface HubTopic {
   readonly nodeId: string
   readonly sessionId: string
-  readonly threadId: number
+  readonly threadId?: number
   readonly title: string
   readonly createdAt: number
   readonly pinnedMessageId?: number
   /** Stream every assistant message and GUI prompt echo; absent or false is completion-only. */
   readonly verbose?: boolean
+  /** Persisted creation/pipeline state; absent on committed Raft bindings means active. */
+  readonly state?: 'creating' | 'active' | 'unknown' | 'superseded'
+  readonly creationRequestId?: string
+  /** Emergency journal provenance used for deterministic partition reconciliation. */
+  readonly originNodeId?: string
+  readonly originPriority?: number
+  readonly originSeq?: number
+  readonly originCommandId?: string
+  readonly supersededByThreadId?: number
 }
 
 /** Complete replicated Hub state; every mutation is a deterministic command. */
@@ -311,6 +323,8 @@ export interface HubState {
   readonly pendingEvents: readonly ConnectorEvent[]
   readonly seenEventIds: readonly string[]
   readonly topics: Readonly<Record<string, HubTopic>>
+  /** Duplicate partition topics retained as non-authoritative recovery records. */
+  readonly supersededTopics: readonly HubTopic[]
   readonly interactions: Readonly<Record<string, StoredInteraction>>
   readonly actions: Readonly<Record<string, HubAction>>
   readonly outbox: readonly StoredOutboxItem[]
@@ -328,6 +342,7 @@ export function emptyHubState(): HubState {
     pendingEvents: [],
     seenEventIds: [],
     topics: {},
+    supersededTopics: [],
     interactions: {},
     actions: {},
     outbox: [],
@@ -401,6 +416,7 @@ export type HubCommand =
       readonly verbose?: boolean
       readonly pinnedMessageId?: number
     }
+  | { readonly type: 'topic.abandon'; readonly nodeId: string; readonly sessionId: string }
   | { readonly type: 'actions.register'; readonly actions: Readonly<Record<string, HubAction>> }
   | { readonly type: 'outbox.enqueue'; readonly items: readonly HubOutboxItem[] }
   | { readonly type: 'outbox.discard'; readonly ids: readonly string[] }
@@ -424,6 +440,8 @@ export type HubCommand =
       readonly nodeId: string
       readonly term: number
       readonly epoch: number
+      /** Emergency ownership retries notifications with an unknown outcome. */
+      readonly retryUnknown?: boolean
     }
   | { readonly type: 'attention.add'; readonly item: HubAttention }
   | { readonly type: 'attention.resolve'; readonly id: string }

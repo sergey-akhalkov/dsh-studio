@@ -21,6 +21,7 @@ import {
   type TelegramMessage,
   type TelegramUpdate,
 } from '../telegram-client.js'
+import type { EventRecoveryStore } from './event-recovery.js'
 import {
   actionToken,
   classifyHubCallback,
@@ -37,7 +38,7 @@ import {
   renderNewWorkspaces,
   renderSessionsPanel,
 } from './hub-router.js'
-import { DRAFT_KEY, describeAnswer, type HubStateMachine, renderInteractionCard } from './model.js'
+import { DRAFT_KEY, describeAnswer, renderInteractionCard } from './model.js'
 import {
   type ConnectorEvent,
   type ConnectorMedia,
@@ -79,12 +80,30 @@ export class LeaderFencedError extends Error {
   }
 }
 
+/** Raised when a topic creation previously had an unknown outcome and must not be retried blindly. */
+export class TopicCreationPendingError extends Error {
+  constructor(
+    message = 'the topic creation outcome is unknown; reconciliation is required before retrying',
+  ) {
+    super(message)
+    this.name = 'TopicCreationPendingError'
+  }
+}
+
 /** Minimal leader-lease surface supplied by the consensus runtime. */
 export interface HubLeadership {
   isActiveLeader(): boolean
   /** Current fencing lease; a changed epoch or term invalidates earlier I/O. */
   activeLease(): { readonly term: number; readonly epoch: number } | undefined
   term(): number
+  /** Capability emergency mode for disclosure and notification retry semantics. */
+  emergency?(): boolean
+  /** Emergency ownership may retry notifications whose outcome is unknown. */
+  retryUnknownOutbox?(): boolean
+  ownerNodeId?(): string | null
+  returning?(): boolean
+  /** Called after this lease token has recovered stale outbox claims. */
+  onLeaseRecovered?(): void
 }
 
 /** Commit a deterministic Hub command through Raft. */
@@ -152,15 +171,20 @@ export interface HubOptions {
   readonly now?: () => number
   readonly sleep?: (ms: number) => Promise<void>
   readonly logger?: BridgeLogger
-  readonly state: HubStateMachine
+  readonly state: HubStateView
   readonly leadership: HubLeadership
   readonly proposer: HubProposer
   readonly peers: HubPeers
   readonly telegram: HubTelegram
+  readonly recovery?: EventRecoveryStore
   /** Automatic LAN cluster enrollment; absent when only static membership is available. */
   readonly cluster?: {
     add(nodeId: string): Promise<string>
   }
+}
+
+export interface HubStateView {
+  readonly state: HubState
 }
 
 interface RetryState {
@@ -257,6 +281,10 @@ export class Hub {
   private silentBacklogPruned = false
   private topicTitlesRefreshing = false
   private lastTopicTitleRefreshAt = 0
+  private currentLeaseToken: string | undefined
+  private conflictUntil: number | undefined
+  private lastConflictAt: number | undefined
+  private lastRecoveryError: string | undefined
 
   constructor(private readonly options: HubOptions) {
     this.now = options.now ?? Date.now
@@ -274,6 +302,62 @@ export class Hub {
 
   private active(): boolean {
     return this.options.leadership.isActiveLeader()
+  }
+
+  private retryUnknownOutbox(): boolean {
+    return this.options.leadership.retryUnknownOutbox?.() === true
+  }
+
+  private recordRecoveryError(error: unknown): void {
+    this.lastRecoveryError = shortError(error)
+    this.options.logger?.warn(`telegram mesh hub recovery: ${this.lastRecoveryError}`)
+  }
+
+  private currentLease(): { readonly term: number; readonly epoch: number } | undefined {
+    return this.options.leadership.activeLease()
+  }
+
+  private trackLeaseChange(): void {
+    const lease = this.active() ? this.currentLease() : undefined
+    const token = lease === undefined ? undefined : `${lease.term}:${lease.epoch}`
+    if (token === this.currentLeaseToken) return
+    this.currentLeaseToken = token
+    if (this.pendingFileShares.size > 0) this.pendingFileShares.clear()
+  }
+
+  /** Observable Telegram conflict backoff state. */
+  conflictState(): {
+    readonly active: boolean
+    readonly lastConflictAt?: number
+    readonly retryAt?: number
+  } {
+    const now = this.now()
+    return {
+      active: this.conflictUntil !== undefined && now < this.conflictUntil,
+      ...(this.lastConflictAt === undefined ? {} : { lastConflictAt: this.lastConflictAt }),
+      ...(this.conflictUntil === undefined ? {} : { retryAt: this.conflictUntil }),
+    }
+  }
+
+  /** Diagnostics including emergency mode, ownership and recovery state. */
+  status(): {
+    readonly nodeId: string
+    readonly active: boolean
+    readonly emergency: boolean
+    readonly ownerNodeId: string | null
+    readonly returning: boolean
+    readonly conflict: ReturnType<Hub['conflictState']>
+    readonly recoveryError?: string
+  } {
+    return {
+      nodeId: this.options.nodeId,
+      active: this.active(),
+      emergency: this.options.leadership.emergency?.() === true,
+      ownerNodeId: this.options.leadership.ownerNodeId?.() ?? this.options.nodeId,
+      returning: this.options.leadership.returning?.() === true,
+      conflict: this.conflictState(),
+      ...(this.lastRecoveryError === undefined ? {} : { recoveryError: this.lastRecoveryError }),
+    }
   }
 
   private assertActive(): string {
@@ -327,6 +411,10 @@ export class Hub {
         await this.sleep(120)
         continue
       }
+      if (this.conflictUntil !== undefined && this.now() < this.conflictUntil) {
+        await this.sleep(Math.min(1000, Math.max(10, this.conflictUntil - this.now())))
+        continue
+      }
       const controller = new AbortController()
       this.activePolls.add(controller)
       const leaseWatch = setInterval(() => {
@@ -344,12 +432,14 @@ export class Hub {
         )
         if (updates.length === 0) {
           backoff = 0
+          this.conflictUntil = undefined
           continue
         }
         if (this.assertActive() !== pollLease) throw new LeaderFencedError()
         const nextOffset = Math.max(...updates.map((update) => update.update_id)) + 1
         await this.propose({ type: 'tg.receive', updates, nextOffset })
         backoff = 0
+        this.conflictUntil = undefined
       } catch (error) {
         if (error instanceof LeaderFencedError || !this.active()) {
           clearInterval(leaseWatch)
@@ -366,6 +456,8 @@ export class Hub {
         } else if (error instanceof TelegramError && error.code === 'conflict') {
           this.options.logger?.warn('telegram mesh hub: another consumer polls this bot; waiting')
           backoff = Math.max(2_000, backoff * 2 || 2_000)
+          this.lastConflictAt = this.now()
+          this.conflictUntil = this.now() + backoff
         } else {
           backoff = Math.min(10_000, backoff === 0 ? 500 : backoff * 2)
         }
@@ -380,6 +472,7 @@ export class Hub {
   private async workLoop(): Promise<void> {
     while (this.running && !this.stopping) {
       let worked = false
+      this.trackLeaseChange()
       if (this.pendingFileShares.size > 0) this.prunePendingFileShares()
       try {
         if (this.active()) {
@@ -426,14 +519,29 @@ export class Hub {
     const token = `${lease.term}:${lease.epoch}`
     if (this.recoveredToken === token) return
     this.pendingFileShares.clear()
+    this.trackLeaseChange()
+    const retryUnknown = this.retryUnknownOutbox()
+    const staleSending = this.state.outbox.filter(
+      (item) =>
+        item.status === 'sending' &&
+        (item.claimedBy !== this.options.nodeId ||
+          item.claimedTerm !== lease.term ||
+          item.claimedEpoch !== lease.epoch),
+    )
     await this.propose({
       type: 'outbox.recover',
       nodeId: this.options.nodeId,
       term: lease.term,
       epoch: lease.epoch,
+      ...(retryUnknown ? { retryUnknown: true } : {}),
     })
+    if (!retryUnknown) {
+      for (const item of staleSending)
+        this.recordOutboxSettlement(item, 'unknown', undefined, lease)
+    }
     this.recoveredToken = token
     this.retries.clear()
+    this.options.leadership.onLeaseRecovered?.()
   }
 
   private async ensureBotIdentity(): Promise<{ id: number; username?: string }> {
@@ -564,7 +672,26 @@ export class Hub {
 
   private async enqueue(items: readonly HubOutboxItem[]): Promise<void> {
     if (items.length === 0) return
+    this.recordOutboxParts(items)
     await this.propose({ type: 'outbox.enqueue', items })
+  }
+
+  private recordOutboxParts(items: readonly HubOutboxItem[]): void {
+    const recovery = this.options.recovery
+    if (recovery === undefined) return
+    for (const item of items) {
+      if (item.eventId === undefined || item.partId === undefined) continue
+      try {
+        recovery.recordPart({
+          partId: item.partId,
+          eventId: item.eventId,
+          state: 'pending',
+          updatedAt: this.now(),
+        })
+      } catch (error) {
+        this.recordRecoveryError(error)
+      }
+    }
   }
 
   private allowTurnEnd(kind: 'accepted' | 'notified', key: string): boolean {
@@ -651,6 +778,8 @@ export class Hub {
       readonly purpose?: HubOutboxItem['purpose']
       readonly interactionKey?: string
       readonly format?: HubOutboxItem['format']
+      readonly eventId?: string
+      readonly partId?: string
     } = {},
   ): HubOutboxItem {
     return {
@@ -665,6 +794,8 @@ export class Hub {
       ...(options.replyMarkup === undefined ? {} : { replyMarkup: options.replyMarkup }),
       ...(options.interactionKey === undefined ? {} : { interactionKey: options.interactionKey }),
       ...(options.format === undefined ? {} : { format: options.format }),
+      ...(options.eventId === undefined ? {} : { eventId: options.eventId }),
+      ...(options.partId === undefined ? {} : { partId: options.partId }),
     }
   }
 
@@ -736,7 +867,15 @@ export class Hub {
   }
 
   private topicByThread(threadId: number): HubTopic | undefined {
-    return Object.values(this.state.topics).find((topic) => topic.threadId === threadId)
+    return Object.values(this.state.topics).find(
+      (topic) => topic.threadId === threadId && topic.state !== 'superseded',
+    )
+  }
+
+  private threadOf(topic: HubTopic): number {
+    if (topic.threadId === undefined)
+      throw new Error(`topic ${topic.nodeId}:${topic.sessionId} is not bound to a thread`)
+    return topic.threadId
   }
 
   private async pinTopicMessage(topic: HubTopic, messageId: number): Promise<void> {
@@ -805,15 +944,56 @@ export class Hub {
       }
       return existing
     }
+    if (existing !== undefined && (existing.state === 'creating' || existing.state === 'unknown')) {
+      throw new TopicCreationPendingError(
+        `topic creation for ${nodeId}:${sessionId} has an unknown outcome; not retrying blindly`,
+      )
+    }
     const pending = this.topicCreations.get(key)
     if (pending !== undefined) return await pending
     const creation = (async () => {
       this.assertActive()
       const displayTitle = sessionDisplayTitle(sessionId, title)
       const labelTitle = topicName(nodeId, displayTitle)
-      const created = await this.gated(() =>
-        this.options.telegram.createForumTopic(this.options.chatId, labelTitle),
-      )
+      const marker: HubTopic = {
+        nodeId,
+        sessionId,
+        title: displayTitle,
+        createdAt: this.now(),
+        state: 'creating',
+        creationRequestId: `${this.options.nodeId}:${nodeId}:${sessionId}:${randomUUID()}`,
+      }
+      await this.propose({ type: 'topic.bind', topic: marker })
+      const afterMarker = this.state.topics[key]
+      if (afterMarker?.threadId !== undefined) return afterMarker
+      let created: { readonly message_thread_id: number }
+      try {
+        created = await this.gated(() =>
+          this.options.telegram.createForumTopic(this.options.chatId, labelTitle),
+        )
+      } catch (error) {
+        if (error instanceof LeaderFencedError) throw error
+        const unknown = error instanceof TelegramError && error.code === 'unknown-creation'
+        if (unknown) {
+          await this.propose({
+            type: 'topic.bind',
+            topic: { ...marker, state: 'unknown' },
+          }).catch((persistError: unknown) => {
+            this.options.logger?.warn(
+              `telegram mesh hub: could not persist unknown topic creation: ${shortError(persistError)}`,
+            )
+          })
+        } else {
+          await this.propose({ type: 'topic.abandon', nodeId, sessionId }).catch(
+            (persistError: unknown) => {
+              this.options.logger?.warn(
+                `telegram mesh hub: could not clear failed topic creation: ${shortError(persistError)}`,
+              )
+            },
+          )
+        }
+        throw error
+      }
       this.assertActive()
       const topic: HubTopic = {
         nodeId,
@@ -821,9 +1001,11 @@ export class Hub {
         threadId: created.message_thread_id,
         title: displayTitle,
         createdAt: this.now(),
+        state: 'active',
       }
       await this.propose({ type: 'topic.bind', topic })
-      return topic
+      const resolved = this.state.topics[key]
+      return resolved?.threadId !== undefined ? resolved : topic
     })()
     this.topicCreations.set(key, creation)
     try {
@@ -1007,6 +1189,16 @@ export class Hub {
         return await this.handleReply(update, typed.callRef, typed.copyId, typed.text)
       case 'general-text':
         return await this.handleGeneralText(update, typed.text)
+      case 'superseded': {
+        await this.enqueueMessage(
+          `superseded:${update.update_id}`,
+          typed.authoritativeThreadId === undefined
+            ? '⚠️ This topic was superseded during partition reconciliation and is no longer authoritative. No prompt was admitted.'
+            : `⚠️ This topic was superseded during partition reconciliation. Continue in the authoritative topic (thread ${typed.authoritativeThreadId}); no prompt was admitted here.`,
+          { priority: 0, threadId: typed.threadId, purpose: 'notice' },
+        )
+        return
+      }
     }
   }
 
@@ -1419,7 +1611,7 @@ export class Hub {
       }
       const existingTopic = this.state.topics[topicKey(from, sessionId)]
       let threadId: number
-      if (existingTopic !== undefined) {
+      if (existingTopic?.threadId !== undefined) {
         threadId = existingTopic.threadId
       } else {
         let rows: readonly MeshSessionRow[]
@@ -1448,7 +1640,7 @@ export class Hub {
           )
         }
         const topic = await this.ensureTopic(from, sessionId, row.title)
-        threadId = topic.threadId
+        threadId = this.threadOf(topic)
       }
       share = {
         sessionId,
@@ -1886,7 +2078,28 @@ export class Hub {
     if (!this.active()) return false
     const event = this.state.pendingEvents[0]
     if (event === undefined) return false
+    const recovery = this.options.recovery
+    if (recovery !== undefined) {
+      try {
+        if (recovery.isResolved(event.id)) {
+          await this.propose({ type: 'events.consume', ids: [event.id] })
+          return true
+        }
+      } catch (error) {
+        this.recordRecoveryError(error)
+      }
+    }
     await this.deliverEvent(event)
+    const hasQueuedWork = this.state.outbox.some((item) => item.eventId === event.id)
+    if (recovery !== undefined && !hasQueuedWork) {
+      try {
+        recovery.recordEventReceipt(event.id, 'terminal', {
+          ownerNodeId: this.options.nodeId,
+        })
+      } catch (error) {
+        this.recordRecoveryError(error)
+      }
+    }
     await this.propose({ type: 'events.consume', ids: [event.id] })
     return true
   }
@@ -1901,13 +2114,16 @@ export class Hub {
     const assistantEventId = `${event.nodeId}:${event.sessionId}:seq:${seq}:assistant`
     const parts = splitFormattedHtml(formatTelegramHtml(text), MAX_TEXT)
     await this.enqueue(
-      parts.map((part, index) =>
-        this.messageItem(`message:${assistantEventId}:${index}`, part, {
-          threadId: topic.threadId,
+      parts.map((part, index) => {
+        const partId = `message:${assistantEventId}:${index}`
+        return this.messageItem(partId, part, {
+          threadId: this.threadOf(topic),
           priority: 2,
           format: 'html',
-        }),
-      ),
+          eventId: event.id,
+          partId,
+        })
+      }),
     )
   }
 
@@ -1935,12 +2151,17 @@ export class Hub {
       }
       case 'session-archived': {
         const topic = this.state.topics[topicKey(event.nodeId, event.sessionId)]
-        if (topic !== undefined)
+        if (topic?.threadId !== undefined)
           await this.enqueue([
             this.messageItem(
               `archived:${event.id}`,
               '📦 Session archived on its machine. New messages will not be admitted.',
-              { threadId: topic.threadId, priority: 1 },
+              {
+                threadId: this.threadOf(topic),
+                priority: 1,
+                eventId: event.id,
+                partId: `archived:${event.id}`,
+              },
             ),
           ])
         return
@@ -1965,9 +2186,11 @@ export class Hub {
         const text = trimFormattedHtml(formatOwnerQuote(event.text ?? ''), MAX_TEXT, '…')
         await this.enqueue([
           this.messageItem(`prompt:${event.id}`, text, {
-            threadId: topic.threadId,
+            threadId: this.threadOf(topic),
             priority: 2,
             format: 'html',
+            eventId: event.id,
+            partId: `prompt:${event.id}`,
           }),
         ])
         return
@@ -1985,7 +2208,12 @@ export class Hub {
         }
         await this.propose({ type: 'attention.add', item: attention })
         await this.enqueue([
-          this.messageItem(`error:${event.id}`, text, { threadId: topic.threadId, priority: 1 }),
+          this.messageItem(`error:${event.id}`, text, {
+            threadId: this.threadOf(topic),
+            priority: 1,
+            eventId: event.id,
+            partId: `error:${event.id}`,
+          }),
         ])
         await this.settleOwnerPrompt(
           `${event.nodeId}:${event.sessionId}`,
@@ -2015,8 +2243,10 @@ export class Hub {
         if (pending || !allowed) return
         await this.enqueue([
           this.messageItem(`done:${event.id}`, SILENT_TURN_TEXT, {
-            threadId: topic.threadId,
+            threadId: this.threadOf(topic),
             priority: 1,
+            eventId: event.id,
+            partId: `done:${event.id}`,
           }),
         ])
         return
@@ -2083,6 +2313,7 @@ export class Hub {
           status: 'unknown',
           error: 'the original card message id is unknown',
         })
+        this.recordOutboxSettlement(item, 'unknown', undefined, lease)
         if (item.purpose === 'card-outcome' && key !== undefined && key.threadId !== undefined) {
           await this.enqueueMessage(
             `outcome-notice:${key.callRef}:${key.state}`,
@@ -2154,6 +2385,7 @@ export class Hub {
             status: 'sent',
             messageId: message.message_id,
           })
+          this.recordOutboxSettlement(item, 'sent', message.message_id, lease)
           if (item.id.startsWith('prompt:') && item.threadId !== undefined) {
             const topic = this.topicByThread(item.threadId)
             if (topic !== undefined) await this.pinTopicMessage(topic, message.message_id)
@@ -2171,6 +2403,7 @@ export class Hub {
             ),
           )
           await this.propose({ type: 'outbox.settle', id: item.id, status: 'sent' })
+          this.recordOutboxSettlement(item, 'sent', undefined, lease)
         }
       } catch (error) {
         if (error instanceof LeaderFencedError || !this.active()) throw new LeaderFencedError()
@@ -2185,12 +2418,32 @@ export class Hub {
           error instanceof TelegramError &&
           ['network', 'server', 'aborted', 'timeout'].includes(error.code)
         ) {
-          await this.propose({
-            type: 'outbox.settle',
-            id: item.id,
-            status: 'unknown',
-            error: shortError(error),
-          })
+          if (this.retryUnknownOutbox()) {
+            await this.propose({
+              type: 'attention.add',
+              item: {
+                id: `delivery:${item.id}`,
+                kind: 'unknown',
+                nodeId: this.options.nodeId,
+                text: 'Delivery outcome unknown; retry scheduled (duplicate possible)',
+                createdAt: this.now(),
+              },
+            })
+            await this.propose({
+              type: 'outbox.settle',
+              id: item.id,
+              status: 'pending',
+              notBefore: this.now() + Math.min(30_000, 250 * 2 ** Math.min(item.attempts, 7)),
+            })
+          } else {
+            await this.propose({
+              type: 'outbox.settle',
+              id: item.id,
+              status: 'unknown',
+              error: shortError(error),
+            })
+            this.recordOutboxSettlement(item, 'unknown', undefined, lease)
+          }
         } else {
           await this.propose({
             type: 'outbox.settle',
@@ -2198,11 +2451,69 @@ export class Hub {
             status: 'failed',
             error: shortError(error),
           })
+          this.recordOutboxSettlement(item, 'failed', undefined, lease)
         }
       }
       return true
     }
     return false
+  }
+
+  private recordOutboxSettlement(
+    item: StoredOutboxItem,
+    status: 'sent' | 'unknown' | 'failed',
+    messageId: number | undefined,
+    lease?: { readonly term: number; readonly epoch: number },
+  ): void {
+    const recovery = this.options.recovery
+    if (recovery === undefined || item.eventId === undefined) return
+    const partId = item.partId ?? item.id
+    const partState =
+      status === 'sent'
+        ? ('sent' as const)
+        : status === 'failed'
+          ? ('failed' as const)
+          : ('unknown' as const)
+    const outcome =
+      status === 'sent'
+        ? ('delivered' as const)
+        : status === 'failed'
+          ? ('failed' as const)
+          : ('terminal' as const)
+    try {
+      recovery.recordPart({
+        partId,
+        eventId: item.eventId,
+        state: partState,
+        updatedAt: this.now(),
+        ...(messageId === undefined ? {} : { messageId }),
+      })
+      recovery.recordReceipt({
+        receiptId: `receipt:${partId}`,
+        eventId: item.eventId,
+        partId,
+        ownerNodeId: this.options.nodeId,
+        outcome,
+        confirmedAt: this.now(),
+        ...(messageId === undefined ? {} : { messageId }),
+        ...(lease === undefined ? {} : { term: lease.term, epoch: lease.epoch }),
+      })
+      const remaining = this.state.outbox.some((entry) => entry.eventId === item.eventId)
+      if (remaining) return
+      const parts = recovery.partsForEvent(item.eventId)
+      const missingPart = parts.some((part) => !recovery.hasReceipt(`receipt:${part.partId}`))
+      if (missingPart) return
+      recovery.recordReceipt({
+        receiptId: `receipt:${item.eventId}`,
+        eventId: item.eventId,
+        ownerNodeId: this.options.nodeId,
+        outcome,
+        confirmedAt: this.now(),
+        ...(lease === undefined ? {} : { term: lease.term, epoch: lease.epoch }),
+      })
+    } catch (error) {
+      this.recordRecoveryError(error)
+    }
   }
 
   private async interactionView(interaction: StoredInteraction): Promise<InteractionView> {
@@ -2213,12 +2524,43 @@ export class Hub {
     }
   }
 
+  /**
+   * Offers durable event copies from the recovery store to the active Hub.
+   * Only locally persisted copies are admitted; resolved events are skipped.
+   */
+  async ingestRecoveredEvents(events: readonly ConnectorEvent[]): Promise<readonly string[]> {
+    if (!this.active() || events.length === 0) return []
+    const recovery = this.options.recovery
+    if (recovery === undefined) return []
+    const known = new Set([
+      ...this.state.seenEventIds,
+      ...this.state.pendingEvents.map((event) => event.id),
+    ])
+    const kept: ConnectorEvent[] = []
+    const turnSeen = new Set<string>()
+    for (const event of events) {
+      if (typeof event.id !== 'string' || event.id === '' || known.has(event.id)) continue
+      if (!recovery.hasEvent(event.id) || recovery.isResolved(event.id)) continue
+      if (event.kind === 'turn-end' && event.notify !== false) {
+        const key = `${event.nodeId}:${event.sessionId}`
+        if (turnSeen.has(key)) continue
+        turnSeen.add(key)
+        if (!this.allowTurnEnd('accepted', key)) continue
+      }
+      known.add(event.id)
+      kept.push(event)
+    }
+    if (kept.length === 0) return []
+    await this.propose({ type: 'events.ingest', events: kept })
+    return kept.map((event) => event.id)
+  }
+
   /** RPC dispatch for connector-to-Hub calls; every call is authenticated by the transport's `from` id. */
   async handleRpc(from: string, method: string, params: unknown): Promise<unknown> {
     if (!this.active())
       throw new MeshRpcError(
         'not-leader',
-        `not the active Hub; current leader is ${this.options.nodeId}`,
+        `not the active Hub; current owner is ${this.options.leadership.ownerNodeId?.() ?? 'unknown'}`,
       )
     this.assertActive()
     const p = (params ?? {}) as Record<string, unknown>
@@ -2234,6 +2576,13 @@ export class Hub {
           if (event.nodeId !== from)
             throw new MeshRpcError('forbidden', 'event nodeId does not match authenticated peer')
         }
+        if (this.options.recovery !== undefined) {
+          try {
+            this.options.recovery.mergeEvents(events, from, from)
+          } catch (error) {
+            this.recordRecoveryError(error)
+          }
+        }
         const turnSeen = new Set<string>()
         const kept = events.filter((event) => {
           // Completion receipts settle reactions and must never be suppressed by
@@ -2248,7 +2597,14 @@ export class Hub {
         return { accepted: events.map((event) => event.id) }
       }
       case 'hub.fileShare':
-        return await this.receiveFileShare(from, p)
+        try {
+          return await this.receiveFileShare(from, p)
+        } catch (error) {
+          if (error instanceof LeaderFencedError) {
+            throw new MeshRpcError('not-leader', error.message)
+          }
+          throw error
+        }
       case 'hub.heartbeat':
         return { ok: true, nodeId: this.options.nodeId, term: this.term }
       case 'hub.typing': {
@@ -2256,11 +2612,12 @@ export class Hub {
           throw new MeshRpcError('forbidden', 'typing nodeId does not match authenticated peer')
         if (typeof p.sessionId !== 'string' || p.sessionId.length === 0) return { shown: false }
         const topic = this.state.topics[topicKey(from, p.sessionId)]
+        if (topic?.threadId === undefined) return { shown: false }
         const telegram = this.options.telegram
         const sendChatAction = telegram.sendChatAction
-        if (topic === undefined || sendChatAction === undefined) return { shown: false }
+        if (sendChatAction === undefined) return { shown: false }
         const shown = await this.gated(() =>
-          sendChatAction.call(telegram, this.options.chatId, topic.threadId),
+          sendChatAction.call(telegram, this.options.chatId, this.threadOf(topic)),
         )
         return { shown }
       }
@@ -2277,7 +2634,7 @@ export class Hub {
           await this.propose({
             type: 'interaction.report',
             report,
-            threadId: topic.threadId,
+            threadId: this.threadOf(topic),
             ...(title === undefined ? {} : { title }),
           })
         }

@@ -44,6 +44,7 @@ import {
   turnEndOf,
 } from '../surfaces.js'
 import { ConnectorInteractions, type HubRpc } from './connector-interactions.js'
+import type { EventRecoveryStatus, EventRecoveryStore } from './event-recovery.js'
 import type {
   ConnectorCreateRequest,
   ConnectorCreateResult,
@@ -112,6 +113,7 @@ interface ConnectorEventStore {
 }
 
 const MAX_EVENTS = 2000
+export const CONNECTOR_EVENT_OVERFLOW_POLICY = 'drop-oldest' as const
 
 function eventsPathFor(statePath: string): string {
   const base = statePath.toLowerCase().endsWith('.json') ? statePath.slice(0, -5) : statePath
@@ -215,6 +217,7 @@ export interface ConnectorOptions {
   readonly now?: () => number
   readonly logger?: BridgeLogger
   readonly interactions?: ConnectorInteractions
+  readonly recovery?: EventRecoveryStore
 }
 
 /** Every machine runs this service; it never calls Telegram and never decides a relayed prompt itself. */
@@ -229,6 +232,9 @@ export class Connector {
   private readonly activeTurns = new Set<string>()
   private readonly typingSentAt = new Map<string, number>()
   private readonly typingInFlight = new Set<string>()
+  private lastWriteError: string | undefined
+  private writeFailures = 0
+  private eventQueueOverflowed = false
   private ticking = false
   private stopped = false
 
@@ -312,12 +318,42 @@ export class Connector {
   }
 
   private save(): void {
-    if (this.store.events.length > MAX_EVENTS)
+    if (this.store.events.length > MAX_EVENTS) {
+      this.eventQueueOverflowed = true
+      this.options.logger?.warn(
+        `telegram mesh connector event queue exceeded ${MAX_EVENTS}; policy ${CONNECTOR_EVENT_OVERFLOW_POLICY}`,
+      )
       this.store.events = this.store.events.slice(-MAX_EVENTS)
+    }
     try {
       saveEventStore(this.eventsPath, this.store.events)
+      this.lastWriteError = undefined
     } catch (error) {
-      this.options.logger?.warn(`telegram mesh connector state write failed: ${messageOf(error)}`)
+      this.writeFailures += 1
+      this.lastWriteError = messageOf(error)
+      this.options.logger?.warn(
+        `telegram mesh connector state write failed: ${this.lastWriteError}`,
+      )
+    }
+  }
+
+  recoveryStatus(): {
+    readonly eventCount: number
+    readonly eventMaximum: number
+    readonly eventOverflowPolicy: typeof CONNECTOR_EVENT_OVERFLOW_POLICY
+    readonly eventQueueOverflowed: boolean
+    readonly writeFailures: number
+    readonly lastWriteError?: string
+    readonly recovery?: EventRecoveryStatus
+  } {
+    return {
+      eventCount: this.store.events.length,
+      eventMaximum: MAX_EVENTS,
+      eventOverflowPolicy: CONNECTOR_EVENT_OVERFLOW_POLICY,
+      eventQueueOverflowed: this.eventQueueOverflowed,
+      writeFailures: this.writeFailures,
+      ...(this.lastWriteError === undefined ? {} : { lastWriteError: this.lastWriteError }),
+      ...(this.options.recovery === undefined ? {} : { recovery: this.options.recovery.status() }),
     }
   }
 
@@ -614,6 +650,15 @@ export class Connector {
   private enqueue(event: ConnectorEvent): void {
     if (this.store.events.some((item) => item.id === event.id)) return
     this.store.events.push(event)
+    if (this.options.recovery !== undefined) {
+      try {
+        this.options.recovery.addLocalEvent(event)
+      } catch (error) {
+        this.options.logger?.warn(
+          `telegram mesh connector recovery event not durably stored: ${messageOf(error)}`,
+        )
+      }
+    }
     this.save()
   }
 
@@ -754,6 +799,15 @@ export class Connector {
       )
       const accepted = new Set(response.accepted)
       if (accepted.size > 0) {
+        if (this.options.recovery !== undefined) {
+          try {
+            this.options.recovery.markAccepted([...accepted], 'active-hub')
+          } catch (error) {
+            this.options.logger?.warn(
+              `telegram mesh connector could not record event acknowledgement: ${messageOf(error)}`,
+            )
+          }
+        }
         this.store.events = this.store.events.filter((event) => !accepted.has(event.id))
         this.save()
       }

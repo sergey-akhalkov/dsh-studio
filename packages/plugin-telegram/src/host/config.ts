@@ -21,6 +21,8 @@ export interface Config {
   approvalWaitMs?: number
   /** How long a question message stays answerable (default 900000 ms). */
   questionTtlMs?: number
+  /** Quorum-absence timeout before emergency Hub ownership (default 300000 ms). */
+  failoverTimeoutMs?: number
   /** An object selects the static certificate mesh; omitting it uses automatic LAN mesh. */
   mesh?: MeshConfig
 }
@@ -34,6 +36,7 @@ export interface ResolvedConfig {
   readonly pollTimeoutSec: number
   readonly approvalWaitMs: number
   readonly questionTtlMs: number
+  readonly failoverTimeoutMs: number
 }
 
 /** Defaults match the package README. */
@@ -41,6 +44,7 @@ export const DEFAULT_CONFIG = {
   pollTimeoutSec: 30,
   approvalWaitMs: 120_000,
   questionTtlMs: 900_000,
+  failoverTimeoutMs: 300_000,
 } as const
 
 /** Node's maximum timer delay; a longer `setTimeout` fires immediately. */
@@ -108,6 +112,10 @@ export function resolveConfig(config: Config | undefined): ConfigState {
       questionTtlMs: Math.min(
         MAX_TIMER_MS,
         positiveInteger(value.questionTtlMs, DEFAULT_CONFIG.questionTtlMs),
+      ),
+      failoverTimeoutMs: Math.min(
+        MAX_TIMER_MS,
+        positiveInteger(value.failoverTimeoutMs, DEFAULT_CONFIG.failoverTimeoutMs),
       ),
     },
   }
@@ -177,6 +185,12 @@ const configSchema: ReturnType<typeof z.object> = z.object({
     .max(MAX_TIMER_MS)
     .step(1)
     .description('How long an actionable question stays answerable'),
+  failoverTimeoutMs: z
+    .number()
+    .min(1)
+    .max(MAX_TIMER_MS)
+    .step(1)
+    .description('Quorum-absence timeout before emergency Hub ownership'),
   mesh: z
     .any()
     .description('Omit for automatic LAN mesh, or set an object for static certificate mesh'),
