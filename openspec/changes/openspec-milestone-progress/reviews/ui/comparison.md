@@ -41,5 +41,6 @@ integration review correctly reports `stale` while Done-Done remains shown. The 
 at `fa0168df8`; after the integration review's wording finding, the merged-implementation states
 use post-merge warning wording (`life.integrationStaleMergedStatus`,
 `life.integrationFindingsMergedStatus`, `life.integrationPendingMergedStatus`) verified by
-`test/life-line.test.ts`. The milestone marks, badges, Done-Done state and warning precedence shown
+`test/life-line.test.ts`; archived invalid records also show the archived-folder warning
+`life.recordArchivedHint`. The milestone marks, badges, Done-Done state and warning precedence shown
 in the captures are unchanged: confirmed milestones and Done-Done survive later technical warnings.

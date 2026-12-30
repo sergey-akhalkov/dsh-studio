@@ -1,9 +1,10 @@
 # Gate Record — Final Implementation Tree
 
 - **Change**: `openspec-milestone-progress`
-- **Reviewed tree**: `aa5c55012b23f4ac5f11bdfdfef273dca7179f35` (implementation branch merged with
+- **Reviewed tree**: `cdae14eff6dbff381398a186a9c07a407b4554c8` (implementation branch merged with
   latest `origin/main`, plus integration review fixes for commit-only plan merge verification,
-  post-merge integration warning wording, and archived invalid-record warning wording)
+  post-merge integration warning wording, and archived invalid-record wording and archived-folder
+  fact)
 - **Result**: PASS
 
 ## Commands and results
@@ -31,7 +32,10 @@
   merged-implementation integration warnings use post-merge wording. Round 2 found the archived
   invalid-record path still used pre-merge wording; `aa5c55012` selects archived-context wording
   for stale/findings/pending integration warnings there too, with tests preserving invalid-record
-  precedence and no false Done-Done. All gate commands in this record were rerun on the final tree.
+  precedence and no false Done-Done. Round 3 found the invalid archived state did not visibly show
+  the archived-folder fact; `cdae14eff` adds the `life.recordArchivedHint` warning (with the
+  archive path) and tests that non-archived invalid records do not show it. All gate commands in
+  this record were rerun on the final tree.
 - Earlier pre-merge full runs hit one unrelated timing flake in
   `packages/plugin-telegram/test/mesh-emergency-hub.test.ts` (`not the active Hub; current owner is
   desk`); the file passed standalone and the final full `pnpm check` passed it.
