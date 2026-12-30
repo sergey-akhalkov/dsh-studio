@@ -160,7 +160,12 @@ describe('working-principles plugin', () => {
     expect(footer).toContain('normal mode')
     expect(footer).toContain('alwaysOn: false')
     expect(footer).not.toContain('/working-principles')
-    expect(Buffer.byteLength(section?.text ?? '', 'utf8')).toBeLessThanOrEqual(1600)
+    const rendered = section?.text ?? ''
+    const size = Buffer.byteLength(rendered, 'utf8')
+    expect(
+      size,
+      `${'@dsh-studio/plugin-working-principles'} assembled section with footer is ${size} bytes; budget is 1600`,
+    ).toBeLessThanOrEqual(1600)
     const text = collapse(section?.text ?? '')
     expect(text).not.toContain(['workflows', '('].join(''))
     expect(text).not.toContain('job_output')

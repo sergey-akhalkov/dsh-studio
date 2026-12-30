@@ -8,11 +8,28 @@ const contract = readFileSync(
 
 describe('working-principles fallback prompt', () => {
   it('defers to an active workflow and keeps only the short guardrails', () => {
-    expect(contract).toContain('Follow the guidance of an active workflow')
-    expect(contract).toContain('Ask before expanding scope')
+    expect(contract).toContain('Active workflow guidance wins')
+    expect(contract).toContain('ask before expanding scope')
     expect(contract).toContain('material ambiguity')
-    expect(contract).toContain('A claim needs evidence')
+    expect(contract).toContain('Evidence: executed command or checked artifact')
     expect(contract).toContain('Protect secrets and data')
+  })
+
+  it('defines a user-only blocker and non-blockers', () => {
+    expect(contract).toContain('Blocker: no authorized agent route remains')
+    expect(contract).toContain('direct user action or unique user knowledge/authority')
+    expect(contract).toContain(
+      'Findings, missing tests, FAIL, red CI, technical failures, dependencies, rate limits, owner pauses, round limits are not blockers',
+    )
+  })
+
+  it('keeps goal reconciliation and validated-stop resume rules compact', () => {
+    expect(contract).toContain('Keep goals for status/acks')
+    expect(contract).toContain('edit only on scope change')
+    expect(contract).toContain('complete satisfied auto-goals this turn')
+    expect(contract).toContain(
+      'resume validated-stop only after confirming its dependency resolved',
+    )
   })
 
   it('does not carry removed orchestrator, goal, or review-engine instructions', () => {
@@ -24,19 +41,19 @@ describe('working-principles fallback prompt', () => {
   })
 
   it('requires a fresh main before any code work', () => {
-    expect(contract).toContain('Before any code work')
-    expect(contract).toContain('fetch the latest main from origin')
-    expect(contract).toContain('never from a stale main')
+    expect(contract).toContain('Before code work')
+    expect(contract).toContain('fetch origin/main')
+    expect(contract).toContain('work from it')
   })
 
   it('requires entering the created worktree, not only creating it', () => {
     expect(contract).toContain('`enter_worktree`')
-    expect(contract).toContain('creating one is not entering')
+    expect(contract).toContain('creating is not entering')
   })
 
   it('states the code-first rule', () => {
-    expect(contract).toContain('The code is the only source of truth')
-    expect(contract).toContain('comment only the why')
+    expect(contract).toContain('Code is truth')
+    expect(contract).toContain('comment only why')
   })
 
   it('tells agents to send finished artifacts to Telegram when the tool is available', () => {

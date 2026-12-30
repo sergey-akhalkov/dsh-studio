@@ -13,12 +13,11 @@
 - Create and enter the change worktree (`enter_worktree`; verify session cwd/branch: creating it is
   not entering) before the first edit; keep code, generated output, checks and commits there, never
   main checkout.
-- The code is the only source of truth: concise, clear code; no restating docs/comments;
-  comment only why.
+- The code is the only source of truth: concise; comment only why.
 
 ### Interface criteria and feasibility
 
-For UI/CLI/API/tool/skill design, apply Don't Make Me Think: make what this is, next action, outcome and
+For UI/CLI/API/tool/skill design, apply Don't Make Me Think: make state, next action, outcome and
 recovery self-evident; cover first-run/empty/loading/success/error states; errors
 name cause/next action, preserve input/state, retry/undo; reuse shipped components/tokens/patterns
 and product-consistent pixel-perfect UI.
@@ -32,10 +31,11 @@ records block spec PASS. Polish without new variants; material changes need appr
 Before offering options or prototypes (including direct Propose/Update), verify each essential
 mechanism in the pinned target's source/contracts and allowed repositories. Only implementable
 options are selectable: missing capability, assumed/future API, unavailable source, critical
-assumption or unapproved external change (e.g. upstream DSH) blocks. Prototypes show only verified
-mechanisms, never impossible flows behind a label. Approval grants no out-of-scope work; in-scope
-tasks need verified feasibility. `design.md` records base, boundaries, mechanisms, evidence,
-dependencies, unresolved prerequisites and assumptions; reassess on base, scope or UX changes.
+assumption or unapproved external change (e.g. upstream DSH) is not selectable and records an
+unresolved prerequisite. Prototypes show only verified mechanisms, never impossible flows.
+Approval grants no out-of-scope work; in-scope tasks need verified feasibility. `design.md` records
+base, boundaries, mechanisms, evidence, dependencies, unresolved prerequisites and assumptions;
+reassess on base, scope or UX changes.
 
 Before spec review, copy the approved prototype, required local assets and state captures
 to tracked `openspec/changes/<name>/design/approved/` (`index.html`); link in `design.md` with
@@ -52,6 +52,8 @@ approves neither plan nor elaboration. Reference/UX changes need renewed user ap
   name the redacted categories without exposing values.
 - A reviewer never edits files or writes PASS for unreviewed/failed work; failed/unavailable review
   isn't approval.
+- Reviewers return PASS or FINDINGS; classify each finding as must-fix or optional. A finding is
+  called a blocker only when the defect itself is a user-only dependency.
 
 ### Model spec review before the human
 
@@ -62,35 +64,34 @@ approves neither plan nor elaboration. Reference/UX changes need renewed user ap
    data/security/compatibility/migration risks, recorded journey and user-choice evidence, and
    approved prototype references (present, self-contained, matching approval). It
    does not require runtime reproduction of not-yet-built
-   behavior, but inspects existing contracts and blocks on missing capability, unresolved mandatory
-   prerequisite or unapproved/unavailable external change even when recorded upstream.
-3. Blocking findings name location, concrete failure and required repair; style comments never
-   block. Conformance gaps, approved-result contradictions and supported-behavior risks block
-   regardless of P0/P1.
+   behavior, but inspects existing contracts and returns FINDINGS for missing capability, unresolved
+   mandatory prerequisite or unapproved/unavailable external change even when recorded upstream.
+3. Must-fix findings name location, concrete failure and required repair; optional style comments
+   never block PASS. Conformance gaps, approved-result contradictions and supported-behavior risks
+   are must-fix regardless of P0/P1.
 4. Author repairs cause. Reviewers get changed inputs/prior findings, reusing context when supported
-   or a fresh non-author session; never re-review unchanged inputs. Two same-class blocker rounds
-   return to design or user; no cap grants PASS.
+   or a fresh non-author session; never re-review unchanged inputs. Two same-class finding rounds
+   return to design, involving the user only for a user-only decision; no cap grants PASS.
 5. Present plan only after PASS. Material proposal/design/delta spec/task edits stale
    PASS; any reference/states/flows/UX change needs renewed user approval and new spec review and
    stales PASS; `apply` refuses code edits while record is missing/stale/not PASS. Checkbox
    progress, review records and GIF-delivery bookkeeping do not stale spec PASS;
    consistent supplementary comparison evidence leaving inputs unchanged does not; contradictory
    added/changed comparison evidence reopens.
-6. Record in `reviews/spec-review.md`: reviewer/session, commit, verdict, blocking findings,
-   closure; precondition, not checkbox.
+6. Record in `reviews/spec-review.md`: reviewer/session, commit, verdict, must-fix findings, closure;
+   precondition, not checkbox.
 
 ### Task shape and lanes
 
 - Lanes are top-level `## N.` with owned paths; independent lanes name paths in headings, else
   one constraint (hot file, generated output, serial gate). Shared/generated files, full gates and
   contracts stay in serial tail. Parallel lanes use separate worktrees
-  with disjoint paths, state and environment; commit frozen shared contracts first. Workers get
-  only task, owned paths, interface, constraints, verification command; no author conversation.
+  with disjoint paths, state and environment; commit frozen shared contracts first.
 - Each lane ends with tracked `N.x Lane review` for its implementation tasks; check it only after
   independent PASS covers all (one-task lane reuses it). It verifies tasks,
   revert-failing tests, surrounding contracts, error paths, boundaries. Reviewer gets lane
   tasks, diff, results and specs/design, never the checkbox.
-- New code invalidates lane PASS; reviews may run concurrently; PASS precedes merge.
+- New code invalidates lane PASS; PASS precedes merge.
 - One checkbox is one verifiable deliverable with exact files/interfaces, verification.
   Behavior changes name failing test first, expected RED, minimal implementation, verification
   command with expected result, bounded simplification after GREEN before lane review, post-fix
@@ -116,7 +117,6 @@ approves neither plan nor elaboration. Reference/UX changes need renewed user ap
 ### Final conformance, integration review, GIF and PR
 
 Final serial group: seam pass, conformance, full gate, integration review, conditional GIF and PR;
-its PR task verifies target-branch mergeability.
 
 Before conformance, run a bounded seam pass over the merged diff: remove duplicate
 mechanisms, state/rules and unnecessary adapters; keep behavior/contracts/tests; if code changes,
@@ -129,8 +129,7 @@ Neither pass starts repo-wide or architectural restructuring; use a separate cha
    `reviews/ui/` with commit, viewport/theme, scenario; missing evidence or unavailable visual
    inspection blocks visual PASS, not source-inferred.
 2. **Full gate.** Run integrated build, generated-file check, affected tests, repo validation,
-   typecheck, lint and release validators on pinned tree; fix failures, rerun checks, not between
-   unchanged rounds.
+   typecheck, lint and release validators on pinned tree.
 3. **Integration review.** An independent reviewer checks the combined tree after lane reviews,
    merges and full-gate PASS for `met`/`gap` evidence per requirement/scenario; any gap, missing row
    or proposal/design contradiction blocks PASS. It compares final visual/interaction evidence with the approved

@@ -577,7 +577,7 @@ describe('openspec plugin skills', () => {
     )
     expect(text).toContain('do not duplicate that policy here')
     expect(text).toContain(
-      'Report a gap matrix with status `met`, `missing`, `stale`, `not applicable` or `blocked`',
+      'Report a gap matrix with status `met`, `missing`, `stale`, `not applicable` or `unresolved`',
     )
     expect(text).toContain('citing the customization text that requires it')
     expect(text).toContain(
@@ -629,14 +629,14 @@ describe('openspec plugin skills', () => {
       "ask one question with the recommended option first and each option's cost",
     )
     expect(text).toContain(
-      'missing capability, assumed/future API, unavailable source, critical assumption or unapproved external change (e.g. upstream DSH) blocks',
+      'missing capability, assumed/future API, unavailable source, critical assumption or unapproved external change (e.g. upstream DSH) is not selectable',
     )
+    expect(text).toContain('records an unresolved prerequisite')
+    expect(text).not.toContain('unapproved external change (e.g. upstream DSH) blocks')
     expect(text).toContain(
       'Approval grants no out-of-scope work; in-scope tasks need verified feasibility.',
     )
-    expect(text).toContain(
-      'Prototypes show only verified mechanisms, never impossible flows behind a label',
-    )
+    expect(text).toContain('Prototypes show only verified mechanisms, never impossible flows.')
     expect(text).toContain(
       '`design.md` records base, boundaries, mechanisms, evidence, dependencies, unresolved prerequisites and assumptions; reassess on base, scope or UX changes.',
     )
@@ -647,7 +647,24 @@ describe('openspec plugin skills', () => {
       'It does not require runtime reproduction of not-yet-built behavior, but inspects existing contracts',
     )
     expect(text).toContain(
-      'blocks on missing capability, unresolved mandatory prerequisite or unapproved/unavailable external change even when recorded upstream',
+      'returns FINDINGS for missing capability, unresolved mandatory prerequisite or unapproved/unavailable external change even when recorded upstream',
+    )
+    expect(text).not.toContain('blocking findings')
+    expect(text).not.toContain('blocker rounds')
+    expect(text).toContain(
+      'Reviewers return PASS or FINDINGS; classify each finding as must-fix or optional.',
+    )
+    expect(text).toContain(
+      'A finding is called a blocker only when the defect itself is a user-only dependency.',
+    )
+    expect(text).toContain('Must-fix findings name location, concrete failure and required repair')
+    expect(text).toContain('optional style comments never block PASS')
+    expect(text).toContain('are must-fix regardless of P0/P1')
+    expect(text).toContain(
+      'Two same-class finding rounds return to design, involving the user only for a user-only decision',
+    )
+    expect(text).toContain(
+      'Record in `reviews/spec-review.md`: reviewer/session, commit, verdict, must-fix findings, closure',
     )
     expect(text).toContain(
       'A changed pinned/installed platform base, allowed scope or approved prototype/UX invalidates feasibility review.',

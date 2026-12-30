@@ -130,7 +130,7 @@ confidence, and class.
 Severity rubric, separate from confidence:
 
 - P0 — data loss or corruption, security or privacy breach, unavailability or a core-path crash with
-  no workaround; release blocker.
+  no workaround; release-stopping defect.
 - P1 — core flow broken or a wrong result with no reasonable workaround, silent wrong data, in a
   supported environment.
 - P2 — a workaround exists; secondary flow or edge case.
