@@ -1,6 +1,9 @@
 {
   "meta": {
     "title": "Hindsight memory",
-    "description": "Local, per-repository long-term memory through the official Hindsight plugin: automatic recall and retention, knowledge pages, hindsight_* tools, and default-on autostart of the installed local hindsight-embed daemon at 127.0.0.1:8888; disable the row or autostart to opt out."
+    "description": "Durable Hindsight long-term memory behind a private loopback gateway. Standalone PCs keep a local store without a Git remote; a configured cluster restores verified complete generations from its private remote. Credentials and webhook delivery configuration stay in the protected local store or the authenticated secret channel, never in replicated settings, Git history, logs, reports, or notifications."
+  },
+  "privacy": {
+    "summary": "Diagnostics expose ownership, backup, mirror, outage, merge and redacted webhook state only. They never include secret values or send notifications."
   }
 }

@@ -53,3 +53,14 @@ text/error history files are replaced with `[REDACTED:webhook]`, while hits in u
 manifest data or binary attachments, unknown webhook/HTTP-config/operation fields, unknown operation
 types/statuses and missing protected sidecar storage fail closed. Diagnostics name only the field
 path/opaque reference, never a value. Checksums are recomputed over the sanitized archive only.
+
+## Ownership, backup diagnostics and privacy
+
+`HindsightDiagnostics` exposes the current writer node and generation, ownership mode, runtime/API
+versions, health, last complete remote generation age, mirror synchronization, unpushed queued
+generations, remote outage duration, automatic merge outcome and allowlisted webhook status
+(`total`, `ready`, `disabled`, missing/mismatched references, reattached refs and `redactedCount`).
+No secret values, webhook URLs or HTTP configuration are ever copied into diagnostics or events.
+When an outage exceeds the configured escalation threshold, the plugin exposes one external
+`hindsight.outage.escalation` event for future Observability; it never sends notifications itself.
+Merge outcomes expose `hindsight.conflict.merge` events without a manual conflict queue.
