@@ -4248,7 +4248,6 @@ function archiveGate(change: DeliveryActionChange, t: Translate): DeliveryAction
 function activeChangeCard(props: ChangeCardProps): ReactNode {
   const { row, t } = props
   const complete = isComplete(row)
-  const reviewPass = row.review?.canonical?.state === 'pass'
   const apply = applyGate(row, t)
   const archive = archiveGate(row, t)
   const updated = relativeLabel(row.modified, props.now)

@@ -4350,7 +4350,6 @@ window.__ModuleLoader__.load({
     function activeChangeCard(props) {
       const { row, t } = props;
       const complete = isComplete(row);
-      const reviewPass = row.review?.canonical?.state === "pass";
       const apply2 = applyGate(row, t);
       const archive = archiveGate(row, t);
       const updated = relativeLabel(row.modified, props.now);

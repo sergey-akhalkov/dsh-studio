@@ -136,18 +136,17 @@ function makeGate(
   } = {},
 ) {
   const workspace = options.workspace ?? makeWorkspace()
+  const delivery = options.delivery
   return new ReviewGate({
     workspaceOf: () => workspace,
     changesOf: () => ['change-a', 'change-b'],
     evaluateCanonical: options.evaluate ?? (async (_ws, change) => states[change] ?? pending),
     isReviewerCallable: options.callable ?? (() => true),
-    ...(options.delivery === undefined
+    ...(delivery === undefined
       ? {}
       : {
           deliveryOf: async (workspace: string, change: string) =>
-            typeof options.delivery === 'function'
-              ? options.delivery(workspace, change)
-              : options.delivery,
+            typeof delivery === 'function' ? delivery(workspace, change) : delivery,
         }),
     ...(options.overlayStorage === undefined ? {} : { overlayStorage: options.overlayStorage }),
   })
