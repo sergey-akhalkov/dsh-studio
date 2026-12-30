@@ -1,7 +1,7 @@
 # Conformance Matrix
 
 - **Change**: `enforce-spec-review-admission`
-- **Branch/HEAD**: `enforce-spec-review-admission` at `a17b7caa76f89fd1709f1e6016a9f7d54f202936` (lane 3 source through `5362bfdcf`; integration fixes `117c44023`, `b5c08a6f6`; generated outputs refreshed)
+- **Branch/HEAD**: `enforce-spec-review-admission` at `e78d3f759948453b4b3a19c9819e5260ad4e7bc8` (lane 3 source through `5362bfdcf`; integration fixes `117c44023`, `b5c08a6f6`, `41b10e09e`; generated outputs refreshed)
 - **Author**: `lead` (implementation); independent reviewers recorded in `reviews/`
 - **Scope**: every delta requirement and scenario in `specs/**/spec.md`, proposal goals, design
   decisions D1–D8 and approved reference states in `design/approved/`.
@@ -41,9 +41,9 @@
 | D1 canonical admission + session overlay separate; PASS first, overlay precedence, shared PASS, session-scoped availability | Conformant | `RA` `evaluateCanonicalAdmission`/`resolveEffectiveReviewState`/`SessionOverlayTable`; `RG` `admission`/`reviewOverlay`; `LL` `lifeState` ordering (PASS → overlay → canonical); `ADM` canonical/overlay isolation; `LIST` “reports canonical review facts plus the requesting session overlay across sessions” and “exposes canonical admission and Host availability to a panel read without a session”; `LL` overlay-under-incomplete test |
 | D2 only named plan inputs form digest; delivered evidence excluded; checkbox normalization; working tree counts; review record rules | Conformant | `RA` `isPlanInputPath`/`normalizeTaskBytes`/`hashPlanInputs`/`collectPlanInputs`/`parseSpecReviewRecord`; `ADM` allowlist, skip_specs, parsing, stale/committed cases and the repository record format test; `LL` integration admission tests |
 | D3 preference-based reviewer routing; session-scoped availability; fallback only before verdict; no automatic reviewer | Conformant | `reviewers.ts` candidates + `RA` `selectCallableReviewer`; `RG` attempt/fallback/failure lifecycle; `GT` fallback, unavailable, findings-keep-reviewer tests; `RB` reviewer availability tests |
-| D4 bind before first model output/tool dispatch; explicit change/role; reviewer child read-only; bindings clear on archive/disappear | Conformant | `RG` pre-step/pre-tool/bind/reviewer-child/archive tests; `GT` “binds Propose before the first generation…”, “binds a read of an existing change…”, “rebuilds from session log and clears bindings on archive”, reviewer/generic child tests |
+| D4 bind before first model output/tool dispatch; explicit change/role; reviewer child read-only; bindings clear on archive/disappear | Conformant | `RG` pre-step/pre-tool/bind/reviewer-child/archive tests; `GT` “binds Propose before the first generation…”, “binds a read of an existing change…”, “rebuilds from session log and clears bindings on archive”, reviewer/generic child tests, and “archives one workspace change without clearing a same-named change in another workspace” (workspace-scoped binding/overlay/guard cleanup) |
 | D5 controlled publication: buffer attempt, release only current PASS, withhold non-PASS text/reasoning, deterministic notices/steers, tool-call forwarding, recheck at finish, abort/unload cleanup | Conformant | `RG` stream buffer/publication; `GT` release/withhold/steer/recheck/abort/unload/unbound tests |
-| D6 unavailable is labelled draft-discussion mode, never handoff; draft/cancelled persist until explicit retry | Conformant | `RA` `transitionOverlay`; `RG` notice/steer behavior and durable `review-overlays.json` storage restored into a fresh gate with address-scoped clears; `GT` unavailable/draft/cancel tests plus reload tests “restores draft and cancelled overlays until an explicit retry”, “persists overlays in a durable file and clears them on archive”, “restores unavailable, draft and cancelled overlays after an A to B to A replay and repeated rebuilds” and “keeps another session persisted overlay when one session retries”; `LL` draft/unavailable/cancel/retry tests; `PT` unavailable/draft gate tests |
+| D6 unavailable is labelled draft-discussion mode, never handoff; draft/cancelled persist until explicit retry | Conformant | `RA` `transitionOverlay`; `RG` notice/steer behavior and durable `review-overlays.json` storage restored into a fresh gate with address-scoped clears and explicit persisted overlays taking priority over replayed historical reviewer attempts; `GT` unavailable/draft/cancel tests plus reload tests “restores draft and cancelled overlays until an explicit retry”, “persists overlays in a durable file and clears them on archive”, “restores unavailable, draft and cancelled overlays after an A to B to A replay and repeated rebuilds”, “keeps another session persisted overlay when one session retries” and “keeps an explicit cancelled overlay over a replayed open reviewer call”; `LL` draft/unavailable/cancel/retry tests; `PT` unavailable/draft gate tests |
 | D7 one admission across panel/gate/lifecycle/approved E UI; guard; `changePhase`; locked artifacts; archived read-only | Conformant | `CL` `changePhase`; `CD`/`HI` review facts; `CI` `ChangeView`/`lifeState`/life line/`ChangeBody` retry handoff; `RG` `tools/pre-execute` guard; `PT` gate/Apply/archived tests; `LL` approval-state tests; `GT` guard tests |
 | D8 Explore capture hands off to Propose full plan; cached upstream untouched; guidance budget/precedence | Conformant | `explore-context.md`, `delivery-guidance.md`, `rulebook.ts`; `EXP`/`SK`/`RB`/`BUD` guidance tests (exact budgets enforced) |
 
@@ -328,8 +328,8 @@ Comparison is recorded in `reviews/ui/comparison.md`. Summary:
 
 ## Verification notes and remaining gates
 
-- Full gate on final tree `a17b7caa7`: `DSH_SKIP_UPDATE=1 pnpm check` passed typecheck/lint/build/tests
-  (`Test Files 290 passed | 1 skipped (291)`, `Tests 3827 passed | 5 skipped (3832)`),
+- Full gate on final tree `e78d3f759`: `DSH_SKIP_UPDATE=1 pnpm check` passed typecheck/lint/build/tests
+  (`Test Files 290 passed | 1 skipped (291)`, `Tests 3829 passed | 5 skipped (3834)`),
   `pnpm gen:check` (902 generated files match), `pnpm validate:repo`, `pnpm validate:composition`
   and `pnpm dogfood` all passed. Exact commands/results are in `reviews/gate.md`.
 - Seam pass (task 4.2): bounded review of the merged diff found no safe further removal after the
@@ -347,7 +347,10 @@ Comparison is recorded in `reviews/ui/comparison.md`. Summary:
 - Integration-review fixes: explicit `draft`/`cancelled`/`unavailable` overlays persist and restore
   through a plugin-private JSON overlay store shared across gate instances (`review-overlays.json`
   under the runtime cache directory), cleared on canonical PASS, retry, archive or binding reset
-  (`RG` + reload tests in `GT`); the panel read path accepts a `workspace` query without session
+  (`RG` + reload tests in `GT`), with explicit persisted overlays taking priority over a replayed
+  historical reviewer attempt and archive cleanup restricted to the canonical workspace + change
+  (`GT` “keeps an explicit cancelled overlay over a replayed open reviewer call” and “archives one
+  workspace change without clearing a same-named change in another workspace”); the panel read path accepts a `workspace` query without session
   only when its canonical path matches a workspace open in a live Host session (unknown workspaces
   are refused with 403) and returns canonical admission with `callableReviewer: null`,
   `sessionAvailable: false` and Host availability (`HI` + `LIST` route test); integration

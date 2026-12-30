@@ -71,3 +71,19 @@ delivery-evidence/session-less/life-route/guard/publication checks are unchanged
 outputs match the fix. The reviewer read sources/diff and ran read-only in-memory checks on built
 `lib`; it did not run Vitest, installation or build. Visual/GIF and integration acceptance remain
 separate.
+
+Integration review on `2bbdbe112` then found two more lane-2 blockers:
+
+- A persisted explicit `cancelled` overlay was lost when replay restored `reviewing` from an open
+  reviewer call in the session log; fixed in `41b10e09e` by giving a persisted explicit overlay
+  priority over the historical replay-derived `reviewing` state while preserving normal-mode retry,
+  PASS, archive and reset clears; added the regression “keeps an explicit cancelled overlay over a
+  replayed open reviewer call”.
+- `archiveChange` cleared same-named changes across workspaces; fixed in `41b10e09e` by passing the
+  canonical workspace through the Host archive callback and scoping binding/overlay cleanup to that
+  workspace + change; added the regression “archives one workspace change without clearing a
+  same-named change in another workspace” (two workspaces, persisted draft, managed edit remains
+  denied).
+
+The fresh lane-2 reviewer on `e78d3f759` returned PASS after verifying both fixes, prior delta
+paths, and byte-identical generated/vendored outputs; it did not run full Vitest, build or live UI.
