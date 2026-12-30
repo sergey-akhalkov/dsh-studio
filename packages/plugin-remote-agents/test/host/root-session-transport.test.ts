@@ -219,12 +219,12 @@ function callerBridge(options: {
     isTrustedNode: (id) => id === target.nodeId && !untrustedTarget,
     isRevokedNode: (id) => id === target.nodeId && revokedTarget,
     assertPeerAuthorized: () => undefined,
-    requestPeer: async (_nodeId, method, params) => {
+    requestPeer: async <T>(_nodeId: string, method: string, params: unknown): Promise<T> => {
       if (offline) throw new ClusterError('node-offline', 'node is offline')
       if (timeout) throw new ClusterError('timeout', 'RPC timed out')
       const handler = target.bridge.rpcHandlers()[method]
       if (handler === undefined) throw new ClusterError('invalid-request', 'unknown method')
-      return await handler(params, 'n1')
+      return (await handler(params, 'n1')) as T
     },
     targetAddress: () => ({
       nodeId: 'n1',

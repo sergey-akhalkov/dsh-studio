@@ -32,6 +32,10 @@ const tempDirs: string[] = []
 const contexts: Context[] = []
 const runtimes: RemoteAgentsHostRuntime[] = []
 
+function grantOf(authority: RootSessionAuthorityPort, sessionId: string): unknown {
+  return (authority as unknown as { getGrant?(id: string): unknown }).getGrant?.(sessionId)
+}
+
 function tempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), 'root-session-tools-integration-'))
   tempDirs.push(dir)
@@ -538,7 +542,7 @@ describe('root session tools with Remote agents across paired Hosts', () => {
     })) as Record<string, unknown>
     expect(child).toMatchObject({ outcome: 'accepted', childCanSpawn: true })
     const childId = String(child.sessionId)
-    const childGrant = pair.authority2.getGrant(childId) as Record<string, unknown>
+    const childGrant = grantOf(pair.authority2, childId) as Record<string, unknown>
     expect(childGrant).toMatchObject({
       source: 'child',
       remainingDepth: 0,
@@ -576,7 +580,7 @@ describe('root session tools with Remote agents across paired Hosts', () => {
     })) as Record<string, unknown>
     expect(grandchild).toMatchObject({ outcome: 'accepted', childCanSpawn: false })
     const grandchildId = String(grandchild.sessionId)
-    expect(pair.authority1.getGrant(grandchildId)).toBeUndefined()
+    expect(grantOf(pair.authority1, grandchildId)).toBeUndefined()
     await expect(
       pair.host1.spawn(grandchildId, { workspaceId: 'ws1', requestId: 'chain-great-grandchild' }),
     ).rejects.toMatchObject({ code: 'grant-required' })
@@ -646,8 +650,8 @@ describe('root session tools with Remote agents across paired Hosts', () => {
     await expect(
       pair.host1.spawn('triage-n1', { workspaceId: 'ws1', requestId: 'triage-third-1' }),
     ).rejects.toMatchObject({ code: 'quota-exhausted' })
-    expect(pair.authority1.getGrant(String(localWorker.sessionId))).toBeUndefined()
-    expect(pair.authority2.getGrant(String(remoteWorker.sessionId))).toBeUndefined()
+    expect(grantOf(pair.authority1, String(localWorker.sessionId))).toBeUndefined()
+    expect(grantOf(pair.authority2, String(remoteWorker.sessionId))).toBeUndefined()
     await expect(
       pair.host1.spawn(String(localWorker.sessionId), {
         workspaceId: 'ws1',
@@ -770,7 +774,7 @@ describe('root session tools with Remote agents across paired Hosts', () => {
     })
     const reloadedAuthority = pair.ctx1.get('sessionSpawnAuthority') as RootSessionAuthorityPort
     const reloadedHost = pair.ctx1.get('sessionToolsHost') as RootSessionHostPort
-    expect(reloadedAuthority.getGrant('triage-n1')).toBeUndefined()
+    expect(grantOf(reloadedAuthority, 'triage-n1')).toBeUndefined()
     expect([...pair.services1.registeredTools.keys()]).toHaveLength(5)
     await expect(
       reloadedHost.spawn('triage-n1', {

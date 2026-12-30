@@ -132,10 +132,10 @@ function makeHarness(
   }
   const host = new SessionToolsHost({
     authority,
-    controller,
-    workspaceRegistry,
-    sessions,
-    sessionQuery,
+    controller: controller as never,
+    workspaceRegistry: workspaceRegistry as never,
+    sessions: sessions as never,
+    sessionQuery: sessionQuery as never,
     ...(options.remoteTransport === undefined ? {} : { remoteTransport: options.remoteTransport }),
   })
   if (options.grant !== false) {

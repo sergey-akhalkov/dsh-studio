@@ -265,29 +265,25 @@ export async function mountHost(stateDir: string, receiptTimeoutMs = 1_000) {
   }
   ctx.on('session/flush', async () => {
     if (heldFlush !== undefined) await heldFlush
-    return true
   })
   const adapter = new TestAdapter()
   adapters.push(adapter)
   ctx.llm.registerAdapter(['test'], adapter)
   await ctx.plugin(Storage)
-  await ctx.plugin(
-    {
-      name: 'test-memory-storage',
-      inject: ['storage'],
-      apply(pluginCtx: Context) {
-        const backend = new MemoryStorageBackend()
-        const unregister = pluginCtx.storage.backend.register('memory', backend)
-        pluginCtx.effect(() => async () => {
-          unregister()
-          await backend.close()
-        })
-        pluginCtx.provide(storageBackendServiceKey('memory'), backend)
-      },
+  await ctx.plugin({
+    name: 'test-memory-storage',
+    inject: ['storage'],
+    apply(pluginCtx: Context) {
+      const backend = new MemoryStorageBackend()
+      const unregister = pluginCtx.storage.backend.register('memory', backend)
+      pluginCtx.effect(() => async () => {
+        unregister()
+        await backend.close()
+      })
+      pluginCtx.provide(storageBackendServiceKey('memory'), backend)
     },
-    {},
-  )
-  await ctx.plugin(StorageDomain, { backend: 'memory' })
+  })
+  await ctx.plugin(StorageDomain as never, { backend: 'memory' } as never)
 
   const workspaceBySession = new Map<string, string>()
   const workspace = {
@@ -326,7 +322,7 @@ export async function mountHost(stateDir: string, receiptTimeoutMs = 1_000) {
     async resolveAgent(sessionId: string) {
       const agent = ctx.agents.get(sessionId as SessionId)
       return agent === undefined
-        ? { error: new SessionPersistenceNotFoundError(sessionId) }
+        ? { error: new SessionPersistenceNotFoundError(sessionId as SessionId) }
         : { agent }
     },
   }
@@ -350,7 +346,7 @@ export async function mountHost(stateDir: string, receiptTimeoutMs = 1_000) {
 
   const statePath = join(stateDir, 'policies.json')
   const { authority, host, runtime } = installPolicyRuntime(ctx, statePath, receiptTimeoutMs)
-  const schedule = ctx.get('schedule') as {
+  const schedule = ctx.get('schedule') as unknown as {
     create(request: Record<string, unknown>): Promise<{ id: string }>
     view(request: { id: string }): Promise<Record<string, unknown>>
     run(request: { id: string }): Promise<unknown>

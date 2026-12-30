@@ -152,7 +152,7 @@ function makeHarness(
         if (session === undefined) throw new Error('missing')
         return { session: session.header, events: session.events }
       },
-    },
+    } as never,
   })
   const runtime = installAutomationPolicy(ctx as never, {
     authority,
@@ -330,7 +330,7 @@ describe('Automation policy guard and pre-step binding', () => {
       async () => decision,
     )
     expect(returned).toBe(decision)
-    expect(returned.messages).toEqual([ordinary, scheduleMessage])
+    expect((returned as { messages?: unknown }).messages).toEqual([ordinary, scheduleMessage])
     expect(h.authority.getGrant('s1')).toBeUndefined()
 
     h.deliver('task-1', 's1', 'msg-1', '1969-12-31T23:59:59.000Z')
