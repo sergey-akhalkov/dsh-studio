@@ -28,7 +28,7 @@
 
 ## 4. Final serial delivery group
 
-- [ ] 4.1 Regenerate committed output after implementation: run `pnpm build` and `pnpm gen`, then `pnpm gen:check` and `pnpm build && git diff --exit-code`; commit the regenerated `packages/plugin-openspec/lib/**` and `packages/setup/node_modules/@dsh-studio/plugin-openspec/**` without hand edits and verify no drift.
+- [x] 4.1 Regenerate committed output after implementation: run `pnpm build` and `pnpm gen`, then `pnpm gen:check` and `pnpm build && git diff --exit-code`; commit the regenerated `packages/plugin-openspec/lib/**` and `packages/setup/node_modules/@dsh-studio/plugin-openspec/**` without hand edits and verify no drift.
 - [ ] 4.2 Seam pass — run a bounded pass over the merged diff to remove duplicate mechanisms, state or rules made redundant by this change; keep behavior, contracts and tests; report “no safe simplification” if none; if code changes, rerun affected lane checks and reviews.
 - [ ] 4.3 Conformance — map every delta requirement and scenario, proposal goal, design decision and approved reference state in `design/approved/` (`explore`, `planning`, `reviewing`, `findings`, `ready`, `applying`, `complete`, `unavailable`, `draft`, narrow layout) to concrete code, test and final rendered/interaction evidence; fix gaps; record the complete matrix under `openspec/changes/enforce-spec-review-admission/reviews/conformance.md`.
 - [ ] 4.4 Full gate — run `pnpm check`, `pnpm gen:check`, `pnpm validate:repo`, `pnpm validate:composition` and `pnpm dogfood` on the pinned tree; fix failures and rerun only affected checks after a fix; record commands and results in the delivery evidence.
