@@ -449,7 +449,10 @@ export interface FakeHost {
       | 'workspaceRegistry'
       | 'agents'
       | 'sessions'
-      | 'loader',
+      | 'loader'
+      | 'goals'
+      | 'goalLoop'
+      | 'sessionQuery',
     value: unknown,
   ): void
   emit(event: string, ...args: unknown[]): void

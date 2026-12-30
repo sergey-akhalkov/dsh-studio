@@ -7,6 +7,7 @@ import {
   createDependenciesHost,
   type DependenciesRuntime,
   type HostOptions,
+  occurrenceGoalObjective,
 } from '../../src/host/runtime.ts'
 import { emptyJournal, readBindings, readJournal, writeJournal } from '../../src/host/state.ts'
 import { createDependenciesTools } from '../../src/host/tools.ts'
@@ -65,6 +66,7 @@ function makeWorld(
     readonly now?: number
     readonly repos?: readonly TestWorkspace[]
     readonly sharedRemoteDir?: string
+    readonly hostProcessId?: string
   } = {},
 ): World {
   const root = input.root ?? tempDir()
@@ -102,6 +104,7 @@ function makeWorld(
     timeZone: 'UTC',
     git: git(),
     log: () => undefined,
+    ...(input.hostProcessId === undefined ? {} : { hostProcessId: input.hostProcessId }),
   }
   ;(world as { options: HostOptions }).options = options
   ;(world as { host: DependenciesRuntime }).host = createDependenciesHost(
@@ -687,6 +690,302 @@ describe('dependencies_finish and interrupted sessions', () => {
     })
     await fake.dispose()
     expect(fake.tools.size).toBe(0)
+  })
+})
+
+function installGoalServices(
+  world: World,
+  options: { readonly failCreate?: boolean; readonly persistedOnly?: boolean } = {},
+) {
+  const agents = new Map<string, Record<string, unknown>>()
+  const goals = new Map<object, Record<string, unknown>>()
+  const events = new Map<string, unknown[]>()
+  const created: Array<{ agent: unknown; objective: string }> = []
+  const continuation = {
+    present: true,
+    recoverable: true,
+    waitingUser: false,
+    reason: 'active',
+  }
+  const goalService = {
+    get: (agent: unknown) => goals.get(agent as object),
+    create: (agent: unknown, request: { objective: string }) => {
+      if (options.failCreate === true) throw new Error('goal create failed')
+      const goal = {
+        id: `goal-${String(created.length + 1)}`,
+        revision: 1,
+        objective: request.objective,
+        phase: 'active',
+        activation: 'armed',
+        roundsStarted: 0,
+        createdAt: 0,
+        updatedAt: 0,
+        maxGoalRounds: 1_000_000,
+      }
+      goals.set(agent as object, goal)
+      created.push({ agent, objective: request.objective })
+      return goal
+    },
+  }
+  const ensureAgent = (id: string) => {
+    let agent = agents.get(id)
+    if (agent === undefined) {
+      agent = { id, session: { id } }
+      agents.set(id, agent)
+    }
+    return agent
+  }
+  world.fake.setService('agents', {
+    get: (id: string) => (options.persistedOnly === true ? undefined : agents.get(id)),
+  })
+  world.fake.setService('goals', goalService)
+  world.fake.setService('goalLoop', { continuation: async () => ({ ...continuation }) })
+  world.fake.setService('sessionQuery', {
+    observeSession: async (id: string) => ({
+      events: events.get(id) ?? [],
+      [Symbol.dispose]: () => undefined,
+    }),
+  })
+  return { agents, goals, events, created, continuation, ensureAgent }
+}
+
+describe('automation task goals', () => {
+  it('creates one occurrence goal after successful admission and none on refusal or failure', async () => {
+    const world = makeWorld()
+    const services = installGoalServices(world)
+    services.ensureAgent('sess-1')
+    await admitReadyWorld(world)
+    const expected = occurrenceGoalObjective({
+      occurrenceKey: `${REPO_A}|${ANCHOR}`,
+      repository: 'Repo A',
+      scheduledAt: ANCHOR,
+    })
+    expect(services.created).toHaveLength(1)
+    expect(services.created[0]?.objective).toBe(expected)
+    expect(expected).toContain('dependencies_finish')
+
+    const refused = makeWorld()
+    const refusedServices = installGoalServices(refused)
+    await refused.host.start()
+    refused.now = IN_WINDOW
+    const refusal = (await refused.host.admit('sess-1')) as Record<string, unknown>
+    expect(refusal.admitted).toBe(false)
+    expect(refusedServices.created).toEqual([])
+
+    const failed = makeWorld()
+    installGoalServices(failed, { failCreate: true })
+    await failed.host.start()
+    const binding = readBindings(failed.stateDir)[0]
+    if (binding === undefined) throw new Error('binding missing')
+    failed.schedule.deliver(binding.taskId, {
+      scheduledAt: ANCHOR,
+      targetSessionId: 'sess-1',
+      messageId: 'msg-1',
+    })
+    failed.now = IN_WINDOW
+    const admitted = (await failed.host.admit('sess-1')) as Record<string, unknown>
+    expect(admitted.admitted).toBe(true)
+    expect(JSON.stringify(admitted)).toContain('Dependencies maintenance')
+  })
+
+  it('leaves foreign or owner-controlled goals untouched and ships the deferred marker', async () => {
+    const world = makeWorld()
+    const services = installGoalServices(world)
+    const agent = services.ensureAgent('sess-1')
+    const foreign = {
+      id: 'foreign',
+      revision: 3,
+      objective: 'Owner task',
+      phase: 'paused',
+      activation: 'disarmed',
+    }
+    services.goals.set(agent, foreign)
+    await admitReadyWorld(world)
+    expect(services.created).toEqual([])
+    expect(services.goals.get(agent)).toBe(foreign)
+    expect(bootstrapPrompt()).toContain('<!-- dsh-studio:goal-deferred -->')
+    const task = world.schedule.tasks[0]
+    if (task !== undefined) expect(task.prompt).toBe(bootstrapPrompt())
+    if (task !== undefined) {
+      world.schedule.tasks[0] = { ...task, prompt: 'old bootstrap prompt' }
+      await world.host.reconcile()
+      expect(world.schedule.tasks[0]?.prompt).toBe(bootstrapPrompt())
+    }
+  })
+
+  it('keeps a started occurrence through continuable turn ends and records finish once', async () => {
+    const world = makeWorld()
+    const services = installGoalServices(world)
+    services.ensureAgent('sess-1')
+    await admitReadyWorld(world)
+    await world.host.sessionEnded('sess-1', { kind: 'completed' })
+    let occurrence = readJournal(world.stateDir).occurrences[`${REPO_A}|${ANCHOR}`]
+    expect(occurrence?.state).toBe('started')
+
+    services.continuation.recoverable = true
+    services.continuation.reason = 'validated-stop'
+    services.continuation.waitingUser = true
+    await world.host.sessionEnded('sess-1', { kind: 'completed' })
+    occurrence = readJournal(world.stateDir).occurrences[`${REPO_A}|${ANCHOR}`]
+    expect(occurrence?.state).toBe('started')
+
+    const finished = (await world.host.finish('sess-1', {
+      outcome: 'completed',
+      summary: 'done',
+      links: ['https://forge.example/pr/1'],
+    })) as Record<string, unknown>
+    expect(finished).toMatchObject({
+      recorded: true,
+      occurrenceKey: `${REPO_A}|${ANCHOR}`,
+      outcome: 'completed',
+    })
+    const replay = (await world.host.finish('sess-1', { outcome: 'failed' })) as Record<
+      string,
+      unknown
+    >
+    expect(replay).toMatchObject({
+      recorded: false,
+      reason: 'already-finished',
+      occurrenceKey: `${REPO_A}|${ANCHOR}`,
+      outcome: 'completed',
+      summary: 'done',
+      links: ['https://forge.example/pr/1'],
+    })
+  })
+
+  it('interrupts on owner Stop, owner pause, terminal goal state, and reports interrupted replay', async () => {
+    const ownerStop = makeWorld()
+    const ownerServices = installGoalServices(ownerStop)
+    ownerServices.ensureAgent('sess-1')
+    await admitReadyWorld(ownerStop)
+    await ownerStop.host.sessionEnded('sess-1', {
+      kind: 'aborted',
+      reason: { kind: 'user' },
+    })
+    expect(
+      readJournal(ownerStop.stateDir).occurrences[`${REPO_A}|${ANCHOR}`]?.state,
+    ).toBe('unknown')
+    const replay = (await ownerStop.host.finish('sess-1', { outcome: 'completed' })) as Record<
+      string,
+      unknown
+    >
+    expect(replay).toMatchObject({ recorded: false, reason: 'interrupted' })
+    expect(replay.outcome).toBeUndefined()
+
+    const terminal = makeWorld()
+    const terminalServices = installGoalServices(terminal)
+    terminalServices.ensureAgent('sess-1')
+    await admitReadyWorld(terminal)
+    terminalServices.continuation.recoverable = false
+    terminalServices.continuation.reason = 'terminal'
+    await terminal.host.sessionEnded('sess-1', { kind: 'completed' })
+    expect(
+      readJournal(terminal.stateDir).occurrences[`${REPO_A}|${ANCHOR}`]?.state,
+    ).toBe('unknown')
+
+    const goalChanged = makeWorld()
+    const changedServices = installGoalServices(goalChanged)
+    changedServices.ensureAgent('sess-1')
+    await admitReadyWorld(goalChanged)
+    await goalChanged.host.goalChanged('sess-1', 'create')
+    expect(
+      readJournal(goalChanged.stateDir).occurrences[`${REPO_A}|${ANCHOR}`]?.state,
+    ).toBe('started')
+    changedServices.continuation.recoverable = false
+    await goalChanged.host.goalChanged('sess-1', 'pause')
+    expect(
+      readJournal(goalChanged.stateDir).occurrences[`${REPO_A}|${ANCHOR}`]?.state,
+    ).toBe('unknown')
+  })
+
+  it('recovers a started occurrence across restart only with a recoverable matching goal', async () => {
+    const objective = occurrenceGoalObjective({
+      occurrenceKey: `${REPO_A}|${ANCHOR}`,
+      repository: 'Repo A',
+      scheduledAt: ANCHOR,
+    })
+    const cases: Array<{ readonly events: unknown[]; readonly recovered: boolean }> = [
+      {
+        events: [
+          {
+            type: 'goal/change',
+            data: { operation: 'create', goal: { id: 'g', objective, phase: 'active' } },
+          },
+        ],
+        recovered: true,
+      },
+      {
+        events: [
+          {
+            type: 'goal/change',
+            data: { operation: 'create', goal: { id: 'g', objective, phase: 'active' } },
+          },
+          {
+            type: 'turn/end',
+            data: { reason: { kind: 'aborted', reason: { kind: 'hook', reason: 'reset' } } },
+          },
+          {
+            type: 'goal/change',
+            data: { operation: 'pause', goal: { id: 'g', objective, phase: 'paused' } },
+          },
+        ],
+        recovered: true,
+      },
+      {
+        events: [
+          {
+            type: 'goal/change',
+            data: {
+              operation: 'create',
+              goal: {
+                id: 'g',
+                objective,
+                phase: 'blocked',
+                blockedReason: { code: 'queue-failed' },
+              },
+            },
+          },
+        ],
+        recovered: true,
+      },
+      {
+        events: [
+          {
+            type: 'goal/change',
+            data: { operation: 'create', goal: { id: 'g', objective, phase: 'active' } },
+          },
+          {
+            type: 'turn/end',
+            data: { reason: { kind: 'aborted', reason: { kind: 'user' } } },
+          },
+        ],
+        recovered: false,
+      },
+    ]
+    for (const item of cases) {
+      const first = makeWorld({ hostProcessId: 'old-process' })
+      const firstServices = installGoalServices(first)
+      firstServices.ensureAgent('sess-1')
+      await admitReadyWorld(first)
+      const restarted = makeWorld({
+        stateDir: first.stateDir,
+        hostProcessId: 'new-process',
+        now: IN_WINDOW + 60_000,
+      })
+      const restartServices = installGoalServices(restarted, { persistedOnly: true })
+      restartServices.events.set('sess-1', item.events)
+      await restarted.host.start()
+      const occurrence = readJournal(restarted.stateDir).occurrences[`${REPO_A}|${ANCHOR}`]
+      expect(occurrence?.state).toBe(item.recovered ? 'started' : 'unknown')
+      if (item.recovered) {
+        const finished = (await restarted.host.finish('sess-1', { outcome: 'completed' })) as Record<
+          string,
+          unknown
+        >
+        expect(finished.recorded).toBe(true)
+        expect(finished.occurrenceKey).toBe(`${REPO_A}|${ANCHOR}`)
+      }
+    }
   })
 })
 
