@@ -11,6 +11,7 @@
 import { join } from 'node:path';
 import { InteractionAuthority, NodeAdapter, NodeEventQueue, } from '@dsh-studio/mesh-core';
 import { registerRemoteAgentsRoutes } from './api.js';
+import { installAutomationPlacement } from './automation-placement.js';
 import { GitWorkspaceCheckout } from './git-workspace.js';
 import { OwnerVerificationService } from './owner-verification.js';
 import { createRemoteAgentsHost, resolveRemoteAgentsConfig, } from './runtime.js';
@@ -289,6 +290,16 @@ export async function apply(rawCtx, rawConfig) {
         logger.warn?.(`remote agents failed to start: ${messageOf(error)}`);
         await ownerVerification.stop().catch(() => undefined);
         return;
+    }
+    try {
+        installAutomationPlacement(ctx, {
+            stateDir: config.stateDir,
+            isActiveLeader: () => runtime.leaseStatus().active === true,
+            warn: (message) => logger.warn?.(message),
+        });
+    }
+    catch (error) {
+        logger.warn?.(`automation placement is unavailable: ${messageOf(error)}`);
     }
     const offApproval = typeof ctx.on === 'function'
         ? ctx.on('approval/request', ((event, next) => runtime.interactions.handleApproval(event, next)))

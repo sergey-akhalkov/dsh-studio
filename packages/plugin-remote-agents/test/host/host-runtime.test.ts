@@ -886,6 +886,7 @@ describe('remote-agents Host runtime', () => {
     const stateDir = tempDir()
     const tools = toolRegistry()
     const effects: { label: string; dispose: () => void }[] = []
+    const provided = new Map<string, unknown>()
     const logger = { warn: vi.fn(), info: vi.fn() }
     const ctx = {
       get(name: string) {
@@ -894,6 +895,13 @@ describe('remote-agents Host runtime', () => {
       effect(callback: () => () => void, label?: string) {
         const dispose = callback()
         effects.push({ label: label ?? '', dispose })
+        return () => undefined
+      },
+      on() {
+        return () => false
+      },
+      provide(name: string, value: unknown) {
+        provided.set(name, value)
         return () => undefined
       },
       logger() {
@@ -915,6 +923,7 @@ describe('remote-agents Host runtime', () => {
     expect(effects.map((effect) => effect.label)).toEqual(
       expect.arrayContaining(['remote agents lifecycle', 'remote agents orchestration tools']),
     )
+    expect(provided.get('automationPlacement')).toBeDefined()
     expect(logger.warn).not.toHaveBeenCalled()
     const toolsEffect = effects.find(
       (effect) => effect.label === 'remote agents orchestration tools',
@@ -932,6 +941,12 @@ describe('remote-agents Host runtime', () => {
         get: (name: string) => (name === 'tools' ? tools : undefined),
         effect(callback: () => () => void) {
           callback()
+          return () => undefined
+        },
+        on() {
+          return () => false
+        },
+        provide() {
           return () => undefined
         },
         logger: () => logger,
