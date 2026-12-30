@@ -1,0 +1,296 @@
+import { createHash } from 'node:crypto'
+import type { Dirent } from 'node:fs'
+import { readdir, readFile } from 'node:fs/promises'
+import { join, relative } from 'node:path'
+import { parse as parseYaml } from 'yaml'
+import { REVIEWER_TOOLS, type ReviewerId, reviewerCandidates } from './reviewers.js'
+
+export type CanonicalReviewState = 'incomplete' | 'pending' | 'findings' | 'stale' | 'pass'
+export type SessionReviewOverlay = 'reviewing' | 'unavailable' | 'draft' | 'cancelled'
+export type EffectiveReviewState = CanonicalReviewState | SessionReviewOverlay
+export type OverlayAction =
+  | 'start-review'
+  | 'review-unavailable'
+  | 'discuss-draft'
+  | 'cancel-review'
+  | 'retry-review'
+
+export interface ParsedReviewRecord {
+  readonly ok: true
+  readonly reviewer: string
+  readonly session: string | null
+  readonly reviewedCommit: string
+  readonly verdict: 'PASS' | 'FINDINGS'
+  readonly findings: string | null
+}
+
+export interface InvalidReviewRecord {
+  readonly ok: false
+  readonly reason: string
+}
+
+export type ReviewRecordParse = ParsedReviewRecord | InvalidReviewRecord
+
+export interface CanonicalAdmissionEvidence {
+  readonly complete: boolean
+  readonly currentDigest: string
+  readonly record: ReviewRecordParse | null
+  readonly recordCommitted: boolean
+  readonly reviewedDigest: string | null
+  readonly reviewedCommitResolved: boolean
+}
+
+export interface CanonicalAdmission {
+  readonly state: CanonicalReviewState
+  readonly reason: string
+  readonly reviewer?: string
+  readonly reviewedCommit?: string
+  readonly findings?: string | null
+}
+
+export interface PlanInputCollection {
+  readonly complete: boolean
+  readonly skipSpecs: boolean
+  readonly missing: readonly string[]
+  readonly files: ReadonlyMap<string, Uint8Array>
+}
+
+export interface CallableReviewer {
+  readonly reviewer: ReviewerId
+  readonly tool: string
+  readonly fallback: boolean
+}
+
+function normalizePath(path: string): string {
+  return path.replaceAll('\\', '/').replace(/^\.\//u, '')
+}
+
+/** Only these paths belong to the plan digest; delivery evidence never does. */
+export function isPlanInputPath(path: string): boolean {
+  const normalized = normalizePath(path)
+  return (
+    normalized === 'proposal.md' ||
+    normalized === 'design.md' ||
+    normalized === 'tasks.md' ||
+    (normalized.startsWith('specs/') && normalized.endsWith('.md')) ||
+    (normalized.startsWith('design/approved/') && normalized.length > 'design/approved/'.length)
+  )
+}
+
+/** Task checkboxes are bookkeeping; every other byte of tasks.md is plan text. */
+export function normalizeTasksContent(content: string): string {
+  return content
+    .replace(/\r\n?/gu, '\n')
+    .split('\n')
+    .map((line) => line.replace(/^(\s*[-*]\s+)\[[ xX]\](?=\s)/u, '$1[ ]'))
+    .join('\n')
+}
+
+export function hashPlanInputs(files: ReadonlyMap<string, Uint8Array | string>): string {
+  const hash = createHash('sha256')
+  const entries = [...files.entries()]
+    .map(([path, value]) => [normalizePath(path), value] as const)
+    .filter(([path]) => isPlanInputPath(path))
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+  for (const [path, value] of entries) {
+    const bytes =
+      typeof value === 'string'
+        ? Buffer.from(path === 'tasks.md' ? normalizeTasksContent(value) : value, 'utf8')
+        : path === 'tasks.md'
+          ? Buffer.from(normalizeTasksContent(Buffer.from(value).toString('utf8')), 'utf8')
+          : Buffer.from(value)
+    hash.update(path)
+    hash.update('\0')
+    hash.update(String(bytes.length))
+    hash.update('\0')
+    hash.update(bytes)
+    hash.update('\0')
+  }
+  return hash.digest('hex')
+}
+
+async function listFiles(
+  root: string,
+  prefix: string,
+  filter: (path: string) => boolean,
+): Promise<string[]> {
+  const out: string[] = []
+  async function walk(directory: string): Promise<void> {
+    let entries: Dirent[]
+    try {
+      entries = await readdir(directory, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const absolute = join(directory, entry.name)
+      if (entry.isDirectory()) await walk(absolute)
+      else if (entry.isFile()) {
+        const relativePath = normalizePath(relative(root, absolute))
+        if (filter(relativePath)) out.push(relativePath)
+      }
+    }
+  }
+  await walk(join(root, prefix))
+  return out
+}
+
+async function readOptional(file: string): Promise<Uint8Array | undefined> {
+  try {
+    return await readFile(file)
+  } catch {
+    return undefined
+  }
+}
+
+/** Read the allowlisted plan inputs from a working tree. */
+export async function collectPlanInputs(changeDir: string): Promise<PlanInputCollection> {
+  let skipSpecs = false
+  try {
+    const metadata = parseYaml(await readFile(join(changeDir, '.openspec.yaml'), 'utf8')) as unknown
+    if (typeof metadata === 'object' && metadata !== null && !Array.isArray(metadata)) {
+      skipSpecs = (metadata as Record<string, unknown>).skip_specs === true
+    }
+  } catch {
+    // No metadata or unreadable metadata keeps the normal full-plan requirement.
+  }
+  const files = new Map<string, Uint8Array>()
+  const missing: string[] = []
+  for (const required of ['proposal.md', 'design.md', 'tasks.md']) {
+    const value = await readOptional(join(changeDir, required))
+    if (value === undefined) missing.push(required)
+    else files.set(required, value)
+  }
+  const specs = await listFiles(changeDir, 'specs', (path) => path.endsWith('.md'))
+  if (specs.length === 0 && !skipSpecs) missing.push('specs/**/*.md')
+  for (const path of specs) {
+    const value = await readOptional(join(changeDir, path))
+    if (value !== undefined) files.set(path, value)
+  }
+  const approved = await listFiles(changeDir, 'design/approved', () => true)
+  for (const path of approved) {
+    const value = await readOptional(join(changeDir, path))
+    if (value !== undefined) files.set(path, value)
+  }
+  const sorted = new Map(
+    [...files.entries()].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)),
+  )
+  return { complete: missing.length === 0, skipSpecs, missing, files: sorted }
+}
+
+/** Parse the portable Markdown review record; unknown verdicts never pass. */
+export function parseSpecReviewRecord(text: string): ReviewRecordParse {
+  const fields = new Map<string, string>()
+  for (const line of text.split(/\r?\n/u)) {
+    const match = /^\s*[-*]\s*\*\*([^*]+)\*\*:\s*(.+?)\s*$/u.exec(line)
+    if (match?.[1] !== undefined && match[2] !== undefined) {
+      fields.set(match[1].trim().toLowerCase(), match[2].trim())
+    }
+  }
+  if (fields.size === 0) return { ok: false, reason: 'review record has no named fields' }
+  if (fields.has('verdict') === false) return { ok: false, reason: 'review record has no verdict' }
+  const verdictText = fields.get('verdict') ?? ''
+  const verdict = verdictText.split(/\s+/u)[0]?.toUpperCase()
+  if (verdict !== 'PASS' && verdict !== 'FINDINGS') {
+    return { ok: false, reason: `unsupported review verdict "${verdictText}"` }
+  }
+  const reviewer = fields.get('reviewer') ?? fields.get('reviewers')
+  if (reviewer === undefined || reviewer.trim() === '') {
+    return { ok: false, reason: 'review record has no reviewer' }
+  }
+  const reviewedCommit = fields.get('reviewed commit') ?? fields.get('reviewed commits')
+  if (reviewedCommit === undefined || !/^[0-9a-f]{7,40}$/iu.test(reviewedCommit)) {
+    return { ok: false, reason: 'review record has no valid reviewed commit' }
+  }
+  return {
+    ok: true,
+    reviewer,
+    session: fields.get('session') ?? null,
+    reviewedCommit: reviewedCommit.toLowerCase(),
+    verdict,
+    findings: fields.get('findings') ?? fields.get('blocking findings') ?? null,
+  }
+}
+
+/** Derive canonical revision admission without using any session's availability. */
+export function evaluateCanonicalAdmission(
+  evidence: CanonicalAdmissionEvidence,
+): CanonicalAdmission {
+  if (!evidence.complete) return { state: 'incomplete', reason: 'plan artifacts are incomplete' }
+  if (evidence.record === null) return { state: 'pending', reason: 'no review record exists' }
+  if (!evidence.record.ok) return { state: 'pending', reason: evidence.record.reason }
+  const record = evidence.record
+  if (!evidence.recordCommitted)
+    return { state: 'pending', reason: 'the review record is not committed' }
+  if (record.verdict === 'FINDINGS') {
+    return {
+      state: 'findings',
+      reason: 'blocking review findings remain',
+      reviewer: record.reviewer,
+      reviewedCommit: record.reviewedCommit,
+      findings: record.findings,
+    }
+  }
+  if (!evidence.reviewedCommitResolved || evidence.reviewedDigest === null) {
+    return { state: 'pending', reason: 'the reviewed commit cannot be resolved or read' }
+  }
+  if (evidence.reviewedDigest !== evidence.currentDigest) {
+    return {
+      state: 'stale',
+      reason: 'plan inputs changed after the reviewed commit',
+      reviewer: record.reviewer,
+      reviewedCommit: record.reviewedCommit,
+    }
+  }
+  return {
+    state: 'pass',
+    reason: 'current independent review PASS',
+    reviewer: record.reviewer,
+    reviewedCommit: record.reviewedCommit,
+  }
+}
+
+/** Pick the first candidate callable on this session's effective tool surface. */
+export function selectCallableReviewer(
+  preferred: ReviewerId,
+  isCallable: (tool: string) => boolean,
+): CallableReviewer | null {
+  for (const reviewer of reviewerCandidates(preferred)) {
+    const tool = REVIEWER_TOOLS[reviewer]
+    if (isCallable(tool)) return { reviewer, tool, fallback: reviewer !== preferred }
+  }
+  return null
+}
+
+/** Canonical PASS wins; otherwise the session overlay wins over canonical non-PASS state. */
+export function resolveEffectiveReviewState(
+  canonical: CanonicalReviewState,
+  overlay: SessionReviewOverlay | undefined,
+): EffectiveReviewState {
+  if (canonical === 'pass') return 'pass'
+  return overlay ?? canonical
+}
+
+/** Explicit overlay transitions; draft/cancelled persist until an explicit retry. */
+export function transitionOverlay(
+  current: SessionReviewOverlay | undefined,
+  action: OverlayAction,
+): SessionReviewOverlay | undefined {
+  switch (action) {
+    case 'start-review':
+      return 'reviewing'
+    case 'review-unavailable':
+      return current === 'reviewing' || current === undefined ? 'unavailable' : current
+    case 'discuss-draft':
+      return current === 'unavailable' ? 'draft' : current
+    case 'cancel-review':
+      return current === 'reviewing' ? 'cancelled' : current
+    case 'retry-review':
+      return current === 'draft' ||
+        current === 'cancelled' ||
+        current === 'unavailable' ||
+        current === undefined
+        ? 'reviewing'
+        : current
+  }
+}
