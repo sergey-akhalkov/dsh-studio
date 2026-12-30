@@ -85,5 +85,6 @@ export declare class ClusterPluginService {
     setPluginSettings(input: PluginSettingsWriteInput): Promise<PluginSettingsEntry>;
     registerPeerRpc(method: string, handler: ClusterPeerRpcHandler): () => void;
     callCurrentWriter<T>(capability: string, method: string, params: unknown, options?: CallCurrentWriterOptions): Promise<T>;
+    callPeer<T>(nodeId: string, method: string, params: unknown, options?: CallCurrentWriterOptions): Promise<T>;
     private notify;
 }

@@ -80,3 +80,19 @@ later-joined node receives the current entry from replicated state. Stale revisi
 `conflict`; a proof or command rejected by the reducer fails with `proposal-rejected`. Settings
 must not carry credential fields or credential-shaped values, machine-local paths/ports/roots, or
 non-JSON data; validation errors name the field path without echoing the rejected value.
+
+### Protected secret delivery
+
+While its row is active, the Host also publishes `remoteAgentsSecrets` backed by the authenticated
+peer mesh and local DSH credential records. `publishSecret({ secretId, value, required?,
+exportable? })` stores the value only in the local DSH credentials record (under the plugin's
+`dsh-studio-remote-agents/secret-…` record key) and publishes a value-free descriptor with revision
+and digest; `listSecrets()` and `getSecretDescriptor()` never return values. `syncSecrets(peers?)`
+fetches descriptors and missing exportable values from trusted peers, verifies the digest before
+writing locally, and sends an acknowledgement containing only secret id, revision and digest.
+Offline or revoked peers are skipped and retried later; no placeholder is written.
+`secretReadiness([{ secretId, required }])` reports `ready`, `missing`, or `non-exportable` entries
+and separates `coreReady` required readiness from `degraded` optional webhook-sidecar availability.
+Descriptors persisted under `<stateDir>/plugin-secrets.json` contain no values. The manifest,
+fetch and acknowledgement RPC methods are `plugin.remote-agents.secret.*` and are filtered by the
+same trusted-non-revoked peer authorization as every other plugin RPC.

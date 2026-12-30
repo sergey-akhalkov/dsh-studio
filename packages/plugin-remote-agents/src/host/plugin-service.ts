@@ -315,6 +315,18 @@ export class ClusterPluginService {
     return await this.host.requestPeer<T>(owner, method, params, options.timeoutMs)
   }
 
+  async callPeer<T>(
+    nodeId: string,
+    method: string,
+    params: unknown,
+    options: CallCurrentWriterOptions = {},
+  ): Promise<T> {
+    if (!this.rpcs.has(method)) {
+      throw new ClusterError('invalid-request', `plugin RPC ${method} is not registered`)
+    }
+    return await this.host.requestPeer<T>(nodeId, method, params, options.timeoutMs)
+  }
+
   private notify(listener: ClusterPluginListener, snapshot: ClusterPluginStatus): void {
     try {
       listener(snapshot)

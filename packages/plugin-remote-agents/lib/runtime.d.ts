@@ -6,6 +6,7 @@ import { RemoteJoinCoordinator } from './join.js';
 import { type LeadSessionHost, RemoteAgentsLeadService } from './lead.js';
 import { type HostNetworkConfig, type HostNetworkDiscoveryConfig } from './network.js';
 import { ClusterPluginService } from './plugin-service.js';
+import { ClusterSecretProvisioner, type PluginSecretStore } from './plugin-secrets.js';
 import { type RemoteReadModelOptions, RemoteSessionReadModel } from './read-model.js';
 import { type RemoteSessionUiKind, type RemoteSessionUiSnapshot, type SessionUiHostSurfaces } from './session-ui.js';
 import { type LeadCaller, type LeaderLeaseStatus, type OrchestrationLeadService, type OrchestrationWorkers, type RemoteAgentToolRegistry } from './tools.js';
@@ -144,6 +145,7 @@ export interface RemoteAgentsHostOptions {
     readonly logger?: {
         warn(message: string): void;
     };
+    readonly secretStore?: PluginSecretStore;
 }
 /**
  * One composed remote-agents Host runtime. Tests and the Cordis entry build the
@@ -155,6 +157,7 @@ export declare class RemoteAgentsHostRuntime implements OrchestrationLeadService
     readonly workers: OrchestrationWorkers;
     readonly interactions: PendingInteractionBridge;
     readonly plugins: ClusterPluginService;
+    readonly secrets: ClusterSecretProvisioner | undefined;
     private readonly sessionUi;
     private readonly options;
     private readonly managedNetworkEnabled;

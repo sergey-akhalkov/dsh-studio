@@ -20,6 +20,10 @@ import { registerRemoteAgentsRoutes } from './api.js'
 import { installAutomationPlacement, type PlacementHost } from './automation-placement.js'
 import { GitWorkspaceCheckout } from './git-workspace.js'
 import { OwnerVerificationService } from './owner-verification.js'
+import {
+  createDshSecretStore,
+  type DshCredentialsServiceLike,
+} from './plugin-secrets.js'
 import type { RemoteReadModelOptions } from './read-model.js'
 import {
   createRemoteAgentsHost,
@@ -281,6 +285,9 @@ export async function apply(rawCtx: Context, rawConfig?: unknown): Promise<void>
       allowedWorkspaceRoots,
       allowedWorkspaceIds: config.workspaces.map((workspace) => workspace.id),
     },
+    secretStore: createDshSecretStore(
+      () => ctx.get('credentials') as DshCredentialsServiceLike | undefined,
+    ),
     verifier: ownerVerification,
     registrationVerifier: {
       verify: (registration, config) => ownerVerification.verifyRegistration(registration, config),
@@ -368,6 +375,9 @@ export async function apply(rawCtx: Context, rawConfig?: unknown): Promise<void>
     return
   }
   ctx.provide?.('remoteAgentsCluster' as never, runtime.plugins as never)
+  if (runtime.secrets !== undefined) {
+    ctx.provide?.('remoteAgentsSecrets' as never, runtime.secrets as never)
+  }
   try {
     installAutomationPlacement(ctx as unknown as PlacementHost, {
       stateDir: config.stateDir,

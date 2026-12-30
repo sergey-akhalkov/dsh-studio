@@ -74,6 +74,10 @@ import {
   type ClusterPluginHostStatus,
 } from './plugin-service.js'
 import {
+  ClusterSecretProvisioner,
+  type PluginSecretStore,
+} from './plugin-secrets.js'
+import {
   assertHostAddress,
   ReadModelError,
   type RemoteReadModelOptions,
@@ -443,6 +447,7 @@ export interface RemoteAgentsHostOptions {
   readonly isTrustedNode?: (nodeId: string) => boolean
   readonly isRevokedNode?: (nodeId: string) => boolean
   readonly logger?: { warn(message: string): void }
+  readonly secretStore?: PluginSecretStore
 }
 
 function stoppedStatus(nodeId: string | undefined): LeadReplicationStatus {
@@ -486,6 +491,7 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
   readonly workers: OrchestrationWorkers
   readonly interactions: PendingInteractionBridge
   readonly plugins: ClusterPluginService
+  readonly secrets: ClusterSecretProvisioner | undefined
   private readonly sessionUi: RemoteSessionUiReader
   private readonly options: RemoteAgentsHostOptions
   private readonly managedNetworkEnabled: boolean
@@ -647,6 +653,15 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
         now: () => this.options.wallClock?.() ?? Date.now(),
       },
     })
+    this.secrets =
+      options.secretStore === undefined
+        ? undefined
+        : new ClusterSecretProvisioner({
+            cluster: this.plugins,
+            store: options.secretStore,
+            statePath: join(options.stateDir, 'plugin-secrets.json'),
+            now: options.wallClock ?? options.now ?? Date.now,
+          })
     this.onboarding = new RemoteJoinCoordinator({
       cluster: this.cluster,
       stateDir: options.stateDir,
@@ -669,10 +684,12 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
     }
     this.startTrustWatch()
     this.plugins.start()
+    this.secrets?.start()
     return status
   }
 
   async stop(): Promise<void> {
+    this.secrets?.stop()
     this.plugins.stop()
     this.disposeTools()
     await this.onboarding.stopScan().catch(() => undefined)

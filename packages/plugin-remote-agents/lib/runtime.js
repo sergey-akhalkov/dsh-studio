@@ -16,6 +16,7 @@ import { applyLeadReplicatedCommand, initialLeadReplicatedState, RemoteAgentsLea
 import { createDeferredMeshRaftTransport, createHostDiscovery, createHostJoinTargetDiscovery, createHostMeshTransport, createManagedMeshTransport, DEFAULT_JOIN_DISCOVERY_PORT, parseDiscovery, parseHostNetworkConfig, REMOTE_AGENTS_RPC_METHODS, } from './network.js';
 import { resolveOwnerOrigin } from './owner-verification.js';
 import { ClusterPluginService, } from './plugin-service.js';
+import { ClusterSecretProvisioner, } from './plugin-secrets.js';
 import { assertHostAddress, ReadModelError, RemoteSessionReadModel, } from './read-model.js';
 import { applyRemoteDecision, RemoteDecisionError } from './remote-decision.js';
 import { RemoteSessionUiReader, } from './session-ui.js';
@@ -219,6 +220,7 @@ export class RemoteAgentsHostRuntime {
     workers;
     interactions;
     plugins;
+    secrets;
     sessionUi;
     options;
     managedNetworkEnabled;
@@ -362,6 +364,15 @@ export class RemoteAgentsHostRuntime {
                 now: () => this.options.wallClock?.() ?? Date.now(),
             },
         });
+        this.secrets =
+            options.secretStore === undefined
+                ? undefined
+                : new ClusterSecretProvisioner({
+                    cluster: this.plugins,
+                    store: options.secretStore,
+                    statePath: join(options.stateDir, 'plugin-secrets.json'),
+                    now: options.wallClock ?? options.now ?? Date.now,
+                });
         this.onboarding = new RemoteJoinCoordinator({
             cluster: this.cluster,
             stateDir: options.stateDir,
@@ -383,9 +394,11 @@ export class RemoteAgentsHostRuntime {
         }
         this.startTrustWatch();
         this.plugins.start();
+        this.secrets?.start();
         return status;
     }
     async stop() {
+        this.secrets?.stop();
         this.plugins.stop();
         this.disposeTools();
         await this.onboarding.stopScan().catch(() => undefined);
