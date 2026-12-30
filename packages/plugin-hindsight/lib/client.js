@@ -131,8 +131,11 @@ window.__ModuleLoader__.load({
         async getStatus() {
           return await request(CLIENT_ROUTES.status);
         },
-        async getCredentials() {
-          return await request(CLIENT_ROUTES.credentials);
+        async getCredentials(input) {
+          const query = input === void 0 ? "" : `?${new URLSearchParams({ url: input.url, branch: input.branch }).toString()}`;
+          return await request(
+            `${CLIENT_ROUTES.credentials}${query}`
+          );
         },
         async verifyRepository(input) {
           return await request(CLIENT_ROUTES.verifyRepository, bodyJson(input));
@@ -1804,7 +1807,9 @@ window.__ModuleLoader__.load({
       async refreshCredentials() {
         this.set({ credentialsLoading: true, credentialsError: void 0 });
         try {
-          const credentials = await this.api.getCredentials();
+          const credentials = await this.api.getCredentials(
+            this.state.wizardOpen && this.state.step !== "repository" ? { url: this.state.draft.repository, branch: this.state.draft.branch } : void 0
+          );
           this.set({ credentials, credentialsLoading: false });
         } catch (error) {
           this.set({

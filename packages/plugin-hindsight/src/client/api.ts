@@ -64,7 +64,7 @@ export interface OwnerBeginInput {
 
 export interface HindsightHostApi {
   getStatus(): Promise<HindsightHostStatusView>
-  getCredentials(): Promise<CredentialStatuses>
+  getCredentials(input?: { url: string; branch: string }): Promise<CredentialStatuses>
   verifyRepository(input: {
     url: string
     branch: string
@@ -160,8 +160,14 @@ export function createHindsightHostApi(fetchImpl: typeof fetch = fetch): Hindsig
     async getStatus() {
       return (await request(CLIENT_ROUTES.status)) as unknown as HindsightHostStatusView
     },
-    async getCredentials() {
-      return (await request(CLIENT_ROUTES.credentials)) as unknown as CredentialStatuses
+    async getCredentials(input) {
+      const query =
+        input === undefined
+          ? ''
+          : `?${new URLSearchParams({ url: input.url, branch: input.branch }).toString()}`
+      return (await request(
+        `${CLIENT_ROUTES.credentials}${query}`,
+      )) as unknown as CredentialStatuses
     },
     async verifyRepository(input) {
       return (await request(CLIENT_ROUTES.verifyRepository, bodyJson(input))) as unknown as {

@@ -598,11 +598,12 @@ export class HindsightHostController {
   private async probeLocalGitAccess(
     settingsOverride?: HindsightSettingsV1,
     refresh = false,
+    remoteOverride?: { readonly url: string; readonly branch: string },
   ): Promise<LocalGitAccess> {
     const settings =
       settingsOverride ?? this.activationSettings ?? this.workflowSettingsStore?.get().settings
-    const url = settings?.remote.url
-    const branch = settings?.remote.branch
+    const url = remoteOverride?.url ?? settings?.remote.url
+    const branch = remoteOverride?.branch ?? settings?.remote.branch
     if (url == null || branch == null) return { configured: false, source: 'none' }
     const key = `${url}\u0000${branch}`
     const now = Date.now()
@@ -1066,10 +1067,15 @@ export class HindsightHostController {
       verifyRepository: async (input) => {
         try {
           mkdirSync(join(this.dataRoot, 'state'), { recursive: true })
+          const gitEnv = createGitCredentialEnv(
+            join(this.dataRoot, 'state'),
+            await this.credentialValue('git'),
+          )
           const result = await gitOutput(['ls-remote', '--heads', input.url, input.branch], {
             cwd: join(this.dataRoot, 'state'),
             timeoutMs: 10_000,
             allowFailure: true,
+            env: gitEnv,
           })
           return result.code === 0
             ? { ok: true }
@@ -1974,7 +1980,8 @@ export class HindsightHostController {
       cluster: dynamicCluster as unknown as HindsightClusterServicePort,
       secrets: dynamicSecrets,
       secretValues: this.secretValueReader,
-      localGitAccess: async () => await this.probeLocalGitAccess(),
+      localGitAccess: async (remoteOverride) =>
+        await this.probeLocalGitAccess(undefined, false, remoteOverride),
       runtimeReady: () => this.clusterMemoryServing(),
       repositoryReady: async () => ({ ok: this.clusterMemoryServing() }),
     })

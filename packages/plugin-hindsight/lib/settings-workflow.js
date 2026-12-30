@@ -166,11 +166,25 @@ export class HindsightSettingsWorkflow {
             };
         }
     }
-    async getCredentialStatus() {
+    async getCredentialStatus(input) {
+        let remoteOverride;
+        if (input?.url !== undefined || input?.branch !== undefined) {
+            if (typeof input.url !== 'string' || typeof input.branch !== 'string') {
+                throw new HindsightWorkflowError('invalid-request', 'Repository URL and branch are required together.', 400);
+            }
+            const parsed = parseHindsightRemoteUrl(input.url);
+            if (!parsed.ok || !isValidHindsightBranch(input.branch)) {
+                throw new HindsightWorkflowError('invalid-request', 'Repository URL or branch is invalid.', 400);
+            }
+            remoteOverride = { url: parsed.value, branch: input.branch };
+        }
         let snapshot;
         if (!this.standalone && this.options.clusterSettings !== undefined) {
             try {
-                snapshot = await this.options.clusterSettings.evaluate({ sync: false });
+                snapshot = await this.options.clusterSettings.evaluate({
+                    sync: false,
+                    ...(remoteOverride === undefined ? {} : { remoteOverride }),
+                });
             }
             catch {
                 snapshot = undefined;

@@ -36,7 +36,9 @@ import {
   unpackArchive,
   WebhookDeliverySidecar,
 } from '../lib/index.js'
+import { createHindsightSettingsStore } from '../src/client/store.ts'
 import { FakeOwnerBroker, VALID_SETTINGS } from './settings-harness.js'
+import { createWorkflowClientApi } from './workflow-client-api.js'
 
 const tempDirs: string[] = []
 const originalConfig = process.env.HINDSIGHT_CONFIG
@@ -2041,6 +2043,71 @@ describe('plugin-hindsight Host entry', () => {
     }
   })
 
+  it('allows the first-run wizard with a verified Git helper and no stored token', async () => {
+    const root = tempDir()
+    const repoRoot = tempDir()
+    execFileSync('git', ['init', '--bare', join(repoRoot, 'remote.git')], { stdio: 'ignore' })
+    const uri = `file:///${join(repoRoot, 'remote.git').replaceAll('\\', '/')}`
+    const configPath = join(repoRoot, 'gitconfig')
+    writeFileSync(
+      configPath,
+      `[url "${uri}"]\n\tinsteadOf = https://github.com/acme/hindsight-memory.git\n`,
+      'utf8',
+    )
+    const previousGlobal = process.env.GIT_CONFIG_GLOBAL
+    const previousNoSystem = process.env.GIT_CONFIG_NOSYSTEM
+    process.env.GIT_CONFIG_GLOBAL = configPath
+    process.env.GIT_CONFIG_NOSYSTEM = '1'
+    const cluster = fakeCluster()
+    cluster.state.owners = {
+      'memory-writer': { ownerNodeId: 'pc-1', generation: 1, mode: 'normal' },
+    }
+    const secrets = new FakeSecrets()
+    secrets.addDescriptor('hindsight-memory/llm-api-key', true)
+    const { ctx, disposers, credentials } = fakeContext({
+      remoteAgentsCluster: cluster.service,
+      remoteAgentsSecrets: secrets,
+    })
+    const controller = new HindsightHostController(ctx, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_128,
+      autoStartRuntime: false,
+    })
+    await controller.prepare()
+    credentials.records.set(secretCredentialKey('hindsight-memory/llm-api-key'), {
+      kind: 'api-key',
+      key: 'sentinel-llm',
+    })
+    const store = createHindsightSettingsStore(createWorkflowClientApi(controller.workflow), {
+      pollIntervalMs: 0,
+      openPage: () => ({ opened: true }),
+    })
+    try {
+      await store.refresh()
+      expect(store.getSnapshot().status?.state).toBe('first-run')
+      store.openWizard('setup')
+      store.editDraft('repository', 'https://github.com/acme/hindsight-memory.git')
+      store.editDraft('branch', 'cluster-memory')
+      expect(await store.nextWizardStep()).toBe(true)
+      expect(store.getSnapshot().step).toBe('credentials')
+      expect(store.getSnapshot().credentials?.git).toMatchObject({
+        configured: true,
+        source: 'local-helper',
+      })
+      expect(await store.nextWizardStep()).toBe(true)
+      expect(store.getSnapshot().step).toBe('summary')
+    } finally {
+      store.stop()
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
+      if (previousGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL
+      else process.env.GIT_CONFIG_GLOBAL = previousGlobal
+      if (previousNoSystem === undefined) delete process.env.GIT_CONFIG_NOSYSTEM
+      else process.env.GIT_CONFIG_NOSYSTEM = previousNoSystem
+    }
+  })
+
   it('reports local Git helper access without a stored token and rejects a new node without access', async () => {
     const root = tempDir()
     const repoRoot = tempDir()
@@ -2137,6 +2204,94 @@ describe('plugin-hindsight Host entry', () => {
       else process.env.GIT_CONFIG_GLOBAL = previousGlobal
       if (previousNoSystem === undefined) delete process.env.GIT_CONFIG_NOSYSTEM
       else process.env.GIT_CONFIG_NOSYSTEM = previousNoSystem
+    }
+  })
+
+  it('verifies a private repository with the stored Git token when no helper is available', async () => {
+    const root = tempDir()
+    const repoRoot = tempDir()
+    const bareRepo = join(repoRoot, 'remote.git')
+    execFileSync('git', ['init', '--bare', bareRepo], { stdio: 'ignore' })
+    const advertisement = execFileSync(
+      'git',
+      ['upload-pack', '--stateless-rpc', '--advertise-refs', bareRepo],
+      { encoding: 'buffer' },
+    )
+    let authorized = 0
+    const server = createServer((request, response) => {
+      request.resume()
+      const header = request.headers.authorization
+      const expected = `Basic ${Buffer.from('x-access-token:sentinel-verify-token').toString('base64')}`
+      if (header !== expected) {
+        response.writeHead(401, { 'WWW-Authenticate': 'Basic realm="test"' })
+        response.end()
+        return
+      }
+      authorized += 1
+      if (request.url?.includes('/info/refs')) {
+        response.writeHead(200, {
+          'content-type': 'application/x-git-upload-pack-advertisement',
+        })
+        response.end(
+          Buffer.concat([Buffer.from('001e# service=git-upload-pack\n0000'), advertisement]),
+        )
+        return
+      }
+      response.writeHead(404)
+      response.end()
+    })
+    await new Promise<void>((resolvePromise) => server.listen(0, '127.0.0.1', resolvePromise))
+    const address = server.address()
+    const port = typeof address === 'object' && address !== null ? address.port : 0
+    const remoteUrl = `https://127.0.0.1:${port}/remote.git`
+    const configPath = join(repoRoot, 'gitconfig')
+    writeFileSync(
+      configPath,
+      `[url "http://127.0.0.1:${port}/remote.git"]\n\tinsteadOf = ${remoteUrl}\n`,
+      'utf8',
+    )
+    const previousGlobal = process.env.GIT_CONFIG_GLOBAL
+    const previousNoSystem = process.env.GIT_CONFIG_NOSYSTEM
+    process.env.GIT_CONFIG_GLOBAL = configPath
+    process.env.GIT_CONFIG_NOSYSTEM = '1'
+    const cluster = fakeCluster({
+      settings: { ...VALID_SETTINGS, remote: { url: remoteUrl, branch: 'main' } },
+    })
+    cluster.state.owners = {
+      'memory-writer': { ownerNodeId: 'pc-1', generation: 1, mode: 'normal' },
+    }
+    const { ctx, disposers, credentials } = fakeContext({
+      remoteAgentsCluster: cluster.service,
+    })
+    const controller = new HindsightHostController(ctx, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_129,
+      autoStartRuntime: false,
+    })
+    await controller.prepare()
+    try {
+      credentials.records.set('dsh-studio-hindsight/git-access-token', {
+        kind: 'api-key',
+        key: 'sentinel-verify-token',
+      })
+      expect(
+        await controller.workflow.verifyRepository({ url: remoteUrl, branch: 'main' }),
+      ).toEqual({ ok: true })
+      expect(authorized).toBeGreaterThan(0)
+      credentials.records.delete('dsh-studio-hindsight/git-access-token')
+      expect(
+        await controller.workflow.verifyRepository({ url: remoteUrl, branch: 'main' }),
+      ).toMatchObject({ ok: false })
+    } finally {
+      if (previousGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL
+      else process.env.GIT_CONFIG_GLOBAL = previousGlobal
+      if (previousNoSystem === undefined) delete process.env.GIT_CONFIG_NOSYSTEM
+      else process.env.GIT_CONFIG_NOSYSTEM = previousNoSystem
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
+      server.closeAllConnections?.()
+      await new Promise<void>((resolvePromise) => server.close(() => resolvePromise()))
     }
   })
 

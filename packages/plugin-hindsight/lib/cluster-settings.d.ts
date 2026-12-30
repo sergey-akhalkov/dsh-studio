@@ -117,7 +117,10 @@ export interface HindsightClusterSettingsOptions {
     readonly cluster: HindsightClusterServicePort;
     readonly secrets: HindsightSecretProvisionerPort;
     readonly secretValues?: HindsightSecretValueReader;
-    readonly localGitAccess?: () => Promise<LocalGitAccess> | LocalGitAccess;
+    readonly localGitAccess?: (remoteOverride?: {
+        readonly url: string;
+        readonly branch: string;
+    }) => Promise<LocalGitAccess> | LocalGitAccess;
     readonly runtimeReady?: () => Promise<boolean> | boolean;
     readonly repositoryReady?: () => Promise<{
         readonly ok: boolean;
@@ -161,6 +164,10 @@ export declare class HindsightClusterSettings {
         readonly webhookRefs?: readonly HindsightWebhookReference[];
         readonly peers?: readonly string[];
         readonly sync?: boolean;
+        readonly remoteOverride?: {
+            readonly url: string;
+            readonly branch: string;
+        };
     }): Promise<HindsightClusterSnapshot>;
 }
 export declare function webhookReferenceFromManifest(input: {

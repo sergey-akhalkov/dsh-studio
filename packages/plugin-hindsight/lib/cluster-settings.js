@@ -237,7 +237,7 @@ export class HindsightClusterSettings {
         const git = await this.credentialStatus(entryMap, HINDSIGHT_SECRET_IDS.gitAccessToken);
         let gitStatus = git;
         if (!git.configured) {
-            const localGit = await this.options.localGitAccess?.();
+            const localGit = await this.options.localGitAccess?.(input.remoteOverride);
             if (localGit?.configured === true) {
                 gitStatus = {
                     configured: true,

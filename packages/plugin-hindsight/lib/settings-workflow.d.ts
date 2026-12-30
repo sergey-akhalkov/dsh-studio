@@ -214,7 +214,10 @@ export declare class HindsightSettingsWorkflow {
     private ownerApprovals;
     private safeCredentialStatus;
     private credentialStatusFromStore;
-    getCredentialStatus(): Promise<{
+    getCredentialStatus(input?: {
+        readonly url?: unknown;
+        readonly branch?: unknown;
+    }): Promise<{
         llm: HindsightCredentialView;
         git: HindsightCredentialView;
     }>;

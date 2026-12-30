@@ -157,7 +157,10 @@ export interface HindsightClusterSettingsOptions {
   readonly cluster: HindsightClusterServicePort
   readonly secrets: HindsightSecretProvisionerPort
   readonly secretValues?: HindsightSecretValueReader
-  readonly localGitAccess?: () => Promise<LocalGitAccess> | LocalGitAccess
+  readonly localGitAccess?: (remoteOverride?: {
+    readonly url: string
+    readonly branch: string
+  }) => Promise<LocalGitAccess> | LocalGitAccess
   readonly runtimeReady?: () => Promise<boolean> | boolean
   readonly repositoryReady?: () => Promise<
     { readonly ok: boolean; readonly reason?: string } | boolean
@@ -381,6 +384,7 @@ export class HindsightClusterSettings {
       readonly webhookRefs?: readonly HindsightWebhookReference[]
       readonly peers?: readonly string[]
       readonly sync?: boolean
+      readonly remoteOverride?: { readonly url: string; readonly branch: string }
     } = {},
   ): Promise<HindsightClusterSnapshot> {
     const revoked = this.options.isRevoked?.() === true
@@ -418,7 +422,7 @@ export class HindsightClusterSettings {
     const git = await this.credentialStatus(entryMap, HINDSIGHT_SECRET_IDS.gitAccessToken)
     let gitStatus = git
     if (!git.configured) {
-      const localGit = await this.options.localGitAccess?.()
+      const localGit = await this.options.localGitAccess?.(input.remoteOverride)
       if (localGit?.configured === true) {
         gitStatus = {
           configured: true,

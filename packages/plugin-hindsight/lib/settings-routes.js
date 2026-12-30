@@ -167,7 +167,11 @@ export class HindsightSettingsRoutes {
             return await this.workflow.getStatus();
         }
         if (path === HINDSIGHT_ROUTES.credentials && method === 'GET') {
-            return await this.workflow.getCredentialStatus();
+            const draftUrl = queryValue(url, 'url');
+            const draftBranch = queryValue(url, 'branch');
+            return await this.workflow.getCredentialStatus(draftUrl === undefined && draftBranch === undefined
+                ? undefined
+                : { url: draftUrl, branch: draftBranch });
         }
         if (path === HINDSIGHT_ROUTES.credentials && method === 'POST') {
             const body = requireBodyObject(rawBody);

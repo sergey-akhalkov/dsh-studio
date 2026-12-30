@@ -23,7 +23,7 @@ export function createWorkflowClientApi(workflow: HindsightSettingsWorkflow): Hi
   }
   return {
     getStatus: () => guard(() => workflow.getStatus()),
-    getCredentials: () => guard(() => workflow.getCredentialStatus()),
+    getCredentials: (input) => guard(() => workflow.getCredentialStatus(input)),
     verifyRepository: (input) => guard(() => workflow.verifyRepository(input)),
     saveStandaloneSettings: (input) => guard(() => workflow.saveStandaloneSettings(input)),
     writeStandaloneCredential: (kind, value) =>

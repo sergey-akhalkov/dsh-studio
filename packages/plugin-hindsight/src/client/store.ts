@@ -174,7 +174,11 @@ export class HindsightSettingsStore {
   async refreshCredentials(): Promise<void> {
     this.set({ credentialsLoading: true, credentialsError: undefined })
     try {
-      const credentials = await this.api.getCredentials()
+      const credentials = await this.api.getCredentials(
+        this.state.wizardOpen && this.state.step !== 'repository'
+          ? { url: this.state.draft.repository, branch: this.state.draft.branch }
+          : undefined,
+      )
       this.set({ credentials, credentialsLoading: false })
     } catch (error) {
       this.set({
