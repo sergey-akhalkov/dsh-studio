@@ -43,9 +43,11 @@ import {
   initialLeadReplicatedState,
   type LeadBindingIntent,
   type LeadReplicatedState,
+  type LeadReplicationStatus,
   type LeadSessionEvent,
   type LeadSessionHost,
   leadBindProofBinding,
+  leadershipSnapshotFromReplication,
   RemoteAgentsLeadService,
   type RemoteAgentsLeadServiceOptions,
   summarizeBoard,
@@ -1521,6 +1523,83 @@ describe('observed leadership snapshots', () => {
         leaderNodeId: null,
       })
     }
+  })
+
+  it('fails closed for follower snapshots without confirmed active-leader contact', () => {
+    const status: LeadReplicationStatus = {
+      id: 'w1',
+      role: 'follower',
+      term: 7,
+      leaderId: 'n1',
+      voters: ['n1', 'n2', 'n3'],
+      workers: ['w1'],
+      activeLeader: false,
+      lease: null,
+      stopped: false,
+    }
+    const unavailable = leadershipSnapshotFromReplication(status, 'w1')
+    expect(unavailable).toMatchObject({
+      activeLeader: false,
+      quorum: false,
+      leaderNodeId: null,
+      term: 7,
+      epoch: null,
+    })
+    expect(
+      leadershipSnapshotFromReplication(status, 'w1', { quorumConfirmedAt: () => null }),
+    ).toMatchObject({ activeLeader: false, quorum: false, leaderNodeId: null })
+    expect(
+      leadershipSnapshotFromReplication(status, 'w1', {
+        quorumConfirmedAt: () => {
+          throw new Error('quorum status unavailable')
+        },
+      }),
+    ).toMatchObject({ activeLeader: false, quorum: false, leaderNodeId: null })
+
+    let observedStaleness: number | undefined
+    expect(
+      leadershipSnapshotFromReplication(status, 'w1', {
+        quorumConfirmedAt: (maxStalenessMs) => {
+          observedStaleness = maxStalenessMs
+          return 1000
+        },
+      }),
+    ).toMatchObject({
+      activeLeader: false,
+      quorum: true,
+      leaderNodeId: 'n1',
+      term: 7,
+      epoch: null,
+    })
+    expect(observedStaleness).toBe(5000)
+  })
+
+  it('clears quorum for a worker whose leaderId remains after contact is lost', async () => {
+    const cluster = newCluster({ timing: CLUSTER_TIMING })
+    await cluster.createVoterCluster()
+    const w1 = await addWorkerNode(cluster, 'w1')
+    await cluster.waitFor(
+      () => w1.raft.status().leaderId === 'n1' && w1.service.leadershipSnapshot().quorum === true,
+    )
+    expect(w1.service.leadershipSnapshot()).toMatchObject({
+      activeLeader: false,
+      quorum: true,
+      leaderNodeId: 'n1',
+      epoch: null,
+    })
+    cluster.isolated.add('w1')
+    await cluster.advance(5200, 50)
+    expect(w1.raft.status()).toMatchObject({
+      role: 'follower',
+      leaderId: 'n1',
+      activeLeader: false,
+    })
+    expect(w1.service.leadershipSnapshot()).toMatchObject({
+      activeLeader: false,
+      quorum: false,
+      leaderNodeId: null,
+      epoch: null,
+    })
   })
 })
 

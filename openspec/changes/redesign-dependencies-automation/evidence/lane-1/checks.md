@@ -29,6 +29,16 @@ pnpm exec vitest run packages/mesh-core/test/cluster-setup-status.test.ts packag
   cluster state with `previouslyConfigured: false`, missing `nodeId`, or invalid key pairs; writer
   accepted contradictory status combinations.
 
+### Review repair round 2 RED (confirmed active-leader contact)
+
+```text
+pnpm exec vitest run packages/plugin-remote-agents/test/host/lead.test.ts packages/plugin-remote-agents/test/host/automation-placement.test.ts
+```
+
+- 2 files failed, 3 tests failed / 57 passed: follower/worker snapshots trusted `leaderId` without
+  confirmed active-leader contact (`quorumConfirmedAt`) and produced `quorum: true` /
+  `non-leader-active-leader` instead of failing closed.
+
 ## GREEN (focused checks)
 
 Local-only prerequisite per lead approval: `pnpm exec tsc -b packages/mesh-core` so
@@ -39,7 +49,7 @@ Local-only prerequisite per lead approval: `pnpm exec tsc -b packages/mesh-core`
 pnpm exec vitest run packages/mesh-core/test/cluster-setup-status.test.ts packages/plugin-remote-agents/test/host/automation-placement.test.ts
 ```
 
-- 2 files passed, 58 tests passed (14 mesh-core status tests, 44 placement unit tests).
+- 2 files passed, 59 tests passed (14 mesh-core status tests, 45 placement unit tests).
 
 ```text
 pnpm exec vitest run packages/plugin-remote-agents/test/host/cluster.test.ts
@@ -51,9 +61,9 @@ pnpm exec vitest run packages/plugin-remote-agents/test/host/cluster.test.ts
 pnpm exec vitest run packages/plugin-remote-agents/test/host/lead.test.ts packages/plugin-remote-agents/test/host/host-network.test.ts
 ```
 
-- 2 files passed, 16 tests passed (13 lead replication tests including observed leader/follower/
-  lost-quorum snapshots; 3 real two-runtime network tests including follower observation
-  `non-leader-active-leader`).
+- 2 files passed, 18 tests passed (15 lead replication tests including observed leader/follower/
+  lost-quorum snapshots, fail-closed unconfirmed contact and a real worker with stale `leaderId`;
+  3 real two-runtime network tests including follower observation `non-leader-active-leader`).
 
 ```text
 pnpm exec vitest run packages/plugin-remote-agents/test/host/automation-placement-integration.test.ts
@@ -65,13 +75,13 @@ pnpm exec vitest run packages/plugin-remote-agents/test/host/automation-placemen
 pnpm exec vitest run packages/mesh-core/test packages/plugin-remote-agents/test/host/automation-placement.test.ts packages/plugin-remote-agents/test/host/automation-placement-integration.test.ts packages/plugin-remote-agents/test/host/host-runtime.test.ts
 ```
 
-- 15 files passed, 171 tests passed.
+- 15 files passed, 172 tests passed.
 
 ```text
 pnpm exec vitest run packages/plugin-remote-agents/test/host
 ```
 
-- 21 files passed, 235 tests passed (includes cluster, API, runtime, networking, and LAN
+- 21 files passed, 238 tests passed (includes cluster, API, runtime, networking, and LAN
   onboarding suites).
 
 ```text

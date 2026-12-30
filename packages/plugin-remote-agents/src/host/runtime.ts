@@ -561,6 +561,10 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
         }
         return host.propose(command)
       },
+      quorumConfirmedAt: (maxStalenessMs) => {
+        const host = runtime.cluster.replicationHost
+        return host === undefined ? null : host.quorumConfirmedAt(maxStalenessMs)
+      },
     }
     this.replication = replication
     const networkEndpoints: Record<string, RaftPeerEndpoint> = {}
@@ -902,7 +906,7 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
 
   leadershipSnapshot(): PlacementLeadershipSnapshot {
     const status = this.replication.status()
-    return leadershipSnapshotFromReplication(status, status.id)
+    return leadershipSnapshotFromReplication(status, status.id, this.replication)
   }
 
   resolveLeadCaller(input: { readonly sessionId: string; readonly nodeId?: string }): LeadCaller {

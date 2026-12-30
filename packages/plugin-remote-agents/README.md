@@ -69,8 +69,9 @@ required fields and matching identity key pair; contradictory records and writes
 `runtime.leadershipSnapshot()` and the lead service expose observed leadership from replication
 state: an active local leader reports `activeLeader: true`, `quorum: true` and its own node id; a
 follower observing an active leader reports `activeLeader: false`, `quorum: true` and the leader id;
-lost quorum reports `quorum: false`, and an unavailable/stopped runtime reports no quorum
-observation.
+a follower/worker whose `leaderId` lacks a recent confirmed active-leader contact
+(`quorumConfirmedAt`) fails closed with `quorum: false` and no leader id; lost quorum reports
+`quorum: false`, and an unavailable/stopped runtime reports no quorum observation.
 
 For live acceptance only, `@dsh-studio/plugin-remote-agents/canary` exports a Host entry that
 creates `canary-leader` and `canary-all` tasks with `new_once` and 60-second-or-longer `every`

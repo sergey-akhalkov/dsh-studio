@@ -241,6 +241,7 @@ export interface ClusterReplicationHost {
   status(): RaftStatus
   readonly state: ClusterReplicatedState
   propose(command: unknown): Promise<ProposalResult>
+  quorumConfirmedAt(maxStalenessMs: number): number | null
 }
 
 export interface RemoteAgentsClusterOptions {
@@ -894,6 +895,7 @@ export class RemoteAgentsCluster {
         return raft.state
       },
       propose: (command) => raft.propose(command),
+      quorumConfirmedAt: (maxStalenessMs) => raft.quorumConfirmedAt(maxStalenessMs),
     }
   }
 
