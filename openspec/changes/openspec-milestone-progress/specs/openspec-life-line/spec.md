@@ -4,152 +4,267 @@
 
 ### Requirement: Seven official phases show progress
 
-The life line SHALL show the seven official phases — Explore, Propose, Review, Apply, Verify,
-Complete and Archive — as delivery milestones. For a change with a valid
-`reviews/delivery.json`, it SHALL mark a stage complete only when its delivery milestone is
-confirmed:
-
-- Explore is complete when Propose starts; Propose is active until the plan PR opens.
-- Propose is complete when `planPr` is recorded `open` or `merged`; the plan PR opens only after a
-  current independent spec-review PASS. Before that, technical review findings, pending, stale,
-  reviewing, unavailable, draft and cancelled facts stay badges/reasons under the active Propose
-  stage and do not create a new phase.
-- Review is complete when `planPr.state` is `merged`; while it is open, Review is active.
-- Apply is complete when `implementationPr` is recorded `open` or `merged`; after the plan PR merges
-  and before the implementation PR exists, Apply is active.
-- Verify is complete when `implementationPr.state` is `merged`; while it is open, Verify is active
-  and a stale or missing integration PASS is a warning, not a reopened milestone.
-- Complete is complete when Verify is complete and every task is checked, including the task that
-  certifies the implementation PR merge; Complete is active while the implementation PR is merged
-  and tasks remain unchecked.
-- Archive is complete only when Complete is complete, the change is archived and `sync` is true;
-  Archive is active while archive or sync is pending.
-
-A stage already completed by a confirmed milestone MUST NOT revert because a later release or
-merge changes the integration-review digest. A change with no delivery record SHALL keep the
-legacy local derivation (spec review, tasks, integration digest and archive flag) and MUST NOT
-show Done-Done. A malformed record SHALL NOT advance a milestone and SHALL show an honest delivery
-record error.
+The life line SHALL show the seven official phase labels — Explore, Propose, Review, Apply,
+Verify, Complete, Archive — and mark completed, active, warning and future phases. With a valid
+`reviews/delivery.json` the milestones are: Explore done when Propose starts; Propose when the plan
+PR opens; Review when it merges; Apply when the implementation PR opens; Verify when it merges;
+Complete when all tasks are checked; Archive when archived and synced. The first incomplete
+milestone is active.
 
 #### Scenario: Explore hands off to Propose
 
 - **WHEN** a session in Explore starts Propose
-- **THEN** Explore is marked done and Propose is active until a plan PR is recorded open
+- **THEN** Explore is done and Propose is active until a plan PR is recorded open
 
 #### Scenario: Plan PR opens Review
 
-- **WHEN** the complete plan has current spec-review PASS and `planPr` is recorded `open`
+- **WHEN** a valid record has `planPr` `open` after current spec-review PASS
 - **THEN** Propose is done, Review is active and Apply remains closed until the plan PR is merged
 
 #### Scenario: Plan PR merge opens Apply
 
-- **WHEN** `planPr.state` is recorded `merged`
+- **WHEN** a valid record has `planPr` `merged` and no implementation PR
 - **THEN** Review is done and Apply is active until an implementation PR is recorded
 
 #### Scenario: Implementation PR opens Verify
 
-- **WHEN** `implementationPr` is recorded `open`
-- **THEN** Apply is done and Verify is active; a stale integration review is shown as a warning
+- **WHEN** a valid record has a merged plan PR and `implementationPr` `open`
+- **THEN** Apply is done and Verify is active until the implementation PR is merged
 
 #### Scenario: Implementation PR merge opens Complete
 
-- **WHEN** `implementationPr.state` is recorded `merged` while tasks remain unchecked
+- **WHEN** a valid record has `implementationPr` `merged` while tasks remain unchecked
 - **THEN** Verify is done and Complete is active with the completed/total task counts
 
 #### Scenario: All tasks close Complete
 
-- **WHEN** Verify is complete and every task is checked, including the PR-merged task
+- **WHEN** the implementation PR is merged and every task is checked, including the PR-merged task
 - **THEN** Complete is done and Archive is active until archive and sync are confirmed
 
 #### Scenario: Archive requires archive and sync
 
-- **WHEN** the change is archived but `sync` is not confirmed
-- **THEN** Archive stays active/warning and Done-Done is false; once both are confirmed Archive is done
+- **WHEN** Complete is done but the change is not archived or `sync` is not true
+- **THEN** Archive stays active with a warning and Done-Done is false; when both are confirmed Archive is done
 
-#### Scenario: Later release does not reopen Verify
+#### Scenario: Confirmed PR milestones never revert
 
-- **WHEN** a change has a confirmed implementation-PR merge and a later release commit makes the
-  integration-review digest stale
-- **THEN** Verify remains done and the line continues from Complete or later
+- **WHEN** a valid record confirms a PR milestone and later spec findings, stale review evidence or
+  a release changes technical facts
+- **THEN** the confirmed milestone stays done, the line continues from the first incomplete stage,
+  and the technical fact is shown as a warning
+
+#### Scenario: Missing record keeps legacy
+
+- **WHEN** a change has no `reviews/delivery.json`
+- **THEN** the existing local derivation from spec review, tasks, integration digest and archive flag
+  is retained and Done-Done is not shown
+
+#### Scenario: Invalid record grants no delivery milestone
+
+- **WHEN** `reviews/delivery.json` exists but fails validation
+- **THEN** Explore is done when Propose has started, no later stage is marked done, Propose is
+  active with the correction warning, and Done-Done is false
 
 ### Requirement: Status and next action are explicit
 
-The status row SHALL describe the current milestone and the next action, using the delivery record
-for PR/release/sync facts and existing review facts for blockers. It SHALL offer the existing
-contextual review actions (cancel, view findings, repair, draft discussion, retry/restart), open
-plan/tasks actions, and honest pending/invalid-record guidance without exposing plan content
-without PASS. A completion badge SHALL identify `Done-Done` only when all seven stages, both PR
-merges, release and sync/archive are confirmed.
+The status row SHALL name the active milestone and next action, using delivery facts and existing
+review facts, with contextual review and plan/tasks actions and no plan content without PASS. It
+SHALL say when a plan or implementation PR awaits the owner's merge. The final badge/status SHALL
+say Done-Done only when all seven stages are done, both PRs merged, all tasks checked, release is
+`released`, sync is true and the change is archived.
 
 #### Scenario: Plan PR waiting
 
-- **WHEN** the plan PR is open and spec review is current PASS
-- **THEN** the status says the plan PR is waiting for the owner to merge it and Review is active
+- **WHEN** `planPr` is open with current spec-review PASS
+- **THEN** Review is active and the status says the plan PR waits for the owner to merge it
 
 #### Scenario: Implementation PR waiting
 
-- **WHEN** the implementation PR is open and integration PASS is current
-- **THEN** the status says the implementation PR is waiting for the owner to merge it and Verify
-  is active
+- **WHEN** `implementationPr` is open with current integration PASS
+- **THEN** Verify is active and the status says the implementation PR waits for the owner to merge it
 
 #### Scenario: Tasks remain after merge
 
-- **WHEN** the implementation PR is merged with unchecked tasks
-- **THEN** the status names the completed/total task counts and Complete is active
+- **WHEN** `implementationPr` is merged with unchecked tasks
+- **THEN** Complete is active and the status names the completed/total task counts
 
 #### Scenario: Archive ready
 
-- **WHEN** all tasks are checked and the change is not archived
-- **THEN** the status says to sync delta specs and archive the change; Archive is active
+- **WHEN** the implementation PR is merged, all tasks are checked and the change is not archived
+- **THEN** Complete is done, Archive is active and the status says to sync the delta specs and
+  archive the change
+
+#### Scenario: Release pending
+
+- **WHEN** all seven stages are done but release is not `released`
+- **THEN** the status names release as pending and no Done-Done badge is shown
 
 #### Scenario: Done-Done
 
-- **WHEN** all seven stages are done, both PRs are merged, release is released or not-required,
-  sync is true and the change is archived
-- **THEN** the line shows Done-Done; if release is unconfirmed, it shows release pending instead
+- **WHEN** all seven stages are done, both PRs are merged, all tasks are checked, release is
+  `released`, sync is true and the change is archived
+- **THEN** the final badge and status say Done-Done
+
+#### Scenario: Review actions stay available
+
+- **WHEN** findings, stale, pending, unavailable, draft or cancelled review facts exist
+- **THEN** the status shows the corresponding warning and keeps the existing cancel, view findings,
+  repair, draft discussion or retry actions while plan content stays locked without PASS
+
+#### Scenario: Invalid record correction
+
+- **WHEN** the delivery record is invalid
+- **THEN** the status names the record file, parser reason and how to fix it; Apply and Archive stay
+  unavailable and Done-Done is false
 
 ### Requirement: Honest pending and unavailable states
 
-Missing, malformed, unreadable or stale plan and integration facts SHALL be shown honestly and
-MUST NOT advance a milestone or grant Done-Done. Pending, findings, stale, unavailable, draft and
-cancelled review facts SHALL remain visible under the active stage; a malformed delivery record
-SHALL name the record error and offer correction, while a missing record uses legacy progress and
-never claims Done-Done.
+Missing or stale review facts SHALL be shown honestly. Initial handoff requires current evidence:
+spec PASS for the plan PR and Apply, integration PASS for the implementation PR. Once a valid PR
+milestone is recorded, later findings, stale integration and session overlays SHALL be warnings
+only and MUST NOT revert that milestone or Done-Done. Missing records keep legacy progress; invalid
+records show their error and grant no delivery milestone.
 
 #### Scenario: Pending plan review
 
-- **WHEN** a complete plan has no usable review record
-- **THEN** Propose stays active, the plan stays closed and no Apply is offered
+- **WHEN** a complete plan has no usable spec-review record and no plan PR is recorded
+- **THEN** Propose stays active, the plan stays closed and no plan PR handoff or Apply is offered
 
-#### Scenario: Findings or unavailable review
+#### Scenario: Stale plan after plan PR opens
 
-- **WHEN** the spec reviewer returns FINDINGS or the session has an unavailable/draft/cancelled
-  overlay
-- **THEN** the current stage shows the corresponding warning/action and does not advance
+- **WHEN** `planPr` is open and spec review later becomes stale or returns findings
+- **THEN** Propose stays done, Review stays active with the warning and existing review actions,
+  and Apply stays closed until current spec PASS and the merged plan PR
+
+#### Scenario: Stale plan during Apply
+
+- **WHEN** `planPr` is merged and spec review is stale, findings or otherwise not PASS
+- **THEN** Review stays done, Apply stays active with the warning, and the Apply action and managed
+  implementation writes stay closed until a fresh spec PASS
+
+#### Scenario: Stale integration while implementation PR is open
+
+- **WHEN** `implementationPr` is open and integration evidence is missing, stale or non-PASS
+- **THEN** Apply stays done, Verify stays active with a warning, and Verify is not complete until the
+  implementation PR is merged
+
+#### Scenario: Stale integration after implementation PR merge
+
+- **WHEN** `implementationPr` is merged and a later release or commit stales the integration digest
+- **THEN** Verify stays done, Complete or Archive progress continues, the warning remains visible,
+  and Done-Done is unaffected when its conditions are met
+
+#### Scenario: One session unavailable
+
+- **WHEN** one session has an unavailable, draft, cancelled or reviewing overlay and another can
+  review or is bound to the same change
+- **THEN** only that session's contextual review actions change; canonical admission, milestones and
+  the other session's line do not change
 
 #### Scenario: Malformed delivery record
 
-- **WHEN** `reviews/delivery.json` exists but fails validation
-- **THEN** milestones beyond the last locally confirmed fact are not granted, the status names the
-  record error and Done-Done remains false
+- **WHEN** `reviews/delivery.json` exists but fails JSON, schema or sequence validation
+- **THEN** no stage after Explore is granted, local review, task and archived facts remain visible as
+  warnings, Apply and Archive are closed, the error names the file and reason, and Done-Done is false
 
 #### Scenario: Legacy change
 
 - **WHEN** a change has no delivery record
 - **THEN** the existing local derivation is retained and Done-Done is not shown
 
+## ADDED Requirements
+
+### Requirement: Milestone warning precedence and handoff gates
+
+Handoff gates SHALL block without current evidence, while confirmed milestones SHALL take
+precedence over later technical warnings. In a valid record, canonical spec findings, stale or
+pending review, integration findings, stale or missing integration evidence and session overlays
+SHALL show as warnings with existing actions; they MUST NOT reopen a completed PR milestone, rename
+a stage or revoke Done-Done. A not-yet-open Apply stays closed until current spec PASS and the
+merged plan PR.
+
+#### Scenario: Plan handoff requires current spec PASS
+
+- **WHEN** the plan is pending, has findings, is stale or its review is unavailable
+- **THEN** no plan PR is recorded open, Propose stays active, the plan stays closed and Apply is not
+  offered
+
+#### Scenario: Implementation PR handoff requires merged plan and integration PASS
+
+- **WHEN** the plan PR is not merged or the integration review is not current PASS
+- **THEN** the workflow does not open or record the implementation PR; Apply stays active until the
+  handoff conditions are met
+
+#### Scenario: Spec findings after plan PR opens
+
+- **WHEN** a valid `planPr` is open and canonical spec review returns findings or becomes stale
+- **THEN** Propose stays done and Review stays active with the findings/stale warning and repair or
+  re-review actions, while the Host Apply gate denies implementation writes until fresh PASS and a
+  merged plan PR
+
+#### Scenario: Stale spec after plan merge
+
+- **WHEN** a valid `planPr` is merged and spec review becomes stale or returns findings
+- **THEN** Review stays done, Apply stays active with the warning, the existing review actions stay
+  available, and Apply stays disabled until fresh spec PASS
+
+#### Scenario: Integration stale after implementation PR opens
+
+- **WHEN** a valid `implementationPr` is open and integration review becomes stale or missing
+- **THEN** Apply stays done, Verify stays active with the warning until the implementation PR is
+  merged, and no milestone reverts
+
+#### Scenario: Integration stale after implementation PR merges
+
+- **WHEN** a valid `implementationPr` is merged and a release or other commit makes integration
+  evidence stale
+- **THEN** Verify and later confirmed stages stay done, the warning is shown, and Done-Done is not
+  revoked by the stale digest
+
+#### Scenario: Overlay never changes milestones
+
+- **WHEN** a session has an unavailable, draft, cancelled or reviewing overlay while the canonical
+  record confirms a milestone
+- **THEN** the overlay shows only that session's warning and actions, canonical state and confirmed
+  milestones stay unchanged, and no overlay is treated as PASS
+
+#### Scenario: Done-Done survives technical warnings
+
+- **WHEN** a valid record meets every Done-Done condition and spec or integration technical state is
+  stale or has findings
+- **THEN** Done-Done stays true and any technical warning is shown without revoking it
+
+#### Scenario: Apply stays closed before plan merge
+
+- **WHEN** the plan PR is not merged or canonical spec review is not PASS
+- **THEN** Apply stays closed in the panel and Host even if a task count or an overlay suggests
+  readiness
+
 ### Requirement: Done-Done is a separate outcome
 
-Done-Done SHALL NOT be an eighth phase label. It SHALL be a final status/badge shown only when all
-seven stages are complete, the plan and implementation PRs are merged, release is confirmed as
-`released` or `not-required`, `sync` is true and the change is archived.
+Done-Done SHALL NOT be an eighth phase. It SHALL be a final status/badge shown only when a valid
+record confirms both PRs merged, all seven milestones are complete (including all tasks checked
+and sync true), release is `released` and the change is archived. `not-required` is not a valid
+release state; absent or non-released release keeps Done-Done false even when all seven stages are
+done.
 
 #### Scenario: Archive complete but release pending
 
 - **WHEN** all seven stages are done and archive/sync are confirmed but release is absent
 - **THEN** the line shows Archive done with a release-pending status and no Done-Done badge
 
+#### Scenario: Release exception is rejected
+
+- **WHEN** a record uses a release state other than `released`
+- **THEN** the record is invalid, the correction warning is shown, no delivery milestone is
+  granted and Done-Done is false
+
 #### Scenario: Full Done-Done
 
 - **WHEN** every Done-Done condition is confirmed
-- **THEN** all seven stages are done and the final badge/status is Done-Done
+- **THEN** all seven stages are done and the final badge and status say Done-Done
+
+#### Scenario: Missing or invalid record never Done-Done
+
+- **WHEN** a change has no delivery record or its record fails validation
+- **THEN** Done-Done is not shown regardless of task counts, archive folder or release version

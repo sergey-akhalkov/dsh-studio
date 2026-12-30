@@ -26,3 +26,9 @@ Direction selected: **A — seven official milestones + explicit `reviews/delive
 separate Done-Done outcome**. The existing approved E layout is retained. Dock width/surface
 alignment is already approved and tracked by `align-openspec-lifeline-dock`; it is not redesigned
 again here.
+
+Release is a mandatory Done-Done condition in the owner's quoted definition: a change must be
+released, synced and archived in addition to both PRs being merged. There is no `not-required`
+exception; a change that never releases may complete the seven stages but is not Done-Done.
+The dock alignment change was subsequently delivered by merged PR #118 and is verified, not
+redesigned, here.
