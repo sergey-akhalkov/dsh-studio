@@ -1,8 +1,9 @@
 # Conformance
 
 - **Change:** `require-user-question-rule`
-- **Code commit:** `7eab39db5cf7721072a9945d7fa76d3b5071f48e`
-- **Base:** `1ddb3249ca889d594f241f55cbf1eb314ab080c5`
+- **Code commit:** `20fda805803c28189402aafb63496b79caf27faa` (post-rebase)
+- **Gate commit:** `7a7bcb0ef6fe3446a71e78b3d2fafe60a2615e57`
+- **Base:** `eb78eab4d7c531c752b3b8f950002825719c4cf0` (`11.0.0-rc123`, pinned DSH `0.4.0-rc.2`)
 - **Date:** 2026-12-30
 
 ## Evidence
@@ -14,7 +15,8 @@
 - Budget: raw contract **1,836/1,860 bytes**; rendered section with footer **1,974/2,000 bytes**, **493.5/500 estimated tokens**.
 - Delivery: `skill-provider.test.ts` verifies one default-on section at order 110; `alwaysOn: false` produces zero sections while retaining the `verify-change` provider.
 - Generated copy: `pnpm gen` changed only the three vendored working-principles files; `pnpm gen:check` reports 928 generated files match. SHA-256 hashes of vendored contract, manifest and locale equal their sources.
-- Scope check: cumulative diff `1ddb324..7eab39d` contains only the change folder, the four source/test/metadata areas under `packages/plugin-working-principles`, and the three vendored setup files. No changes to `explore-context.md`, `delivery-guidance.md`, runtime/UI code, dependencies or other workflows.
+- Scope check: cumulative diff `eb78eab..7a7bcb0` contains only the change folder, the four source/test/metadata areas under `packages/plugin-working-principles`, and the three vendored setup files. No changes to `explore-context.md`, `delivery-guidance.md`, runtime/UI code, dependencies or other workflows.
+- Platform refresh: the branch was rebased onto `eb78eab4d` with pinned DSH `0.4.0-rc.2`; `design.md` and `spec-review.md` record the rc.2 source evidence and the installed rc.1 runtime. The three package suites stayed green after rebase.
 
 ## Seam pass
 

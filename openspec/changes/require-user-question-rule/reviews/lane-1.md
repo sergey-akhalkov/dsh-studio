@@ -2,9 +2,10 @@
 
 - **Change:** `require-user-question-rule`
 - **Lane:** 1 — Universal decision-question rule (tasks 1.1–1.2)
-- **Reviewer:** Codex, fresh read-only sessions (`subagent_codex`, agent-6 then agent-7); preferred Codex, actual Codex, no fallback used.
-- **Reviewed commit:** `cf4750b6f3a633273240e10ac754958e7d1ca71a`
-- **Parent commit:** `1ad70573e70d3b3e7200d24002916bbe82c0d8d5`
+- **Reviewer:** Codex, fresh read-only sessions (`subagent_codex`, agents 6, 7 and 11); preferred Codex, actual Codex, no fallback used.
+- **Reviewed lane commit:** `20fda805803c28189402aafb63496b79caf27faa` (post-rebase)
+- **Parent commit:** `9cbd2ef13b0fefdc2d646787fcb3c509da7fae5c`
+- **Base:** `eb78eab4d7c531c752b3b8f950002825719c4cf0` (`main`, pinned DSH `0.4.0-rc.2`)
 - **Date:** 2026-12-30
 - **Verdict:** PASS
 
@@ -17,7 +18,7 @@ Closure: the author recorded the pass result in the session progress note — af
 bounded task-scoped simplification pass was completed with result **no safe task-scoped
 simplification**, because every clause of the delivered rule maps to a delta-spec requirement and
 removing any would lose required behavior. The three affected suites were green (22/22 tests), and
-no files changed after `cf4750b`.
+no files changed after the lane commit.
 
 ## Confirming round
 
@@ -30,8 +31,11 @@ The reviewer confirmed:
   estimated tokens;
 - manifest, locale and test assertions are updated consistently with no unrelated changes;
 - the owner UX waiver is recorded in `design.md` and does not remove the planned smoke check;
-- HEAD equals the reviewed commit and the worktree was clean.
+- working tree was clean at the reviewed commit.
 
-No must-fix or optional findings remain. The reviewer relied on the author's provided test output
-(22/22 passed) and did not rerun Vitest; generation and integration checks belong to the next
-stage.
+## Base-refresh round
+
+After rebasing onto `eb78eab4d` with pinned DSH `0.4.0-rc.2`, the lane changes were preserved as
+`20fda805803c28189402aafb63496b79caf27faa`. The three package suites were rerun after the base
+update and passed 22/22. A fresh Codex lane review confirmed the wording, budget, metadata, clean
+lane diff and the simplification-pass record, and returned **PASS** with no findings.
