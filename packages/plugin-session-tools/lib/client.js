@@ -509,7 +509,10 @@ window.__ModuleLoader__.load({
         setView({ sessionId, state: EMPTY_STATE });
         const poller = createOwnerAccessPoller({
           sessionId,
-          onChange: (state2) => setView({ sessionId, state: state2 })
+          onChange: (state2) => {
+            if (state2.grant === null) setOpen(false);
+            setView({ sessionId, state: state2 });
+          }
         });
         pollerRef.current = poller;
         poller.start();

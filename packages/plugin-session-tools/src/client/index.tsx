@@ -685,7 +685,10 @@ export function OwnerAccessDock({
     setView({ sessionId, state: EMPTY_STATE })
     const poller = createOwnerAccessPoller({
       sessionId,
-      onChange: (state) => setView({ sessionId, state }),
+      onChange: (state) => {
+        if (state.grant === null) setOpen(false)
+        setView({ sessionId, state })
+      },
     })
     pollerRef.current = poller
     poller.start()
