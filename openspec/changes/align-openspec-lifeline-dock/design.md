@@ -63,7 +63,9 @@ Use `position: relative; isolation: isolate`, `border: 0`,
 ### D3 — Keep content layout and spacing
 
 Keep the existing `display: flex; flex-direction: column; gap: 6px; padding: 8px 12px` and every
-descendant rule unchanged, so multi-row content stays legible and no behavior changes.
+content, action, and state descendant rule unchanged, except the `.dsh-openspec-lifeline-brand`
+`font-weight` change from 600 to 500 specified in D2. Multi-row content stays legible and no
+behavior changes.
 
 ## Risks / Trade-offs
 
