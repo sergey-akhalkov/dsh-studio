@@ -1511,6 +1511,7 @@ export class GoalLoopRuntime {
     next: () => Promise<PreStepDecision>,
   ): Promise<PreStepDecision> {
     const candidates: ScheduleReminder[] = []
+    const uncertain: ScheduleReminder[] = []
     try {
       if (payload.signal?.aborted === true) return next()
       for (const raw of payload.messages) {
@@ -1519,10 +1520,11 @@ export class GoalLoopRuntime {
         if (message.source?.kind !== 'schedule') continue
         const parsed = parseScheduleReminder(outputText(message.content))
         if (parsed === undefined) continue
-        if ((await this.scheduleTargetKind(parsed.taskId, payload.signal)) === 'new')
-          candidates.push(parsed)
+        const kind = await this.scheduleTargetKind(parsed.taskId, payload.signal)
+        if (kind === 'new') candidates.push(parsed)
+        else if (kind === undefined && !parsed.deferred) uncertain.push(parsed)
       }
-      if (candidates.length === 0) return next()
+      if (candidates.length === 0 && uncertain.length === 0) return next()
       const events = await readSessionEvents(payload.agent)
       const seen = new Set<string>()
       for (const event of events) {
@@ -1536,6 +1538,9 @@ export class GoalLoopRuntime {
         const key = scheduleIdentity(candidate)
         if (seen.has(key)) return { kind: 'reject' }
         seen.add(key)
+      }
+      for (const candidate of uncertain) {
+        if (seen.has(scheduleIdentity(candidate))) return { kind: 'reject' }
       }
     } catch (error) {
       this.host.logger?.warn?.(`goal-loop: duplicate schedule guard failed: ${messageOf(error)}`)

@@ -1260,6 +1260,7 @@ export class GoalLoopRuntime {
     }
     async onPreStep(payload, next) {
         const candidates = [];
+        const uncertain = [];
         try {
             if (payload.signal?.aborted === true)
                 return next();
@@ -1272,10 +1273,13 @@ export class GoalLoopRuntime {
                 const parsed = parseScheduleReminder(outputText(message.content));
                 if (parsed === undefined)
                     continue;
-                if ((await this.scheduleTargetKind(parsed.taskId, payload.signal)) === 'new')
+                const kind = await this.scheduleTargetKind(parsed.taskId, payload.signal);
+                if (kind === 'new')
                     candidates.push(parsed);
+                else if (kind === undefined && !parsed.deferred)
+                    uncertain.push(parsed);
             }
-            if (candidates.length === 0)
+            if (candidates.length === 0 && uncertain.length === 0)
                 return next();
             const events = await readSessionEvents(payload.agent);
             const seen = new Set();
@@ -1294,6 +1298,10 @@ export class GoalLoopRuntime {
                 if (seen.has(key))
                     return { kind: 'reject' };
                 seen.add(key);
+            }
+            for (const candidate of uncertain) {
+                if (seen.has(scheduleIdentity(candidate)))
+                    return { kind: 'reject' };
             }
         }
         catch (error) {

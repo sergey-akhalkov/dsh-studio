@@ -1586,6 +1586,50 @@ describe('scheduled automation goals', () => {
     expect(cancelled.created).toEqual([])
   })
 
+  it('rejects a duplicate delivery when Schedule lookup times out but allows a fresh reminder', async () => {
+    const duplicate = new Harness()
+    await flush()
+    duplicate.scheduleView = () => new Promise(() => undefined)
+    duplicate.events.push({
+      type: 'user/message',
+      data: {
+        source: { kind: 'schedule' },
+        content: [{ type: 'text', text: reminderText('task-1', 'Do the work') }],
+      },
+    })
+    const reminder = {
+      source: { kind: 'schedule' },
+      content: [{ type: 'text', text: reminderText('task-1', 'Do the work') }],
+    }
+    let forwarded = 0
+    const pending = duplicate.runtime.onPreStep(
+      { agent: duplicate.agent, messages: [reminder] },
+      async () => {
+        forwarded += 1
+        return { kind: 'enter', messages: [] }
+      },
+    )
+    await flush()
+    await duplicate.advance(2_000)
+    expect(await pending).toEqual({ kind: 'reject' })
+    expect(forwarded).toBe(0)
+
+    const fresh = new Harness()
+    await flush()
+    fresh.scheduleView = () => new Promise(() => undefined)
+    const freshPending = fresh.runtime.onPreStep(
+      { agent: fresh.agent, messages: [reminder] },
+      async () => {
+        forwarded += 1
+        return { kind: 'enter', messages: [] }
+      },
+    )
+    await flush()
+    await fresh.advance(2_000)
+    expect(await freshPending).toEqual({ kind: 'enter', messages: [] })
+    expect(forwarded).toBe(1)
+  })
+
   it('applies durable classification to an already-attached restored agent', async () => {
     const stopped = new Harness()
     stopped.current = goal({ phase: 'active', activation: 'disarmed' })
