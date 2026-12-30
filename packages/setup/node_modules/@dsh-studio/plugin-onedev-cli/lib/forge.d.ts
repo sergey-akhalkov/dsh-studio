@@ -53,7 +53,7 @@ export declare class OneDevForgeProvider implements ForgeProvider {
     #private;
     readonly forge = "onedev";
     readonly label = "OneDev";
-    readonly changeRequestNoun: "pull-request";
+    readonly changeRequestNoun: 'pull-request';
     readonly hosts: readonly string[];
     readonly status: ForgeStatusProvider;
     readonly actions: ForgeActionProvider;

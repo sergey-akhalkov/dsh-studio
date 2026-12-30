@@ -152,7 +152,7 @@ export declare class OrchestrationToolError extends Error {
         readonly revision?: number;
     });
 }
-export declare const REMOTE_AGENT_TOOL_NAMES: readonly ["remote_agents_create_task", "remote_agents_add_dependency", "remote_agents_remove_dependency", "remote_agents_assign_task", "remote_agents_prompt", "remote_agents_stop", "remote_agents_status", "remote_agents_wait", "remote_agents_reconcile", "remote_agents_placement", "remote_agents_summary"];
+export declare const REMOTE_AGENT_TOOL_NAMES: readonly ['remote_agents_create_task', 'remote_agents_add_dependency', 'remote_agents_remove_dependency', 'remote_agents_assign_task', 'remote_agents_prompt', 'remote_agents_stop', 'remote_agents_status', 'remote_agents_wait', 'remote_agents_reconcile', 'remote_agents_placement', 'remote_agents_summary'];
 export type RemoteAgentToolName = (typeof REMOTE_AGENT_TOOL_NAMES)[number];
 export interface BlockedDependencyReason {
     readonly dependency: string;
