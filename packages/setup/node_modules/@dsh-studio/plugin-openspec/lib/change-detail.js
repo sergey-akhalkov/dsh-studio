@@ -567,10 +567,11 @@ async function readChangeHeader(workspace, name, archived, options, allBodies) {
     const requested = options.artifact;
     const first = requested === undefined || requested === 'auto' ? initialArtifactOf(presence) : requested;
     const loaded = await readChangeArtifacts(root, directory, specFiles, allBodies ? 'all' : first, archived);
+    const review = archived ? undefined : await options.reviewOf?.(workspace, name, false);
     return {
         name: row.name,
         status: row.status,
-        phase: changePhase({ ...row, archived }),
+        phase: changePhase({ ...row, archived, reviewState: review?.canonical.state }),
         completedTasks: row.completedTasks,
         totalTasks: row.totalTasks,
         archived,
@@ -587,6 +588,7 @@ async function readChangeHeader(workspace, name, archived, options, allBodies) {
         initial: first,
         taskFilePaths: taskFacts.map((fact) => workspaceRelative(workspace, fact.path)),
         ...(loaded.deltas === undefined ? {} : { deltas: loaded.deltas }),
+        ...(review === undefined ? {} : { review }),
     };
 }
 /**
