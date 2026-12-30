@@ -1480,7 +1480,7 @@ describe('full goal lifecycle over real DSH services', () => {
     })
   }, 30_000)
 
-  it('recovers a restarted Dependencies occurrence after a technical pause', async () => {
+  it('recovers a restarted Dependencies occurrence after technical pause', async () => {
     for (const mode of ['technical-pause'] as const) {
       const workspace = mkdtempSync(join(tmpdir(), `dsh-goal-loop-dependencies-${mode}-`))
       tempDirs.push(workspace)
