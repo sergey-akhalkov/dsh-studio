@@ -398,6 +398,7 @@ export class SessionSpawnAuthority {
   private readonly managedChildren = new Set<string>()
   private readonly pendingIntents = new Map<string, PendingSpawnIntent>()
   private provenanceStoreCorrupt = false
+  private disposed = false
 
   constructor(options: SessionSpawnAuthorityOptions = {}) {
     this.now = options.now ?? Date.now
@@ -703,6 +704,7 @@ export class SessionSpawnAuthority {
   }
 
   grant(input: OwnerGrantRequest): GrantView {
+    this.assertNotDisposed()
     const normalized = this.normalizedGrant(input)
     const grant: GrantRecord = {
       ...normalized,
@@ -802,6 +804,7 @@ export class SessionSpawnAuthority {
   }
 
   reserveSpawn(input: ReserveSpawnRequest): SpawnReservationResult {
+    this.assertNotDisposed()
     if (!isRecord(input)) throw invalid('spawn request must be an object')
     if (!nonEmptyString(input.callerSessionId)) throw invalid('callerSessionId is required')
     if (!nonEmptyString(input.requestId) || !REQUEST_ID_PATTERN.test(input.requestId)) {
@@ -936,6 +939,7 @@ export class SessionSpawnAuthority {
   }
 
   completeSpawn(requestId: string, completion: CompleteSpawnRequest): SpawnOutcome {
+    this.assertNotDisposed()
     if (!nonEmptyString(requestId)) throw invalid('requestId is required')
     if (!isRecord(completion)) throw invalid('spawn completion must be an object')
     if (
@@ -1288,6 +1292,7 @@ export class SessionSpawnAuthority {
   }
 
   dispose(): void {
+    this.disposed = true
     this.guardActive = false
     this.grants.clear()
     this.requests.clear()
@@ -1296,5 +1301,11 @@ export class SessionSpawnAuthority {
     this.pendingIntents.clear()
     this.activeChildrenByCaller.clear()
     this.childVersions.clear()
+  }
+
+  private assertNotDisposed(): void {
+    if (this.disposed) {
+      throw new SessionToolsError('session-service-unavailable', 'the session spawn authority is disposed')
+    }
   }
 }

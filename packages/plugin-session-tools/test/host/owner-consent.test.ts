@@ -685,3 +685,62 @@ describe('owner consent managed-child boundaries', () => {
     expect(h.createRequests).toEqual([])
   })
 })
+
+describe('owner consent lifecycle and revalidation', () => {
+  it('cancels a pending approval on dispose and never issues authority after unload', async () => {
+    const h = makeHarness()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    h.setAsk(async (request) => {
+      await gate
+      return allow(request)
+    })
+    const pending = h.spawn({ workspaceId: 'ws1' })
+    await vi.waitFor(() => expect(h.ask).toHaveBeenCalledTimes(1))
+    h.consent.dispose()
+    h.authority.dispose()
+    release()
+    await expect(pending).rejects.toMatchObject({ code: 'owner-consent-cancelled' })
+    expect(h.createRequests).toEqual([])
+    expect(() => h.authority.grant(grant())).toThrowError(
+      expect.objectContaining({ code: 'session-service-unavailable' }),
+    )
+  })
+
+  it('revalidates eligibility after the owner decision before issuing authority', async () => {
+    const h = makeHarness()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    h.setAsk(async (request) => {
+      await gate
+      return allow(request)
+    })
+    const pending = h.spawn({ workspaceId: 'ws1' })
+    await vi.waitFor(() => expect(h.ask).toHaveBeenCalledTimes(1))
+    h.authority.grant(
+      grant(10_000_000, {
+        sessionId: 'other',
+        allowedNodeIds: ['local'],
+        allowedWorkspaceIds: ['ws1'],
+        maxTotalSpawns: 1,
+      }),
+    )
+    const reserved = h.authority.reserveSpawn({
+      callerSessionId: 'other',
+      requestId: 'other-unknown',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      activeChildren: 0,
+    })
+    expect(reserved.kind).toBe('reserved')
+    h.authority.completeSpawn('other-unknown', { outcome: 'unknown' })
+    release()
+    await expect(pending).rejects.toMatchObject({ code: 'owner-consent-unavailable' })
+    expect(h.authority.getGrant('caller')).toBeUndefined()
+    expect(h.createRequests).toEqual([])
+  })
+})

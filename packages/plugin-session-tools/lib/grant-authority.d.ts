@@ -26,6 +26,7 @@ export declare class SessionSpawnAuthority {
     private readonly managedChildren;
     private readonly pendingIntents;
     private provenanceStoreCorrupt;
+    private disposed;
     constructor(options?: SessionSpawnAuthorityOptions);
     private assertPolicyStore;
     private persistPolicies;
@@ -66,4 +67,5 @@ export declare class SessionSpawnAuthority {
     listPolicies(): readonly AutomationPolicyView[];
     attachAutomationGrant(request: AttachAutomationGrantRequest): GrantView | undefined;
     dispose(): void;
+    private assertNotDisposed;
 }

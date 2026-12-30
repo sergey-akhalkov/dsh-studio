@@ -2,11 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import {
-  ConnectionAuthentication,
-  HostConnectionService,
-} from '@deepseek-ai/dsh-client-connection'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { SessionSpawnAuthority } from '../../src/host/grant-authority.js'
 import * as SessionToolsPlugin from '../../src/host/index.js'
 import {
@@ -323,6 +319,16 @@ describe('owner-access routes', () => {
         )
       ).status,
     ).toBe(400)
+    const viewSpy = vi.spyOn(h.consent, 'view')
+    expect(
+      (
+        await getRoute.fetch(
+          jsonRequest(`${OWNER_ACCESS_PATH}?sessionId=session-a&extra=1`),
+        )
+      ).status,
+    ).toBe(400)
+    expect(viewSpy).not.toHaveBeenCalled()
+    viewSpy.mockRestore()
     expect(
       (
         await getRoute.fetch(
@@ -382,6 +388,32 @@ describe('owner-access routes', () => {
 
 describe('owner-access real DSH admission contract', () => {
   it('admits only live owner Peers and rejects unauthenticated, cross-origin, disposed, and non-owner callers', async () => {
+    const connectionModule = '@deepseek-ai/dsh-client-connection'
+    const { ConnectionAuthentication, HostConnectionService } = (await import(
+      /* @vite-ignore */ connectionModule
+    )) as {
+      readonly ConnectionAuthentication: new (ctx: unknown) => unknown
+      readonly HostConnectionService: new (ctx: unknown, trustedHosts: readonly string[]) => {
+        readonly authentication: {
+          register(provider: unknown): unknown
+        }
+        createPeer(options: { readonly principal: unknown }): {
+          readonly principal: { readonly kind: string }
+          dispose(): Promise<void>
+        }
+        createSharedFetchHandler(channel: '/api'): {
+          fetch(request: Request, peer: unknown): Promise<Response>
+        }
+        admit(request: {
+          readonly headers: Record<string, string>
+          readonly method: string
+          readonly url: string
+          readonly transport: 'http'
+        }):
+          | { readonly peer: { readonly principal: { readonly kind: string } } }
+          | { readonly rejection: number }
+      }
+    }
     const dir = mkdtempSync(join(tmpdir(), 'owner-access-admission-'))
     dirs.push(dir)
     const ctx = new Context()
@@ -393,7 +425,9 @@ describe('owner-access real DSH admission contract', () => {
     const disposed = connection.createPeer({ principal: { kind: 'owner' } })
     await disposed.dispose()
     connection.authentication.register({
-      authenticate(request) {
+      authenticate(request: {
+        readonly headers: Headers | Readonly<Record<string, string | readonly string[] | undefined>>
+      }) {
         const headers =
           request.headers instanceof Headers
             ? request.headers
@@ -423,7 +457,7 @@ describe('owner-access real DSH admission contract', () => {
       connection.admit({
         headers: { host: '127.0.0.1:1234' },
         method: 'GET',
-        url,
+        url: url.href,
         transport: 'http',
       }),
     ).toEqual({ rejection: 401 })
@@ -435,7 +469,7 @@ describe('owner-access real DSH admission contract', () => {
           'x-test-auth': 'owner',
         },
         method: 'GET',
-        url,
+        url: url.href,
         transport: 'http',
       }),
     ).toEqual({ rejection: 403 })
@@ -443,7 +477,7 @@ describe('owner-access real DSH admission contract', () => {
       connection.admit({
         headers: { host: '127.0.0.1:1234', 'x-test-auth': 'disposed' },
         method: 'GET',
-        url,
+        url: url.href,
         transport: 'http',
       }),
     ).toEqual({ rejection: 401 })
@@ -451,7 +485,7 @@ describe('owner-access real DSH admission contract', () => {
     const nonOwnerAdmission = connection.admit({
       headers: { host: '127.0.0.1:1234', 'x-test-auth': 'non-owner' },
       method: 'GET',
-      url,
+      url: url.href,
       transport: 'http',
     })
     if (!('peer' in nonOwnerAdmission)) throw new Error('expected non-owner peer admission')
@@ -462,7 +496,7 @@ describe('owner-access real DSH admission contract', () => {
     const ownerAdmission = connection.admit({
       headers: { host: '127.0.0.1:1234', 'x-test-auth': 'owner' },
       method: 'GET',
-      url,
+      url: url.href,
       transport: 'http',
     })
     if (!('peer' in ownerAdmission)) throw new Error('expected owner peer admission')

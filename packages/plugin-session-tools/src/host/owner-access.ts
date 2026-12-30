@@ -49,7 +49,11 @@ export function ownerAccessRoutes(consent: OwnerConsentService): readonly Connec
         if (request.method !== 'GET') return json(405, { ok: false, error: 'method-not-allowed' })
         const url = new URL(request.url)
         const values = url.searchParams.getAll('sessionId')
-        const sessionId = values.length === 1 ? sessionIdOf(values[0]) : undefined
+        const keys = [...url.searchParams.keys()]
+        const sessionId =
+          keys.every((key) => key === 'sessionId') && values.length === 1
+            ? sessionIdOf(values[0])
+            : undefined
         if (sessionId === undefined) {
           return json(400, { ok: false, error: 'invalid-request' })
         }

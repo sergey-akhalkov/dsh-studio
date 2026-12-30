@@ -67,7 +67,7 @@ interface SkillsService {
   snapshot(): Promise<{ skills: readonly { name: string }[]; complete: boolean }>
 }
 
-interface HostContext extends Context {
+interface HostContext extends Omit<Context, 'connection'> {
   connection: ConnectionService
   tools: ToolRuntime
 }

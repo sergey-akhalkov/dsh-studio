@@ -1,10 +1,10 @@
-import { generateKeyPairSync, randomBytes, sign as signBytes, verify } from 'node:crypto'
+import { generateKeyPairSync, randomBytes } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import type { OwnerDeviceRegistration, OwnerProofVerifier } from '@dsh-studio/mesh-core'
+import type { OwnerDeviceRegistration } from '@dsh-studio/mesh-core'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { SessionSpawnAuthority } from '../../../plugin-session-tools/src/host/grant-authority.js'
 import type { ConnectionFetchRouteLike } from '../../../plugin-session-tools/src/host/owner-access.js'
@@ -17,23 +17,12 @@ import {
   type OwnerGrantRequest,
   ROOT_SESSION_OPERATIONS,
 } from '../../../plugin-session-tools/src/host/types.js'
-import { LOCAL_OWNER_UI } from '../../src/host/cluster.js'
-import type {
-  RootSessionAuthorityPort,
-  RootSessionHostPort,
-} from '../../src/host/root-session-transport.js'
-import {
-  createRemoteAgentsHost,
-  type RemoteAgentsHostOptions,
-  type RemoteAgentsHostRuntime,
-} from '../../src/host/runtime.js'
+import { ROUTES } from '../../src/host/api.js'
+import * as RemoteAgentsPlugin from '../../src/host/index.js'
 
-const RP_ID = 'dsh.local'
-const ORIGIN = 'https://dsh.local'
 const CLUSTER_ID = 'root-session-owner-consent'
 const tempDirs: string[] = []
 const contexts: Context[] = []
-const runtimes: RemoteAgentsHostRuntime[] = []
 
 interface Question {
   readonly id: string
@@ -72,7 +61,6 @@ function tempDir(): string {
 }
 
 afterEach(async () => {
-  for (const runtime of runtimes.splice(0)) await runtime.stop().catch(() => undefined)
   for (const ctx of contexts.splice(0)) await ctx.fiber.dispose().catch(() => undefined)
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
@@ -100,37 +88,16 @@ async function waitUntil(
   }
 }
 
-const ownerVerifier: OwnerProofVerifier = {
-  verify: (proof, message, device) => {
-    try {
-      return verify(
-        null,
-        Buffer.from(message, 'utf8'),
-        device.publicKey,
-        Buffer.from(proof.signature, 'base64url'),
-      )
-    } catch {
-      return false
-    }
-  },
-}
-
-function ownerIdentity(): {
-  readonly registration: OwnerDeviceRegistration
-  readonly sign: (message: string) => string
-} {
-  const { publicKey, privateKey } = generateKeyPairSync('ed25519')
+function storedOwnerRegistration(origin: string, rpId: string): OwnerDeviceRegistration {
+  const { publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' })
+  const jwk = publicKey.export({ format: 'jwk' })
   return {
-    registration: {
-      credentialId: 'owner-1',
-      publicKey: publicKey.export({ type: 'spki', format: 'pem' }).toString(),
-      rpId: RP_ID,
-      origin: ORIGIN,
-      userVerified: true,
-      label: 'owner-1',
-    },
-    sign: (message) =>
-      signBytes(null, Buffer.from(message, 'utf8'), privateKey).toString('base64url'),
+    credentialId: 'owner-1',
+    publicKey: JSON.stringify({ version: 1, algorithm: -7, jwk }),
+    rpId,
+    origin,
+    userVerified: true,
+    label: 'owner-1',
   }
 }
 
@@ -332,27 +299,23 @@ function makeConnectionStub(): ConnectionStub {
   }
 }
 
-function runtimeFor(
-  ctx: Context,
-  services: Pick<NodeServices, 'controller' | 'sessions' | 'workspace'>,
-  options: {
-    readonly root: string
-    readonly nodeId: string
-    readonly role: 'voter' | 'worker'
-    readonly port: number
-    readonly peers: readonly { readonly id: string; readonly port: number }[]
-    readonly pskPath: string
-    readonly profileId: string
-    readonly instanceId: string
-    readonly hasOwnerUi: boolean
-    readonly initialWorkers: readonly string[]
-  },
-): RemoteAgentsHostRuntime {
-  const runtime = createRemoteAgentsHost({
+function remoteAgentsConfig(options: {
+  readonly root: string
+  readonly nodeId: string
+  readonly role: 'voter' | 'worker'
+  readonly port: number
+  readonly peerId: string
+  readonly peerPort: number
+  readonly pskPath: string
+  readonly profileId: string
+  readonly instanceId: string
+  readonly hasOwnerUi: boolean
+  readonly ownerOrigin: string
+}) {
+  return {
     stateDir: join(options.root, `remote-${options.nodeId}`),
-    rpId: RP_ID,
-    origin: ORIGIN,
-    verifier: ownerVerifier,
+    rpId: 'localhost',
+    origin: options.ownerOrigin,
     hasOwnerUi: options.hasOwnerUi,
     role: options.role,
     nodeId: options.nodeId,
@@ -360,39 +323,44 @@ function runtimeFor(
     profileId: options.profileId,
     instanceId: options.instanceId,
     voters: ['n1'],
-    initialWorkers: [...options.initialWorkers],
-    readModelServices: {
-      controller: services.controller as never,
-      sessions: services.sessions as never,
-      workspaceRegistry: services.workspace as never,
-    },
-    readModelAccess: { allowedWorkspaceRoots: [], allowedWorkspaceIds: ['ws1', 'ws2'] },
-    rootSessionServices: {
-      get sessionToolsHost() {
-        return ctx.get('sessionToolsHost') as RootSessionHostPort | undefined
-      },
-      get sessionSpawnAuthority() {
-        return ctx.get('sessionSpawnAuthority') as RootSessionAuthorityPort | undefined
-      },
-    },
+    workers: ['n2'],
+    workspaces: [
+      { id: 'ws1', title: 'Work', path: '/work' },
+      { id: 'ws2', title: 'Other', path: '/other' },
+    ],
     network: {
       host: '127.0.0.1',
       port: options.port,
       psk: { keyPath: options.pskPath },
-      peers: options.peers.map((peer) => ({ id: peer.id, host: '127.0.0.1', port: peer.port })),
-      requestTimeoutMs: 2_500,
-    },
-    raft: {
-      heartbeatIntervalMs: 50,
-      electionTimeoutMs: 200,
-      leaseDurationMs: 150,
-      handoffDelayMs: 0,
-      rpcTimeoutMs: 500,
+      peers: [{ id: options.peerId, host: '127.0.0.1', port: options.peerPort }],
+      requestTimeoutMs: 2500,
     },
     peerCheckIntervalMs: 50,
-  })
-  runtimes.push(runtime)
-  return runtime
+  }
+}
+
+async function callConnectionRoute(
+  connection: ConnectionStub,
+  path: string,
+  options: { readonly method?: 'GET' | 'POST'; readonly body?: Record<string, unknown> } = {},
+): Promise<{ readonly status: number; readonly json: Record<string, unknown> }> {
+  const route = connection.routes.get(path)
+  if (route === undefined) throw new Error(`missing route ${path}`)
+  const response = await route.fetch(
+    new Request(`http://localhost${path}`, {
+      method: options.method ?? 'GET',
+      ...(options.body === undefined
+        ? {}
+        : {
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(options.body),
+          }),
+    }),
+  )
+  return {
+    status: response.status,
+    json: (await response.json().catch(() => ({}))) as Record<string, unknown>,
+  }
 }
 
 function pluginConfig(stateDir: string, services: NodeServices) {
@@ -441,7 +409,12 @@ async function startPair() {
   const root = tempDir()
   const pskPath = join(root, 'psk.bin')
   writeFileSync(pskPath, randomBytes(32))
-  const [port1, port2] = await Promise.all([freeTcpPort(), freeTcpPort()])
+  const [port1, port2, ownerPort] = await Promise.all([
+    freeTcpPort(),
+    freeTcpPort(),
+    freeTcpPort(),
+  ])
+  const ownerOrigin = `http://localhost:${String(ownerPort)}`
   const [ctx1, ctx2] = [new Context(), new Context()]
   contexts.push(ctx1, ctx2)
 
@@ -520,46 +493,81 @@ async function startPair() {
       connection1.routes.has(OWNER_ACCESS_PATH) &&
       connection2.routes.has(OWNER_ACCESS_PATH),
   )
-  const runtime1 = runtimeFor(ctx1, services1, {
-    root,
-    nodeId: 'n1',
-    role: 'voter',
-    port: port1,
-    peers: [{ id: 'n2', port: port2 }],
-    pskPath,
-    profileId: 'profile-1',
-    instanceId: 'instance-1',
-    hasOwnerUi: true,
-    initialWorkers: ['n2'],
-  })
-  const runtime2 = runtimeFor(ctx2, services2, {
-    root,
-    nodeId: 'n2',
-    role: 'worker',
-    port: port2,
-    peers: [{ id: 'n1', port: port1 }],
-    pskPath,
-    profileId: 'profile-2',
-    instanceId: 'instance-2',
-    hasOwnerUi: false,
-    initialWorkers: ['n2'],
-  })
-  ctx1.provide('remoteRootSessionTransport', runtime1.remoteRootSessionTransport)
-  ctx2.provide('remoteRootSessionTransport', runtime2.remoteRootSessionTransport)
-  await runtime1.start()
-  await runtime2.start()
-  const owner = ownerIdentity()
-  await runtime1.cluster.configureCluster(LOCAL_OWNER_UI, {
-    bootstrapOwner: { registration: owner.registration, localConfirmation: true },
-  })
-  await runtime2.cluster.configureCluster(LOCAL_OWNER_UI, {})
-  await waitUntil(() => runtime1.cluster.status().activeLeader)
+  await ctx1.plugin(
+    RemoteAgentsPlugin,
+    remoteAgentsConfig({
+      root,
+      nodeId: 'n1',
+      role: 'voter',
+      port: port1,
+      peerId: 'n2',
+      peerPort: port2,
+      pskPath,
+      profileId: 'profile-1',
+      instanceId: 'instance-1',
+      hasOwnerUi: true,
+      ownerOrigin,
+    }),
+  )
+  await ctx2.plugin(
+    RemoteAgentsPlugin,
+    remoteAgentsConfig({
+      root,
+      nodeId: 'n2',
+      role: 'worker',
+      port: port2,
+      peerId: 'n1',
+      peerPort: port1,
+      pskPath,
+      profileId: 'profile-2',
+      instanceId: 'instance-2',
+      hasOwnerUi: false,
+      ownerOrigin,
+    }),
+  )
   await waitUntil(
     () =>
-      runtime2.cluster.status().leaderId === 'n1' &&
-      runtime2.cluster.status().ownerConfigured &&
-      runtime1.cluster.isNodeTrusted('n2') &&
-      runtime2.cluster.isNodeTrusted('n1'),
+      connection1.routes.has(ROUTES.admin) &&
+      connection2.routes.has(ROUTES.admin) &&
+      connection1.routes.has(ROUTES.state) &&
+      connection2.routes.has(ROUTES.state),
+  )
+  const owner = storedOwnerRegistration(ownerOrigin, 'localhost')
+  const configured1 = await callConnectionRoute(connection1, ROUTES.admin, {
+    method: 'POST',
+    body: {
+      action: 'configure',
+      bootstrapOwner: { registration: owner, localConfirmation: true },
+    },
+  })
+  if (configured1.status !== 200) {
+    throw new Error(`host1 configure failed: ${JSON.stringify(configured1)}`)
+  }
+  const configured2 = await callConnectionRoute(connection2, ROUTES.admin, {
+    method: 'POST',
+    body: { action: 'configure' },
+  })
+  if (configured2.status !== 200) {
+    throw new Error(`host2 configure failed: ${JSON.stringify(configured2)}`)
+  }
+  await waitUntil(
+    async () => {
+      const [state1, state2] = await Promise.all([
+        callConnectionRoute(connection1, ROUTES.state),
+        callConnectionRoute(connection2, ROUTES.state),
+      ])
+      const cluster1 = state1.json.cluster as Record<string, unknown> | undefined
+      const cluster2 = state2.json.cluster as Record<string, unknown> | undefined
+      const admin1 = state1.json.admin as { owners?: unknown[] } | undefined
+      const admin2 = state2.json.admin as { owners?: unknown[] } | undefined
+      return (
+        cluster1?.activeLeader === true &&
+        cluster1?.leaderId === 'n1' &&
+        cluster2?.leaderId === 'n1' &&
+        (admin1?.owners?.length ?? 0) > 0 &&
+        (admin2?.owners?.length ?? 0) > 0
+      )
+    },
   )
   return {
     ctx1,

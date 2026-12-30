@@ -186,8 +186,9 @@ export class OwnerConsentService {
   private readonly host: SessionToolsHost
   private readonly userQuestions: (() => UserQuestionsLike | undefined) | undefined
   private readonly now: () => number
-  private readonly pending = new Set<string>()
+  private readonly pending = new Map<string, AbortController>()
   private readonly labels = new Map<string, ConsentLabels>()
+  private disposed = false
 
   constructor(options: OwnerConsentServiceOptions) {
     this.authority = options.authority
@@ -211,6 +212,9 @@ export class OwnerConsentService {
   }
 
   async spawnFromTool(exec: unknown, input: OwnerConsentSpawnInput): Promise<SpawnOutcome> {
+    if (this.disposed) {
+      throw new SessionToolsError('owner-consent-unavailable', 'owner consent is no longer active')
+    }
     const caller = callerOf(exec)
     const signal = isRecord(exec) && exec.signal instanceof AbortSignal ? exec.signal : undefined
     if (this.authority.hasActiveGrant(caller)) {
@@ -219,16 +223,6 @@ export class OwnerConsentService {
     if (this.authority.isManagedChild(caller)) {
       throw new SessionToolsError('grant-required', 'managed child sessions cannot request owner consent')
     }
-    const binding = await this.host.sessionBinding(caller)
-    if (binding === undefined) {
-      throw new SessionToolsError(
-        'owner-consent-unavailable',
-        'the calling session could not be verified for owner consent',
-      )
-    }
-    if (binding.origin === 'subagent' || (binding.delegationDepth ?? 0) > 0) {
-      throw new SessionToolsError('grant-required', 'subagent sessions cannot request owner consent')
-    }
     const live = liveAgent(exec)
     if (live === undefined || live.sessionId !== caller) {
       throw new SessionToolsError(
@@ -236,20 +230,15 @@ export class OwnerConsentService {
         'a live calling agent is required for owner consent',
       )
     }
-    const provenanceError = this.authority.managedChildStateError()
-    if (provenanceError !== undefined) {
-      throw new SessionToolsError(
-        'owner-consent-unavailable',
-        `owner consent is disabled because child provenance is unavailable (${provenanceError})`,
-      )
-    }
+    await this.assertConsentEligible(caller)
     if (this.pending.has(caller)) {
       throw new SessionToolsError(
         'owner-consent-pending',
         'another owner consent request is already pending for this session',
       )
     }
-    this.pending.add(caller)
+    const controller = new AbortController()
+    this.pending.set(caller, controller)
     try {
       const target = await this.host.resolveConsentTarget({
         ...(input.nodeId === undefined ? {} : { nodeId: input.nodeId }),
@@ -263,15 +252,29 @@ export class OwnerConsentService {
       try {
         result = await questions.ask({
           agent: live.agent,
-          ...(signal === undefined ? {} : { signal }),
+          signal: linkedSignal(signal, controller.signal),
           questions: [ownerQuestion(target)],
         })
       } catch (error) {
+        if (controller.signal.aborted || this.disposed) {
+          throw new SessionToolsError(
+            'owner-consent-cancelled',
+            'the owner consent request was cancelled',
+            { cause: error },
+          )
+        }
         throw mapQuestionError(error)
+      }
+      if (controller.signal.aborted || this.disposed || this.pending.get(caller) !== controller) {
+        throw new SessionToolsError(
+          'owner-consent-cancelled',
+          'the owner consent request was cancelled',
+        )
       }
       if (!isExactAllow(result)) {
         throw new SessionToolsError('owner-consent-denied', 'the owner did not allow spawn access')
       }
+      await this.assertConsentEligible(caller)
       const grant: OwnerGrantRequest = {
         sessionId: caller,
         operations: [...ROOT_SESSION_OPERATIONS],
@@ -291,11 +294,41 @@ export class OwnerConsentService {
       })
       return await this.host.spawn(caller, this.spawnInput(input), signal)
     } finally {
-      this.pending.delete(caller)
+      if (this.pending.get(caller) === controller) this.pending.delete(caller)
+    }
+  }
+
+  private async assertConsentEligible(caller: string): Promise<void> {
+    if (this.disposed) {
+      throw new SessionToolsError('owner-consent-unavailable', 'owner consent is no longer active')
+    }
+    if (this.authority.isManagedChild(caller)) {
+      throw new SessionToolsError('grant-required', 'managed child sessions cannot request owner consent')
+    }
+    const provenanceError = this.authority.managedChildStateError()
+    if (provenanceError !== undefined) {
+      throw new SessionToolsError(
+        'owner-consent-unavailable',
+        `owner consent is disabled because child provenance is unavailable (${provenanceError})`,
+      )
+    }
+    const binding = await this.host.sessionBinding(caller)
+    if (this.disposed) {
+      throw new SessionToolsError('owner-consent-unavailable', 'owner consent is no longer active')
+    }
+    if (binding === undefined) {
+      throw new SessionToolsError(
+        'owner-consent-unavailable',
+        'the calling session could not be verified for owner consent',
+      )
+    }
+    if (binding.origin === 'subagent' || (binding.delegationDepth ?? 0) > 0) {
+      throw new SessionToolsError('grant-required', 'subagent sessions cannot request owner consent')
     }
   }
 
   view(sessionId: string): OwnerAccessView | null {
+    if (this.disposed) return null
     const grant = this.authority.getActiveGrant(sessionId)
     if (
       grant === undefined ||
@@ -322,6 +355,7 @@ export class OwnerConsentService {
   }
 
   revoke(sessionId: string): boolean {
+    if (this.disposed) return false
     const grant = this.authority.getActiveGrant(sessionId)
     if (
       grant === undefined ||
@@ -336,7 +370,22 @@ export class OwnerConsentService {
   }
 
   dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    for (const controller of this.pending.values()) controller.abort()
     this.pending.clear()
     this.labels.clear()
   }
+}
+
+function linkedSignal(signal: AbortSignal | undefined, internal: AbortSignal): AbortSignal {
+  if (signal === undefined) return internal
+  const linked = new AbortController()
+  const abort = (): void => linked.abort()
+  if (signal.aborted || internal.aborted) linked.abort()
+  else {
+    signal.addEventListener('abort', abort, { once: true })
+    internal.addEventListener('abort', abort, { once: true })
+  }
+  return linked.signal
 }

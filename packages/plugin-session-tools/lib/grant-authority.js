@@ -294,6 +294,7 @@ export class SessionSpawnAuthority {
     managedChildren = new Set();
     pendingIntents = new Map();
     provenanceStoreCorrupt = false;
+    disposed = false;
     constructor(options = {}) {
         this.now = options.now ?? Date.now;
         this.statePath = options.statePath === undefined ? undefined : resolve(options.statePath);
@@ -563,6 +564,7 @@ export class SessionSpawnAuthority {
         this.activeChildrenByCaller.set(callerSessionId, active);
     }
     grant(input) {
+        this.assertNotDisposed();
         const normalized = this.normalizedGrant(input);
         const grant = {
             ...normalized,
@@ -640,6 +642,7 @@ export class SessionSpawnAuthority {
         return this.viewOf(grant);
     }
     reserveSpawn(input) {
+        this.assertNotDisposed();
         if (!isRecord(input))
             throw invalid('spawn request must be an object');
         if (!nonEmptyString(input.callerSessionId))
@@ -761,6 +764,7 @@ export class SessionSpawnAuthority {
         };
     }
     completeSpawn(requestId, completion) {
+        this.assertNotDisposed();
         if (!nonEmptyString(requestId))
             throw invalid('requestId is required');
         if (!isRecord(completion))
@@ -1114,6 +1118,7 @@ export class SessionSpawnAuthority {
         return this.viewOf(grant);
     }
     dispose() {
+        this.disposed = true;
         this.guardActive = false;
         this.grants.clear();
         this.requests.clear();
@@ -1122,5 +1127,10 @@ export class SessionSpawnAuthority {
         this.pendingIntents.clear();
         this.activeChildrenByCaller.clear();
         this.childVersions.clear();
+    }
+    assertNotDisposed() {
+        if (this.disposed) {
+            throw new SessionToolsError('session-service-unavailable', 'the session spawn authority is disposed');
+        }
     }
 }
