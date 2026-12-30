@@ -791,13 +791,16 @@ export class DependenciesRuntime {
         const candidate = candidates[0] as ScheduleTask
         const selectedRepo = selected.get(intent.repoId)
         if (selectedRepo === undefined) {
+          const explicitlyDeselected =
+            config.repositories !== undefined && !config.repositories.includes(intent.repoId)
           const unavailable =
-            !inventory.complete ||
-            repositories.some(
-              (repo) =>
-                repo.probe === 'unavailable' &&
-                (repo.id === intent.repoId || repo.workspaceId === intent.workspaceId),
-            )
+            !explicitlyDeselected &&
+            (!inventory.complete ||
+              repositories.some(
+                (repo) =>
+                  repo.probe === 'unavailable' &&
+                  (repo.id === intent.repoId || repo.workspaceId === intent.workspaceId),
+              ))
           if (unavailable) {
             deferredIntentRepos.add(intent.repoId)
             deferredIntentWorkspaces.add(intent.workspaceId)
@@ -841,6 +844,62 @@ export class DependenciesRuntime {
       }
     }
 
+    // Only an explicit deselection, a removed Workspace, or a confirmed new
+    // identity removes a task; an unprobeable checkout keeps its task.
+    const removeOwned = async (binding: Binding): Promise<boolean> => {
+      if (schedule === undefined || catalog === undefined) return false
+      const task = catalog.get(binding.taskId)
+      if (task !== undefined) {
+        const deleted = await deleteTask(schedule, task, this.log)
+        if (!deleted) return false
+      }
+      await clearMark(binding.taskId)
+      bindingsChanged = true
+      return true
+    }
+    const currentById = new Map(repositories.map((repo) => [repo.id, repo]))
+    const byWorkspace = new Map<string, RepositoryInfo[]>()
+    for (const repo of repositories) {
+      const list = byWorkspace.get(repo.workspaceId) ?? []
+      list.push(repo)
+      byWorkspace.set(repo.workspaceId, list)
+    }
+    const kept: Binding[] = []
+    for (const binding of bindings) {
+      if (config.repositories !== undefined && !config.repositories.includes(binding.repoId)) {
+        if (await removeOwned(binding)) continue
+        kept.push(binding)
+        continue
+      }
+      if (selected.has(binding.repoId)) {
+        kept.push(binding)
+        continue
+      }
+      if (currentById.has(binding.repoId)) {
+        kept.push(binding)
+        continue
+      }
+      if (!inventory.complete) {
+        kept.push(binding)
+        continue
+      }
+      const workspaceRepos = byWorkspace.get(binding.workspaceId) ?? []
+      if (workspaceRepos.length === 0) {
+        if (await removeOwned(binding)) continue
+        kept.push(binding)
+        continue
+      }
+      if (workspaceRepos.some((repo) => repo.probe === 'unavailable')) {
+        kept.push(binding)
+        continue
+      }
+      if (workspaceRepos.some((repo) => repo.probe === 'git')) {
+        if (await removeOwned(binding)) continue
+      }
+      kept.push(binding)
+    }
+    bindings = kept
+
     if (decision.mode === 'blocked') {
       if (schedule !== undefined && catalog !== undefined) {
         const remaining: Binding[] = []
@@ -874,62 +933,6 @@ export class DependenciesRuntime {
       }
       saveBindings()
     } else {
-      // Only an explicit deselection, a removed Workspace, or a confirmed new
-      // identity removes a task; an unprobeable checkout keeps its task.
-      const removeOwned = async (binding: Binding): Promise<boolean> => {
-        if (schedule === undefined || catalog === undefined) return false
-        const task = catalog.get(binding.taskId)
-        if (task !== undefined) {
-          const deleted = await deleteTask(schedule, task, this.log)
-          if (!deleted) return false
-        }
-        await clearMark(binding.taskId)
-        bindingsChanged = true
-        return true
-      }
-      const currentById = new Map(repositories.map((repo) => [repo.id, repo]))
-      const byWorkspace = new Map<string, RepositoryInfo[]>()
-      for (const repo of repositories) {
-        const list = byWorkspace.get(repo.workspaceId) ?? []
-        list.push(repo)
-        byWorkspace.set(repo.workspaceId, list)
-      }
-      const kept: Binding[] = []
-      for (const binding of bindings) {
-        if (config.repositories !== undefined && !config.repositories.includes(binding.repoId)) {
-          if (await removeOwned(binding)) continue
-          kept.push(binding)
-          continue
-        }
-        if (selected.has(binding.repoId)) {
-          kept.push(binding)
-          continue
-        }
-        if (currentById.has(binding.repoId)) {
-          kept.push(binding)
-          continue
-        }
-        if (!inventory.complete) {
-          kept.push(binding)
-          continue
-        }
-        const workspaceRepos = byWorkspace.get(binding.workspaceId) ?? []
-        if (workspaceRepos.length === 0) {
-          if (await removeOwned(binding)) continue
-          kept.push(binding)
-          continue
-        }
-        if (workspaceRepos.some((repo) => repo.probe === 'unavailable')) {
-          kept.push(binding)
-          continue
-        }
-        if (workspaceRepos.some((repo) => repo.probe === 'git')) {
-          if (await removeOwned(binding)) continue
-        }
-        kept.push(binding)
-      }
-      bindings = kept
-
       for (const repo of selected.values()) {
         try {
           let index = bindings.findIndex((binding) => binding.repoId === repo.id)

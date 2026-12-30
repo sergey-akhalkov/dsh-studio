@@ -372,6 +372,41 @@ describe('Lane 2 round 2 review fixes', () => {
     expect(readIntents(world.stateDir)).toEqual([])
   })
 
+  it('deletes an intent-only task on explicit deselection even when Git is unavailable', async () => {
+    let failBindings = true
+    let gitAvailable = true
+    const baseGit = git()
+    const world = makeWorld({
+      configured: 'cluster',
+      git: async (cwd, args) => {
+        if (!gitAvailable) throw new Error('git unavailable')
+        return baseGit(cwd, args)
+      },
+      options: {
+        writeBindings: (stateDir, bindings) => {
+          if (failBindings) throw new Error('injected binding write failure')
+          stateModule.writeBindings(stateDir, bindings)
+        },
+      },
+    })
+    await world.host.start()
+    const task = world.schedule.tasks[0]
+    if (task === undefined) throw new Error('missing task')
+    expect(world.placement?.isLeaderOnly(task.id)).toBe(true)
+    expect(readBindings(world.stateDir)).toEqual([])
+    expect(readIntents(world.stateDir)).toHaveLength(1)
+
+    gitAvailable = false
+    failBindings = false
+    world.config.repositories = []
+    await world.host.reconcile()
+    expect(world.schedule.task(task.id)).toBeUndefined()
+    expect(world.schedule.tasks).toHaveLength(0)
+    expect(world.placement?.isLeaderOnly(task.id)).toBe(false)
+    expect(readBindings(world.stateDir)).toEqual([])
+    expect(readIntents(world.stateDir)).toEqual([])
+  })
+
   it('removes an owned task when the repository identity changes under an explicit old selection', async () => {
     const world = makeWorld({
       configured: 'cluster',

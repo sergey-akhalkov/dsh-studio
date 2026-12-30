@@ -627,6 +627,59 @@ describe('Dependencies task provisioning and lifecycle', () => {
     expect(world.schedule.creates).toHaveLength(2)
   })
 
+  it('removes deselected, removed-Workspace, and replaced-identity tasks while placement is blocked', async () => {
+    const deselect = makeWorld({ configured: 'cluster' })
+    await deselect.host.start()
+    const deselectBindings = new Map(
+      readBindings(deselect.stateDir).map((binding) => [binding.workspaceId, binding]),
+    )
+    const bindingA = deselectBindings.get('ws-a')
+    const bindingB = deselectBindings.get('ws-b')
+    expect(bindingA).toBeDefined()
+    expect(bindingB).toBeDefined()
+    corruptClusterStatus(deselect.remoteDir)
+    deselect.config.repositories = [REPO_A]
+    await deselect.host.reconcile()
+    expect(deselect.schedule.task(bindingB?.taskId as string)).toBeUndefined()
+    expect(deselect.placement?.isLeaderOnly(bindingB?.taskId as string)).toBe(false)
+    expect(deselect.placement?.clearCalls).toContain(bindingB?.taskId)
+    expect(deselect.schedule.task(bindingA?.taskId as string)?.status).toBe('paused')
+    expect(readBindings(deselect.stateDir).map((binding) => binding.repoId)).toEqual([REPO_A])
+    expect(readBindings(deselect.stateDir)[0]?.pausedByPlugin).toBe(true)
+
+    const removed = makeWorld({ configured: 'cluster' })
+    await removed.host.start()
+    const removedBindings = new Map(
+      readBindings(removed.stateDir).map((binding) => [binding.workspaceId, binding]),
+    )
+    const removedA = removedBindings.get('ws-a')
+    const removedB = removedBindings.get('ws-b')
+    expect(removedA).toBeDefined()
+    expect(removedB).toBeDefined()
+    corruptClusterStatus(removed.remoteDir)
+    removed.fake.setService('workspaceRegistry', registryOf([defaultRepos[0] as TestWorkspace]))
+    await removed.host.reconcile()
+    expect(removed.schedule.task(removedB?.taskId as string)).toBeUndefined()
+    expect(removed.placement?.isLeaderOnly(removedB?.taskId as string)).toBe(false)
+    expect(readBindings(removed.stateDir).map((binding) => binding.workspaceId)).toEqual(['ws-a'])
+    expect(removed.schedule.task(removedA?.taskId as string)?.status).toBe('paused')
+
+    const identity = makeWorld({ configured: 'cluster', repos: [defaultRepos[0] as TestWorkspace] })
+    await identity.host.start()
+    const oldTaskId = identity.schedule.tasks[0]?.id as string
+    corruptClusterStatus(identity.remoteDir)
+    ;(identity.options as { git?: HostOptions['git'] }).git = fakeGit({
+      [winPath('C', '\\work\\repo-a')]: {
+        git: true,
+        remote: 'https://github.com/Org/RepoA2.git',
+      },
+    })
+    await identity.host.reconcile()
+    expect(identity.schedule.task(oldTaskId)).toBeUndefined()
+    expect(identity.placement?.isLeaderOnly(oldTaskId)).toBe(false)
+    expect(identity.schedule.tasks).toHaveLength(0)
+  })
+
   it('keeps an explicit selection and does not silently enable a newly registered Workspace', async () => {
     const world = makeWorld({
       withPlacement: false,
