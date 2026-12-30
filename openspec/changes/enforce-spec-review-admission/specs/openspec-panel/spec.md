@@ -34,20 +34,30 @@ draft-discussion action; stale or findings never show PASS or ready-to-apply.
 - **WHEN** a plan input changes after PASS
 - **THEN** the gate returns to a non-PASS state, locks artifact content and disables Apply
 
+#### Scenario: Archived change is not gated
+
+- **WHEN** an archived change has no recognized review record
+- **THEN** its detail remains readable read-only and shows no active-change review gate
+
 ## MODIFIED Requirements
 
 ### Requirement: Artifact tabs
 
-A change tab SHALL offer one tab per artifact kind — proposal, design, delta specs, and tasks —
-and SHALL render the selected artifact in readable form only while canonical spec-review admission
-is PASS. Before PASS, tabs SHALL stay locked and explain that independent review is required,
-without revealing content. A missing kind appears unavailable with reason; several delta specs are
-selectable; keyboard behaviour follows the shipped control.
+For an active change, a change tab SHALL offer proposal, design, delta specs, and tasks tabs and
+render them only while canonical spec-review admission is PASS. Before PASS, active-change tabs
+SHALL stay locked and explain that independent review is required, without revealing content.
+Archived changes SHALL remain readable read-only regardless of review records. Missing kinds are
+explained; several delta specs are selectable; keyboard behaviour follows the shipped control.
 
 #### Scenario: Locked before PASS
 
 - **WHEN** an active change lacks current spec-review PASS
 - **THEN** each present artifact tab is locked, states that independent review is required, and reveals no artifact content
+
+#### Scenario: Archived change remains readable
+
+- **WHEN** an archived change has no recognized review record, including immediately after archiving
+- **THEN** all present artifact tabs render read-only without requiring a review record
 
 #### Scenario: Four artifact kinds
 

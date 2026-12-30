@@ -49,8 +49,9 @@ implementation.
 
 The Host SHALL keep a session-scoped overlay per change: `reviewing`, `unavailable`, `draft` or
 `cancelled`. An overlay MUST NOT become canonical pass, change canonical admission or alter another
-session's overlay. The effective view combines canonical admission first, then the session overlay;
-panel reads without a session expose only canonical admission plus Host-level availability.
+session's overlay. Precedence SHALL be canonical PASS first, then `reviewing`, `unavailable`,
+`draft`, `cancelled`, then canonical non-PASS handling. Panel reads without a session expose
+canonical admission plus Host-level availability.
 
 #### Scenario: Reviewer running
 
@@ -71,6 +72,21 @@ panel reads without a session expose only canonical admission plus Host-level av
 
 - **WHEN** no reviewer tool is registered Host-wide
 - **THEN** the panel reports canonical admission and separate Host availability, never `pass`
+
+#### Scenario: Draft starts from unavailable
+
+- **WHEN** the session overlay is `unavailable` and the user chooses to discuss the draft
+- **THEN** only that session's overlay becomes `draft` and canonical admission is unchanged
+
+#### Scenario: Draft persists until retry
+
+- **WHEN** the session overlay is `draft` and the model answers, then the next response arrives without an explicit retry
+- **THEN** the overlay remains `draft`, no reviewer is steered, and plan handoff and Apply stay closed
+
+#### Scenario: Cancelled persists until retry
+
+- **WHEN** the session overlay is `cancelled` and the next response arrives without an explicit retry
+- **THEN** the overlay remains `cancelled` and no review is started until the user chooses retry
 
 ### Requirement: Plan input allowlist and currentness
 
@@ -164,11 +180,11 @@ availability failure MUST NOT create canonical PASS.
 
 ### Requirement: Controlled publication before visible output
 
-The Host SHALL buffer ordinary model streams for bound interactive author sessions before client
-publication. After finish it SHALL re-evaluate admission: current canonical PASS releases original
-chunks; otherwise tool-call blocks may run while text and reasoning are withheld, and a
-state-specific deterministic notice plus turn steer SHALL direct the next action. The unavailable
-draft-discussion mode in the next requirement is the only exception.
+The Host SHALL buffer ordinary model streams for bound author sessions before client publication.
+After finish it SHALL apply canonical PASS, then overlay precedence: `reviewing`/`unavailable`/
+`cancelled` withhold text and steer nothing; `draft` releases only labelled discussion; without an
+overlay, state-specific steers direct incomplete/pending/stale/findings. Tool calls may run while
+text and reasoning are withheld; `draft` is the only pre-PASS text exception.
 
 #### Scenario: Incomplete plan steers to complete it
 
@@ -184,6 +200,21 @@ draft-discussion mode in the next requirement is the only exception.
 
 - **WHEN** the session overlay is `reviewing`
 - **THEN** text and reasoning are withheld and no duplicate reviewer steer or review call is started
+
+#### Scenario: Unavailable waits without a steer
+
+- **WHEN** the session overlay is `unavailable`
+- **THEN** text and reasoning are withheld, a review-not-completed notice is shown, and no reviewer is started until the user chooses draft discussion or retry
+
+#### Scenario: Draft releases labelled discussion only
+
+- **WHEN** the session overlay is `draft`
+- **THEN** only text-only draft discussion with the leading review-not-completed notice is released; no reviewer steer, handoff, Apply or implementation runs
+
+#### Scenario: Cancelled waits for explicit retry
+
+- **WHEN** the session overlay is `cancelled`
+- **THEN** text and reasoning are withheld with a review-cancelled notice and no review starts until the explicit retry action
 
 #### Scenario: Findings steer repair
 
@@ -215,17 +246,17 @@ draft-discussion mode in the next requirement is the only exception.
 - **WHEN** a buffered stream is cancelled or the plugin unloads before release
 - **THEN** the buffer is discarded and no late chunk reaches the client
 
-### Requirement: Unavailable draft discussion is not handoff
+### Requirement: Draft discussion is not handoff
 
-When the session overlay is `unavailable`, the Host SHALL enter labelled draft-discussion mode:
-text-only replies are released only with the deterministic notice «Ревью не завершено» and are never
-classified as an approved plan or handoff. Plan tabs, Apply, handoff controls and managed
-implementation writes SHALL stay closed, and any attempt to publish, apply or implement MUST be
-refused. A later callable reviewer returns to review; no PASS is synthesized.
+When the session overlay is `draft`, the Host SHALL release text-only replies only with the
+deterministic notice «Ревью не завершено» and classify them as draft discussion, never an approved
+plan or handoff. Plan tabs, Apply, handoff controls and managed implementation writes SHALL stay
+closed, and any attempt to publish, apply or implement MUST be refused. `draft` and `cancelled`
+persist until explicit retry; no PASS is synthesized.
 
-#### Scenario: Discussion question is answered
+#### Scenario: Discussion question is answered in draft
 
-- **WHEN** the session overlay is `unavailable` and the user asks about the draft
+- **WHEN** the session overlay is `draft` and the user asks about the draft
 - **THEN** the reply is released with the leading review-not-completed notice and is marked as draft discussion
 
 #### Scenario: Discussion is not plan handoff
@@ -236,17 +267,33 @@ refused. A later callable reviewer returns to review; no PASS is synthesized.
 #### Scenario: Handoff or implementation attempt refused
 
 - **WHEN** a draft-discussion response attempts a plan handoff control, Apply or a managed implementation write
-- **THEN** the Host refuses the action and keeps the session overlay `unavailable`
+- **THEN** the Host refuses the action and keeps the session overlay `draft`
 
-#### Scenario: Apply stays closed while unavailable
+#### Scenario: Apply stays closed in draft
 
-- **WHEN** canonical admission is not PASS and the session overlay is `unavailable`
+- **WHEN** canonical admission is not PASS and the session overlay is `draft`
 - **THEN** the change is not ready to apply and Apply remains disabled and inert
 
-#### Scenario: Reviewer becomes available later
+#### Scenario: Explicit retry starts review
 
-- **WHEN** a reviewer route becomes callable and the session starts it
+- **WHEN** the user chooses retry from `draft` or `cancelled` or `unavailable`
 - **THEN** the session overlay becomes `reviewing` and only a valid current verdict can make canonical admission `pass`
+
+### Requirement: Explore dialogue is not plan admission
+
+Loading or using Explore SHALL show Explore activity for the life line only. Before explicit user
+consent and Propose start, Explore MUST NOT create a change binding, gate model text, start a
+reviewer or demand a full plan. The Propose handoff after consent is the binding event.
+
+#### Scenario: Explore question is answered normally
+
+- **WHEN** a session is in Explore and the user asks a clarifying question before consent
+- **THEN** the reply streams normally, no plan is created and no reviewer is started
+
+#### Scenario: Explore transition after consent
+
+- **WHEN** the user consents to create a change and the session starts Propose
+- **THEN** the Propose binding is created before the first plan output and admission gating begins
 
 ### Requirement: Implementation guard before PASS
 
@@ -283,10 +330,10 @@ managed write is also denied. The denial MUST name the missing review.
 ### Requirement: Early session binding and roles
 
 The Host SHALL bind a session before its first model output or managed tool action that can touch a
-plan, using durable workflow intent, an explicit change reference, a single-match change worktree,
-or read/write intent. Bindings SHALL name a specific change or pending new change and a role; a
-child inherits only its parent's specific change, and a reviewer attempt marks its child as reviewer.
-A multi-change workspace MUST NOT bind every active change.
+plan, using durable Propose/Update/Apply intent, an explicit change reference, a single-match
+change worktree or read/write intent. Bindings SHALL name a specific change or pending new change
+and a role; a child inherits only its parent's specific change, and a reviewer attempt marks its
+child as reviewer. A multi-change workspace MUST NOT bind every active change.
 
 #### Scenario: First plan generation is already bound
 

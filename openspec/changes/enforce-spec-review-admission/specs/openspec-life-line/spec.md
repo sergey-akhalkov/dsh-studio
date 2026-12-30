@@ -34,6 +34,11 @@ and in non-OpenSpec sessions; no new screen, route or slot is introduced.
 - **WHEN** the life line renders
 - **THEN** it sits above the composer card and timeline in the session chat, using the existing dock slot rather than a new shell surface
 
+#### Scenario: Explore dialogue stays open
+
+- **WHEN** the session is in Explore before the user consents to create a change
+- **THEN** the line shows Explore and the assistant can clarify the task normally without starting a plan or reviewer
+
 ### Requirement: Six phases show progress
 
 The life line SHALL show six phases — Explore, Plan, Review, Implementation, Verification and Done,
@@ -63,13 +68,18 @@ canonical admission and session overlay as the panel.
 
 #### Scenario: Verification before done
 
-- **WHEN** all tasks are checked but the committed integration review is not a PASS record
+- **WHEN** all tasks are checked but the committed integration review is missing, unreadable, non-PASS or stale
 - **THEN** Verification is active and Done is not shown
 
 #### Scenario: Done requires both
 
-- **WHEN** all tasks are checked and the committed integration review record is PASS, or the change is archived
+- **WHEN** all tasks are checked and the committed integration review is current PASS, or the change is archived
 - **THEN** Done is shown as complete
+
+#### Scenario: Checked code edit returns to verification
+
+- **WHEN** a reviewed implementation file changes while all task checkboxes and the old integration PASS record stay unchanged
+- **THEN** Verification becomes active again and Done is not shown
 
 ### Requirement: Status and next action are explicit
 
@@ -106,7 +116,7 @@ without canonical PASS.
 
 ### Requirement: Honest pending and unavailable states
 
-Missing or unreadable artifacts and review records SHALL show the corresponding incomplete,
+Missing, unreadable or stale artifacts and review records SHALL show the corresponding incomplete,
 pending, stale or verification state and never PASS or Done. A session overlay `unavailable` SHALL
 show review not completed while the canonical admission and other sessions remain unchanged.
 
@@ -122,7 +132,7 @@ show review not completed while the canonical admission and other sessions remai
 
 #### Scenario: Unreadable verification evidence
 
-- **WHEN** the integration review record is missing or unreadable with all tasks checked
+- **WHEN** the integration review record is missing, unreadable or stale with all tasks checked
 - **THEN** Verification stays active and Done is not shown
 
 #### Scenario: One session unavailable

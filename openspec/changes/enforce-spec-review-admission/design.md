@@ -89,12 +89,13 @@ handoff/Apply permission. `pass` opens plan visibility and Apply; no other canon
 
 A session overlay exists per session + change: `reviewing` (a reviewer attempt is running),
 `unavailable` (no candidate is callable on that session's effective tool surface or all candidates
-failed before a verdict), `draft` (the user entered draft discussion while unavailable) and
+failed before a verdict), `draft` (the user entered draft discussion from unavailable) and
 `cancelled` (the user cancelled a review). An overlay never becomes PASS and never changes the
-canonical state or another session's overlay. The effective view for a session combines canonical
-state first, then its overlay; the panel without session context returns the canonical state and
-Host-wide reviewer availability separately. Thus two sessions with different tool surfaces see the
-same canonical admission; unavailable in one does not make another session unavailable or stale.
+canonical state or another session's overlay. Precedence is canonical PASS first; otherwise
+`reviewing`, `unavailable`, `draft`, `cancelled`, then canonical non-PASS handling. The panel
+without session context returns canonical state and Host-wide reviewer availability separately.
+Two sessions with different tool surfaces see the same canonical admission; unavailable in one
+does not make another session unavailable or stale.
 
 Canonical `pending` opens the review action, not the plan. A canonical PASS recorded by one session
 is immediately visible to every other session; a later plan edit stales it for all.
@@ -130,15 +131,20 @@ reviewer; the model invokes the configured reviewer tool, with the gate's steer 
 ### D4 — Bind before the first model output; explicit change and role
 
 A session binding is a durable association `(sessionId → pending-new-change | changeName, role)`,
-rebuilt from the session log and parent/child records after reload. Binding happens before the
-first model step or tool dispatch that can touch the plan:
+rebuilt from the session log and parent/child records after reload. Explore is a spec-flow UI
+marker, not a plan binding: loading or using `openspec-explore` shows the life line in Explore
+state but creates no admission binding, no gate and no review steer, so the user can clarify the
+task and the assistant can answer normally before consent. Binding happens only when a change is
+authorized for planning or work, before the first model step or tool dispatch that can touch its
+plan:
 
-- User or tool intent for an OpenSpec workflow (`/openspec-explore`, `/openspec-propose`,
+- User or tool intent for Propose/Update/Apply (`/openspec-propose`,
   `/openspec-update-change <name>`, `/openspec-apply-change <name>`, a rendered official workflow
   skill, or `openspec new change`) creates or selects the binding at `agent/pre-step` or
   `tools/pre-execute`. A new change starts as `pending-new-change` and resolves to its name on
-  creation; the first generation that contains plan text and a `write` call is therefore already
-  bound.
+  creation; the first Propose generation that contains plan text and a `write` call is therefore
+  already bound. Explore never starts `pending-new-change` automatically; the Propose handoff
+  after user consent is the binding event.
 - An existing change is selected by its explicit name in the session/user intent, by a
   single-match change worktree/branch, or by read/write/open evidence for its planning path before
   a later model step. Workspace with multiple active changes never binds all of them implicitly.
@@ -162,13 +168,22 @@ through unchanged. After `finish`, the Host recomputes canonical admission and o
 
 - Current canonical PASS releases the original chunks unchanged, subject to the implementation
   guard on any tool call.
-- `incomplete`: withhold text and reasoning, emit a deterministic plan-incomplete notice, and steer
-  the turn to complete the full plan. Do not steer to a reviewer yet.
-- `pending` or `stale`: withhold text/reasoning, emit a deterministic notice, and steer to run the
-  configured independent reviewer for the current plan.
-- `reviewing`: withhold text/reasoning and steer nothing; the running reviewer child continues.
-- `findings`: withhold text/reasoning and steer repair followed by re-review with the same
-  reviewer.
+- Overlay `reviewing`: withhold text/reasoning and steer nothing; the running reviewer child
+  continues.
+- Overlay `unavailable`: withhold text/reasoning and emit the deterministic review-not-completed
+  notice; do not steer back to a reviewer until the user chooses draft discussion or explicitly
+  retries. The UI exposes «Обсудить черновик» (enters `draft`) and «Проверить снова» (starts
+  `reviewing`).
+- Overlay `draft`: text-only responses are allowed only as Host-marked draft discussion with the
+  leading review-not-completed notice; no automatic reviewer steer, no handoff, Apply or
+  implementation. The overlay persists until an explicit retry starts `reviewing`.
+- Overlay `cancelled`: withhold text/reasoning with a deterministic review-cancelled notice and do
+  not steer back to review; the overlay persists until the explicit «Запустить ревью снова»
+  action starts `reviewing`.
+- With no overlay, canonical `incomplete` withholds text/reasoning, emits a deterministic
+  plan-incomplete notice and steers to complete the full plan without a reviewer call; `pending`
+  or `stale` steer to the configured independent reviewer for the current plan; `findings` steer
+  repair followed by re-review with the same reviewer.
 - During any non-PASS tool-call step, forward only tool-call blocks and terminal metadata needed to
   execute the tool (review, repair, planning), dropping text/reasoning. The deterministic notice is
   the only user-visible text for text-only attempts; a turn-stopping steer supplies the next action.
@@ -178,16 +193,17 @@ through unchanged. After `finish`, the Host recomputes canonical admission and o
 
 ### D6 — Unavailable is a labelled draft-discussion mode, never handoff
 
-When the session overlay is `unavailable`, the Host enters a distinct draft-discussion mode. In
-this mode text-only responses are allowed only as Host-marked draft discussion: the Host prepends
-the deterministic notice «Ревью не завершено» and classifies that response as unreviewed discussion,
-never as an approved plan or handoff. The OpenSpec panel keeps plan tabs locked, Apply disabled and
-the change not ready; managed implementation tools and plan-handoff controls stay denied. A user
-question can be answered as draft discussion; an attempt to publish the plan, apply it, or start
-implementation is refused with the review-incomplete state and cannot transition to PASS. The
-normative publication rule therefore has an explicit exception for this labelled mode, and tests
-cover both allowed discussion and refused handoff/implementation. A later callable reviewer clears
-the overlay and returns to canonical review/PASS handling.
+`unavailable` withholds model text and tells the user that review is not completed; it offers
+draft discussion and retry. Selecting «Обсудить черновик» moves the session overlay to `draft`. In
+`draft`, text-only responses are allowed only as Host-marked draft discussion: the Host prepends
+the deterministic notice «Ревью не завершено» and classifies that response as unreviewed
+discussion, never an approved plan or handoff. Plan tabs, Apply, handoff controls and managed
+implementation tools stay closed. A user question can be answered as draft discussion; an attempt
+to publish the plan, apply it or start implementation is refused and cannot transition to PASS.
+`draft` persists until an explicit retry starts `reviewing`; `cancelled` similarly persists with its
+own notice until explicit retry. The normative publication rule has an explicit exception for
+`draft` only, and tests cover unavailable → draft → retry, cancel → explicit retry, allowed
+discussion, refused handoff and refused implementation.
 
 ### D7 — One admission across surfaces, guard, lifecycle and approved UI
 
@@ -197,7 +213,9 @@ change with tasks but no current PASS is `planning`. Apply is enabled only when 
 complete and canonical PASS is current; otherwise it is disabled and inert with the reason that
 spec review has not passed. Archive remains task-completion gated. Existing panel artifact tabs
 are locked before current PASS and explain that independent review is required; after PASS they
-render the plan as before. Findings appear in the panel gate; the plan stays closed.
+render the plan as before. This gate applies to active changes only: archived changes stay
+readable read-only regardless of whether an old review record is recognized, including immediately
+after archiving. Findings appear in the panel gate; the plan stays closed.
 
 The Host installs one `tools/pre-execute` guard for managed file mutations (`write`, `edit`,
 `apply_patch`) on bound author/implementer sessions, including delegated implementers in the same
@@ -215,8 +233,13 @@ canonical admission plus session overlay and the existing task/review records:
   assembled; Review shows reviewing/FINDINGS/unavailable; Implementation is active after current
   PASS while tasks remain; Verification is active when all tasks are checked but the committed
   integration review is not a current PASS; Done is shown only when tasks are complete and the
-  integration review is PASS (or the change is archived). Missing/unreadable review records never
-  show Done or PASS.
+  integration review is current PASS (or the change is archived). Integration currentness requires
+  a committed `reviews/integration-review.md` with verdict PASS, a resolvable reviewed commit and
+  an implementation input digest matching that commit. The digest excludes `reviews/**`, delivery
+  evidence and checkbox-only task changes, and includes any code, test, spec, task-text or tracked
+  asset change, committed or uncommitted. Missing, unreadable or stale integration records never
+  show Done or PASS; editing checked code while preserving checkboxes and an old PASS record
+  returns the line to Verification.
 - Status copy and actions follow the approved states: Explore guidance, cancel/repair/re-review,
   open reviewed plan/Apply, open tasks, draft discussion while unavailable, and restart after
   cancel. The strip is session-scoped, hidden outside spec flow, never shows plan content, and is
@@ -229,7 +252,8 @@ The Explore addendum and rulebook state that accepting a request to create a cha
 not a terminal workflow and every captured change is a complete plan. The cached upstream Explore
 skill is untouched. Delivery guidance names the configured reviewer route and fallback, repeats
 the single invariant, and includes the unavailable draft-discussion rule; guidance budget and skill
-precedence tests remain enforced.
+precedence tests remain enforced. Explore dialogue before the user consents to capture remains
+ungated: the life line shows Explore, but no change binding exists until Propose starts.
 
 ## Risks / Trade-offs
 
@@ -241,6 +265,8 @@ precedence tests remain enforced.
 - A session with multiple active changes or ambiguous worktree identity is not implicitly bound;
   explicit intent or read/write evidence binds it. Missing evidence can delay gating, never grant
   PASS.
+- Explore is only a UI spec-flow marker until Propose starts; a missing Propose handoff can leave a
+  captured change unbound, so Explore guidance and the life line direct capture through Propose.
 - Existing active changes without machine-recognized records show pending/unavailable until a
   fresh review; no migration invents PASS.
 - Slot and stream behavior rely on DSH `>=0.4.0-rc.1` contracts (`conversation.input.dock`,
