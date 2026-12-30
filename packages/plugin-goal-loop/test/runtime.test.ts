@@ -7,9 +7,11 @@ import {
   correctiveMessage,
   createSubagentValidator,
   GoalLoopRuntime,
+  parseResumeVerdict,
   parseValidationVerdict,
   type ValidationOutcome,
   type ValidationRequest,
+  type ValidatorOutcome,
 } from '../src/host/index.js'
 
 const flush = async (): Promise<void> => {
@@ -28,13 +30,13 @@ const goal = (overrides: Partial<GoalView> = {}): GoalView =>
     activation: 'disarmed',
     ...overrides,
   }) as GoalView
-const agent = (): Agent => {
+const agent = (origin: 'root' | 'subagent' | 'side' = 'root'): Agent => {
   const value = {
     id: 'session-1',
     status: 'idle',
     session: {
       id: 'session-1',
-      header: { origin: 'root', cwd: '/workspace' },
+      header: { origin, cwd: '/workspace' },
       snapshotEvents: () => [],
     },
     sent: [] as unknown[],
@@ -53,17 +55,22 @@ class Harness {
   blocks: Array<{ ref: GoalRef; reason: { code: string; message: string } }> = []
   disarms = 0
   failResume = false
+  failCreate = false
   current = goal()
-  agent = agent()
+  noGoal = false
+  created: Array<{ objective: string; maxGoalRounds?: number }> = []
+  edits: Array<{ ref: GoalRef; objective?: string; maxGoalRounds?: number }> = []
+  agent: Agent
   sent: Array<{ id: string; content: Array<{ text: string }>; source: { kind: string } }> = []
   validateCalls: ValidationRequest[] = []
-  validator: (request: ValidationRequest) => Promise<ValidationOutcome> = async () => ({
+  validator: (request: ValidationRequest) => Promise<ValidatorOutcome> = async () => ({
     kind: 'unavailable',
     detail: 'not configured',
   })
   runtime: GoalLoopRuntime
 
-  constructor() {
+  constructor(origin: 'root' | 'subagent' | 'side' = 'root') {
+    this.agent = agent(origin)
     ;(this.agent as unknown as { sent: unknown[] }).sent = this.sent
     let id = 0
     this.runtime = new GoalLoopRuntime(
@@ -73,7 +80,35 @@ class Harness {
           get: (key) => (key === this.agent.id ? this.agent : undefined),
         },
         goals: {
-          get: (target) => (target === this.agent ? this.current : undefined),
+          get: (target) => (target === this.agent && !this.noGoal ? this.current : undefined),
+          create: (_target, request) => {
+            if (this.failCreate) throw new Error('create unavailable')
+            this.created.push(request)
+            this.noGoal = false
+            this.current = goal({
+              id: `goal-created-${this.created.length}` as GoalView['id'],
+              revision: 1,
+              objective: request.objective,
+              phase: 'active',
+              activation: 'armed',
+              ...(request.maxGoalRounds === undefined
+                ? {}
+                : { maxGoalRounds: request.maxGoalRounds }),
+            })
+            return this.current
+          },
+          edit: (_target, ref, request) => {
+            this.edits.push({ ref, ...request })
+            this.current = {
+              ...this.current,
+              revision: this.current.revision + 1,
+              ...(request.objective === undefined ? {} : { objective: request.objective }),
+              ...(request.maxGoalRounds === undefined
+                ? {}
+                : { maxGoalRounds: request.maxGoalRounds }),
+            }
+            return this.current
+          },
           resume: (_target, ref) => {
             this.resumes.push(ref)
             if (this.failResume) throw new Error('provider unavailable')
@@ -153,6 +188,24 @@ class Harness {
     this.event('tool/result', {
       message: { toolCallId: callId, isError: !ok, content: [{ type: 'text', text: output }] },
     })
+  }
+
+  direct(id: string, text: string, extra: unknown[] = []): void {
+    this.event('user/message', {
+      id,
+      source: { kind: 'user' },
+      content: [{ type: 'text', text }, ...extra],
+    })
+  }
+
+  model(options: { sessionId?: string; aborted?: boolean } = {}): { nextCalled: number } {
+    let nextCalled = 0
+    const signal = options.aborted === true ? AbortSignal.abort() : new AbortController().signal
+    this.runtime.onLlmStream({ sessionId: options.sessionId ?? 'session-1', signal }, () => {
+      nextCalled += 1
+      return (async function* () {})()
+    })
+    return { nextCalled }
   }
 }
 
@@ -238,6 +291,273 @@ describe('Goal Loop native wrapper', () => {
   })
 })
 
+describe('direct-message goal hook', () => {
+  it('creates a goal from a published direct message only at the model boundary', () => {
+    const h = new Harness()
+    h.noGoal = true
+    h.direct('m1', 'Fix the failing test')
+    expect(h.created).toEqual([])
+    const { nextCalled } = h.model()
+    expect(nextCalled).toBe(1)
+    expect(h.created).toHaveLength(1)
+    expect(h.created[0]?.objective).toBe('Fix the failing test')
+    expect(h.current.phase).toBe('active')
+    expect(h.current.activation).toBe('armed')
+  })
+
+  it('applies the direct-message state policy', () => {
+    const cases: Array<{
+      name: string
+      setup: (h: Harness) => void
+      created: number
+      resumes: number
+    }> = [
+      {
+        name: 'absent',
+        setup: (h) => {
+          h.noGoal = true
+        },
+        created: 1,
+        resumes: 0,
+      },
+      {
+        name: 'complete',
+        setup: (h) => {
+          h.current = goal({ phase: 'complete' })
+        },
+        created: 1,
+        resumes: 0,
+      },
+      {
+        name: 'active armed',
+        setup: (h) => {
+          h.current = goal({ activation: 'armed' })
+        },
+        created: 0,
+        resumes: 0,
+      },
+      {
+        name: 'active disarmed',
+        setup: (h) => {
+          h.current = goal({ activation: 'disarmed' })
+        },
+        created: 0,
+        resumes: 1,
+      },
+      {
+        name: 'paused',
+        setup: (h) => {
+          h.current = goal({ phase: 'paused', activation: 'disarmed' })
+        },
+        created: 0,
+        resumes: 0,
+      },
+      {
+        name: 'validated stop',
+        setup: (h) => {
+          h.current = goal({
+            phase: 'blocked',
+            blockedReason: { code: 'validated-stop', message: 'Waiting for you: enter MFA' },
+          })
+        },
+        created: 0,
+        resumes: 0,
+      },
+      {
+        name: 'round limit',
+        setup: (h) => {
+          h.current = goal({
+            phase: 'blocked',
+            blockedReason: { code: 'round-limit', message: 'cap' },
+          })
+        },
+        created: 0,
+        resumes: 0,
+      },
+      {
+        name: 'technical block',
+        setup: (h) => {
+          h.current = goal({
+            phase: 'blocked',
+            blockedReason: { code: 'queue-failed', message: 'queue error' },
+          })
+        },
+        created: 0,
+        resumes: 0,
+      },
+    ]
+    for (const item of cases) {
+      const h = new Harness()
+      item.setup(h)
+      h.direct('m1', 'Continue the work')
+      h.model()
+      expect(h.created, item.name).toHaveLength(item.created)
+      expect(h.resumes, item.name).toHaveLength(item.resumes)
+    }
+  })
+
+  it('ignores non-direct sources and subagent or side sessions', () => {
+    for (const source of [
+      { kind: 'goal-loop' },
+      { kind: 'goal' },
+      { kind: 'runtime-context' },
+      undefined,
+    ]) {
+      const h = new Harness()
+      h.noGoal = true
+      h.event('user/message', {
+        id: 'm1',
+        source,
+        content: [{ type: 'text', text: 'not a direct message' }],
+      })
+      h.model()
+      expect(h.created).toEqual([])
+    }
+    for (const origin of ['subagent', 'side'] as const) {
+      const h = new Harness(origin)
+      h.noGoal = true
+      h.direct('m1', 'subagent message')
+      h.model()
+      expect(h.created).toEqual([])
+    }
+  })
+
+  it('uses a neutral objective for an attachment-only message', () => {
+    const h = new Harness()
+    h.noGoal = true
+    h.event('user/message', {
+      id: 'm1',
+      source: { kind: 'user' },
+      content: [{ type: 'image' }],
+    })
+    h.model()
+    expect(h.created).toHaveLength(1)
+    expect(h.created[0]?.objective.toLowerCase()).toContain('attachments')
+  })
+
+  it('skips mutation when the model request is aborted and clears the trigger', () => {
+    const h = new Harness()
+    h.noGoal = true
+    h.direct('m1', 'Do the work')
+    h.model({ aborted: true })
+    expect(h.created).toEqual([])
+    h.model()
+    expect(h.created).toEqual([])
+  })
+
+  it('contains a failed goal creation and still dispatches the model request', () => {
+    const h = new Harness()
+    h.noGoal = true
+    h.failCreate = true
+    h.direct('m1', 'Do the work')
+    const { nextCalled } = h.model()
+    expect(nextCalled).toBe(1)
+    expect(h.created).toEqual([])
+  })
+
+  it('does not rearm after an owner Stop', async () => {
+    const h = new Harness()
+    await h.advance(0)
+    const resumes = h.resumes.length
+    h.current = goal({ activation: 'disarmed' })
+    h.roundStart()
+    h.roundEnd({ kind: 'aborted', reason: { kind: 'user' } })
+    h.direct('m1', 'status?')
+    h.model()
+    expect(h.resumes).toHaveLength(resumes)
+    expect(h.created).toEqual([])
+    expect(h.current.activation).toBe('disarmed')
+  })
+
+  it('keeps an in-flight audit hold and its retry wait across direct messages', async () => {
+    const h = new Harness()
+    await h.advance(0)
+    let resolveAudit!: (outcome: ValidatorOutcome) => void
+    h.validator = () =>
+      new Promise<ValidatorOutcome>((resolve) => {
+        resolveAudit = resolve
+      })
+    for (let i = 0; i < 8; i += 1) {
+      h.roundStart()
+      h.roundEnd()
+    }
+    await flush()
+    const resumes = h.resumes.length
+    expect(h.current.activation).toBe('disarmed')
+    h.direct('m1', 'status?')
+    h.model()
+    expect(h.resumes).toHaveLength(resumes)
+    expect(h.current.activation).toBe('disarmed')
+    resolveAudit({ kind: 'continue', reason: 'continue', nextAction: 'keep working' })
+    await flush()
+    expect(h.resumes).toHaveLength(resumes + 1)
+    expect(h.current.activation).toBe('armed')
+
+    const wait = new Harness()
+    await wait.advance(0)
+    wait.validator = async () => ({ kind: 'unavailable', detail: 'timeout' })
+    for (let i = 0; i < 8; i += 1) {
+      wait.roundStart()
+      wait.roundEnd()
+    }
+    await flush()
+    const waitingResumes = wait.resumes.length
+    expect(wait.current.activation).toBe('disarmed')
+    wait.direct('m1', 'status?')
+    wait.model()
+    expect(wait.resumes).toHaveLength(waitingResumes)
+    expect(wait.current.activation).toBe('disarmed')
+  })
+
+  it('bounds the pending trigger, objective, and turn evidence', () => {
+    const h = new Harness()
+    h.noGoal = true
+    h.direct('m1', 'x'.repeat(9_000))
+    h.model()
+    expect(h.created).toHaveLength(1)
+    expect(h.created[0]?.objective.length).toBeLessThanOrEqual(8_000)
+
+    const evidence = new Harness()
+    evidence.current = goal({
+      phase: 'blocked',
+      blockedReason: { code: 'validated-stop', message: 'Waiting for you: enter MFA' },
+    })
+    for (let i = 0; i < 10; i += 1) evidence.direct(`m${i}`, `message-${i}`)
+    evidence.model()
+    let captured: readonly string[] | undefined
+    evidence.validator = async (request) => {
+      captured = request.directMessages
+      return { kind: 'deny', reason: 'not resolved' }
+    }
+    return evidence.runtime
+      .preTool(
+        { name: 'update_goal', agent: evidence.agent, arguments: { action: 'resume' } } as never,
+        async () => ({ kind: 'enter', messages: [] }) as never,
+      )
+      .then(() => {
+        expect(captured).toHaveLength(8)
+        expect(captured).toContain('message-9')
+        expect(captured).not.toContain('message-0')
+      })
+  })
+
+  it('clears pending triggers on turn end and disposal', () => {
+    const ended = new Harness()
+    ended.noGoal = true
+    ended.direct('m1', 'do the work')
+    ended.event('turn/end', { reason: { kind: 'completed' } })
+    ended.model()
+    expect(ended.created).toEqual([])
+
+    const disposed = new Harness()
+    disposed.noGoal = true
+    disposed.direct('m1', 'do the work')
+    disposed.runtime.detach('session-1')
+    disposed.model()
+    expect(disposed.created).toEqual([])
+  })
+})
+
 describe('independent validation of model stops', () => {
   it('rejects an invalid blocked proposal with the validator plan and never commits blocked', async () => {
     const h = new Harness()
@@ -266,7 +586,7 @@ describe('independent validation of model stops', () => {
     expect(h.validateCalls[0]?.kind).toBe('blocked')
   })
 
-  it('applies a valid stop as validated-stop and resumes it only after the owner responds', async () => {
+  it('applies a valid stop as validated-stop and waits for confirmed resume', async () => {
     const h = new Harness()
     await h.advance(0)
     h.validator = async () => ({
@@ -283,35 +603,122 @@ describe('independent validation of model stops', () => {
     )
     expect(result.kind).toBe('deny')
     expect(h.blocks[0]?.reason.code).toBe('validated-stop')
+    expect(h.blocks[0]?.reason.message).toContain('Waiting for you:')
     h.runtime.onAgentError(h.agent)
     await h.advance(86_400_000)
     expect(h.resumes).toHaveLength(1)
-    ;(h.agent as unknown as { status: string }).status = 'running'
-    h.runtime.onSessionEvent('session-1', {
-      type: 'user/message',
-      data: { source: { kind: 'user' } },
-    } as never)
+    h.direct('m1', 'I still cannot log in')
+    h.model()
+    expect(h.current.phase).toBe('blocked')
+    expect(h.resumes).toHaveLength(1)
+
+    let nextCalled = 0
+    h.validator = async (request) => {
+      expect(request.kind).toBe('resume')
+      expect(request.directMessages).toContain('I still cannot log in')
+      return { kind: 'deny', reason: 'The user has not confirmed login.' }
+    }
+    const denied = await h.runtime.preTool(
+      {
+        name: 'update_goal',
+        agent: h.agent,
+        arguments: { action: 'resume' },
+      } as never,
+      async () => {
+        nextCalled += 1
+        return { kind: 'enter', messages: [] } as never
+      },
+    )
+    expect(denied.kind).toBe('deny')
+    expect(nextCalled).toBe(0)
+    expect(h.current.phase).toBe('blocked')
+
+    h.direct('m2', 'I logged in; continue')
+    h.model()
+    h.model()
+    expect(h.current.phase).toBe('blocked')
+    h.validator = async (request) => {
+      expect(request.kind).toBe('resume')
+      expect(request.directMessages).toContain('I still cannot log in')
+      expect(request.directMessages).toContain('I logged in; continue')
+      return { kind: 'allow', reason: 'The user confirmed login is complete.' }
+    }
+    const allowed = await h.runtime.preTool(
+      {
+        name: 'update_goal',
+        agent: h.agent,
+        arguments: { action: 'resume' },
+      } as never,
+      async () => {
+        nextCalled += 1
+        h.current = {
+          ...h.current,
+          revision: h.current.revision + 1,
+          phase: 'active',
+          activation: 'armed',
+        }
+        return { kind: 'enter', messages: [] } as never
+      },
+    )
+    expect(allowed.kind).toBe('enter')
+    expect(nextCalled).toBe(1)
     expect(h.current.phase).toBe('active')
     expect(h.current.activation).toBe('armed')
-    expect(h.resumes).toHaveLength(2)
+
+    h.roundEnd()
+    h.validator = async (request) => {
+      expect(request.directMessages).toEqual([])
+      return { kind: 'deny', reason: 'No direct confirmation in this turn.' }
+    }
+    h.current = {
+      ...h.current,
+      phase: 'blocked',
+      activation: 'disarmed',
+      blockedReason: { code: 'validated-stop', message: 'Waiting for you: enter MFA' },
+    }
+    const nextTurn = await h.runtime.preTool(
+      {
+        name: 'update_goal',
+        agent: h.agent,
+        arguments: { action: 'resume' },
+      } as never,
+      async () => ({ kind: 'enter', messages: [] }) as never,
+    )
+    expect(nextTurn.kind).toBe('deny')
   })
 
-  it('caches an invalid stop verdict for the same goal revision and reason', async () => {
+  it('reviews every repeated block proposal freshly with current validator evidence', async () => {
     const h = new Harness()
-    h.validator = async () => ({
-      kind: 'continue',
-      reason: 'Not blocked.',
-      nextAction: 'Use a different diagnostic command.',
-    })
+    await h.advance(0)
+    let calls = 0
+    h.validator = async () => {
+      calls += 1
+      return calls === 1
+        ? {
+            kind: 'continue',
+            reason: 'Not blocked.',
+            nextAction: 'Use a different diagnostic command.',
+          }
+        : { kind: 'stop', reason: 'Only the owner can enter the MFA code now.' }
+    }
     const exec = {
       name: 'update_goal',
       agent: h.agent,
       arguments: { action: 'blocked', blocked_reason: 'same failure' },
     } as never
     const next = async () => ({ kind: 'enter', messages: [] }) as never
-    await h.runtime.preTool(exec, next)
-    await h.runtime.preTool(exec, next)
+    const first = await h.runtime.preTool(exec, next)
     expect(h.validateCalls).toHaveLength(1)
+    expect(first.kind).toBe('deny')
+    if (first.kind === 'deny') expect(first.reason).toContain('Use a different diagnostic command.')
+    expect(h.current.phase).toBe('active')
+
+    const second = await h.runtime.preTool(exec, next)
+    expect(h.validateCalls).toHaveLength(2)
+    expect(second.kind).toBe('deny')
+    if (second.kind === 'deny') expect(second.reason).toContain('waiting for the user')
+    expect(h.blocks[0]?.reason.code).toBe('validated-stop')
+    expect(h.current.phase).toBe('blocked')
   })
 
   it('refuses a stop when the validator is unavailable', async () => {
@@ -342,6 +749,43 @@ describe('independent validation of model stops', () => {
     )
     expect(result.kind).toBe('enter')
     expect(called).toBe(1)
+  })
+
+  it('denies an agent resume when resume validation is unavailable', async () => {
+    const h = new Harness()
+    h.current = goal({
+      phase: 'blocked',
+      activation: 'disarmed',
+      blockedReason: { code: 'validated-stop', message: 'Waiting for you: enter MFA' },
+    })
+    h.direct('m1', 'I logged in; continue')
+    h.model()
+    h.validator = async () => ({ kind: 'unavailable', detail: 'validator timed out' })
+    const result = await h.runtime.preTool(
+      {
+        name: 'update_goal',
+        agent: h.agent,
+        arguments: { action: 'resume' },
+      } as never,
+      async () => ({ kind: 'enter', messages: [] }) as never,
+    )
+    expect(result.kind).toBe('deny')
+    if (result.kind === 'deny') expect(result.reason).toContain('unavailable')
+    expect(h.current.phase).toBe('blocked')
+  })
+
+  it('maps round-limit status separately from waiting for the user', () => {
+    const h = new Harness()
+    h.current = goal({
+      phase: 'blocked',
+      blockedReason: { code: 'round-limit', message: 'cap' },
+    })
+    expect(h.runtime.service().status('session-1')).toEqual({ state: 'LIMIT_REACHED' })
+    h.current = goal({
+      phase: 'blocked',
+      blockedReason: { code: 'validated-stop', message: 'Waiting for you: enter MFA' },
+    })
+    expect(h.runtime.service().status('session-1')).toEqual({ state: 'WAITING_USER' })
   })
 })
 
@@ -489,6 +933,9 @@ describe('periodic independent audit', () => {
     expect(prompt).toContain('password/secret/2FA, payment, physical-world action')
     expect(prompt).toContain('8 goal rounds completed since the last audit')
     expect(prompt).toContain('Verdict "continue" is required for difficulty')
+    expect(prompt).toContain('Review findings, FAIL verdicts, missing tests')
+    expect(prompt).not.toContain('Completion with current evidence is also a stop')
+    expect(prompt).toContain('Completed work must use update_goal complete')
     expect(prompt).toContain('Fix flaky test')
     expect(prompt).toContain('write({"path":"a.ts"})')
     const message = correctiveMessage(continueVerdict, request.goal, request.diagnostics)
@@ -515,6 +962,29 @@ describe('periodic independent audit', () => {
       'unavailable',
     )
     expect(parseValidationVerdict('not json').kind).toBe('unavailable')
+    expect(parseResumeVerdict('{"verdict":"allow","reason":"login complete"}')).toEqual({
+      kind: 'allow',
+      reason: 'login complete',
+    })
+    expect(parseResumeVerdict('{"verdict":"deny","reason":"not confirmed"}')).toEqual({
+      kind: 'deny',
+      reason: 'not confirmed',
+    })
+    expect(parseResumeVerdict('{"verdict":"allow","reason":""}').kind).toBe('unavailable')
+    expect(parseResumeVerdict('continue').kind).toBe('unavailable')
+    const resumePrompt = buildValidationPrompt({
+      kind: 'resume',
+      agent: agent(),
+      goal: goal({
+        phase: 'blocked',
+        blockedReason: { code: 'validated-stop', message: 'Login required' },
+      }),
+      reason: 'Waiting for you: Login required',
+      diagnostics: [],
+      directMessages: ['I logged in; continue'],
+    })
+    expect(resumePrompt).toContain('I logged in; continue')
+    expect(resumePrompt).toContain('Verdict "allow" is valid ONLY when')
   })
 
   it('runs the production validator boundary on a fresh read-only preset', async () => {

@@ -93,14 +93,14 @@ describe('parseCompositionFragment', () => {
 
   it('accepts an approved Harness preset declaration with a preset- id', () => {
     const fragment = parseCompositionFragment(
-      "rows:\n  - id: preset-goal-reviewer\n    name: '@deepseek-ai/dsh-agent-preset'\n    config:\n      id: goal-reviewer\n      plugins: []\n",
+      "rows:\n  - id: preset-goal-validator\n    name: '@deepseek-ai/dsh-agent-preset'\n    config:\n      id: goal-validator\n      plugins: []\n",
       '@dsh-studio/plugin-example',
     )
     expect(fragment.rows).toEqual([
       {
-        id: 'preset-goal-reviewer',
+        id: 'preset-goal-validator',
         name: '@deepseek-ai/dsh-agent-preset',
-        config: { id: 'goal-reviewer', plugins: [] },
+        config: { id: 'goal-validator', plugins: [] },
       },
     ])
   })

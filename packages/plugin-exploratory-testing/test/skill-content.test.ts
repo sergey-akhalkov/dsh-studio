@@ -40,6 +40,13 @@ describe('exploratory testing skill content', () => {
     expect(skill).toContain('Line coverage and test counts are not goals')
   })
 
+  it('uses precise defect and stop wording without blocker labels', () => {
+    expect(skill.replace(/\s+/gu, ' ')).toContain('no workaround; release-stopping defect.')
+    expect(skill).not.toContain('release blocker')
+    expect(templates).toContain('<why the session ended: exit criteria met, timebox, stop reason>')
+    expect(templates).not.toContain('timebox, blocker>')
+  })
+
   it('makes the cycle change spec-less and allows the spec-less outcome', () => {
     expect(skill).toContain('`skip_specs: true`')
     expect(skill).toContain('must carry no')

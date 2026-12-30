@@ -58,7 +58,7 @@ describe('setup goal-loop composition', () => {
     )
   })
 
-  it('rejects the old supervisor rows and a low default round ceiling', () => {
+  it('rejects the removed goal rows and a low default round ceiling', () => {
     expect(() =>
       assertGoalComposition(`${valid}\n- id: dsh-studio-goal-continuity\n`, 'fixture'),
     ).toThrow(/removed dsh-studio-goal-continuity row is mounted/u)

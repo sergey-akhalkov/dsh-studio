@@ -202,7 +202,7 @@ Rejected candidates: `<area — reason it lost; area — reason>`.
 
 ## Exit
 
-`<why the session ended: exit criteria met, timebox, blocker>`
+`<why the session ended: exit criteria met, timebox, stop reason>`
 ```
 
 ## B: proposal.md
