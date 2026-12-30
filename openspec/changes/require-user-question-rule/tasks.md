@@ -40,7 +40,7 @@
 **Owns:** `packages/setup/node_modules/@dsh-studio/plugin-working-principles/**`,
 `openspec/changes/require-user-question-rule/**`
 
-- [ ] 2.1 Regenerate the setup-vendored plugin with `pnpm gen`; verify `pnpm gen:check` passes and
+- [x] 2.1 Regenerate the setup-vendored plugin with `pnpm gen`; verify `pnpm gen:check` passes and
   the vendored contract, manifest and locale match the source files.
 - [ ] 2.2 Seam simplification pass — inspect the merged change diff for duplicate mechanisms, state,
   rules or unnecessary adapters introduced by this change; remove them while keeping behavior,
