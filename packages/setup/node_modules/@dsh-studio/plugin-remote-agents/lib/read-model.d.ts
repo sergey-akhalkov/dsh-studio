@@ -284,7 +284,7 @@ export interface RemoteCommandOutcome {
     readonly message?: string;
     readonly result?: unknown;
 }
-export declare const REMOTE_SESSION_ACTIONS: readonly ["create", "prompt", "stop", "rename", "fork", "updateQueue", "resumeQueue", "selectModel", "command", "attachment", "search", "archive", "unarchive", "pin", "unpin", "reorder", "selectPreset", "presetComposed", "presetLabel", "upload", "uploadImage"];
+export declare const REMOTE_SESSION_ACTIONS: readonly ['create', 'prompt', 'stop', 'rename', 'fork', 'updateQueue', 'resumeQueue', 'selectModel', 'command', 'attachment', 'search', 'archive', 'unarchive', 'pin', 'unpin', 'reorder', 'selectPreset', 'presetComposed', 'presetLabel', 'upload', 'uploadImage'];
 export type RemoteSessionActionKind = (typeof REMOTE_SESSION_ACTIONS)[number];
 export interface RemoteSessionActionRequest {
     readonly action: RemoteSessionActionKind;

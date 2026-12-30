@@ -11,9 +11,9 @@ export interface PlacementSnapshot {
     readonly reason: string | null;
 }
 export declare const PLACEMENT_REASONS: {
-    readonly providerUnavailable: "automation placement service is unavailable while a cluster is configured";
-    readonly unknown: "cluster setup status is unknown";
-    readonly removedConfirmation: "cluster setup was removed; confirm standalone mode for this removal";
+    readonly providerUnavailable: 'automation placement service is unavailable while a cluster is configured';
+    readonly unknown: 'cluster setup status is unknown';
+    readonly removedConfirmation: 'cluster setup was removed; confirm standalone mode for this removal';
 };
 export declare function placementServiceAvailable(service: unknown): boolean;
 export interface LeadershipSnapshot {

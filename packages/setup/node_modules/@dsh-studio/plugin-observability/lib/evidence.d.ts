@@ -11,7 +11,7 @@ export { evaluateHypotheses, metricValue, parseHypotheses } from './hypotheses.j
 export { distribution, episodeWork, percentile, usageCoverage } from './metrics.js';
 export { scorecards, toolBin, weekStart } from './scorecards.js';
 /** The fixed observation windows of the performance investigation. */
-export declare const EVIDENCE_WINDOWS: readonly ["current", "previous", "recent", "historical"];
+export declare const EVIDENCE_WINDOWS: readonly ['current', 'previous', 'recent', 'historical'];
 /** One fixed observation window selector. */
 export type EvidenceWindowLabel = (typeof EVIDENCE_WINDOWS)[number];
 /** Whether a value is one of the accepted window selectors. */
