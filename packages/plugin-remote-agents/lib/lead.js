@@ -17,6 +17,7 @@ import { randomBytes } from 'node:crypto';
 import { consumeOwnerProof, isRecord, MeshRpcError, OwnerAuthorityError, OwnerAuthorityPolicy, ownerPayloadHash, RaftError, RaftNode, } from '@dsh-studio/mesh-core';
 import { applyBoardCommand, emptyBoardState, unsatisfiedTaskDependencies, } from './board.js';
 import { applyClusterCommand, ClusterError, createRemoteAgentsMembershipPolicy, initialClusterState, } from './cluster.js';
+import { applyPluginSettingsCommand, initialPluginSettingsState, } from './plugin-settings.js';
 const ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 function randomId() {
     return randomBytes(12).toString('hex');
@@ -31,7 +32,11 @@ function isNodeId(value) {
     return typeof value === 'string' && ID_PATTERN.test(value);
 }
 export function initialLeadReplicatedState(clusterId) {
-    return { ...initialClusterState(clusterId), board: emptyBoardState() };
+    return {
+        ...initialClusterState(clusterId),
+        board: emptyBoardState(),
+        pluginSettings: initialPluginSettingsState(),
+    };
 }
 /** Canonical owner-proof binding for binding or replacing the lead session. */
 export function leadBindProofBinding(clusterId, intent) {
@@ -134,10 +139,17 @@ export async function applyLeadReplicatedCommand(state, entry, config, verifier)
     if (isRecord(command) && command.type === 'board') {
         return applyReplicatedBoard(state, entry, command);
     }
+    if (isRecord(command) && command.type === 'plugin.settings.update') {
+        return await applyPluginSettingsCommand(state, entry, command, config, verifier);
+    }
     const next = await applyClusterCommand(state, entry, config, verifier);
     if (next === state)
         return state;
-    return { ...next, board: state.board };
+    return {
+        ...next,
+        board: state.board,
+        pluginSettings: state.pluginSettings,
+    };
 }
 function applyReplicatedBoard(state, entry, command) {
     const id = command.id;

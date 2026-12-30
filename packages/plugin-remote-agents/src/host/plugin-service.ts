@@ -1,5 +1,14 @@
 /** Narrow cluster service exposed to other Host plugins. */
+import { randomUUID } from 'node:crypto'
+import type { OwnerProof } from '@dsh-studio/mesh-core'
 import { ClusterError } from './cluster.js'
+import {
+  isPluginSettingsNamespace,
+  type PluginSettingsEntry,
+  type PluginSettingsState,
+  pluginSettingsProofBinding,
+  validatePluginSettingsUpdate,
+} from './plugin-settings.js'
 
 export type ClusterCapabilityMode = 'normal' | 'emergency' | 'none'
 
@@ -53,6 +62,9 @@ export interface ClusterPluginServiceHost {
     method: string,
     handler: (params: unknown, from: string) => Promise<unknown>,
   ): () => void
+  pluginSettingsState?(): PluginSettingsState | undefined
+  propose?(command: unknown): Promise<unknown>
+  now?(): number
 }
 
 export interface ClusterPluginServiceOptions {
@@ -62,6 +74,14 @@ export interface ClusterPluginServiceOptions {
 
 export interface CallCurrentWriterOptions {
   readonly timeoutMs?: number
+}
+
+export interface PluginSettingsWriteInput {
+  readonly namespace: string
+  readonly schemaVersion: number
+  readonly value: unknown
+  readonly expectedRevision: number
+  readonly proof: OwnerProof
 }
 
 interface RegisteredRpc {
@@ -170,6 +190,69 @@ export class ClusterPluginService {
     if (explicit !== undefined) return explicit.ownerNodeId
     const base = this.host.status()
     return base.configured ? base.leaderId : null
+  }
+
+  getPluginSettings<T = unknown>(namespace: string): PluginSettingsEntry<T> | undefined {
+    if (!isPluginSettingsNamespace(namespace)) {
+      throw new ClusterError('invalid-request', 'plugin settings namespace is invalid')
+    }
+    const entry = this.host.pluginSettingsState?.()?.entries[namespace]
+    return entry === undefined ? undefined : (JSON.parse(JSON.stringify(entry)) as PluginSettingsEntry<T>)
+  }
+
+  async setPluginSettings(input: PluginSettingsWriteInput): Promise<PluginSettingsEntry> {
+    const base = this.host.status()
+    if (
+      !base.configured ||
+      base.clusterId === null ||
+      base.nodeId === null ||
+      this.host.propose === undefined ||
+      this.host.now === undefined
+    ) {
+      throw new ClusterError('not-configured', 'cluster plugin service is not available')
+    }
+    validatePluginSettingsUpdate(
+      input.namespace,
+      input.schemaVersion,
+      input.value,
+      input.expectedRevision,
+    )
+    const subject = {
+      namespace: input.namespace,
+      schemaVersion: input.schemaVersion,
+      value: input.value,
+      expectedRevision: input.expectedRevision,
+    }
+    const currentRevision =
+      this.host.pluginSettingsState?.()?.entries[input.namespace]?.revision ?? 0
+    if (input.expectedRevision !== currentRevision) {
+      throw new ClusterError('conflict', 'plugin settings revision is stale')
+    }
+    const binding = pluginSettingsProofBinding(base.clusterId, subject, base.nodeId)
+    const proof = input.proof
+    if (
+      typeof proof !== 'object' ||
+      proof === null ||
+      proof.action !== binding.action ||
+      proof.targetNode !== binding.targetNode ||
+      proof.payloadHash !== binding.payloadHash
+    ) {
+      throw new ClusterError('binding-mismatch', 'owner proof does not match this settings update')
+    }
+    await this.host.propose({
+      type: 'plugin.settings.update',
+      id: `settings-${randomUUID()}`,
+      clusterId: base.clusterId,
+      actorNodeId: base.nodeId,
+      ...subject,
+      at: this.host.now(),
+      proof,
+    })
+    const next = this.host.pluginSettingsState?.()?.entries[input.namespace]
+    if (next === undefined || next.revision <= currentRevision) {
+      throw new ClusterError('proposal-rejected', 'plugin settings update was rejected')
+    }
+    return JSON.parse(JSON.stringify(next)) as PluginSettingsEntry
   }
 
   registerPeerRpc(method: string, handler: ClusterPeerRpcHandler): () => void {

@@ -351,6 +351,15 @@ export class RemoteAgentsHostRuntime {
                 authorizePeer: (nodeId) => this.cluster.assertPeerAuthorized(nodeId),
                 requestPeer: (nodeId, method, params, timeoutMs) => this.requestPeer(nodeId, method, params, timeoutMs),
                 registerInbound: (method, handler) => this.registerPluginInbound(method, handler),
+                pluginSettingsState: () => this.cluster.replicationHost?.state?.pluginSettings,
+                propose: (command) => {
+                    const host = this.cluster.replicationHost;
+                    if (host === undefined) {
+                        return Promise.reject(new ClusterError('leader-unavailable', 'cluster service is not running'));
+                    }
+                    return host.propose(command);
+                },
+                now: () => this.options.wallClock?.() ?? Date.now(),
             },
         });
         this.onboarding = new RemoteJoinCoordinator({

@@ -1,3 +1,5 @@
+import type { OwnerProof } from '@dsh-studio/mesh-core';
+import { type PluginSettingsEntry, type PluginSettingsState } from './plugin-settings.js';
 export type ClusterCapabilityMode = 'normal' | 'emergency' | 'none';
 /** Last known fixed owner for one capability. Null means no permitted owner. */
 export interface ClusterCapabilityOwnership {
@@ -38,6 +40,9 @@ export interface ClusterPluginServiceHost {
     authorizePeer(nodeId: string): void;
     requestPeer<T>(nodeId: string, method: string, params: unknown, timeoutMs?: number): Promise<T>;
     registerInbound(method: string, handler: (params: unknown, from: string) => Promise<unknown>): () => void;
+    pluginSettingsState?(): PluginSettingsState | undefined;
+    propose?(command: unknown): Promise<unknown>;
+    now?(): number;
 }
 export interface ClusterPluginServiceOptions {
     readonly host: ClusterPluginServiceHost;
@@ -45,6 +50,13 @@ export interface ClusterPluginServiceOptions {
 }
 export interface CallCurrentWriterOptions {
     readonly timeoutMs?: number;
+}
+export interface PluginSettingsWriteInput {
+    readonly namespace: string;
+    readonly schemaVersion: number;
+    readonly value: unknown;
+    readonly expectedRevision: number;
+    readonly proof: OwnerProof;
 }
 /**
  * Public host-plugin seam. It exposes read-only cluster observations, a single
@@ -69,6 +81,8 @@ export declare class ClusterPluginService {
     /** Trusted runtime policy updates the current capability owner; plugins only read it. */
     updateCapabilityOwnership(ownership: ClusterCapabilityOwnership): void;
     currentWriter(capability?: string): string | null;
+    getPluginSettings<T = unknown>(namespace: string): PluginSettingsEntry<T> | undefined;
+    setPluginSettings(input: PluginSettingsWriteInput): Promise<PluginSettingsEntry>;
     registerPeerRpc(method: string, handler: ClusterPeerRpcHandler): () => void;
     callCurrentWriter<T>(capability: string, method: string, params: unknown, options?: CallCurrentWriterOptions): Promise<T>;
     private notify;

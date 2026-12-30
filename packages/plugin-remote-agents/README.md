@@ -66,3 +66,17 @@ authenticated the sender as its own node id, that node is trusted and not revoke
 cluster is configured; otherwise the handler never runs. Errors use `ClusterError` codes such as
 `leader-unavailable`, `invalid-request`, `not-configured`, `unknown-node`, `node-revoked`, and
 `forbidden`.
+
+### Replicated plugin settings
+
+`getPluginSettings(namespace)` returns the current versioned entry (`namespace`, `schemaVersion`,
+`value`, `revision`, `updatedAt`, `updatedBy`) or undefined. `setPluginSettings({ namespace,
+schemaVersion, value, expectedRevision, proof })` requires the active leader Host, a complete JSON
+object value, and an owner-device proof bound with `pluginSettingsProofBinding` (`action:
+plugin.settings.update`, target `clusterId`, payload hash over namespace, schema version, complete
+value, expected revision and acting node). The update is replicated through the shared Raft log;
+every node validates it again, consumes the proof id once, increments the namespace revision, and a
+later-joined node receives the current entry from replicated state. Stale revisions fail with
+`conflict`; a proof or command rejected by the reducer fails with `proposal-rejected`. Settings
+must not carry credential fields or credential-shaped values, machine-local paths/ports/roots, or
+non-JSON data; validation errors name the field path without echoing the rejected value.

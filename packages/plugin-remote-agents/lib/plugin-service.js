@@ -1,5 +1,7 @@
 /** Narrow cluster service exposed to other Host plugins. */
+import { randomUUID } from 'node:crypto';
 import { ClusterError } from './cluster.js';
+import { isPluginSettingsNamespace, pluginSettingsProofBinding, validatePluginSettingsUpdate, } from './plugin-settings.js';
 const PLUGIN_RPC_METHOD = /^plugin\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$/;
 const MAX_PLUGIN_RPC_METHOD_LENGTH = 128;
 const DEFAULT_POLL_INTERVAL_MS = 200;
@@ -90,6 +92,57 @@ export class ClusterPluginService {
             return explicit.ownerNodeId;
         const base = this.host.status();
         return base.configured ? base.leaderId : null;
+    }
+    getPluginSettings(namespace) {
+        if (!isPluginSettingsNamespace(namespace)) {
+            throw new ClusterError('invalid-request', 'plugin settings namespace is invalid');
+        }
+        const entry = this.host.pluginSettingsState?.()?.entries[namespace];
+        return entry === undefined ? undefined : JSON.parse(JSON.stringify(entry));
+    }
+    async setPluginSettings(input) {
+        const base = this.host.status();
+        if (!base.configured ||
+            base.clusterId === null ||
+            base.nodeId === null ||
+            this.host.propose === undefined ||
+            this.host.now === undefined) {
+            throw new ClusterError('not-configured', 'cluster plugin service is not available');
+        }
+        validatePluginSettingsUpdate(input.namespace, input.schemaVersion, input.value, input.expectedRevision);
+        const subject = {
+            namespace: input.namespace,
+            schemaVersion: input.schemaVersion,
+            value: input.value,
+            expectedRevision: input.expectedRevision,
+        };
+        const currentRevision = this.host.pluginSettingsState?.()?.entries[input.namespace]?.revision ?? 0;
+        if (input.expectedRevision !== currentRevision) {
+            throw new ClusterError('conflict', 'plugin settings revision is stale');
+        }
+        const binding = pluginSettingsProofBinding(base.clusterId, subject, base.nodeId);
+        const proof = input.proof;
+        if (typeof proof !== 'object' ||
+            proof === null ||
+            proof.action !== binding.action ||
+            proof.targetNode !== binding.targetNode ||
+            proof.payloadHash !== binding.payloadHash) {
+            throw new ClusterError('binding-mismatch', 'owner proof does not match this settings update');
+        }
+        await this.host.propose({
+            type: 'plugin.settings.update',
+            id: `settings-${randomUUID()}`,
+            clusterId: base.clusterId,
+            actorNodeId: base.nodeId,
+            ...subject,
+            at: this.host.now(),
+            proof,
+        });
+        const next = this.host.pluginSettingsState?.()?.entries[input.namespace];
+        if (next === undefined || next.revision <= currentRevision) {
+            throw new ClusterError('proposal-rejected', 'plugin settings update was rejected');
+        }
+        return JSON.parse(JSON.stringify(next));
     }
     registerPeerRpc(method, handler) {
         if (typeof method !== 'string' ||

@@ -57,6 +57,11 @@ import {
   createRemoteAgentsMembershipPolicy,
   initialClusterState,
 } from './cluster.js'
+import {
+  applyPluginSettingsCommand,
+  initialPluginSettingsState,
+  type PluginSettingsState,
+} from './plugin-settings.js'
 
 const ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/
 
@@ -111,10 +116,15 @@ function isNodeId(value: unknown): value is string {
 /** Complete remote-agents replicated state: cluster trust slice plus board/lead binding. */
 export interface LeadReplicatedState extends ClusterReplicatedState {
   readonly board: BoardState
+  readonly pluginSettings: PluginSettingsState
 }
 
 export function initialLeadReplicatedState(clusterId: string): LeadReplicatedState {
-  return { ...initialClusterState(clusterId), board: emptyBoardState() }
+  return {
+    ...initialClusterState(clusterId),
+    board: emptyBoardState(),
+    pluginSettings: initialPluginSettingsState(),
+  }
 }
 
 /** Bound lead session for the current leader term and lease epoch. */
@@ -288,9 +298,16 @@ export async function applyLeadReplicatedCommand(
   if (isRecord(command) && command.type === 'board') {
     return applyReplicatedBoard(state, entry, command)
   }
+  if (isRecord(command) && command.type === 'plugin.settings.update') {
+    return await applyPluginSettingsCommand(state, entry, command, config, verifier)
+  }
   const next = await applyClusterCommand(state, entry, config, verifier)
   if (next === state) return state
-  return { ...(next as ClusterReplicatedState), board: state.board }
+  return {
+    ...(next as ClusterReplicatedState),
+    board: state.board,
+    pluginSettings: state.pluginSettings,
+  }
 }
 
 function applyReplicatedBoard(
