@@ -43,6 +43,7 @@ import { workspaceViewAccountKeys } from '../workspace-view.ts'
 const NOOP_SUBSCRIBE = () => () => undefined
 const EMPTY_PCS: readonly RemotePcView[] = []
 const EMPTY_ORDER = { version: 1 as const, groups: [] as const }
+const EMPTY_EXPANSION: Readonly<Record<string, boolean>> = {}
 
 /** Pause between the latest keystroke and a Host content-search request. */
 const SEARCH_DEBOUNCE_MS = 150
@@ -1321,7 +1322,19 @@ export function WorkspaceBrowser({
   // Persisted view blobs written before the archived filter existed rehydrate
   // without the field; they read as the default hide-archived view.
   const archivedFilter = useStore(s => s.archivedFilter ?? 'default')
-  const groupExpansion = useStore(s => s.groupExpansion)
+  const stockGroupExpansion = useStore(s => s.groupExpansion)
+  const remoteExpansion = useSyncExternalStore(
+    native?.remoteExpansion.subscribe ?? NOOP_SUBSCRIBE,
+    native?.remoteExpansion.getSnapshot ?? (() => EMPTY_EXPANSION),
+  )
+  const groupExpansion = useMemo(
+    () => ({ ...stockGroupExpansion, ...remoteExpansion }),
+    [stockGroupExpansion, remoteExpansion],
+  )
+  const setGroupExpanded = useCallback((key: string, expanded: boolean): void => {
+    if (native?.isRemoteWorkspaceId(key) === true) native.remoteExpansion.set(key, expanded)
+    else actions.setGroupExpanded(key, expanded)
+  }, [actions, native])
   const sessionOrderByAccount = useStore(s => s.sessionOrderByAccount)
   // Archived sessions are not openable: the row stays visible under the
   // filter but a click explains instead of navigating.
@@ -1419,6 +1432,14 @@ export function WorkspaceBrowser({
       [UNGROUPED_KEY, FLAT_SESSION_ORDER_KEY],
     ))
   }, [actions.retainAccountKeys, workspacePhase, storedWorkspaces])
+  useEffect(() => {
+    if (native === undefined) return
+    const legacy: Record<string, boolean> = {}
+    for (const [key, expanded] of Object.entries(stockGroupExpansion)) {
+      if (native.isRemoteWorkspaceId(key)) legacy[key] = expanded
+    }
+    native.remoteExpansion.seed(legacy)
+  }, [native, stockGroupExpansion])
   useEffect(() => {
     if (list.phase !== 'ready' || workspaceReady || orderBy !== 'manual' || currentBlank === undefined) return
     // A first prompt can end blank pinning before the Workspace baseline arrives.
@@ -1877,7 +1898,7 @@ export function WorkspaceBrowser({
               nestWorkspaces={groupBy === 'workspace-tree'}
               animationResetKey={`${groupBy}/${orderBy}/${archivedFilter}`}
               groupExpansion={groupExpansion}
-              setGroupExpanded={actions.setGroupExpanded}
+              setGroupExpanded={setGroupExpanded}
               setSessionOrder={saveSessionOrder}
               rowState={rowState}
               onLeaveArchivedOnly={leaveArchivedOnly}

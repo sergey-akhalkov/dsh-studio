@@ -2853,6 +2853,7 @@ window.__ModuleLoader__.load({
     var NOOP_SUBSCRIBE = () => () => void 0;
     var EMPTY_PCS = [];
     var EMPTY_ORDER = { version: 1, groups: [] };
+    var EMPTY_EXPANSION = {};
     var SEARCH_DEBOUNCE_MS = 150;
     var SEARCH_QUERY_MAX_CODE_UNITS = 500;
     var SESSION_WATERMARK_BASE = 5;
@@ -3878,7 +3879,19 @@ window.__ModuleLoader__.load({
       const groupBy = useStore((s) => s.groupBy);
       const orderBy = useStore((s) => s.orderBy);
       const archivedFilter = useStore((s) => s.archivedFilter ?? "default");
-      const groupExpansion = useStore((s) => s.groupExpansion);
+      const stockGroupExpansion = useStore((s) => s.groupExpansion);
+      const remoteExpansion = (0, import_react5.useSyncExternalStore)(
+        native?.remoteExpansion.subscribe ?? NOOP_SUBSCRIBE,
+        native?.remoteExpansion.getSnapshot ?? (() => EMPTY_EXPANSION)
+      );
+      const groupExpansion = (0, import_react5.useMemo)(
+        () => ({ ...stockGroupExpansion, ...remoteExpansion }),
+        [stockGroupExpansion, remoteExpansion]
+      );
+      const setGroupExpanded = (0, import_react5.useCallback)((key, expanded) => {
+        if (native?.isRemoteWorkspaceId(key) === true) native.remoteExpansion.set(key, expanded);
+        else actions.setGroupExpanded(key, expanded);
+      }, [actions, native]);
       const sessionOrderByAccount = useStore((s) => s.sessionOrderByAccount);
       const guardedOpen = (0, import_react5.useCallback)((sessionId) => {
         if (archivedSessionIds.includes(sessionId)) {
@@ -3971,6 +3984,14 @@ window.__ModuleLoader__.load({
           [UNGROUPED_KEY, FLAT_SESSION_ORDER_KEY]
         ));
       }, [actions.retainAccountKeys, workspacePhase, storedWorkspaces]);
+      (0, import_react5.useEffect)(() => {
+        if (native === void 0) return;
+        const legacy = {};
+        for (const [key, expanded] of Object.entries(stockGroupExpansion)) {
+          if (native.isRemoteWorkspaceId(key)) legacy[key] = expanded;
+        }
+        native.remoteExpansion.seed(legacy);
+      }, [native, stockGroupExpansion]);
       (0, import_react5.useEffect)(() => {
         if (list.phase !== "ready" || workspaceReady || orderBy !== "manual" || currentBlank === void 0) return;
         const changed = {};
@@ -4409,7 +4430,7 @@ window.__ModuleLoader__.load({
                   nestWorkspaces: groupBy === "workspace-tree",
                   animationResetKey: `${groupBy}/${orderBy}/${archivedFilter}`,
                   groupExpansion,
-                  setGroupExpanded: actions.setGroupExpanded,
+                  setGroupExpanded,
                   setSessionOrder: saveSessionOrder,
                   rowState,
                   onLeaveArchivedOnly: leaveArchivedOnly,
@@ -4724,6 +4745,64 @@ window.__ModuleLoader__.load({
       };
     }
 
+    // packages/plugin-remote-agents/src/client/native-workspaces/workspace-expansion.ts
+    var REMOTE_EXPANSION_STORAGE_KEY = "dsh.remoteAgents.workspaceExpansion.v1";
+    var EMPTY = {};
+    function parseRemoteExpansion(raw) {
+      let value = raw;
+      if (typeof raw === "string") {
+        try {
+          value = JSON.parse(raw);
+        } catch {
+          return EMPTY;
+        }
+      }
+      if (typeof value !== "object" || value === null || Array.isArray(value)) return EMPTY;
+      const state = {};
+      for (const [workspaceId, expanded] of Object.entries(value)) {
+        if (workspaceId !== "" && typeof expanded === "boolean") state[workspaceId] = expanded;
+      }
+      return state;
+    }
+    function createRemoteExpansionStore(storage, key = REMOTE_EXPANSION_STORAGE_KEY) {
+      let state = EMPTY;
+      try {
+        const raw = storage?.getItem(key) ?? null;
+        if (raw !== null) state = parseRemoteExpansion(raw);
+      } catch {
+        state = EMPTY;
+      }
+      const listeners = /* @__PURE__ */ new Set();
+      const publish = (next) => {
+        state = next;
+        try {
+          storage?.setItem(key, JSON.stringify(state));
+        } catch {
+        }
+        for (const listener of [...listeners]) listener();
+      };
+      return {
+        getSnapshot: () => state,
+        subscribe: (listener) => {
+          listeners.add(listener);
+          return () => {
+            listeners.delete(listener);
+          };
+        },
+        set: (workspaceId, expanded) => {
+          if (state[workspaceId] === expanded) return;
+          publish({ ...state, [workspaceId]: expanded });
+        },
+        seed: (entries) => {
+          const missing = Object.entries(entries).filter(
+            ([workspaceId, expanded]) => workspaceId !== "" && typeof expanded === "boolean" && !Object.hasOwn(state, workspaceId)
+          );
+          if (missing.length === 0) return;
+          publish({ ...state, ...Object.fromEntries(missing) });
+        }
+      };
+    }
+
     // packages/plugin-remote-agents/src/client/native-workspaces/register.tsx
     var import_jsx_runtime8 = require("react/jsx-runtime");
     function pcRole(nodeId, host, peer) {
@@ -4752,10 +4831,12 @@ window.__ModuleLoader__.load({
       };
       syncPcs();
       const orderStore = createPresentationOrderStore(browserOrderStorage());
+      const remoteExpansion = createRemoteExpansionStore(browserOrderStorage());
       const runtime = {
         t,
         pcSource,
         orderStore,
+        remoteExpansion,
         splitWorkspaces: (items) => splitRemoteWorkspaces(items),
         displayTitle: remoteWorkspaceDisplayTitle,
         isRemoteWorkspaceId: (workspaceId) => typeof workspaceId === "string" && workspaceId.startsWith("rw-"),

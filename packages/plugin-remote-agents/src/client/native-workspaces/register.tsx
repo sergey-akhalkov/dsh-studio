@@ -14,6 +14,7 @@ import { browserOrderStorage, createPresentationOrderStore } from './presentatio
 import type { NativeWorkspacesRuntime, RemotePcView } from './runtime.ts'
 import { createWorkspaceShortcutControls } from './stock/shortcuts.ts'
 import { createWorkspaceViewStore } from './stock/stores.ts'
+import { createRemoteExpansionStore } from './workspace-expansion.js'
 import { remoteWorkspaceDisplayTitle, splitRemoteWorkspaces } from './workspace-view.js'
 
 export { remoteWorkspaceDisplayTitle, splitRemoteWorkspaces } from './workspace-view.js'
@@ -58,10 +59,12 @@ export function createNativeWorkspacesRuntime(options: {
   }
   syncPcs()
   const orderStore = createPresentationOrderStore(browserOrderStorage())
+  const remoteExpansion = createRemoteExpansionStore(browserOrderStorage())
   const runtime: NativeWorkspacesRuntime = {
     t,
     pcSource,
     orderStore,
+    remoteExpansion,
     splitWorkspaces: (items) => splitRemoteWorkspaces(items),
     displayTitle: remoteWorkspaceDisplayTitle,
     isRemoteWorkspaceId: (workspaceId) =>
