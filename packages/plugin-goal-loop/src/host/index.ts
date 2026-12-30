@@ -1473,9 +1473,9 @@ export class GoalLoopRuntime {
     },
     next: () => Promise<PreStepDecision>,
   ): Promise<PreStepDecision> {
+    let candidates: ScheduleReminder[] = []
     try {
       if (payload.signal?.aborted === true) return next()
-      const candidates: ScheduleReminder[] = []
       for (const raw of payload.messages) {
         if (typeof raw !== 'object' || raw === null) continue
         const message = raw as { source?: { kind?: unknown }; content?: unknown }
@@ -1501,6 +1501,7 @@ export class GoalLoopRuntime {
       }
     } catch (error) {
       this.host.logger?.warn?.(`goal-loop: duplicate schedule guard failed: ${messageOf(error)}`)
+      if (candidates.length > 0) return { kind: 'reject' }
     }
     return next()
   }
@@ -1597,6 +1598,7 @@ export class GoalLoopRuntime {
     status(sessionId: string): { state: string; attemptId?: string }
     notify(sessionId: string, event: { kind?: string }): Promise<void>
     continuation(sessionId: string): Promise<GoalContinuationState>
+    classify(events: readonly unknown[]): GoalContinuationState
   } {
     return {
       status: (sessionId) => {
@@ -1669,6 +1671,7 @@ export class GoalLoopRuntime {
           phase: goal.phase,
         }
       },
+      classify: (events) => classifyGoalContinuation(events as readonly SessionEvent[]),
     }
   }
 

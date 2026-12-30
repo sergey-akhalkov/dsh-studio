@@ -1488,6 +1488,27 @@ describe('scheduled automation goals', () => {
     expect(h.created).toEqual([])
   })
 
+  it('rejects a target-new delivery when durable history cannot be checked', async () => {
+    const h = new Harness()
+    await flush()
+    h.failReadEvents = 1
+    h.scheduleKinds.set('task-1', 'new')
+    const reminder = {
+      source: { kind: 'schedule' },
+      content: [{ type: 'text', text: reminderText('task-1', 'Do the work') }],
+    }
+    let forwarded = 0
+    const decision = await h.runtime.onPreStep(
+      { agent: h.agent, messages: [reminder] },
+      async () => {
+        forwarded += 1
+        return { kind: 'enter', messages: [] }
+      },
+    )
+    expect(decision).toEqual({ kind: 'reject' })
+    expect(forwarded).toBe(0)
+  })
+
   it('applies durable classification to an already-attached restored agent', async () => {
     const stopped = new Harness()
     stopped.current = goal({ phase: 'active', activation: 'disarmed' })
