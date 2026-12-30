@@ -20,3 +20,14 @@
 - `DSH_SKIP_UPDATE=1 pnpm build` — built 27 workspace packages against DSH 0.4.0-rc.2 and wrote 12 client bundles.
 - `DSH_SKIP_UPDATE=1 pnpm gen` after build — refreshed the vendored plugin build; `DSH_SKIP_UPDATE=1 pnpm gen:check` — 999 generated files match.
 - Committed generated/vendored changes in `4ae970567`; `git diff --exit-code` is clean after staging/commit.
+
+## 3.5 Full gate
+
+- First `DSH_SKIP_UPDATE=1 pnpm check` caught four format errors in lane files and a stale policy-guard fixture path in `scripts/test/openspec.test.ts` that still read deleted `archive-route.test.ts`. Fixed formatting in `60a2b50ac` and pointed the guard tests at existing `panel.test.ts` in `310154994`. (A one-off Telegram mesh emergency hub test failure did not reproduce alone or in the final full run.)
+- Final `DSH_SKIP_UPDATE=1 pnpm check` — exit 0: typecheck, lint, build (27 workspace packages, 12 client bundles), full Vitest `337 passed | 1 skipped` files and `4282 passed | 5 skipped` tests.
+- `DSH_SKIP_UPDATE=1 pnpm verify:changed` — exit 0: static checks plus affected tests `200 passed` files, `2514 passed | 3 skipped` tests.
+- `DSH_SKIP_UPDATE=1 pnpm gen:check` — exit 0: 999 generated files match (27 plugins, 1 library).
+- `DSH_SKIP_UPDATE=1 pnpm validate:repo` — exit 0: 2462 files scanned, 27 plugin packages, AGENTS.md 13275 bytes (budget 16000), no problems.
+- `git diff --exit-code` — clean.
+- `openspec validate --specs` — exit 0: 33 passed, 0 failed (existing long-requirement warnings only).
+- `openspec validate archive-command-third-pr --strict` — exit 0: `Change 'archive-command-third-pr' is valid`.
