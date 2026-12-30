@@ -19,6 +19,7 @@ export interface ResolvedConfig {
     readonly repositories?: readonly string[];
     readonly standaloneConfirmedFor?: string;
     readonly remoteAgentsStateDir: string;
+    readonly remoteAgentsStateDirExplicit: boolean;
     readonly dshHome: string;
 }
 /** Read a live volatile field reference or a plain value. */

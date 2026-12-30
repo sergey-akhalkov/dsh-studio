@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { apply } from '../../src/host/index.ts'
 import { classifyDisposal, type LoaderEntryLike } from '../../src/host/lifecycle.ts'
 import { bootstrapPrompt, taskTitleFor } from '../../src/host/prompts.ts'
-import { canonicalRepositoryId } from '../../src/host/repositories.ts'
+import { canonicalRepositoryId, type GitRunner } from '../../src/host/repositories.ts'
 import {
   createDependenciesHost,
   type DependenciesRuntime,
@@ -461,6 +461,143 @@ describe('Dependencies task provisioning and lifecycle', () => {
     expect(world.schedule.tasks.map((task) => task.id)).toEqual([userTask.id])
     expect(world.placement?.clearCalls).toContain(bindingA?.taskId)
     expect(readBindings(world.stateDir)).toEqual([])
+  })
+
+  it('keeps owned tasks through a transient workspace registry failure', async () => {
+    const world = makeWorld({ configured: 'cluster' })
+    await world.host.start()
+    const originalBindings = readBindings(world.stateDir)
+    const originalTaskIds = originalBindings.map((binding) => binding.taskId)
+    expect(originalBindings).toHaveLength(2)
+
+    world.fake.setService('workspaceRegistry', {
+      list: () => {
+        throw new Error('workspace registry offline')
+      },
+    })
+    await world.host.reconcile()
+
+    expect(world.schedule.tasks).toHaveLength(2)
+    expect(world.schedule.tasks.every((task) => task.status === 'active')).toBe(true)
+    expect(readBindings(world.stateDir).map((binding) => binding.taskId)).toEqual(originalTaskIds)
+    expect(world.schedule.creates).toHaveLength(2)
+
+    world.fake.setService('workspaceRegistry', registryOf(defaultRepos))
+    await world.host.reconcile()
+    expect(world.schedule.creates).toHaveLength(2)
+    expect(world.schedule.tasks.map((task) => task.id)).toEqual(originalTaskIds)
+    expect(readBindings(world.stateDir).map((binding) => binding.taskId)).toEqual(originalTaskIds)
+  })
+
+  it('keeps owned tasks when Git probing fails or the checkout is missing', async () => {
+    let mode: 'ok' | 'throw' | 'missing' | 'non-git' = 'ok'
+    const probe: GitRunner = async (cwd, args) => {
+      if (mode === 'throw') throw new Error('git is unavailable')
+      if (mode === 'missing') {
+        return {
+          code: 128,
+          stdout: '',
+          stderr: 'fatal: cannot change to path: No such file or directory',
+        }
+      }
+      if (mode === 'non-git') {
+        return { code: 128, stdout: '', stderr: 'fatal: not a git repository' }
+      }
+      return defaultGit()(cwd, args)
+    }
+    const world = makeWorld({ configured: 'cluster', git: probe })
+    await world.host.start()
+    const originalBindings = readBindings(world.stateDir)
+    const originalTaskIds = originalBindings.map((binding) => binding.taskId)
+    expect(originalTaskIds).toHaveLength(2)
+
+    for (const nextMode of ['throw', 'missing', 'non-git'] as const) {
+      mode = nextMode
+      await world.host.reconcile()
+      expect(world.schedule.tasks).toHaveLength(2)
+      expect(world.schedule.tasks.every((task) => task.status === 'active')).toBe(true)
+      expect(world.schedule.task(originalTaskIds[0] as string)).toBeDefined()
+      expect(world.schedule.task(originalTaskIds[1] as string)).toBeDefined()
+      expect(readBindings(world.stateDir).map((binding) => binding.taskId)).toEqual(originalTaskIds)
+      expect(world.schedule.creates).toHaveLength(2)
+      expect(world.schedule.edits).toHaveLength(0)
+    }
+
+    mode = 'ok'
+    await world.host.reconcile()
+    expect(world.schedule.creates).toHaveLength(2)
+    expect(world.schedule.tasks.map((task) => task.id)).toEqual(originalTaskIds)
+    expect(readBindings(world.stateDir).map((binding) => binding.taskId)).toEqual(originalTaskIds)
+  })
+
+  it('uses the active placement service or Remote agents row stateDir', async () => {
+    const serviceRoot = tempDir()
+    const serviceDir = join(serviceRoot, 'custom-remote')
+    configureCluster(serviceDir)
+    const serviceSchedule = new FakeSchedule()
+    const servicePlacement = new FakePlacement(serviceSchedule)
+    servicePlacement.stateDir = serviceDir
+    const serviceFake = createFakeContext({
+      schedule: serviceSchedule,
+      placement: servicePlacement,
+      workspaceRegistry: registryOf(defaultRepos),
+    })
+    const serviceHost = createDependenciesHost(
+      serviceFake.ctx,
+      {},
+      {
+        stateDir: join(serviceRoot, 'dependencies'),
+        now: () => FIXED_NOW,
+        timeZone: 'UTC',
+        git: defaultGit(),
+        log: () => undefined,
+        home: serviceRoot,
+        env: { DSH_HOME: join(serviceRoot, 'dsh-home') },
+      },
+    )
+    await serviceHost.start()
+    expect((await serviceHost.status()).placement.mode).toBe('cluster')
+    expect(servicePlacement.createCalls).toHaveLength(2)
+
+    const loaderRoot = tempDir()
+    const loaderDir = join(loaderRoot, 'custom-remote')
+    configureCluster(loaderDir)
+    const loaderSchedule = new FakeSchedule()
+    const loaderFake = createFakeContext({
+      schedule: loaderSchedule,
+      workspaceRegistry: registryOf(defaultRepos),
+    })
+    loaderFake.setService('loader', {
+      entries: () => [
+        {
+          options: {
+            id: 'dsh-studio-remote-agents',
+            config: { stateDir: loaderDir },
+          },
+        },
+      ],
+    })
+    const loaderHost = createDependenciesHost(
+      loaderFake.ctx,
+      {},
+      {
+        stateDir: join(loaderRoot, 'dependencies'),
+        now: () => FIXED_NOW,
+        timeZone: 'UTC',
+        git: defaultGit(),
+        log: () => undefined,
+        home: loaderRoot,
+        env: { DSH_HOME: join(loaderRoot, 'dsh-home') },
+      },
+    )
+    await loaderHost.start()
+    const loaderStatus = await loaderHost.status()
+    expect(loaderStatus.placement).toMatchObject({
+      status: 'configured',
+      mode: 'blocked',
+      providerAvailable: false,
+    })
+    expect(loaderSchedule.tasks).toHaveLength(0)
   })
 
   it('pauses on placement loss and resumes when placement returns', async () => {

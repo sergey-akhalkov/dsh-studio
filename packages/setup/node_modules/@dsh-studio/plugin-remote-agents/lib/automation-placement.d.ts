@@ -101,6 +101,7 @@ export interface PlacementSuppressionObservation {
     readonly recordedAt: string;
 }
 export interface AutomationPlacementService {
+    readonly stateDir: string;
     createLeaderTask(request: ScheduleCreateRequestLike): Promise<ScheduleTaskLike>;
     setLeaderOnly(taskId: string): Promise<void>;
     clear(taskId: string): Promise<void>;

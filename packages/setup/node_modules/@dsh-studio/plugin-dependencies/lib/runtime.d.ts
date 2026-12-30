@@ -70,6 +70,7 @@ export interface ScheduleApi {
     }): Promise<unknown>;
 }
 export interface AutomationPlacementServiceLike {
+    readonly stateDir?: string;
     createLeaderTask(request: ScheduleCreateRequest): Promise<ScheduleTask>;
     setLeaderOnly(taskId: string): Promise<void>;
     clear(taskId: string): Promise<void>;
@@ -183,6 +184,10 @@ export declare class DependenciesRuntime {
     private workspaceRegistry;
     private sessionLiveDefault;
     private setupStatus;
+    private remoteAgentsStateDirFromLoader;
+    /** Follow the active placement service or the Remote agents row configuration. */
+    private remoteAgentsStateDir;
+    private normalizeUnavailableRepositories;
     /** Record the current Host process start and reconcile owned tasks. */
     start(): Promise<void>;
     /** Record a clean Host stop for this process interval. */

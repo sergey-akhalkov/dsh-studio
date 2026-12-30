@@ -79,4 +79,31 @@ describe('Dependencies Host cleanup', () => {
     expect(keys).not.toContain('readInventory')
     expect(keys).not.toContain('DEPENDENCIES_ROUTE')
   })
+
+  it('ships no removed dashboard build artifacts in the package or setup vendor', () => {
+    const legacy = [
+      'check.js',
+      'check.d.ts',
+      'inventory.js',
+      'inventory.d.ts',
+      'inventory.generated.js',
+      'inventory.generated.d.ts',
+      'presence.js',
+      'presence.d.ts',
+      'routes.js',
+      'routes.d.ts',
+      'sources.js',
+      'sources.d.ts',
+      'version.js',
+      'version.d.ts',
+    ]
+    const directories = [
+      join(packageDir, 'lib'),
+      join(packageDir, '..', 'setup', 'node_modules', '@dsh-studio', 'plugin-dependencies', 'lib'),
+    ]
+    for (const directory of directories) {
+      const files = readdirSync(directory)
+      for (const name of legacy) expect(files, `${directory} contains ${name}`).not.toContain(name)
+    }
+  })
 })

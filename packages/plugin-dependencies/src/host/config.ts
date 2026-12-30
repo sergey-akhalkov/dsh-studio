@@ -25,6 +25,7 @@ export interface ResolvedConfig {
   readonly repositories?: readonly string[]
   readonly standaloneConfirmedFor?: string
   readonly remoteAgentsStateDir: string
+  readonly remoteAgentsStateDirExplicit: boolean
   readonly dshHome: string
 }
 
@@ -108,6 +109,7 @@ export function resolveConfig(
 
   const dshHome = resolve(env.DSH_HOME?.trim() || join(home, '.dsh'))
   let remoteAgentsStateDir: string
+  let remoteAgentsStateDirExplicit = false
   if (raw.remoteAgentsStateDir === undefined || raw.remoteAgentsStateDir === null) {
     remoteAgentsStateDir = resolve(join(dshHome, 'remote-agents'))
   } else {
@@ -119,6 +121,7 @@ export function resolveConfig(
       throw new Error('dependencies: "remoteAgentsStateDir" must be an absolute path')
     }
     remoteAgentsStateDir = resolve(trimmed)
+    remoteAgentsStateDirExplicit = true
   }
 
   return {
@@ -126,6 +129,7 @@ export function resolveConfig(
     ...(repositories === undefined ? {} : { repositories }),
     ...(standaloneConfirmedFor === undefined ? {} : { standaloneConfirmedFor }),
     remoteAgentsStateDir,
+    remoteAgentsStateDirExplicit,
     dshHome,
   }
 }
@@ -150,7 +154,9 @@ const configSchema: ReturnType<typeof z.object> = z.object({
   remoteAgentsStateDir: z
     .string()
     .volatile()
-    .description('Optional absolute Remote agents state directory override'),
+    .description(
+      'Optional absolute Remote agents state directory override when no active placement service is available',
+    ),
 })
 
 /** Cordis schema hook consumed by the Plugins page configuration form. */

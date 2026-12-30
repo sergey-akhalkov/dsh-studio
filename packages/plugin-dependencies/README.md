@@ -33,6 +33,9 @@ selected automatically. A repository's own policy may only narrow these rules.
   `automationPlacement` service, and only the active leader runs maintenance. If the placement
   service is unavailable or setup state is unknown, owned tasks are paused instead of running
   everywhere. After a cluster is removed, tasks stay paused until you confirm standalone mode.
+  The setup state is read from the active placement service's state directory or the Remote
+  agents row's `stateDir` setting (default `<DSH_HOME>/remote-agents`). A temporary Workspace,
+  registry, or Git probe failure keeps existing selections and owned tasks instead of deleting them.
 
 Each run starts with a small bootstrap prompt that only calls `dependencies_admit`. The Host
 derives the occurrence itself, records it, and returns the full maintenance instructions only

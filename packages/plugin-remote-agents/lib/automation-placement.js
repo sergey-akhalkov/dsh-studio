@@ -522,6 +522,7 @@ export function createAutomationPlacement(options) {
         return schedule;
     };
     const service = {
+        stateDir: options.stateDir,
         async createLeaderTask(request) {
             if (!isRecord(request)) {
                 throw new AutomationPlacementError('invalid-request', 'createLeaderTask requires a Schedule request object');

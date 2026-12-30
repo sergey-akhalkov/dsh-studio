@@ -240,6 +240,7 @@ export class FakePlacement implements AutomationPlacementServiceLike {
   }
   setError: Error | undefined
   createError: Error | undefined
+  stateDir: string | undefined
 
   constructor(readonly schedule: FakeSchedule) {}
 
@@ -442,7 +443,13 @@ export interface FakeHost {
   readonly listeners: Map<string, Set<(...args: any[]) => unknown>>
   readonly timers: FakeTimer[]
   setService(
-    name: 'schedule' | 'automationPlacement' | 'workspaceRegistry' | 'agents' | 'sessions',
+    name:
+      | 'schedule'
+      | 'automationPlacement'
+      | 'workspaceRegistry'
+      | 'agents'
+      | 'sessions'
+      | 'loader',
     value: unknown,
   ): void
   emit(event: string, ...args: unknown[]): void

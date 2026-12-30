@@ -22,7 +22,9 @@ import {
 import {
   defaultGitRunner,
   type GitRunner,
-  resolveRepositories,
+  type RepositoryInfo,
+  type RepositoryInventory,
+  resolveRepositoryInventory,
   type WorkspaceRegistryLike,
 } from './repositories.js'
 import {
@@ -136,6 +138,7 @@ export interface ScheduleApi {
 }
 
 export interface AutomationPlacementServiceLike {
+  readonly stateDir?: string
   createLeaderTask(request: ScheduleCreateRequest): Promise<ScheduleTask>
   setLeaderOnly(taskId: string): Promise<void>
   clear(taskId: string): Promise<void>
@@ -572,6 +575,68 @@ export class DependenciesRuntime {
     }
   }
 
+  private remoteAgentsStateDirFromLoader(): string | undefined {
+    const loader = this.serviceOf('loader')
+    if (typeof loader !== 'object' || loader === null) return undefined
+    const entriesMethod = (loader as { entries?: unknown }).entries
+    if (typeof entriesMethod !== 'function') return undefined
+    let entries: unknown
+    try {
+      entries = entriesMethod.call(loader)
+    } catch {
+      return undefined
+    }
+    if (
+      typeof entries !== 'object' ||
+      entries === null ||
+      typeof (entries as { [Symbol.iterator]?: unknown })[Symbol.iterator] !== 'function'
+    ) {
+      return undefined
+    }
+    try {
+      for (const entry of entries as Iterable<unknown>) {
+        if (!isRecord(entry) || !isRecord(entry.options)) continue
+        if (entry.options.id !== 'dsh-studio-remote-agents') continue
+        const config = entry.options.config
+        if (!isRecord(config)) continue
+        const raw = config.stateDir
+        return typeof raw === 'string' && raw.trim() !== '' ? resolve(raw.trim()) : undefined
+      }
+    } catch {
+      return undefined
+    }
+    return undefined
+  }
+
+  /** Follow the active placement service or the Remote agents row configuration. */
+  private remoteAgentsStateDir(config: ResolvedConfig): string {
+    const serviceDir = this.placementService()?.stateDir
+    if (typeof serviceDir === 'string' && serviceDir.trim() !== '') return resolve(serviceDir)
+    if (config.remoteAgentsStateDirExplicit) return config.remoteAgentsStateDir
+    return this.remoteAgentsStateDirFromLoader() ?? config.remoteAgentsStateDir
+  }
+
+  private normalizeUnavailableRepositories(
+    inventory: RepositoryInventory,
+    bindings: readonly Binding[],
+    selectedConfig: readonly string[] | undefined,
+  ): RepositoryInfo[] {
+    const knownIds = new Set(
+      inventory.repositories.filter((repo) => repo.probe !== 'unavailable').map((repo) => repo.id),
+    )
+    return inventory.repositories.map((repo) => {
+      if (repo.probe !== 'unavailable') return repo
+      const binding = bindings.find((candidate) => candidate.workspaceId === repo.workspaceId)
+      if (binding === undefined || knownIds.has(binding.repoId)) return repo
+      return {
+        ...repo,
+        id: binding.repoId,
+        selected:
+          repo.isGit && (selectedConfig === undefined || selectedConfig.includes(binding.repoId)),
+      }
+    })
+  }
+
   /** Record the current Host process start and reconcile owned tasks. */
   async start(): Promise<void> {
     return this.withLock(async (config, stateDir) => {
@@ -628,20 +693,25 @@ export class DependenciesRuntime {
     const nowMs = this.now()
     const nowIso = new Date(nowMs).toISOString()
     const timeZone = this.timeZone()
-    const status = this.setupStatus(config.remoteAgentsStateDir)
+    const status = this.setupStatus(this.remoteAgentsStateDir(config))
     const placement = this.placementService()
     const decision = decidePlacement(status, placement !== undefined, config.standaloneConfirmedFor)
     const schedule = this.scheduleService()
-    const repositories = await resolveRepositories(
+    const inventory = await resolveRepositoryInventory(
       this.workspaceRegistry(),
       config.repositories,
       this.gitRunner(),
       this.log,
     )
+    let bindings = readBindings(stateDir)
+    const repositories = this.normalizeUnavailableRepositories(
+      inventory,
+      bindings,
+      config.repositories,
+    )
     const selected = new Map(
       repositories.filter((repo) => repo.selected).map((repo) => [repo.id, repo]),
     )
-    let bindings = readBindings(stateDir)
     let bindingsChanged = false
 
     let catalog: Map<string, ScheduleTask> | undefined
@@ -719,6 +789,17 @@ export class DependenciesRuntime {
         const candidate = candidates[0] as ScheduleTask
         const selectedRepo = selected.get(intent.repoId)
         if (selectedRepo === undefined) {
+          const unavailable =
+            !inventory.complete ||
+            repositories.some(
+              (repo) =>
+                repo.probe === 'unavailable' &&
+                (repo.id === intent.repoId || repo.workspaceId === intent.workspaceId),
+            )
+          if (unavailable) {
+            deferredIntentRepos.add(intent.repoId)
+            continue
+          }
           if (schedule === undefined) continue
           const deleted = await deleteTask(schedule, candidate, this.log)
           if (!deleted) continue
@@ -789,27 +870,59 @@ export class DependenciesRuntime {
       }
       saveBindings()
     } else {
-      // Deselect or removed repositories lose their owned task and mark.
+      // Only an explicit deselection, a removed Workspace, or a confirmed new
+      // identity removes a task; an unprobeable checkout keeps its task.
+      const removeOwned = async (binding: Binding): Promise<boolean> => {
+        if (schedule === undefined || catalog === undefined) return false
+        const task = catalog.get(binding.taskId)
+        if (task !== undefined) {
+          const deleted = await deleteTask(schedule, task, this.log)
+          if (!deleted) return false
+        }
+        await clearMark(binding.taskId)
+        bindingsChanged = true
+        return true
+      }
+      const currentById = new Map(repositories.map((repo) => [repo.id, repo]))
+      const byWorkspace = new Map<string, RepositoryInfo[]>()
+      for (const repo of repositories) {
+        const list = byWorkspace.get(repo.workspaceId) ?? []
+        list.push(repo)
+        byWorkspace.set(repo.workspaceId, list)
+      }
       const kept: Binding[] = []
       for (const binding of bindings) {
+        if (config.repositories !== undefined && !config.repositories.includes(binding.repoId)) {
+          if (await removeOwned(binding)) continue
+          kept.push(binding)
+          continue
+        }
         if (selected.has(binding.repoId)) {
           kept.push(binding)
           continue
         }
-        if (schedule === undefined || catalog === undefined) {
+        if (currentById.has(binding.repoId)) {
           kept.push(binding)
           continue
         }
-        const task = catalog.get(binding.taskId)
-        if (task !== undefined) {
-          const deleted = await deleteTask(schedule, task, this.log)
-          if (!deleted) {
-            kept.push(binding)
-            continue
-          }
+        if (!inventory.complete) {
+          kept.push(binding)
+          continue
         }
-        await clearMark(binding.taskId)
-        bindingsChanged = true
+        const workspaceRepos = byWorkspace.get(binding.workspaceId) ?? []
+        if (workspaceRepos.length === 0) {
+          if (await removeOwned(binding)) continue
+          kept.push(binding)
+          continue
+        }
+        if (workspaceRepos.some((repo) => repo.probe === 'unavailable')) {
+          kept.push(binding)
+          continue
+        }
+        if (workspaceRepos.some((repo) => selected.has(repo.id))) {
+          if (await removeOwned(binding)) continue
+        }
+        kept.push(binding)
       }
       bindings = kept
 
@@ -1320,17 +1433,22 @@ export class DependenciesRuntime {
     return this.withLock(async (config, stateDir) => {
       const nowMs = this.now()
       const timeZone = this.timeZone()
-      const setup = this.setupStatus(config.remoteAgentsStateDir)
+      const setup = this.setupStatus(this.remoteAgentsStateDir(config))
       const providerAvailable = this.placementService() !== undefined
       const placement = decidePlacement(setup, providerAvailable, config.standaloneConfirmedFor)
-      const repositories = await resolveRepositories(
+      const bindings = readBindings(stateDir)
+      const inventory = await resolveRepositoryInventory(
         this.workspaceRegistry(),
         config.repositories,
         this.gitRunner(),
         this.log,
       )
+      const repositories = this.normalizeUnavailableRepositories(
+        inventory,
+        bindings,
+        config.repositories,
+      )
       const journal = readJournal(stateDir)
-      const bindings = readBindings(stateDir)
       let earliest: number | undefined
       for (const binding of bindings) {
         try {
@@ -1547,7 +1665,7 @@ export class DependenciesRuntime {
         }
         return this.refusal('outside-window', 'The delivery is before its scheduled occurrence.')
       }
-      const setup = this.setupStatus(config.remoteAgentsStateDir)
+      const setup = this.setupStatus(this.remoteAgentsStateDir(config))
       const placement = this.placementService()
       const decision = decidePlacement(
         setup,

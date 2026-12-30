@@ -96,6 +96,7 @@ describe('Dependencies repository resolution', () => {
         path: winPath('C', '\\work\\repo-a'),
         isGit: true,
         selected: true,
+        probe: 'git',
       },
       {
         id: REPO_B,
@@ -104,6 +105,7 @@ describe('Dependencies repository resolution', () => {
         path: winPath('C', '\\work\\repo-b'),
         isGit: true,
         selected: true,
+        probe: 'git',
       },
       {
         id: canonicalRepositoryId(winPath('c', '/work/notes')),
@@ -112,6 +114,7 @@ describe('Dependencies repository resolution', () => {
         path: winPath('C', '\\work\\notes'),
         isGit: false,
         selected: false,
+        probe: 'non-git',
       },
     ])
   })
@@ -135,7 +138,7 @@ describe('Dependencies repository resolution', () => {
     ])
   })
 
-  it('falls back to workspace.path and treats git failures as non-Git', async () => {
+  it('falls back to workspace.path and keeps git failures selectable as unavailable', async () => {
     const registry = registryOf([
       { id: 'ws-path', title: 'Path only', path: winPath('D', '\\work\\only') },
       {
@@ -156,7 +159,8 @@ describe('Dependencies repository resolution', () => {
       throw new Error('git is not installed')
     }
     const failed = await resolveRepositories(registry, undefined, failing)
-    expect(failed.every((repo) => repo.isGit === false && repo.selected === false)).toBe(true)
+    expect(failed.every((repo) => repo.probe === 'unavailable')).toBe(true)
+    expect(failed.every((repo) => repo.isGit === true && repo.selected === true)).toBe(true)
   })
 
   it('returns no repositories when the workspace registry is unavailable', async () => {

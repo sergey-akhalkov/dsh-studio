@@ -129,6 +129,7 @@ export interface PlacementSuppressionObservation {
 }
 
 export interface AutomationPlacementService {
+  readonly stateDir: string
   createLeaderTask(request: ScheduleCreateRequestLike): Promise<ScheduleTaskLike>
   setLeaderOnly(taskId: string): Promise<void>
   clear(taskId: string): Promise<void>
@@ -777,6 +778,7 @@ export function createAutomationPlacement(
   }
 
   const service: AutomationPlacementService = {
+    stateDir: options.stateDir,
     async createLeaderTask(request) {
       if (!isRecord(request)) {
         throw new AutomationPlacementError(

@@ -114,34 +114,46 @@ async function runGit(git, cwd, args, log) {
         return undefined;
     }
 }
-async function detectGit(git, path, log) {
+async function probeRepository(git, path, log) {
     const result = await runGit(git, path, ['rev-parse', '--is-inside-work-tree'], log);
-    return result !== undefined && result.code === 0 && result.stdout.trim() === 'true';
-}
-async function originRemote(git, path, log) {
-    const result = await runGit(git, path, ['config', '--get', 'remote.origin.url'], log);
-    if (result === undefined || result.code !== 0)
-        return undefined;
-    const url = result.stdout.trim();
-    return url === '' ? undefined : url;
+    if (result === undefined)
+        return { probe: 'unavailable' };
+    if (result.code !== 0 || result.stdout.trim() !== 'true') {
+        // A present non-Git directory is a stable answer; any other Git failure
+        // (missing checkout, broken installation, timeout) stays uncertain.
+        return /not a git repository/iu.test(result.stderr)
+            ? { probe: 'non-git' }
+            : { probe: 'unavailable' };
+    }
+    const remote = await runGit(git, path, ['config', '--get', 'remote.origin.url'], log);
+    if (remote === undefined)
+        return { probe: 'unavailable' };
+    if (remote.code !== 0 && remote.code !== 1)
+        return { probe: 'unavailable' };
+    const url = remote.code === 0 ? remote.stdout.trim() : '';
+    return url === '' ? { probe: 'git' } : { probe: 'git', remote: url };
 }
 /**
  * Resolve local Workspaces into deduplicated repository entries. Remote
- * Workspaces are excluded; non-Git entries stay listed but disabled.
+ * Workspaces are excluded; non-Git entries stay listed but disabled, and
+ * unprobeable repositories stay selectable so an outage does not rewrite the
+ * owner's selection.
  */
-export async function resolveRepositories(registry, repositories, git = defaultGitRunner, log = () => undefined) {
-    if (registry === undefined || typeof registry.list !== 'function')
-        return [];
+export async function resolveRepositoryInventory(registry, repositories, git = defaultGitRunner, log = () => undefined) {
+    if (registry === undefined || typeof registry.list !== 'function') {
+        log('workspace registry is unavailable');
+        return { repositories: [], complete: false };
+    }
     let listed;
     try {
         listed = registry.list();
     }
     catch (error) {
         log(`workspace registry could not be listed: ${error instanceof Error ? error.message : String(error)}`);
-        return [];
+        return { repositories: [], complete: false };
     }
     if (!Array.isArray(listed))
-        return [];
+        return { repositories: [], complete: false };
     const selected = repositories === undefined ? undefined : new Set(repositories);
     const seen = new Set();
     const result = [];
@@ -156,13 +168,11 @@ export async function resolveRepositories(registry, repositories, git = defaultG
         const path = workspacePath(registry, candidate);
         if (path === undefined)
             continue;
-        const isGit = await detectGit(git, path, log);
+        const probed = await probeRepository(git, path, log);
+        const isGit = probed.probe !== 'non-git';
         let sourceKey = normalizeRepositoryPath(path);
-        if (isGit) {
-            const remote = await originRemote(git, path, log);
-            if (remote !== undefined)
-                sourceKey = normalizeRemoteUrl(remote);
-        }
+        if (probed.remote !== undefined)
+            sourceKey = normalizeRemoteUrl(probed.remote);
         const id = hashNormalized(sourceKey);
         if (seen.has(id))
             continue;
@@ -177,7 +187,11 @@ export async function resolveRepositories(registry, repositories, git = defaultG
             path,
             isGit,
             selected: isGit && (selected === undefined || selected.has(id)),
+            probe: probed.probe,
         });
     }
-    return result;
+    return { repositories: result, complete: true };
+}
+export async function resolveRepositories(registry, repositories, git = defaultGitRunner, log = () => undefined) {
+    return (await resolveRepositoryInventory(registry, repositories, git, log)).repositories;
 }
