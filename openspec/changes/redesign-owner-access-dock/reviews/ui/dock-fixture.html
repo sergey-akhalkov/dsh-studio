@@ -967,7 +967,7 @@ body { background: #17181b; }
         <div class="topbar-actions"></div>
       </header>
       <div class="stage">
-        <div class="mock-chat">
+        <div class="mock-chat" id="chat">
           <div class="bubble">Spawn a test session in workspace «dsh-setup» on this PC.</div>
         </div>
       </div>
@@ -1006,21 +1006,30 @@ var EN = {
   retry: 'Retry',
   nodeLocal: 'This PC',
 };
+var state = {
+  grant: true,
+  open: false,
+  error: null,
+  revoking: false,
+  revokeAttempts: 0,
+  opened: false,
+  focusToggle: false,
+  revokedNotice: false,
+};
 function chevron() {
   return '<svg class="dsh-owner-access-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.4 8.2 10 11.8 13.6 8.2"></path></svg>';
 }
-function dockMarkup(state) {
-  if (state === 'revoked' || state === 'expired') return '';
-  var expanded = state === 'expanded' || state === 'revoking' || state === 'stale-expanded';
-  var stale = state === 'stale' || state === 'stale-expanded';
-  var revoking = state === 'revoking';
-  var alert = state === 'stale' || state === 'stale-expanded'
-    ? '<div class="dsh-owner-access-alert" role="alert"><span>' + EN.pollError + '</span><button type="button" class="dsh-owner-access-link">' + EN.retry + '</button></div>'
-    : state === 'revoke-error'
-      ? '<div class="dsh-owner-access-alert is-danger" role="alert"><span>' + EN.revokeError + '</span><button type="button" class="dsh-owner-access-link">' + EN.retry + '</button></div>'
+function dockMarkup() {
+  if (!state.grant) return '';
+  var expanded = state.open || state.revoking;
+  var stale = state.error !== null;
+  var alert = state.error === 'poll'
+    ? '<div class="dsh-owner-access-alert" role="alert"><span>' + EN.pollError + '</span><button type="button" class="dsh-owner-access-link" data-action="retry">' + EN.retry + '</button></div>'
+    : state.error === 'revoke'
+      ? '<div class="dsh-owner-access-alert is-danger" role="alert"><span>' + EN.revokeError + '</span><button type="button" class="dsh-owner-access-link" data-action="retry">' + EN.retry + '</button></div>'
       : '';
   var body = expanded
-    ? '<div class="dsh-owner-access-body">' +
+    ? '<div id="owner-access-details" class="dsh-owner-access-body">' +
         '<dl class="dsh-owner-access-details">' +
           '<div class="dsh-owner-access-row"><dt class="dsh-owner-access-label">' + EN.target + '</dt><dd class="dsh-owner-access-value">dsh-setup · ' + EN.nodeLocal + '</dd></div>' +
           '<div class="dsh-owner-access-row"><dt class="dsh-owner-access-label">' + EN.expires + '</dt><dd class="dsh-owner-access-value">09:56</dd></div>' +
@@ -1029,11 +1038,11 @@ function dockMarkup(state) {
         '</dl>' +
         '<div class="dsh-owner-access-sessions">' +
           '<span class="dsh-owner-access-sessions-label">' + EN.sessions + '</span>' +
-          '<button type="button" class="dsh-owner-access-session-link" title="' + EN.openSession + '">Investigate failure</button>' +
+          '<button type="button" class="dsh-owner-access-session-link" data-action="open-session" title="' + EN.openSession + '" aria-current="' + (state.opened ? 'true' : 'false') + '">Investigate failure</button>' +
           '<span class="dsh-owner-access-session-remote">' + EN.sessionUntitled + ' · te-3 · Office PC</span>' +
         '</div>' +
         '<p class="dsh-owner-access-note">' + EN.descendants + '</p>' +
-        '<div class="dsh-owner-access-foot"><button type="button" class="dsh-owner-access-revoke"' + (revoking ? ' disabled' : '') + '>' + (revoking ? EN.revoking : EN.revoke) + '</button></div>' +
+        '<div class="dsh-owner-access-foot"><button type="button" class="dsh-owner-access-revoke" data-action="revoke"' + (state.revoking ? ' disabled' : '') + '>' + (state.revoking ? EN.revoking : EN.revoke) + '</button></div>' +
       '</div>'
     : '';
   return '<div class="dsh-owner-access-dock" data-stale="' + (stale ? 'true' : 'false') + '">' +
@@ -1042,12 +1051,93 @@ function dockMarkup(state) {
       '<span class="dsh-owner-access-title">' + EN.title + '</span>' +
       '<span class="dsh-owner-access-meta"><span>09:56</span><span class="dsh-owner-access-sep" aria-hidden="true">·</span><span>' + EN.usage + ' 1/3</span></span>' +
       '<span class="dsh-owner-access-spacer"></span>' +
-      '<button type="button" class="dsh-owner-access-toggle" aria-expanded="' + expanded + '" aria-controls="owner-access-details"' + (revoking ? ' disabled' : '') + '>' + (expanded ? EN.collapse : EN.expand) + chevron() + '</button>' +
+      '<button type="button" class="dsh-owner-access-toggle" data-action="toggle" aria-expanded="' + expanded + '" aria-controls="owner-access-details"' + (state.revoking ? ' disabled' : '') + '>' + (expanded ? EN.collapse : EN.expand) + chevron() + '</button>' +
     '</div>' + alert + body +
   '</div>';
 }
+function renderChat() {
+  var chat = document.getElementById('chat');
+  if (!chat) return;
+  chat.innerHTML = state.revokedNotice
+    ? '<div class="bubble">Spawn access revoked. The next spawn will ask again.</div>'
+    : '<div class="bubble">Spawn a test session in workspace «dsh-setup» on this PC.</div>';
+}
+function focusToggle() {
+  var toggle = document.querySelector('.dsh-owner-access-toggle');
+  if (toggle) toggle.focus();
+}
+function render() {
+  document.getElementById('dock').innerHTML = dockMarkup();
+  renderChat();
+  if (state.focusToggle) { state.focusToggle = false; focusToggle(); }
+}
+function revoke() {
+  if (!state.grant || state.revoking) return;
+  state.revoking = true;
+  state.error = null;
+  state.open = true;
+  render();
+  var attempt = state.revokeAttempts++;
+  setTimeout(function () {
+    if (attempt === 0) {
+      state.revoking = false;
+      state.error = 'revoke';
+      render();
+    } else {
+      state.revoking = false;
+      state.error = null;
+      state.open = false;
+      state.grant = false;
+      state.revokedNotice = true;
+      render();
+    }
+  }, 900);
+}
+function retry() {
+  if (state.error === 'poll') {
+    state.error = null;
+    render();
+    return;
+  }
+  if (state.error === 'revoke') revoke();
+}
+document.addEventListener('click', function (event) {
+  var target = event.target && event.target.closest ? event.target.closest('[data-action]') : null;
+  if (!target || target.disabled) return;
+  var action = target.getAttribute('data-action');
+  if (action === 'toggle') {
+    if (state.revoking) return;
+    state.open = !state.open;
+    state.focusToggle = true;
+    render();
+  } else if (action === 'revoke') {
+    revoke();
+  } else if (action === 'retry') {
+    retry();
+  } else if (action === 'open-session') {
+    state.opened = true;
+    render();
+  }
+});
+document.addEventListener('keydown', function (event) {
+  if (event.key !== 'Escape') return;
+  if (!state.open || state.revoking) return;
+  state.open = false;
+  state.focusToggle = true;
+  render();
+});
+window.__dockFixture = {
+  simulatePollFailure: function () {
+    if (!state.grant || state.revoking) return;
+    state.error = 'poll';
+    state.open = true;
+    render();
+  },
+  snapshot: function () {
+    return { grant: state.grant, open: state.open, error: state.error, revoking: state.revoking, opened: state.opened };
+  },
+};
 var params = new URLSearchParams(location.search);
-var state = params.get('state') || 'expanded';
 var theme = params.get('theme') || 'dark';
 document.body.classList.toggle('light', theme === 'light');
 if (theme === 'light') {
@@ -1055,9 +1145,9 @@ if (theme === 'light') {
   s.textContent = ':root{--dsw-alias-bg-base:#f7f7f8;--dsw-alias-bg-layer-1:#ffffff;--dsw-alias-border-l1:#e3e5ea;--dsw-alias-border-l2:#d5d8e0;--dsw-alias-label-primary:#1c1e24;--dsw-alias-label-secondary:#555b68;--dsw-alias-label-tertiary:#7c8290;--dsw-alias-interactive-bg-hover:rgba(0,0,0,.05);--dsw-alias-state-success-primary:#1f9d55;--dsw-alias-state-warn-label:#9a6700;--dsw-alias-state-error-primary:#c62828;--dsw-alias-state-business-primary:#2563eb;--dsw-alias-link:#2563eb;--dsw-specific-menu:rgba(255,255,255,.92);--dsw-elevation-panel:0 8px 24px rgba(0,0,0,.10);}body{background:#f7f7f8;color:#1c1e24}.mock-composer-card{background:#fff}.mock-composer-card .mock-input{color:#7c8290}';
   document.head.appendChild(s);
 }
-document.getElementById('dock').innerHTML = dockMarkup(state);
 var sidebar = document.getElementById('sidebar');
 sidebar.innerHTML = '<div class="brand"><span class="brand-word">deepseek</span><span class="brand-badge">HARNESS</span></div><button class="new-session" type="button">+ <span>New Session</span></button><div class="ws-head"><span>Workspaces</span></div><div class="ws-row">dsh-setup</div><div class="session-list"><div class="session-row selected"><span class="session-dot"></span><span>Owner access dock</span></div><div class="session-row child"><span class="session-dot"></span><span>Investigate failure</span><span class="session-tag">spawned</span></div></div>';
+render();
 </script>
 </body>
 </html>

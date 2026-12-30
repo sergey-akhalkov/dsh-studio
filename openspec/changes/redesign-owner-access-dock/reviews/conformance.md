@@ -1,7 +1,9 @@
 # Conformance — redesign-owner-access-dock
 
-Code commit: `507642662f552290a5ff255887fefaf0f2874f56` (final code/tests/generated/README; later
-commits are task/review/evidence records only). Base: `e00cef7992f52f880f0e38b724b8ef6718ff5ac1`.
+Code commit: `4fa920181989e619226784b46de0d5ae4cb28137` (final code; `50764266` was the last
+runtime change, `4fa92018` is a type-only fix that rebuilds to the identical `lib/client.js`;
+later commits are task/review/evidence records only). Base:
+`e00cef7992f52f880f0e38b724b8ef6718ff5ac1`.
 
 ## Proposal goals → implementation / tests / evidence
 
@@ -12,7 +14,7 @@ commits are task/review/evidence records only). Base: `e00cef7992f52f880f0e38b72
 | Inline expanded details (two-column desktop, single column narrow), note, Revoke inside panel | met | `.dsh-owner-access-body`, `.dsh-owner-access-details` grid + `@media (max-width:720px)` single column, `.dsh-owner-access-revoke`; contract test + all expanded screenshots (`dock-desktop-expanded.png`, `dock-narrow-expanded.png`). |
 | Spawned-session links: local open via `uiWorkspace.openSession`, untitled fallback with short id, remote non-clickable node label, hidden when empty | met | `ownerAccessSessionEntries`, `apply` resolves optional `ctx.get('uiWorkspace').openSession` and `resolveSessionTitle`; tests in `client.test.ts` cover local open call, untitled `New session · ld-2`/`te-3`, remote `Office PC` without open, missing navigation plain-text fallback, empty list; fixture `dock-desktop-expanded.png` shows local link and remote entry. |
 | Host view includes only direct owner-consent children with sanitized fields | met | `OwnerAccessSpawnedSession` in `host/types.ts`; `OwnerConsentService.view` filters `lineageChildren(grant.sessionId)` by `campaign === OWNER_CONSENT_CAMPAIGN` and maps only four fields; `owner-access.test.ts` new test verifies direct local child, remote child, exclusion of automation-campaign legacy child, grandchild, and other session's child. |
-| Disclosure/error recovery rules (auto-expand on new error/revoke start; collapse keeps alert+Retry; revoked keeps panel open/disabled toggle; Escape focus; later failure re-expands) | met | `shouldAutoExpandOwnerAccess`, `shouldCloseOwnerAccessOnEscape`, React effects in `OwnerAccessDock`; unit tests cover transitions; fixture `dock-desktop-stale.png`/`revoke-error.png` show alert+Retry in collapsed state, `dock-desktop-revoking.png` shows expanded/disabled state; approved prototype CDP run verified interactive transitions including Escape focus and re-expansion. |
+| Disclosure/error recovery rules (auto-expand on new error/revoke start; collapse keeps alert+Retry; revoking keeps panel open/disabled toggle; confirmed revoke hides dock; Escape focus; later failure re-expands) | met | `shouldAutoExpandOwnerAccess`, `shouldCloseOwnerAccessOnEscape`, React effects in `OwnerAccessDock`; unit tests cover transitions; interactive fixture frames `dock-desktop-stale-expanded.png`/`dock-desktop-stale.png`/`dock-desktop-revoke-error-expanded.png`/`dock-desktop-revoke-error.png` show auto-expand and alert+Retry retention while collapsed, `dock-desktop-revoking.png`/`dock-desktop-revoking-retry.png` show expanded/disabled state, `dock-desktop-revoked.png` shows hidden dock after Retry succeeds; fixture CDP drive asserted click transitions and the approved prototype CDP run verified Escape focus. |
 | EN/RU copy labels and behavior preservation | met | EN/RU dictionaries include `details.expand/collapse/used/sessions/sessionUntitled/openSession`; client tests assert both locales and `Использовано`; existing registration, approval-card, poller, revoke, expiry, stale-response tests remain green (3 files / 59 tests). Slot id/order unchanged; Host routes/auth/revoke unchanged. |
 
 ## Delta spec requirements/scenarios (`owner-spawn-consent`)
@@ -38,19 +40,24 @@ commits are task/review/evidence records only). Base: `e00cef7992f52f880f0e38b72
 | D3 inline disclosure replaces popover; error outside body; auto-expand rules; revoke forced open; narrow grid; Escape/focus | met | Component/effects/helpers, CSS media query, contract and helper tests, fixture frames, approved-prototype CDP verification; old popover/chip/close CSS and markup absent (contract test asserts absence). |
 | D4 keep APIs/behavior; add labels | met | Slot registration `dsh-studio-session-tools-owner-access`/order 40/session inject preserved; poller/routes/revoke logic unchanged (existing tests green); dictionaries assertions. |
 | D5 spawned-session links Host→Client, sanitized, optional navigation, fallbacks | met | Host types/view/test; client parser/helper/inject/component/tests; fixture expanded frame with local link + remote entry. |
-| D6 tests and evidence | met | 59 affected tests pass; contract test covers CSS/DOM/labels/absence of old popover; host route test; rendered fixture frames/README; GIF pass recorded in `integration-review.md` after it runs. |
+| D6 tests and evidence | gap (live capture deferred) | 59 affected tests pass; contract test covers CSS/DOM/labels/absence of old popover; host route test; interactive production-CSS fixture frames/README and 9-frame clicked-journey GIF recorded. Live DSH Desktop capture remains open per owner-approved sequencing (merge implementation PR → release/rollout → live capture); see gap row below. |
 
 ## Approved variant C states → evidence
 
 | State | Status | Evidence |
 | --- | --- | --- |
-| Collapsed active (one compact row) | met | `dock-desktop-collapsed.png`, `dock-narrow-collapsed.png`; default `open=false`, resets on session change. |
-| Expanded active (details grid + spawned sessions + note + Revoke) | met | `dock-desktop-expanded.png`, `dock-narrow-expanded.png`, `dock-desktop-light-expanded.png`; helper/component code. |
-| Revoking (forced open, disabled toggle, in-flight label) | met | `dock-desktop-revoking.png`; component `expanded = open || revoking`, disabled toggle/button. |
-| Poll failure (stale, alert+Retry visible even collapsed, recovery/later re-expand) | met | `dock-desktop-stale.png`; poller tests; auto-expand helper tests. |
-| Revoke failure (danger alert+Retry visible even collapsed; Retry auto-expands while revoking) | met | `dock-desktop-revoke-error.png`; poller tests; auto-expand helper tests. |
-| Revoked / expired (dock hidden, composer normal) | met | Poller tests assert `grant null`/hidden; component returns `null`; prototype CDP verified revoked notice/hidden card. |
+| Collapsed active (one compact row) | met (fixture) | `dock-desktop-collapsed.png`, `dock-narrow-collapsed.png`; default `open=false`, resets on session change. |
+| Expanded active (details grid + spawned sessions + note + Revoke) | met (fixture) | `dock-desktop-expanded.png`, `dock-narrow-expanded.png`, `dock-desktop-light-expanded.png`; helper/component code. |
+| Revoking (forced open, disabled toggle, in-flight label) | met (fixture) | `dock-desktop-revoking.png`, `dock-desktop-revoking-retry.png`; component `expanded = open || revoking`, disabled toggle/button. |
+| Poll failure (stale, alert+Retry visible even collapsed, recovery/later re-expand) | met (fixture) | `dock-desktop-stale-expanded.png`, `dock-desktop-stale.png`, `dock-desktop-recovered.png`; poller tests; auto-expand helper tests. |
+| Revoke failure (danger alert+Retry visible even collapsed; Retry auto-expands while revoking; confirmed revoke hides dock) | met (fixture) | `dock-desktop-revoke-error-expanded.png`, `dock-desktop-revoke-error.png`, `dock-desktop-revoking-retry.png`, `dock-desktop-revoked.png`; poller tests; auto-expand helper tests. |
+| Revoked / expired (dock hidden, composer normal) | met (fixture + unit) | Confirmed revoke captured in `dock-desktop-revoked.png`; poller tests assert `grant null`/hidden and local expiry; component returns `null`. |
 
-No `gap` rows remain for the pre-merge tree. Live DSH Desktop rollout capture is a post-release
-verification step noted in `reviews/ui/README.md`; rendered evidence here comes from the production
-CSS/DOM fixture with real DSH dock variables/tokens.
+## Open gap (owner-approved deferral)
+
+| Gap | Status | Closure plan |
+| --- | --- | --- |
+| Task 2.2 live DSH Desktop capture (real Host `spawnedSessions`, real `uiWorkspace.openSession` navigation, live composer/composer-stack context) | gap — integration review round 1 must-fix #1 | Owner chose on 2026-12-30: merge the implementation PR and release/rollout first, then capture live DSH frames (collapsed, expanded with spawned-session links, stale/revoke feedback, narrow) and update this matrix, `reviews/ui/README.md`, `reviews/integration-review.md`, and tasks 2.2–2.5. Until then integration verdict is FINDINGS, not PASS. |
+
+All other proposal goals, delta requirements/scenarios, design decisions, and approved variant C
+states are met by code, tests, and the interactive production-CSS fixture evidence above.
