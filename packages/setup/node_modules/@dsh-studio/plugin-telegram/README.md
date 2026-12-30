@@ -209,8 +209,12 @@ than once; staged commands are not re-executed blindly because target-session PC
 idempotently by stable request id and return the recorded outcome (or keep the command pending when
 the target PC is offline). When quorum returns or another owner appears, the emergency owner stops
 Telegram I/O and replays its staged journal into Raft in deterministic identity/sequence order
-before normal ownership resumes, without overwriting unconfirmed work. Durable journal write
-failures are reported explicitly instead of advancing state.
+before normal ownership resumes, without overwriting unconfirmed work. A journal record keeps a
+durable copy acknowledgement (`forwarded` to another emergency owner) separate from Raft-applied
+confirmation; the local branch stays applied until Raft application/base-state sync confirms it.
+A receiver stops Telegram I/O behind a reconciliation barrier while replaying a foreign journal,
+including after a replay error until a re-transfer completes. Durable journal write failures are
+reported explicitly instead of advancing state.
 
 ### Topics across partitions
 
@@ -240,7 +244,9 @@ Queue bounds and write failures are explicit. The local Connector event queue is
 entries with a declared `drop-oldest` policy and logs an overflow warning; the recovery store is
 bounded (default 2000 events) with a declared `reject-newest` policy, reports overflow and durable
 write failures through `emergencyStatus()` / `recoveryStatus()` and logs them instead of claiming
-durable storage.
+durable storage. Completed event payloads and parts are released once a receipt resolves them;
+only compact completed identifiers and receipts remain so capacity is reusable and merges cannot
+resurrect a released event.
 
 ### Partition limitation and Telegram conflicts
 
