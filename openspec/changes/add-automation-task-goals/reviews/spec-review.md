@@ -2,7 +2,7 @@
 
 - **Reviewer**: Subagent (`spec-reviewer-1`; fresh read-only Subagent fallback in this session because the preferred Codex tool `subagent_codex` was not callable)
 - **Session**: `spec-reviewer-1` (same reviewer for the repair round; earlier rounds used fresh read-only Codex subagents that could not accept follow-ups)
-- **Reviewed commit**: 4e3e29114
+- **Reviewed commit**: f5be11b9f
 - **Verdict**: PASS
 - **Findings**: none open
 - **Redaction**: no credentials, tokens, API keys, passwords, or other secret values were present in the reviewed artifacts or reviewer requests; nothing secret was transmitted or repeated.
@@ -42,3 +42,7 @@ All prior must-fix findings are closed. No new defects found. Requirements, desi
 ### Round 5 (commit `4e3e29114`) — PASS (Subagent fallback, same reviewer)
 
 The `proposal.md:16` repair resolves the only must-fix finding and matches `proposal.md:35`, `tasks.md:21`, and the unchanged specs and design. No must-fix or optional findings remain.
+
+### Round 6 (commit `f5be11b9f`) — PASS after `origin/main` merge (Subagent fallback, same reviewer)
+
+`origin/main` at `1b49ea8e2` (v11.0.0-rc125, installed DSH `0.4.0-rc.2`) was merged in `7fa55d96f`; merged vendored outputs were refreshed in `d1edca6f9`, and `design.md:5` now records the original rc123/rc.1 check and the merged rc125/rc.2 verification. The only planning change since `4e3e29114` is `design.md:5`; proposal, tasks, delta specs, and metadata are unchanged. The cited async Schedule `view`, reminder framing, goal operations, authority checks, and driver retryable codes remain available in rc.2, and the two-suite split remains consistent. No must-fix or optional findings.
