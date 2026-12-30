@@ -5291,7 +5291,7 @@ function lifeMarks(state: string): Record<LifePhase, LifeMark> {
   if (state === 'unavailable' || state === 'draft' || state === 'cancelled') {
     return { ...marks, explore: 'done', plan: 'done', review: 'warn' }
   }
-  if (state === 'implementation') {
+  if (state === 'implementation' || state === 'ready') {
     return {
       ...marks,
       explore: 'done',
@@ -5344,7 +5344,9 @@ function lifeState(session: {
   if (canonical === 'pass') {
     const complete =
       session.change.totalTasks > 0 && session.change.completedTasks >= session.change.totalTasks
-    if (!complete) return 'implementation'
+    if (!complete) {
+      return session.change.completedTasks > 0 ? 'implementation' : 'ready'
+    }
     return session.integration?.state === 'pass' ? 'done' : 'verification'
   }
   if (overlay === 'reviewing') return 'reviewing'
@@ -5367,6 +5369,7 @@ function lifeStatusKey(state: string): string {
   if (state === 'unavailable') return 'life.unavailableStatus'
   if (state === 'draft') return 'life.draftStatus'
   if (state === 'cancelled') return 'life.cancelledStatus'
+  if (state === 'ready') return 'life.readyStatus'
   if (state === 'implementation') return 'life.applyingStatus'
   if (state === 'verification') return 'life.verifyingStatus'
   if (state === 'done') return 'life.doneStatus'
@@ -5508,7 +5511,7 @@ export function OpenSpecLifeLine(props: OpenSpecLifeLineProps): ReactNode {
             ? 'review.unavailable'
             : state === 'cancelled'
               ? 'review.cancelled'
-              : state === 'implementation' || state === 'verification'
+              : state === 'ready' || state === 'implementation' || state === 'verification'
                 ? 'review.pass'
                 : state === 'done'
                   ? 'life.phase.done'
@@ -5589,7 +5592,10 @@ export function OpenSpecLifeLine(props: OpenSpecLifeLineProps): ReactNode {
                 act('retry-review'),
               )
             : null}
-          {state === 'implementation' || state === 'verification' || state === 'done'
+          {state === 'ready' ||
+          state === 'implementation' ||
+          state === 'verification' ||
+          state === 'done'
             ? actionButton(t('life.openPlan'), () => open())
             : null}
           {state === 'implementation' || state === 'verification'

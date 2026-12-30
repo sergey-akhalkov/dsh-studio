@@ -419,6 +419,47 @@ describe('OpenSpec life line component', () => {
     view.destroy()
   })
 
+  it('shows readiness after PASS before any task is done and progress once implementation starts', async () => {
+    vi.useFakeTimers()
+    const { client, panel } = await importClient()
+    const opened: string[] = []
+    let current = snapshot({
+      change: { ...CHANGE_ROW, completedTasks: 0, totalTasks: 12, review: PASS_REVIEW },
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => current),
+    )
+    const view = mount(client.OpenSpecLifeLine, {
+      sessionId: 's1',
+      t,
+      handoff: { draft: () => {}, open: (address: string) => opened.push(address) },
+    } as never)
+    view.render()
+    await vi.advanceTimersByTimeAsync(0)
+    view.render()
+    expect(textOf(view.tree)).toContain('life.readyStatus')
+    expect(textOf(view.tree)).not.toContain('life.applyingStatus')
+    expect(
+      nodes(view.tree)
+        .filter((node) => typeof node.props['data-state'] === 'string')
+        .map((node) => node.props['data-state']),
+    ).toEqual(['done', 'done', 'done', 'active', 'future', 'future'])
+    expect(button(view.tree, 'life.openTasks')).toBeUndefined()
+    click(button(view.tree, 'life.openPlan'))
+    expect(opened).toEqual([panel.changeAddress('add-auth')])
+
+    current = snapshot({
+      change: { ...CHANGE_ROW, completedTasks: 1, totalTasks: 12, review: PASS_REVIEW },
+    })
+    await vi.advanceTimersByTimeAsync(2500)
+    view.render()
+    expect(textOf(view.tree)).toContain('life.applyingStatus')
+    expect(textOf(view.tree)).toContain('1 / 12')
+    expect(textOf(view.tree)).not.toContain('life.readyStatus')
+    view.destroy()
+  })
+
   it('starts the review workflow from retry when the composer is free', async () => {
     vi.useFakeTimers()
     const { client } = await importClient()
