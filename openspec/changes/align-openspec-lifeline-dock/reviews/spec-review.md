@@ -1,10 +1,10 @@
 # Spec Review — align-openspec-lifeline-dock
 
 - **Change**: `align-openspec-lifeline-dock`
-- **Reviewers**: fresh read-only Codex CLI `0.164.0` sessions (rounds 1–3); reviewer is not the plan author
-- **Session**: `01a2c7a9-ece3-7652-afb7-7fba1d4874f2` (round 3 final; earlier sessions recorded below)
+- **Reviewers**: fresh read-only Codex CLI 0.164.0 sessions (rounds 1–3); reviewer is not the plan author
+- **Session**: 01a2c7a9-ece3-7652-afb7-7fba1d4874f2 (round 3 final; earlier sessions recorded below)
 - **Preferred reviewer**: Codex; **actual reviewer**: Codex for all rounds; no fallback
-- **Reviewed Commit**: `daf362acd238a9f84eb247cb0910c2e6dfdc881a`
+- **Reviewed Commit**: daf362acd238a9f84eb247cb0910c2e6dfdc881a
 - **Verdict**: PASS
 - **Scope**: `proposal.md`, `design.md` including `design/approved/owner-request.png`, `tasks.md`, `.openspec.yaml` (`skip_specs: true`), checked against the pinned DSH Timeline/house composer-dock contracts and the existing `openspec-life-line` requirements (`enforce-spec-review-admission`) read-only.
 
