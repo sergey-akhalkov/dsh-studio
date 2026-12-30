@@ -36,16 +36,21 @@
 - Six tracked captures: archived desktop dark/light, archived narrow dark/light, Apply desktop dark, Complete desktop dark; visual review found clean alignment, spacing, typography, legibility/contrast and no clipping or overlap. OpenSpec remains multi-row/taller than the single-line Timeline bar by design, preserving all phases/actions/copy.
 - `reviews/conformance.md` maps every proposal goal, design decision D1–D3 and rendered state to code, tests and evidence; no gap rows.
 
+## Base sync (task 2.7 prerequisite)
+
+- Merged `origin/main` `1e108743e46443d3486fcc5b03a5863d9174c87d` (`release: v11.0.0-rc126`, including PR #117) into the implementation branch in merge commit `a1bb1463df92cbd6026445d4ad4982686c8789b8`; the merge had no conflicts.
+- Ran `DSH_SKIP_UPDATE=1 pnpm install --frozen-lockfile` (exit 0), `node scripts/build.ts` (27 packages, 11 client bundles), `pnpm gen` (937 files), and `pnpm gen:check` (937 match) on the merged tree. The PR diff against `origin/main` contains only our change files (life-line CSS/test/generated bundles and change evidence/docs); feature source/test content is unchanged from the lane-reviewed implementation. Because the base changed, the full gate and integration review were rerun on the merged tree below.
+
 ## Full gate (task 2.4)
 
-Run on tree `263a556417134734cec672dd4e9928aca85959d8` with `DSH_SKIP_UPDATE=1`; DSH pin `0.4.0-rc.2`:
+Run on merged tree `a1bb1463df92cbd6026445d4ad4982686c8789b8` with `DSH_SKIP_UPDATE=1`; DSH pin `0.4.0-rc.2` (an earlier gate on pre-sync tree `263a5564` also passed; results below supersede it):
 
 | Command | Result | Observed output |
 | --- | --- | --- |
-| `pnpm check` | exit 0 | typecheck, lint (876 files, 0 errors), build (27 packages, 11 client bundles), tests (304 files passed / 1 skipped, 3946 tests passed / 5 skipped). |
+| `pnpm check` | exit 0 | typecheck, lint (877 files, 0 errors), build (27 packages, 11 client bundles), tests (305 files passed / 1 skipped, 3990 tests passed / 5 skipped). |
 | `pnpm gen:check` | exit 0 | 937 generated files match (27 plugins, 1 library). |
-| `pnpm validate:repo` | exit 0 | 2260 files scanned, 27 plugin packages, AGENTS.md 13275 bytes, no problems. |
-| `pnpm verify:changed` | exit 0 | static checks + changed-module Vitest (304 files passed / 1 skipped, 3946 tests passed / 5 skipped). |
+| `pnpm validate:repo` | exit 0 | 2261 files scanned, 27 plugin packages, AGENTS.md 13275 bytes, no problems. |
+| `pnpm verify:changed` | exit 0 | static checks + changed-module Vitest (19 files passed, 588 tests passed). |
 | `git diff --exit-code` | exit 0 | clean tree after build/gen/checks. |
 | `openspec validate --specs` | exit 0 | 32 passed, 0 failed. |
 
@@ -54,6 +59,7 @@ Run on tree `263a556417134734cec672dd4e9928aca85959d8` with `DSH_SKIP_UPDATE=1`;
 - **Round 1** (`620e46726e977854f60c13aa8c59b87bbdd15c09`): fresh read-only Codex CLI session `01a2c7bc-09a4-7432-bc7d-34fe216daa71` returned FINDINGS: `conformance.md` and `reviews/ui/README.md` named two nonexistent captures (`lifeline-dock-1440-apply-dark.png` / `lifeline-dock-1440-complete-dark.png`; actual files `lifeline-dock-apply-dark.png` / `lifeline-dock-complete-dark.png`), and task 2.4 remained unchecked despite the recorded gate. No code or design defects were found.
 - **Round 2** (`7d432ca6505c26cb1463498af447d1feb8424a18`): same reviewer confirmed both filenames corrected in both records, task 2.4 checked, only the two records and checkbox changed, and returned **PASS** with no remaining must-fix findings.
 - Reviewer inspected all six attached PNG captures. Assessment: CSS and contract test cover D1–D3 parity (Timeline width/max-width formulas, elevated surface/`::before`, 13px/20px typography, brand weight 500, no invented tokens); only the outer life-line block, its pseudo-element and brand weight changed; generated client and setup-vendored copy match; no Host/API/locale/manifest change; the fixture with neutral composer placeholder is adequate evidence for task 2.2 with its documented limitation that it is not a live-app capture; computed metrics are recorded (not rerun by reviewer); gate/records are honest. Reviewer did not run tests/build/install and edited no files.
+- **Round 3 (base-sync re-review)**: pending fresh read-only Codex review of the merged tree `a1bb1463d` and the updated gate record.
 
 ## GIF pass (task 2.6)
 
