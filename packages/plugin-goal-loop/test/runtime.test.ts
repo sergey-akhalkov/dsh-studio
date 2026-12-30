@@ -1712,4 +1712,37 @@ describe('scheduled automation goals', () => {
     await failing.advance(5_000)
     expect(failing.resumes).toHaveLength(1)
   })
+
+  it('honors the retryable blocked backoff on restore and goal change without double delay', async () => {
+    const restored = new Harness()
+    restored.current = goal({
+      phase: 'blocked',
+      activation: 'disarmed',
+      blockedReason: { code: 'prompt-rejected', message: 'retry' },
+    })
+    await flush()
+    expect(restored.resumes).toEqual([])
+    await restored.advance(4_999)
+    expect(restored.resumes).toEqual([])
+    await restored.advance(1)
+    expect(restored.resumes).toHaveLength(1)
+
+    const changed = new Harness()
+    changed.current = goal({ phase: 'active', activation: 'armed' })
+    await flush()
+    changed.current = goal({
+      phase: 'blocked',
+      activation: 'disarmed',
+      blockedReason: { code: 'queue-failed', message: 'retry' },
+    })
+    changed.runtime.onGoalChanged(changed.agent, {
+      operation: 'block',
+      goal: changed.current,
+    })
+    expect(changed.scheduled.at(-1)).toBe(5_000)
+    await changed.advance(4_999)
+    expect(changed.resumes).toEqual([])
+    await changed.advance(1)
+    expect(changed.resumes).toHaveLength(1)
+  })
 })
