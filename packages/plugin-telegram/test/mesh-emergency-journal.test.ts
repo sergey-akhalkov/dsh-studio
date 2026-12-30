@@ -864,4 +864,178 @@ describe('Telegram emergency Hub durable journal', () => {
     expect(base.state.telegramFetchOffset).toBe(2)
     expect(base.state.pendingUpdates).toEqual([])
   })
+
+  it('serializes overlapping acceptReplay RPCs and clears the barrier only after retry completes', async () => {
+    const stateDir = tempDir()
+    const clock = fakeClock()
+    const base = { state: emptyHubState() }
+    const journal = new EmergencyJournal({ stateDir, nodeId: 'laptop' })
+    let rejectFirst: ((error: Error) => void) | undefined
+    let releaseSecond: (() => void) | undefined
+    let calls = 0
+    const manager = new HubCapabilityManager({
+      localNodeId: 'laptop',
+      initialVoters: ['laptop', 'desk'],
+      timeoutMs: 100,
+      stateDir,
+      journal,
+      baseState: () => base.state,
+      activeLeader: () => ({ nodeId: 'laptop', term: 4, epoch: 1 }),
+      proposeRaft: async (command) => {
+        calls += 1
+        if (calls === 1) {
+          await new Promise<void>((_resolve, reject) => {
+            rejectFirst = reject
+          })
+          return
+        }
+        if (calls === 2) {
+          await new Promise<void>((resolve) => {
+            releaseSecond = resolve
+          })
+        }
+        base.state = applyHubCommand(base.state, command)
+      },
+      refreshIntervalMs: 0,
+      nowMono: clock.nowMono,
+      nowWall: clock.nowWall,
+      logger: fakeLogger(),
+    })
+    await manager.refresh()
+    const records = [
+      {
+        id: 'desk:000000000011',
+        seq: 11,
+        recordedAt: 1,
+        status: 'staged' as const,
+        command: { type: 'hub.bind' as const, chatId: -1001, ownerId: 7 },
+      },
+      {
+        id: 'desk:000000000012',
+        seq: 12,
+        recordedAt: 2,
+        status: 'staged' as const,
+        command: { type: 'tg.receive' as const, updates: [{ update_id: 5 }], nextOffset: 6 },
+      },
+    ]
+    const first = manager.acceptReplay(records)
+    await waitFor(() => rejectFirst !== undefined)
+    expect(manager.leadership().isActiveLeader()).toBe(false)
+    const second = manager.acceptReplay(records)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(calls).toBe(1)
+    expect(manager.leadership().isActiveLeader()).toBe(false)
+    await expect(
+      manager.proposer().propose({ type: 'hub.bind', chatId: -1, ownerId: 1 }),
+    ).rejects.toMatchObject({ code: 'not-leader' })
+
+    rejectFirst?.(new Error('raft timeout'))
+    await expect(first).rejects.toThrow('raft timeout')
+    await waitFor(() => releaseSecond !== undefined)
+    expect(manager.leadership().isActiveLeader()).toBe(false)
+    expect(manager.ownership().servingAllowed).toBe(false)
+    expect(base.state.boundChatId).toBeUndefined()
+    releaseSecond?.()
+    const ack = await second
+    expect(ack.accepted).toEqual(records.map((record) => record.id))
+    expect(ack.raftApplied).toEqual(records.map((record) => record.id))
+    expect(manager.leadership().isActiveLeader()).toBe(true)
+    expect(manager.ownership().servingAllowed).toBe(true)
+    expect(journal.pendingCount).toBe(0)
+    expect(base.state.boundChatId).toBe(-1001)
+    expect(base.state.telegramFetchOffset).toBe(6)
+  })
+
+  it('persists reconciliation identity across failed replay, retry and restart', async () => {
+    const stateDir = tempDir()
+    const clock = fakeClock()
+    const base = { state: emptyHubState() }
+    const journal = new EmergencyJournal({ stateDir, nodeId: 'desk' })
+    journal.stage(
+      {
+        type: 'topic.bind',
+        topic: {
+          nodeId: 'desk',
+          sessionId: 's1',
+          threadId: 111,
+          title: 'Priority 1',
+          createdAt: 1,
+          state: 'active',
+          originNodeId: 'desk',
+          originPriority: 1,
+          originSeq: 1,
+          originCommandId: 'desk:1',
+        },
+      },
+      base.state,
+    )
+    journal.stage(
+      {
+        type: 'topic.bind',
+        topic: {
+          nodeId: 'desk',
+          sessionId: 's1',
+          threadId: 222,
+          title: 'Priority 0',
+          createdAt: 2,
+          state: 'active',
+          originNodeId: 'studio',
+          originPriority: 0,
+          originSeq: 1,
+          originCommandId: 'studio:1',
+        },
+      },
+      base.state,
+    )
+    const seenReconciliationIds: string[] = []
+    let calls = 0
+    const makeManager = (activeJournal: EmergencyJournal, failSecond: boolean) =>
+      new HubCapabilityManager({
+        localNodeId: 'desk',
+        initialVoters: ['desk', 'laptop'],
+        timeoutMs: 100,
+        stateDir,
+        journal: activeJournal,
+        baseState: () => base.state,
+        activeLeader: () => ({ nodeId: 'desk', term: 3, epoch: 1 }),
+        proposeRaft: async (command) => {
+          calls += 1
+          if (command.type === 'topic.bind' && command.topic.reconciliationId !== undefined) {
+            seenReconciliationIds.push(command.topic.reconciliationId)
+          }
+          if (failSecond && calls === 2) throw new Error('timeout')
+          base.state = applyHubCommand(base.state, command)
+        },
+        refreshIntervalMs: 0,
+        nowMono: clock.nowMono,
+        nowWall: clock.nowWall,
+        logger: fakeLogger(),
+      })
+    const firstManager = makeManager(journal, true)
+    await firstManager.refresh()
+    expect(journal.pendingCount).toBe(1)
+    expect(base.state.topics[topicKey('desk', 's1')]?.threadId).toBe(111)
+    expect(firstManager.ownership().servingAllowed).toBe(false)
+    const reconciliationId = journal.reconciliationId
+    expect(reconciliationId).toBeDefined()
+    const initialProposals = seenReconciliationIds.length
+    expect(initialProposals).toBeGreaterThanOrEqual(1)
+    expect(seenReconciliationIds.every((id) => id === reconciliationId)).toBe(true)
+
+    const reloadedJournal = new EmergencyJournal({ stateDir, nodeId: 'desk' })
+    expect(reloadedJournal.reconciliationId).toBe(reconciliationId)
+    const retryManager = makeManager(reloadedJournal, false)
+    await retryManager.refresh()
+    expect(seenReconciliationIds.length).toBeGreaterThan(initialProposals)
+    expect(seenReconciliationIds.every((id) => id === reconciliationId)).toBe(true)
+    expect(reloadedJournal.pendingCount).toBe(0)
+    expect(reloadedJournal.reconciliationId).toBeUndefined()
+    expect(base.state.topics[topicKey('desk', 's1')]?.threadId).toBe(222)
+    expect(base.state.supersededTopics.map((topic) => topic.threadId)).toEqual([111])
+    expect(retryManager.ownership()).toMatchObject({
+      mode: 'raft-leader',
+      localIsOwner: true,
+      servingAllowed: true,
+    })
+  })
 })

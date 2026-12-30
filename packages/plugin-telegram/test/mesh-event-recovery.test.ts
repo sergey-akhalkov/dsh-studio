@@ -396,6 +396,57 @@ describe('Connector event and delivery receipt recovery', () => {
     expect(reloaded.deliverableEvents().map((item) => item.id)).toEqual(['e3'])
   })
 
+  it('keeps receipts across every store mutation and completes multipart events', () => {
+    const dir = tempDir()
+    const store = makeStore(dir, 'desk', { maxEvents: 4 })
+    store.addLocalEvent(event('m1'))
+    store.recordPart({ partId: 'm1-p1', eventId: 'm1', state: 'pending', updatedAt: 1 })
+    store.recordReceipt({
+      receiptId: 'receipt:m1-p1',
+      eventId: 'm1',
+      partId: 'm1-p1',
+      ownerNodeId: 'desk',
+      outcome: 'delivered',
+      confirmedAt: 2,
+    })
+    expect(store.snapshot().receipts.map((receipt) => receipt.receiptId)).toEqual(['receipt:m1-p1'])
+
+    store.addLocalEvent(event('m2'))
+    expect(store.snapshot().receipts.map((receipt) => receipt.receiptId)).toEqual(['receipt:m1-p1'])
+    store.recordPart({ partId: 'm1-p2', eventId: 'm1', state: 'pending', updatedAt: 3 })
+    expect(store.snapshot().receipts.map((receipt) => receipt.receiptId)).toEqual(['receipt:m1-p1'])
+    store.markAccepted(['m2'], 'hub')
+    store.mergeEvents([event('m3')], 'studio')
+    expect(store.snapshot().receipts.map((receipt) => receipt.receiptId)).toEqual(['receipt:m1-p1'])
+
+    store.recordReceipt({
+      receiptId: 'receipt:m1-p2',
+      eventId: 'm1',
+      partId: 'm1-p2',
+      ownerNodeId: 'desk',
+      outcome: 'delivered',
+      confirmedAt: 4,
+    })
+    expect(store.isResolved('m1')).toBe(true)
+    expect(store.snapshot().events.some((record) => record.event.id === 'm1')).toBe(false)
+    expect(store.snapshot().completedEvents).toContain('m1')
+    expect(
+      store
+        .snapshot()
+        .receipts.map((receipt) => receipt.receiptId)
+        .sort(),
+    ).toEqual(['receipt:m1-p1', 'receipt:m1-p2'])
+    const reloaded = makeStore(dir, 'desk', { maxEvents: 4 })
+    expect(reloaded.isResolved('m1')).toBe(true)
+    expect(
+      reloaded
+        .snapshot()
+        .receipts.map((receipt) => receipt.receiptId)
+        .sort(),
+    ).toEqual(['receipt:m1-p1', 'receipt:m1-p2'])
+    expect(reloaded.deliverableEvents().some((item) => item.id === 'm1')).toBe(false)
+  })
+
   it('reports queue-bound overflow and applies the declared reject-newest policy', () => {
     const dir = tempDir()
     const store = makeStore(dir, 'desk', { maxEvents: 2 })

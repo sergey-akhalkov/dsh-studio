@@ -1,5 +1,4 @@
 /** Capability-scoped Telegram Hub ownership over the shared failover policy. */
-import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { CapabilityFailoverController, DEFAULT_CAPABILITY_TIMEOUT_MS, TELEGRAM_HUB_CAPABILITY, } from '@dsh-studio/mesh-core';
@@ -72,7 +71,9 @@ export class HubCapabilityManager {
     refreshing = false;
     replaying = false;
     reconciliationBarrier = false;
-    acceptReplayInFlight = false;
+    reconciliationPending = 0;
+    reconciliationQueue = Promise.resolve();
+    foreignBatchVersion = 0;
     pendingForeignBatch;
     lastForwardSyncAt = new Map();
     retryUnknownAfterReplay = false;
@@ -373,8 +374,8 @@ export class HubCapabilityManager {
         if (pending.length === 0)
             return true;
         this.replaying = true;
-        const batchId = `${this.localNodeId}:${randomUUID()}`;
         try {
+            const batchId = this.journal.ensureReconciliationId(this.options.baseState());
             for (const record of pending) {
                 const leader = this.lastObservedLeader;
                 if (leader === null || leader.nodeId !== this.localNodeId) {
@@ -462,6 +463,40 @@ export class HubCapabilityManager {
             this.lastError = `forwarded branch sync from ${ownerNodeId} failed: ${error instanceof Error ? error.message : 'unknown error'}`;
             this.options.logger?.warn(`telegram mesh capability: ${this.lastError}`);
         }
+    }
+    mergeForeignBatch(records) {
+        const merged = new Map();
+        for (const record of this.pendingForeignBatch ?? [])
+            merged.set(record.id, record);
+        for (const record of records)
+            merged.set(record.id, record);
+        this.pendingForeignBatch = [...merged.values()].sort(compareJournalCommands);
+        this.foreignBatchVersion += 1;
+        return this.pendingForeignBatch;
+    }
+    serializeReconciliation(task) {
+        this.reconciliationPending += 1;
+        const run = this.reconciliationQueue.then(task);
+        this.reconciliationQueue = run.then(() => undefined, () => undefined);
+        return run.finally(() => {
+            this.reconciliationPending -= 1;
+        });
+    }
+    async drainForeignBatch() {
+        const batch = this.pendingForeignBatch;
+        if (batch === undefined)
+            return undefined;
+        const raw = hubOwnership(this.controller.evaluate());
+        if (!raw.localIsOwner) {
+            throw Object.assign(new Error('not the active Hub owner'), { code: 'not-leader' });
+        }
+        const versionAtStart = this.foreignBatchVersion;
+        const result = await this.applyForeignBatch(batch);
+        if (versionAtStart === this.foreignBatchVersion) {
+            this.reconciliationBarrier = false;
+            this.pendingForeignBatch = undefined;
+        }
+        return result;
     }
     async applyForeignBatch(records) {
         const raw = hubOwnership(this.controller.evaluate());
@@ -630,13 +665,13 @@ export class HubCapabilityManager {
                 }
             }
             snapshot = this.controller.evaluate();
-            if (!this.acceptReplayInFlight && this.pendingForeignBatch !== undefined) {
+            if (this.reconciliationPending === 0 && this.pendingForeignBatch !== undefined) {
                 const raw = hubOwnership(snapshot);
                 if (raw.localIsOwner) {
                     try {
-                        await this.applyForeignBatch(this.pendingForeignBatch);
-                        this.reconciliationBarrier = false;
-                        this.pendingForeignBatch = undefined;
+                        await this.serializeReconciliation(async () => {
+                            await this.drainForeignBatch();
+                        });
                     }
                     catch (error) {
                         this.lastError = `foreign journal replay failed: ${error instanceof Error ? error.message : 'unknown error'}`;
@@ -647,11 +682,13 @@ export class HubCapabilityManager {
             }
             let ownership = this.effectiveFrom(hubOwnership(snapshot));
             this.updateEmergencyLease(ownership);
-            if (!this.acceptReplayInFlight && !this.reconciliationBarrier) {
+            if (this.reconciliationPending === 0 && !this.reconciliationBarrier) {
                 if (ownership.localIsOwner &&
                     ownership.mode === 'raft-leader' &&
                     this.journal.pendingCount > 0) {
-                    await this.replayPendingToRaft();
+                    await this.serializeReconciliation(async () => {
+                        await this.replayPendingToRaft();
+                    });
                     snapshot = this.controller.evaluate();
                     ownership = this.effectiveFrom(hubOwnership(snapshot));
                 }
@@ -755,33 +792,39 @@ export class HubCapabilityManager {
         const sorted = [...records].sort(compareJournalCommands);
         if (sorted.length === 0)
             return { accepted: [], raftApplied: [] };
-        const mergedMap = new Map();
-        for (const record of this.pendingForeignBatch ?? [])
-            mergedMap.set(record.id, record);
-        for (const record of sorted)
-            mergedMap.set(record.id, record);
-        const merged = [...mergedMap.values()].sort(compareJournalCommands);
         const pre = this.effectiveFrom(hubOwnership(this.controller.evaluate()));
-        if (!pre.localIsOwner || (!pre.servingAllowed && !this.reconciliationBarrier)) {
+        if (!pre.localIsOwner) {
             throw Object.assign(new Error('not the active Hub owner'), { code: 'not-leader' });
         }
-        this.pendingForeignBatch = merged;
+        this.mergeForeignBatch(sorted);
         this.reconciliationBarrier = true;
-        this.acceptReplayInFlight = true;
-        try {
-            const result = await this.applyForeignBatch(merged);
-            this.reconciliationBarrier = false;
-            this.pendingForeignBatch = undefined;
-            return result;
-        }
-        catch (error) {
-            this.lastError = `foreign journal replay failed: ${error instanceof Error ? error.message : 'unknown error'}`;
-            this.options.logger?.warn(`telegram mesh capability: ${this.lastError}`);
-            throw error;
-        }
-        finally {
-            this.acceptReplayInFlight = false;
-        }
+        return await this.serializeReconciliation(async () => {
+            try {
+                const result = await this.drainForeignBatch();
+                if (result !== undefined) {
+                    const acceptedSet = new Set(result.accepted);
+                    const appliedSet = new Set(result.raftApplied);
+                    const ids = sorted.map((record) => record.id);
+                    return {
+                        accepted: ids.filter((id) => acceptedSet.has(id)),
+                        raftApplied: ids.filter((id) => appliedSet.has(id)),
+                    };
+                }
+                const byId = new Map(this.journal.allCommands().map((record) => [record.id, record]));
+                const accepted = sorted.map((record) => record.id);
+                return {
+                    accepted,
+                    raftApplied: sorted
+                        .filter((record) => byId.get(record.id)?.status === 'confirmed')
+                        .map((record) => record.id),
+                };
+            }
+            catch (error) {
+                this.lastError = `foreign journal replay failed: ${error instanceof Error ? error.message : 'unknown error'}`;
+                this.options.logger?.warn(`telegram mesh capability: ${this.lastError}`);
+                throw error;
+            }
+        });
     }
     leadership() {
         return {

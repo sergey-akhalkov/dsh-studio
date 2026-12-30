@@ -25,6 +25,8 @@ export interface EmergencyJournalDocument {
     readonly schema: 1;
     readonly nodeId: string;
     readonly nextSeq: number;
+    /** Stable Raft reconciliation batch identity kept across retries and restarts. */
+    readonly reconciliationId?: string;
     readonly confirmedOffset: number;
     readonly state: HubState;
     readonly updates: HubState['pendingUpdates'];
@@ -83,12 +85,16 @@ export declare class EmergencyJournal {
     private writeFailures;
     private tempCounter;
     private materialized;
+    private activeReconciliationId;
     constructor(options: EmergencyJournalOptions);
     private load;
     setTopicPriority(priority: (nodeId: string) => number): void;
     get isHealthy(): boolean;
     get pendingCount(): number;
     get totalCount(): number;
+    get reconciliationId(): string | undefined;
+    /** Persists one recovery identity before any candidate is committed to Raft. */
+    ensureReconciliationId(baseState: HubState): string;
     pendingCommands(): readonly EmergencyJournalCommand[];
     allCommands(): readonly EmergencyJournalCommand[];
     private enrich;
