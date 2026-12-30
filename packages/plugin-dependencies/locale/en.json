@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Dependencies",
-    "description": "One validated inventory of the setup's third-party pins, a bounded read-only update check with a per-row state, and a right-sidebar tab with a versioned table, a reported Environment, and one /openspec-explore prompt handed to the current session without installing or rewriting anything"
+    "description": "Weekly maintenance of local Workspace repositories: selects Git repositories and frequency in native settings, marks local tasks leader-only when a Remote agents cluster is configured, prepares dependency-update pull requests with code adaptation, lockfile updates, and project checks, proposes maintained replacements in dependencies-labeled issues, and escalates proven missed runs as bugs in dsh-studio without requiring a GitHub App, workflow, CI/CD, secrets, or repository-specific GitHub settings."
   }
 }

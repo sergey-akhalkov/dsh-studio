@@ -1,1101 +1,878 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { WireRow, WireSnapshot } from '../../src/client/wire.ts'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-type Element = { type: unknown; props: Record<string, unknown> }
-
-const runtime = vi.hoisted(() => {
-  const state: {
-    values: unknown[]
-    refs: Array<{ current: unknown }>
-    cursor: number
-    effects: Array<() => void>
-    focus: (() => void) | undefined
-    rerender: () => void
-  } = { values: [], refs: [], cursor: 0, effects: [], focus: undefined, rerender: () => {} }
-  return state
-})
+const runtime = vi.hoisted(() => ({
+  slots: [] as Array<{ value?: unknown }>,
+  refs: [] as Array<{ current?: unknown }>,
+  effects: [] as Array<{ deps?: readonly unknown[]; cleanup?: () => void }>,
+  pendingEffects: [] as Array<{
+    index: number
+    effect: () => (() => void) | undefined
+    deps?: readonly unknown[]
+  }>,
+  index: 0,
+  dirty: false,
+  effectsRan: false,
+}))
 
 vi.mock('react', () => ({
   useState(initial: unknown) {
-    const index = runtime.cursor
-    runtime.cursor += 1
-    if (runtime.values.length <= index) {
-      runtime.values[index] = typeof initial === 'function' ? (initial as () => unknown)() : initial
+    const index = runtime.index++
+    runtime.slots[index] ??= {
+      value: typeof initial === 'function' ? (initial as () => unknown)() : initial,
     }
-    const set = (next: unknown): void => {
-      runtime.values[index] =
-        typeof next === 'function'
-          ? (next as (value: unknown) => unknown)(runtime.values[index])
-          : next
-      runtime.rerender()
-    }
-    return [runtime.values[index], set]
+    const slot = runtime.slots[index]
+    return [
+      slot?.value,
+      (next: unknown) => {
+        if (slot === undefined) return
+        const value =
+          typeof next === 'function' ? (next as (current: unknown) => unknown)(slot.value) : next
+        if (!Object.is(value, slot.value)) {
+          slot.value = value
+          runtime.dirty = true
+        }
+      },
+    ]
+  },
+  useEffect(effect: () => (() => void) | undefined, deps?: readonly unknown[]) {
+    const index = runtime.index++
+    runtime.pendingEffects.push({ index, effect, deps })
+  },
+  useId() {
+    runtime.index++
+    return 'test'
   },
   useRef(initial: unknown) {
-    const index = runtime.cursor
-    runtime.cursor += 1
-    if (runtime.refs.length <= index) runtime.refs[index] = { current: initial }
+    const index = runtime.index++
+    runtime.refs[index] ??= { current: initial }
     return runtime.refs[index]
-  },
-  useEffect(callback: () => void) {
-    runtime.effects.push(callback)
-  },
-  useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) => getSnapshot(),
-}))
-
-const jsxRuntime = vi.hoisted(() => ({
-  element(type: unknown, props: unknown): Element {
-    const record = (props ?? {}) as Record<string, unknown>
-    const ref = record.ref
-    if (typeof ref === 'object' && ref !== null && 'current' in ref) {
-      ;(ref as { current: unknown }).current = {
-        focus: () => {
-          runtime.focus?.()
-        },
-      }
-    }
-    return { type, props: record }
   },
 }))
 
 vi.mock('react/jsx-runtime', () => ({
-  jsx: jsxRuntime.element,
-  jsxs: jsxRuntime.element,
+  jsx: (type: unknown, props: unknown) => ({ type, props }),
+  jsxs: (type: unknown, props: unknown) => ({ type, props }),
   Fragment: Symbol('Fragment'),
 }))
 vi.mock('react/jsx-dev-runtime', () => ({
-  jsxDEV: jsxRuntime.element,
+  jsxDEV: (type: unknown, props: unknown) => ({ type, props }),
   Fragment: Symbol('Fragment'),
 }))
 
-vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
-  Button: 'Button',
-  Checkbox: 'Checkbox',
-  Pill: 'Pill',
-}))
-
-import type { ComposerHandoff, HandoffAvailability } from '../../src/client/handoff.ts'
 import {
-  DependenciesView,
-  type DependenciesViewProps,
-  PAGE_CSS,
+  DependenciesSettingsPage,
+  type DependenciesSettingsProps,
+  EN,
+  RU,
   type Translate,
 } from '../../src/client/page.tsx'
-import { exploreLabel } from '../../src/client/plan.ts'
-import type { StoreState } from '../../src/client/store.ts'
+import { formatLocalDateTime, type SettingsOp } from '../../src/client/settings.ts'
+import type {
+  DependenciesEscalation,
+  DependenciesPlacement,
+  DependenciesRepository,
+  DependenciesStatusPayload,
+} from '../../src/client/status.ts'
 
-const t: Translate = (key, params) => {
-  if (params === undefined) return key
-  return `${key}:${Object.entries(params)
-    .map(([name, value]) => `${name}=${String(value)}`)
-    .join(',')}`
+interface Element {
+  readonly type: unknown
+  readonly props: Record<string, unknown>
 }
 
-function wire(overrides: Partial<WireRow> & Pick<WireRow, 'id' | 'shape' | 'state'>): WireRow {
-  return {
-    name: overrides.id,
-    usedBy: overrides.id,
-    sourceLabel: `scope/${overrides.id}`,
-    group: 'bundled',
-    current: '1.0.0',
-    target: '1.1.0',
-    latest: '1.1.0',
-    latestPrerelease: false,
-    detail: 'detail for the row',
-    releaseAvailable: true,
-    releaseUrl: 'https://example.test/release',
-    presence: null,
-    range: null,
-    owner: { document: 'src/example.md' },
-    update: {
-      class: 'edit',
-      command: 'Edit src/example.md to {target}',
-      followUp: ['Run the check.'],
-    },
-    risk: 'one risk',
-    ...overrides,
-  } as WireRow
-}
+type FormState = NonNullable<NonNullable<DependenciesSettingsProps['form']>['state']>
+type Mutate = (ops: readonly SettingsOp[], expectedRevision?: number) => Promise<boolean>
 
-function data(rows: readonly WireRow[], overrides: Partial<WireSnapshot> = {}): WireSnapshot {
-  return {
-    checkedAt: '2026-11-28T00:00:00.000Z',
-    lastAttemptAt: '2026-11-28T00:00:00.000Z',
-    lastAttemptFailed: false,
-    degraded: false,
-    rows,
-    previous: null,
-    ...overrides,
-  }
-}
+const repositories: readonly DependenciesRepository[] = [
+  {
+    id: 'r1',
+    workspaceId: 'ws1',
+    title: 'dsh-setup',
+    path: 'D:\\sa-gh\\dsh-setup',
+    isGit: true,
+    selected: true,
+  },
+  {
+    id: 'r2',
+    workspaceId: 'ws1',
+    title: 'dsh-setup',
+    path: 'D:\\sa-gh\\dsh-setup-tools',
+    isGit: true,
+    selected: true,
+  },
+  {
+    id: 'r3',
+    workspaceId: 'ws2',
+    title: 'OneDev',
+    path: 'D:\\sa-gh\\saas-platform',
+    isGit: true,
+    selected: true,
+  },
+  {
+    id: 'r4',
+    workspaceId: 'ws3',
+    title: 'Notes',
+    path: 'D:\\notes',
+    isGit: false,
+    selected: false,
+  },
+]
 
-function ready(rows: readonly WireRow[], overrides: Partial<WireSnapshot> = {}): StoreState {
-  return { phase: 'ready', data: data(rows, overrides), error: null, checking: false }
-}
-
-const TOKEN = { sessionId: 's1' }
-
-function fakeHandoff(overrides: Partial<ComposerHandoff> = {}): ComposerHandoff & {
-  write: ReturnType<typeof vi.fn>
-  begin: ReturnType<typeof vi.fn>
-  cancel: ReturnType<typeof vi.fn>
-} {
-  const write = vi.fn(() => ({ ok: true as const, appended: false }))
-  const begin = vi.fn(() => ({ ok: true as const, existingDraft: '', token: TOKEN }))
-  const cancel = vi.fn()
-  return {
-    availability: () => ({ available: true, reason: '' }),
-    begin,
-    write,
-    cancel,
-    ...overrides,
-  } as ComposerHandoff & {
-    write: ReturnType<typeof vi.fn>
-    begin: ReturnType<typeof vi.fn>
-    cancel: ReturnType<typeof vi.fn>
-  }
-}
-
-interface Render {
-  readonly tree: Element
-  readonly handoff: ReturnType<typeof fakeHandoff>
-  readonly rerender: () => void
-  readonly setAvailability: (availability: HandoffAvailability) => void
-  readonly setSnapshot: (snapshot: StoreState) => void
-}
-
-function renderView(
-  snapshot: StoreState,
-  options: {
-    availability?: HandoffAvailability
-    handoff?: ReturnType<typeof fakeHandoff>
-    onCheck?: () => void
+function payload(
+  overrides: {
+    placement?: Partial<DependenciesPlacement>
+    frequency?: DependenciesStatusPayload['frequency']
+    nextRunAt?: string | null
+    repositories?: readonly DependenciesRepository[]
+    escalations?: readonly DependenciesEscalation[]
   } = {},
-): Render {
-  const handoff = options.handoff ?? fakeHandoff()
-  let availability = options.availability ?? { available: true, reason: '' }
-  let current = snapshot
-  let tree = { type: 'empty', props: {} } as Element
-  runtime.values = []
-  runtime.refs = []
-  runtime.cursor = 0
-  runtime.effects = []
-  runtime.focus = undefined
-  const props = (): DependenciesViewProps => ({
-    t,
-    snapshot: current,
-    availability,
-    handoff,
-    onCheck: options.onCheck ?? (() => {}),
-  })
-  runtime.rerender = () => {
-    runtime.cursor = 0
-    runtime.effects = []
-    tree = DependenciesView(props()) as Element
-    const effects = runtime.effects
-    runtime.effects = []
-    for (const effect of effects) effect()
-  }
-  runtime.rerender()
-  const render: Render = {
-    get tree() {
-      return tree
+): DependenciesStatusPayload {
+  return {
+    placement: {
+      status: 'unconfigured',
+      mode: 'standalone',
+      previouslyConfigured: false,
+      confirmationRequired: false,
+      confirmationId: null,
+      providerAvailable: true,
+      reason: null,
+      ...overrides.placement,
     },
-    handoff,
-    rerender: () => {
-      runtime.rerender()
-    },
-    setAvailability: (next) => {
-      availability = next
-      runtime.rerender()
-    },
-    setSnapshot: (next) => {
-      current = next
-      runtime.rerender()
-    },
-  }
-  return render
-}
-
-function isElement(value: unknown): value is Element {
-  return typeof value === 'object' && value !== null && 'type' in value && 'props' in value
-}
-
-function must<T>(value: T | undefined, label: string): T {
-  if (value === undefined) throw new Error(`${label} not found`)
-  return value
-}
-
-function walk(value: unknown, visit: (element: Element) => void): void {
-  if (Array.isArray(value)) {
-    for (const entry of value) walk(entry, visit)
-    return
-  }
-  if (!isElement(value)) return
-  if (typeof value.type === 'function') {
-    walk((value.type as (props: Record<string, unknown>) => unknown)(value.props), visit)
-    return
-  }
-  visit(value)
-  const children = value.props.children
-  if (Array.isArray(children)) {
-    for (const child of children) walk(child, visit)
-  } else if (children !== undefined) {
-    walk(children, visit)
+    frequency: overrides.frequency ?? 'weekly',
+    nextRunAt: overrides.nextRunAt ?? null,
+    repositories: overrides.repositories ?? repositories,
+    escalations: overrides.escalations ?? [],
   }
 }
 
-function findAll(tree: Element, predicate: (element: Element) => boolean): Element[] {
-  const found: Element[] = []
-  walk(tree, (element) => {
-    if (predicate(element)) found.push(element)
-  })
-  return found
+function response(value: unknown) {
+  return { ok: true, status: 200, json: async () => value }
 }
 
-function textOf(value: unknown): string {
-  if (typeof value === 'string' || typeof value === 'number') return String(value)
-  if (Array.isArray(value)) return value.map(textOf).join('')
-  if (!isElement(value)) return ''
-  if (typeof value.type === 'function') {
-    return textOf((value.type as (props: Record<string, unknown>) => unknown)(value.props))
-  }
-  return textOf(value.props.children)
+let fetchMock: ReturnType<typeof vi.fn>
+
+function resetHooks(): void {
+  runtime.slots.length = 0
+  runtime.refs.length = 0
+  runtime.effects.length = 0
+  runtime.pendingEffects.length = 0
+  runtime.index = 0
+  runtime.dirty = false
+  runtime.effectsRan = false
 }
 
-function button(tree: Element, label: string): Element {
-  const found = findAll(
-    tree,
-    (element) => element.type === 'Button' && textOf(element).includes(label),
-  )[0]
-  if (found === undefined) throw new Error(`button ${label} not found`)
-  return found
-}
-
-function click(tree: Element, label: string): void {
-  const found = button(tree, label)
-  ;(found.props.onClick as () => void)()
-}
-
-function primary(tree: Element): Element {
-  return must(
-    findAll(
-      tree,
-      (element) => element.type === 'Button' && element.props.className === 'dsh-deps-primary',
-    )[0],
-    'primary',
-  )
-}
-
-function checkbox(tree: Element, name: string): Element {
-  const found = findAll(
-    tree,
-    (element) => element.type === 'Checkbox' && element.props.label === `row.select:name=${name}`,
-  )[0]
-  if (found === undefined) throw new Error(`checkbox ${name} not found`)
-  return found
-}
-
-function headerCheckbox(tree: Element): Element {
-  return must(
-    findAll(
-      tree,
-      (element) => element.type === 'Checkbox' && element.props.label === 'table.selectAll',
-    )[0],
-    'header checkbox',
-  )
-}
-
-function groupHead(tree: Element, label: string): Element {
-  return must(
-    findAll(tree, (element) => element.type === 'th' && textOf(element).includes(label))[0],
-    `group ${label}`,
-  )
-}
-
-function disclosure(tree: Element, id: string): Element {
-  return must(
-    findAll(
-      tree,
-      (element) => element.type === 'button' && element.props['aria-controls'] === id,
-    )[0],
-    `disclosure ${id}`,
-  )
-}
-
-function controlOrder(tree: Element): string[] {
-  const order: string[] = []
-  walk(tree, (element) => {
-    if (element.type === 'Checkbox') order.push(`check:${String(element.props.label)}`)
-    else if (element.type === 'Button') order.push(`button:${textOf(element)}`)
-    else if (element.type === 'button')
-      order.push(
-        `disclosure:${String(element.props['aria-controls'] ?? textOf(element).charAt(0))}`,
-      )
-    else if (element.type === 'a' && typeof element.props.href === 'string') {
-      order.push(`link:${String(element.props.href)}`)
-    }
-  })
-  return order
-}
+beforeEach(() => {
+  resetHooks()
+  fetchMock = vi.fn(async () => response(payload()))
+  vi.stubGlobal('fetch', fetchMock)
+})
 
 afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-describe('page states', () => {
-  it('renders the loading state with its next action', () => {
-    const render = renderView({ phase: 'loading', data: null, error: null, checking: true })
-    const text = textOf(render.tree)
-    expect(text).toContain('state.loading')
-    expect(text).toContain('state.loadingNext')
-    expect(text).toContain('reason.checking')
-    expect(text).toContain('action.checking')
-  })
+function copy(key: string): string {
+  const value = RU[key]
+  if (value === undefined) throw new Error(`missing RU copy: ${key}`)
+  return value
+}
 
-  it('renders the unreachable-check state with a retry action', () => {
-    const render = renderView({
-      phase: 'error',
-      data: null,
-      error: 'network down',
-      checking: false,
-    })
-    expect(textOf(render.tree)).toContain('state.error')
-    expect(textOf(render.tree)).toContain('network down')
-    expect(button(render.tree, 'action.retry')).toBeDefined()
-  })
+function copyEn(key: string): string {
+  const value = EN[key]
+  if (value === undefined) throw new Error(`missing EN copy: ${key}`)
+  return value
+}
 
-  it('renders the empty state with its next action', () => {
-    const render = renderView(ready([]))
-    expect(textOf(render.tree)).toContain('state.empty')
-    expect(textOf(render.tree)).toContain('state.emptyNext')
-  })
-
-  it('renders the degraded state with a retry and keeps the local rows', () => {
-    const failed = wire({ id: 'sdk', shape: 'release', state: 'could-not-check', target: null })
-    const uv = wire({
-      id: 'uv',
-      shape: 'presence',
-      state: 'installed',
-      group: 'runtime',
-      current: null,
-      target: null,
-      presence: { state: 'installed', path: 'home\\.local\\bin\\uv.exe' },
-    })
-    const render = renderView(ready([failed, uv], { degraded: true }))
-    const text = textOf(render.tree)
-    expect(text).toContain('state.degraded')
-    expect(text).toContain('state.couldNotCheck')
-    expect(text).toContain('state.installed')
-    expect(text).toContain('env.presencePath:path=home\\.local\\bin\\uv.exe')
-    expect(button(render.tree, 'action.retry')).toBeDefined()
-    expect(text).not.toContain('state.partial')
-  })
-
-  it('shows the previous successful check and the failed-attempt banner', () => {
-    const release = wire({ id: 'a', shape: 'release', state: 'current', target: null })
-    const render = renderView(
-      ready([release], {
-        lastAttemptFailed: true,
-        previous: { checkedAt: '2026-11-27T00:00:00.000Z', rows: [release] },
-      }),
+function translate(dictionary: Readonly<Record<string, string>>): Translate {
+  return (key, params) => {
+    const template = dictionary[key] ?? key
+    if (params === undefined) return template
+    return Object.entries(params).reduce(
+      (text, [name, value]) => text.replaceAll(`{${name}}`, String(value)),
+      template,
     )
-    expect(textOf(render.tree)).toContain('state.attemptFailed')
-    expect(textOf(render.tree)).toContain('meta.previous')
+  }
+}
+
+function readyProps(options: { state?: Partial<FormState>; mutate?: Mutate; t?: Translate } = {}) {
+  const mutate = options.mutate ?? (vi.fn(async () => true) as unknown as Mutate)
+  const props: DependenciesSettingsProps = {
+    view: 'page',
+    t: options.t ?? translate(RU),
+    form: {
+      state: { status: 'ready', value: {}, revision: 3, writable: true, ...options.state },
+      mutate,
+    },
+  }
+  return { mutate, props }
+}
+
+function isElement(value: unknown): value is Element {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'type' in value &&
+    'props' in value &&
+    typeof (value as Element).props === 'object'
+  )
+}
+
+function expand(node: unknown): unknown {
+  if (Array.isArray(node)) return node.map(expand)
+  if (!isElement(node)) return node
+  if (typeof node.type === 'function') {
+    return expand((node.type as (props: unknown) => unknown)(node.props))
+  }
+  return { ...node, props: { ...node.props, children: expand(node.props.children) } }
+}
+
+function findAll(node: unknown, predicate: (element: Element) => boolean): Element[] {
+  if (Array.isArray(node)) return node.flatMap((child) => findAll(child, predicate))
+  if (!isElement(node)) return []
+  const matches = predicate(node) ? [node] : []
+  return [...matches, ...findAll(node.props.children, predicate)]
+}
+
+function textOf(node: unknown): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(textOf).join('')
+  if (!isElement(node)) return ''
+  if (node.type === 'style') return ''
+  return textOf(node.props.children)
+}
+
+function runEffects(): void {
+  for (const pending of runtime.pendingEffects.splice(0)) {
+    const previous = runtime.effects[pending.index]
+    const changed =
+      previous === undefined ||
+      pending.deps === undefined ||
+      previous.deps === undefined ||
+      pending.deps.length !== previous.deps.length ||
+      pending.deps.some((dependency, index) => !Object.is(dependency, previous.deps?.[index]))
+    if (!changed) continue
+    previous?.cleanup?.()
+    const cleanup = pending.effect()
+    runtime.effects[pending.index] = {
+      deps: pending.deps,
+      ...(typeof cleanup === 'function' ? { cleanup } : {}),
+    }
+    runtime.effectsRan = true
+  }
+}
+
+function renderPage(props: DependenciesSettingsProps): unknown {
+  let tree: unknown
+  for (let pass = 0; pass < 10; pass++) {
+    runtime.index = 0
+    runtime.pendingEffects.length = 0
+    runtime.dirty = false
+    tree = DependenciesSettingsPage(props)
+    runEffects()
+    if (!runtime.dirty) {
+      if (!runtime.effectsRan) return tree
+      runtime.effectsRan = false
+    }
+  }
+  throw new Error('settings page render did not settle')
+}
+
+async function settled(): Promise<void> {
+  await new Promise((resolve) => setImmediate(resolve))
+}
+
+async function rendered(props: DependenciesSettingsProps): Promise<{
+  readonly tree: unknown
+  readonly text: string
+  readonly button: (label: string) => Element
+  readonly checkbox: (repoId: string) => Element
+  readonly select: () => Element
+  readonly links: () => Element[]
+  readonly styles: () => string
+}> {
+  renderPage(props)
+  await settled()
+  const tree = expand(renderPage(props))
+  return {
+    tree,
+    text: textOf(tree),
+    button(label: string) {
+      const button = findAll(
+        tree,
+        (element) => element.type === 'button' && textOf(element) === label,
+      )[0]
+      if (button === undefined) throw new Error(`button not found: ${label}`)
+      return button
+    },
+    checkbox(repoId: string) {
+      const checkbox = findAll(
+        tree,
+        (element) =>
+          element.type === 'input' &&
+          element.props.type === 'checkbox' &&
+          element.props['data-repo-id'] === repoId,
+      )[0]
+      if (checkbox === undefined) throw new Error(`checkbox not found: ${repoId}`)
+      return checkbox
+    },
+    select() {
+      const select = findAll(tree, (element) => element.type === 'select')[0]
+      if (select === undefined) throw new Error('select not found')
+      return select
+    },
+    links() {
+      return findAll(tree, (element) => element.type === 'a')
+    },
+    styles() {
+      return findAll(tree, (element) => element.type === 'style')
+        .map((element) => textOf(element.props.children))
+        .join('\n')
+    },
+  }
+}
+
+function click(button: Element): void {
+  ;(button.props.onClick as () => void)()
+}
+
+function toggle(checkbox: Element, checked: boolean): void {
+  ;(checkbox.props.onChange as (event: { target: { checked: boolean } }) => void)({
+    target: { checked },
   })
+}
 
-  it('states a partial check with its row count', () => {
-    const okay = wire({ id: 'a', shape: 'release', state: 'current', name: 'A', target: null })
-    const failed = wire({ id: 'b', shape: 'release', state: 'could-not-check', name: 'B' })
-    const other = wire({ id: 'c', shape: 'release', state: 'could-not-check', name: 'C' })
-    expect(textOf(renderView(ready([okay, failed, other])).tree)).toContain('state.partial:count=2')
-    expect(textOf(renderView(ready([okay, failed])).tree)).toContain('state.partialOne')
+function choose(select: Element, value: string): void {
+  ;(select.props.onChange as (event: { target: { value: string } }) => void)({
+    target: { value },
   })
+}
 
-  it('shows the recheck banner over the previous snapshot and no-check header before the first', () => {
-    const release = wire({ id: 'a', shape: 'release', state: 'update', name: 'A' })
-    const rechecking = renderView({ ...ready([release]), checking: true })
-    expect(textOf(rechecking.tree)).toContain('state.rechecking')
-    expect(textOf(rechecking.tree)).toContain('meta.checked')
+function role(tree: unknown, name: string): Element[] {
+  return findAll(tree, (element) => element.props.role === name)
+}
 
-    const before = renderView({
-      phase: 'ready',
-      data: data([], { checkedAt: null }),
-      error: null,
-      checking: false,
-    })
-    expect(textOf(before.tree)).toContain('meta.noCheck')
-    expect(primary(before.tree).props.disabled).toBe(true)
-  })
-})
+describe('Dependencies settings page states', () => {
+  it('renders summary, loading, unavailable, and read-only states', async () => {
+    const t = translate(RU)
+    resetHooks()
+    expect(renderPage({ view: 'summary', t })).toBe(copy('summary'))
 
-describe('table anatomy', () => {
-  it('renders name plus package, used by, current, latest, and the status word', () => {
-    const release = wire({
-      id: 'example-sdk',
-      name: 'Example SDK',
-      usedBy: 'Example plugin',
-      sourceLabel: '@example/sdk',
-      shape: 'release',
-      state: 'update',
-      current: '2.2.0',
-      target: '2.3.0',
-      latest: '3.0.0',
-    })
-    const render = renderView(ready([release]))
-    const text = textOf(render.tree)
-    expect(text).toContain('table.name')
-    expect(text).toContain('table.usedBy')
-    expect(text).toContain('table.current')
-    expect(text).toContain('table.latest')
-    expect(text).not.toContain('table.status')
-    const pkg = must(
-      findAll(render.tree, (element) => element.props.className === 'dsh-deps-pkg')[0],
-      'package',
-    )
-    expect(pkg.type).toBe('code')
-    expect(pkg.props.title).toBe('@example/sdk')
-    expect(textOf(render.tree)).toContain('@example/sdk')
-    expect(text).toContain('Example plugin')
-    expect(text).toContain('2.2.0')
-    expect(text).toContain('3.0.0')
-    expect(text).toContain('state.update')
+    const { props } = readyProps()
+    resetHooks()
+    expect(textOf(expand(renderPage({ view: 'page', t })))).toContain(copy('unavailable'))
+    resetHooks()
     expect(
       textOf(
-        must(
-          findAll(render.tree, (element) => element.props.className === 'dsh-deps-sr')[0],
-          'row state',
+        expand(
+          renderPage({
+            view: 'page',
+            t,
+            form: {
+              ...props.form,
+              state: { ...props.form?.state, status: 'loading' },
+            },
+          }),
         ),
       ),
-    ).toContain('state.update')
+    ).toContain(copy('loading'))
+    resetHooks()
     expect(
-      must(
-        findAll(
-          render.tree,
-          (element) => element.type === 'tr' && element.props['data-id'] === 'example-sdk',
-        )[0],
-        'row',
-      ).props['data-state'],
-    ).toBe('update')
-    expect(
-      findAll(render.tree, (element) => element.props.className === 'dsh-deps-dot'),
-    ).toHaveLength(1)
-    expect(
-      must(
-        findAll(
-          render.tree,
-          (element) =>
-            element.type === 'button' &&
-            element.props['aria-controls'] === 'dsh-deps-expand-example-sdk',
-        )[0],
-        'row disclosure',
-      ).props.title,
-    ).toBe('@example/sdk')
-  })
+      textOf(
+        expand(
+          renderPage({
+            ...props,
+            form: { ...props.form, state: { ...props.form?.state, status: 'unavailable' } },
+          }),
+        ),
+      ),
+    ).toContain(copy('unavailable'))
 
-  it('marks a prerelease fallback with Pre and explains it in the row detail', () => {
-    const preview = wire({
-      id: 'preview',
-      shape: 'release',
-      state: 'update',
-      latest: '2.0.0-rc.1',
-      latestPrerelease: true,
-    })
-    const render = renderView(ready([preview]))
-    const marker = must(
-      findAll(render.tree, (element) => element.props.className === 'dsh-deps-pre')[0],
-      'Pre marker',
+    resetHooks()
+    const readOnly = await rendered(
+      readyProps({
+        state: { writable: false, value: { repositories: ['r1'] } },
+      }).props,
     )
-    expect(textOf(marker)).toBe('row.pre')
-    expect(textOf(render.tree)).toContain('2.0.0-rc.1')
-    ;(disclosure(render.tree, 'dsh-deps-expand-preview').props.onClick as () => void)()
-    const note = must(
-      findAll(render.tree, (element) => element.props.className === 'dsh-deps-detailnote')[0],
-      'prerelease explanation',
-    )
-    expect(textOf(note)).toBe('row.preTitle')
-  })
-
-  it('groups versioned rows by decision in the fixed order with counts', () => {
-    const rows = [
-      wire({ id: 'update', shape: 'release', state: 'update', name: 'Update' }),
-      wire({ id: 'current', shape: 'release', state: 'current', name: 'Current', target: null }),
-      wire({ id: 'decision', shape: 'release', state: 'decision', name: 'Decision', target: null }),
-      wire({ id: 'unknown', shape: 'release', state: 'could-not-check', name: 'Unknown' }),
-    ]
-    const { tree } = renderView(ready(rows))
-    expect(textOf(groupHead(tree, 'group.updatesReady'))).toContain('1')
-    expect(textOf(groupHead(tree, 'group.upToDate'))).toContain('1')
-    expect(textOf(groupHead(tree, 'group.needsAttention'))).toContain('1')
-    expect(textOf(groupHead(tree, 'group.couldNotCheck'))).toContain('1')
-    const groups = findAll(tree, (element) => element.props['data-group'] !== undefined)
-    expect(groups.map((element) => element.props['data-group'])).toEqual([
-      'updates',
-      'current',
-      'attention',
-      'unchecked',
-    ])
-    const onlyUpdate = renderView(ready([rows[0] as WireRow]))
-    expect(textOf(onlyUpdate.tree)).not.toContain('group.upToDate')
-  })
-
-  it('selects every available update by default and announces the count', () => {
-    const rows = [
-      wire({ id: 'a', shape: 'release', state: 'update', name: 'A' }),
-      wire({
-        id: 'b',
-        shape: 'commit',
-        state: 'update',
-        name: 'B',
-        current: 'a'.repeat(40),
-        target: 'b'.repeat(40),
-      }),
-      wire({ id: 'c', shape: 'release', state: 'current', name: 'C', target: null }),
-    ]
-    const { tree } = renderView(ready(rows))
-    expect(textOf(tree)).toContain('footer.selected:selected=2,total=2')
-    expect(textOf(tree)).toContain(exploreLabel(2))
-    expect(checkbox(tree, 'A').props.checked).toBe(true)
-    expect(headerCheckbox(tree).props.checked).toBe(true)
-    expect(() => checkbox(tree, 'C')).toThrow()
-  })
-
-  it('shows the mixed header state for a partial selection', () => {
-    const rows = [
-      wire({ id: 'a', shape: 'release', state: 'update', name: 'A' }),
-      wire({ id: 'b', shape: 'release', state: 'update', name: 'B' }),
-    ]
-    const render = renderView(ready(rows))
-    const check = checkbox(render.tree, 'A')
-    ;(check.props.onChange as (next: boolean) => void)(false)
-    const selectAll = must(
-      findAll(render.tree, (element) => element.props.className === 'dsh-deps-selectall')[0],
-      'select all',
-    )
-    expect(selectAll.props['data-mixed']).toBe(true)
-    expect(headerCheckbox(render.tree).props.checked).toBe(false)
-    ;(headerCheckbox(render.tree).props.onChange as (next: boolean) => void)(true)
-    expect(textOf(render.tree)).toContain('footer.selected:selected=2,total=2')
-  })
-
-  it('clears the header indeterminate flag at zero selection and restores it on a partial one', () => {
-    const rows = [
-      wire({ id: 'a', shape: 'release', state: 'update', name: 'A' }),
-      wire({ id: 'b', shape: 'release', state: 'update', name: 'B' }),
-    ]
-    const render = renderView(ready(rows))
-    const input = { indeterminate: true }
-    const setInput = (): { indeterminate: boolean } => {
-      const selectAll = must(
-        findAll(render.tree, (element) => element.props.className === 'dsh-deps-selectall')[0],
-        'select all',
-      )
-      ;(selectAll.props.ref as (node: unknown) => void)({ querySelector: () => input })
-      return input
+    expect(readOnly.text).toContain(copy('readOnly'))
+    for (const repoId of ['r1', 'r2', 'r3', 'r4']) {
+      expect(readOnly.checkbox(repoId).props.disabled).toBe(true)
     }
-    expect(setInput().indeterminate).toBe(false)
-    ;(checkbox(render.tree, 'A').props.onChange as (next: boolean) => void)(false)
-    expect(setInput().indeterminate).toBe(true)
-    ;(checkbox(render.tree, 'B').props.onChange as (next: boolean) => void)(false)
-    expect(setInput().indeterminate).toBe(false)
-    ;(headerCheckbox(render.tree).props.onChange as (next: boolean) => void)(true)
-    expect(setInput().indeterminate).toBe(false)
+    expect(readOnly.select().props.disabled).toBe(true)
+    expect(readOnly.button(copy('save')).props.disabled).toBe(true)
+    expect(readOnly.button(copy('cancel')).props.disabled).toBe(true)
+    expect(readOnly.button(copy('clearAll')).props.disabled).toBe(true)
   })
 
-  it('states why a decision row cannot be selected', () => {
-    const decision = wire({
-      id: 'd',
-      shape: 'release',
-      state: 'decision',
-      name: 'Decision',
-      target: null,
-      latest: '2.0.0',
-    })
-    const render = renderView(ready([decision]))
-    const tree = render.tree
-    expect(findAll(tree, (element) => element.type === 'Checkbox')).toHaveLength(1)
-    expect(textOf(tree)).not.toContain('reason.decision')
-    ;(disclosure(render.tree, 'dsh-deps-expand-d').props.onClick as () => void)()
-    const detailReason = must(
-      findAll(render.tree, (element) => element.props.className === 'dsh-deps-detailreason')[0],
-      'detail reason',
-    )
-    expect(textOf(detailReason)).toBe('reason.decision')
-  })
+  it('shows status loading, then an error with a working retry action', async () => {
+    const { props } = readyProps()
+    fetchMock.mockImplementationOnce(() => new Promise(() => undefined))
+    resetHooks()
+    const loading = expand(renderPage(props))
+    expect(textOf(loading)).toContain(copy('statusLoading'))
+    expect(textOf(loading)).toContain(copy('title'))
 
-  it('expands a row to its detail and keeps the exact refresh command', () => {
-    const pnpm = wire({
-      id: 'pnpm',
-      name: 'pnpm',
-      usedBy: 'Workspace',
-      sourceLabel: 'pnpm',
-      shape: 'release',
-      state: 'update',
-      current: '11.28.5',
-      target: '11.28.6',
-      update: {
-        class: 'machine',
-        command: 'npm install --global pnpm@{target}',
-        followUp: ['Set the inventory pin, then run the check.'],
-      },
-    })
-    const render = renderView(ready([pnpm]))
-    const toggle = disclosure(render.tree, 'dsh-deps-expand-pnpm')
-    expect(toggle.props['aria-expanded']).toBe(false)
-    ;(toggle.props.onClick as () => void)()
-    const expanded = disclosure(render.tree, 'dsh-deps-expand-pnpm')
-    expect(expanded.props['aria-expanded']).toBe(true)
-    const text = textOf(render.tree)
-    expect(text).toContain('detail.result')
-    expect(text).toContain('detail.usedBy')
-    expect(text).toContain('detail.owner')
-    expect(text).toContain('src/example.md')
-    expect(text).toContain('detail.package')
-    expect(text).toContain('npm install --global pnpm@11.28.6')
-    expect(text).toContain('detail.followUp')
-    expect(text).toContain('Set the inventory pin, then run the check.')
-    expect(text).toContain('detail.release')
-    expect(text).toContain('detail.risk')
-  })
-
-  it('shows a reason instead of an incomplete refresh command', () => {
-    const current = wire({
-      id: 'pnpm',
-      shape: 'release',
-      state: 'current',
-      name: 'pnpm',
-      target: null,
-      update: { class: 'machine', command: 'npm install --global pnpm@{target}', followUp: [] },
-    })
-    const render = renderView(ready([current]))
-    ;(disclosure(render.tree, 'dsh-deps-expand-pnpm').props.onClick as () => void)()
-    const text = textOf(render.tree)
-    expect(text).toContain('detail.refreshUnavailable')
-    expect(text).not.toContain('pnpm@')
+    resetHooks()
+    fetchMock = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('network down'))
+      .mockImplementationOnce(async () => response(payload()))
+    vi.stubGlobal('fetch', fetchMock)
+    renderPage(props)
+    await settled()
+    const failed = expand(renderPage(props))
+    expect(textOf(failed)).toContain(copy('statusError'))
+    expect(textOf(failed)).toContain('network down')
+    expect(role(failed, 'alert')).toHaveLength(1)
+    const retry = findAll(
+      failed,
+      (element) => element.type === 'button' && textOf(element) === copy('retry'),
+    )[0]
+    if (retry === undefined) throw new Error('retry button missing')
+    click(retry)
+    renderPage(props)
+    await settled()
+    const ready = expand(renderPage(props))
+    expect(textOf(ready)).not.toContain(copy('statusError'))
+    expect(textOf(ready)).toContain(copy('repositories'))
+    expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 })
 
-describe('Environment', () => {
-  const range = wire({
-    id: 'node',
-    name: 'Node.js',
-    usedBy: 'App',
-    sourceLabel: 'nodejs.org',
-    group: 'engine',
-    shape: 'range',
-    state: 'current',
-    current: '24.18.0',
-    target: null,
-    latest: '25.0.0',
-    range: '>=24.18.0 <25',
-  })
-  const presence = wire({
-    id: 'uv',
-    name: 'uv',
-    usedBy: 'Hindsight',
-    sourceLabel: 'astral-sh/uv',
-    group: 'runtime',
-    shape: 'presence',
-    state: 'installed',
-    current: null,
-    target: null,
-    latest: null,
-    presence: { state: 'installed', path: 'home\\.local\\bin\\uv.exe' },
-  })
-  const missing = wire({
-    id: 'ffmpeg',
-    name: 'ffmpeg',
-    usedBy: 'huashu-design',
-    sourceLabel: 'FFmpeg/FFmpeg',
-    group: 'runtime',
-    shape: 'presence',
-    state: 'not-installed',
-    current: null,
-    target: null,
-    latest: null,
-    presence: { state: 'not-installed' },
-  })
+describe('Dependencies placement banners', () => {
+  it('shows the cluster, standalone, unknown, unavailable, and blocked states with reasons', async () => {
+    resetHooks()
+    const cluster = await rendered(readyProps().props)
+    expect(cluster.text).toContain(copy('placement.standaloneTitle'))
 
-  it('lists range and presence rows separately with no checkbox in the table', () => {
-    const { tree } = renderView(ready([range, presence, missing]))
-    const text = textOf(tree)
-    expect(text).toContain('env.title')
-    expect(text).toContain('env.note:count=1')
-    expect(text).toContain('env.running:version=24.18.0')
-    expect(text).toContain('env.window:range=>=24.18.0 <25')
-    expect(text).toContain('env.presencePath:path=home\\.local\\bin\\uv.exe')
-    expect(text).toContain('env.presenceAbsent')
-    expect(text).toContain('state.installed')
-    expect(text).toContain('state.notInstalled')
-    expect(findAll(tree, (element) => element.type === 'Checkbox')).toHaveLength(0)
-    expect(findAll(tree, (element) => element.type === 'tr')).toHaveLength(0)
-  })
+    async function withPlacement(placement: Partial<DependenciesPlacement>): Promise<string> {
+      resetHooks()
+      fetchMock.mockImplementation(async () => response(payload({ placement })))
+      return (await rendered(readyProps().props)).text
+    }
 
-  it('keeps the Environment out of the selection and the announced count', () => {
-    const { tree } = renderView(ready([range, presence]))
-    expect(textOf(tree)).toContain('footer.selected:selected=0,total=0')
-    expect(primary(tree).props.disabled).toBe(true)
-    expect(textOf(tree)).toContain('reason.noSelection')
-  })
-
-  it('expands an Environment item to its detail without an update action', () => {
-    const render = renderView(ready([presence]))
-    const toggle = disclosure(render.tree, 'dsh-deps-env-detail-uv')
-    expect(toggle.props['aria-expanded']).toBe(false)
-    ;(toggle.props.onClick as () => void)()
-    const text = textOf(render.tree)
-    expect(text).toContain('detail.package')
-    expect(text).toContain('astral-sh/uv')
-    expect(text).toContain('detail.presence')
-    expect(text).not.toContain('row.assess')
-    expect(findAll(render.tree, (element) => element.type === 'Checkbox')).toHaveLength(0)
-  })
-
-  it('states an indeterminate presence as could not check, never as absent', () => {
-    const unknown = wire({
-      id: 'uv',
-      shape: 'presence',
-      state: 'could-not-check',
-      current: null,
-      target: null,
-      presence: { state: 'could-not-check' },
-    })
-    const { tree } = renderView(ready([unknown]))
-    expect(textOf(tree)).toContain('env.presenceUnknown')
-    expect(textOf(tree)).not.toContain('env.presenceAbsent')
-  })
-
-  it('shows the managed OpenSpec runtime version and source without update selection', () => {
-    const runtime = wire({
-      id: 'openspec-runtime',
-      name: 'OpenSpec',
-      usedBy: 'OpenSpec',
-      sourceLabel: 'Fission-AI/OpenSpec',
-      group: 'runtime',
-      shape: 'presence',
-      state: 'installed',
-      current: null,
-      target: null,
-      latest: null,
-      presence: {
-        state: 'installed',
-        path: 'cache/openspec.exe',
-        version: '2.4.2',
-        source: 'managed',
-        detail: 'OpenSpec 2.4.2 is available (plugin-managed private runtime).',
-      },
-    })
-    const render = renderView(ready([runtime]))
-    const text = textOf(render.tree)
-    expect(text).toContain('env.runtime:version=2.4.2,source=env.runtimeManaged')
-    expect(text).not.toContain('env.runtimeWarning')
-    expect(findAll(render.tree, (element) => element.type === 'Checkbox')).toHaveLength(0)
-    ;(disclosure(render.tree, 'dsh-deps-env-detail-openspec-runtime').props.onClick as () => void)()
-    expect(textOf(render.tree)).toContain('plugin-managed private runtime')
-  })
-
-  it('marks an external override warning without offering an update action', () => {
-    const runtime = wire({
-      id: 'openspec-runtime',
-      name: 'OpenSpec',
-      shape: 'presence',
-      state: 'installed',
-      current: null,
-      target: null,
-      latest: null,
-      presence: {
-        state: 'installed',
-        version: '2.4.3',
-        source: 'external',
-        detail:
-          'OpenSpec 2.4.3 is available (external executable override). Update warning: refresh failed.',
-      },
-    })
-    const { tree } = renderView(ready([runtime]))
-    const text = textOf(tree)
-    expect(text).toContain('env.runtime:version=2.4.3,source=env.runtimeExternal')
-    expect(text).toContain('env.runtimeWarning')
-    expect(findAll(tree, (element) => element.type === 'Checkbox')).toHaveLength(0)
-  })
-
-  it('renders a needs-attention runtime with its version and window and no checkbox', () => {
-    const outside = wire({
-      id: 'node',
-      name: 'Node.js',
-      usedBy: 'App',
-      sourceLabel: 'nodejs.org',
-      group: 'engine',
-      shape: 'range',
-      state: 'needs-attention',
-      current: '25.0.0',
-      target: null,
-      latest: '25.1.0',
-      range: '>=24.18.0 <25',
-    })
-    const { tree } = renderView(ready([outside]))
-    const text = textOf(tree)
-    expect(text).toContain('state.needsAttention')
-    expect(text).toContain('env.running:version=25.0.0')
-    expect(text).toContain('env.window:range=>=24.18.0 <25')
-    expect(findAll(tree, (element) => element.type === 'Checkbox')).toHaveLength(0)
-    expect(findAll(tree, (element) => element.type === 'tr')).toHaveLength(0)
-  })
-
-  it('explains a prerelease fallback in an Environment item detail', () => {
-    const prerelease = wire({
-      id: 'node',
-      name: 'Node.js',
-      usedBy: 'App',
-      group: 'engine',
-      shape: 'range',
-      state: 'current',
-      current: '24.18.0',
-      target: null,
-      latest: '25.0.0-rc.1',
-      latestPrerelease: true,
-      range: '>=24.18.0 <25',
-    })
-    const render = renderView(ready([prerelease]))
-    ;(disclosure(render.tree, 'dsh-deps-env-detail-node').props.onClick as () => void)()
-    const note = must(
-      findAll(render.tree, (element) => element.props.className === 'dsh-deps-detailnote')[0],
-      'prerelease explanation',
-    )
-    expect(textOf(note)).toBe('row.preTitle')
-  })
-})
-
-describe('prompt preview and direct handoff', () => {
-  it('previews the exact prompt without a live session and keeps Copy reachable', () => {
-    const release = wire({
-      id: 'a',
-      name: 'A',
-      usedBy: 'Hindsight',
-      shape: 'release',
-      state: 'update',
-    })
-    const render = renderView(ready([release]), {
-      availability: { available: false, reason: 'Open a session first.' },
-    })
     expect(
-      findAll(render.tree, (element) => element.props.className === 'dsh-deps-prompttext'),
-    ).toHaveLength(0)
-    click(render.tree, 'prompt.preview')
-    const pre = must(
-      findAll(render.tree, (element) => element.props.className === 'dsh-deps-prompttext')[0],
-      'prompt text',
+      await withPlacement({
+        status: 'configured',
+        mode: 'cluster',
+        providerAvailable: true,
+      }),
+    ).toContain(copy('placement.clusterTitle'))
+    expect(
+      await withPlacement({
+        status: 'configured',
+        mode: 'cluster',
+        providerAvailable: true,
+      }),
+    ).toContain(copy('placement.clusterText'))
+
+    resetHooks()
+    fetchMock.mockImplementation(async () =>
+      response(
+        payload({
+          placement: {
+            status: 'unknown',
+            mode: 'blocked',
+            reason: 'corrupt setup state',
+          },
+        }),
+      ),
     )
-    expect(textOf(pre)).toContain('/openspec-explore Review these dependency updates')
-    expect(textOf(pre)).toContain('- A 1.0.0 -> 1.1.0 — used by Hindsight')
-    expect(button(render.tree, 'prompt.copy')).toBeDefined()
-    expect(primary(render.tree).props.disabled).toBe(true)
-    expect(textOf(render.tree)).toContain('Open a session first.')
-  })
+    const unknown = await rendered(readyProps().props)
+    expect(unknown.text).toContain(copy('placement.unknownTitle'))
+    expect(unknown.text).toContain(copy('placement.unknownText'))
+    expect(unknown.text).toContain('Причина: corrupt setup state')
+    expect(role(unknown.tree, 'alert').length).toBe(1)
 
-  it('appends the prompt through begin and write, with no confirmation modal', () => {
-    const rows = [
-      wire({ id: 'a', name: 'A', usedBy: 'Hindsight', shape: 'release', state: 'update' }),
-      wire({ id: 'b', name: 'B', usedBy: 'Workflows', shape: 'release', state: 'update' }),
-    ]
-    const handoff = fakeHandoff()
-    const render = renderView(ready(rows), { handoff })
-    click(render.tree, exploreLabel(2))
-    expect(handoff.begin).toHaveBeenCalledTimes(1)
-    expect(handoff.write).toHaveBeenCalledTimes(1)
-    expect(handoff.write).toHaveBeenCalledWith(expect.stringContaining('/openspec-explore'), TOKEN)
-    expect(findAll(render.tree, (element) => element.props.role === 'dialog')).toHaveLength(0)
-    expect(textOf(render.tree)).toContain('handoff.added:count=2')
-    expect(textOf(render.tree)).toContain('state.update')
-  })
-
-  it('writes once even with an occupied composer and never submits', () => {
-    const release = wire({ id: 'a', shape: 'release', state: 'update', name: 'A' })
-    const handoff = fakeHandoff({
-      begin: vi.fn(() => ({ ok: true as const, existingDraft: 'unsent text', token: TOKEN })),
+    const unavailable = await withPlacement({
+      status: 'configured',
+      mode: 'cluster',
+      providerAvailable: false,
+      reason: 'service missing',
     })
-    const render = renderView(ready([release]), { handoff })
-    click(render.tree, exploreLabel(1))
-    expect(handoff.write).toHaveBeenCalledTimes(1)
-    expect(handoff.write).toHaveBeenCalledWith(expect.stringContaining('- A 1.0.0 -> 1.1.0'), TOKEN)
-  })
+    expect(unavailable).toContain(copy('placement.unavailableTitle'))
+    expect(unavailable).toContain(copy('placement.unavailableText'))
+    expect(unavailable).toContain('Причина: service missing')
 
-  it('reports a write failure and keeps every row state', () => {
-    const release = wire({ id: 'a', shape: 'release', state: 'update', name: 'A' })
-    const handoff = fakeHandoff()
-    handoff.write.mockReturnValue({ ok: false, reason: 'the session closed' })
-    const render = renderView(ready([release]), { handoff })
-    click(render.tree, exploreLabel(1))
-    expect(textOf(render.tree)).not.toContain('handoff.added')
-    expect(textOf(render.tree)).toContain('the session closed')
-    expect(textOf(render.tree)).toContain('state.update')
-  })
-
-  it('releases a failed handoff attempt so a reopened session can retry', () => {
-    const release = wire({ id: 'a', shape: 'release', state: 'update', name: 'A' })
-    const handoff = fakeHandoff()
-    handoff.write.mockReturnValueOnce({ ok: false, reason: 'blocked' })
-    const render = renderView(ready([release]), { handoff })
-    click(render.tree, exploreLabel(1))
-    expect(handoff.cancel).toHaveBeenCalledWith(TOKEN)
-    render.setAvailability({ available: false, reason: 'The session closed.' })
-    render.setAvailability({ available: true, reason: '' })
-    click(render.tree, exploreLabel(1))
-    expect(handoff.begin).toHaveBeenCalledTimes(2)
-    expect(handoff.write).toHaveBeenCalledTimes(2)
-    expect(textOf(render.tree)).toContain('handoff.added')
-  })
-
-  it('disables the primary action for a zero selection with the reason', () => {
-    const current = wire({ id: 'a', shape: 'release', state: 'current', name: 'A', target: null })
-    const render = renderView(ready([current]))
-    expect(primary(render.tree).props.disabled).toBe(true)
-    expect(textOf(render.tree)).toContain('reason.noSelection')
-    expect(button(render.tree, 'prompt.preview')).toBeDefined()
-  })
-
-  it('moves focus to Copy when the prompt preview opens', () => {
-    const release = wire({ id: 'a', shape: 'release', state: 'update', name: 'A' })
-    const render = renderView(ready([release]))
-    runtime.focus = vi.fn()
-    expect(runtime.focus).not.toHaveBeenCalled()
-    click(render.tree, 'prompt.preview')
-    expect(runtime.focus).toHaveBeenCalledTimes(1)
-  })
-
-  it('copies the prompt, or selects it with a stated next action when the clipboard is missing', async () => {
-    const release = wire({ id: 'a', shape: 'release', state: 'update', name: 'A' })
-    const writeText = vi.fn(async () => {})
-    vi.stubGlobal('navigator', { clipboard: { writeText } })
-    const copied = renderView(ready([release]))
-    click(copied.tree, 'prompt.preview')
-    click(copied.tree, 'prompt.copy')
-    await vi.waitFor(() => {
-      expect(writeText).toHaveBeenCalledTimes(1)
-      expect(textOf(copied.tree)).toContain('notice.copied')
+    const blocked = await withPlacement({
+      status: 'unconfigured',
+      mode: 'blocked',
+      reason: 'paused',
     })
+    expect(blocked).toContain(copy('placement.blockedTitle'))
+    expect(blocked).toContain('Причина: paused')
 
-    vi.stubGlobal('navigator', undefined)
-    const range = { selectNodeContents: vi.fn() }
-    const selection = { removeAllRanges: vi.fn(), addRange: vi.fn() }
-    vi.stubGlobal('document', { createRange: () => range })
-    vi.stubGlobal('getSelection', () => selection)
-    const unavailable = renderView(ready([release]))
-    runtime.focus = vi.fn()
-    click(unavailable.tree, 'prompt.preview')
-    const pre = must(
-      findAll(unavailable.tree, (element) => element.props.className === 'dsh-deps-prompttext')[0],
-      'prompt text',
+    const confirmed = await withPlacement({
+      status: 'unconfigured',
+      mode: 'standalone',
+      previouslyConfigured: true,
+      confirmationRequired: false,
+    })
+    expect(confirmed).toContain(copy('placement.standaloneTitle'))
+    expect(confirmed).not.toContain(copy('placement.confirm'))
+  })
+
+  it('requests explicit standalone confirmation and writes the confirmationId', async () => {
+    let resolveMutate: ((accepted: boolean) => void) | undefined
+    const mutate = vi.fn<Mutate>(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveMutate = resolve
+        }),
     )
-    const node = (pre.props.ref as { current: unknown }).current
-    click(unavailable.tree, 'prompt.copy')
-    expect(range.selectNodeContents).toHaveBeenCalledWith(node)
-    expect(selection.addRange).toHaveBeenCalledWith(range)
-    expect(runtime.focus).toHaveBeenCalled()
-    expect(textOf(unavailable.tree)).toContain('notice.copyUnavailable')
+    const removed = payload({
+      placement: {
+        status: 'unconfigured',
+        mode: 'blocked',
+        previouslyConfigured: true,
+        confirmationRequired: true,
+        confirmationId: 'removal-7',
+        providerAvailable: false,
+      },
+    })
+    const confirmed = payload({
+      placement: {
+        status: 'unconfigured',
+        mode: 'standalone',
+        previouslyConfigured: true,
+        confirmationRequired: false,
+        confirmationId: null,
+      },
+    })
+    fetchMock = vi
+      .fn()
+      .mockImplementationOnce(async () => response(removed))
+      .mockImplementationOnce(async () => response(confirmed))
+    vi.stubGlobal('fetch', fetchMock)
+    const { props } = readyProps({ state: { revision: 7 }, mutate })
+    const view = await rendered(props)
+    expect(view.text).toContain(copy('placement.removedTitle'))
+    expect(view.text).toContain(copy('placement.removedText'))
+    click(view.button(copy('placement.confirm')))
+    expect(mutate).toHaveBeenCalledTimes(1)
+    expect(mutate.mock.calls[0]?.[0]).toEqual([
+      { op: 'set', path: ['standaloneConfirmedFor'], value: 'removal-7' },
+    ])
+    expect(mutate.mock.calls[0]?.[1]).toBe(7)
+    const confirming = expand(renderPage(props))
+    expect(textOf(confirming)).toContain(copy('placement.confirming'))
+    resolveMutate?.(true)
+    await settled()
+    renderPage(props)
+    await settled()
+    const done = expand(renderPage(props))
+    expect(textOf(done)).toContain(copy('placement.standaloneTitle'))
+    expect(textOf(done)).not.toContain(copy('placement.removedTitle'))
+    expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 
-  it('writes the assessment draft directly and updates nothing', () => {
-    const decision = wire({
-      id: 'd',
-      shape: 'release',
-      state: 'decision',
-      name: 'Decision',
-      target: null,
-      latest: '2.0.0',
-    })
-    const handoff = fakeHandoff()
-    const render = renderView(ready([decision]), { handoff })
-    ;(disclosure(render.tree, 'dsh-deps-expand-d').props.onClick as () => void)()
-    const assess = must(
-      findAll(
-        render.tree,
-        (element) => element.type === 'Button' && textOf(element).includes('row.assess'),
-      )[0],
-      'assess',
+  it('reports a refused standalone confirmation', async () => {
+    const mutate = vi.fn<Mutate>(async () => false)
+    fetchMock.mockImplementation(async () =>
+      response(
+        payload({
+          placement: {
+            status: 'unconfigured',
+            mode: 'blocked',
+            previouslyConfigured: true,
+            confirmationRequired: true,
+            confirmationId: 'removal-8',
+          },
+        }),
+      ),
     )
-    ;(assess.props.onClick as (event: { currentTarget: unknown }) => void)({
-      currentTarget: { focus: () => {} },
-    })
-    expect(handoff.write).toHaveBeenCalledTimes(1)
-    expect(handoff.write).toHaveBeenCalledWith(
-      expect.stringContaining('Assess the newer release 2.0.0'),
-      TOKEN,
-    )
-    expect(findAll(render.tree, (element) => element.props.role === 'dialog')).toHaveLength(0)
-    expect(textOf(render.tree)).toContain('notice.assessWritten')
-    expect(textOf(render.tree)).toContain('state.decision')
-  })
-
-  it('disables the assessment action when no session is live', () => {
-    const decision = wire({
-      id: 'd',
-      shape: 'release',
-      state: 'decision',
-      name: 'Decision',
-      target: null,
-      latest: '2.0.0',
-    })
-    const render = renderView(ready([decision]), {
-      availability: { available: false, reason: 'Open a session first.' },
-    })
-    ;(disclosure(render.tree, 'dsh-deps-expand-d').props.onClick as () => void)()
-    const assess = must(
-      findAll(
-        render.tree,
-        (element) => element.type === 'Button' && textOf(element).includes('row.assess'),
-      )[0],
-      'assess',
-    )
-    expect(assess.props.disabled).toBe(true)
-    expect(textOf(render.tree)).toContain('Open a session first.')
+    const { props } = readyProps({ mutate })
+    const view = await rendered(props)
+    click(view.button(copy('placement.confirm')))
+    await settled()
+    const failed = expand(renderPage(props))
+    expect(textOf(failed)).toContain(copy('confirmFailed'))
+    expect(role(failed, 'alert')).toHaveLength(1)
   })
 })
 
-describe('accessibility and responsive contract', () => {
-  it('reaches the check, the header select-all, the rows, the Environment, and the footer in order', () => {
-    const release = wire({ id: 'a', shape: 'release', state: 'update', name: 'A' })
-    const uv = wire({
-      id: 'uv',
-      shape: 'presence',
-      state: 'installed',
-      name: 'uv',
-      usedBy: 'Hindsight',
-      current: null,
-      target: null,
-    })
-    const { tree } = renderView(ready([release, uv]))
-    const order = controlOrder(tree)
-    expect(order[0]).toBe('button:action.check')
-    expect(order).toContain('check:table.selectAll')
-    expect(order).toContain('check:row.select:name=A')
-    expect(order).toContain('disclosure:dsh-deps-expand-a')
-    expect(order).toContain('disclosure:dsh-deps-env-detail-uv')
-    expect(order).toContain('button:prompt.preview')
-    expect(order.at(-1)).toBe(`button:${exploreLabel(1)}`)
-  })
+describe('Dependencies repository and frequency form', () => {
+  it('renders Workspace groups, disabled non-Git rows, and no timing fields', async () => {
+    const view = await rendered(readyProps().props)
+    expect(view.text).toContain('dsh-setup · 2 репозитория')
+    expect(view.text).toContain('OneDev · 1 репозиторий')
+    expect(view.text).toContain(copy('repos.noGitGroup'))
+    expect(view.text).toContain('D:\\sa-gh\\dsh-setup · Git · выбран')
+    expect(view.text).toContain(copy('repo.notGit'))
+    for (const id of ['r1', 'r2', 'r3']) {
+      expect(view.checkbox(id).props.checked).toBe(true)
+      expect(view.checkbox(id).props.disabled).toBe(false)
+    }
+    expect(view.checkbox('r4').props.checked).toBe(false)
+    expect(view.checkbox('r4').props.disabled).toBe(true)
 
-  it('states every status through role=status and the disclosure through aria-expanded', () => {
-    const release = wire({ id: 'a', shape: 'release', state: 'update', name: 'A' })
-    const { tree } = renderView(ready([release]))
-    const statuses = findAll(tree, (element) => element.props.role === 'status')
-    expect(statuses.length).toBeGreaterThanOrEqual(2)
-    expect(disclosure(tree, 'dsh-deps-expand-a').props['aria-expanded']).toBe(false)
-  })
-
-  it('keeps the container query, narrow row layout, sticky footer, and token-only colours', () => {
-    expect(PAGE_CSS).toContain('@container (width <= 560px)')
-    expect(PAGE_CSS).toContain('.dsh-deps-rowmeta')
-    expect(PAGE_CSS).toContain('grid-row: 2')
-    expect(PAGE_CSS).toContain('position: sticky')
-    expect(PAGE_CSS).toContain('.dsh-deps-cell-check label > span')
-    expect(PAGE_CSS).toContain('.dsh-deps-row[data-state="update"] .dsh-deps-current')
-    expect(PAGE_CSS).not.toContain('dsh-deps-cell-status')
-    expect(PAGE_CSS).not.toMatch(/#[0-9a-f]{3,6}/iu)
-
-    const release = wire({ id: 'a', shape: 'release', state: 'update', name: 'A' })
-    const { tree } = renderView(ready([release]))
-    expect(findAll(tree, (element) => element.props.className === 'dsh-deps-rowmeta')).toHaveLength(
-      1,
+    const select = view.select()
+    expect(select.props.value).toBe('weekly')
+    expect(select.props['aria-invalid']).toBe(false)
+    const options = findAll(select, (element) => element.type === 'option')
+    expect(options.map((option) => option.props.value)).toEqual(['weekly', 'biweekly', 'monthly'])
+    expect(options.map(textOf)).toEqual(['Раз в неделю', 'Раз в две недели', 'Раз в месяц'])
+    expect(findAll(view.tree, (element) => element.type === 'input')).toHaveLength(4)
+    expect(findAll(view.tree, (element) => element.type === 'select')).toHaveLength(1)
+    expect(view.text).not.toMatch(
+      /day of week|weekday|timezone|time zone|день недели|часовой пояс/i,
     )
+    expect(view.button(copy('save')).props.disabled).toBe(true)
+    expect(view.button(copy('cancel')).props.disabled).toBe(true)
+    expect(view.button(copy('clearAll')).props.disabled).toBe(false)
+  })
+
+  it('selects, clears, and saves repositories and frequency with draft feedback', async () => {
+    let resolveMutate: ((accepted: boolean) => void) | undefined
+    const mutate = vi.fn<Mutate>(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveMutate = resolve
+        }),
+    )
+    const { props } = readyProps({ state: { revision: 5 }, mutate })
+    fetchMock = vi
+      .fn()
+      .mockImplementationOnce(async () => response(payload({ nextRunAt: null })))
+      .mockImplementationOnce(async () =>
+        response(payload({ nextRunAt: '2027-01-04T06:00:00.000Z' })),
+      )
+    vi.stubGlobal('fetch', fetchMock)
+    let view = await rendered(props)
+    toggle(view.checkbox('r1'), false)
+    view = await rendered(props)
+    expect(view.checkbox('r1').props.checked).toBe(false)
+    expect(view.text).toContain('D:\\sa-gh\\dsh-setup · Git · не выбран')
+    expect(view.button(copy('save')).props.disabled).toBe(false)
+    expect(view.button(copy('cancel')).props.disabled).toBe(false)
+    choose(view.select(), 'monthly')
+    view = await rendered(props)
+    expect(view.select().props.value).toBe('monthly')
+    click(view.button(copy('save')))
+    expect(mutate).toHaveBeenCalledTimes(1)
+    expect(mutate.mock.calls[0]?.[0]).toEqual([
+      { op: 'set', path: ['repositories'], value: ['r2', 'r3'] },
+      { op: 'set', path: ['frequency'], value: 'monthly' },
+    ])
+    expect(mutate.mock.calls[0]?.[1]).toBe(5)
+    const saving = expand(renderPage(props))
+    expect(textOf(saving)).toContain(copy('saving'))
+    expect(
+      findAll(saving, (element) => element.type === 'input' && element.props.type === 'checkbox')[0]
+        ?.props.disabled,
+    ).toBe(true)
+    resolveMutate?.(true)
+    await settled()
+    renderPage(props)
+    await settled()
+    view = await rendered(props)
+    expect(view.text).toContain(copy('saved'))
+    expect(view.text).toContain(
+      copy('nextRun').replace('{time}', formatLocalDateTime('2027-01-04T06:00:00.000Z') ?? ''),
+    )
+    expect(view.text).toContain('(локальное время ПК)')
+    expect(view.select().props.value).toBe('monthly')
+
+    toggle(view.checkbox('r2'), false)
+    toggle(view.checkbox('r3'), false)
+    view = await rendered(props)
+    expect(view.checkbox('r2').props.checked).toBe(false)
+    expect(view.checkbox('r3').props.checked).toBe(false)
+    expect(view.button(copy('clearAll')).props.disabled).toBe(true)
+  })
+
+  it('persists an explicit subset across new Workspaces and handles failed saves', async () => {
+    const withNew: readonly DependenciesRepository[] = [
+      ...repositories,
+      {
+        id: 'r5',
+        workspaceId: 'ws4',
+        title: 'New',
+        path: 'D:\\new',
+        isGit: true,
+        selected: false,
+      },
+    ]
+    fetchMock.mockImplementation(async () => response(payload({ repositories: withNew })))
+    const mutate = vi.fn<Mutate>(async () => false)
+    const value = { frequency: 'biweekly', repositories: ['r1'] }
+    const { props } = readyProps({ mutate, state: { value, revision: 8 } })
+    let view = await rendered(props)
+    expect(view.checkbox('r1').props.checked).toBe(true)
+    expect(view.checkbox('r2').props.checked).toBe(false)
+    expect(view.checkbox('r3').props.checked).toBe(false)
+    expect(view.checkbox('r5').props.checked).toBe(false)
+    expect(view.select().props.value).toBe('biweekly')
+    expect(view.button(copy('save')).props.disabled).toBe(true)
+
+    choose(view.select(), 'monthly')
+    view = await rendered(props)
+    click(view.button(copy('save')))
+    expect(mutate.mock.calls[0]?.[0]).toEqual([
+      { op: 'set', path: ['frequency'], value: 'monthly' },
+    ])
+    await settled()
+    view = await rendered(props)
+    expect(view.text).toContain(copy('saveFailed'))
+    expect(role(view.tree, 'alert')).toHaveLength(1)
+    expect(view.select().props.value).toBe('monthly')
+
+    mutate.mockResolvedValueOnce(true)
+    toggle(view.checkbox('r5'), true)
+    view = await rendered(props)
+    expect(view.checkbox('r5').props.checked).toBe(true)
+    click(view.button(copy('save')))
+    expect(mutate.mock.calls[1]?.[0]).toEqual([
+      { op: 'set', path: ['repositories'], value: ['r1', 'r5'] },
+      { op: 'set', path: ['frequency'], value: 'monthly' },
+    ])
+
+    mutate.mockRejectedValueOnce(new Error('boom'))
+    await settled()
+    view = await rendered(props)
+    toggle(view.checkbox('r1'), false)
+    view = await rendered(props)
+    click(view.button(copy('save')))
+    await settled()
+    view = await rendered(props)
+    expect(view.text).toContain(copy('saveFailed'))
+  })
+
+  it('clears all Git selection explicitly', async () => {
+    const mutate = vi.fn<Mutate>(async () => true)
+    const { props } = readyProps({
+      mutate,
+      state: { value: { frequency: 'weekly', repositories: ['r1', 'r2'] } },
+    })
+    const view = await rendered(props)
+    click(view.button(copy('clearAll')))
+    const cleared = await rendered(props)
+    expect(cleared.checkbox('r1').props.checked).toBe(false)
+    expect(cleared.checkbox('r2').props.checked).toBe(false)
+    expect(cleared.button(copy('clearAll')).props.disabled).toBe(true)
+    expect(cleared.button(copy('save')).props.disabled).toBe(false)
+    click(cleared.button(copy('save')))
+    expect(mutate.mock.calls[0]?.[0]).toEqual([{ op: 'set', path: ['repositories'], value: [] }])
+  })
+
+  it('cancels draft edits back to the stored configuration', async () => {
+    const { props } = readyProps()
+    let view = await rendered(props)
+    toggle(view.checkbox('r1'), false)
+    choose(view.select(), 'weekly')
+    view = await rendered(props)
+    expect(view.button(copy('cancel')).props.disabled).toBe(false)
+    click(view.button(copy('cancel')))
+    view = await rendered(props)
+    expect(view.checkbox('r1').props.checked).toBe(true)
+    expect(view.button(copy('save')).props.disabled).toBe(true)
+  })
+})
+
+describe('Dependencies escalations and accessibility', () => {
+  it('lists pending, blocked, and published escalations with URLs and hides dismissed ones', async () => {
+    const iso = '2026-12-28T06:00:00.000Z'
+    const escalations: readonly DependenciesEscalation[] = [
+      {
+        key: 'r1:2026-12-28T06:00:00.000Z',
+        occurrenceAt: iso,
+        repository: 'dsh-setup',
+        cause: 'no-active-leader observed locally',
+        status: 'pending',
+        url: null,
+      },
+      {
+        key: 'r1:2026-12-21T06:00:00.000Z',
+        occurrenceAt: '2026-12-21T06:00:00.000Z',
+        repository: 'dsh-setup',
+        cause: 'publication refused',
+        status: 'blocked',
+        url: null,
+      },
+      {
+        key: 'r1:2026-12-14T06:00:00.000Z',
+        occurrenceAt: '2026-12-14T06:00:00.000Z',
+        repository: 'dsh-setup',
+        cause: 'proven standalone miss',
+        status: 'published',
+        url: 'https://forge.example/dsh-studio/issues/7',
+      },
+      {
+        key: 'r1:2026-12-07T06:00:00.000Z',
+        occurrenceAt: '2026-12-07T06:00:00.000Z',
+        repository: 'dsh-setup',
+        cause: 'dismissed by owner',
+        status: 'dismissed',
+        url: null,
+      },
+    ]
+    fetchMock.mockImplementation(async () => response(payload({ escalations })))
+    const view = await rendered(readyProps().props)
+    expect(view.text).toContain(copy('escalations.title'))
+    expect(view.text).toContain('no-active-leader observed locally')
+    expect(view.text).toContain(copy('escalations.status.pending'))
+    expect(view.text).toContain(copy('escalations.status.blocked'))
+    expect(view.text).toContain(copy('escalations.status.published'))
+    expect(view.text).toContain(
+      copy('escalations.occurrence').replace('{time}', formatLocalDateTime(iso) ?? ''),
+    )
+    expect(view.text).toContain('Инцидент: r1:2026-12-28T06:00:00.000Z')
+    expect(view.text).not.toContain('dismissed by owner')
+    const links = view.links()
+    expect(links).toHaveLength(1)
+    expect(links[0]?.props.href).toBe('https://forge.example/dsh-studio/issues/7')
+    expect(textOf(links[0])).toBe('https://forge.example/dsh-studio/issues/7')
+
+    resetHooks()
+    fetchMock.mockImplementation(async () => response(payload({ escalations: [] })))
+    const empty = await rendered(readyProps().props)
+    expect(empty.text).not.toContain(copy('escalations.title'))
+  })
+
+  it('exposes invalid frequency state and accessible focus/he error styling', async () => {
+    const { props } = readyProps({ state: { value: { frequency: 'hourly' } } })
+    let view = await rendered(props)
+    const select = view.select()
+    expect(select.props['aria-invalid']).toBe(true)
+    const describedBy = String(select.props['aria-describedby'])
+    expect(describedBy).toContain('test-frequency-hint')
+    expect(describedBy).toContain('test-frequency-error')
+    expect(view.text).toContain(copy('error.frequency'))
+    expect(role(view.tree, 'alert')).toHaveLength(1)
+    expect(role(view.tree, 'alert')[0]?.props.id).toBe('test-frequency-error')
+    choose(select, 'monthly')
+    view = await rendered(props)
+    expect(view.select().props['aria-invalid']).toBe(false)
+    expect(String(view.select().props['aria-describedby'])).toBe('test-frequency-hint')
+    expect(view.text).not.toContain(copy('error.frequency'))
+
+    const css = view.styles()
+    expect(css).toContain(':focus-visible')
+    expect(css).toContain('--dsw-alias-')
+    expect(css).not.toMatch(/#[0-9a-f]{3,8}\b/i)
+    expect(css).not.toMatch(/rgba?\(/i)
+    for (const label of ['r1', 'r2']) {
+      const checkbox = view.checkbox(label)
+      expect(String(checkbox.props['aria-describedby'])).toContain('-meta')
+    }
+    const meta = findAll(
+      view.tree,
+      (element) => element.props.className === 'dsh-deps-settings__repometa',
+    )
+    expect(meta.length).toBeGreaterThan(0)
+    expect(meta.every((element) => typeof element.props.id === 'string')).toBe(true)
+  })
+
+  it('uses meaningful English copy for the same controls', async () => {
+    fetchMock.mockImplementation(async () =>
+      response(payload({ nextRunAt: '2027-01-04T06:00:00.000Z' })),
+    )
+    const view = await rendered(readyProps({ t: translate(EN) }).props)
+    expect(view.text).toContain('Repositories')
+    expect(view.text).toContain('Clear all')
+    expect(view.text).toContain('Frequency')
+    expect(view.text).toContain('Every two weeks')
+    expect(view.text).toContain('Next run: ')
+    expect(view.text).toContain('(local PC time)')
+    expect(view.button(copyEn('save'))).toBeDefined()
+    expect(view.button(copyEn('cancel'))).toBeDefined()
   })
 })

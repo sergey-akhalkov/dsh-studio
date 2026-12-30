@@ -1,934 +1,806 @@
-/**
- * The Dependencies tab body: one purpose line, a versioned table grouped by
- * decision, a separately reported Environment, a prompt preview, and a sticky
- * footer with one secondary preview and one filled primary action. The page
- * appends one `/openspec-explore` prompt to the composer and changes no row
- * state; no colour is the only carrier of a condition.
- */
-
-import { Button, Checkbox, Pill } from '@deepseek-ai/dsh-client-ui-primitives'
-import { type ReactNode, useEffect, useRef, useState } from 'react'
-import type { PresenceFact } from '../host/check.ts'
-import { validHttpsUrl } from '../host/version.ts'
-import type { ComposerHandoff, HandoffAvailability } from './handoff.ts'
+/** Native Plugins-page settings for Dependencies repository maintenance. */
+import { type ReactNode, useEffect, useId, useRef, useState } from 'react'
 import {
-  decisionDraft,
-  defaultSelection,
-  environmentRows,
-  exploreLabel,
-  explorePrompt,
-  followUpsFor,
-  GROUP_LABEL,
-  groupedRows,
-  isSelectable,
-  isTableRow,
-  refreshCommand,
-  refreshStep,
-  STATE_LABEL,
-  shortCommit,
-  tableRows,
-  toggleSelection,
-} from './plan.ts'
-import type { StoreState } from './store.ts'
-import { timestampText, type WireRow } from './wire.ts'
+  buildSettingsOps,
+  clearSelection,
+  confirmStandaloneOps,
+  draftFromValues,
+  effectiveSelection,
+  FREQUENCIES,
+  formatLocalDateTime,
+  readSettings,
+  repositoryCountForm,
+  type SettingsDraft,
+  type SettingsOp,
+  sameSettings,
+  toggleRepository,
+} from './settings.ts'
+import {
+  type DependenciesEscalation,
+  type DependenciesPlacement,
+  type DependenciesRepository,
+  type DependenciesStatusPayload,
+  fetchStatus,
+} from './status.ts'
 
-/** Translation function shape shared with the table and Environment views. */
+export const EN: Readonly<Record<string, string>> = {
+  title: 'Dependencies',
+  lead: 'Weekly checks of the selected repositories: prepares dependency updates with code adaptation, and suggests replacing bespoke implementations with maintained libraries.',
+  summary:
+    'Choose local repositories and how often Dependencies prepares update PRs and replacement ideas.',
+  loading: 'Loading settings…',
+  unavailable: 'The configuration form is not available. Reload the page and try again.',
+  readOnly: 'The profile is read-only; these settings cannot be changed here.',
+  statusLoading: 'Loading repository and placement status…',
+  statusError: 'Could not load the Dependencies status.',
+  retry: 'Retry',
+  repositories: 'Repositories',
+  clearAll: 'Clear all',
+  'repos.empty': 'No local repositories were found in the current Host.',
+  'repos.noGitGroup': 'No Git',
+  'repo.git': 'Git',
+  'repo.selected': 'selected',
+  'repo.notSelected': 'not selected',
+  'repo.notGit': 'Not a Git repository — not included',
+  'repositoryCount.one': '{count} repository',
+  'repositoryCount.few': '{count} repositories',
+  'repositoryCount.many': '{count} repositories',
+  frequency: 'Frequency',
+  frequencyHint:
+    'Settings are configured separately on each PC. Every PC that can become leader has its own local copy of the task; after a trigger only the active leader receives the reminder.',
+  'frequency.weekly': 'Weekly',
+  'frequency.biweekly': 'Every two weeks',
+  'frequency.monthly': 'Monthly',
+  'error.frequency': 'The stored frequency is not valid. Choose a value and save.',
+  note: 'Sessions run in the selected local Workspaces. Dependencies prepares update PRs with code adaptation itself; existing Renovate or Dependabot are reused if already configured.',
+  save: 'Save',
+  saving: 'Saving…',
+  cancel: 'Cancel',
+  saved: 'Saved.',
+  saveFailed: 'The Host refused the change. Check the values and try again.',
+  confirmFailed: 'The Host refused the standalone confirmation. Try again.',
+  nextRun: 'Next run: {time} (local PC time)',
+  'placement.clusterTitle': 'Cluster',
+  'placement.clusterText':
+    'The task is marked “leader only”. The Remote agents service filters its reminder on follower PCs.',
+  'placement.standaloneTitle': 'Standalone mode',
+  'placement.standaloneText':
+    'The task runs locally on this PC. Settings and the task are stored separately on each PC.',
+  'placement.removedTitle': 'Cluster setup removed',
+  'placement.removedText':
+    'This PC was previously configured for a cluster, but the cluster setup has been removed. Dependencies tasks stay paused. Confirm standalone mode to run them locally again.',
+  'placement.confirm': 'Confirm standalone mode',
+  'placement.confirming': 'Confirming…',
+  'placement.unknownTitle': 'Placement status is unknown',
+  'placement.unknownText':
+    'The cluster state could not be read. Dependencies tasks are paused until the state is readable.',
+  'placement.unavailableTitle': 'Remote agents service unavailable',
+  'placement.unavailableText':
+    'The cluster is configured but leader-only protection is unavailable. Dependencies tasks stay paused and no local fallback is created.',
+  'placement.blockedTitle': 'Dependencies tasks are blocked',
+  'placement.blockedText': 'Dependencies cannot schedule tasks in the current placement state.',
+  'placement.reason': 'Reason: {reason}',
+  'escalations.title': 'Escalations',
+  'escalations.status.pending': 'Pending publication',
+  'escalations.status.blocked': 'Publication blocked',
+  'escalations.status.published': 'Published',
+  'escalations.status.dismissed': 'Dismissed',
+  'escalations.occurrence': 'Missed occurrence: {time}',
+  'escalations.key': 'Incident: {key}',
+}
+
+export const RU: Readonly<Record<string, string>> = {
+  title: 'Dependencies',
+  lead: 'Еженедельно проверяет выбранные репозитории: готовит обновления и адаптирует код, а также предлагает заменить самописные решения готовыми библиотеками.',
+  summary:
+    'Выберите локальные репозитории и частоту, с которой Dependencies готовит PR с обновлениями и идеи замен.',
+  loading: 'Загрузка настроек…',
+  unavailable: 'Форма настроек недоступна. Обновите страницу и попробуйте снова.',
+  readOnly: 'Профиль доступен только для чтения; изменить настройки здесь нельзя.',
+  statusLoading: 'Загрузка состояния репозиториев и размещения…',
+  statusError: 'Не удалось загрузить состояние Dependencies.',
+  retry: 'Повторить',
+  repositories: 'Репозитории',
+  clearAll: 'Снять все',
+  'repos.empty': 'Локальные репозитории в текущем Host не найдены.',
+  'repos.noGitGroup': 'Без Git',
+  'repo.git': 'Git',
+  'repo.selected': 'выбран',
+  'repo.notSelected': 'не выбран',
+  'repo.notGit': 'Не Git-репозиторий — не участвует',
+  'repositoryCount.one': '{count} репозиторий',
+  'repositoryCount.few': '{count} репозитория',
+  'repositoryCount.many': '{count} репозиториев',
+  frequency: 'Частота',
+  frequencyHint:
+    'Настройка выполняется отдельно на каждом ПК. На каждом ПК, который может стать лидером, создаётся своя локальная копия задачи; после срабатывания напоминание получает только действующий лидер.',
+  'frequency.weekly': 'Раз в неделю',
+  'frequency.biweekly': 'Раз в две недели',
+  'frequency.monthly': 'Раз в месяц',
+  'error.frequency': 'Сохранённая частота некорректна. Выберите значение и сохраните.',
+  note: 'Сессии запускаются в выбранных локальных Workspace. Dependencies сам готовит PR с обновлениями и адаптацией кода; существующие Renovate или Dependabot используются, если уже настроены.',
+  save: 'Сохранить',
+  saving: 'Сохранение…',
+  cancel: 'Отмена',
+  saved: 'Сохранено.',
+  saveFailed: 'Host отклонил изменение. Проверьте значения и попробуйте снова.',
+  confirmFailed: 'Host отклонил подтверждение автономного режима. Попробуйте снова.',
+  nextRun: 'Следующий запуск: {time} (локальное время ПК)',
+  'placement.clusterTitle': 'Кластер',
+  'placement.clusterText':
+    'Задача помечена «только на лидере». Сервис Remote agents отфильтрует её напоминание на ведомых ПК.',
+  'placement.standaloneTitle': 'Автономный режим',
+  'placement.standaloneText':
+    'Задача выполняется локально на этом ПК. Настройки и задача хранятся отдельно на каждом ПК.',
+  'placement.removedTitle': 'Настройка кластера удалена',
+  'placement.removedText':
+    'На этом ПК ранее был настроен кластер, но его настройка удалена. Задачи Dependencies приостановлены. Подтвердите автономный режим, чтобы снова запускать их локально.',
+  'placement.confirm': 'Подтвердить автономный режим',
+  'placement.confirming': 'Подтверждение…',
+  'placement.unknownTitle': 'Статус размещения неизвестен',
+  'placement.unknownText':
+    'Не удалось прочитать состояние кластера. Задачи Dependencies приостановлены до восстановления данных.',
+  'placement.unavailableTitle': 'Сервис Remote agents недоступен',
+  'placement.unavailableText':
+    'Кластер настроен, но защита «только на лидере» недоступна. Задачи Dependencies остаются приостановленными, локальный резерв не создаётся.',
+  'placement.blockedTitle': 'Задачи Dependencies заблокированы',
+  'placement.blockedText':
+    'Dependencies не может запланировать задачи в текущем состоянии размещения.',
+  'placement.reason': 'Причина: {reason}',
+  'escalations.title': 'Эскалации',
+  'escalations.status.pending': 'Ожидает публикации',
+  'escalations.status.blocked': 'Публикация заблокирована',
+  'escalations.status.published': 'Опубликовано',
+  'escalations.status.dismissed': 'Отклонено',
+  'escalations.occurrence': 'Пропущенный запуск: {time}',
+  'escalations.key': 'Инцидент: {key}',
+}
+
+const CSS = `
+.dsh-deps-settings { display: flex; flex-direction: column; gap: 18px; max-width: 700px; color: var(--dsw-alias-label-primary); font-size: 13px; }
+.dsh-deps-settings__hero { display: flex; align-items: flex-start; gap: 12px; }
+.dsh-deps-settings__icon { display: grid; place-items: center; width: 36px; height: 36px; flex: none; border-radius: 9px; background: var(--dsw-alias-fill-l1); color: var(--dsw-alias-brand-primary); font-weight: 700; }
+.dsh-deps-settings__title { margin: 0 0 5px; font-size: 20px; line-height: 1.25; letter-spacing: -.01em; }
+.dsh-deps-settings__lead { margin: 0; max-width: 58ch; color: var(--dsw-alias-label-secondary); line-height: 1.55; }
+.dsh-deps-settings__banner { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 9px 12px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 9px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 1.45; }
+.dsh-deps-settings__banner strong { color: var(--dsw-alias-label-primary); font-weight: 600; }
+.dsh-deps-settings__banner--warn { border-color: var(--dsw-alias-state-warn-primary); color: var(--dsw-alias-state-warn-label); }
+.dsh-deps-settings__banner--warn strong { color: inherit; }
+.dsh-deps-settings__banner--error { border-color: var(--dsw-alias-state-error-primary); color: var(--dsw-alias-state-error-primary); }
+.dsh-deps-settings__banner--error strong { color: inherit; }
+.dsh-deps-settings__bannermeta { flex: 1 0 100%; color: inherit; }
+.dsh-deps-settings__card { overflow: hidden; border: 1px solid var(--dsw-alias-border-l1); border-radius: 10px; background: var(--dsw-alias-bg-layer-1); }
+.dsh-deps-settings__cardhead { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border-bottom: 1px solid var(--dsw-alias-border-l1); }
+.dsh-deps-settings__cardtitle { margin: 0; font-size: 13px; font-weight: 600; }
+.dsh-deps-settings__linkbutton { padding: 0; border: 0; background: none; color: var(--dsw-alias-link); font: inherit; cursor: pointer; }
+.dsh-deps-settings__linkbutton:disabled { opacity: .5; cursor: not-allowed; }
+.dsh-deps-settings__grouphead { padding: 10px 14px 4px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-tertiary); font-size: 11px; letter-spacing: .02em; }
+.dsh-deps-settings__repo { display: flex; align-items: flex-start; gap: 11px; padding: 11px 14px; border-bottom: 1px solid var(--dsw-alias-border-l2); cursor: pointer; }
+.dsh-deps-settings__repo:last-child { border-bottom: 0; }
+.dsh-deps-settings__repo[data-disabled="true"] { opacity: .55; cursor: not-allowed; }
+.dsh-deps-settings__checkbox { width: 15px; height: 15px; margin: 2px 0 0; flex: none; accent-color: var(--dsw-alias-brand-primary); }
+.dsh-deps-settings__repotext { display: flex; flex-direction: column; min-width: 0; }
+.dsh-deps-settings__reponame { font-weight: 600; margin-bottom: 3px; }
+.dsh-deps-settings__repometa { color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 1.45; word-break: break-word; }
+.dsh-deps-settings__empty { margin: 0; padding: 12px 14px; color: var(--dsw-alias-label-secondary); font-size: 12px; }
+.dsh-deps-settings__schedule { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 20px; padding: 14px; }
+.dsh-deps-settings__scheduletext { min-width: 0; flex: 1 1 280px; }
+.dsh-deps-settings__label { display: block; margin-bottom: 4px; font-weight: 600; }
+.dsh-deps-settings__hint { margin: 0; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 1.45; }
+.dsh-deps-settings__select { min-width: 180px; max-width: 100%; min-height: 34px; padding: 0 9px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font: inherit; }
+.dsh-deps-settings__select:disabled { opacity: .6; cursor: not-allowed; }
+.dsh-deps-settings__scheduleerror { padding: 0 14px 12px; }
+.dsh-deps-settings__note { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 1.5; }
+.dsh-deps-settings__error { margin: 0; color: var(--dsw-alias-state-error-primary); font-size: 12px; }
+.dsh-deps-settings__ok { margin: 0; color: var(--dsw-alias-state-success-primary); font-size: 12px; }
+.dsh-deps-settings__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; padding-top: 4px; }
+.dsh-deps-settings__button { min-height: 34px; padding: 0 14px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); font: inherit; cursor: pointer; }
+.dsh-deps-settings__button:disabled { opacity: .5; cursor: not-allowed; }
+.dsh-deps-settings__button--primary { border-color: transparent; background: var(--dsw-alias-label-primary); color: var(--dsw-alias-bg-base); font-weight: 600; }
+.dsh-deps-settings__button--ghost { border-color: transparent; background: transparent; color: var(--dsw-alias-label-secondary); }
+.dsh-deps-settings__button:hover:not(:disabled) { filter: brightness(1.08); }
+.dsh-deps-settings__next { margin-left: 4px; color: var(--dsw-alias-label-tertiary); font-size: 12px; }
+.dsh-deps-settings__escalations { margin: 0; padding: 0; list-style: none; }
+.dsh-deps-settings__escalation { padding: 11px 14px; border-bottom: 1px solid var(--dsw-alias-border-l2); }
+.dsh-deps-settings__escalation:last-child { border-bottom: 0; }
+.dsh-deps-settings__escalationhead { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+.dsh-deps-settings__escalationrepo { font-weight: 600; }
+.dsh-deps-settings__badge { color: var(--dsw-alias-label-tertiary); font-size: 11px; }
+.dsh-deps-settings__escalationcause { margin: 4px 0 0; color: var(--dsw-alias-label-secondary); line-height: 1.45; }
+.dsh-deps-settings__escalationmeta { margin: 3px 0 0; color: var(--dsw-alias-label-tertiary); font-size: 12px; word-break: break-word; }
+.dsh-deps-settings__link { display: inline-block; margin-top: 5px; color: var(--dsw-alias-link); font-size: 12px; word-break: break-all; }
+.dsh-deps-settings__button:focus-visible, .dsh-deps-settings__linkbutton:focus-visible, .dsh-deps-settings__link:focus-visible, .dsh-deps-settings__select:focus-visible, .dsh-deps-settings__checkbox:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 1px; }
+`
+
 export type Translate = (key: string, params?: Readonly<Record<string, unknown>>) => string
 
-/** Props of the pure page body; the render tests drive this directly. */
-export interface DependenciesViewProps {
-  readonly t: Translate
-  readonly snapshot: StoreState
-  readonly availability: HandoffAvailability
-  readonly handoff: ComposerHandoff
-  readonly onCheck: () => void
+interface FormSnapshot {
+  readonly status?: 'loading' | 'ready' | 'unavailable'
+  readonly value?: unknown
+  readonly revision?: number
+  readonly writable?: boolean
 }
 
-function presenceText(presence: PresenceFact, t: Translate): string {
-  if (presence.detail !== undefined) return presence.detail
-  if (presence.state === 'installed' && presence.version !== undefined) {
-    const source =
-      presence.source === 'external' ? t('env.runtimeExternal') : t('env.runtimeManaged')
-    return t('env.runtime', { version: presence.version, source })
-  }
-  if (presence.state === 'installed') {
-    return presence.path === undefined
-      ? t('presence.installed')
-      : t('presence.installedAt', { path: presence.path })
-  }
-  if (presence.state === 'not-installed') return t('presence.notInstalled')
-  return t('presence.unknown')
+interface ConfigPageForm {
+  readonly state?: FormSnapshot
+  readonly mutate?: (ops: readonly SettingsOp[], expectedRevision?: number) => Promise<boolean>
 }
 
-function nonSelectableReason(row: WireRow, t: Translate): string {
-  switch (row.state) {
-    case 'current':
-      return t('reason.current')
-    case 'decision':
-      return t('reason.decision')
-    case 'could-not-check':
-      return t('reason.unknown')
-    case 'unpinned':
-      return t('reason.unpinned')
-    case 'not-installed':
-      return t('reason.notInstalled')
-    case 'needs-attention':
-      return t('reason.needsAttention')
-    default:
-      return t('reason.notSelectable')
-  }
+export interface DependenciesSettingsProps {
+  readonly view?: 'summary' | 'page'
+  readonly form?: ConfigPageForm
+  readonly t?: Translate
 }
 
-function displayCurrent(row: WireRow): string {
-  if (row.current === null) return ''
-  return row.shape === 'commit' ? shortCommit(row.current) : row.current
+type StatusState =
+  | { readonly phase: 'loading' }
+  | { readonly phase: 'ready'; readonly data: DependenciesStatusPayload }
+  | { readonly phase: 'error'; readonly message: string }
+
+type PlacementView = 'cluster' | 'standalone' | 'removed' | 'unknown' | 'unavailable' | 'blocked'
+
+const fallbackTranslate: Translate = (key) => EN[key] ?? key
+
+function placementView(placement: DependenciesPlacement): PlacementView {
+  if (placement.status === 'unknown') return 'unknown'
+  if (placement.status === 'configured') {
+    if (!placement.providerAvailable) return 'unavailable'
+    if (placement.mode === 'blocked') return 'blocked'
+    return 'cluster'
+  }
+  if (placement.previouslyConfigured && placement.confirmationRequired) return 'removed'
+  if (placement.mode === 'blocked') return 'blocked'
+  return 'standalone'
 }
 
-function envSubline(row: WireRow, t: Translate): string {
-  if (row.shape === 'range') {
-    return `${t('env.running', { version: row.current ?? '' })} · ${t('env.window', {
-      range: row.range ?? '',
-    })}`
-  }
-  const presence = row.presence
-  if (presence?.detail !== undefined) {
-    if (presence.state === 'installed' && presence.version !== undefined) {
-      const source =
-        presence.source === 'external' ? t('env.runtimeExternal') : t('env.runtimeManaged')
-      const warning = presence.detail.includes('Update warning:')
-        ? ` · ${t('env.runtimeWarning')}`
-        : ''
-      return `${t('env.runtime', { version: presence.version, source })}${warning}`
-    }
-    return presence.detail
-  }
-  if (presence?.state === 'installed' && presence.version !== undefined) {
-    const source =
-      presence.source === 'external' ? t('env.runtimeExternal') : t('env.runtimeManaged')
-    return t('env.runtime', { version: presence.version, source })
-  }
-  if (presence?.state === 'installed') {
-    return presence.path === undefined
-      ? t('env.presenceFound')
-      : t('env.presencePath', { path: presence.path })
-  }
-  const state = presence?.state ?? row.state
-  if (state === 'not-installed') return t('env.presenceAbsent')
-  if (state === 'could-not-check') return t('env.presenceUnknown')
-  return t('env.presenceFound')
-}
-
-function StateWord(props: { readonly row: WireRow; readonly t: Translate }): ReactNode {
+function Hero(props: { readonly t: Translate }): ReactNode {
   return (
-    <span className={`dsh-deps-stateword dsh-deps-stateword-${props.row.state}`}>
-      <i className="dsh-deps-dot" aria-hidden="true" />
-      {props.t(STATE_LABEL[props.row.state])}
-    </span>
+    <header className="dsh-deps-settings__hero">
+      <span className="dsh-deps-settings__icon" aria-hidden="true">
+        ↻
+      </span>
+      <div>
+        <h1 className="dsh-deps-settings__title">{props.t('title')}</h1>
+        <p className="dsh-deps-settings__lead">{props.t('lead')}</p>
+      </div>
+    </header>
   )
 }
 
-interface RowDetailProps {
-  readonly row: WireRow
+function PlacementBanner(props: {
+  readonly placement: DependenciesPlacement
   readonly t: Translate
-  readonly availability: HandoffAvailability
-  readonly onAssess: (button: HTMLButtonElement) => void
-}
-
-/** The detail fields shared by a table row and an Environment item. */
-function RowDetail(props: RowDetailProps): ReactNode {
-  const { row, t } = props
-  const command = refreshCommand(row)
-  const followUps = followUpsFor(row)
+  readonly disabled: boolean
+  readonly confirming: boolean
+  readonly onConfirm: () => void
+}): ReactNode {
+  const { placement, t } = props
+  const view = placementView(placement)
+  const reason =
+    placement.reason !== null && placement.reason.trim() !== '' ? (
+      <span className="dsh-deps-settings__bannermeta">
+        {t('placement.reason', { reason: placement.reason })}
+      </span>
+    ) : null
+  if (view === 'cluster' || view === 'standalone') {
+    const title = view === 'cluster' ? 'placement.clusterTitle' : 'placement.standaloneTitle'
+    const text = view === 'cluster' ? 'placement.clusterText' : 'placement.standaloneText'
+    return (
+      <div className="dsh-deps-settings__banner" role="status">
+        <strong>{t(title)}</strong>
+        <span>{t(text)}</span>
+      </div>
+    )
+  }
+  if (view === 'removed') {
+    return (
+      <div className="dsh-deps-settings__banner dsh-deps-settings__banner--warn" role="status">
+        <strong>{t('placement.removedTitle')}</strong>
+        <span>{t('placement.removedText')}</span>
+        {reason}
+        <button
+          type="button"
+          className="dsh-deps-settings__button"
+          disabled={props.disabled || placement.confirmationId === null}
+          onClick={props.onConfirm}
+        >
+          {props.confirming ? t('placement.confirming') : t('placement.confirm')}
+        </button>
+      </div>
+    )
+  }
+  const title =
+    view === 'unknown'
+      ? 'placement.unknownTitle'
+      : view === 'unavailable'
+        ? 'placement.unavailableTitle'
+        : 'placement.blockedTitle'
+  const text =
+    view === 'unknown'
+      ? 'placement.unknownText'
+      : view === 'unavailable'
+        ? 'placement.unavailableText'
+        : 'placement.blockedText'
   return (
-    <div className="dsh-deps-detail">
-      <dl>
-        <dt>{t('detail.result')}</dt>
-        <dd>{row.detail}</dd>
-        <dt>{t('detail.usedBy')}</dt>
-        <dd>{row.usedBy}</dd>
-        <dt>{t('detail.owner')}</dt>
-        <dd>
-          <code>{row.owner.document}</code>
-          {row.owner.field === undefined ? null : ` — ${row.owner.field}`}
-        </dd>
-        <dt>{t('detail.package')}</dt>
-        <dd>
-          <code>{row.sourceLabel}</code>
-        </dd>
-        {row.presence === null ? null : (
-          <>
-            <dt>{t('detail.presence')}</dt>
-            <dd>{presenceText(row.presence, t)}</dd>
-          </>
-        )}
-        <dt>{t('detail.refresh')}</dt>
-        <dd>
-          {command === undefined ? (
-            <span>{t('detail.refreshUnavailable')}</span>
-          ) : (
-            <code>{command}</code>
-          )}
-          <span className="dsh-deps-updateclass"> ({t(`class.${row.update.class}`)})</span>
-        </dd>
-        {followUps.length === 0 ? null : (
-          <>
-            <dt>{t('detail.followUp')}</dt>
-            <dd>
-              <ul>
-                {followUps.map((step) => (
-                  <li key={step}>{refreshStep(row, step)}</li>
-                ))}
-              </ul>
-            </dd>
-          </>
-        )}
-        {row.releaseUrl !== null && validHttpsUrl(row.releaseUrl) ? (
-          <>
-            <dt>{t('detail.release')}</dt>
-            <dd>
-              <a href={row.releaseUrl} target="_blank" rel="noreferrer noopener">
-                {row.releaseUrl}
-              </a>
-            </dd>
-          </>
-        ) : null}
-        <dt>{t('detail.risk')}</dt>
-        <dd>{row.risk}</dd>
-      </dl>
-      {row.latestPrerelease ? <p className="dsh-deps-detailnote">{t('row.preTitle')}</p> : null}
-      {isTableRow(row) && !isSelectable(row) ? (
-        <p className="dsh-deps-detailreason">{nonSelectableReason(row, t)}</p>
-      ) : null}
-      {row.state === 'decision' && row.shape === 'release' ? (
-        <div className="dsh-deps-assess">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={!props.availability.available}
-            onClick={(event) => {
-              props.onAssess(event.currentTarget)
-            }}
-          >
-            {t('row.assess')}
-          </Button>
-          {props.availability.available ? null : <p role="status">{props.availability.reason}</p>}
-        </div>
-      ) : null}
+    <div className="dsh-deps-settings__banner dsh-deps-settings__banner--error" role="alert">
+      <strong>{t(title)}</strong>
+      <span>{t(text)}</span>
+      {reason}
     </div>
   )
 }
 
-interface TableRowProps {
-  readonly row: WireRow
-  readonly selected: boolean
-  readonly expanded: boolean
-  readonly availability: HandoffAvailability
+function EscalationsCard(props: {
+  readonly titleId: string
+  readonly escalations: readonly DependenciesEscalation[]
   readonly t: Translate
-  readonly onSelect: (checked: boolean) => void
-  readonly onExpand: () => void
-  readonly onAssess: (button: HTMLButtonElement) => void
+}): ReactNode {
+  const visible = props.escalations.filter((escalation) => escalation.status !== 'dismissed')
+  if (visible.length === 0) return null
+  return (
+    <section className="dsh-deps-settings__card" aria-labelledby={props.titleId}>
+      <div className="dsh-deps-settings__cardhead">
+        <h2 id={props.titleId} className="dsh-deps-settings__cardtitle">
+          {props.t('escalations.title')}
+        </h2>
+      </div>
+      <ul className="dsh-deps-settings__escalations">
+        {visible.map((escalation) => (
+          <li
+            key={escalation.key}
+            className="dsh-deps-settings__escalation"
+            data-status={escalation.status}
+          >
+            <div className="dsh-deps-settings__escalationhead">
+              <span className="dsh-deps-settings__escalationrepo">{escalation.repository}</span>
+              <span className="dsh-deps-settings__badge">
+                {props.t(`escalations.status.${escalation.status}`)}
+              </span>
+            </div>
+            <p className="dsh-deps-settings__escalationcause">{escalation.cause}</p>
+            <p className="dsh-deps-settings__escalationmeta">
+              {props.t('escalations.occurrence', {
+                time: formatLocalDateTime(escalation.occurrenceAt) ?? escalation.occurrenceAt,
+              })}
+            </p>
+            <p className="dsh-deps-settings__escalationmeta">
+              {props.t('escalations.key', { key: escalation.key })}
+            </p>
+            {escalation.url !== null && escalation.url !== '' ? (
+              <a
+                className="dsh-deps-settings__link"
+                href={escalation.url}
+                target="_blank"
+                rel="noreferrer"
+              >
+                {escalation.url}
+              </a>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+    </section>
+  )
 }
 
-function TableRow(props: TableRowProps): ReactNode {
-  const { row, t } = props
-  const selectable = isSelectable(row)
-  const detailsId = `dsh-deps-expand-${row.id}`
-  return (
-    <>
-      <tr
-        className="dsh-deps-row"
-        data-state={row.state}
-        data-selected={props.selected}
-        data-id={row.id}
-      >
-        <td className="dsh-deps-cell dsh-deps-cell-check">
-          {selectable ? (
-            <Checkbox
-              checked={props.selected}
-              className="dsh-deps-check"
-              label={t('row.select', { name: row.name })}
-              onChange={props.onSelect}
-            />
-          ) : (
-            <span className="dsh-deps-na" aria-hidden="true">
-              —
-            </span>
-          )}
-        </td>
-        <td className="dsh-deps-cell dsh-deps-cell-name">
+/** Settings page registered in the Dependencies bundle component's Configure page. */
+export function DependenciesSettingsPage(props: DependenciesSettingsProps): ReactNode {
+  const t = props.t ?? fallbackTranslate
+  const form = props.form
+  const state = form?.state
+  const stableRevision = state?.revision
+  const stableStatus = state?.status
+  const [draft, setDraft] = useState<SettingsDraft>(() => draftFromValues(state?.value))
+  const [statusState, setStatusState] = useState<StatusState>({ phase: 'loading' })
+  const [reloadToken, setReloadToken] = useState(0)
+  const [saving, setSaving] = useState(false)
+  const [confirming, setConfirming] = useState(false)
+  const [saved, setSaved] = useState(false)
+  const [failed, setFailed] = useState(false)
+  const [confirmFailed, setConfirmFailed] = useState(false)
+  const lastRevision = useRef<number | undefined | symbol>(Symbol('initial'))
+  const id = useId()
+
+  useEffect(() => {
+    if (lastRevision.current === stableRevision) return
+    lastRevision.current = stableRevision
+    setDraft((current) => {
+      if (statusState.phase === 'ready') {
+        const repositories = statusState.data.repositories
+        if (!sameSettings(current, state?.value, repositories)) return current
+      }
+      return draftFromValues(state?.value)
+    })
+    setFailed(false)
+    setConfirmFailed(false)
+  }, [stableRevision, stableStatus])
+
+  useEffect(() => {
+    if (props.view === 'summary') return
+    let cancelled = false
+    setStatusState((current) => (current.phase === 'ready' ? current : { phase: 'loading' }))
+    void fetchStatus().then(
+      (data) => {
+        if (!cancelled) setStatusState({ phase: 'ready', data })
+      },
+      (error: unknown) => {
+        if (!cancelled) {
+          setStatusState({
+            phase: 'error',
+            message: error instanceof Error ? error.message : String(error),
+          })
+        }
+      },
+    )
+    return () => {
+      cancelled = true
+    }
+  }, [reloadToken, props.view])
+
+  if (props.view === 'summary') return t('summary')
+  if (form === undefined || state === undefined || form.mutate === undefined) {
+    return (
+      <div className="dsh-deps-settings">
+        <style>{CSS}</style>
+        <p className="dsh-deps-settings__note" role="status">
+          {t('unavailable')}
+        </p>
+      </div>
+    )
+  }
+  if (stableStatus === 'loading') {
+    return (
+      <div className="dsh-deps-settings">
+        <style>{CSS}</style>
+        <p className="dsh-deps-settings__note" role="status">
+          {t('loading')}
+        </p>
+      </div>
+    )
+  }
+  if (stableStatus === 'unavailable') {
+    return (
+      <div className="dsh-deps-settings">
+        <style>{CSS}</style>
+        <p className="dsh-deps-settings__note" role="status">
+          {t('unavailable')}
+        </p>
+      </div>
+    )
+  }
+  if (statusState.phase === 'loading') {
+    return (
+      <div className="dsh-deps-settings">
+        <style>{CSS}</style>
+        <Hero t={t} />
+        <p className="dsh-deps-settings__note" role="status">
+          {t('statusLoading')}
+        </p>
+      </div>
+    )
+  }
+  if (statusState.phase === 'error') {
+    return (
+      <div className="dsh-deps-settings">
+        <style>{CSS}</style>
+        <Hero t={t} />
+        <div className="dsh-deps-settings__banner dsh-deps-settings__banner--error" role="alert">
+          <strong>{t('statusError')}</strong>
+          <span>{statusState.message}</span>
+        </div>
+        <div className="dsh-deps-settings__actions">
           <button
             type="button"
-            className="dsh-deps-rowtoggle"
-            title={row.sourceLabel}
-            aria-expanded={props.expanded}
-            aria-controls={detailsId}
-            onClick={props.onExpand}
-          >
-            <span className="dsh-deps-chev" aria-hidden="true">
-              ›
-            </span>
-            <span className="dsh-deps-nametext">
-              <span className="dsh-deps-name" title={row.name}>
-                {row.name}
-              </span>
-              <code className="dsh-deps-pkg" title={row.sourceLabel}>
-                {row.sourceLabel}
-              </code>
-              <span className="dsh-deps-sr">
-                <StateWord row={row} t={t} />
-              </span>
-            </span>
-            <span className="dsh-deps-rowmeta">
-              <Pill
-                className="dsh-deps-usedby"
-                title={`${t('detail.owner')}: ${row.owner.document}`}
-              >
-                {row.usedBy}
-              </Pill>
-            </span>
-          </button>
-        </td>
-        <td className="dsh-deps-cell dsh-deps-cell-used">
-          <Pill className="dsh-deps-usedby" title={`${t('detail.owner')}: ${row.owner.document}`}>
-            {row.usedBy}
-          </Pill>
-        </td>
-        <td className="dsh-deps-cell dsh-deps-cell-version">
-          <code className="dsh-deps-current" title={row.current ?? ''}>
-            {displayCurrent(row)}
-          </code>
-        </td>
-        <td className="dsh-deps-cell dsh-deps-cell-version">
-          {row.latest === null ? (
-            <span className="dsh-deps-muted">{t('row.latestUnavailable')}</span>
-          ) : (
-            <span className="dsh-deps-latest">
-              <code title={row.latest}>{row.latest}</code>
-              {row.latestPrerelease ? (
-                <span className="dsh-deps-pre" title={t('row.preTitle')}>
-                  {t('row.pre')}
-                </span>
-              ) : null}
-            </span>
-          )}
-        </td>
-      </tr>
-      {props.expanded ? (
-        <tr className="dsh-deps-detailrow" id={detailsId}>
-          <td colSpan={5}>
-            <RowDetail
-              row={row}
-              t={t}
-              availability={props.availability}
-              onAssess={props.onAssess}
-            />
-          </td>
-        </tr>
-      ) : null}
-    </>
-  )
-}
-
-interface EnvironmentItemProps {
-  readonly row: WireRow
-  readonly expanded: boolean
-  readonly availability: HandoffAvailability
-  readonly t: Translate
-  readonly onExpand: () => void
-  readonly onAssess: (button: HTMLButtonElement) => void
-}
-
-function EnvironmentItem(props: EnvironmentItemProps): ReactNode {
-  const { row, t } = props
-  const detailsId = `dsh-deps-env-detail-${row.id}`
-  return (
-    <div className="dsh-deps-envitem" data-state={row.state}>
-      <button
-        type="button"
-        className="dsh-deps-envtoggle"
-        aria-expanded={props.expanded}
-        aria-controls={detailsId}
-        onClick={props.onExpand}
-      >
-        <span className="dsh-deps-envmain">
-          <span className="dsh-deps-name" title={row.name}>
-            {row.name}
-          </span>
-          <Pill className="dsh-deps-usedby">{row.usedBy}</Pill>
-        </span>
-        <StateWord row={row} t={t} />
-        <span className="dsh-deps-envsub">{envSubline(row, t)}</span>
-      </button>
-      {props.expanded ? (
-        <div className="dsh-deps-envdetail" id={detailsId}>
-          <RowDetail row={row} t={t} availability={props.availability} onAssess={props.onAssess} />
-        </div>
-      ) : null}
-    </div>
-  )
-}
-
-/**
- * Pure page body. All state-changing controls are native buttons or inputs, so
- * Enter/Space works everywhere a mouse does; every state also appears as text.
- */
-export function DependenciesView(props: DependenciesViewProps): ReactNode {
-  const { t, snapshot } = props
-  const rows = snapshot.data?.rows ?? []
-  const [selectionState, setSelectionState] = useState<ReadonlySet<string> | null>(null)
-  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set())
-  const [previewOpen, setPreviewOpen] = useState(false)
-  const [handedOff, setHandedOff] = useState<number | null>(null)
-  const [notice, setNotice] = useState<string | null>(null)
-  const promptRef = useRef<HTMLPreElement | null>(null)
-  const copyRef = useRef<HTMLButtonElement | null>(null)
-
-  // Opening the preview moves focus to Copy; the disclosure sits after the
-  // preview in DOM order, so plain Tab would skip the newly shown action.
-  useEffect(() => {
-    if (previewOpen) copyRef.current?.focus()
-  }, [previewOpen])
-
-  const chosen = selectionState ?? defaultSelection(rows)
-  const selected = new Set(
-    [...chosen].filter((id) => rows.some((row) => row.id === id && isSelectable(row))),
-  )
-  const count = selected.size
-  const selectableRows = rows.filter(isSelectable)
-  const allSelected = selectableRows.length > 0 && count === selectableRows.length
-  const mixed = count > 0 && !allSelected
-  const updates = defaultSelection(rows).size
-  const unchecked = rows.filter((row) => row.state === 'could-not-check').length
-  const prompt = count === 0 ? null : explorePrompt(rows, selected)
-  const versioned = tableRows(rows)
-  const environment = environmentRows(rows)
-  const missing = environment.filter((row) => row.state === 'not-installed').length
-
-  const toggleRow = (id: string, checked: boolean): void => {
-    setSelectionState((previous) =>
-      toggleSelection(rows, previous ?? defaultSelection(rows), id, checked),
-    )
-  }
-
-  const toggleExpanded = (id: string): void => {
-    setExpanded((previous) => {
-      const next = new Set(previous)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
-      return next
-    })
-  }
-
-  const deliver = (): void => {
-    if (prompt === null) {
-      setNotice(t('reason.noSelection'))
-      return
-    }
-    if (!props.availability.available) {
-      setNotice(props.availability.reason)
-      return
-    }
-    const begun = props.handoff.begin()
-    if (!begun.ok) {
-      setNotice(begun.reason)
-      return
-    }
-    const result = props.handoff.write(prompt.text, begun.token)
-    if (!result.ok) {
-      // A failed attempt must not keep its token: reopening the same session
-      // would otherwise be refused as "changed" on the next prompt.
-      props.handoff.cancel(begun.token)
-      setNotice(result.reason)
-      return
-    }
-    setHandedOff(prompt.count)
-    setNotice(null)
-  }
-
-  const assess = (row: WireRow): void => {
-    const text = decisionDraft(row)
-    if (text === undefined) {
-      setNotice(t('notice.assessUnavailable'))
-      return
-    }
-    if (!props.availability.available) {
-      setNotice(props.availability.reason)
-      return
-    }
-    const begun = props.handoff.begin()
-    if (!begun.ok) {
-      setNotice(begun.reason)
-      return
-    }
-    const result = props.handoff.write(text, begun.token)
-    if (!result.ok) {
-      props.handoff.cancel(begun.token)
-      setNotice(result.reason)
-      return
-    }
-    setNotice(t('notice.assessWritten'))
-  }
-
-  const copyPrompt = (): void => {
-    if (prompt === null) return
-    const clipboard = globalThis.navigator?.clipboard
-    const fallback = (): void => {
-      const node = promptRef.current
-      // The Clipboard API is unavailable: select the preview text so the
-      // stated Ctrl+C next action can copy it.
-      if (node !== null && typeof document !== 'undefined' && typeof getSelection === 'function') {
-        const range = document.createRange()
-        range.selectNodeContents(node)
-        const selection = getSelection()
-        if (selection !== null) {
-          selection.removeAllRanges()
-          selection.addRange(range)
-        }
-      }
-      node?.focus?.()
-      setNotice(t('notice.copyUnavailable'))
-    }
-    if (clipboard === undefined) {
-      fallback()
-      return
-    }
-    void clipboard.writeText(prompt.text).then(
-      () => {
-        setNotice(t('notice.copied'))
-      },
-      () => {
-        fallback()
-      },
-    )
-  }
-
-  const checkedAt = snapshot.data?.checkedAt ?? null
-  const meta =
-    snapshot.data === null || checkedAt === null
-      ? t('meta.noCheck')
-      : [
-          t('meta.checked', { time: timestampText(checkedAt) }),
-          t(updates === 1 ? 'meta.updateOne' : 'meta.updates', { count: updates }),
-          t(unchecked === 1 ? 'meta.uncheckedOne' : 'meta.unchecked', { count: unchecked }),
-        ].join(' · ')
-
-  let body: ReactNode
-  if (snapshot.phase === 'loading' && snapshot.data === null) {
-    body = (
-      <div className="dsh-deps-state" role="status">
-        <p className="dsh-deps-state-title">{t('state.loading')}</p>
-        <p className="dsh-deps-state-hint">{t('state.loadingNext')}</p>
-      </div>
-    )
-  } else if (snapshot.data === null) {
-    body = (
-      <div className="dsh-deps-state" role="alert">
-        <p className="dsh-deps-state-title">{t('state.error')}</p>
-        {snapshot.error === null ? null : <p className="dsh-deps-state-hint">{snapshot.error}</p>}
-        <Button type="button" variant="outline" size="sm" onClick={props.onCheck}>
-          {t('action.retry')}
-        </Button>
-      </div>
-    )
-  } else if (rows.length === 0) {
-    body = (
-      <div className="dsh-deps-state" role="status">
-        <p className="dsh-deps-state-title">{t('state.empty')}</p>
-        <p className="dsh-deps-state-hint">{t('state.emptyNext')}</p>
-      </div>
-    )
-  } else {
-    body = (
-      <>
-        {versioned.length === 0 ? null : (
-          <div className="dsh-deps-tablewrap">
-            <table className="dsh-deps-table">
-              <thead>
-                <tr>
-                  <th className="dsh-deps-cell dsh-deps-cell-check" scope="col">
-                    <span
-                      className="dsh-deps-selectall"
-                      data-mixed={mixed}
-                      ref={(node) => {
-                        if (node === null) return
-                        const input = (
-                          node as { querySelector?: (selector: string) => unknown }
-                        ).querySelector?.('input[type="checkbox"]')
-                        if (input !== undefined && input !== null) {
-                          ;(input as { indeterminate: boolean }).indeterminate = mixed
-                        }
-                      }}
-                    >
-                      <Checkbox
-                        checked={allSelected}
-                        disabled={selectableRows.length === 0}
-                        label={t('table.selectAll')}
-                        onChange={(checked) => {
-                          setSelectionState(checked ? defaultSelection(rows) : new Set())
-                        }}
-                      />
-                    </span>
-                  </th>
-                  <th className="dsh-deps-cell dsh-deps-cell-name" scope="col">
-                    {t('table.name')}
-                  </th>
-                  <th className="dsh-deps-cell dsh-deps-cell-used" scope="col">
-                    {t('table.usedBy')}
-                  </th>
-                  <th className="dsh-deps-cell dsh-deps-cell-version" scope="col">
-                    {t('table.current')}
-                  </th>
-                  <th className="dsh-deps-cell dsh-deps-cell-version" scope="col">
-                    {t('table.latest')}
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {groupedRows(versioned).map((group) => (
-                  <GroupRows
-                    key={group.group}
-                    group={group}
-                    selected={selected}
-                    expanded={expanded}
-                    availability={props.availability}
-                    t={t}
-                    onSelect={toggleRow}
-                    onExpand={toggleExpanded}
-                    onAssess={assess}
-                  />
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-        {environment.length === 0 ? null : (
-          <section className="dsh-deps-env" aria-label={t('env.title')}>
-            <div className="dsh-deps-envhead">
-              <h3>{t('env.title')}</h3>
-              <span>{t('env.note', { count: missing })}</span>
-            </div>
-            <div className="dsh-deps-envgrid">
-              {environment.map((row) => (
-                <EnvironmentItem
-                  key={row.id}
-                  row={row}
-                  expanded={expanded.has(row.id)}
-                  availability={props.availability}
-                  t={t}
-                  onExpand={() => {
-                    toggleExpanded(row.id)
-                  }}
-                  onAssess={() => {
-                    assess(row)
-                  }}
-                />
-              ))}
-            </div>
-          </section>
-        )}
-      </>
-    )
-  }
-
-  const reason = !props.availability.available
-    ? props.availability.reason
-    : snapshot.data === null
-      ? t(snapshot.checking ? 'reason.checking' : 'reason.noCheck')
-      : count === 0
-        ? t('reason.noSelection')
-        : ''
-  const note =
-    reason !== ''
-      ? null
-      : handedOff === null
-        ? t('footer.note')
-        : t('handoff.added', { count: handedOff })
-
-  return (
-    <div className="dsh-deps">
-      <style>{PAGE_CSS}</style>
-      <header className="dsh-deps-head">
-        <div className="dsh-deps-heading">
-          <p className="dsh-deps-purpose">{t('purpose')}</p>
-          <p className="dsh-deps-meta" role="status">
-            {meta}
-          </p>
-        </div>
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          onClick={props.onCheck}
-          disabled={snapshot.checking}
-        >
-          {snapshot.checking ? t('action.checking') : t('action.check')}
-        </Button>
-      </header>
-      {snapshot.data?.lastAttemptFailed === true ? (
-        <p className="dsh-deps-banner" role="status">
-          {t('state.attemptFailed')}
-        </p>
-      ) : null}
-      {snapshot.data?.previous === null || snapshot.data?.previous === undefined ? null : (
-        <p className="dsh-deps-meta" role="status">
-          {t('meta.previous', { time: timestampText(snapshot.data.previous.checkedAt) })}
-        </p>
-      )}
-      {snapshot.checking && snapshot.data !== null ? (
-        <p className="dsh-deps-banner dsh-deps-banner-quiet" role="status">
-          {t('state.rechecking')}
-        </p>
-      ) : null}
-      {snapshot.data?.degraded === true ? (
-        <div className="dsh-deps-banner dsh-deps-banner-alert" role="status">
-          <p>{t('state.degraded')}</p>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={props.onCheck}
-            disabled={snapshot.checking}
-          >
-            {t('action.retry')}
-          </Button>
-        </div>
-      ) : null}
-      {unchecked > 0 && snapshot.data !== null && snapshot.data.degraded === false ? (
-        <p className="dsh-deps-banner dsh-deps-banner-quiet" role="status">
-          {t(unchecked === 1 ? 'state.partialOne' : 'state.partial', { count: unchecked })}
-        </p>
-      ) : null}
-      {snapshot.error !== null && snapshot.data !== null ? (
-        <p className="dsh-deps-banner dsh-deps-banner-alert" role="alert">
-          {snapshot.error}
-        </p>
-      ) : null}
-      <div className="dsh-deps-scroll">{body}</div>
-      {previewOpen ? (
-        <section className="dsh-deps-prompt" id="dsh-deps-prompt" aria-label={t('prompt.title')}>
-          <div className="dsh-deps-prompthead">
-            <h3>{t('prompt.title')}</h3>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              ref={copyRef}
-              disabled={prompt === null}
-              onClick={copyPrompt}
-            >
-              {t('prompt.copy')}
-            </Button>
-          </div>
-          <pre className="dsh-deps-prompttext" tabIndex={-1} ref={promptRef}>
-            {prompt?.text ?? t('prompt.empty')}
-          </pre>
-        </section>
-      ) : null}
-      <footer className="dsh-deps-footer">
-        <div className="dsh-deps-footermeta">
-          <p className="dsh-deps-footercount" role="status">
-            {t('footer.selected', { selected: count, total: selectableRows.length })}
-          </p>
-          {reason === '' ? null : (
-            <p role="status" className="dsh-deps-footerreason">
-              {reason}
-            </p>
-          )}
-          {note === null ? null : (
-            <p role="status" className="dsh-deps-footernote">
-              {note}
-            </p>
-          )}
-          {notice === null ? null : (
-            <p role="status" className="dsh-deps-notice">
-              {notice}
-            </p>
-          )}
-        </div>
-        <div className="dsh-deps-footeractions">
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            aria-expanded={previewOpen}
-            aria-controls="dsh-deps-prompt"
+            className="dsh-deps-settings__button"
             onClick={() => {
-              setPreviewOpen((open) => !open)
+              setReloadToken((token) => token + 1)
             }}
           >
-            {previewOpen ? t('prompt.hide') : t('prompt.preview')}
-          </Button>
-          <Button
-            type="button"
-            variant="primary"
-            className="dsh-deps-primary"
-            disabled={count === 0 || !props.availability.available || snapshot.data === null}
-            onClick={deliver}
-          >
-            {exploreLabel(count)}
-          </Button>
+            {t('retry')}
+          </button>
         </div>
-      </footer>
+      </div>
+    )
+  }
+
+  const repositories = statusState.data.repositories
+  const settings = readSettings(state.value)
+  const selected = effectiveSelection(draft, repositories, settings.repositories)
+  const selectedSet = new Set(selected)
+  const writable = state.writable !== false
+  const disabled = saving || confirming || !writable
+  const dirty = !sameSettings(draft, state.value, repositories)
+  const invalidFrequency = settings.invalidFrequency && draft.frequency === settings.frequency
+  const nextRun = formatLocalDateTime(statusState.data.nextRunAt)
+  const freqId = `${id}-frequency`
+  const frequencyErrorId = `${freqId}-error`
+  const frequencyHintId = `${freqId}-hint`
+  const repositoriesTitleId = `${id}-repositories-title`
+  const escalationsTitleId = `${id}-escalations-title`
+
+  const gitRepositories = repositories.filter((repository) => repository.isGit)
+  const nonGitRepositories = repositories.filter((repository) => !repository.isGit)
+  const groups: Array<{
+    readonly workspaceId: string
+    readonly title: string
+    readonly repositories: DependenciesRepository[]
+  }> = []
+  for (const repository of gitRepositories) {
+    const key = repository.workspaceId !== '' ? repository.workspaceId : repository.title
+    const group = groups.find((entry) => entry.workspaceId === key)
+    if (group === undefined) {
+      groups.push({
+        workspaceId: key,
+        title: repository.title,
+        repositories: [repository],
+      })
+    } else {
+      group.repositories.push(repository)
+    }
+  }
+
+  const mutate = form.mutate
+  const save = async (): Promise<void> => {
+    const ops = buildSettingsOps(draft, state.value, repositories)
+    if (ops.length === 0) return
+    setSaving(true)
+    setSaved(false)
+    setFailed(false)
+    setConfirmFailed(false)
+    try {
+      const accepted = await mutate(ops, state.revision)
+      if (accepted === true) {
+        setSaved(true)
+        setReloadToken((token) => token + 1)
+      } else {
+        setFailed(true)
+      }
+    } catch {
+      setFailed(true)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const confirmStandalone = async (): Promise<void> => {
+    const confirmationId = statusState.data.placement.confirmationId
+    if (confirmationId === null) return
+    setConfirming(true)
+    setSaved(false)
+    setFailed(false)
+    setConfirmFailed(false)
+    try {
+      const accepted = await mutate(confirmStandaloneOps(confirmationId), state.revision)
+      if (accepted === true) {
+        setReloadToken((token) => token + 1)
+      } else {
+        setConfirmFailed(true)
+      }
+    } catch {
+      setConfirmFailed(true)
+    } finally {
+      setConfirming(false)
+    }
+  }
+
+  const cancel = (): void => {
+    setDraft(draftFromValues(state.value))
+    setSaved(false)
+    setFailed(false)
+    setConfirmFailed(false)
+  }
+
+  const onDraftChange = (): void => {
+    setSaved(false)
+    setFailed(false)
+    setConfirmFailed(false)
+  }
+
+  const renderRepository = (repository: DependenciesRepository, rowIndex: number): ReactNode => {
+    const rowId = `${id}-repo-${rowIndex}`
+    const gitSelected = repository.isGit && selectedSet.has(repository.id)
+    const meta = repository.isGit
+      ? `${repository.path} · ${t('repo.git')} · ${gitSelected ? t('repo.selected') : t('repo.notSelected')}`
+      : t('repo.notGit')
+    return (
+      <label
+        key={repository.id}
+        className="dsh-deps-settings__repo"
+        data-disabled={repository.isGit ? undefined : 'true'}
+        data-repo-id={repository.id}
+      >
+        <input
+          type="checkbox"
+          className="dsh-deps-settings__checkbox"
+          data-repo-id={repository.id}
+          checked={gitSelected}
+          disabled={disabled || !repository.isGit}
+          aria-describedby={`${rowId}-meta`}
+          onChange={(event) => {
+            if (!repository.isGit) return
+            setDraft((current) =>
+              toggleRepository(
+                current,
+                state.value,
+                repositories,
+                repository.id,
+                event.target.checked,
+              ),
+            )
+            onDraftChange()
+          }}
+        />
+        <span className="dsh-deps-settings__repotext">
+          <span className="dsh-deps-settings__reponame">{repository.title}</span>
+          <span id={`${rowId}-meta`} className="dsh-deps-settings__repometa">
+            {meta}
+          </span>
+        </span>
+      </label>
+    )
+  }
+
+  return (
+    <div className="dsh-deps-settings">
+      <style>{CSS}</style>
+      <Hero t={t} />
+      <PlacementBanner
+        placement={statusState.data.placement}
+        t={t}
+        disabled={disabled}
+        confirming={confirming}
+        onConfirm={() => {
+          void confirmStandalone()
+        }}
+      />
+
+      <section className="dsh-deps-settings__card" aria-labelledby={repositoriesTitleId}>
+        <div className="dsh-deps-settings__cardhead">
+          <h2 id={repositoriesTitleId} className="dsh-deps-settings__cardtitle">
+            {t('repositories')}
+          </h2>
+          <button
+            type="button"
+            className="dsh-deps-settings__linkbutton"
+            disabled={disabled || selected.length === 0}
+            onClick={() => {
+              setDraft((current) => clearSelection(current))
+              onDraftChange()
+            }}
+          >
+            {t('clearAll')}
+          </button>
+        </div>
+        {repositories.length === 0 ? (
+          <p className="dsh-deps-settings__empty" role="status">
+            {t('repos.empty')}
+          </p>
+        ) : null}
+        {groups.map((group) => (
+          <div
+            key={group.workspaceId}
+            className="dsh-deps-settings__group"
+            data-workspace-id={group.workspaceId}
+          >
+            <div className="dsh-deps-settings__grouphead">
+              {`${group.title} · ${t(
+                `repositoryCount.${repositoryCountForm(group.repositories.length)}`,
+                {
+                  count: group.repositories.length,
+                },
+              )}`}
+            </div>
+            {group.repositories.map((repository) =>
+              renderRepository(repository, repositories.indexOf(repository)),
+            )}
+          </div>
+        ))}
+        {nonGitRepositories.length > 0 ? (
+          <div className="dsh-deps-settings__group" data-workspace-id="__no-git">
+            <div className="dsh-deps-settings__grouphead">{t('repos.noGitGroup')}</div>
+            {nonGitRepositories.map((repository) =>
+              renderRepository(repository, repositories.indexOf(repository)),
+            )}
+          </div>
+        ) : null}
+      </section>
+
+      <section className="dsh-deps-settings__card" aria-labelledby={`${freqId}-label`}>
+        <div className="dsh-deps-settings__schedule">
+          <div className="dsh-deps-settings__scheduletext">
+            <label id={`${freqId}-label`} className="dsh-deps-settings__label" htmlFor={freqId}>
+              {t('frequency')}
+            </label>
+            <p id={frequencyHintId} className="dsh-deps-settings__hint">
+              {t('frequencyHint')}
+            </p>
+          </div>
+          <select
+            id={freqId}
+            className="dsh-deps-settings__select"
+            value={draft.frequency}
+            disabled={disabled}
+            aria-invalid={invalidFrequency}
+            aria-describedby={
+              invalidFrequency ? `${frequencyHintId} ${frequencyErrorId}` : frequencyHintId
+            }
+            onChange={(event) => {
+              const next = event.target.value
+              if (next !== 'weekly' && next !== 'biweekly' && next !== 'monthly') return
+              setDraft((current) => ({ ...current, frequency: next }))
+              onDraftChange()
+            }}
+          >
+            {FREQUENCIES.map((frequency) => (
+              <option key={frequency} value={frequency}>
+                {t(`frequency.${frequency}`)}
+              </option>
+            ))}
+          </select>
+        </div>
+        {invalidFrequency ? (
+          <p
+            id={frequencyErrorId}
+            className="dsh-deps-settings__error dsh-deps-settings__scheduleerror"
+            role="alert"
+          >
+            {t('error.frequency')}
+          </p>
+        ) : null}
+      </section>
+
+      <p className="dsh-deps-settings__note">{t('note')}</p>
+
+      <EscalationsCard
+        titleId={escalationsTitleId}
+        escalations={statusState.data.escalations}
+        t={t}
+      />
+
+      {!writable ? (
+        <p className="dsh-deps-settings__note" role="status">
+          {t('readOnly')}
+        </p>
+      ) : null}
+      {saved ? (
+        <p className="dsh-deps-settings__ok" role="status">
+          {t('saved')}
+        </p>
+      ) : null}
+      {failed ? (
+        <p className="dsh-deps-settings__error" role="alert">
+          {t('saveFailed')}
+        </p>
+      ) : null}
+      {confirmFailed ? (
+        <p className="dsh-deps-settings__error" role="alert">
+          {t('confirmFailed')}
+        </p>
+      ) : null}
+
+      <div className="dsh-deps-settings__actions">
+        <button
+          type="button"
+          className="dsh-deps-settings__button dsh-deps-settings__button--primary"
+          disabled={disabled || !dirty}
+          onClick={() => {
+            void save()
+          }}
+        >
+          {saving ? t('saving') : t('save')}
+        </button>
+        <button
+          type="button"
+          className="dsh-deps-settings__button dsh-deps-settings__button--ghost"
+          disabled={disabled || !dirty}
+          onClick={cancel}
+        >
+          {t('cancel')}
+        </button>
+        {nextRun !== null ? (
+          <span className="dsh-deps-settings__next">{t('nextRun', { time: nextRun })}</span>
+        ) : null}
+      </div>
     </div>
   )
 }
-
-interface GroupRowsProps {
-  readonly group: ReturnType<typeof groupedRows>[number]
-  readonly selected: ReadonlySet<string>
-  readonly expanded: ReadonlySet<string>
-  readonly availability: HandoffAvailability
-  readonly t: Translate
-  readonly onSelect: (id: string, checked: boolean) => void
-  readonly onExpand: (id: string) => void
-  readonly onAssess: (row: WireRow) => void
-}
-
-function GroupRows(props: GroupRowsProps): ReactNode {
-  const { group, t } = props
-  return (
-    <>
-      <tr className="dsh-deps-grouprow" data-group={group.group}>
-        <th className="dsh-deps-cell" colSpan={5} scope="colgroup">
-          <span>{t(GROUP_LABEL[group.group])}</span>
-          <span className="dsh-deps-count">{group.rows.length}</span>
-        </th>
-      </tr>
-      {group.rows.map((row) => (
-        <TableRow
-          key={row.id}
-          row={row}
-          selected={props.selected.has(row.id)}
-          expanded={props.expanded.has(row.id)}
-          availability={props.availability}
-          t={t}
-          onSelect={(checked) => {
-            props.onSelect(row.id, checked)
-          }}
-          onExpand={() => {
-            props.onExpand(row.id)
-          }}
-          onAssess={() => {
-            props.onAssess(row)
-          }}
-        />
-      ))}
-    </>
-  )
-}
-
-/** Styles are page-owned so the right-sidebar shell keeps its own layout. */
-export const PAGE_CSS = `
-.dsh-deps {
-  display: flex;
-  flex-direction: column;
-  flex: 1 1 auto;
-  min-height: 0;
-  width: 100%;
-  container-type: inline-size;
-  color: var(--dsw-alias-label-primary);
-}
-.dsh-deps :is(button, a, input, pre):focus-visible {
-  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-  outline-offset: 2px;
-}
-.dsh-deps-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 10px 12px 8px; }
-.dsh-deps-heading { min-width: 0; }
-.dsh-deps-purpose { margin: 0; max-width: 72ch; color: var(--dsw-alias-label-secondary); font-size: 13px; line-height: 19px; }
-.dsh-deps-meta { margin: 4px 0 0; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
-.dsh-deps-scroll { flex: 1 1 auto; overflow: auto; min-height: 0; padding: 0 12px; }
-.dsh-deps-tablewrap { border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-lg); overflow: auto; max-height: 100%; }
-.dsh-deps-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12px; }
-.dsh-deps-table thead th { position: sticky; top: 0; z-index: 1; padding: 7px 8px; border-bottom: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-tertiary); font-size: 11px; font-weight: 600; letter-spacing: 0.03em; text-align: left; text-transform: uppercase; }
-.dsh-deps-cell { padding: 7px 8px; vertical-align: middle; }
-.dsh-deps-cell-check { width: 32px; padding: 0; text-align: center; }
-.dsh-deps-table thead th.dsh-deps-cell-check { padding: 7px 0; text-align: center; }
-.dsh-deps-cell-check label { position: relative; }
-/* Checkbox renders its label as visible text; the column shows the box only, so hide the name from layout but keep it for screen readers. */
-.dsh-deps-cell-check label > span, .dsh-deps-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-.dsh-deps-cell-name { min-width: 0; }
-.dsh-deps-cell-used { width: 112px; }
-.dsh-deps-cell-version { width: 104px; }
-.dsh-deps-grouprow th { padding: 9px 8px 5px; border-bottom: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary); font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-align: left; text-transform: uppercase; }
-.dsh-deps-grouprow .dsh-deps-count { margin-left: 8px; color: var(--dsw-alias-label-tertiary); letter-spacing: 0; }
-.dsh-deps-row > td { border-bottom: 1px solid var(--dsw-alias-border-l2); }
-.dsh-deps-row[data-selected="true"] > td { background: var(--dsw-alias-bg-layer-2); }
-.dsh-deps-rowtoggle { display: grid; grid-template-columns: 14px minmax(0, 1fr); grid-template-rows: auto auto; align-items: center; column-gap: 6px; width: 100%; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
-.dsh-deps-chev { grid-column: 1; grid-row: 1; color: var(--dsw-alias-label-tertiary); font-size: 14px; line-height: 1; transition: transform 120ms ease; }
-.dsh-deps-rowtoggle[aria-expanded="true"] .dsh-deps-chev { transform: rotate(90deg); }
-.dsh-deps-nametext { grid-column: 2; grid-row: 1; display: flex; align-items: baseline; gap: 8px; min-width: 0; }
-.dsh-deps-name { flex: 0 1 auto; min-width: 0; overflow: hidden; font-size: 13px; font-weight: 600; line-height: 18px; text-overflow: ellipsis; white-space: nowrap; }
-/* The package collapses before the name does, so the dependency name is what a narrow row keeps. */
-.dsh-deps-pkg { flex: 0 1000 auto; min-width: 0; overflow: hidden; color: var(--dsw-alias-label-tertiary); font-family: var(--dsw-font-markdown-code-font-family, ui-monospace, SFMono-Regular, Consolas, monospace); font-size: 11px; line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }
-.dsh-deps-rowmeta { display: none; }
-.dsh-deps-usedby { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
-.dsh-deps-cell-version code, .dsh-deps-latest code { font-family: var(--dsw-font-markdown-code-font-family, ui-monospace, SFMono-Regular, Consolas, monospace); font-size: 11px; }
-.dsh-deps-latest { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
-/* The installed version is the state cue: red when a newer release exists, green when current, orange when a decision is needed. */
-.dsh-deps-row[data-state="update"] .dsh-deps-current { color: var(--dsw-alias-state-error-primary); }
-.dsh-deps-row[data-state="current"] .dsh-deps-current, .dsh-deps-row[data-state="installed"] .dsh-deps-current { color: var(--dsw-alias-state-success-primary); }
-.dsh-deps-row[data-state="decision"] .dsh-deps-current, .dsh-deps-row[data-state="needs-attention"] .dsh-deps-current, .dsh-deps-row[data-state="unpinned"] .dsh-deps-current, .dsh-deps-row[data-state="not-installed"] .dsh-deps-current { color: var(--dsw-alias-state-warn-primary); }
-.dsh-deps-latest code { white-space: nowrap; }
-.dsh-deps-pre { padding: 0 4px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); color: var(--dsw-alias-label-secondary); font-size: 10px; font-weight: 600; text-transform: uppercase; }
-.dsh-deps-muted, .dsh-deps-na { color: var(--dsw-alias-label-tertiary); }
-.dsh-deps-stateword { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; line-height: 16px; }
-.dsh-deps-dot { display: block; flex: none; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
-.dsh-deps-stateword-update { color: var(--dsw-alias-state-error-primary); }
-.dsh-deps-stateword-current, .dsh-deps-stateword-installed { color: var(--dsw-alias-state-success-primary); }
-.dsh-deps-stateword-decision, .dsh-deps-stateword-needs-attention, .dsh-deps-stateword-unpinned, .dsh-deps-stateword-not-installed { color: var(--dsw-alias-state-warn-primary); }
-.dsh-deps-stateword-could-not-check { color: var(--dsw-alias-label-tertiary); }
-.dsh-deps-detailrow > td { padding: 0; border-bottom: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-base); }
-.dsh-deps-detail { padding: 10px 12px; font-size: 12px; line-height: 18px; }
-.dsh-deps-detail dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 14px; margin: 0; }
-.dsh-deps-detail dt { color: var(--dsw-alias-label-tertiary); }
-.dsh-deps-detail dd { margin: 0; min-width: 0; }
-.dsh-deps-detail code { overflow-wrap: anywhere; font-family: var(--dsw-font-markdown-code-font-family, ui-monospace, SFMono-Regular, Consolas, monospace); }
-.dsh-deps-detail ul { margin: 0; padding-left: 18px; }
-.dsh-deps-detail a { color: var(--dsw-alias-link); overflow-wrap: anywhere; }
-.dsh-deps-updateclass { color: var(--dsw-alias-label-tertiary); }
-.dsh-deps-detailnote, .dsh-deps-detailreason { margin: 6px 0 0; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
-.dsh-deps-assess { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
-.dsh-deps-assess p { margin: 0; color: var(--dsw-alias-label-tertiary); }
-.dsh-deps-env { margin: 16px 0; }
-.dsh-deps-envhead { display: flex; align-items: baseline; gap: 8px; margin-bottom: 8px; }
-.dsh-deps-envhead h3 { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
-.dsh-deps-envhead span { color: var(--dsw-alias-label-tertiary); font-size: 11px; }
-.dsh-deps-envgrid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px; }
-.dsh-deps-envitem { border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-1); }
-.dsh-deps-envtoggle { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: auto auto; align-items: center; gap: 2px 8px; width: 100%; padding: 7px 9px; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
-.dsh-deps-envmain { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.dsh-deps-envsub { grid-column: 1 / -1; color: var(--dsw-alias-label-tertiary); font-size: 11px; line-height: 16px; overflow-wrap: anywhere; }
-.dsh-deps-envsub code { font-family: var(--dsw-font-markdown-code-font-family, ui-monospace, SFMono-Regular, Consolas, monospace); }
-.dsh-deps-envdetail { border-top: 1px solid var(--dsw-alias-border-l2); }
-.dsh-deps-state { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 32px 0; }
-.dsh-deps-state p { margin: 0; }
-.dsh-deps-state-title { font-size: 14px; font-weight: 600; }
-.dsh-deps-state-hint { color: var(--dsw-alias-label-secondary); font-size: 13px; }
-.dsh-deps-banner { margin: 0 12px 8px; padding: 7px 9px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 18px; }
-.dsh-deps-banner p { margin: 0 0 6px; }
-.dsh-deps-banner-quiet { color: var(--dsw-alias-label-tertiary); }
-.dsh-deps-banner-alert { border-color: var(--dsw-alias-state-warn-primary); color: var(--dsw-alias-state-warn-label); }
-.dsh-deps-prompt { margin: 0 12px 8px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-lg); background: var(--dsw-alias-bg-layer-1); padding: 8px 10px; }
-.dsh-deps-prompthead { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.dsh-deps-prompthead h3 { margin: 0; font-size: 13px; }
-.dsh-deps-prompttext { margin: 8px 0 0; padding: 10px; border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font-family: var(--dsw-font-markdown-code-font-family, ui-monospace, SFMono-Regular, Consolas, monospace); font-size: 12px; line-height: 18px; overflow: auto; white-space: pre-wrap; }
-.dsh-deps-footer { position: sticky; bottom: 0; z-index: 1; display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; padding: 10px 12px; border-top: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-1); }
-.dsh-deps-footermeta { min-width: 0; }
-.dsh-deps-footermeta p { margin: 0; }
-.dsh-deps-footercount { font-size: 13px; font-weight: 600; line-height: 20px; }
-.dsh-deps-footerreason, .dsh-deps-notice, .dsh-deps-footernote { margin-top: 2px; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
-.dsh-deps-footeractions { display: flex; align-items: center; gap: 8px; flex: none; }
-@container (width <= 560px) {
-  .dsh-deps-head { flex-direction: column; }
-  .dsh-deps-scroll { padding: 0 8px; }
-  .dsh-deps-cell-used { display: none; }
-  .dsh-deps-cell-version { width: 86px; }
-  .dsh-deps-rowmeta { display: flex; grid-column: 2; grid-row: 2; align-items: center; gap: 6px; min-width: 0; margin-top: 2px; }
-  .dsh-deps-pkg { display: none; }
-  .dsh-deps-envgrid { grid-template-columns: minmax(0, 1fr); }
-  .dsh-deps-footer { flex-direction: column; align-items: stretch; }
-  .dsh-deps-footeractions { justify-content: flex-end; }
-  .dsh-deps-banner, .dsh-deps-prompt { margin-left: 8px; margin-right: 8px; }
-}
-`
