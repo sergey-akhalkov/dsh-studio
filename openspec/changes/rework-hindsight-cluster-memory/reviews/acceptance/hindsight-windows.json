@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
   "kind": "hindsight-windows-acceptance",
-  "startedAt": "2026-12-30T18:15:38.646Z",
-  "finishedAt": "2026-12-30T18:15:38.689Z",
-  "durationMs": 43,
+  "startedAt": "2026-12-30T18:55:05.954Z",
+  "finishedAt": "2026-12-30T18:55:06.004Z",
+  "durationMs": 50,
   "result": "blocked",
   "commit": {
-    "head": "3b66a93b2d9dbd2beaf8f33bc0dce0ca4887f6b2",
+    "head": "bec2619b566b0a2d97ea547bec4d75a0ea2558d3",
     "branch": "release-rc129",
     "dirty": false
   },
@@ -259,7 +259,7 @@
     "total": 30
   },
   "limitations": [
-    "settings-owner-flow requires an interactive owner WebAuthn registration and approval ceremony in Microsoft Edge; an automated run without the owner completing it stays blocked and the acceptance never fabricates owner approval.",
-    "two-voter-failover-return requires a real authenticated remote peer control transport to the supplied PCs; when that transport is absent the check stays blocked and in-process capability controllers are not acceptance evidence."
+    "settings-owner-flow requires an interactive owner WebAuthn registration and approval ceremony in Microsoft Edge; an automated run without the owner completing it stays blocked. It drives the production Settings routes/workflow and OwnerApprovalBroker against an isolated temporary cluster settings port; replicated Raft settings and secret delivery are exercised by two-voter-failover-return.",
+    "two-voter-failover-return requires exactly two --cluster-pcs entries with a peer operator endpoint (<local-id>,<peer-id>=<host>:<port>), a clean candidate checkout at the same commit on the peer PC, owner-started scripts/accept-hindsight-peer.ts, and an interactive owner WebAuthn ceremony. In-process capability controllers are never acceptance evidence."
   ]
 }
