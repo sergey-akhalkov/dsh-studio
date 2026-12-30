@@ -11,11 +11,7 @@ export type CanonicalReviewState = 'incomplete' | 'pending' | 'findings' | 'stal
 export type SessionReviewOverlay = 'reviewing' | 'unavailable' | 'draft' | 'cancelled'
 export type EffectiveReviewState = CanonicalReviewState | SessionReviewOverlay
 export type OverlayAction =
-  | 'start-review'
-  | 'review-unavailable'
-  | 'discuss-draft'
-  | 'cancel-review'
-  | 'retry-review'
+  'start-review' | 'review-unavailable' | 'discuss-draft' | 'cancel-review' | 'retry-review'
 
 export interface ParsedReviewRecord {
   readonly ok: true
