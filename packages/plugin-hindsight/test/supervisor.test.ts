@@ -186,6 +186,7 @@ describe('Hindsight supervisor', () => {
       expect(existsSync(join(runtimeDirectory, '__pycache__'))).toBe(false)
     } finally {
       await supervisor.stop()
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 300))
     }
   })
 

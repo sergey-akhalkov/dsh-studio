@@ -491,15 +491,65 @@ describe('Hindsight activation and restore', () => {
       },
     })
 
-    // Repeated activation/restore keeps original statuses, deduplicates and creates no new webhook.
+    // A new activation opens a fresh database and registers the saved webhook there.
     const second = await h.service.activate()
     expect(second.status).toBe('ready')
     expect(second.historyEntries).toBe(2)
     expect(new OperationHistoryStore(join(root, 'state')).load().entries).toHaveLength(2)
-    expect(h.webhookApi.created).toHaveLength(1)
-    expect(h.webhookApi.updated).toHaveLength(1)
+    expect(h.webhookApi.created).toHaveLength(2)
+    expect(h.webhookApi.updated).toHaveLength(0)
     expect(h.runtime.queueRows).toHaveLength(0)
     expect(h.runtime.instanceIds[0]).not.toBe(h.runtime.instanceIds[1])
+  })
+
+  it('recreates webhooks after a fresh database activation and stays idempotent within that database', async () => {
+    const root = tempDir()
+    const fixture = await makeGeneration({ webhook: webhookRow(), mutationCount: 1 })
+    const runtime = new FakeRuntime()
+    const api = new FakeWebhookApi()
+    const live = new Set<string>()
+    const create = api.createWebhook.bind(api)
+    const update = api.updateWebhook.bind(api)
+    api.createWebhook = async (bankId, input) => {
+      const created = await create(bankId, input)
+      live.add(created.id)
+      return created
+    }
+    api.updateWebhook = async (bankId, webhookId, input) => {
+      if (!live.has(webhookId)) throw new Error('webhook not found in this database')
+      return await update(bankId, webhookId, input)
+    }
+    const startClosed = runtime.startClosed.bind(runtime)
+    runtime.startClosed = async (input) => {
+      live.clear()
+      await startClosed(input)
+    }
+    const h = makeService(root, fixture.build, {
+      runtime,
+      sidecar: fixture.sidecar,
+      webhookApi: api,
+    })
+    const first = await h.service.activate()
+    expect(first.status).toBe('ready')
+    expect(first.webhooks).toEqual([
+      expect.objectContaining({ bankId: 'bank-1', webhookId: 'wh-1', status: 'attached' }),
+    ])
+    expect(api.created).toHaveLength(1)
+
+    const second = await h.service.activate()
+    expect(second.status).toBe('ready')
+    expect(second.webhooks).toEqual([
+      expect.objectContaining({ bankId: 'bank-1', webhookId: 'wh-1', status: 'attached' }),
+    ])
+    expect(api.created).toHaveLength(2)
+    expect(api.updated).toHaveLength(0)
+
+    const rehydrated = await h.service.rehydrateWebhooks()
+    expect(rehydrated).toEqual([
+      expect.objectContaining({ bankId: 'bank-1', webhookId: 'wh-1', status: 'updated' }),
+    ])
+    expect(api.created).toHaveLength(2)
+    expect(api.updated).toHaveLength(1)
   })
 
   it('merges unique losing documents after readiness and keeps activation ready when the merge fails', async () => {

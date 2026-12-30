@@ -644,6 +644,9 @@ export class HindsightActivationService {
     }
 
     const instanceId = randomUUID()
+    // Every activation opens a fresh Hindsight database; persisted API webhook
+    // ids from a previous database cannot be updated or reused.
+    this.bindings.save({})
     try {
       await this.options.runtime.startClosed({ instanceId })
     } catch (error) {
