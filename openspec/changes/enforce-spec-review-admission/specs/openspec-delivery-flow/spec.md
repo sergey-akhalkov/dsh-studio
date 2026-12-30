@@ -36,12 +36,14 @@ The lead SHALL NOT present a plan to the user as a result and MUST NOT start imp
 a current independent model spec-review PASS for the full plan. This applies to chat, change state,
 Apply, skills and delegated work. Every capture prepares a complete plan; missing, stale or
 unavailable review stays review-incomplete, while draft discussion is allowed with honest status.
-`openspec-apply-change` MUST refuse implementation without current PASS.
+`openspec-apply-change` MUST refuse implementation without current PASS. A plan PR MAY be opened
+only after the same current PASS, and Apply MUST NOT start until that plan PR is merged by the
+human owner.
 
 #### Scenario: Plan reaches the user only after PASS
 
 - **WHEN** planning artifacts are complete and the independent spec review returns PASS for the current plan
-- **THEN** the plan is presented to the user with the reviewed commit and review record
+- **THEN** the plan is presented to the user with the reviewed commit and review record, and may be opened as a plan-only PR through the human-owned plan PR path
 
 #### Scenario: No partial plan handoff
 
@@ -77,3 +79,99 @@ unavailable review stays review-incomplete, while draft discussion is allowed wi
 
 - **WHEN** no independent reviewer route is callable or every route fails before a verdict
 - **THEN** the state remains review-incomplete, the plan is not handed off as ready, Apply is closed, and the user may still discuss the draft with that status stated honestly
+
+### Requirement: Integration review before PR
+
+Integration review SHALL run on the combined implementation tree after all lane reviews pass, lanes
+merge and the full gate passes, before the implementation PR. It SHALL return `met` or `gap`
+evidence for every requirement and scenario; any gap, missing row or proposal/design contradiction
+blocks PASS. The first round SHALL be full; later rounds SHALL focus on changed inputs and prior
+findings. New code, merges or base updates invalidate PASS; checkbox state, review records and GIF
+evidence do not. No code changes follow a PASS before the implementation PR. The plan PR is a
+separate gate governed by its own requirement and does not require integration review.
+
+#### Scenario: Integration gate
+
+- **WHEN** all tasks, lane reviews and the full integrated gate are green
+- **THEN** an independent reviewer checks the combined tree and returns the complete conformance verdict before the implementation PR
+
+#### Scenario: Conformance gap
+
+- **WHEN** any requirement or scenario lacks `met` evidence
+- **THEN** integration review returns FINDINGS and the implementation PR task cannot close
+
+#### Scenario: Code changes after PASS
+
+- **WHEN** code changes after a recorded integration PASS
+- **THEN** the PASS is stale and must be re-obtained before the implementation PR is opened or updated
+
+### Requirement: Final PR task
+
+The implementation PR task SHALL open the implementation PR after Apply tasks, Verify conformance,
+the full gate, integration PASS and GIF preparation, include the change link, review records,
+checks, GIF and deferred findings, and keep the worktree. It SHALL be separate from the plan PR and
+MUST NOT include an unmerged plan. Before opening or updating it, the task SHALL refresh the branch
+from the current target branch, resolve conflicts, rerun required checks when code or base changed,
+and verify no merge conflicts. Every change's final `tasks.md` group SHALL include the plan PR and
+implementation PR refresh/check tasks. Merge, spec sync and archive stay separate and human-owned;
+Archive happens after the implementation PR is merged.
+
+#### Scenario: PR review
+
+- **WHEN** the implementation PR is opened
+- **THEN** the human reviewer can see the change link, review records, checks, GIF evidence and deferred non-blocking findings, and the worktree remains available
+
+#### Scenario: Separate plan and implementation PRs
+
+- **WHEN** the change has a merged plan PR and completed implementation
+- **THEN** the implementation PR contains only implementation, tests, generated outputs, task progress and review evidence, not the unmerged plan artifacts
+
+#### Scenario: Merge is separate
+
+- **WHEN** the PR is open and reviewed
+- **THEN** no merge, auto-merge, spec sync or archive has been performed by the PR task
+
+#### Scenario: Branch refreshed before PR
+
+- **WHEN** the implementation PR is opened or updated after the target branch advanced
+- **THEN** the working branch contains the current target branch, conflicts are resolved, required checks are rerun when code or the base changed, and the PR is mergeable with no merge conflicts
+
+## ADDED Requirements
+
+### Requirement: Plan PR after Propose
+
+After Propose completes the full plan and Review records a current independent spec-review PASS,
+the workflow SHALL open a separate plan PR before Apply. The plan PR SHALL target the current target
+branch, contain only the change's planning artifacts, tracked approved references and review
+records, and include the change and review links. It MUST NOT contain implementation code. Before
+opening or updating it, the task SHALL refresh the planning branch from the current target branch,
+resolve conflicts, verify no merge conflicts and rerun spec review if plan inputs changed. Merging
+the plan PR is the human owner's task; agents MUST NOT merge it or enable auto-merge. Apply MUST
+NOT start until the plan PR is merged; Apply then starts in a fresh implementation branch from the
+refreshed target branch. Plan changes after PASS stale the review; plan changes after the plan PR
+merged require fresh PASS and a new merged plan PR before Apply continues.
+
+#### Scenario: Plan PR opens only after spec-review PASS
+
+- **WHEN** Propose has drafted the complete plan but no current independent spec-review PASS exists
+- **THEN** no plan PR is opened and Apply stays closed
+
+#### Scenario: Plan PR contains only the plan
+
+- **WHEN** the plan PR is opened after current spec-review PASS
+- **THEN** it contains proposal, design, delta specs, tasks, tracked approved references and review records, with no implementation code
+
+#### Scenario: Owner merges plan PR before Apply
+
+- **WHEN** the plan PR is open and reviewed by the owner
+- **THEN** the agent does not merge it or enable auto-merge, and Apply waits until the owner has merged it and a fresh implementation branch is created from the refreshed target branch
+
+#### Scenario: Plan change reopens review
+
+- **WHEN** proposal, design, delta specs, tasks or tracked approved references change after spec-review PASS
+- **THEN** the prior PASS is stale, the plan PR is updated or replaced, fresh PASS is required, and Apply waits for the updated plan PR to be merged
+
+#### Scenario: Separate from the implementation PR
+
+- **WHEN** implementation starts after the plan PR merge
+- **THEN** the later implementation PR is a distinct PR that does not contain the unmerged plan commits

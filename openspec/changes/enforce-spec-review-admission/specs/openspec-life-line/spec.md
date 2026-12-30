@@ -22,7 +22,7 @@ and in non-OpenSpec sessions; no new screen, route or slot is introduced.
 #### Scenario: Propose starts directly
 
 - **WHEN** a session starts with `/openspec-propose` or the agent starts Propose without Explore
-- **THEN** the life line appears with Explore marked skipped or done and Plan as the current phase
+- **THEN** the life line appears with Explore marked skipped or done and Propose as the current phase
 
 #### Scenario: Ordinary session stays clean
 
@@ -37,49 +37,55 @@ and in non-OpenSpec sessions; no new screen, route or slot is introduced.
 #### Scenario: Explore dialogue stays open
 
 - **WHEN** the session is in Explore before the user consents to create a change
-- **THEN** the line shows Explore and the assistant can clarify the task normally without starting a plan or reviewer
+- **THEN** the line shows Explore and the assistant can clarify the task normally without starting Propose or a reviewer
 
-### Requirement: Six phases show progress
+### Requirement: Seven official phases show progress
 
-The life line SHALL show six phases — Explore, Plan, Review, Implementation, Verification and Done,
-using the plugin locale labels — and mark completed, active, warning and future phases. It SHALL
-show the current phase, status and next action without opening the OpenSpec panel, using the same
-canonical admission and session overlay as the panel.
+The life line SHALL show the seven official OpenSpec phases — Explore, Propose, Review, Apply,
+Verify, Complete and Archive — using those exact names as the plugin locale labels, and mark
+completed, active, warning and future phases. It SHALL show the current phase, status and next
+action without opening the OpenSpec panel, using the same canonical admission and session overlay
+as the panel.
 
-#### Scenario: Explore and planning
+#### Scenario: Explore and Propose
 
 - **WHEN** a session is exploring before a change exists, then starts Propose
-- **THEN** Explore is active first, then completed/skipped with Plan active while the full plan is assembled
+- **THEN** Explore is active first, then completed/skipped with Propose active while the full plan is assembled
 
 #### Scenario: Review and findings
 
 - **WHEN** independent spec review runs, returns FINDINGS, or is unavailable for the session
 - **THEN** Review is active, in FINDINGS or in warning state respectively and the plan is not shown as ready
 
-#### Scenario: PASS enables implementation
+#### Scenario: PASS enables Apply
 
 - **WHEN** canonical admission is current PASS
-- **THEN** Review is complete, Implementation is the next active phase, and the plan can be opened in the panel
+- **THEN** Review is complete, Apply is the next active phase, and the plan can be opened in the panel
 
-#### Scenario: Implementation progress
+#### Scenario: Apply progress
 
 - **WHEN** canonical admission is current PASS and between one and all-but-one tasks are checked
-- **THEN** Implementation is active and the status includes the completed and total task counts
+- **THEN** Apply is active and the status includes the completed and total task counts
 
-#### Scenario: Verification before done
+#### Scenario: Verify before Complete
 
 - **WHEN** all tasks are checked but the committed integration review is missing, unreadable, non-PASS or stale
-- **THEN** Verification is active and Done is not shown
+- **THEN** Verify is active and Complete is not shown
 
-#### Scenario: Done requires both
+#### Scenario: Complete requires tasks and integration PASS
 
-- **WHEN** all tasks are checked and the committed integration review is current PASS, or the change is archived
-- **THEN** Done is shown as complete
+- **WHEN** all tasks are checked and the committed integration review is current PASS while the change is not archived
+- **THEN** Verify is done, Complete is active, Archive is future and the status says Archive is available
 
-#### Scenario: Checked code edit returns to verification
+#### Scenario: Archive completes the final phase
+
+- **WHEN** the change is archived
+- **THEN** all seven phases are done, including Archive, and the change opens read-only
+
+#### Scenario: Checked code edit returns to Verify
 
 - **WHEN** a reviewed implementation file changes while all task checkboxes and the old integration PASS record stay unchanged
-- **THEN** Verification becomes active again and Done is not shown
+- **THEN** Verify becomes active again and Complete is not shown
 
 ### Requirement: Status and next action are explicit
 
@@ -112,18 +118,18 @@ without canonical PASS.
 #### Scenario: Completed
 
 - **WHEN** the change is done
-- **THEN** the line states completion and offers no plan handoff or implementation action before the required review evidence
+- **THEN** the line shows Complete with Archive available, states that all tasks and checks are complete, and offers no plan handoff or Apply action without current review evidence
 
 ### Requirement: Honest pending and unavailable states
 
 Missing, unreadable or stale artifacts and review records SHALL show the corresponding incomplete,
-pending, stale or verification state and never PASS or Done. A session overlay `unavailable` SHALL
-show review not completed while the canonical admission and other sessions remain unchanged.
+pending, stale or Verify state and never PASS, Complete or Archive. A session overlay `unavailable`
+SHALL show review not completed while the canonical admission and other sessions remain unchanged.
 
 #### Scenario: Pending plan
 
 - **WHEN** a complete plan has no usable review record
-- **THEN** Review remains pending and the line never shows PASS or Done
+- **THEN** Review remains pending and the line never shows PASS, Complete or Archive
 
 #### Scenario: Stale plan
 
@@ -133,7 +139,7 @@ show review not completed while the canonical admission and other sessions remai
 #### Scenario: Unreadable verification evidence
 
 - **WHEN** the integration review record is missing, unreadable or stale with all tasks checked
-- **THEN** Verification stays active and Done is not shown
+- **THEN** Verify stays active and Complete is not shown
 
 #### Scenario: One session unavailable
 
@@ -154,7 +160,7 @@ state.
 
 #### Scenario: Reload preserves the line
 
-- **WHEN** the plugin reloads while a session is in Explore, Plan or Review
+- **WHEN** the plugin reloads while a session is in Explore, Propose or Review
 - **THEN** the line is rebuilt with the same phase and status from durable state
 
 #### Scenario: Unload releases the dock

@@ -28,3 +28,23 @@ Approved reference: `openspec/changes/enforce-spec-review-admission/design/appro
 Верхняя полоса C отклонена; постоянная линия фаз «Разбор → План → Ревью → Реализация → Проверка →
 Готово» закрепляется внизу чата над композером и строкой таймлайна, появляется при входе в spec
 flow (Explore или Propose) и использует тот же Host-допуск, что панель OpenSpec и Apply.
+
+## Official stage names and separate PRs — owner instruction
+
+Владелец позднее потребовал использовать официальные названия стадий OpenSpec и открывать PR
+после Propose так же, как после Apply (дословно):
+
+> Я бы не изобретал новые формулировки а пользовался уже существующими официальными понятиями
+> OpenSpec Explore Propose Review Apply Verify Complete Archive. Еще хочу чтобы после Propose
+> теперь тоже делался PR как после Apply
+
+На уточняющий вопрос о форме PR после Propose владелец выбрал:
+
+> **Отдельный PR на Propose и отдельный на Apply**
+
+Это утверждённое изменение номенклатуры и процесса относительно исходной E-ссылки: визуальная
+структура, расположение и взаимодействия остаются утверждёнными E; семь фаз
+**Explore → Propose → Review → Apply → Verify → Complete → Archive**, plan-PR после Propose и
+успешного Review с последующим человеческим merge до Apply, отдельный implementation-PR после
+Apply и человеческий merge до Archive. Variants A–E не пересматривались, потому что владелец явно
+зафиксировал эти названия и разделение PR.

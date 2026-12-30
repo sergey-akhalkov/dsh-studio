@@ -35,10 +35,12 @@ directory):
   before an independent spec-review PASS.
 - **Entry**: the session starts with `/openspec-explore`, `/openspec-propose`, or an agent starts an
   OpenSpec workflow. The bottom life line appears automatically; in Explore no change exists yet.
-- **Journey**: Explore (Разбор) → full plan (План) → independent spec review (Ревью), including a
-  FINDINGS round and repair → PASS opens the plan in the OpenSpec panel and enables Apply
-  (Реализация) → verification (Проверка) → done (Готово). The line stays docked above the composer
-  and timeline and always states the current phase/status and the next action.
+- **Journey**: official stages **Explore → Propose → Review → Apply → Verify → Complete → Archive**.
+  Propose assembles the full plan; Review includes FINDINGS and repair; PASS opens the plan in the
+  OpenSpec panel and enables Apply; Verify covers all tasks checked through current integration
+  PASS; Complete means the change is ready to archive; Archive is complete only after the change
+  is archived. The line stays docked above the composer and timeline and always states the current
+  phase/status and the next action.
 - **Waits and recovery**: review in progress shows what is being checked and a cancel action;
   FINDINGS keeps the plan closed and offers repair/re-review; an unavailable reviewer shows
   «Ревью не завершено», keeps Apply and implementation closed, and allows explicitly labelled draft
@@ -52,6 +54,15 @@ directory):
   exact words **«Да, вариант E»**. Approval record: `design/approved/approval.md`. The selected
   variant uses the existing OpenSpec panel as the place for plan content, findings and Apply, and
   the bottom chat life line for orientation; the rejected top strip from C is not used.
+- **Nomenclature and PR-flow update**: the user subsequently required official OpenSpec stage
+  names — **Explore → Propose → Review → Apply → Verify → Complete → Archive** — and separate PRs
+  after Propose and Apply, choosing **«Отдельный PR на Propose и отдельный на Apply»**. This is an
+  approved deviation from the six phase labels in the original E reference: layout, styling,
+  placement, states and interactions stay on the same approved journey and only the phase set,
+  labels/status copy and terminal Archive stage change. No alternative journey variants were
+  offered because the user fixed the nomenclature and split-PR structure explicitly; the original
+  A–E comparison and choice remain the layout/interaction approval. Approval addendum:
+  `design/approved/approval.md`.
 
 ## Goals / Non-Goals
 
@@ -225,21 +236,23 @@ read-only; a write attempt from it is also denied. Arbitrary shell commands are 
 guard.
 
 The approved E life line registers through `conversation.input.dock` for the active session and
-stays visible from spec-flow entry until done. It shows the six phases Explore → Plan → Review →
-Implementation → Verification → Done with the current phase, status and next action, using the
-canonical admission plus session overlay and the existing task/review records:
+stays visible from spec-flow entry until archived. It shows the seven official phases
+Explore → Propose → Review → Apply → Verify → Complete → Archive with the current phase, status and
+next action, using the canonical admission plus session overlay and the existing task/review
+records:
 
-- Explore is active before a change exists; Propose/Plan is active while the full plan is being
-  assembled; Review shows reviewing/FINDINGS/unavailable; Implementation is active after current
-  PASS while tasks remain; Verification is active when all tasks are checked but the committed
-  integration review is not a current PASS; Done is shown only when tasks are complete and the
-  integration review is current PASS (or the change is archived). Integration currentness requires
+- Explore is active before a change exists; Propose is active while the full plan is being
+  assembled; Review shows reviewing/FINDINGS/unavailable; Apply is active after current PASS while
+  tasks remain (including the ready state before the first task); Verify is active when all tasks
+  are checked but the committed integration review is not a current PASS; Complete is active when
+  all tasks are complete and the integration review is current PASS, with Archive available but
+  not yet done; Archive is done only when the change is archived. Integration currentness requires
   a committed `reviews/integration-review.md` with verdict PASS, a resolvable reviewed commit and
   an implementation input digest matching that commit. The digest excludes `reviews/**`, delivery
   evidence and checkbox-only task changes, and includes any code, test, spec, task-text or tracked
   asset change, committed or uncommitted. Missing, unreadable or stale integration records never
-  show Done or PASS; editing checked code while preserving checkboxes and an old PASS record
-  returns the line to Verification.
+  show Complete or PASS; editing checked code while preserving checkboxes and an old PASS record
+  returns the line to Verify.
 - Status copy and actions follow the approved states: Explore guidance, cancel/repair/re-review,
   open reviewed plan/Apply, open tasks, draft discussion while unavailable, and restart after
   cancel. The strip is session-scoped, hidden outside spec flow, never shows plan content, and is
@@ -254,6 +267,34 @@ skill is untouched. Delivery guidance names the configured reviewer route and fa
 the single invariant, and includes the unavailable draft-discussion rule; guidance budget and skill
 precedence tests remain enforced. Explore dialogue before the user consents to capture remains
 ungated: the life line shows Explore, but no change binding exists until Propose starts.
+
+### D9 — Separate plan PR and implementation PR, both merged only by the owner
+
+PR delivery splits at the Review/Apply boundary while preserving model spec review before any
+human sees the plan and keeping every merge human-owned:
+
+- **Plan PR after Propose and Review.** Once proposal, design, delta specs, tasks and tracked
+  approved references are complete and a current independent spec-review PASS is recorded, the
+  planning branch is refreshed from the target branch and opened as a plan PR. It contains only
+  the change's planning artifacts, tracked approved references and review records; it contains no
+  implementation code. Its body links the change and the spec-review record. The PR task confirms
+  mergeability, and the agent never merges or enables auto-merge. Apply MUST NOT start while the
+  plan PR is open. The owner merges the plan PR; Apply then starts in a fresh implementation branch
+  from the refreshed target branch, so the implementation PR never carries the plan commits.
+- **Plan changes after review or merge.** Editing plan inputs stales spec-review PASS as before.
+  Before the plan PR merges, update that PR and obtain fresh PASS; after it merges, obtain fresh
+  PASS and open/update a new plan PR and have it merged before Apply continues.
+- **Implementation PR after Apply.** Apply implements and verifies the tasks, then the final
+  serial group runs conformance, the full gate, integration review and the conditional GIF on the
+  combined implementation tree. Only then is the separate implementation PR opened, containing
+  implementation, tests, generated outputs, task progress and lane/integration review records. It
+  follows the existing refresh/mergeability/evidence rules and never contains an unmerged plan.
+  The owner merges it; Archive remains a separate human-owned action after that merge.
+- **Enforcement boundary.** The Host admission gate remains based on current spec-review PASS and
+  managed-write protection; it does not query GitHub or store PR merge state. The two-PR order,
+  merge-before-Apply and merge-before-Archive rules are workflow commitments in delivery guidance,
+  rulebook and tasks, not a new runtime PR service. A missing or unmerged plan PR blocks Apply by
+  policy rather than an invented local approval record.
 
 ## Risks / Trade-offs
 
@@ -272,8 +313,10 @@ ungated: the life line shows Explore, but no change binding exists until Propose
 - Slot and stream behavior rely on DSH `>=0.4.0-rc.1` contracts (`conversation.input.dock`,
   `sessionId` on `llm/stream`, tool/agent events). Tests cover text, reasoning, tool calls, usage,
   finish, abort, unload and reload.
-- The life line's Verification/Done depend on committed integration-review evidence; stale or
-  unreadable evidence stays in Verification rather than reporting Done.
+- The life line's Verify/Complete/Archive depend on committed integration-review evidence and
+  archive state; stale or unreadable evidence stays in Verify rather than reporting Complete or
+  Archive. The plan-PR merge-before-Apply and implementation-PR merge-before-Archive order is
+  enforced by guidance and review, not by a GitHub integration.
 
 ## Migration Plan
 
