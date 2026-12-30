@@ -16,6 +16,7 @@ interface SessionHeaderLike {
     readonly agentPreset?: unknown;
     readonly parentSession?: unknown;
     readonly origin?: unknown;
+    readonly delegationDepth?: unknown;
 }
 interface LiveSessionLike {
     readonly id?: unknown;
@@ -107,6 +108,12 @@ export interface SessionToolsHostOptions {
     readonly sessionQuery?: ServiceSource<SessionQueryLike>;
     readonly remoteTransport?: ServiceSource<RemoteRootSessionTransport>;
 }
+export interface ResolvedConsentTarget {
+    readonly nodeId: string;
+    readonly nodeLabel?: string;
+    readonly workspaceId: string;
+    readonly workspaceTitle?: string;
+}
 export declare class SessionToolsHost implements RootSessionToolsService {
     readonly authority: SessionSpawnAuthority;
     private readonly options;
@@ -129,6 +136,8 @@ export declare class SessionToolsHost implements RootSessionToolsService {
         readonly cwd?: string;
         readonly workspaceId?: string;
         readonly agentPreset?: string;
+        readonly origin?: string;
+        readonly delegationDepth?: number;
     } | undefined>;
     list(callerSessionId: string, input?: {
         readonly nodeId?: string;
@@ -141,6 +150,10 @@ export declare class SessionToolsHost implements RootSessionToolsService {
             readonly path?: string;
         }[];
     }>;
+    resolveConsentTarget(input: {
+        readonly nodeId?: string;
+        readonly workspaceId: string;
+    }): Promise<ResolvedConsentTarget>;
     spawn(callerSessionId: string, input: {
         readonly nodeId?: string;
         readonly workspaceId: string;
@@ -179,6 +192,17 @@ export interface RootSessionToolExec {
     readonly sessionId?: string;
     readonly signal?: AbortSignal;
 }
+export interface RootSessionToolOptions {
+    readonly ownerConsent?: OwnerConsentPort;
+}
+export interface OwnerConsentPort {
+    spawnFromTool(exec: RootSessionToolExec, input: {
+        readonly nodeId?: string;
+        readonly workspaceId: string;
+        readonly agentPreset?: string;
+        readonly requestId?: string;
+    }): Promise<SpawnOutcome>;
+}
 export interface RootSessionToolDefinition {
     readonly name: string;
     readonly description: string;
@@ -192,6 +216,6 @@ export interface RootSessionToolDefinition {
 export interface RootSessionToolRegistry {
     register(definition: RootSessionToolDefinition): unknown;
 }
-export declare function rootSessionToolDefinitions(host: RootSessionToolsService): readonly RootSessionToolDefinition[];
-export declare function registerRootSessionTools(registry: RootSessionToolRegistry, host: RootSessionToolsService): () => void;
+export declare function rootSessionToolDefinitions(host: RootSessionToolsService, options?: RootSessionToolOptions): readonly RootSessionToolDefinition[];
+export declare function registerRootSessionTools(registry: RootSessionToolRegistry, host: RootSessionToolsService, options?: RootSessionToolOptions): () => void;
 export {};

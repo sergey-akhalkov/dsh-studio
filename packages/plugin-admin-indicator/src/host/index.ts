@@ -34,7 +34,7 @@ interface ConnectionService {
   requestRejection(request: { headers: IncomingMessage['headers'] }): 401 | 403 | undefined
 }
 
-interface HostContext extends Context {
+interface HostContext extends Omit<Context, 'connection'> {
   connection: ConnectionService
 }
 

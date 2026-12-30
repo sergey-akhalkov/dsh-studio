@@ -33,7 +33,7 @@ interface ToolRegistry {
         name: string;
     }[];
 }
-interface HostContext extends Context {
+interface HostContext extends Omit<Context, 'connection'> {
     connection: ConnectionService;
     tools: ToolRuntime;
 }

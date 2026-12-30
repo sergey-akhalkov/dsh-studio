@@ -1,0 +1,695 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DeepSeek Harness — подтверждение при запуске</title>
+<style>
+:root {
+  color-scheme: dark;
+  --bg: #17181b;
+  --side: #18191c;
+  --panel: #202227;
+  --panel-2: #1c1d21;
+  --line: #2d3038;
+  --line-2: #353944;
+  --text: #e7e9ee;
+  --secondary: #a9afbd;
+  --tertiary: #8f96a6;
+  --dim: #6f7782;
+  --blue: #3d6df2;
+  --blue-hover: #4d7cff;
+  --blue-soft: rgba(77, 124, 255, .14);
+  --link: #7aaaff;
+  --green: #69d193;
+  --green-soft: rgba(105, 209, 147, .12);
+  --warn: #f0b35e;
+  --warn-soft: rgba(245, 166, 35, .10);
+  --warn-line: rgba(245, 166, 35, .26);
+  --danger: #f08f8f;
+  --danger-soft: rgba(240, 100, 100, .10);
+  --radius: 14px;
+  --font: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  background: #0e0f11;
+  color: var(--text);
+  font: 14px/1.45 var(--font);
+  -webkit-font-smoothing: antialiased;
+}
+button { font: inherit; color: inherit; }
+button:focus-visible { outline: 2px solid var(--blue-hover); outline-offset: 2px; }
+
+.proto-bar {
+  height: 36px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 0 16px;
+  background: #0f1012;
+  border-bottom: 1px solid #23252b;
+  color: #7f8796;
+  font-size: 11.5px;
+}
+.proto-note { display: flex; align-items: center; gap: 7px; white-space: nowrap; }
+.proto-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--blue-hover); }
+.demo-controls { display: flex; align-items: center; gap: 5px; min-width: 0; flex-wrap: wrap; justify-content: flex-end; }
+.demo-label { color: #636a77; margin-right: 2px; }
+.demo-btn {
+  border: 1px solid #2b2e36;
+  background: transparent;
+  border-radius: 6px;
+  padding: 3px 8px;
+  color: #8d95a4;
+  font-size: 11px;
+  cursor: pointer;
+}
+.demo-btn:hover { color: var(--text); background: rgba(255,255,255,.05); }
+.demo-btn.active { color: #dfe6ff; border-color: rgba(77,124,255,.45); background: rgba(77,124,255,.14); }
+
+.app { flex: 1; min-height: 0; display: flex; }
+.sidebar {
+  width: 272px;
+  flex: none;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 12px 10px 10px;
+  background: var(--side);
+  border-right: 1px solid #25272d;
+}
+.brand { display: flex; align-items: center; gap: 8px; padding: 4px 6px 12px; }
+.brand-mark { width: 22px; height: 22px; flex: none; color: #7da7ff; }
+.brand-word { font-size: 19px; line-height: 1; letter-spacing: -.035em; font-weight: 700; }
+.brand-badge {
+  border: 1px solid #4a4d58;
+  border-radius: 4px;
+  padding: 2px 5px;
+  font-size: 8px;
+  line-height: 1;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  color: #c3c8d4;
+  font-weight: 650;
+}
+.new-session {
+  height: 36px;
+  border: 1px solid var(--line-2);
+  border-radius: 9px;
+  background: #1f2025;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  color: #dfe3eb;
+  font-size: 12.5px;
+  cursor: pointer;
+  margin-bottom: 8px;
+}
+.new-session svg { width: 15px; height: 15px; flex: none; }
+.new-session:hover { background: #262830; }
+.nav-item {
+  height: 32px;
+  border-radius: 7px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0 8px;
+  color: var(--secondary);
+  font-size: 13px;
+}
+.nav-item svg { width: 16px; height: 16px; color: var(--tertiary); flex: none; }
+.nav-item + .nav-item { margin-top: 1px; }
+.ws-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 20px 8px 6px;
+  color: var(--tertiary);
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: .055em;
+  text-transform: uppercase;
+}
+.ws-head-icons { display: flex; gap: 8px; color: var(--dim); }
+.ws-head-icons svg { width: 13px; height: 13px; }
+.ws-row { display: flex; align-items: center; gap: 7px; padding: 5px 8px; color: var(--secondary); font-size: 12.5px; }
+.ws-row svg { width: 15px; height: 15px; color: var(--tertiary); }
+.session-list { display: flex; flex-direction: column; gap: 2px; padding: 1px 0 0 12px; }
+.session-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 32px;
+  padding: 0 8px;
+  border-radius: 7px;
+  color: var(--secondary);
+  font-size: 12.5px;
+}
+.session-row.selected { background: #25272d; color: var(--text); font-weight: 550; }
+.session-row .session-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--tertiary); }
+.session-row.child .session-dot { background: var(--green); box-shadow: 0 0 0 2px rgba(105,209,147,.14); }
+.session-row .session-tag { margin-left: auto; color: var(--tertiary); font-size: 10.5px; }
+.sidebar-spacer { flex: 1; }
+.side-bottom { border-top: 1px solid #24262c; padding-top: 6px; }
+
+.main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--bg); }
+.topbar {
+  height: 50px;
+  flex: none;
+  border-bottom: 1px solid #25272d;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 22px;
+}
+.topbar-title { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.topbar-title strong { font-size: 13px; font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.topbar-title span { font-size: 11px; color: var(--tertiary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.topbar-actions { display: flex; align-items: center; gap: 7px; color: var(--tertiary); }
+.icon-btn {
+  border: 0;
+  background: transparent;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--tertiary);
+  cursor: pointer;
+}
+.icon-btn:hover { background: rgba(255,255,255,.06); color: var(--text); }
+.icon-btn svg { width: 16px; height: 16px; }
+
+.chat-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 25px 24px 16px; }
+.chat { width: 100%; max-width: 860px; margin: 0 auto; display: flex; flex-direction: column; gap: 17px; }
+.msg.user {
+  align-self: flex-end;
+  max-width: 76%;
+  padding: 10px 14px;
+  border-radius: 13px 13px 4px 13px;
+  border: 1px solid rgba(77,124,255,.20);
+  background: rgba(77,124,255,.11);
+  color: #e4e9f8;
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+.assistant-block { display: flex; flex-direction: column; gap: 7px; }
+.assistant-head { display: flex; align-items: center; gap: 7px; color: var(--tertiary); font-size: 11.5px; }
+.assistant-avatar {
+  width: 18px; height: 18px; border-radius: 50%;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: #2c3b67; color: #b7cdff; font-size: 10px; font-weight: 700;
+}
+.assistant-text { margin: 0; color: #dfe3eb; font-size: 13.5px; line-height: 1.6; }
+.assistant-text.muted { color: var(--secondary); }
+
+.tool-card {
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--panel-2);
+  overflow: hidden;
+}
+.tool-head { display: flex; align-items: center; gap: 9px; padding: 9px 12px; }
+.tool-glyph {
+  width: 22px; height: 22px; border-radius: 6px; flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: #272b34; color: #aeb9cc;
+}
+.tool-glyph svg { width: 13px; height: 13px; }
+.tool-title { font-size: 12.5px; font-weight: 600; color: #e1e5ed; }
+.tool-name { font: 10.5px/1.4 var(--mono); color: var(--tertiary); }
+.tool-status { margin-left: auto; display: inline-flex; align-items: center; gap: 5px; font-size: 11px; white-space: nowrap; }
+.tool-status .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.tool-status.waiting { color: var(--warn); }
+.tool-status.done { color: var(--green); }
+.tool-status.refused { color: var(--danger); }
+.tool-status.cancelled { color: var(--tertiary); }
+.tool-body { border-top: 1px solid #272a31; padding: 9px 12px 10px; display: grid; gap: 7px; }
+.tool-field { display: flex; gap: 10px; align-items: baseline; font-size: 12px; }
+.tool-field dt { margin: 0; flex: none; width: 86px; color: var(--tertiary); }
+.tool-field dd { margin: 0; color: var(--secondary); min-width: 0; overflow-wrap: anywhere; }
+.tool-result-note { display: flex; align-items: center; gap: 7px; padding-top: 2px; color: var(--green); font-size: 12px; }
+.tool-result-note svg { width: 14px; height: 14px; flex: none; }
+
+.notice {
+  align-self: stretch;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 9px 11px;
+  background: rgba(255,255,255,.025);
+  color: var(--secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.notice svg { width: 14px; height: 14px; flex: none; margin-top: 1px; color: var(--tertiary); }
+
+.composer-area { flex: none; padding: 8px 24px 12px; }
+.composer-wrap { width: 100%; max-width: 860px; margin: 0 auto; position: relative; display: flex; flex-direction: column; gap: 7px; }
+.dock-row { display: flex; align-items: center; gap: 8px; }
+.access-chip {
+  border: 1px solid rgba(105,209,147,.22);
+  background: var(--green-soft);
+  color: #a9e6c1;
+  border-radius: 8px;
+  padding: 5px 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.access-chip:hover { background: rgba(105,209,147,.16); }
+.access-chip svg { width: 13px; height: 13px; }
+.access-chip strong { color: var(--green); font-weight: 600; }
+.access-chip .chip-meta { color: #b5e9cb; font-variant-numeric: tabular-nums; }
+.access-chip .chip-sep { color: rgba(169,230,193,.4); }
+
+.composer-card {
+  border: 1px solid var(--line-2);
+  background: var(--panel);
+  border-radius: var(--radius);
+  box-shadow: 0 5px 18px rgba(0,0,0,.18);
+  overflow: hidden;
+}
+.composer-input {
+  min-height: 74px;
+  padding: 13px 15px 4px;
+  color: var(--dim);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+.composer-tools { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 9px 8px; }
+.tool-left, .tool-right { display: flex; align-items: center; gap: 2px; }
+.model-chip { color: var(--tertiary); font-size: 11.5px; padding: 0 7px 0 5px; }
+.send-btn {
+  width: 28px; height: 28px; border-radius: 50%; border: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: #2b2e37; color: #808999; cursor: pointer;
+}
+.send-btn.active { background: var(--blue); color: #fff; }
+.send-btn:hover.active { background: var(--blue-hover); }
+.send-btn svg { width: 14px; height: 14px; }
+
+.approval-card {
+  border: 1px solid var(--warn-line);
+  border-radius: var(--radius);
+  background: var(--panel);
+  box-shadow: 0 8px 26px rgba(0,0,0,.28);
+  overflow: hidden;
+}
+.approval-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 15px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 12.5px;
+  line-height: 18px;
+}
+.state-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+.state-dot.warn { background: var(--warn); box-shadow: 0 0 0 2px rgba(240,179,94,.12); }
+.approval-body { padding: 12px 15px 0; }
+.approval-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 8px; }
+.approval-title { margin: 0; font-size: 14.5px; font-weight: 500; line-height: 1.45; color: var(--text); }
+.approval-desc { margin: 6px 0 0; color: var(--secondary); font-size: 12.5px; line-height: 1.5; }
+.risk-tag {
+  display: inline-flex; align-items: center; gap: 4px;
+  border: 0; border-radius: 5px; padding: 2px 5px;
+  background: rgba(240,179,94,.10); color: var(--warn);
+  font-size: 11px; cursor: help;
+}
+.risk-tag svg { width: 12px; height: 12px; }
+.approval-meta { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
+.meta-pill { border: 1px solid #333742; border-radius: 6px; padding: 3px 7px; color: var(--secondary); background: #1a1c20; font-size: 11px; }
+.approval-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 13px 15px 14px; }
+.btn {
+  min-height: 31px;
+  border-radius: 8px;
+  padding: 0 12px;
+  border: 1px solid var(--line-2);
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 550;
+  cursor: pointer;
+}
+.btn:hover { background: rgba(255,255,255,.06); }
+.btn.primary { border-color: var(--blue); background: var(--blue); color: #fff; }
+.btn.primary:hover { background: var(--blue-hover); border-color: var(--blue-hover); }
+.btn.danger-outline { border-color: rgba(240,143,143,.28); color: var(--danger); }
+.btn.danger-outline:hover { background: rgba(240,143,143,.10); }
+.btn.small { min-height: 27px; padding: 0 9px; font-size: 11.5px; }
+
+.popover {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  width: min(390px, calc(100vw - 32px));
+  background: #1d1f24;
+  border: 1px solid var(--line-2);
+  border-radius: 12px;
+  box-shadow: 0 16px 42px rgba(0,0,0,.46);
+  padding: 13px 14px;
+  z-index: 10;
+}
+.popover-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.popover-head strong { font-size: 13px; font-weight: 600; }
+.chip-status { display: inline-flex; align-items: center; gap: 5px; color: var(--green); font-size: 11px; }
+.chip-status::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.popover dl { margin: 10px 0 12px; display: grid; gap: 7px; }
+.popover .pop-row { display: flex; gap: 10px; align-items: baseline; font-size: 12px; }
+.popover dt { margin: 0; width: 98px; flex: none; color: var(--tertiary); }
+.popover dd { margin: 0; color: var(--secondary); }
+.popover-note { border-top: 1px solid #2b2e36; margin: 0 0 11px; padding-top: 9px; color: var(--tertiary); font-size: 11.5px; line-height: 1.45; }
+.popover-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
+@media (max-width: 900px) {
+  .sidebar { display: none; }
+  .chat-scroll { padding: 22px 16px 12px; }
+  .composer-area { padding: 8px 16px 12px; }
+  .proto-note { display: none; }
+  .proto-bar { justify-content: flex-end; padding: 0 10px; overflow-x: auto; }
+  .chat { gap: 14px; }
+  .msg.user { max-width: 88%; }
+  .approval-title { font-size: 14px; }
+}
+@media (max-width: 520px) {
+  .demo-label { display: none; }
+  .approval-actions { flex-wrap: wrap; }
+  .approval-actions .btn { flex: 1; }
+  .tool-field { flex-direction: column; gap: 1px; }
+  .tool-field dt { width: auto; }
+}
+</style>
+</head>
+<body>
+  <div class="proto-bar">
+    <div class="proto-note"><span class="proto-dot"></span>Иллюстративный прототип · демонстрационные данные</div>
+    <div class="demo-controls" role="group" aria-label="Сценарии прототипа">
+      <span class="demo-label">Сценарий</span>
+      <button type="button" class="demo-btn active" data-scenario="pending">Запрос</button>
+      <button type="button" class="demo-btn" data-scenario="allowed">Разрешено</button>
+      <button type="button" class="demo-btn" data-scenario="rejected">Отказ</button>
+      <button type="button" class="demo-btn" data-scenario="cancelled">Отмена</button>
+      <button type="button" class="demo-btn" data-scenario="revoked">Отозван</button>
+    </div>
+  </div>
+  <div class="app">
+    <aside class="sidebar" id="sidebar"></aside>
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-title">
+          <strong>Проверка запуска</strong>
+          <span>Локальный ПК · workspace «dsh-setup»</span>
+        </div>
+        <div class="topbar-actions">
+          <button class="icon-btn" title="Поиск" aria-label="Поиск">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8.6" cy="8.6" r="4.8"/><path d="m12.3 12.3 4 4"/></svg>
+          </button>
+          <button class="icon-btn" title="Панель сессии" aria-label="Панель сессии">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="3.2" y="4" width="13.6" height="12" rx="2"/><path d="M12.7 4v12"/></svg>
+          </button>
+        </div>
+      </header>
+      <div class="chat-scroll"><div class="chat" id="chat"></div></div>
+      <div class="composer-area"><div class="composer-wrap" id="composer"></div></div>
+    </main>
+  </div>
+<script>
+const state = {
+  scenario: 'pending',
+  popoverOpen: false,
+  remaining: 598,
+  timer: null,
+};
+const SCENES = ['pending', 'allowed', 'rejected', 'cancelled', 'revoked'];
+const SCENE_LABELS = { pending: 'Запрос', allowed: 'Разрешено', rejected: 'Отказ', cancelled: 'Отмена', revoked: 'Отозван' };
+
+function icon(name) {
+  const paths = {
+    plus: '<path d="M10 4.2v11.6M4.2 10h11.6"/>',
+    grid: '<rect x="3.2" y="3.2" width="5.2" height="5.2" rx="1.2"/><rect x="11.6" y="3.2" width="5.2" height="5.2" rx="1.2"/><rect x="3.2" y="11.6" width="5.2" height="5.2" rx="1.2"/><rect x="11.6" y="11.6" width="5.2" height="5.2" rx="1.2"/>',
+    clock: '<circle cx="10" cy="10" r="6.3"/><path d="M10 6.3v4l2.5 1.5"/>',
+    more: '<circle cx="4.5" cy="10" r="1.1" fill="currentColor" stroke="none"/><circle cx="10" cy="10" r="1.1" fill="currentColor" stroke="none"/><circle cx="15.5" cy="10" r="1.1" fill="currentColor" stroke="none"/>',
+    folder: '<path d="M2.8 6.1a1.6 1.6 0 0 1 1.6-1.6h3l1.5 1.8h6.7a1.6 1.6 0 0 1 1.6 1.6v7.2a1.6 1.6 0 0 1-1.6 1.6H4.4a1.6 1.6 0 0 1-1.6-1.6V6.1Z"/>',
+    shield: '<path d="M10 2.8 15.5 4.8v4.6c0 3.6-2.3 6.1-5.5 7.8-3.2-1.7-5.5-4.2-5.5-7.8V4.8L10 2.8Z"/><path d="m7.5 9.9 1.7 1.7 3.3-3.5"/>',
+    tool: '<path d="M5 6.4h10M5 10h6.3M5 13.6h8"/>',
+    arrow: '<path d="M10 15.2V5.2M6.1 9l3.9-3.9L13.9 9"/>',
+    chevron: '<path d="m6.4 8.2 3.6 3.6 3.6-3.6"/>',
+    info: '<circle cx="10" cy="10" r="6.5"/><path d="M10 9v3.6M10 6.7v.5"/>',
+    lock: '<rect x="4.4" y="8.7" width="11.2" height="7.6" rx="1.8"/><path d="M7 8.7V6.6a3 3 0 0 1 6 0v2.1"/>',
+    search: '<circle cx="8.6" cy="8.6" r="4.8"/><path d="m12.3 12.3 4 4"/>',
+    panel: '<rect x="3.2" y="4" width="13.6" height="12" rx="2"/><path d="M12.7 4v12"/>',
+  };
+  return '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + paths[name] + '</svg>';
+}
+
+function hasChild() { return state.scenario === 'allowed' || state.scenario === 'revoked'; }
+
+function renderSidebar() {
+  const child = hasChild() ? `
+    <div class="session-row child">
+      <span class="session-dot"></span><span>Новая сессия</span><span class="session-tag">создана</span>
+    </div>` : '';
+  document.getElementById('sidebar').innerHTML = `
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 22 22" fill="none" aria-hidden="true"><path d="M11 2.8c-4.5 0-7.7 3-7.7 6.8 0 3.2 2.1 5.3 5 5.9.5.1.8.4.9.9l.5 2.9c.1.7.8 1.1 1.4.8 3.7-1.7 7.6-5.1 7.6-10.2 0-4.2-3.1-7.1-7.7-7.1Z" stroke="currentColor" stroke-width="1.55"/><circle cx="7.8" cy="10.1" r="1" fill="currentColor" stroke="none"/><circle cx="10.9" cy="10.1" r="1" fill="currentColor" stroke="none"/><circle cx="14" cy="10.1" r="1" fill="currentColor" stroke="none"/></svg>
+      <span class="brand-word">deepseek</span><span class="brand-badge">HARNESS</span>
+    </div>
+    <button class="new-session" type="button">${icon('plus')}<span>Новая сессия</span></button>
+    <div class="nav-item">${icon('grid')}<span>Плагины</span></div>
+    <div class="nav-item">${icon('clock')}<span>Задачи автоматизации</span></div>
+    <div class="nav-item">${icon('more')}<span>Ещё</span></div>
+    <div class="ws-head"><span>Рабочие пространства</span><span class="ws-head-icons">${icon('search')}${icon('panel')}</span></div>
+    <div class="ws-row">${icon('folder')}<span>dsh-setup</span></div>
+    <div class="session-list">
+      <div class="session-row selected"><span class="session-dot"></span><span>Проверка запуска</span></div>
+      ${child}
+    </div>
+    <div class="sidebar-spacer"></div>
+    <div class="side-bottom">
+      <div class="nav-item">${icon('more')}<span>Настройки</span></div>
+    </div>`;
+}
+
+function toolStatus() {
+  if (state.scenario === 'pending') return { cls: 'waiting', label: 'Ожидает подтверждения' };
+  if (state.scenario === 'allowed' || state.scenario === 'revoked') return { cls: 'done', label: 'Готово' };
+  if (state.scenario === 'rejected') return { cls: 'refused', label: 'Отклонено' };
+  return { cls: 'cancelled', label: 'Отменено' };
+}
+
+function renderChat() {
+  const status = toolStatus();
+  const hasResult = state.scenario === 'allowed' || state.scenario === 'revoked';
+  const assistantLead = state.scenario === 'rejected'
+    ? 'Запускаю новую сессию в workspace «dsh-setup». Перед созданием нужно ваше подтверждение.'
+    : state.scenario === 'cancelled'
+      ? 'Запускаю новую сессию в workspace «dsh-setup». Запрос на подтверждение был отменён.'
+      : 'Запускаю новую сессию в workspace «dsh-setup». Перед созданием нужно ваше подтверждение.';
+  let after = '';
+  if (hasResult) {
+    after = `<div class="assistant-block">
+      <div class="assistant-head"><span class="assistant-avatar">D</span><span>DeepSeek Harness</span></div>
+      <p class="assistant-text">Сессия создана. Она появилась в списке сессий и готова к работе.</p>
+    </div>`;
+  } else if (state.scenario === 'rejected') {
+    after = `<div class="assistant-block">
+      <div class="assistant-head"><span class="assistant-avatar">D</span><span>DeepSeek Harness</span></div>
+      <p class="assistant-text">Не запускаю: доступ не подтверждён. Сессия не создана.</p>
+    </div>`;
+  } else if (state.scenario === 'cancelled') {
+    after = `<div class="assistant-block">
+      <div class="assistant-head"><span class="assistant-avatar">D</span><span>DeepSeek Harness</span></div>
+      <p class="assistant-text">Запрос отменён — сессия не создана.</p>
+    </div>`;
+  }
+  const resultLine = hasResult
+    ? `<div class="tool-result-note">${icon('shield')}<span>Сессия создана в workspace «dsh-setup»</span></div>`
+    : '';
+  document.getElementById('chat').innerHTML = `
+    <div class="msg user">Запусти тестовую сессию в workspace «dsh-setup» на этом ПК.</div>
+    <div class="assistant-block">
+      <div class="assistant-head"><span class="assistant-avatar">D</span><span>DeepSeek Harness</span></div>
+      <p class="assistant-text">${assistantLead}</p>
+    </div>
+    <div class="tool-card">
+      <div class="tool-head">
+        <span class="tool-glyph">${icon('tool')}</span>
+        <div><div class="tool-title">Запуск сессии</div><div class="tool-name">root_sessions_spawn</div></div>
+        <span class="tool-status ${status.cls}"><span class="dot"></span>${status.label}</span>
+      </div>
+      <dl class="tool-body">
+        <div class="tool-field"><dt>Цель</dt><dd>Этот ПК · workspace «dsh-setup»</dd></div>
+        <div class="tool-field"><dt>Доступ</dt><dd>${state.scenario === 'pending' ? 'Запрошен у владельца' : hasResult ? 'Подтверждён владельцем · 10 минут' : 'Не выдан'}</dd></div>
+        ${resultLine}
+      </dl>
+    </div>
+    ${after}
+    ${state.scenario === 'revoked' ? `<div class="notice">${icon('info')}<span>Доступ к запуску отозван. Следующий запуск снова запросит подтверждение.</span></div>` : ''}`;
+}
+
+function approvalCard() {
+  return `<div class="approval-card" role="dialog" aria-label="Подтверждение доступа к запуску сессий">
+    <div class="approval-strip"><span class="state-dot warn"></span><span>Нужно подтверждение владельца</span></div>
+    <div class="approval-body">
+      <div class="approval-heading">
+        <h3 class="approval-title">Разрешить сессии «Проверка запуска» запускать новые сессии?</h3>
+        <button class="risk-tag" type="button" title="Запущенные сессии могут работать в workspace «dsh-setup» и отправлять сообщения в этот чат. Доступ можно отозвать в любой момент.">${icon('info')}<span>Риски</span></button>
+      </div>
+      <p class="approval-desc">Будет создана обычная сессия в workspace «dsh-setup» на этом ПК. Доступ ограничен: 10 минут, до 3 запусков, до 2 активных сессий. Дочерние сессии не смогут запускать новые.</p>
+      <div class="approval-meta">
+        <span class="meta-pill">Этот ПК</span>
+        <span class="meta-pill">workspace «dsh-setup»</span>
+        <span class="meta-pill">10 мин · 3 запуска · 2 активных</span>
+      </div>
+    </div>
+    <div class="approval-actions">
+      <button class="btn" type="button" data-action="reject">Отклонить</button>
+      <button class="btn primary" type="button" data-action="allow">Разрешить доступ</button>
+    </div>
+  </div>`;
+}
+
+function accessPopover() {
+  return `<div class="popover" role="dialog" aria-label="Активный доступ к запуску сессий">
+    <div class="popover-head"><strong>Доступ к запуску сессий</strong><span class="chip-status">Активен</span></div>
+    <dl>
+      <div class="pop-row"><dt>Сессия</dt><dd>Проверка запуска</dd></div>
+      <div class="pop-row"><dt>Цель</dt><dd>Этот ПК · workspace «dsh-setup»</dd></div>
+      <div class="pop-row"><dt>Осталось</dt><dd id="popoverRemaining">9:58</dd></div>
+      <div class="pop-row"><dt>Использовано</dt><dd>1 запуск из 3</dd></div>
+    </dl>
+    <p class="popover-note">Дочерние сессии не получают право запуска. Доступ действует только для этой сессии и workspace.</p>
+    <div class="popover-actions">
+      <button class="btn small" type="button" data-action="close-popover">Закрыть</button>
+      <button class="btn small danger-outline" type="button" data-action="revoke">Отозвать доступ</button>
+    </div>
+  </div>`;
+}
+
+function composerMarkup() {
+  if (state.scenario === 'pending') return approvalCard();
+  if (state.scenario === 'allowed') {
+    return `${state.popoverOpen ? accessPopover() : ''}
+      <div class="dock-row">
+        <button class="access-chip" type="button" data-action="toggle-popover" aria-expanded="${state.popoverOpen}">
+          ${icon('shield')}<span><strong>Доступ к запуску</strong></span><span class="chip-sep">·</span><span class="chip-meta"><span id="chipTime">9:58</span> · 1 из 3</span>${icon('chevron')}
+        </button>
+      </div>
+      <div class="composer-card">
+        <div class="composer-input">Напишите сообщение…</div>
+        <div class="composer-tools">
+          <div class="tool-left">
+            <button class="icon-btn" type="button" title="Добавить" aria-label="Добавить">${icon('plus')}</button>
+            <button class="icon-btn" type="button" title="Инструменты" aria-label="Инструменты">${icon('tool')}</button>
+          </div>
+          <div class="tool-right"><span class="model-chip">DeepSeek</span><button class="send-btn" type="button" aria-label="Отправить">${icon('arrow')}</button></div>
+        </div>
+      </div>`;
+  }
+  return `<div class="composer-card">
+    <div class="composer-input">Напишите сообщение…</div>
+    <div class="composer-tools">
+      <div class="tool-left">
+        <button class="icon-btn" type="button" title="Добавить" aria-label="Добавить">${icon('plus')}</button>
+        <button class="icon-btn" type="button" title="Инструменты" aria-label="Инструменты">${icon('tool')}</button>
+      </div>
+      <div class="tool-right"><span class="model-chip">DeepSeek</span><button class="send-btn" type="button" aria-label="Отправить">${icon('arrow')}</button></div>
+    </div>
+  </div>`;
+}
+
+function formatTime(seconds) {
+  const s = Math.max(0, seconds);
+  return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+}
+
+function syncCountdownText() {
+  const value = formatTime(state.remaining);
+  const chip = document.getElementById('chipTime');
+  if (chip) chip.textContent = value;
+  const pop = document.getElementById('popoverRemaining');
+  if (pop) pop.textContent = value;
+}
+
+function startTimer() {
+  if (state.timer) clearInterval(state.timer);
+  state.timer = null;
+  if (state.scenario !== 'allowed') return;
+  state.timer = setInterval(() => {
+    state.remaining = Math.max(0, state.remaining - 1);
+    syncCountdownText();
+    if (state.remaining === 0) clearInterval(state.timer);
+  }, 1000);
+}
+
+function render() {
+  renderSidebar();
+  renderChat();
+  document.getElementById('composer').innerHTML = composerMarkup();
+  document.querySelectorAll('.demo-btn').forEach((button) => {
+    button.classList.toggle('active', button.dataset.scenario === state.scenario);
+  });
+  syncCountdownText();
+  startTimer();
+}
+
+function setScenario(next) {
+  state.scenario = next;
+  state.popoverOpen = false;
+  if (next === 'allowed') state.remaining = 598;
+  render();
+}
+
+document.addEventListener('click', (event) => {
+  const scenario = event.target.closest('[data-scenario]');
+  if (scenario) {
+    setScenario(scenario.dataset.scenario);
+    return;
+  }
+  const action = event.target.closest('[data-action]');
+  if (!action) return;
+  const name = action.dataset.action;
+  if (name === 'allow') setScenario('allowed');
+  else if (name === 'reject') setScenario('rejected');
+  else if (name === 'toggle-popover') {
+    state.popoverOpen = !state.popoverOpen;
+    render();
+  } else if (name === 'close-popover') {
+    state.popoverOpen = false;
+    render();
+  } else if (name === 'revoke') {
+    setScenario('revoked');
+  }
+});
+
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && state.popoverOpen) {
+    state.popoverOpen = false;
+    render();
+  }
+});
+
+const initialScenario = new URLSearchParams(location.search).get('scenario');
+if (initialScenario && SCENES.includes(initialScenario)) state.scenario = initialScenario;
+render();
+</script>
+</body>
+</html>
