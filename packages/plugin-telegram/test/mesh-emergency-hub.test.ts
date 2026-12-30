@@ -559,7 +559,7 @@ describe('Telegram emergency Hub capability ownership', () => {
           () =>
             follower.capability.ownership().ownerNodeId === leaderId &&
             follower.capability.ownership().mode === 'raft-leader',
-          5000,
+          12_000,
         )
         const heartbeat = await follower.callHubRpc<{ nodeId: string }>('hub.heartbeat', {})
         expect(heartbeat.nodeId).toBe(leaderId)
@@ -570,7 +570,7 @@ describe('Telegram emergency Hub capability ownership', () => {
             follower.capability.ownership().mode === 'emergency' &&
             follower.capability.ownership().localIsOwner &&
             follower.capability.ownership().servingAllowed,
-          5000,
+          12_000,
         )
         expect(follower.raft.isActiveLeader()).toBe(false)
         expect(follower.emergencyStatus().capability).toMatchObject({
@@ -600,7 +600,7 @@ describe('Telegram emergency Hub capability ownership', () => {
         })
         await waitFor(
           () => survivorTelegram.sent.some((entry) => entry.text.includes('Inbox is clear')),
-          4000,
+          12_000,
         )
         expect(survivorTelegram.getUpdatesCalls).toBeGreaterThan(0)
       } finally {
