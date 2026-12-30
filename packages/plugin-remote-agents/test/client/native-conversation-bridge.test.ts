@@ -258,7 +258,7 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-describe('native Conversation bridge contract (DSH 0.4.0-rc.1)', () => {
+describe('native Conversation bridge contract (DSH 0.4.0-rc.2)', () => {
   it('renders full user/assistant/tool envelopes and preserves replacement metadata', async () => {
     vi.stubGlobal(
       'fetch',

@@ -4464,10 +4464,9 @@ window.__ModuleLoader__.load({
     }
 
     // packages/plugin-remote-agents/src/client/native-workspaces/contract.ts
-    var PINNED_DSH_VERSION = "0.4.0-rc.1";
+    var MINIMUM_DSH_VERSION = "0.4.0-rc.2";
     var REQUIRED_CONTRACT = {
       package: "@deepseek-ai/dsh-client-ui-workspace",
-      version: PINNED_DSH_VERSION,
       slot: {
         name: "sidebar.workspaces",
         kind: "single",
@@ -4523,6 +4522,35 @@ window.__ModuleLoader__.load({
     function isObservable(value) {
       return isRecord(value) && isFunction(value.getSnapshot) && isFunction(value.subscribe);
     }
+    var SEMVER_PATTERN = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+    function parseSemver(version) {
+      const match = SEMVER_PATTERN.exec(version);
+      if (match === null) return void 0;
+      const prerelease = match[4] === void 0 ? [] : match[4].split(".").map((part) => /^\d+$/.test(part) ? Number(part) : part);
+      return [Number(match[1]), Number(match[2]), Number(match[3]), prerelease];
+    }
+    function meetsMinimumDshVersion(version, minimum) {
+      const installed = parseSemver(version);
+      const floor = parseSemver(minimum);
+      if (installed === void 0 || floor === void 0) return false;
+      for (let index = 0; index < 3; index += 1) {
+        if (installed[index] !== floor[index])
+          return installed[index] > floor[index];
+      }
+      if (installed[3].length === 0 || floor[3].length === 0) return installed[3].length === 0;
+      for (let index = 0; index < Math.max(installed[3].length, floor[3].length); index += 1) {
+        const left = installed[3][index];
+        const right = floor[3][index];
+        if (left === right) continue;
+        if (left === void 0) return false;
+        if (right === void 0) return true;
+        if (typeof left === "number" && typeof right === "number") return left > right;
+        if (typeof left === "number") return false;
+        if (typeof right === "number") return true;
+        return left > right;
+      }
+      return true;
+    }
     function installedDshVersion(globalObject = globalThis) {
       if (!isRecord(globalObject)) return void 0;
       const boot = globalObject.__DSH_BOOT__;
@@ -4534,8 +4562,9 @@ window.__ModuleLoader__.load({
     function checkNativeWorkspacesCompat(probe, options = {}) {
       const reasons = [];
       const version = options.version;
-      if (version !== PINNED_DSH_VERSION) {
-        reasons.push(version === void 0 ? "dsh-version:unknown" : `dsh-version:${version}`);
+      if (version === void 0) reasons.push("dsh-version:unknown");
+      else if (!meetsMinimumDshVersion(version, MINIMUM_DSH_VERSION)) {
+        reasons.push(`dsh-version:${version}`);
       }
       const slots = probe.slots;
       if (!isRecord(slots)) reasons.push("missing:slots");

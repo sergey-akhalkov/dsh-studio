@@ -53,7 +53,7 @@ export interface AutomationPolicyRuntime {
     readonly notifyScheduleChanged: () => void;
     readonly dispose: () => void;
 }
-/** Parse pinned DSH 0.4.0-rc.1 Schedule framing without using message text as authority. */
+/** Parse the DSH 0.4.0-rc.2 Schedule framing baseline without using message text as authority. */
 export declare function scheduleMessageTaskIds(message: ScheduleMessageLike): readonly string[];
 export declare function derivePolicyPin(view: unknown): ScheduleTargetPin | undefined;
 export declare function installAutomationPolicy(ctx: AutomationHostContextLike, options: AutomationPolicyOptions): AutomationPolicyRuntime;

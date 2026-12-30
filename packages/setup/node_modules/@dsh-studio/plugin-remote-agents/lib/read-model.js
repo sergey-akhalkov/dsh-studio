@@ -104,7 +104,7 @@ function isReplaceSurfaceOp(value) {
         isSafeNonNegativeInteger(record.endSeq) &&
         record.startSeq <= record.endSeq);
 }
-/** Validate the DSH 0.4.0-rc.1 wire envelope before it crosses the mesh. */
+/** Validate the DSH 0.4.0-rc.2 wire envelope before it crosses the mesh. */
 export function assertRemoteHistoryEvent(value) {
     if (typeof value !== 'object' || value === null || Array.isArray(value)) {
         throw new ReadModelError('invalid-event', 'session event must be an object');

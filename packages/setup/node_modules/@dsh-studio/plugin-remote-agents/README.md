@@ -3,7 +3,7 @@
 Remote DSH agents cluster plugin (Host and Client), shipped disabled by default. When enabled it
 exposes **Settings → Remote agents**; when cluster setup is configured it starts the cluster service
 and exposes paired PCs and their real workspaces and sessions inside stock Workspaces and
-Conversation through the version-pinned native service bridge (immediate native fallback on an
+Conversation through the minimum-version native service bridge (immediate native fallback on an
 incompatible DSH). Native New Session routes to the owning PC workspace, and remote sessions
 support attachments, fork, archive/pin/reorder, cross-PC search, models/presets, commands and
 queue/steer; native and remote lead/helper sessions add **Remote subordinary agents** / **Lead
@@ -42,7 +42,7 @@ itself is unchanged: delivery receipts, target Sessions, and the next occurrence
 every PC. The gate is best-effort while this plugin is active: disabling or unloading it makes
 pending reminders proceed as ordinary deliveries. It claims no exactly-once execution across
 leader changes or control of overlapping occurrences. Unrecognized Schedule-format Messages are
-left unchanged with a warning. Reminder parsing is pinned to DSH `0.4.0-rc.1`.
+left unchanged with a warning. Reminder parsing targets the DSH `0.4.0-rc.2` baseline.
 
 Each suppressed leader-only reminder records one observation in
 `<stateDir>/placement-observations.json` with `id`, local `taskId`, Schedule `messageId` /

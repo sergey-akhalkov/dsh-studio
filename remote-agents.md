@@ -12,7 +12,7 @@ decides placement and integration explicitly; the lead never edits worker files 
 
 ## Prerequisites and supported hosts
 
-- DeepSeek Harness `0.4.0-rc.1` or newer. No DSH source change or rebuild is required: the plugin
+- DeepSeek Harness `0.4.0-rc.2` or newer. No DSH source change or rebuild is required: the plugin
   bridges the stock `sessions`, `workspaces` and `remote.*` services through existing plugin APIs,
   keeps the native Workspaces/Conversation UI as the primary surface, and registers two
   `sessionPanelActivities` sources for lead/helper relations.
@@ -222,7 +222,7 @@ keeps its typed draft while disconnected and follows the new leader after reconn
 
 ## Native Workspaces and Conversation
 
-- **Pinned native adapter.** The client bridge is pinned to DSH `0.4.0-rc.1` service contracts:
+- **Minimum-version native adapter.** The client bridge supports DSH `>=0.4.0-rc.2` service contracts:
   `sessions`, `workspaces`, and the `remote.session`, `remote.workspace`, `remote.agentPresets`,
   `remote.models`, `remote.forgePanel`, `remote.worktreeUi` and `remote.userQuestions` namespaces.
   It validates the native sessions service shape on install; an incompatible DSH leaves the local

@@ -1,6 +1,6 @@
 // @ts-nocheck
 /**
- * Pinned DSH 0.4.0-rc.1 @deepseek-ai/dsh-util-text-search algorithm with the
+ * DSH 0.4.0-rc.2 baseline @deepseek-ai/dsh-util-text-search algorithm with the
  * bundled fuzzysort surface reduced to a local subsequence scorer. The word
  * boundary rules, folding and tier scoring match the stock implementation.
  */

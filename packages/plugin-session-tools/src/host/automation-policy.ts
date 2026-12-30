@@ -74,7 +74,7 @@ function parseJsonLine(lines: readonly string[], prefix: string): unknown {
   }
 }
 
-/** Parse pinned DSH 0.4.0-rc.1 Schedule framing without using message text as authority. */
+/** Parse the DSH 0.4.0-rc.2 Schedule framing baseline without using message text as authority. */
 export function scheduleMessageTaskIds(message: ScheduleMessageLike): readonly string[] {
   if (!isRecord(message) || !isRecord(message.source) || message.source.kind !== 'schedule') {
     return []

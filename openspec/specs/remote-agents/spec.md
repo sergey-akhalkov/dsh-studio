@@ -547,13 +547,13 @@ Ordinary remote sessions MUST NOT require a lead binding, task board, helper rol
 - **WHEN** the owner creates an ordinary remote session
 - **THEN** it does not enter the replicated task board or become a local subagent
 
-### Requirement: Version-pinned native integration guard
+### Requirement: Minimum-version native integration guard
 
-The client bridge SHALL be pinned to DSH `0.4.0-rc.1` native Workspaces and Conversation contracts with contract and runtime version guards. On an incompatible DSH client it SHALL disable remote native integration with an explicit state while local Workspaces, Conversation and mesh orchestration remain functional; it MUST NOT fall back to a second plugin-owned Conversation UI.
+The client bridge SHALL support DSH `0.4.0-rc.2` or newer native Workspaces and Conversation contracts with a runtime version floor and contract shape guards. Newer DSH clients remain eligible while their runtime contract matches; an older or incompatible DSH client SHALL disable remote native integration with an explicit state while local Workspaces, Conversation and mesh orchestration remain functional; it MUST NOT fall back to a second plugin-owned Conversation UI.
 
 #### Scenario: Incompatible DSH client
 
-- **WHEN** the installed DSH client contracts do not match the pinned adapter
+- **WHEN** the installed DSH client is older than the minimum or its contracts do not match the adapter
 - **THEN** remote native integration reports an explicit incompatible state, local UI stays usable, and no remote session is opened in a substitute plugin panel
 
 ### Requirement: Remote session identity and selection
@@ -674,7 +674,7 @@ While configured, stock Workspaces and native local behavior stay authoritative 
 
 ### Requirement: Native Conversation parity for remote sessions
 
-Ordinary remote sessions SHALL use the stock DSH Conversation, Chat, composer and Session panel through the pinned bridge. The bridge SHALL preserve the complete native event envelope (surfaceOp and replacement metadata), Host projections, snapshot/lifecycle, submission echoes and deferred history. It MUST NOT synthesize append semantics for replacements. Offline history is read-only with drafts preserved and explicit retry; reconnect resumes from cursors without auto-resend.
+Ordinary remote sessions SHALL use the stock DSH Conversation, Chat, composer and Session panel through the version-guarded bridge. The bridge SHALL preserve the complete native event envelope (surfaceOp and replacement metadata), Host projections, snapshot/lifecycle, submission echoes and deferred history. It MUST NOT synthesize append semantics for replacements. Offline history is read-only with drafts preserved and explicit retry; reconnect resumes from cursors without auto-resend.
 
 #### Scenario: Messages and tools render
 
@@ -846,7 +846,7 @@ The admin surface SHALL be a `settings.section` page and provide cluster enable 
 
 ### Requirement: Cluster activation states
 
-The plugin SHALL distinguish disabled, unconfigured and configured states. Disabled: no listener, discovery, pairing or remote Workspaces groups. Unconfigured: only settings admin; LAN opt-in may open scan-only discovery without trust. Configured: cluster service starts, publishes a join target and installs the pinned native Workspaces/Conversation bridge, remote PC groups and relation sources; disabling stops it and releases them.
+The plugin SHALL distinguish disabled, unconfigured and configured states. Disabled: no listener, discovery, pairing or remote Workspaces groups. Unconfigured: only settings admin; LAN opt-in may open scan-only discovery without trust. Configured: cluster service starts, publishes a join target and installs the compatible native Workspaces/Conversation bridge, remote PC groups and relation sources; disabling stops it and releases them.
 
 #### Scenario: Setup default is disabled
 
@@ -861,7 +861,7 @@ The plugin SHALL distinguish disabled, unconfigured and configured states. Disab
 #### Scenario: Cluster is configured
 
 - **WHEN** cluster setup is enabled and the PC has its identity
-- **THEN** the cluster service starts and the pinned native Workspaces/Conversation bridge, remote PC groups and both session-panel activity sources become available in their specified states
+- **THEN** the cluster service starts and the compatible native Workspaces/Conversation bridge, remote PC groups and both session-panel activity sources become available in their specified states
 
 #### Scenario: Cluster is disabled again
 
