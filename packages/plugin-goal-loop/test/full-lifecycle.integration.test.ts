@@ -1480,8 +1480,8 @@ describe('full goal lifecycle over real DSH services', () => {
     })
   }, 30_000)
 
-  it('recovers a restarted Dependencies occurrence after technical pause', async () => {
-    for (const mode of ['technical-pause'] as const) {
+  it('recovers a restarted Dependencies occurrence after technical pause or retryable block', async () => {
+    for (const mode of ['technical-pause', 'retryable-block'] as const) {
       const workspace = mkdtempSync(join(tmpdir(), `dsh-goal-loop-dependencies-${mode}-`))
       tempDirs.push(workspace)
       const scheduleRoot = `root-dependencies-${mode}` as SessionId
@@ -1495,14 +1495,27 @@ describe('full goal lifecycle over real DSH services', () => {
       const stateDir = join(workspace, 'dependencies-state')
       const script = (_options: GenerateOptions, index: number, ctx: Context) => {
         if (index === 0) return toolCallChunks(`call-${mode}-admit`, 'dependencies_admit', '{}')
-        if (index === 1) return textChunks('Work remains.')
+        if (index === 1) {
+          if (mode === 'retryable-block') {
+            const agent = ctx.agents.get(scheduleRoot)
+            const goal = agent === undefined ? undefined : ctx.goals.get(agent)
+            if (agent !== undefined && goal !== undefined && goal.phase === 'active') {
+              ctx.goals.block(
+                agent,
+                { id: goal.id, revision: goal.revision },
+                { code: 'prompt-rejected', message: 'retry the goal round' },
+              )
+            }
+          }
+          return textChunks('Work remains.')
+        }
         if (mode === 'technical-pause' && index === 2) {
           ctx.agents
             .get(scheduleRoot)
             ?.cancel({ kind: 'hook', reason: 'technical reset' }, { keepInbox: false })
           return textChunks('Interrupted.')
         }
-        const finishIndex = 3
+        const finishIndex = mode === 'technical-pause' ? 3 : 2
         if (index === finishIndex)
           return toolCallChunks(
             `call-${mode}-finish`,
@@ -1525,6 +1538,12 @@ describe('full goal lifecycle over real DSH services', () => {
         const fakeSchedule = new FakeSchedule()
         const host = await mountHost(shared, ctxRef, script as LifecycleScript, fakeSchedule)
         const { ctx } = host
+        ;(ctx.provide as unknown as (name: string, value: unknown) => unknown)('sessionQuery', {
+          observeSession: async (id: SessionId) => ({
+            events: persistedSessions.get(id)?.snapshotEvents() ?? [],
+            [Symbol.dispose]: () => undefined,
+          }),
+        })
         const options = {
           stateDir,
           now: () => Date.parse('2026-12-28T09:05:00.000Z'),
@@ -1558,8 +1577,15 @@ describe('full goal lifecycle over real DSH services', () => {
         messageId: `msg-${mode}`,
       })
       root.followup(scheduleMessage(first.task.id, anchor, first.task.prompt))
-      await waitFor(() => (shared.counts.get(scheduleRoot) ?? 0) >= 3)
-      await new Promise((resolve) => setTimeout(resolve, 30))
+      if (mode === 'technical-pause') {
+        await waitFor(() => (shared.counts.get(scheduleRoot) ?? 0) >= 3)
+        await new Promise((resolve) => setTimeout(resolve, 30))
+      } else {
+        await waitFor(() => {
+          const goal = first.ctx.goals.get(root)
+          return goal?.phase === 'blocked' && goal.blockedReason?.code === 'prompt-rejected'
+        })
+      }
       const sessions = first.ctx.sessions as unknown as {
         flush(session: Agent['session']): Promise<boolean>
       }

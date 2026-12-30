@@ -912,6 +912,12 @@ export class GoalLoopRuntime {
         this.cancel(state)
         return
       }
+      if (state.timer !== undefined) return
+      if (state.failures === 0) {
+        state.failures = 1
+        this.arm(agent, this.now() + delayFor(1))
+        return
+      }
     }
     if (goal.phase === 'active') {
       if (goal.activation === 'armed') return
@@ -1224,7 +1230,8 @@ export class GoalLoopRuntime {
         state.auditHold = false
         this.cancel(state)
       } else if (state.timer === undefined) {
-        this.arm(agent, this.now() + delayFor(Math.max(1, state.failures)))
+        state.failures = Math.max(1, state.failures)
+        this.arm(agent, this.now() + delayFor(state.failures))
       }
       return
     }
