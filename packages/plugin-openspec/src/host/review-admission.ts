@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import type { Dirent } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { readdir, readFile } from 'node:fs/promises'
 import { join, relative } from 'node:path'
 import { parse as parseYaml } from 'yaml'
@@ -391,4 +392,99 @@ export class SessionOverlayTable {
       if (key.endsWith(suffix)) this.#overlays.delete(key)
     }
   }
+
+  clear(sessionId: string, change: string): void {
+    this.#overlays.delete(SessionOverlayTable.#key(sessionId, change))
+  }
+}
+
+function runGit(
+  args: readonly string[],
+  cwd: string,
+  buffer = false,
+): Promise<Buffer | string | null> {
+  return new Promise((resolveResult) => {
+    execFile(
+      'git',
+      ['-C', cwd, ...args],
+      { encoding: buffer ? 'buffer' : 'utf8', maxBuffer: 8 * 1024 * 1024 },
+      (error, stdout) => {
+        if (error) resolveResult(null)
+        else resolveResult(buffer ? (stdout as Buffer) : String(stdout))
+      },
+    )
+  })
+}
+
+async function digestAtCommit(
+  workspace: string,
+  change: string,
+  commit: string,
+): Promise<string | null> {
+  const changeRel = `openspec/changes/${change}`
+  const list = await runGit(
+    ['ls-tree', '-r', '-z', '--name-only', commit, '--', changeRel],
+    workspace,
+  )
+  if (list === null) return null
+  const files = new Map<string, Uint8Array>()
+  for (const fullPath of String(list)
+    .split('\0')
+    .filter((entry) => entry !== '')) {
+    const path = fullPath.replaceAll('\\', '/')
+    if (!path.startsWith(`${changeRel}/`)) continue
+    const relativePath = path.slice(changeRel.length + 1)
+    if (!isPlanInputPath(relativePath)) continue
+    const content = await runGit(['show', `${commit}:${path}`], workspace, true)
+    if (!(content instanceof Buffer)) return null
+    files.set(relativePath, content)
+  }
+  return hashPlanInputs(files)
+}
+
+/** Read a change's canonical admission from its working tree, record and Git history. */
+export async function readCanonicalAdmission(
+  workspace: string,
+  change: string,
+): Promise<CanonicalAdmission> {
+  const changeDir = join(workspace, 'openspec', 'changes', change)
+  const collection = await collectPlanInputs(changeDir)
+  if (!collection.complete) {
+    return { state: 'incomplete', reason: collection.missing.join(', ') }
+  }
+  const currentDigest = hashPlanInputs(collection.files)
+  const recordPath = join(changeDir, 'reviews', 'spec-review.md')
+  let record: ReviewRecordParse | null = null
+  try {
+    record = parseSpecReviewRecord(readFileSync(recordPath, 'utf8'))
+  } catch {
+    record = null
+  }
+  const recordRel = `openspec/changes/${change}/reviews/spec-review.md`
+  const status = await runGit(['status', '--porcelain', '--', recordRel], workspace)
+  const recordCommitted = typeof status === 'string' && status.trim() === '' && record !== null
+  if (record === null || !record.ok) {
+    return evaluateCanonicalAdmission({
+      complete: true,
+      currentDigest,
+      record,
+      recordCommitted: false,
+      reviewedDigest: null,
+      reviewedCommitResolved: false,
+    })
+  }
+  const resolved = await runGit(
+    ['rev-parse', '--verify', `${record.reviewedCommit}^{commit}`],
+    workspace,
+  )
+  const reviewedDigest =
+    resolved === null ? null : await digestAtCommit(workspace, change, String(resolved).trim())
+  return evaluateCanonicalAdmission({
+    complete: true,
+    currentDigest,
+    record,
+    recordCommitted,
+    reviewedDigest,
+    reviewedCommitResolved: resolved !== null && reviewedDigest !== null,
+  })
 }

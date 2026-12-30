@@ -43,7 +43,13 @@ import {
 import { currentOpenSpecCli, invalidateOpenSpecCli, withOpenSpecCli } from './cli-context.js'
 import type { OpenSpecPluginConfig } from './config.js'
 import { loadExploreContextGuidance } from './explore-guidance.js'
-import { buildReviewerSettingsView, REVIEWER_PROVIDERS, REVIEWER_TOOLS } from './reviewers.js'
+import { ReviewGate } from './review-gate.js'
+import {
+  buildReviewerSettingsView,
+  normalizeReviewerPreferences,
+  REVIEWER_PROVIDERS,
+  REVIEWER_TOOLS,
+} from './reviewers.js'
 import { buildOpenSpecRulebook } from './rulebook.js'
 import { OpenSpecRuntimeError, OpenSpecRuntimeManager } from './runtime.js'
 import { registerOpenSpecSkills } from './skills.js'
@@ -103,7 +109,120 @@ export function apply(ctx: Context, config: OpenSpecPluginConfig = {}): void {
     }
   }
   registerRulebookRoute(ctx, runtime, guidance, () => config.reviewers)
-  registerChangeRoute(ctx, runtime)
+  const reviewGate = new ReviewGate({
+    workspaceOf: (sessionId) => {
+      const agents = ctx.get('agents') as
+        | { get?(id: string): { session?: unknown } | undefined }
+        | undefined
+      const workingDirectory = ctx.get('workingDirectory') as
+        | { get?(session: unknown): string }
+        | undefined
+      try {
+        const session = agents?.get?.(sessionId)?.session
+        return session === undefined ? undefined : workingDirectory?.get?.(session)
+      } catch {
+        return undefined
+      }
+    },
+    isReviewerCallable: (sessionId, tool) => {
+      try {
+        const agents = ctx.get('agents') as { get?(id: string): unknown } | undefined
+        const agent = agents?.get?.(sessionId)
+        const tools = ctx.get('tools') as
+          | { get?(name: string, scope?: unknown): unknown }
+          | undefined
+        return agent !== undefined && tools?.get?.(tool, agent) !== undefined
+      } catch {
+        return false
+      }
+    },
+    reviewerPreference: () => {
+      try {
+        return normalizeReviewerPreferences(config.reviewers).spec
+      } catch {
+        return 'codex'
+      }
+    },
+  })
+  registerChangeRoute(ctx, runtime, (name) => reviewGate.archiveChange(name))
+  const agentsService = (): { list?(): readonly never[] } | undefined =>
+    ctx.get('agents') as { list?(): readonly never[] } | undefined
+  const rebuildExisting = (): void => {
+    try {
+      const agents = agentsService()?.list?.()
+      if (agents !== undefined) reviewGate.rebuildFromAgents(agents)
+    } catch {
+      // Session discovery is best-effort; new agents still rebuild on creation.
+    }
+  }
+  rebuildExisting()
+  const injectable = ctx as unknown as {
+    inject?: (deps: string[], callback: (scope: Context) => void) => void
+  }
+  if (typeof injectable.inject === 'function') injectable.inject(['agents'], rebuildExisting)
+  const on = (
+    ctx as unknown as {
+      on?: (event: string, listener: (...args: never[]) => unknown) => unknown
+    }
+  ).on?.bind(ctx)
+  if (on !== undefined) {
+    on('agent/pre-step', async (...args: never[]) => {
+      const [payload, next] = args as unknown as [
+        { agent?: never; messages?: unknown },
+        () => Promise<unknown>,
+      ]
+      reviewGate.observePreStep(payload as never)
+      return next()
+    })
+    on('agent/created', async (...args: never[]) => {
+      const [payload] = args as unknown as [
+        { agent: { id: string; session?: { header?: { origin?: string } } } },
+      ]
+      if (payload.agent.session?.header?.origin !== 'subagent') {
+        reviewGate.rebuildFromSession(payload.agent as never)
+      }
+    })
+    on('agent/disposed', (...args: never[]) => {
+      const [payload] = args as unknown as [{ agent: { id: string } }]
+      reviewGate.forgetAgent(payload.agent.id)
+    })
+    on('subagent/start', (...args: never[]) => {
+      const [info] = args as unknown as [{ id: string; parentSessionId: string; provider: string }]
+      reviewGate.observeSubagentStart(info)
+    })
+    on('subagent/end', (...args: never[]) => {
+      const [info] = args as unknown as [
+        { id: string; parentSessionId: string; provider: string; stopReason?: string },
+      ]
+      void reviewGate.observeSubagentEnd(info)
+    })
+    on('tools/pre-execute', async (...args: never[]) => {
+      const [exec, next] = args as unknown as [
+        { agent?: { id?: string }; name?: string; arguments?: unknown },
+        () => Promise<{ kind: string; reason?: string }>,
+      ]
+      return reviewGate.preTool(exec, next) as never
+    })
+    on('tools/result', (...args: never[]) => {
+      const [exec, result] = args as unknown as [
+        { agent?: { id?: string }; name?: string; arguments?: unknown },
+        { isError?: boolean },
+      ]
+      void reviewGate.observeToolResult(exec, result)
+    })
+    on('llm/stream', (...args: never[]) => {
+      const [options, next] = args as unknown as [
+        { sessionId?: unknown; purpose?: unknown },
+        () => AsyncIterable<never>,
+      ]
+      return reviewGate.stream(options, next) as never
+    })
+    on('agent/turn-stopping', async (...args: never[]) => {
+      const [payload] = args as unknown as [{ agent: never }]
+      await reviewGate.onTurnStopping(payload.agent)
+    })
+  }
+  ctx.effect(() => () => reviewGate.dispose())
   ctx.effect(() => {
     const stopSkills = runtime.onChange(() => {
       const selection = runtime.selectionNow()
@@ -557,7 +676,11 @@ function readResponse(workspace: string, version: number): Record<string, number
  * registration is an effect, so disposal removes the routes with the context
  * that owns them.
  */
-function registerRoutes(ctx: Context, runtime: OpenSpecRuntimeManager): void {
+function registerRoutes(
+  ctx: Context,
+  runtime: OpenSpecRuntimeManager,
+  onArchived?: (name: string) => void,
+): void {
   const services = changeRouteServices(ctx)
   if (services === undefined) return
   const reads = new WorkspaceReads()
@@ -1194,6 +1317,7 @@ function registerRoutes(ctx: Context, runtime: OpenSpecRuntimeManager): void {
             error: boundedReason(error instanceof Error ? error.message : String(error)),
           })
         }
+        onArchived?.(name)
         // Every session of this workspace must see the row leave Changes and
         // enter Archive: the write advances the shared version and drops the
         // data read before it. The real version is reported to the client so it
@@ -1325,13 +1449,17 @@ export function registerRulebookRoute(
  * owns the registrations. A host without `inject` (or an older host without
  * `connection.fetch`) keeps the runtime manager and registers no routes.
  */
-export function registerChangeRoute(ctx: Context, runtime: OpenSpecRuntimeManager): void {
+export function registerChangeRoute(
+  ctx: Context,
+  runtime: OpenSpecRuntimeManager,
+  onArchived?: (name: string) => void,
+): void {
   if (changeRouteServices(ctx) !== undefined) {
-    registerRoutes(ctx, runtime)
+    registerRoutes(ctx, runtime, onArchived)
     return
   }
   if (typeof ctx.inject !== 'function') return
   ctx.inject(['connection', 'agents', 'workingDirectory'], (serviceCtx) => {
-    registerRoutes(serviceCtx, runtime)
+    registerRoutes(serviceCtx, runtime, onArchived)
   })
 }

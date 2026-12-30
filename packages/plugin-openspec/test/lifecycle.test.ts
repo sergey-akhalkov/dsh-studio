@@ -148,7 +148,19 @@ describe('Host lifecycle integration', () => {
     expect(timers[0]?.ms).toBe(3 * 60 * 60 * 1000)
     expect(timers[0]?.timer.unref).toHaveBeenCalledTimes(1)
     expect(interval).toHaveBeenCalledTimes(1)
-    expect(events).not.toContain('agent/pre-step')
+    expect(events).toEqual(
+      expect.arrayContaining([
+        'agent/pre-step',
+        'agent/created',
+        'agent/disposed',
+        'subagent/start',
+        'subagent/end',
+        'tools/pre-execute',
+        'tools/result',
+        'llm/stream',
+        'agent/turn-stopping',
+      ]),
+    )
 
     const service = provided.get('openspecRuntime') as { status(): unknown } | undefined
     expect(service?.status()).toMatchObject({
