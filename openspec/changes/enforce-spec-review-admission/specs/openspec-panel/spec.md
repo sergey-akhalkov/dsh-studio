@@ -1,6 +1,88 @@
 # Spec Delta
 
+## ADDED Requirements
+
+### Requirement: Spec-review gate in change detail
+
+An active change detail SHALL show a spec-review gate using the canonical admission and session
+overlay: review steps, locked plan before PASS, findings when present, and on current PASS the
+readable artifact tabs and enabled Apply. Unavailable shows review not completed and a
+draft-discussion action; stale or findings never show PASS or ready-to-apply.
+
+#### Scenario: Gate is locked before PASS
+
+- **WHEN** an active change has no current spec-review PASS
+- **THEN** the detail shows the review steps, keeps artifact content locked, disables Apply, and states that independent review is required
+
+#### Scenario: Findings stay visible and locked
+
+- **WHEN** the review record verdict is FINDINGS
+- **THEN** the gate shows the findings and a repair/re-review action while plan content and Apply stay closed
+
+#### Scenario: PASS opens the plan
+
+- **WHEN** the review is current PASS
+- **THEN** the artifact tabs become readable, the gate shows PASS, and Apply is enabled for a non-complete change
+
+#### Scenario: Unavailable offers draft discussion
+
+- **WHEN** the requesting session overlay is unavailable
+- **THEN** the gate shows review not completed and offers draft discussion while Apply remains disabled and inert
+
+#### Scenario: Stale PASS relocks
+
+- **WHEN** a plan input changes after PASS
+- **THEN** the gate returns to a non-PASS state, locks artifact content and disables Apply
+
 ## MODIFIED Requirements
+
+### Requirement: Artifact tabs
+
+A change tab SHALL offer one tab per artifact kind — proposal, design, delta specs, and tasks —
+and SHALL render the selected artifact in readable form only while canonical spec-review admission
+is PASS. Before PASS, tabs SHALL stay locked and explain that independent review is required,
+without revealing content. A missing kind appears unavailable with reason; several delta specs are
+selectable; keyboard behaviour follows the shipped control.
+
+#### Scenario: Locked before PASS
+
+- **WHEN** an active change lacks current spec-review PASS
+- **THEN** each present artifact tab is locked, states that independent review is required, and reveals no artifact content
+
+#### Scenario: Four artifact kinds
+
+- **WHEN** a change has current PASS and carries a proposal, a design, one delta spec, and tasks
+- **THEN** the tab offers those four kinds and renders each in its readable form
+
+#### Scenario: Missing artifact is explained
+
+- **WHEN** the change has no design document
+- **THEN** the design tab is shown unavailable and states that the document is not written yet
+
+#### Scenario: Several delta specs
+
+- **WHEN** a change carries delta specs for two capabilities
+- **THEN** the user can switch between them and the count is visible
+
+#### Scenario: Progress stays visible on the tasks artifact
+
+- **WHEN** the tasks artifact is selected with current PASS
+- **THEN** the grouped checklist renders while the change's completed and total task counts and progress bar stay visible
+
+#### Scenario: Keyboard operation
+
+- **WHEN** focus is on the artifact tabs and the user presses Left, Right, Home, or End
+- **THEN** selection moves within the tabs and only the selected tab is a tab stop
+
+#### Scenario: Delta maps to the accepted capability
+
+- **WHEN** a delta spec for `openspec-panel` renders and that capability is accepted
+- **THEN** the delta carries its `ADDED`, `MODIFIED`, `REMOVED`, or `RENAMED` operation and an action that opens the accepted `openspec-panel` capability tab
+
+#### Scenario: Renamed delta keeps its pair
+
+- **WHEN** a delta renames a requirement from `Old name` to `New name` in a file that also carries added requirements
+- **THEN** the delta shows the `RENAMED` operation with both names as a from/to pair and still renders the other requirements
 
 ### Requirement: Change status, summary, and provenance
 

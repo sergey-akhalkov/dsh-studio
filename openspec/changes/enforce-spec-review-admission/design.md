@@ -2,173 +2,257 @@
 
 ## Context
 
-See `proposal.md` — Why. The change lives in `packages/plugin-openspec`: the Host plugin
-currently registers skill guidance, read-only panel routes, an archive route and a private CLI
-runtime, but no review admission. The client derives phases from task counts
-(`src/host/change-list.ts`, `src/client/panel.ts`), while delivery guidance is appended only to
-`openspec-propose`, `openspec-update-change` and `openspec-apply-change`; Explore receives a
-separate addendum (`src/host/skills.ts`, `src/host/explore-guidance.ts`). Upstream cached skills are
-read-only, including Explore's `references/create-change.md`.
+See `proposal.md` — Why. The plugin currently ships skill guidance, read-only panel routes, an
+archive route and a private CLI runtime, but no spec-review admission. The panel derives phases from
+task counts (`src/host/change-list.ts`, `src/client/panel.ts`). Delivery guidance is appended only to
+`openspec-propose`, `openspec-update-change` and `openspec-apply-change`; Explore gets a separate
+addendum. Cached upstream skills are read-only, including Explore's `references/create-change.md`.
 
-The installed target is DSH 0.4.0-rc.1. Its verified seams are:
+The installed target is DSH 0.4.0-rc.1. Verified seams:
 
-- `llm/stream` is a waterfall wrapping every model call; a loop-built `GenerateOptions` carries
-  `sessionId` and ordinary conversation requests leave `purpose` unset. Chunks expose
-  `block-start`, `text-delta`, `reasoning-delta`, `tool-call-delta`, `block-end`, `usage` and
-  `finish`. The Agent loop forwards those chunks into `agent/assistant-stream`, from which the
-  client renders live output.
-- `agent/turn-stopping` is awaited before the turn closes and a listener can `agent.steer(...)` the
-  loop into another step. The assistant message is persisted before `turn-stopping`, so it cannot
-  hide text by itself.
-- `tools/result` observes completed tool outcomes; `tools/pre-execute` and `tools.guard()` can deny a
-  tool call before dispatch. Agents in a child context keep their own session log and tool scope.
-- `reviewers.ts` already owns `reviewers.spec`, the fixed candidate order and the Host-effective
-  choice based on registered reviewer tools. Reviewer availability is observational; a registered
-  tool can still be hidden from a particular session.
+- `llm/stream` wraps every model call; loop-built ordinary conversation requests carry `sessionId`
+  and no `purpose`. Chunks expose text, reasoning, tool-call, usage and finish blocks, and feed
+  `agent/assistant-stream` before the client renders live output.
+- `agent/pre-step` runs before each model step with the claimed messages and can add or rewrite
+  step context; `agent/turn-stopping` is awaited before the turn closes and can steer via
+  `agent.steer(...)`, but the assistant message is already persisted before it runs.
+- `tools/result` observes completed outcomes; `tools/pre-execute` and `tools.guard()` can deny a
+  call before dispatch. Subagent children have their own session logs and tool scopes.
+- The client exposes `conversation.input.dock`, a full-width list slot above the composer card and
+  timeline, scoped to the Session. The existing panel registers `sidebar.right.pane.tab` and can
+  also register the chat dock entry without a new shell or route.
+- `reviewers.ts` already owns `reviewers.spec`, the preference order and Host-effective selection.
+  Registration is observational; session preset restrictions can still hide a tool.
+
+## User journey and approved reference
+
+One journey, demonstrated in four complete clickable variants A–D and the refined approved variant
+E (`design/approved/index.html`, copied from the approved prototype; state captures in the same
+directory):
+
+- **Actor and goal**: a user working on an OpenSpec change understands where the work is, what is
+  happening and what to do next, and never sees a plan as a result or lets implementation start
+  before an independent spec-review PASS.
+- **Entry**: the session starts with `/openspec-explore`, `/openspec-propose`, or an agent starts an
+  OpenSpec workflow. The bottom life line appears automatically; in Explore no change exists yet.
+- **Journey**: Explore (Разбор) → full plan (План) → independent spec review (Ревью), including a
+  FINDINGS round and repair → PASS opens the plan in the OpenSpec panel and enables Apply
+  (Реализация) → verification (Проверка) → done (Готово). The line stays docked above the composer
+  and timeline and always states the current phase/status and the next action.
+- **Waits and recovery**: review in progress shows what is being checked and a cancel action;
+  FINDINGS keeps the plan closed and offers repair/re-review; an unavailable reviewer shows
+  «Ревью не завершено», keeps Apply and implementation closed, and allows explicitly labelled draft
+  discussion; a cancelled review can be restarted.
+- **Approved states**: `explore`, `planning`, `reviewing`, `findings`, `ready`, `applying`,
+  `complete`, `unavailable`, `draft`, plus cancel/return controls. Captures:
+  `explore.png`, `planning.png`, `reviewing.png`, `findings.png`, `ready.png`, `applying.png`,
+  `complete.png`, `unavailable.png`, `draft.png`, `ready-1080.png`.
+- **Selection evidence**: variants A, B, C and D were shown to the owner; after feedback the owner
+  asked for an automatic life line from the start of spec flow and approved variant E with the
+  exact words **«Да, вариант E»**. Approval record: `design/approved/approval.md`. The selected
+  variant uses the existing OpenSpec panel as the place for plan content, findings and Apply, and
+  the bottom chat life line for orientation; the rejected top strip from C is not used.
 
 ## Goals / Non-Goals
 
 **Goals:**
 
-- One Host-owned admission state per active change and exact plan revision, used by plan handoff,
-  panel readiness, Apply and implementation guards.
-- No model text or reasoning reaches the user's live stream from a bound session until its plan
-  admission is current PASS; tool-call steps needed to review or repair remain runnable.
-- A reviewer selected by the existing preference and fallback order is sufficient; unavailable
-  review never becomes PASS, and draft discussion stays honest.
-- Explore capture routes through Propose and always prepares a complete plan.
-- A tested full-lifecycle multi-session scenario proves attribution, isolation, staleness and
-  unload/reload behavior.
+- One canonical Host admission per change and exact plan revision, plus an explicit per-session
+  overlay that never changes canonical PASS or another session's state.
+- No plan handoff or implementation before current canonical PASS; fallback reviewer allowed;
+  unavailable review stays honest; draft discussion is a labelled, non-handoff mode.
+- Bind sessions before their first model output or implementation action, with explicit roles for
+  authors, delegated implementers and reviewer children.
+- A persistent OpenSpec life line in the chat dock from spec-flow entry through completion, using
+  the same admission and existing panel for actions.
 
 **Non-Goals:**
 
-- Cryptographic authenticity, signing or anti-forgery of review records; a deliberately forged
-  `reviews/spec-review.md` or a deliberate shell write outside the managed file tools is outside
-  this admission's integrity boundary.
-- Replacing the reviewer model, adding an auto-review subagent orchestrator, editing the OpenSpec
-  CLI or cached upstream skills, or reintroducing the removed Workflows engine.
-- Redesigning the panel: no new screen, route, control or layout. Existing phase/review fields and
-  the existing Apply/Archive actions carry the admission state.
-- Blocking lane, integration or conformance reviews; this change governs spec-review admission.
+- Cryptographic authenticity or anti-forgery of review records, and deliberate arbitrary shell
+  bypasses; both remain outside the integrity boundary.
+- Auto-starting or orchestrating reviewer subagents, replacing the reviewer provider, modifying the
+  OpenSpec CLI or cached upstream skills, or reintroducing the removed Workflows engine.
+- New screens, routes, modes or visual systems beyond the approved E journey. The only new visual
+  surface is the chat-bottom life line in the existing `conversation.input.dock` slot; plan,
+  findings, tabs and Apply stay in the existing OpenSpec panel.
+- Blocking lane, integration or conformance reviews directly; the life line reports verification
+  from existing review records and tasks but admission governs spec review.
 
 ## Decisions
 
-### D1 — Admission is derived from the full plan digest and the review record
+### D1 — Canonical admission and session overlay are separate
 
-The admission module reads the change's plan inputs from the workspace: `proposal.md`, `design.md`,
-`tasks.md`, delta specs and tracked files under `design/approved/`, with `.openspec.yaml` determining
-whether delta specs are required. Missing required planning artifacts yield `incomplete`. The digest
-covers every file under the change directory except `reviews/**`; `tasks.md` checkbox markers are
-normalized before hashing, so checkbox-only progress does not stale a PASS while any task text edit
-does. Uncommitted edits are hashed too, so an uncommitted plan change stales a prior PASS.
+The canonical admission is one value per workspace + active change + plan revision:
+`incomplete`, `pending`, `findings`, `stale` or `pass`. It is derived from the plan inputs and the
+committed review record, is shared by every session and panel tab, and is the only source of
+handoff/Apply permission. `pass` opens plan visibility and Apply; no other canonical state does.
 
-`reviews/spec-review.md` is parsed for the reviewer/session identity, `Reviewed commit`, verdict
-and findings. A PASS is current only when the verdict is PASS, the reviewed commit resolves and the
-digest of the plan inputs at that commit equals the current working-tree digest. A matching verdict
-of FINDINGS yields `findings`; a PASS with a different digest yields `stale`; no usable review
-yields `pending` unless the reviewer route is unavailable. `reviews/**` changes never stale a PASS.
-The Markdown record remains the portable Git artifact; no Host-signed JSON replaces it.
+A session overlay exists per session + change: `reviewing` (a reviewer attempt is running),
+`unavailable` (no candidate is callable on that session's effective tool surface or all candidates
+failed before a verdict), `draft` (the user entered draft discussion while unavailable) and
+`cancelled` (the user cancelled a review). An overlay never becomes PASS and never changes the
+canonical state or another session's overlay. The effective view for a session combines canonical
+state first, then its overlay; the panel without session context returns the canonical state and
+Host-wide reviewer availability separately. Thus two sessions with different tool surfaces see the
+same canonical admission; unavailable in one does not make another session unavailable or stale.
 
-Alternatives rejected: trusting only `HEAD` misses uncommitted plan edits and conflates review-record
-commits with plan input changes; hashing `tasks.md` naively makes checking a task invalidate PASS;
-requiring a private admission database would make Git portability and review records diverge.
+Canonical `pending` opens the review action, not the plan. A canonical PASS recorded by one session
+is immediately visible to every other session; a later plan edit stales it for all.
 
-### D2 — Reviewer routing stays preference-based; only current PASS opens the gate
+### D2 — Only named plan inputs form the digest
 
-The admission consumes the existing spec-review route from `reviewers.ts`: the saved preference
-first, then Codex, Claude and the native Subagent, with a fallback candidate used only when the
-preferred route is technically unavailable before a verdict. A valid FINDINGS verdict keeps the
-reviewer and blocks admission until a repaired plan passes. The review record may name the actual
-reviewer and session; Codex is not mandatory.
+The plan digest covers exactly: `proposal.md`, `design.md`, `tasks.md`, required delta specs under
+`specs/**/*.md` (unless `.openspec.yaml` declares `skip_specs: true`), and tracked files under
+`design/approved/`. Every other path, including `reviews/**` and any delivery-evidence or scratch
+file outside those paths, is excluded. `tasks.md` checkbox markers are normalized before hashing;
+every other byte counts. Uncommitted working-tree edits count, so editing by another session stales
+PASS immediately.
 
-A candidate is callable when it is registered for the session's effective tool surface. If no
-candidate is callable, or every callable candidate fails before returning a verdict, the state is
-`unavailable`, never PASS. A later successful review replaces it with `pending`/`pass` as
-appropriate. The Host does not start an automatic reviewer; the session runs the configured
-reviewer through the existing tools, and the gate's steer names the next action.
+A current PASS requires a parseable committed `reviews/spec-review.md` naming reviewer/session,
+reviewed commit and verdict PASS, with the current working digest equal to the digest of those
+allowlisted inputs at the reviewed commit. Missing required artifacts yield `incomplete`; missing
+record yields `pending`; a record with FINDINGS yields `findings`; a PASS with a different digest
+yields `stale`. Delivery evidence never closes or opens admission.
 
-### D3 — Controlled publication happens at `llm/stream`
+### D3 — Reviewer routing is preference-based; availability is session-scoped
 
-The Host tracks which changes a session authored or edited from its durable `tools/result` evidence
-(write/edit/apply_patch under `openspec/changes/<name>/` excluding `reviews/**`, or a successful
-`openspec new change <name>` command), supplemented by the change worktree/workspace binding for
-delegated sessions. The binding is rebuilt from the session log before gating after reconnect or
-reload. Unrelated sessions and auxiliary/purpose-tagged requests pass through untouched.
+The admission consumes the existing spec-review route (saved preference first, then Codex, Claude
+and native Subagent). A fallback candidate is used only when the preferred route is technically
+unavailable before a verdict; a valid FINDINGS verdict keeps the reviewer. A candidate is callable
+when the session's effective tool surface exposes it. Host registration alone is insufficient for
+an agent session; the panel without a session reports Host-level availability only as information.
 
-For a bound session, the `llm/stream` listener buffers the entire model attempt before releasing
-anything to `agent/assistant-stream`:
+If no candidate is callable or every candidate fails before a verdict, the session overlay is
+`unavailable` and never PASS. A later callable reviewer replaces it with `reviewing`/`pending` and
+can produce canonical PASS only through a valid current record. The Host never starts an automatic
+reviewer; the model invokes the configured reviewer tool, with the gate's steer naming the action.
 
-- After `finish`, it re-evaluates the admission. If the session has a current PASS and no buffered
-  tool call is blocked by the implementation guard, the original chunks are released unchanged.
-- If any bound change lacks current PASS, a buffered tool-call response releases only tool-call
-  blocks and the terminal metadata needed to execute the tool; text and reasoning blocks are
-  withheld so the plan cannot be displayed as a preamble. A text/reasoning-only response is dropped
-  and replaced by a deterministic notice naming the change and the next review action; the loop
-  then reaches `agent/turn-stopping`, which steers the session to run the independent reviewer.
-- In `unavailable`, text is allowed as draft discussion, but the listener prepends a deterministic
-  visible notice that review is not completed and keeps plan handoff and Apply closed. Findings and
-  stale states remain gated until repaired and passed.
-- On cancellation, turn abort or plugin unload, the buffer is discarded and no late chunk is
-  released. The buffer is bounded to one request per bound session and cleaned on stream settle.
-- A successful PASS is rechecked at release time, so an edit made by another session while a
-  response was buffered stales the attempt before any text is released.
+### D4 — Bind before the first model output; explicit change and role
 
-This is the earliest DSH seam that sees the full model attempt before the client receives live
-chunks. `agent/request-finish` can discard an attempt but only after its stream was published;
-`agent/turn-stopping` runs after message persistence. Neither can prevent first visible text.
-`llm/stream` buffering replaces the response before `AssistantStreamAccumulator` sees it, and its
-`sessionId` lets the gate stay per-session.
+A session binding is a durable association `(sessionId → pending-new-change | changeName, role)`,
+rebuilt from the session log and parent/child records after reload. Binding happens before the
+first model step or tool dispatch that can touch the plan:
 
-### D4 — One admission is shared by all managed surfaces
+- User or tool intent for an OpenSpec workflow (`/openspec-explore`, `/openspec-propose`,
+  `/openspec-update-change <name>`, `/openspec-apply-change <name>`, a rendered official workflow
+  skill, or `openspec new change`) creates or selects the binding at `agent/pre-step` or
+  `tools/pre-execute`. A new change starts as `pending-new-change` and resolves to its name on
+  creation; the first generation that contains plan text and a `write` call is therefore already
+  bound.
+- An existing change is selected by its explicit name in the session/user intent, by a
+  single-match change worktree/branch, or by read/write/open evidence for its planning path before
+  a later model step. Workspace with multiple active changes never binds all of them implicitly.
+- Roles: an interactive author/implementer session is bound to its specific change and gated for
+  user-visible text. A subagent spawned by a bound parent inherits that specific change as an
+  implementer; its output is a tool result, not user-visible chat, so it does not receive the text
+  gate, but the implementation guard applies to it. A reviewer child is identified by the parent's
+  recorded review attempt (configured reviewer tool call for that change) and bound as `reviewer`
+  for that change/review-run; it has no text gate (its report returns to the parent) and is
+  read-only, while the parent remains gated until the parent records PASS. A generic child is not
+  mistaken for a reviewer.
+- Two authors in one workspace remain isolated by change identity; a child inherits only its
+  parent's specific change, never a sibling change. Bindings clear when the change is archived or
+  disappears; pending buffers release on unload/cancel.
 
-`WorkspaceChange` and change detail gain a read-only `review` field with the admission state and
-bounded facts (reviewer, reviewed commit, reason). `changePhase` returns `planning` instead of
-`ready-to-apply` unless the admission is current PASS; the client derives readiness from the same
-field. Apply is disabled with the reason that spec review has not passed when the admission is not
-current PASS, and otherwise keeps its existing draft-fill behavior. Archive remains task-completion
-gated and unchanged.
+### D5 — Controlled publication and state-specific next action
 
-The Host installs one `tools/pre-execute` guard for managed file-mutation tools (`write`, `edit`,
-`apply_patch`) in bound sessions: while a bound change lacks current PASS, paths outside that
-change's planning directory and `reviews/` are denied with cause and next action. The guard is
-carried to delegated sessions through the shared change worktree/workspace binding, and planning
-writes under the change directory remain allowed. Arbitrary shell commands are explicitly outside
-this managed guard; a deliberate shell bypass is not the forgotten-workflow failure being fixed.
+For an interactive bound session, `llm/stream` buffers the entire ordinary model attempt before
+releasing any chunk to `agent/assistant-stream`. Auxiliary-purpose calls and unbound sessions pass
+through unchanged. After `finish`, the Host recomputes canonical admission and overlay:
 
-### D5 — Explore capture hands off to Propose with a full plan
+- Current canonical PASS releases the original chunks unchanged, subject to the implementation
+  guard on any tool call.
+- `incomplete`: withhold text and reasoning, emit a deterministic plan-incomplete notice, and steer
+  the turn to complete the full plan. Do not steer to a reviewer yet.
+- `pending` or `stale`: withhold text/reasoning, emit a deterministic notice, and steer to run the
+  configured independent reviewer for the current plan.
+- `reviewing`: withhold text/reasoning and steer nothing; the running reviewer child continues.
+- `findings`: withhold text/reasoning and steer repair followed by re-review with the same
+  reviewer.
+- During any non-PASS tool-call step, forward only tool-call blocks and terminal metadata needed to
+  execute the tool (review, repair, planning), dropping text/reasoning. The deterministic notice is
+  the only user-visible text for text-only attempts; a turn-stopping steer supplies the next action.
+- A successful PASS is rechecked at release, so an edit from another session during generation
+  stales the attempt before text is released. Cancellation, abort and plugin unload discard the
+  buffer; no late chunk is released.
+
+### D6 — Unavailable is a labelled draft-discussion mode, never handoff
+
+When the session overlay is `unavailable`, the Host enters a distinct draft-discussion mode. In
+this mode text-only responses are allowed only as Host-marked draft discussion: the Host prepends
+the deterministic notice «Ревью не завершено» and classifies that response as unreviewed discussion,
+never as an approved plan or handoff. The OpenSpec panel keeps plan tabs locked, Apply disabled and
+the change not ready; managed implementation tools and plan-handoff controls stay denied. A user
+question can be answered as draft discussion; an attempt to publish the plan, apply it, or start
+implementation is refused with the review-incomplete state and cannot transition to PASS. The
+normative publication rule therefore has an explicit exception for this labelled mode, and tests
+cover both allowed discussion and refused handoff/implementation. A later callable reviewer clears
+the overlay and returns to canonical review/PASS handling.
+
+### D7 — One admission across surfaces, guard, lifecycle and approved UI
+
+A Host read model exposes canonical `review` state and facts plus the requesting session's overlay.
+`changePhase` returns `ready-to-apply` only for canonical current PASS with no checked tasks; a
+change with tasks but no current PASS is `planning`. Apply is enabled only when the change is not
+complete and canonical PASS is current; otherwise it is disabled and inert with the reason that
+spec review has not passed. Archive remains task-completion gated. Existing panel artifact tabs
+are locked before current PASS and explain that independent review is required; after PASS they
+render the plan as before. Findings appear in the panel gate; the plan stays closed.
+
+The Host installs one `tools/pre-execute` guard for managed file mutations (`write`, `edit`,
+`apply_patch`) on bound author/implementer sessions, including delegated implementers in the same
+change binding: paths outside the change planning directory and `reviews/` are denied while
+canonical PASS is not current. Planning writes and reads remain allowed. The reviewer child is
+read-only; a write attempt from it is also denied. Arbitrary shell commands are outside this managed
+guard.
+
+The approved E life line registers through `conversation.input.dock` for the active session and
+stays visible from spec-flow entry until done. It shows the six phases Explore → Plan → Review →
+Implementation → Verification → Done with the current phase, status and next action, using the
+canonical admission plus session overlay and the existing task/review records:
+
+- Explore is active before a change exists; Propose/Plan is active while the full plan is being
+  assembled; Review shows reviewing/FINDINGS/unavailable; Implementation is active after current
+  PASS while tasks remain; Verification is active when all tasks are checked but the committed
+  integration review is not a current PASS; Done is shown only when tasks are complete and the
+  integration review is PASS (or the change is archived). Missing/unreadable review records never
+  show Done or PASS.
+- Status copy and actions follow the approved states: Explore guidance, cancel/repair/re-review,
+  open reviewed plan/Apply, open tasks, draft discussion while unavailable, and restart after
+  cancel. The strip is session-scoped, hidden outside spec flow, never shows plan content, and is
+  localized through the plugin's existing locale resources. No new route or screen is added.
+
+### D8 — Explore capture hands off to Propose with a full plan
 
 The Explore addendum and rulebook state that accepting a request to create a change means loading
 `openspec-propose` and following its complete planning workflow; `references/create-change.md` is
 not a terminal workflow and every captured change is a complete plan. The cached upstream Explore
-skill is untouched. The delivery guidance describes the reviewer by the configured spec-review route
-with fallback allowed, repeats the single no-handoff/no-implementation invariant, and adds the
-unavailable-review rule. Existing guidance budgets and skill-precedence behavior remain enforced.
+skill is untouched. Delivery guidance names the configured reviewer route and fallback, repeats
+the single invariant, and includes the unavailable draft-discussion rule; guidance budget and skill
+precedence tests remain enforced.
 
 ## Risks / Trade-offs
 
-- Buffering delays every response from a session bound to an active change until the model attempt
-  finishes, including responses after PASS; this is the cost of preventing a mid-stream stale PASS
-  from leaking text. Mitigation: buffer only ordinary requests for bound sessions, not auxiliary
-  calls or unrelated sessions.
-- A model can still write a plan through a deliberate arbitrary shell command, and a forged review
-  record can claim a PASS. Both are outside the integrity boundary and are documented rather than
-  hidden; the goal is forgotten workflow, not an adversarial sandbox.
-- A review tool registered in the Host may be hidden by a session preset; the admission treats
-  the session-effective surface as authoritative and reports unavailable honestly instead of
-  assuming callability from registration alone.
-- Existing active changes without a machine-recognized record become pending/unavailable until
-  reviewed; no forced migration or invented PASS. The read model and parser report why a record is
-  unusable.
-- Buffering/stream rewriting sits on the `llm/stream` contract; a future DSH version must preserve
-  `sessionId`, chunk ordering and finish metadata. The pinned floor is `>=0.4.0-rc.1`; tests cover
-  text, reasoning, tool-call, usage, finish, abort and unload paths.
-- Session attribution can miss a hand-built shell write; worktree/workspace binding covers the
-  managed delegated path, and a missed binding is an honest coverage gap, not a reason to admit an
-  unreviewed plan.
+- Buffering delays user-visible responses for bound interactive sessions until an attempt finishes,
+  including after PASS, so a mid-stream stale edit cannot leak. Auxiliary calls, unbound sessions
+  and subagent tool results are not buffered; reviewer children still run freely.
+- Managed shell commands remain an explicit bypass boundary; forged review records are out of
+  scope. The goal is forgotten workflow, not an adversarial sandbox.
+- A session with multiple active changes or ambiguous worktree identity is not implicitly bound;
+  explicit intent or read/write evidence binds it. Missing evidence can delay gating, never grant
+  PASS.
+- Existing active changes without machine-recognized records show pending/unavailable until a
+  fresh review; no migration invents PASS.
+- Slot and stream behavior rely on DSH `>=0.4.0-rc.1` contracts (`conversation.input.dock`,
+  `sessionId` on `llm/stream`, tool/agent events). Tests cover text, reasoning, tool calls, usage,
+  finish, abort, unload and reload.
+- The life line's Verification/Done depend on committed integration-review evidence; stale or
+  unreadable evidence stays in Verification rather than reporting Done.
 
 ## Migration Plan
 
 Deploy the plugin source and regenerate `lib/**` and the vendored setup copy with `pnpm build` and
 `pnpm gen`. Existing review records that carry the required fields become usable immediately;
-others show pending/unavailable until a fresh independent review. Rollback removes the new Host
-listeners and admission fields; existing Markdown records and OpenSpec artifacts stay untouched.
+others show pending/unavailable until a fresh independent review. Legacy panel states without PASS
+show planning and locked artifacts. Rollback removes the new Host listeners, slot registration and
+admission fields; existing Markdown records and OpenSpec artifacts stay untouched.

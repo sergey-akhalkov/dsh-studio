@@ -2,203 +2,262 @@
 
 ## Purpose
 
-Owns the Host-side spec-review admission for an OpenSpec change: exact-revision review state,
-controlled publication before visible model output, implementation guards and unavailable-review
-handling across sessions.
+Owns the Host-side spec-review admission for an OpenSpec change: canonical revision state, session
+overlays, controlled publication before visible output, implementation guard, unavailable draft
+mode and lifecycle binding.
 
 ## ADDED Requirements
 
-### Requirement: Host-owned admission by revision
+### Requirement: Canonical admission by revision
 
-The Host SHALL compute one spec-review admission per active change from the complete plan inputs
-and its review record and expose that state to every consumer. States SHALL be `incomplete`,
-`pending`, `reviewing`, `findings`, `stale`, `pass` or `unavailable`; only `pass` with a matching
-input digest permits plan handoff or implementation.
+The Host SHALL compute one canonical spec-review admission per workspace, active change and plan
+revision: `incomplete`, `pending`, `findings`, `stale` or `pass`. It SHALL depend only on the plan
+inputs and committed review record; only canonical `pass` permits plan handoff, Apply or
+implementation.
 
 #### Scenario: Complete plan without review
 
 - **WHEN** proposal, design, tasks and required delta specs exist and no review record exists
-- **THEN** the admission is `pending` and not `pass`
+- **THEN** canonical admission is `pending` and not `pass`
 
 #### Scenario: Findings block admission
 
 - **WHEN** the current review record verdict is FINDINGS
-- **THEN** the admission is `findings` and not `pass`
+- **THEN** canonical admission is `findings` and not `pass`
 
 #### Scenario: Stale pass
 
 - **WHEN** a PASS record reviewed a different plan input digest than the current plan
-- **THEN** the admission is `stale`
+- **THEN** canonical admission is `stale`
 
 #### Scenario: Current pass
 
 - **WHEN** the record verdict is PASS and the current plan digest equals the reviewed digest
-- **THEN** the admission is `pass`
+- **THEN** canonical admission is `pass`
 
 #### Scenario: Incomplete plan
 
 - **WHEN** a required planning artifact is missing
-- **THEN** the admission is `incomplete`
+- **THEN** canonical admission is `incomplete`
 
-#### Scenario: Review in progress
+#### Scenario: One canonical state across consumers
 
-- **WHEN** an independent reviewer call is running for the bound change
-- **THEN** the admission is `reviewing` and not `pass`
+- **WHEN** two sessions and a panel without a session read the same change revision
+- **THEN** all receive the same canonical admission
 
-### Requirement: Plan digest includes only plan inputs
+### Requirement: Session review overlay
 
-The plan digest SHALL include proposal, design, tasks, required delta specs and tracked approved
-references, and SHALL exclude `reviews/**`. Checkbox markers in `tasks.md` SHALL be normalized
-before hashing; all other bytes and uncommitted working-tree inputs SHALL count. Adding a review
-record or checking a task alone MUST NOT stale PASS; any other plan input change SHALL.
+The Host SHALL keep a session-scoped overlay per change: `reviewing`, `unavailable`, `draft` or
+`cancelled`. An overlay MUST NOT become canonical pass, change canonical admission or alter another
+session's overlay. The effective view combines canonical admission first, then the session overlay;
+panel reads without a session expose only canonical admission plus Host-level availability.
+
+#### Scenario: Reviewer running
+
+- **WHEN** an independent reviewer call runs for a session and canonical admission is `pending`
+- **THEN** that session overlay is `reviewing` while canonical admission remains `pending`
+
+#### Scenario: One session loses its reviewer
+
+- **WHEN** one session has no callable reviewer while another session can call one and the panel reads without a session
+- **THEN** only the first session overlay is `unavailable`; the second session and canonical admission are unchanged
+
+#### Scenario: Pass is shared
+
+- **WHEN** one session records a valid current PASS for the revision
+- **THEN** another session sees canonical `pass` on its next read
+
+#### Scenario: Availability is not pass
+
+- **WHEN** no reviewer tool is registered Host-wide
+- **THEN** the panel reports canonical admission and separate Host availability, never `pass`
+
+### Requirement: Plan input allowlist and currentness
+
+The plan digest SHALL cover exactly `proposal.md`, `design.md`, `tasks.md`, required delta specs
+and tracked `design/approved/**`. `reviews/**`, delivery evidence and all other paths SHALL be
+excluded. Checkbox markers in `tasks.md` SHALL be normalized; every other byte and uncommitted plan
+edit SHALL count. Only review-record, delivery-evidence or checkbox changes MUST NOT stale PASS.
 
 #### Scenario: Checkbox-only progress
 
 - **WHEN** only task checkbox markers change after a PASS
-- **THEN** the admission remains `pass`
+- **THEN** canonical admission remains `pass`
 
-#### Scenario: Review record added
+#### Scenario: Review record or delivery evidence added
 
-- **WHEN** only `reviews/spec-review.md` changes or is added after a PASS
-- **THEN** the admission remains `pass`
+- **WHEN** only `reviews/**` or a delivery-evidence file outside the allowlist changes after a PASS
+- **THEN** canonical admission remains `pass`
 
 #### Scenario: Uncommitted plan edit stales pass
 
-- **WHEN** a plan input is edited in the working tree after a PASS, whether or not it is committed
-- **THEN** the admission becomes `stale`
+- **WHEN** an allowlisted plan input is edited in the working tree after a PASS, whether or not it is committed
+- **THEN** canonical admission becomes `stale`
 
 #### Scenario: Task text edit stales pass
 
 - **WHEN** any non-checkbox text in `tasks.md` changes after a PASS
-- **THEN** the admission becomes `stale`
+- **THEN** canonical admission becomes `stale`
 
 #### Scenario: Approved reference edit stales pass
 
 - **WHEN** a tracked file under `design/approved/` changes after a PASS
-- **THEN** the admission becomes `stale`
+- **THEN** canonical admission becomes `stale`
 
 ### Requirement: Portable review record parsing
 
-The Host SHALL accept a current PASS only from a parseable `reviews/spec-review.md` that names the
-reviewer/session, reviewed commit and verdict. A missing, malformed, unresolved-commit or non-PASS
-record MUST NOT open admission, and the reported reason SHALL distinguish the rejection.
+The Host SHALL accept a current PASS only from a parseable committed `reviews/spec-review.md` that
+names the reviewer/session, reviewed commit and verdict. A missing, malformed, unresolved-commit,
+uncommitted or non-PASS record MUST NOT open admission, and the reason SHALL distinguish rejection.
 
 #### Scenario: Missing record
 
 - **WHEN** no `reviews/spec-review.md` exists for a complete plan
-- **THEN** admission is `pending` with a missing-record reason
+- **THEN** canonical admission is `pending` with a missing-record reason
 
 #### Scenario: Malformed record
 
 - **WHEN** the record lacks reviewer/session, reviewed commit or a usable verdict
-- **THEN** admission is not `pass` and the reason names the malformed record
+- **THEN** canonical admission is not `pass` and the reason names the malformed record
 
 #### Scenario: Unknown reviewed commit
 
 - **WHEN** the recorded reviewed commit cannot be resolved in the workspace
-- **THEN** admission is not `pass` and the reason names the unresolved commit
+- **THEN** canonical admission is not `pass` and the reason names the unresolved commit
+
+#### Scenario: Uncommitted record
+
+- **WHEN** only an uncommitted `reviews/spec-review.md` claims PASS
+- **THEN** canonical admission is not `pass`
 
 #### Scenario: Current pass record
 
-- **WHEN** the record names reviewer/session and commit, verdict PASS and matching digest
-- **THEN** admission is `pass` with the reviewed commit and reviewer shown
+- **WHEN** the committed record names reviewer/session and commit, verdict PASS and matching digest
+- **THEN** canonical admission is `pass` with the reviewed commit and reviewer shown
 
 ### Requirement: Reviewer-neutral fallback and unavailable state
 
-Spec-review admission SHALL use the existing spec-review preference and fallback order and accept a
-valid verdict from the actual callable reviewer. A reviewer is callable only on the session-effective
-tool surface. If no candidate is callable or every candidate fails before a verdict, admission is
-`unavailable`; availability failure MUST NOT create PASS.
+The Host SHALL use the existing spec-review preference and fallback order, accepting a valid verdict
+from the actual callable reviewer. Callability SHALL use the session's effective tool surface. If no
+candidate is callable or all candidates fail before a verdict, the session overlay is `unavailable`;
+availability failure MUST NOT create canonical PASS.
 
 #### Scenario: Preferred reviewer unavailable
 
 - **WHEN** the preferred reviewer tool is not callable but a later fallback returns valid PASS
-- **THEN** admission accepts the fallback reviewer and records the actual reviewer
+- **THEN** canonical admission accepts the fallback reviewer and records the actual reviewer
 
-#### Scenario: All reviewers unavailable
+#### Scenario: All reviewers unavailable for the session
 
-- **WHEN** no candidate reviewer tool is callable for the session
-- **THEN** admission is `unavailable` and no PASS is recorded
+- **WHEN** no candidate reviewer tool is callable on the session's effective surface
+- **THEN** the session overlay is `unavailable` and no PASS is recorded
 
 #### Scenario: Reviewer fails before verdict
 
 - **WHEN** every attempted reviewer fails technically before returning a verdict
-- **THEN** admission is `unavailable` and no PASS is recorded
+- **THEN** the session overlay is `unavailable` and no PASS is recorded
 
 #### Scenario: Findings keep the reviewer
 
 - **WHEN** a reviewer returns a valid FINDINGS verdict
-- **THEN** admission is `findings` and the same reviewer is used for the repair round
+- **THEN** canonical admission is `findings` and the same reviewer is used for the repair round
 
 ### Requirement: Controlled publication before visible output
 
-While a bound session has a change whose admission is not current PASS, the Host SHALL buffer its
-ordinary model stream before client publication. After the attempt finishes, current PASS releases
-the original chunks; otherwise tool-call blocks may run, text and reasoning MUST NOT reach the user,
-and a deterministic notice plus turn steer SHALL direct the session to review.
+The Host SHALL buffer ordinary model streams for bound interactive author sessions before client
+publication. After finish it SHALL re-evaluate admission: current canonical PASS releases original
+chunks; otherwise tool-call blocks may run while text and reasoning are withheld, and a
+state-specific deterministic notice plus turn steer SHALL direct the next action. The unavailable
+draft-discussion mode in the next requirement is the only exception.
 
-#### Scenario: Text-only attempt before PASS
+#### Scenario: Incomplete plan steers to complete it
 
-- **WHEN** a bound session produces a text-only model response while admission is `pending`
-- **THEN** the response text does not reach the client, a deterministic review notice is shown, and the turn continues with a steer to run the reviewer
+- **WHEN** a bound author session tries to end with text while canonical admission is `incomplete`
+- **THEN** its text is withheld, a plan-incomplete notice is shown, and the steer asks for the full plan without starting a reviewer
+
+#### Scenario: Ready plan steers to review
+
+- **WHEN** canonical admission is `pending` or `stale`
+- **THEN** text and reasoning are withheld, a review notice is shown, and the steer asks for the configured independent reviewer on the current plan
+
+#### Scenario: Review in progress does not steer again
+
+- **WHEN** the session overlay is `reviewing`
+- **THEN** text and reasoning are withheld and no duplicate reviewer steer or review call is started
+
+#### Scenario: Findings steer repair
+
+- **WHEN** canonical admission is `findings` and the author produces text at the end of a step
+- **THEN** the text is withheld and the steer asks to repair the findings and re-review with the same reviewer
 
 #### Scenario: Tool-call step before PASS
 
-- **WHEN** a bound session calls a reviewer tool while admission is not PASS
+- **WHEN** a bound session calls a planning or reviewer tool while canonical admission is not PASS
 - **THEN** the tool call executes and any accompanying text or reasoning is withheld
 
 #### Scenario: Current pass releases output
 
-- **WHEN** the stream finishes while admission is current PASS
+- **WHEN** the stream finishes while canonical admission is current PASS
 - **THEN** the original chunks are released unchanged
 
 #### Scenario: Plan changes during generation
 
-- **WHEN** another session edits a plan input while a response is buffered and stales the PASS before release
-- **THEN** the buffered text is withheld and the gate applies the non-PASS response
+- **WHEN** another session edits a plan input while a response is buffered and stales PASS before release
+- **THEN** the buffered text is withheld and non-PASS handling applies
 
 #### Scenario: Unrelated session and auxiliary call
 
-- **WHEN** a session not bound to an unreviewed change or an auxiliary-purpose model call runs
-- **THEN** its stream is not gated by this change
+- **WHEN** a session is not bound to the change or an auxiliary-purpose model call runs
+- **THEN** its stream is not gated by this admission
 
 #### Scenario: Cancellation and unload
 
 - **WHEN** a buffered stream is cancelled or the plugin unloads before release
 - **THEN** the buffer is discarded and no late chunk reaches the client
 
-### Requirement: Unavailable draft discussion stays honest
+### Requirement: Unavailable draft discussion is not handoff
 
-When no reviewer route is callable, the Host SHALL keep admission `unavailable` and allow ordinary
-draft-discussion text prefixed with a deterministic notice that review is not completed. Plan
-handoff and Apply MUST remain closed; no PASS may be synthesized. A later callable reviewer SHALL
-return the change to pending review.
+When the session overlay is `unavailable`, the Host SHALL enter labelled draft-discussion mode:
+text-only replies are released only with the deterministic notice «Ревью не завершено» and are never
+classified as an approved plan or handoff. Plan tabs, Apply, handoff controls and managed
+implementation writes SHALL stay closed, and any attempt to publish, apply or implement MUST be
+refused. A later callable reviewer returns to review; no PASS is synthesized.
 
-#### Scenario: Draft discussion while unavailable
+#### Scenario: Discussion question is answered
 
-- **WHEN** admission is `unavailable` and the user asks about the draft
-- **THEN** the model's discussion text is released with a leading review-not-completed notice
+- **WHEN** the session overlay is `unavailable` and the user asks about the draft
+- **THEN** the reply is released with the leading review-not-completed notice and is marked as draft discussion
+
+#### Scenario: Discussion is not plan handoff
+
+- **WHEN** the model's draft reply says the plan is ready or proposes to implement
+- **THEN** the Host still classifies the message as draft discussion, keeps plan handoff and Apply closed, and does not transition to PASS
+
+#### Scenario: Handoff or implementation attempt refused
+
+- **WHEN** a draft-discussion response attempts a plan handoff control, Apply or a managed implementation write
+- **THEN** the Host refuses the action and keeps the session overlay `unavailable`
 
 #### Scenario: Apply stays closed while unavailable
 
-- **WHEN** admission is `unavailable`
-- **THEN** the change is not ready to apply and the Apply action remains disabled
+- **WHEN** canonical admission is not PASS and the session overlay is `unavailable`
+- **THEN** the change is not ready to apply and Apply remains disabled and inert
 
 #### Scenario: Reviewer becomes available later
 
 - **WHEN** a reviewer route becomes callable and the session starts it
-- **THEN** admission returns to `reviewing` or `pending` and can become `pass` only with a valid current verdict
+- **THEN** the session overlay becomes `reviewing` and only a valid current verdict can make canonical admission `pass`
 
 ### Requirement: Implementation guard before PASS
 
-Before current PASS, the Host SHALL deny managed file-mutation tool calls outside the change's
-planning directory and `reviews/` for a bound session while allowing planning writes and reads. The
-guard SHALL apply to delegated sessions bound to the same change workspace and MUST name the missing
-review in the denial.
+Before canonical PASS, the Host SHALL deny managed file-mutation tool calls (`write`, `edit`,
+`apply_patch`) outside the change's planning directory and `reviews/` for bound author and delegated
+implementer sessions while allowing planning writes and reads. A reviewer child attempting a
+managed write is also denied. The denial MUST name the missing review.
 
 #### Scenario: Direct implementation write denied
 
-- **WHEN** a bound session calls a managed file-mutation tool for a path outside the change planning directory before PASS
+- **WHEN** a bound author session calls a managed file-mutation tool for a path outside the change planning directory before PASS
 - **THEN** the Host denies the call with the missing review as the reason
 
 #### Scenario: Planning write allowed
@@ -206,44 +265,87 @@ review in the denial.
 - **WHEN** a bound session writes proposal, design, specs, tasks or review records before PASS
 - **THEN** the call is allowed
 
-#### Scenario: Delegated session inherits the guard
+#### Scenario: Delegated implementer inherits the guard
 
-- **WHEN** a delegated session works in the same change workspace before PASS
+- **WHEN** a delegated implementer session inherits its parent's specific change binding before PASS
 - **THEN** its managed file-mutation calls outside planning paths are denied
+
+#### Scenario: Reviewer child cannot write
+
+- **WHEN** a reviewer child bound to a review run calls a managed file-mutation tool
+- **THEN** the call is denied
 
 #### Scenario: PASS permits implementation
 
-- **WHEN** the change has a current PASS
+- **WHEN** the change has a current canonical PASS
 - **THEN** managed implementation file calls are no longer denied by this guard
 
-### Requirement: Session binding and lifecycle
+### Requirement: Early session binding and roles
 
-The Host SHALL bind session authors from durable write evidence and rebuild bindings from the
-session log after reload; delegated sessions in the change workspace inherit the active change
-binding. It SHALL isolate concurrent sessions, release listeners and buffers on unload or reload,
-and never leak one session's admission or output to another.
+The Host SHALL bind a session before its first model output or managed tool action that can touch a
+plan, using durable workflow intent, an explicit change reference, a single-match change worktree,
+or read/write intent. Bindings SHALL name a specific change or pending new change and a role; a
+child inherits only its parent's specific change, and a reviewer attempt marks its child as reviewer.
+A multi-change workspace MUST NOT bind every active change.
 
-#### Scenario: Two authoring sessions stay isolated
+#### Scenario: First plan generation is already bound
 
-- **WHEN** two sessions in one workspace author different changes and one is gated
-- **THEN** only the affected session's plan output is withheld and the other session's output and admission remain independent
+- **WHEN** a session enters Propose and its first generation contains plan text and a plan-write call for a new change
+- **THEN** the session is already bound to pending new change before that output and the write runs only after the publication gate has evaluated it
 
-#### Scenario: External edit stales another session
+#### Scenario: Existing change is bound before implementation
 
-- **WHEN** another session edits a reviewed plan and invalidates its PASS
-- **THEN** the authoring session's next release sees the stale admission
+- **WHEN** a session reads an existing unreviewed change and then tries to edit source code
+- **THEN** the read/intent binds the specific change before the edit guard evaluates that edit
+
+#### Scenario: Two authors stay isolated
+
+- **WHEN** two sessions in one workspace author different changes
+- **THEN** each binding names only its own change and neither inherits the other's gate
+
+#### Scenario: Reviewer child is not text-gated
+
+- **WHEN** a bound parent starts a fresh reviewer child for its change
+- **THEN** the reviewer child is bound as reviewer for that review run, returns its verdict to the parent without the user text gate, and the parent remains gated until PASS
+
+#### Scenario: Generic child is not a reviewer
+
+- **WHEN** a bound parent starts a non-review subagent for the same change
+- **THEN** the child inherits the implementer role and implementation guard but not the reviewer role
+
+#### Scenario: Reload rebuilds binding
+
+- **WHEN** a session resumes after host reload with binding and plan writes in its log
+- **THEN** its specific change and role are rebuilt before the next model response is evaluated
+
+#### Scenario: Archive clears binding
+
+- **WHEN** the bound change is archived or disappears
+- **THEN** the binding is removed and pending buffered responses are released or discarded without gating a reused session id
+
+### Requirement: Multi-session lifecycle and load
+
+The Host SHALL isolate concurrent sessions, release listeners and buffers on unload or reload,
+rebuild bindings from durable logs and parent/reviewer records, and never leak admission, buffers or
+output across sessions. The full-lifecycle multi-session load scenario from the proposal SHALL be
+reproducible and verified.
 
 #### Scenario: Reviewer child runs while parent is held
 
-- **WHEN** a bound parent starts a fresh independent reviewer child while its own text output is withheld
-- **THEN** the reviewer child runs without inheriting the parent's text gate and its verdict returns to the parent
+- **WHEN** a bound parent starts a reviewer child while its own text output is withheld
+- **THEN** the reviewer child runs and its verdict returns to the parent without deadlock or leaked text
+
+#### Scenario: External edit stales another session
+
+- **WHEN** another session edits an allowlisted plan input and invalidates its PASS
+- **THEN** the authoring session's next release and the panel see the stale canonical admission
 
 #### Scenario: Full-lifecycle multi-session load
 
 - **WHEN** one workspace runs two authoring sessions, an unrelated session, a reviewer child, an external plan edit, plugin unload and reload, and one completed archive
 - **THEN** attribution, staleness, gating, tool execution and buffered output never cross sessions or deadlock, and all listeners and pending buffers are released or rebuilt correctly
 
-#### Scenario: Reconnect rebuilds binding
+#### Scenario: Unload mid-stream
 
-- **WHEN** a session resumes after host reload with plan writes in its log
-- **THEN** its change binding is rebuilt before the next model response is released
+- **WHEN** the plugin unloads while a response is buffered
+- **THEN** no late chunk is released and re-enabling starts with clean buffers
