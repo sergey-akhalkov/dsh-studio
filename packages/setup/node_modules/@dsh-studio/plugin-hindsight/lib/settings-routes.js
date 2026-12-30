@@ -366,3 +366,17 @@ export function registerHindsightSettingsRoutes(ctx, workflow, options = {}) {
     }
     return true;
 }
+/**
+ * Register routes immediately when the Host web server is present, or wait for
+ * the live webServer service when the plugin starts before that service.
+ */
+export function registerHindsightSettingsRoutesWhenAvailable(ctx, workflow, options = {}) {
+    if (registerHindsightSettingsRoutes(ctx, workflow, options))
+        return;
+    const inject = ctx.inject;
+    if (typeof inject !== 'function')
+        return;
+    inject.call(ctx, ['webServer'], (scope) => {
+        registerHindsightSettingsRoutes(scope, workflow, options);
+    });
+}

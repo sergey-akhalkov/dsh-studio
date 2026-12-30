@@ -11,6 +11,7 @@ import {
   HINDSIGHT_ROUTES,
   HindsightSettingsRoutes,
   registerHindsightSettingsRoutes,
+  registerHindsightSettingsRoutesWhenAvailable,
 } from '../lib/index.js'
 import { makeWorkflowHarness, VALID_SETTINGS } from './settings-harness.js'
 
@@ -593,5 +594,33 @@ describe('Hindsight authenticated Host routes', () => {
       effect: () => undefined,
     }
     expect(registerHindsightSettingsRoutes(headless as never, h.workflow)).toBe(false)
+
+    let lateRegister: ((scope: never) => void) | undefined
+    const waiting = {
+      get: () => undefined,
+      inject(names: string[], callback: (scope: never) => void) {
+        if (names.includes('webServer')) lateRegister = callback
+      },
+    }
+    registerHindsightSettingsRoutesWhenAvailable(waiting as never, h.workflow)
+    expect(lateRegister).toBeDefined()
+    const latePaths: string[] = []
+    if (lateRegister !== undefined) {
+      lateRegister({
+        get(name: string) {
+          if (name !== 'webServer') return undefined
+          return {
+            register(route: { readonly path: string }) {
+              latePaths.push(route.path)
+              return () => undefined
+            },
+          }
+        },
+        effect(callback: () => (() => void) | undefined) {
+          callback()
+        },
+      } as never)
+    }
+    expect(latePaths).toContain(HINDSIGHT_ROUTES.status)
   })
 })
