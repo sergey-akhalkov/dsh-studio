@@ -21,6 +21,7 @@ import {
 import { invalidateOpenSpecCli, withOpenSpecCli } from '../src/host/cli-context.ts'
 import { CHANGES_ROUTE, registerChangeRoute, SPECS_ROUTE } from '../src/host/index.ts'
 import { ReviewGate } from '../src/host/review-gate.ts'
+import { readStable, WorkspaceReads } from '../src/host/workspace-reads.ts'
 import { testRuntime } from './helpers/runtime.ts'
 
 const SELECTION = {
@@ -1197,6 +1198,28 @@ describe('change list route', () => {
     const second = await read('&fresh=1', 1)
     expect(second.version).toBe(1)
     expect(second.changes[0]).toMatchObject({ completedTasks: 1, phase: 'planning' })
+  })
+
+  it('never labels a value from a changed workspace version as current after repeated invalidations', async () => {
+    const reads = new WorkspaceReads()
+    let runs = 0
+    const seen: number[] = []
+    const result = await readStable(
+      reads,
+      'w',
+      async (fresh) => {
+        runs += 1
+        expect(fresh).toBe(runs === 1)
+        const version = reads.versionOf('w')
+        seen.push(version)
+        if (runs <= 2) reads.invalidate('w')
+        return { completed: runs, version }
+      },
+      true,
+    )
+    expect(runs).toBe(3)
+    expect(seen).toEqual([0, 1, 2])
+    expect(result).toEqual({ version: 2, value: { completed: 3, version: 2 } })
   })
 
   it('scopes each session to its own workspace', async () => {

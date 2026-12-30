@@ -1422,6 +1422,76 @@ describe('spec-review gate in change detail and cards', () => {
     body.destroy()
   })
 
+  it('starts the review workflow from the panel retry action', async () => {
+    const calls: Array<{ url: string; method: string; body?: string }> = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        calls.push({
+          url: String(url),
+          method: init?.method ?? 'GET',
+          ...(typeof init?.body === 'string' ? { body: init.body } : {}),
+        })
+        if (init?.method === 'POST') return response({ ok: true, overlay: 'reviewing' })
+        return response({
+          change: {
+            ...FULL,
+            review: { ...PENDING_REVIEW, overlay: 'unavailable', effective: 'unavailable' },
+          },
+          workspace: 'w',
+          version: 0,
+        })
+      }),
+    )
+    const composer = {
+      draft: '',
+      draftRev: 1,
+      phase: 'plain',
+      attachmentIds: [] as unknown[],
+      occurrences: [] as unknown[],
+    }
+    const writes: string[] = []
+    const submits: string[] = []
+    const facade = {
+      setDraft(text: string) {
+        composer.draft = text
+        composer.draftRev += 1
+        writes.push(text)
+      },
+      state: { getSnapshot: () => ({ ...composer }) },
+      actions: {
+        setDraft(text: string) {
+          facade.setDraft(text)
+        },
+        submit() {
+          submits.push(composer.draft)
+        },
+        captureInsertion: () => ({ draftRev: composer.draftRev }),
+      },
+    }
+    const handoff = createHandoff(
+      { scope: (id: string) => (id === 's1' ? { remote: {} } : undefined) },
+      { input: { for: () => facade } },
+      { openResource: () => {} },
+    )
+    const tab = fakeTab(changeAddress('add-auth'))
+    const body = mount(ChangeBody as never, changeProps({ tab: tab.tab, handoff }) as never)
+    body.render()
+    await settle()
+    body.render()
+    const view = ChangeView(viewProps(body.tree, ChangeView) as never)
+    click(buttonByText(view, 'review.retry') as Found)
+    await settle()
+    expect(
+      calls.some((call) => call.method === 'POST' && call.body?.includes('retry-review')),
+    ).toBe(true)
+    expect(writes).toHaveLength(1)
+    expect(writes[0]).toContain('add-auth')
+    expect(writes[0]).toContain('independent spec review')
+    expect(submits).toEqual([writes[0]])
+    body.destroy()
+  })
+
   it('offers draft discussion and retry when the session overlay is unavailable', () => {
     const actions: string[] = []
     const unavailableReview = {
@@ -2245,6 +2315,72 @@ describe('OpenSpec panel composer handoff', () => {
     expect(drafts).toEqual(['/openspec-apply-change add-auth'])
     expect(submits).toEqual([])
     expect(() => handoff.draft('closed', applyDraft('add-auth'))).toThrow(/not open/)
+  })
+
+  it('submits a retry prompt only in a free composer and appends it to an occupied draft', async () => {
+    const writes: string[] = []
+    const submits: string[] = []
+    const appended: Array<{ binding: unknown; prompt: string; when: string | undefined }> = []
+    let composer = {
+      draft: '',
+      draftRev: 1,
+      phase: 'plain',
+      attachmentIds: [] as unknown[],
+      occurrences: [] as unknown[],
+    }
+    const facade = {
+      setDraft(text: string) {
+        composer = { ...composer, draft: text, draftRev: composer.draftRev + 1 }
+        writes.push(text)
+      },
+      state: { getSnapshot: () => ({ ...composer }) },
+      actions: {
+        setDraft(text: string) {
+          facade.setDraft(text)
+        },
+        submit() {
+          submits.push(composer.draft)
+        },
+        captureInsertion: () => ({ draftRev: composer.draftRev }),
+      },
+    }
+    const handoff = createHandoff(
+      {
+        scope: (id) => (id === 's1' ? { remote: {} } : undefined),
+        binding: () => 'binding-1',
+      },
+      {
+        input: {
+          for: () => facade,
+          requestDraftInitialization(binding, options) {
+            appended.push({
+              binding,
+              prompt: options.prompt,
+              when: options.whenDraftExists,
+            })
+            composer = {
+              ...composer,
+              draft: `${composer.draft}${options.prompt}`,
+              draftRev: composer.draftRev + 1,
+            }
+            return 'applied'
+          },
+        },
+      },
+      { openResource: () => {} },
+    )
+    handoff.startReview?.('s1', 'run review')
+    await settle()
+    expect(writes).toEqual(['run review'])
+    expect(submits).toEqual(['run review'])
+
+    composer = { ...composer, draft: 'my own notes', draftRev: composer.draftRev + 1 }
+    handoff.startReview?.('s1', 'run review')
+    await settle()
+    expect(appended).toEqual([{ binding: 'binding-1', prompt: '\nrun review', when: 'append' }])
+    expect(submits).toEqual(['run review'])
+    expect(composer.draft).toBe('my own notes\nrun review')
+    expect(writes).toEqual(['run review'])
   })
 
   it('fills the exact explore and propose drafts from the mounted root without submitting', async () => {

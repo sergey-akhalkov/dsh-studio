@@ -47,10 +47,13 @@ function mount<P>(component: (props: P) => unknown, initialProps: P): Mounted<P>
   let cursor = 0
   let props = initialProps
   let tree: unknown
+  let calls: string[] = []
+  let hookSignature: string | undefined
   const same = (a: readonly unknown[], b: readonly unknown[]): boolean =>
     a.length === b.length && a.every((value, index) => Object.is(value, b[index]))
   const hooks: HooksFace = {
     useState<T>(initial: T): [T, (next: T | ((previous: T) => T)) => void] {
+      calls.push('state')
       const index = cursor++
       if (!(index in states)) states[index] = initial
       return [
@@ -62,14 +65,17 @@ function mount<P>(component: (props: P) => unknown, initialProps: P): Mounted<P>
       ]
     },
     useEffect(callback, deps) {
+      calls.push('effect')
       pending.push({ ...(deps === undefined ? {} : { deps }), run: callback })
     },
     useRef<T>(initial: T): { current: T } {
+      calls.push('ref')
       const index = cursor++
       if (!(index in refs)) refs[index] = { current: initial }
       return refs[index] as { current: T }
     },
     useMemo<T>(factory: () => T, deps: readonly unknown[]): T {
+      calls.push('memo')
       const index = cursor++
       const previous = memos[index]
       if (previous === undefined || !same(previous.deps, deps)) {
@@ -82,8 +88,14 @@ function mount<P>(component: (props: P) => unknown, initialProps: P): Mounted<P>
     if (next !== undefined) props = next
     cursor = 0
     pending = []
+    calls = []
     active.hooks = hooks
     tree = component(props)
+    const signature = calls.join('>')
+    if (hookSignature === undefined) hookSignature = signature
+    else if (hookSignature !== signature) {
+      throw new Error(`Hook order changed between renders: ${hookSignature} -> ${signature}`)
+    }
     for (let index = 0; index < pending.length; index += 1) {
       const nextEffect = pending[index]
       if (nextEffect === undefined) continue
@@ -407,7 +419,7 @@ describe('OpenSpec life line component', () => {
     view.destroy()
   })
 
-  it('starts the review workflow from retry and never replaces an occupied draft', async () => {
+  it('starts the review workflow from retry when the composer is free', async () => {
     vi.useFakeTimers()
     const { client } = await importClient()
     const current = snapshot({
@@ -429,18 +441,38 @@ describe('OpenSpec life line component', () => {
         return current
       }),
     )
-    const drafts: string[] = []
-    const setDraft = vi.fn()
-    const submit = vi.fn()
-    let input = { draft: '', phase: 'plain' }
-    const view = mount(client.OpenSpecLifeLine, {
-      sessionId: 's1',
-      t,
-      handoff: { draft: (_sessionId: string, text: string) => drafts.push(text), open: () => {} },
-      inputActions: { setDraft, submit },
-      useInput: (select: (state: { draft: string; phase: string }) => unknown): unknown =>
-        select(input),
-    } as never)
+    const composer = {
+      draft: '',
+      draftRev: 1,
+      phase: 'plain',
+      attachmentIds: [] as unknown[],
+      occurrences: [] as unknown[],
+    }
+    const writes: string[] = []
+    const submits: string[] = []
+    const facade = {
+      setDraft(text: string) {
+        composer.draft = text
+        composer.draftRev += 1
+        writes.push(text)
+      },
+      state: { getSnapshot: () => ({ ...composer }) },
+      actions: {
+        setDraft(text: string) {
+          facade.setDraft(text)
+        },
+        submit() {
+          submits.push(composer.draft)
+        },
+        captureInsertion: () => ({ draftRev: composer.draftRev }),
+      },
+    }
+    const handoff = client.createHandoff(
+      { scope: (id: string) => (id === 's1' ? { remote: {} } : undefined) },
+      { input: { for: () => facade } },
+      { openResource: () => {} },
+    )
+    const view = mount(client.OpenSpecLifeLine, { sessionId: 's1', t, handoff } as never)
     view.render()
     await vi.advanceTimersByTimeAsync(0)
     view.render()
@@ -449,19 +481,81 @@ describe('OpenSpec life line component', () => {
     expect(
       calls.some((call) => call.method === 'POST' && call.body?.includes('retry-review')),
     ).toBe(true)
-    expect(setDraft).toHaveBeenCalledTimes(1)
-    expect(String(setDraft.mock.calls[0]?.[0])).toContain('independent spec review')
-    expect(submit).toHaveBeenCalledTimes(1)
-    expect(drafts).toEqual([])
+    expect(writes).toHaveLength(1)
+    expect(writes[0]).toContain('add-auth')
+    expect(writes[0]).toContain('independent spec review')
+    expect(submits).toEqual([writes[0]])
+    view.destroy()
+  })
 
-    input = { draft: 'my own notes', phase: 'plain' }
+  it('keeps a draft typed while the retry request is pending and fills the review prompt without submitting', async () => {
+    vi.useFakeTimers()
+    const { client } = await importClient()
+    const current = snapshot({
+      change: {
+        ...CHANGE_ROW,
+        review: { ...PENDING_REVIEW, overlay: 'unavailable', effective: 'unavailable' },
+      },
+    })
+    let resolvePost: ((response: Response) => void) | undefined
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string, init?: RequestInit) => {
+        if (init?.method === 'POST') {
+          return new Promise<Response>((resolve) => {
+            resolvePost = resolve
+          })
+        }
+        return Promise.resolve(current)
+      }),
+    )
+    const composer = {
+      draft: '',
+      draftRev: 1,
+      phase: 'plain',
+      attachmentIds: [] as unknown[],
+      occurrences: [] as unknown[],
+    }
+    const writes: string[] = []
+    const submits: string[] = []
+    const facade = {
+      setDraft(text: string) {
+        composer.draft = text
+        composer.draftRev += 1
+        writes.push(text)
+      },
+      state: { getSnapshot: () => ({ ...composer }) },
+      actions: {
+        setDraft(text: string) {
+          facade.setDraft(text)
+        },
+        submit() {
+          submits.push(composer.draft)
+        },
+        captureInsertion: () => ({ draftRev: composer.draftRev }),
+      },
+    }
+    const handoff = client.createHandoff(
+      { scope: (id: string) => (id === 's1' ? { remote: {} } : undefined) },
+      { input: { for: () => facade } },
+      { openResource: () => {} },
+    )
+    const view = mount(client.OpenSpecLifeLine, { sessionId: 's1', t, handoff } as never)
+    view.render()
+    await vi.advanceTimersByTimeAsync(0)
     view.render()
     click(button(view.tree, 'review.retry'))
     await vi.advanceTimersByTimeAsync(0)
-    expect(setDraft).toHaveBeenCalledTimes(1)
-    expect(submit).toHaveBeenCalledTimes(1)
-    expect(drafts).toHaveLength(1)
-    expect(drafts[0]).toContain('independent spec review')
+    expect(resolvePost).toBeDefined()
+    composer.draft = 'my own notes'
+    composer.draftRev += 1
+    resolvePost?.(jsonResponse({ ok: true, overlay: 'reviewing' }))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(submits).toEqual([])
+    expect(writes).toHaveLength(1)
+    expect(writes[0]).toContain('my own notes')
+    expect(writes[0]).toContain('independent spec review')
+    expect(writes[0]).not.toBe('my own notes')
     view.destroy()
   })
 

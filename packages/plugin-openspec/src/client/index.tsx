@@ -173,11 +173,37 @@ interface AgentContextLike {
 
 interface Sessions {
   scope(id: string): AgentContextLike | undefined
+  binding?(id: string): unknown
+}
+
+interface ComposerSnapshot {
+  readonly draft: string
+  readonly draftRev: number
+  readonly phase: string
+  readonly attachmentIds: readonly unknown[]
+  readonly occurrences: readonly unknown[]
+}
+
+interface ComposerInputFacade {
+  setDraft(text: string): void
+  readonly state?: { getSnapshot(): ComposerSnapshot }
+  readonly actions?: {
+    setDraft(text: string): void
+    submit(): void
+    captureInsertion(): { readonly draftRev: number }
+  }
 }
 
 interface Conversation {
   readonly input: {
-    for(actx: AgentContextLike): { setDraft(text: string): void }
+    for(actx: AgentContextLike): ComposerInputFacade
+    requestDraftInitialization?(
+      binding: unknown,
+      options: {
+        readonly prompt: string
+        readonly whenDraftExists?: 'replace' | 'append' | 'keep'
+      },
+    ): 'applied' | 'preserved' | 'blocked'
   }
 }
 
@@ -449,6 +475,8 @@ const noResource: UseResource = () => ({ status: 'none' })
 export interface PanelHandoff {
   draft(sessionId: string, text: string): void
   open(address: string): void
+  /** Submit a review continuation in an idle empty composer, otherwise append it without replacing the draft. */
+  startReview?(sessionId: string, text: string): void
 }
 
 interface GuideEntry {
@@ -549,26 +577,9 @@ export function registerPanel(ctx: ClientContext): void {
   )
   ctx.effect(() =>
     slots.inject('conversation.input.dock', () =>
-      slots.register({ name: 'conversation.input.dock', key: OPENSPEC_ID, locale: NS }, (props) => {
-        const dockProps = props as unknown as {
-          readonly inputActions?: {
-            readonly setDraft: (text: string) => void
-            readonly submit: () => void
-          }
-          readonly useInput?: (
-            select: (state: { readonly draft: string; readonly phase: string }) => unknown,
-          ) => unknown
-        }
-        return (
-          <OpenSpecLifeLine
-            sessionId={props.sessionId}
-            t={props.t ?? t}
-            handoff={handoff}
-            inputActions={dockProps.inputActions}
-            useInput={dockProps.useInput}
-          />
-        )
-      }),
+      slots.register({ name: 'conversation.input.dock', key: OPENSPEC_ID, locale: NS }, (props) => (
+        <OpenSpecLifeLine sessionId={props.sessionId} t={props.t ?? t} handoff={handoff} />
+      )),
     ),
   )
   ctx.effect(() =>
@@ -1065,7 +1076,61 @@ export function createHandoff(
     open(address) {
       sidebarRight.openResource(address)
     },
+    startReview(sessionId, text) {
+      const actx = sessions?.scope(sessionId)
+      if (actx === undefined || conversation === undefined) return
+      const input = conversation.input.for(actx)
+      const snapshot = input.state?.getSnapshot()
+      const actions = input.actions
+      if (snapshot === undefined || actions === undefined) {
+        input.setDraft(text)
+        return
+      }
+      const free =
+        snapshot.draft.trim() === '' &&
+        snapshot.attachmentIds.length === 0 &&
+        snapshot.occurrences.length === 0 &&
+        snapshot.phase === 'plain'
+      if (free) {
+        if (actions.captureInsertion().draftRev !== snapshot.draftRev) return
+        actions.setDraft(text)
+        queueMicrotask(() => {
+          const current = input.state?.getSnapshot()
+          if (current?.phase === 'plain' && current.draft === text) actions.submit()
+        })
+        return
+      }
+      const binding = sessions?.binding?.(sessionId)
+      const append = conversation.input.requestDraftInitialization
+      if (append !== undefined && binding !== undefined) {
+        try {
+          const outcome = append.call(conversation.input, binding, {
+            prompt: snapshot.draft !== '' && !snapshot.draft.endsWith('\n') ? `\n${text}` : text,
+            whenDraftExists: 'append',
+          })
+          if (outcome !== 'blocked') return
+        } catch {
+          // Fall through to the plain-text append below.
+        }
+      }
+      if (
+        snapshot.attachmentIds.length === 0 &&
+        snapshot.occurrences.length === 0 &&
+        snapshot.phase === 'plain'
+      ) {
+        input.setDraft(
+          snapshot.draft !== '' && !snapshot.draft.endsWith('\n')
+            ? `${snapshot.draft}\n${text}`
+            : `${snapshot.draft}${text}`,
+        )
+      }
+    },
   }
+}
+
+/** The one continuation prompt that starts the configured independent spec review. */
+function reviewPrompt(change: string): string {
+  return `Continue the OpenSpec change ${change}: run the configured independent spec review for the current plan and return the verdict.`
 }
 
 /**
@@ -1140,6 +1205,7 @@ export function OpenSpecTab(props: TabBodyProps): ReactNode {
         t={t}
         draft={draft}
         open={open}
+        handoff={props.handoff}
         useResource={props.useResource}
       />
     )
@@ -2959,6 +3025,7 @@ interface ChangeBodyProps extends DraftAndOpen {
   readonly archived?: boolean
   readonly initialArtifact?: ArtifactKind
   readonly useResource?: UseResource
+  readonly handoff?: PanelHandoff
 }
 
 /** Change container: one read, artifact selection kept in this body. */
@@ -2971,6 +3038,8 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
   // with the new header instead of a deferred part that may fail.
   const selected = useRef<ArtifactKind | undefined>(props.initialArtifact)
   selected.current = artifact ?? props.initialArtifact
+  const sessionRef = useRef(sessionId)
+  sessionRef.current = sessionId
   const read = useChangeRead({
     sessionId,
     fast: (fresh, requested) =>
@@ -3129,8 +3198,18 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
             onApply={() => draft(applyDraft(change.name))}
             onRepairFindings={() => draft(repairDraft('repair-findings', change.name))}
             onReviewAction={(action) => {
+              const origin = sessionId
               void requestReviewAction(sessionId, change.name, action).then(
-                () => read.reload('verify'),
+                () => {
+                  if (action === 'retry-review' && sessionRef.current === origin) {
+                    if (props.handoff?.startReview !== undefined) {
+                      props.handoff.startReview(origin, reviewPrompt(change.name))
+                    } else {
+                      draft(reviewPrompt(change.name))
+                    }
+                  }
+                  read.reload('verify')
+                },
                 () => {},
               )
             }}
@@ -5166,13 +5245,6 @@ export interface OpenSpecLifeLineProps {
   readonly sessionId: string
   readonly t: Translate
   readonly handoff?: PanelHandoff
-  readonly inputActions?: {
-    readonly setDraft: (text: string) => void
-    readonly submit: () => void
-  }
-  readonly useInput?: (
-    select: (state: { readonly draft: string; readonly phase: string }) => unknown,
-  ) => unknown
 }
 
 type LifePhase = 'explore' | 'plan' | 'review' | 'implementation' | 'verification' | 'done'
@@ -5307,7 +5379,7 @@ function lifeAdmissionSignature(snapshot: Awaited<ReturnType<typeof requestLifeL
 
 /** Session-scoped OpenSpec life line contributed to the chat composer dock. */
 export function OpenSpecLifeLine(props: OpenSpecLifeLineProps): ReactNode {
-  const { sessionId, t, handoff, inputActions } = props
+  const { sessionId, t, handoff } = props
   useSessionHold(sessionId)
   const sessionRef = useRef(sessionId)
   sessionRef.current = sessionId
@@ -5356,23 +5428,10 @@ export function OpenSpecLifeLine(props: OpenSpecLifeLineProps): ReactNode {
   const change = session.change
   const name = change?.name ?? session.archivedChange ?? session.binding?.change
   const status = lifeStatusKey(state)
-  const inputState = props.useInput?.((value) => value) as
-    | { readonly draft?: string; readonly phase?: string }
-    | undefined
   const startReview = (originSession: string, originName: string): void => {
-    const prompt = `Continue the OpenSpec change ${originName}: run the configured independent spec review for the current plan and return the verdict.`
-    const canSubmit =
-      inputActions !== undefined &&
-      (inputState === undefined ||
-        ((inputState.draft ?? '') === '' && inputState.phase === 'plain'))
-    if (canSubmit) {
-      inputActions.setDraft(prompt)
-      queueMicrotask(() => {
-        if (sessionRef.current === originSession) inputActions.submit()
-      })
-    } else {
-      handoff?.draft(originSession, prompt)
-    }
+    const prompt = reviewPrompt(originName)
+    if (handoff?.startReview !== undefined) handoff.startReview(originSession, prompt)
+    else handoff?.draft(originSession, prompt)
   }
   const act = (action: ReviewAction): void => {
     if (name === undefined) return

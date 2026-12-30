@@ -23,6 +23,30 @@ export interface VersionedRead<T> {
   readonly value: T
 }
 
+/**
+ * Run a derived read at one stable workspace version. A version advance while
+ * the read runs makes the value unpaintable, so rerun against the new version
+ * instead of labelling stale data with a newer version.
+ */
+export async function readStable<T>(
+  reads: WorkspaceReads,
+  workspace: string,
+  run: (fresh: boolean) => Promise<T>,
+  fresh: boolean,
+  maxAttempts = 5,
+): Promise<VersionedRead<T>> {
+  let useFresh = fresh
+  for (let attempt = 0; ; attempt += 1) {
+    const version = reads.versionOf(workspace)
+    const value = await run(useFresh)
+    if (reads.versionOf(workspace) === version) return { version, value }
+    if (attempt >= maxAttempts - 1) {
+      throw new Error('The workspace kept changing while the read was being refreshed.')
+    }
+    useFresh = false
+  }
+}
+
 /** A stored value; only the current version is ever returned. */
 interface RetainedValue {
   readonly version: number

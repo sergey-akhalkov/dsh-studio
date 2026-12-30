@@ -60,7 +60,12 @@ import { buildOpenSpecRulebook } from './rulebook.js'
 import { OpenSpecRuntimeError, OpenSpecRuntimeManager } from './runtime.js'
 import { registerOpenSpecSkills } from './skills.js'
 import { observeWorkflowAvailability } from './workflows.js'
-import { type VersionedRead, type WorkspaceChangeRows, WorkspaceReads } from './workspace-reads.js'
+import {
+  readStable,
+  type VersionedRead,
+  type WorkspaceChangeRows,
+  WorkspaceReads,
+} from './workspace-reads.js'
 
 /**
  * OpenSpec plugin: manages a verified standalone OpenSpec CLI in a private
@@ -635,15 +640,7 @@ function routeRead<T>(
       freshRun = forcedReadReconciles(reads, workspace, request)
       if (freshRun) reads.invalidate(workspace, keep)
     }
-    const readCurrent = async (useFresh: boolean, attempt: number): Promise<VersionedRead<T>> => {
-      const version = reads.versionOf(workspace)
-      const value = await run(useFresh)
-      if (reads.versionOf(workspace) !== version && attempt < 1) {
-        return readCurrent(false, attempt + 1)
-      }
-      return { value, version: reads.versionOf(workspace) }
-    }
-    return readCurrent(freshRun, 0)
+    return readStable(reads, workspace, run, freshRun)
   }
   const params = new URL(request.url).searchParams
   const fresh = params.get('fresh') === '1'
