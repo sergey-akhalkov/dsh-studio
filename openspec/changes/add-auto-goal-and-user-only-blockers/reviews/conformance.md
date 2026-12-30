@@ -1,14 +1,14 @@
 # Conformance — add-auto-goal-and-user-only-blockers
 
-Reviewed tree: `f9effa557` (branch `auto-goal-user-blockers`; implementation through task 3.3).
+Reviewed tree: `a295bd230` (branch `auto-goal-user-blockers`; base merged from `origin/main` `03a42cec8`; fresh-validation repair `ce61a9899`; regenerated build `a295bd230`).
 
 ## Observed commands
 
 - `DSH_SKIP_UPDATE=1 pnpm exec vitest run packages/plugin-goal-loop/test` — 3 files, 43 tests passed: `runtime.test.ts` 34, `pre-step.integration.test.ts` 8, `full-lifecycle.integration.test.ts` 1 (5.25 s). Full-lifecycle recorded counts: model requests `root-a` 8, `root-b` 8, `side-child` 1; created goals `root-a` 2, `root-b` 1, `side-child` 0; goal rounds `root-a` `[1, 1]` across two goals, `root-b` `[1, 2]`; one context generation 1 → generation 2 restart.
 - `DSH_SKIP_UPDATE=1 pnpm exec vitest run packages/plugin-working-principles/test packages/plugin-openspec/test packages/plugin-refactoring/test packages/plugin-exploratory-testing/test packages/plugin-issue-triage/test` — 26 files, 614 tests passed.
 - `DSH_SKIP_UPDATE=1 pnpm exec vitest run scripts/test/fragments.test.ts scripts/test/generate.test.ts packages/plugin-session-retro/test/evidence.test.ts scripts/test/dogfood.test.ts scripts/test/validate-composition-defaults.test.ts packages/plugin-observability/test/rows.test.ts packages/plugin-observability/test/client.test.ts packages/plugin-observability/test/signal-map.test.ts` — 8 files, 308 tests passed.
-- `DSH_SKIP_UPDATE=1 pnpm build` + `DSH_SKIP_UPDATE=1 pnpm gen` — 26 packages built, 10 client bundles, 898 generated files; `pnpm gen:check` passed and working tree clean after generation.
-- `DSH_SKIP_UPDATE=1 pnpm validate:repo` — 2153 files, 26 plugin packages, no problems.
+- `DSH_SKIP_UPDATE=1 pnpm build` + `DSH_SKIP_UPDATE=1 pnpm gen` — 27 packages built, 10 client bundles, 928 generated files; `pnpm gen:check` passed and working tree clean after generation.
+- `DSH_SKIP_UPDATE=1 pnpm validate:repo` — 2230 files, 27 plugin packages, no problems.
 - `openspec validate add-auto-goal-and-user-only-blockers --strict` — valid.
 - `openspec list --specs` — lists active specs and does not include `goal-continuity`.
 
@@ -16,12 +16,14 @@ Reviewed tree: `f9effa557` (branch `auto-goal-user-blockers`; implementation thr
 
 Run on the pinned tree with `DSH_SKIP_UPDATE=1`:
 
-- `pnpm check` — passed: typecheck, lint, build, full Vitest (`289 passed | 1 skipped` files; `3777 passed | 5 skipped` tests).
-- `pnpm verify:changed` — passed on rerun: `verify:changed:static` and full affected suite (`289 passed | 1 skipped` files; `3777 passed | 5 skipped` tests). The first run hit an unrelated temp-directory cleanup race (`ENOTEMPTY`) in `packages/plugin-github-cli/test/index.test.ts`; the isolated test passed (`7/7`) and the full rerun passed.
-- `pnpm validate:repo` — 2153 files, 26 plugin packages, no problems.
-- `DSH_SKIP_UPDATE=1 pnpm build` — 26 packages, 10 client bundles; `git diff --exit-code` after build exited 0.
-- `pnpm gen:check` — 898 generated files match (26 plugins, 1 library).
+- `pnpm check` — passed: typecheck, lint, build, full Vitest (`297 passed | 1 skipped` files; `3798 passed | 5 skipped` tests).
+- `pnpm verify:changed` — passed: `verify:changed:static` and affected suite (shared inputs changed; full suite run).
+- `pnpm validate:repo` — 2230 files, 27 plugin packages, no problems.
+- `DSH_SKIP_UPDATE=1 pnpm build` — 27 packages, 10 client bundles; `git diff --exit-code` after build exited 0.
+- `pnpm gen:check` — 928 generated files match (27 plugins, 1 library).
 - `dsh.json` is unchanged (`runtime: 0.4.0-rc.1`, `enginesDsh: >=0.4.0-rc.1`); no existing DSH pin moved; the only added DSH manifest pins are test dependencies at `0.4.0-rc.1`.
+
+Integration review round 1 returned FINDINGS for cached repeated block verdicts; the cache and its state were removed in `ce61a9899`, generated output was rebuilt in `a295bd230`, and the fresh lane 1 review PASS (`reviews/lane-1.md` round 4) covers `a295bd230`.
 
 ## Delta requirements and scenarios
 
