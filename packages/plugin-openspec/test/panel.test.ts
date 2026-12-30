@@ -5532,16 +5532,17 @@ describe('OpenSpec panel snapshot paint', () => {
     }
     let archiveReads = 0
     let restReads = 0
+    let specsTotalReads = 0
     const fetchMock = vi.fn(async (url: string, _init?: { method?: string }) => {
       const target = String(url)
       if (target.includes('row=done-move')) {
         return response({ row: null, workspace: 'w', version: 1 })
       }
       if (target.includes('totals=1')) {
+        const specs = target.includes('segment=specs')
+        if (specs) specsTotalReads += 1
         return response({
-          counts: target.includes('segment=specs')
-            ? { capabilities: 0 }
-            : { archived: archived ? 1 : 0 },
+          counts: specs ? { capabilities: archived ? 2 : 1 } : { archived: archived ? 1 : 0 },
           pending: [],
           workspace: 'w',
           version: archived ? 1 : 0,
@@ -5552,7 +5553,7 @@ describe('OpenSpec panel snapshot paint', () => {
         return response({
           changes: [],
           archived: archived ? [archivedRow] : [],
-          counts: { active: 0, archived: archived ? 1 : 0, capabilities: 0 },
+          counts: { active: 0, archived: archived ? 1 : 0, capabilities: archived ? 2 : 1 },
           pending: [],
           workspace: 'w',
           version: archived ? 1 : 0,
@@ -5562,7 +5563,7 @@ describe('OpenSpec panel snapshot paint', () => {
         return response({
           changes: [],
           archived: archived ? [archivedRow] : [],
-          counts: { active: 0, archived: archived ? 1 : 0, capabilities: 0 },
+          counts: { active: 0, archived: archived ? 1 : 0, capabilities: archived ? 2 : 1 },
           pending: [],
           workspace: 'w',
           version: archived ? 1 : 0,
@@ -5597,7 +5598,7 @@ describe('OpenSpec panel snapshot paint', () => {
       return response({
         changes: archived ? [] : [activeRow],
         archived: [],
-        counts: { active: archived ? 0 : 1, archived: 0, capabilities: 0 },
+        counts: { active: archived ? 0 : 1, archived: 0, capabilities: archived ? 2 : 1 },
         pending: [],
         workspace: 'w',
         version: archived ? 1 : 0,
@@ -5659,8 +5660,19 @@ describe('OpenSpec panel snapshot paint', () => {
     first.render()
     second.render()
     capability.render()
+    await settle()
+    first.render()
+    second.render()
+    capability.render()
     expect(archiveReads).toBeGreaterThan(2)
     expect(restReads).toBeGreaterThan(1)
+    expect(specsTotalReads).toBeGreaterThan(0)
+    const firstLabels = (): string[] =>
+      (segmented(firstTree()).props.options as Array<{ label: string }>).map(
+        (option) => option.label,
+      )
+    expect(firstLabels()).toContain('Specs 2')
+    expect(firstLabels()).toContain('Archive 1')
     expect(
       (
         viewProps(second.tree, RootView).changes as {
@@ -5673,6 +5685,11 @@ describe('OpenSpec panel snapshot paint', () => {
     await settle()
     first.render()
     expect(textOf(firstTree())).toContain('2026-11-11-done-move')
+    chooseSegment(secondTree(), 'archive')
+    second.render()
+    await settle()
+    second.render()
+    expect(textOf(secondTree())).toContain('2026-11-11-done-move')
     ;(viewProps(capability.tree, CapabilityView).onSection as (next: string) => void)('history')
     capability.render()
     expect(textOf(CapabilityView(viewProps(capability.tree, CapabilityView) as never))).toContain(
@@ -11850,7 +11867,7 @@ describe('spec-review regression fixes', () => {
     await settle()
     body.render()
     expect(archiveCalls).toBeGreaterThan(archivesAfterSave)
-    expect(specsCalls).toBe(specsAfterSave)
+    expect(specsCalls).toBeGreaterThan(specsAfterSave)
     expect(labels()).toEqual(['Changes 0', 'Specs 3', 'Archive 2'])
     body.destroy()
   })
@@ -12165,6 +12182,14 @@ describe('section1 follow-up fixes', () => {
         archiveCalls += 1
         return response({
           counts: { archived: archiveCalls === 1 ? 1 : 3 },
+          pending: [],
+          workspace: 'w',
+          version: 1,
+        })
+      }
+      if (target.includes('totals=1') && target.includes('segment=specs')) {
+        return response({
+          counts: { capabilities: 0 },
           pending: [],
           workspace: 'w',
           version: 1,

@@ -1056,7 +1056,15 @@ function registerRoutes(
               async (fresh) => {
                 const rows = await workspaceActiveRows(reads, workspace, fresh)
                 const row = rows.value.find((entry) => entry.name === rowName)
-                if (row === undefined) return { row: null, removed: true }
+                if (row === undefined) {
+                  if (
+                    reads.retainedVersion(workspace, 'producers') !== undefined ||
+                    reads.retainedVersion(workspace, 'capabilities') !== undefined
+                  ) {
+                    reads.invalidate(workspace)
+                  }
+                  return { row: null, removed: true }
+                }
                 const [enriched] = await enrichActiveChanges(workspace, [row], {
                   reviewOf: reviewOf(workspace, request),
                 })

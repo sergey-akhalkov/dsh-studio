@@ -2807,7 +2807,7 @@ export function RootBody(props: RootBodyProps): ReactNode {
             counts: { ...value.counts, active: next.length },
             ...(removedKnown
               ? {
-                  pending: [...new Set([...(value.pending ?? []), 'archive'])] as (
+                  pending: [...new Set([...(value.pending ?? []), 'archive', 'specs'])] as (
                     | 'archive'
                     | 'specs'
                   )[],
@@ -2831,14 +2831,10 @@ export function RootBody(props: RootBodyProps): ReactNode {
           const newKey = `${response.workspace}\u0000${String(response.version)}`
           totalsKey.current = newKey
           if (removedKnown) {
-            setTotals((previous) => ({
+            setTotals(() => ({
               workspace: response.workspace,
               version: response.version,
-              counts:
-                previous.workspace === previousList.workspace &&
-                previous.counts.capabilities !== undefined
-                  ? { capabilities: previous.counts.capabilities }
-                  : {},
+              counts: {},
               failures: {},
             }))
             setPreview(undefined)
@@ -2861,6 +2857,7 @@ export function RootBody(props: RootBodyProps): ReactNode {
           if (workspace !== undefined && version !== undefined) {
             const key = `${workspace}\u0000${String(version)}`
             totalsRequests.current.delete(`${key}\u0000archive`)
+            totalsRequests.current.delete(`${key}\u0000specs`)
             previewRequests.current.delete(key)
             setPreview(undefined)
             setPreviewFailure(undefined)
@@ -2868,12 +2865,14 @@ export function RootBody(props: RootBodyProps): ReactNode {
               if (
                 previous.workspace !== workspace ||
                 previous.version !== version ||
-                previous.counts.archived === undefined
+                (previous.counts.archived === undefined &&
+                  previous.counts.capabilities === undefined)
               ) {
                 return previous
               }
               const counts = { ...previous.counts }
               delete counts.archived
+              delete counts.capabilities
               return { ...previous, counts }
             })
           }

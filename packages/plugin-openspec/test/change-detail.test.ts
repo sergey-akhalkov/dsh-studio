@@ -3,6 +3,7 @@ import {
   mkdirSync,
   mkdtempSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -4318,6 +4319,141 @@ describe('spec-review regressions', () => {
     expect(save1Body.version).toBe(2)
     expect(save1Body.changes[0]?.completedTasks).toBe(2)
     expect(children).toHaveLength(3)
+  })
+
+  it('drops warmed archive and spec caches when a row check finds the change archived', async () => {
+    const cwd = workspace()
+    writeChange(cwd, 'add-auth', {
+      proposal: '# Why\n\nActive.\n',
+      specs: { beta: '# Delta\n\n### Requirement: Beta\n\nText.\n' },
+    })
+    writeSpec(cwd, 'alpha', '# Alpha\n\n## Purpose\n\nShows it.\n')
+    writeChange(
+      cwd,
+      '2026-10-01-alpha-old',
+      {
+        proposal: '# Old.\n',
+        specs: { alpha: '# Delta\n\n### Requirement: Alpha\n\nOld.\n' },
+      },
+      true,
+    )
+    let archived = false
+    let synced = false
+    autoCli((args) => {
+      const command = commandOf(args)
+      if (command[0] === 'list' && command[1] === '--all' && command[2] === '--json') {
+        return {
+          stdout: listOutput(
+            cwd,
+            archived
+              ? [
+                  {
+                    name: '2026-11-11-add-auth',
+                    completedTasks: 1,
+                    totalTasks: 1,
+                    status: 'complete',
+                    archived: true,
+                  },
+                  {
+                    name: '2026-10-01-alpha-old',
+                    completedTasks: 5,
+                    totalTasks: 5,
+                    status: 'complete',
+                    archived: true,
+                  },
+                ]
+              : [
+                  { name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' },
+                  {
+                    name: '2026-10-01-alpha-old',
+                    completedTasks: 5,
+                    totalTasks: 5,
+                    status: 'complete',
+                    archived: true,
+                  },
+                ],
+          ),
+        }
+      }
+      if (command[0] === 'list' && command[1] === '--specs' && command[2] === '--json') {
+        return {
+          stdout: specsOutput(
+            cwd,
+            synced
+              ? [
+                  { id: 'alpha', requirementCount: 1 },
+                  { id: 'beta', requirementCount: 1 },
+                ]
+              : [{ id: 'alpha', requirementCount: 1 }],
+          ),
+        }
+      }
+      if (command[0] === 'list' && command[1] === '--json') {
+        return {
+          stdout: listOutput(
+            cwd,
+            archived
+              ? []
+              : [{ name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' }],
+          ),
+        }
+      }
+      return undefined
+    })
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    const warm = await harness.request(SPECS_ROUTE, '?session=s1')
+    expect(warm.status).toBe(200)
+    const warmBody = (await warm.json()) as {
+      capabilities: Array<{ id: string; lastChange: { name: string } | null }>
+      version: number
+    }
+    expect(warmBody.version).toBe(0)
+    expect(warmBody.capabilities.map((row) => row.id)).toEqual(['alpha'])
+    expect(warmBody.capabilities[0]?.lastChange?.name).toBe('2026-10-01-alpha-old')
+
+    // External archive + spec sync: the change folder moves and beta is synced.
+    archived = true
+    synced = true
+    renameSync(
+      join(cwd, 'openspec', 'changes', 'add-auth'),
+      join(cwd, 'openspec', 'changes', 'archive', '2026-11-11-add-auth'),
+    )
+    writeSpec(cwd, 'beta', '# Beta\n\n## Purpose\n\nSynced.\n')
+    const token = encodeURIComponent('openspec/changes/add-auth@absent:v1')
+    const row = await harness.request(
+      CHANGES_ROUTE,
+      `?session=s1&row=add-auth&fresh=1&version=0&observe=${token}`,
+    )
+    expect(row.status).toBe(200)
+    const rowBody = (await row.json()) as { row: null; removed?: boolean; version: number }
+    expect(rowBody.row).toBeNull()
+    expect(rowBody.version).toBe(2)
+    // Joining the current version must not expose the old v0 capability or producer caches.
+    const specs = await harness.request(SPECS_ROUTE, '?session=s1')
+    expect(specs.status).toBe(200)
+    const specsBody = (await specs.json()) as {
+      capabilities: Array<{ id: string; lastChange: { name: string } | null }>
+      version: number
+    }
+    expect(specsBody.version).toBe(2)
+    expect(specsBody.capabilities.map((row) => row.id)).toEqual(['alpha', 'beta'])
+    expect(specsBody.capabilities.find((row) => row.id === 'beta')?.lastChange?.name).toBe(
+      '2026-11-11-add-auth',
+    )
+    expect(specsBody.capabilities.find((row) => row.id === 'alpha')?.lastChange?.name).toBe(
+      '2026-10-01-alpha-old',
+    )
+    const archive = await harness.request(CHANGES_ROUTE, '?session=s1&archive=1')
+    expect(archive.status).toBe(200)
+    const archiveBody = (await archive.json()) as {
+      archived: Array<{ name: string }>
+      version: number
+    }
+    expect(archiveBody.version).toBe(2)
+    expect(archiveBody.archived.map((row) => row.name)).toEqual([
+      '2026-11-11-add-auth',
+      '2026-10-01-alpha-old',
+    ])
   })
 
   it('re-reads current state when an old workspace-state read finishes last', async () => {
