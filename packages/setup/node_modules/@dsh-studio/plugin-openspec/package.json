@@ -32,6 +32,8 @@
     "lib/change-detail.d.ts",
     "lib/review-admission.js",
     "lib/review-admission.d.ts",
+    "lib/delivery-record.js",
+    "lib/delivery-record.d.ts",
     "lib/review-gate.js",
     "lib/review-gate.d.ts",
     "lib/runtime.js",

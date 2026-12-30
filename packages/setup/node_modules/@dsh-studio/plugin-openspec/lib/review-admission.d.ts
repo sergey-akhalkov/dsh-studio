@@ -89,8 +89,18 @@ export declare class SessionOverlayTable {
     clearChange(change: string): void;
     clear(sessionId: string, change: string): void;
 }
+/** Plan-input digest of one change at a commit; null when the tree cannot be read. */
+export declare function planInputDigestAtCommit(workspace: string, change: string, commit: string): Promise<string | null>;
 /** Read a change's canonical admission from its working tree, record and Git history. */
 export declare function readCanonicalAdmission(workspace: string, change: string): Promise<CanonicalAdmission>;
+/** Read canonical spec-review admission from an archived change folder. */
+export declare function readArchivedCanonicalAdmission(workspace: string, archivedName: string, change: string): Promise<CanonicalAdmission>;
+/**
+ * Archived integration admission compares the reviewed active tree with the
+ * working archive folder (so the archive move itself is not a stale change),
+ * and checks implementation-input changes outside that folder normally.
+ */
+export declare function readArchivedIntegrationAdmission(workspace: string, archivedName: string, change: string): Promise<CanonicalAdmission>;
 export declare function isImplementationInputPath(path: string): boolean;
 /**
  * Read integration-review admission against the reviewed working-tree commit.

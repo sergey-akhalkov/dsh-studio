@@ -2,6 +2,7 @@ import { readdirSync, realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join, relative, resolve, sep } from 'node:path';
 import { archivedDate, artifactPresent, artifactReadMessage, canonicalRoot, capabilityReadMessage, changePhase, commitFor, containedArtifact, containedItem, deltaSpecFiles, isoMtime, listWorkspaceCapabilities, newestModified, planningRoot, proposalSummary, purposeSection, readGitLog, readWorkspaceChangeRows, requireSafeCliName, runOpenSpecJson, scanArchiveProducers, specsRoot, } from './change-list.js';
+import { readDeliveryFact } from './delivery-record.js';
 /** The requested capability or change is not in the CLI's list for the workspace. */
 export class UnreportedItemError extends Error {
 }
@@ -568,10 +569,13 @@ async function readChangeHeader(workspace, name, archived, options, allBodies) {
     const first = requested === undefined || requested === 'auto' ? initialArtifactOf(presence) : requested;
     const loaded = await readChangeArtifacts(root, directory, specFiles, allBodies ? 'all' : first, archived);
     const review = archived ? undefined : await options.reviewOf?.(workspace, name, false);
+    const delivery = archived
+        ? { mode: 'legacy' }
+        : await readDeliveryFact(workspace, name);
     return {
         name: row.name,
         status: row.status,
-        phase: changePhase({ ...row, archived, reviewState: review?.canonical.state }),
+        phase: changePhase({ ...row, archived, reviewState: review?.canonical.state, delivery }),
         completedTasks: row.completedTasks,
         totalTasks: row.totalTasks,
         archived,
@@ -583,6 +587,7 @@ async function readChangeHeader(workspace, name, archived, options, allBodies) {
             ...taskFacts.map((fact) => fact.modified),
         ]),
         presence,
+        delivery,
         artifacts: loaded.artifacts,
         specs: loaded.specs,
         initial: first,

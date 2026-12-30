@@ -258,6 +258,10 @@ window.__ModuleLoader__.load({
       return row.phase ?? derivePhase(row);
     }
     function isComplete(change) {
+      if (change.delivery?.mode === "invalid") return false;
+      if (change.delivery?.mode === "record") {
+        return change.delivery.record.implementationPr?.state === "merged" && change.totalTasks > 0 && change.completedTasks >= change.totalTasks;
+      }
       if (change.totalTasks > 0) return change.completedTasks >= change.totalTasks;
       return change.phase === "complete";
     }
@@ -1626,6 +1630,12 @@ window.__ModuleLoader__.load({
       "change.archiveRefused": "Archive refused",
       "change.applyComplete": "the change is complete",
       "change.applyNeedsReview": "spec review has not passed",
+      "change.deliveryInvalid": "delivery record is invalid",
+      "change.applyPlanNotMerged": "the plan PR is not merged",
+      "change.applyPlanChanged": "the plan changed after its merge; merge an updated plan PR and record it",
+      "change.applyPlanUnverified": "the merged plan PR cannot be verified",
+      "change.applyImplementationMerged": "the implementation PR is merged; finish the remaining tasks",
+      "change.archiveImplementationOpen": "the implementation PR is not merged",
       "change.archiveIncomplete": "every task must be complete before archiving",
       "change.tasks": "tasks",
       "change.finishPlan": "Finish plan",
@@ -1704,6 +1714,37 @@ window.__ModuleLoader__.load({
       "life.verifyingStatus": "All tasks are checked; Verify needs a current integration PASS.",
       "life.completeStatus": "Complete; all tasks and checks are complete. Archive is available.",
       "life.archivedStatus": "Archive complete; the change is read-only.",
+      "life.recordInvalidStatus": "Delivery record is invalid; Apply and Archive stay closed.",
+      "life.recordInvalidHint": "Fix openspec/changes/<name>/reviews/delivery.json using the delivery guidance.",
+      "life.doneDone": "Done-Done",
+      "life.doneDoneStatus": "Done-Done: both PRs are merged, release is confirmed, specs synced and the change archived.",
+      "life.releasePending": "Release pending",
+      "life.releasePendingStatus": "All seven stages are done; release is pending.",
+      "life.proposeReadyStatus": "Spec review PASS received; open the plan-only PR and record it.",
+      "life.reviewStatus": "Plan PR awaits the owner to merge it; Review completes when merged.",
+      "life.verifyStatus": "Implementation PR awaits the owner to merge it; Verify completes when merged.",
+      "life.applyReviewNeededStatus": "Apply is open, but implementation waits for current spec-review PASS.",
+      "life.applyPlanChangedStatus": "The plan changed after its recorded merge; merge an updated plan PR and record it before Apply.",
+      "life.applyPlanUnverifiedStatus": "The recorded plan PR merge commit cannot be verified; update the delivery record before Apply.",
+      "life.completeTasksStatus": "Implementation PR is merged; finish and check the remaining tasks.",
+      "life.archivePendingStatus": "All tasks are checked; sync the delta specs and archive the change.",
+      "life.syncPendingStatus": "Change is archived; spec sync is not confirmed.",
+      "life.integrationFindingsStatus": "Integration review returned findings; refresh it before the PR merges.",
+      "life.integrationStaleStatus": "Integration review is stale; refresh it before the PR merges.",
+      "life.integrationPendingStatus": "Integration review is missing or pending; Verify needs current integration PASS before the PR merges.",
+      "life.badge.proposing": "Proposing",
+      "life.badge.ready": "Ready to apply",
+      "life.badge.applying": "Applying",
+      "life.badge.awaitingPlanMerge": "Awaiting plan merge",
+      "life.badge.awaitingImplementationMerge": "Awaiting PR merge",
+      "life.badge.tasksRemaining": "Tasks remaining",
+      "life.badge.archivePending": "Archive pending",
+      "life.badge.syncPending": "Sync pending",
+      "life.badge.invalidRecord": "Record invalid",
+      "life.badge.planChanged": "Plan PR update needed",
+      "life.badge.planUnverified": "Plan merge unverified",
+      "life.badge.integrationStale": "Integration stale",
+      "life.badge.integrationPending": "Integration pending",
       "life.openPlan": "Open plan",
       "life.openTasks": "Open tasks",
       "life.viewFindings": "View findings",
@@ -1754,7 +1795,7 @@ window.__ModuleLoader__.load({
         () => slots.inject(
           "conversation.input.dock",
           () => slots.register(
-            { name: "conversation.input.dock", id: OPENSPEC_ID, order: 30, locale: NS },
+            { name: "conversation.input.dock", id: OPENSPEC_ID, order: 5, locale: NS },
             (props) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(OpenSpecLifeLine, { sessionId: props.sessionId, t: props.t ?? t, handoff })
           )
         )
@@ -4257,10 +4298,61 @@ window.__ModuleLoader__.load({
         counts === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-visually-hidden", children: counts })
       ] });
     }
+    function allTasksChecked(change) {
+      return change.totalTasks > 0 && change.completedTasks >= change.totalTasks;
+    }
+    function applyGate(change, t) {
+      const delivery = change.delivery;
+      if (delivery === void 0 || delivery.mode === "legacy") {
+        if (allTasksChecked(change)) return { enabled: false, reason: t("change.applyComplete") };
+        if (change.review?.canonical?.state !== "pass") {
+          return { enabled: false, reason: t("change.applyNeedsReview") };
+        }
+        return { enabled: true };
+      }
+      if (delivery.mode === "invalid") {
+        return { enabled: false, reason: `${t("change.deliveryInvalid")}: ${delivery.error}` };
+      }
+      const record = delivery.record;
+      if (record.implementationPr?.state === "merged") {
+        return {
+          enabled: false,
+          reason: allTasksChecked(change) ? t("change.applyComplete") : t("change.applyImplementationMerged")
+        };
+      }
+      if (record.planPr?.state !== "merged") {
+        return { enabled: false, reason: t("change.applyPlanNotMerged") };
+      }
+      if (delivery.planMerge === "mismatch") {
+        return { enabled: false, reason: t("change.applyPlanChanged") };
+      }
+      if (delivery.planMerge !== "current") {
+        return { enabled: false, reason: t("change.applyPlanUnverified") };
+      }
+      if (change.review?.canonical?.state !== "pass") {
+        return { enabled: false, reason: t("change.applyNeedsReview") };
+      }
+      return { enabled: true };
+    }
+    function archiveGate(change, t) {
+      const delivery = change.delivery;
+      if (delivery === void 0 || delivery.mode === "legacy") {
+        return allTasksChecked(change) ? { enabled: true } : { enabled: false, reason: t("change.archiveIncomplete") };
+      }
+      if (delivery.mode === "invalid") {
+        return { enabled: false, reason: `${t("change.deliveryInvalid")}: ${delivery.error}` };
+      }
+      if (delivery.record.implementationPr?.state !== "merged") {
+        return { enabled: false, reason: t("change.archiveImplementationOpen") };
+      }
+      return allTasksChecked(change) ? { enabled: true } : { enabled: false, reason: t("change.archiveIncomplete") };
+    }
     function activeChangeCard(props) {
       const { row, t } = props;
       const complete = isComplete(row);
       const reviewPass = row.review?.canonical?.state === "pass";
+      const apply2 = applyGate(row, t);
+      const archive = archiveGate(row, t);
       const updated = relativeLabel(row.modified, props.now);
       const purpose = summaryText(row.why ?? row.summary) === null ? null : row.why ?? row.summary;
       const head = /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-card-head", children: [
@@ -4300,11 +4392,11 @@ window.__ModuleLoader__.load({
               type: "button",
               variant: complete ? "ghost" : "outline",
               size: "sm",
-              disabled: complete || !reviewPass || props.onApply === void 0,
-              ...complete ? { title: t("change.applyComplete") } : !reviewPass ? { title: t("change.applyNeedsReview") } : {},
+              disabled: !apply2.enabled || props.onApply === void 0,
+              ...apply2.reason === void 0 ? {} : { title: apply2.reason },
               onClick: (event) => {
                 event.stopPropagation();
-                props.onApply?.();
+                if (apply2.enabled && props.onApply !== void 0) props.onApply();
               },
               children: t("change.applyShort")
             }
@@ -4315,11 +4407,11 @@ window.__ModuleLoader__.load({
               type: "button",
               variant: complete ? "outline" : "ghost",
               size: "sm",
-              disabled: !complete || props.archiving === true,
-              ...complete ? {} : { title: t("change.archiveIncomplete") },
+              disabled: !archive.enabled || props.archiving === true,
+              ...archive.reason === void 0 ? {} : { title: archive.reason },
               onClick: (event) => {
                 event.stopPropagation();
-                props.onArchive?.();
+                if (archive.enabled && props.archiving !== true) props.onArchive?.();
               },
               children: props.archiving === true ? t("change.archiving") : t("change.archive")
             }
@@ -4515,6 +4607,8 @@ window.__ModuleLoader__.load({
       const archived = change.archived === true;
       const complete = !archived && isComplete(change);
       const reviewPass = change.review?.canonical?.state === "pass";
+      const apply2 = applyGate(change, t);
+      const archive = archiveGate(change, t);
       const locked = !archived && !reviewPass;
       const reviewState = change.review?.effective ?? change.review?.canonical.state ?? "pending";
       const findings = change.review?.canonical?.findings ?? null;
@@ -4552,8 +4646,9 @@ window.__ModuleLoader__.load({
                 type: "button",
                 variant: "outline",
                 size: "sm",
-                disabled: props.archiving === true,
-                onClick: props.onArchive,
+                disabled: !archive.enabled || props.archiving === true,
+                ...archive.reason === void 0 ? {} : { title: archive.reason },
+                onClick: archive.enabled && props.archiving !== true ? props.onArchive : void 0,
                 children: props.archiving === true ? t("change.archiving") : t("change.archive")
               }
             ) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
@@ -4562,9 +4657,9 @@ window.__ModuleLoader__.load({
                 type: "button",
                 variant: "outline",
                 size: "sm",
-                disabled: !reviewPass,
-                ...reviewPass ? {} : { title: t("change.applyNeedsReview") },
-                onClick: reviewPass ? props.onApply : void 0,
+                disabled: !apply2.enabled,
+                ...apply2.reason === void 0 ? {} : { title: apply2.reason },
+                onClick: apply2.enabled ? props.onApply : void 0,
                 children: t("change.apply")
               }
             )
@@ -5163,6 +5258,225 @@ window.__ModuleLoader__.load({
       if (state === "archived") return "life.archivedStatus";
       return "life.proposeStatus";
     }
+    function reviewTechnicalWarning(review, includeIncomplete) {
+      const canonical = review?.canonical.state ?? "incomplete";
+      const overlay = review?.overlay;
+      if (canonical === "pass") return void 0;
+      if (overlay === "reviewing") {
+        return { statusKey: "life.reviewingStatus", badgeKey: "review.reviewing", mark: "active" };
+      }
+      if (overlay === "unavailable") {
+        return {
+          statusKey: "life.unavailableStatus",
+          badgeKey: "review.unavailable",
+          mark: "warn"
+        };
+      }
+      if (overlay === "draft") {
+        return { statusKey: "life.draftStatus", badgeKey: "review.unavailable", mark: "warn" };
+      }
+      if (overlay === "cancelled") {
+        return { statusKey: "life.cancelledStatus", badgeKey: "review.cancelled", mark: "warn" };
+      }
+      if (canonical === "findings") {
+        return { statusKey: "life.findingsStatus", badgeKey: "review.findingsState", mark: "bad" };
+      }
+      if (canonical === "stale") {
+        return { statusKey: "life.staleStatus", badgeKey: "review.stale", mark: "warn" };
+      }
+      if (canonical === "pending") {
+        return { statusKey: "life.pendingStatus", badgeKey: "review.pending", mark: "warn" };
+      }
+      if (includeIncomplete) {
+        return { statusKey: "life.pendingStatus", badgeKey: "review.pending", mark: "warn" };
+      }
+      return void 0;
+    }
+    function integrationTechnicalWarning(state) {
+      if (state === "pass") return void 0;
+      if (state === "findings") {
+        return {
+          statusKey: "life.integrationFindingsStatus",
+          badgeKey: "review.findingsState",
+          mark: "bad"
+        };
+      }
+      if (state === "stale") {
+        return {
+          statusKey: "life.integrationStaleStatus",
+          badgeKey: "life.badge.integrationStale",
+          mark: "warn"
+        };
+      }
+      return {
+        statusKey: "life.integrationPendingStatus",
+        badgeKey: "life.badge.integrationPending",
+        mark: "warn"
+      };
+    }
+    function milestoneLifeView(session, delivery) {
+      if (delivery.mode === "legacy") return void 0;
+      const marks = {
+        explore: "future",
+        propose: "future",
+        review: "future",
+        apply: "future",
+        verify: "future",
+        complete: "future",
+        archive: "future"
+      };
+      const change = session.change;
+      const archived = session.archived || session.archivedChange !== void 0;
+      const started = change !== void 0 || archived || session.mode === "plan";
+      const includeIncomplete = change !== void 0;
+      if (delivery.mode === "invalid") {
+        if (!started) {
+          return {
+            marks: { ...marks, explore: "active" },
+            state: "stale",
+            statusKey: "life.recordInvalidStatus",
+            badgeKey: "life.badge.invalidRecord",
+            warningKeys: ["life.recordInvalidHint"],
+            doneDone: false,
+            showCounts: false,
+            error: delivery.error
+          };
+        }
+        const reviewWarning2 = reviewTechnicalWarning(change?.review, includeIncomplete);
+        const integrationWarning2 = session.integration === void 0 ? void 0 : integrationTechnicalWarning(session.integration.state);
+        const warningKeys2 = [
+          ...reviewWarning2 === void 0 ? [] : [reviewWarning2.statusKey],
+          ...integrationWarning2 === void 0 ? [] : [integrationWarning2.statusKey],
+          "life.recordInvalidHint"
+        ];
+        const invalidMark = reviewWarning2?.mark === "bad" || integrationWarning2?.mark === "bad" ? "bad" : "warn";
+        return {
+          marks: { ...marks, explore: "done", propose: invalidMark },
+          state: "stale",
+          statusKey: "life.recordInvalidStatus",
+          badgeKey: "life.badge.invalidRecord",
+          warningKeys: warningKeys2,
+          doneDone: false,
+          showCounts: change !== void 0 && change.totalTasks > 0,
+          error: delivery.error,
+          stage: "propose"
+        };
+      }
+      const record = delivery.record;
+      const total = change?.totalTasks ?? 0;
+      const done = change?.completedTasks ?? 0;
+      const allTasks = total > 0 && done >= total;
+      const planState = record.planPr?.state;
+      const implementationState = record.implementationPr?.state;
+      const exploreDone = started;
+      const proposeDone = planState === "open" || planState === "merged";
+      const reviewDone = planState === "merged";
+      const applyDone = implementationState === "open" || implementationState === "merged";
+      const verifyDone = implementationState === "merged";
+      const completeDone = verifyDone && allTasks;
+      const archiveDone = completeDone && archived && record.sync === true;
+      const doneDone = archiveDone && record.release?.state === "released";
+      const completed = {
+        explore: exploreDone,
+        propose: proposeDone,
+        review: reviewDone,
+        apply: applyDone,
+        verify: verifyDone,
+        complete: completeDone,
+        archive: archiveDone
+      };
+      for (const phase of LIFE_PHASES) {
+        if (completed[phase]) marks[phase] = "done";
+      }
+      const stage = LIFE_PHASES.find((phase) => !completed[phase]);
+      const reviewWarning = reviewTechnicalWarning(change?.review, includeIncomplete);
+      const integrationWarning = applyDone && (session.integration !== void 0 || !archived) ? integrationTechnicalWarning(session.integration?.state ?? "incomplete") : void 0;
+      const technicalKeys = [
+        ...reviewWarning === void 0 ? [] : [reviewWarning.statusKey],
+        ...integrationWarning === void 0 ? [] : [integrationWarning.statusKey]
+      ];
+      const showCounts = change !== void 0 && total > 0 && (stage === "apply" || stage === "complete");
+      if (stage === void 0) {
+        return {
+          marks,
+          state: doneDone ? "done" : "stale",
+          statusKey: doneDone ? "life.doneDoneStatus" : "life.releasePendingStatus",
+          badgeKey: doneDone ? "life.doneDone" : "life.releasePending",
+          warningKeys: technicalKeys,
+          doneDone,
+          showCounts: false
+        };
+      }
+      let state = stage;
+      let statusKey;
+      let badgeKey;
+      let warningKeys = [];
+      let activeMark = "active";
+      if (stage === "propose") {
+        state = reviewWarning === void 0 ? "planning" : reviewWarning.badgeKey === "review.pending" ? "pending" : reviewWarning.badgeKey === "review.findingsState" ? "findings" : reviewWarning.mark === "active" ? "reviewing" : "stale";
+        statusKey = reviewWarning?.statusKey ?? (planState === void 0 && change !== void 0 && change.review?.canonical.state === "pass" ? "life.proposeReadyStatus" : "life.proposeStatus");
+        if (change === void 0 && session.mode === "plan") statusKey = "life.proposeStatus";
+        badgeKey = reviewWarning?.badgeKey ?? "life.badge.proposing";
+        activeMark = reviewWarning?.mark ?? "active";
+      } else if (stage === "review") {
+        state = reviewWarning === void 0 ? "ready" : reviewWarning.mark === "bad" ? "findings" : reviewWarning.mark === "active" ? "reviewing" : "stale";
+        statusKey = reviewWarning?.statusKey ?? "life.reviewStatus";
+        badgeKey = reviewWarning?.badgeKey ?? "life.badge.awaitingPlanMerge";
+        activeMark = reviewWarning?.mark ?? "active";
+      } else if (stage === "apply") {
+        if (delivery.planMerge !== "current") {
+          state = "stale";
+          statusKey = delivery.planMerge === "mismatch" ? "life.applyPlanChangedStatus" : "life.applyPlanUnverifiedStatus";
+          badgeKey = delivery.planMerge === "mismatch" ? "life.badge.planChanged" : "life.badge.planUnverified";
+          warningKeys = reviewWarning === void 0 ? [] : [reviewWarning.statusKey];
+          activeMark = reviewWarning?.mark === "bad" ? "bad" : "warn";
+        } else if (reviewWarning !== void 0) {
+          state = reviewWarning.mark === "bad" ? "findings" : reviewWarning.mark === "active" ? "reviewing" : "stale";
+          statusKey = "life.applyReviewNeededStatus";
+          badgeKey = reviewWarning.badgeKey;
+          warningKeys = [reviewWarning.statusKey];
+          activeMark = reviewWarning.mark === "bad" ? "bad" : "warn";
+        } else {
+          state = done > 0 ? "implementation" : "ready";
+          statusKey = done > 0 ? "life.applyingStatus" : "life.readyStatus";
+          badgeKey = done > 0 ? "life.badge.applying" : "life.badge.ready";
+        }
+      } else if (stage === "verify") {
+        state = integrationWarning === void 0 ? "verification" : integrationWarning.mark === "bad" ? "findings" : "stale";
+        statusKey = "life.verifyStatus";
+        badgeKey = integrationWarning?.badgeKey ?? "life.badge.awaitingImplementationMerge";
+        warningKeys = technicalKeys;
+        activeMark = integrationWarning?.mark ?? "active";
+      } else if (stage === "complete") {
+        state = "implementation";
+        statusKey = "life.completeTasksStatus";
+        badgeKey = "life.badge.tasksRemaining";
+        warningKeys = technicalKeys;
+      } else {
+        if (archived && record.sync !== true) {
+          state = "stale";
+          statusKey = "life.syncPendingStatus";
+          badgeKey = "life.badge.syncPending";
+          activeMark = "warn";
+        } else {
+          state = "verification";
+          statusKey = "life.archivePendingStatus";
+          badgeKey = "life.badge.archivePending";
+        }
+        warningKeys = technicalKeys;
+      }
+      marks[stage] = activeMark;
+      return {
+        marks,
+        state,
+        statusKey,
+        badgeKey,
+        warningKeys,
+        doneDone,
+        showCounts,
+        stage
+      };
+    }
     function lifeAdmissionSignature(snapshot) {
       const session = snapshot.session;
       const review = session.change?.review;
@@ -5174,7 +5488,8 @@ window.__ModuleLoader__.load({
         String(session.change?.completedTasks ?? ""),
         String(session.change?.totalTasks ?? ""),
         session.archived ? "1" : "0",
-        session.archivedChange ?? ""
+        session.archivedChange ?? "",
+        JSON.stringify(session.delivery ?? session.change?.delivery ?? null)
       ].join("|");
     }
     function OpenSpecLifeLine(props) {
@@ -5232,11 +5547,13 @@ window.__ModuleLoader__.load({
       if (snapshot === void 0) return null;
       const session = snapshot.session;
       if (!session.specFlow) return null;
-      const state = lifeState(session);
-      const marks = lifeMarks(state);
+      const delivery = session.delivery ?? session.change?.delivery;
+      const milestone = delivery === void 0 ? void 0 : milestoneLifeView(session, delivery);
+      const state = milestone?.state ?? lifeState(session);
+      const marks = milestone?.marks ?? lifeMarks(state);
       const change = session.change;
       const name = change?.name ?? session.archivedChange ?? session.binding?.change;
-      const status = lifeStatusKey(state);
+      const status = milestone?.statusKey ?? lifeStatusKey(state);
       const startReview = (originSession, originName) => {
         const prompt = reviewPrompt(originName);
         if (handoff?.startReview !== void 0) handoff.startReview(originSession, prompt);
@@ -5277,7 +5594,14 @@ window.__ModuleLoader__.load({
         if (name === void 0) return;
         handoff?.draft(sessionId, repairDraft("repair-findings", name));
       };
-      const badgeKey = state === "reviewing" ? "review.reviewing" : state === "findings" ? "review.findingsState" : state === "stale" ? "review.stale" : state === "unavailable" || state === "draft" ? "review.unavailable" : state === "cancelled" ? "review.cancelled" : state === "ready" || state === "implementation" || state === "verification" ? "review.pass" : state === "complete" ? "life.phase.complete" : state === "archived" ? "life.phase.archive" : state === "pending" ? "review.pending" : "";
+      const legacyBadgeKey = state === "reviewing" ? "review.reviewing" : state === "findings" ? "review.findingsState" : state === "stale" ? "review.stale" : state === "unavailable" || state === "draft" ? "review.unavailable" : state === "cancelled" ? "review.cancelled" : state === "ready" || state === "implementation" || state === "verification" ? "review.pass" : state === "complete" ? "life.phase.complete" : state === "archived" ? "life.phase.archive" : state === "pending" ? "review.pending" : "";
+      const badgeKey = milestone?.badgeKey ?? legacyBadgeKey;
+      const archivedSession = session.archived || session.archivedChange !== void 0;
+      const canonical = change?.review?.canonical.state ?? "incomplete";
+      const overlay = change?.review?.overlay;
+      const reviewActionState = canonical === "pass" ? "pass" : overlay ?? canonical;
+      const canOpenPlan = milestone === void 0 ? state === "ready" || state === "implementation" || state === "verification" || state === "complete" || state === "archived" : archivedSession || change !== void 0 && canonical === "pass";
+      const canOpenTasks = milestone === void 0 ? state === "implementation" || state === "verification" : change !== void 0 && (milestone.stage === "apply" || milestone.stage === "verify" || milestone.stage === "complete" || milestone.stage === "archive");
       const actionButton = (label, handler, variant = "ghost") => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
         "button",
         {
@@ -5309,10 +5633,12 @@ window.__ModuleLoader__.load({
         /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-openspec-lifeline-status", children: [
           /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", { children: [
             t(status),
-            state === "implementation" && change !== void 0 ? ` ${String(change.completedTasks)} / ${String(change.totalTasks)}` : "",
+            (milestone === void 0 ? state === "implementation" : milestone.showCounts) && change !== void 0 ? ` ${String(change.completedTasks)} / ${String(change.totalTasks)}` : "",
+            milestone?.error === void 0 ? "" : ` ${milestone.error}`,
+            milestone === void 0 || milestone.warningKeys.length === 0 ? "" : ` \xB7 ${milestone.warningKeys.map((key) => t(key)).join(" \xB7 ")}`,
             error ? " \xB7 connection unavailable" : ""
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-openspec-lifeline-actions", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "dsh-openspec-lifeline-actions", children: milestone === void 0 ? [
             state === "reviewing" ? actionButton(t("review.cancel"), () => act("cancel-review")) : null,
             state === "findings" ? [
               actionButton(t("life.viewFindings"), () => open()),
@@ -5325,6 +5651,19 @@ window.__ModuleLoader__.load({
             ) : null,
             state === "ready" || state === "implementation" || state === "verification" || state === "complete" || state === "archived" ? actionButton(t("life.openPlan"), () => open()) : null,
             state === "implementation" || state === "verification" ? actionButton(t("life.openTasks"), () => open("tasks")) : null
+          ] : [
+            !archivedSession && reviewActionState === "reviewing" ? actionButton(t("review.cancel"), () => act("cancel-review")) : null,
+            !archivedSession && reviewActionState === "findings" ? [
+              actionButton(t("life.viewFindings"), () => open()),
+              actionButton(t("review.repair"), repair, "primary")
+            ] : null,
+            !archivedSession && (reviewActionState === "unavailable" || reviewActionState === "draft") ? actionButton(t("review.draft"), () => act("discuss-draft"), "primary") : null,
+            !archivedSession && (reviewActionState === "pending" || reviewActionState === "stale" || reviewActionState === "unavailable" || reviewActionState === "draft" || reviewActionState === "cancelled") ? actionButton(
+              reviewActionState === "cancelled" ? t("life.restart") : t("review.retry"),
+              () => act("retry-review")
+            ) : null,
+            canOpenPlan ? actionButton(t("life.openPlan"), () => open()) : null,
+            canOpenTasks ? actionButton(t("life.openTasks"), () => open("tasks")) : null
           ] })
         ] })
       ] });

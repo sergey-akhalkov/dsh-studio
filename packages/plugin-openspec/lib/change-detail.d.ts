@@ -1,4 +1,5 @@
 import { type ArchiveProducer, type CapabilitySummary, type ChangePhase, type ChangePresence, type CommitFact, type ReviewView, type WorkspaceChangeRow, type WorkspaceReadOptions } from './change-list.js';
+import { type DeliveryFact } from './delivery-record.js';
 /**
  * Read one change's planning artifacts and the workspace's capability specs.
  *
@@ -59,6 +60,7 @@ export interface WorkspaceChangeDetail {
     readonly modified: string | null;
     readonly commit: CommitFact | null;
     readonly presence: ChangePresence;
+    readonly delivery: DeliveryFact;
     readonly artifacts: {
         readonly proposal: string | null;
         readonly design: string | null;

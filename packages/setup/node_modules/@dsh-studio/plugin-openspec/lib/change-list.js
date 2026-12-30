@@ -3,6 +3,7 @@ import { readdirSync, realpathSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { currentOpenSpecCli } from './cli-context.js';
+import { readDeliveryFact } from './delivery-record.js';
 /** Time one `openspec list` call may take before its process tree is killed. */
 export const LIST_TIMEOUT_MS = 60_000;
 /** Time one `openspec archive` call may take before its process tree is killed. */
@@ -503,6 +504,25 @@ export function changePhase(change) {
         return 'archived';
     if (change.totalTasks === 0)
         return 'planning';
+    const delivery = change.delivery;
+    if (delivery?.mode === 'invalid')
+        return 'planning';
+    if (delivery?.mode === 'record') {
+        const { record, planMerge } = delivery;
+        const allTasks = change.completedTasks >= change.totalTasks;
+        if (record.implementationPr?.state === 'merged' && allTasks)
+            return 'complete';
+        if (record.planPr?.state !== 'merged' ||
+            planMerge !== 'current' ||
+            change.reviewState !== 'pass') {
+            return 'planning';
+        }
+        if (allTasks || change.completedTasks > 0)
+            return 'applying';
+        return 'ready-to-apply';
+    }
+    if (change.totalTasks === 0)
+        return 'planning';
     if (change.completedTasks >= change.totalTasks)
         return 'complete';
     if (change.reviewState !== 'pass')
@@ -829,10 +849,13 @@ export async function listWorkspaceChanges(workspace, options = {}) {
             : { summary: null, why: null };
         const requirementCount = await deltaRequirementCount(specFiles);
         const review = archived ? undefined : await options.reviewOf?.(workspace, row.name, false);
+        const delivery = archived
+            ? { mode: 'legacy' }
+            : await readDeliveryFact(workspace, row.name);
         return {
             ...row,
             archived,
-            phase: changePhase({ ...row, archived, reviewState: review?.canonical.state }),
+            phase: changePhase({ ...row, archived, reviewState: review?.canonical.state, delivery }),
             archivedAt: archived ? archivedDate(row.name) : null,
             summary: facts.summary,
             why: facts.why,
@@ -840,6 +863,7 @@ export async function listWorkspaceChanges(workspace, options = {}) {
             deltaCapabilities: specFiles.map((spec) => spec.capability),
             commit: commitFor(git, path),
             presence,
+            delivery,
             ...(review === undefined ? {} : { review }),
         };
     };
@@ -924,10 +948,13 @@ async function enrichRow(workspace, root, row, archived, git, reviewOf) {
         : { summary: null, why: null };
     const requirementCount = await deltaRequirementCount(specFiles);
     const review = archived ? undefined : await reviewOf?.(workspace, row.name, false);
+    const delivery = archived
+        ? { mode: 'legacy' }
+        : await readDeliveryFact(workspace, row.name);
     return {
         ...row,
         archived,
-        phase: changePhase({ ...row, archived, reviewState: review?.canonical.state }),
+        phase: changePhase({ ...row, archived, reviewState: review?.canonical.state, delivery }),
         archivedAt: archived ? archivedDate(row.name) : null,
         summary: facts.summary,
         why: facts.why,
@@ -935,6 +962,7 @@ async function enrichRow(workspace, root, row, archived, git, reviewOf) {
         deltaCapabilities: specFiles.map((spec) => spec.capability),
         commit: commitFor(git, path),
         presence,
+        delivery,
         ...(review === undefined ? {} : { review }),
     };
 }
