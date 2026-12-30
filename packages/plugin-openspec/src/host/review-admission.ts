@@ -454,7 +454,8 @@ function runGit(
   })
 }
 
-async function digestAtCommit(
+/** Plan-input digest of one change at a commit; null when the tree cannot be read. */
+export async function planInputDigestAtCommit(
   workspace: string,
   change: string,
   commit: string,
@@ -516,7 +517,9 @@ export async function readCanonicalAdmission(
     workspace,
   )
   const reviewedDigest =
-    resolved === null ? null : await digestAtCommit(workspace, change, String(resolved).trim())
+    resolved === null
+      ? null
+      : await planInputDigestAtCommit(workspace, change, String(resolved).trim())
   return evaluateCanonicalAdmission({
     complete: true,
     currentDigest,

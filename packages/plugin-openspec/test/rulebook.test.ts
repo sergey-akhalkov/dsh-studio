@@ -83,6 +83,11 @@ describe('OpenSpec rulebook', () => {
     )
     expect(propose?.instructions).toContain('reviewer-neutral route and fallback')
     expect(propose?.instructions).toContain('unavailable draft-discussion rule')
+    expect(propose?.instructions).toContain('reviews/delivery.json')
+    expect(propose?.instructions).toContain('planPr open after the plan PR opens')
+    expect(propose?.instructions).toContain('release and sync recorded only on owner confirmation')
+    expect(propose?.instructions).toContain('Done-Done requires both PRs merged')
+    expect(propose?.notes.join('\n')).toContain('delivery record reviews/delivery.json')
     expect(propose?.notes.join('\n')).toContain(
       'Host review gate withholds plan text and refuses implementation until current spec-review PASS',
     )
@@ -128,6 +133,13 @@ describe('OpenSpec rulebook', () => {
     expect(apply?.instructions).toContain('current spec-review PASS before implementation')
     expect(apply?.instructions).toContain('reviewer-neutral route and fallback')
     expect(apply?.instructions).toContain('unavailable draft-discussion rule')
+    expect(apply?.instructions).toContain(
+      'Milestone Apply admission requires a valid reviews/delivery.json record',
+    )
+    expect(apply?.instructions).toContain('mergeCommit plan digest matches current plan inputs')
+    expect(apply?.instructions).toContain('records-only branch')
+    expect(apply?.instructions).toContain('never accept not-required release')
+    expect(apply?.instructions).toContain('Done-Done requires both PRs merged')
     for (const workflow of [propose, apply]) {
       expect(workflow?.instructions).toContain('recorded journey and three-variant selection')
       expect(workflow?.instructions).toContain(
@@ -151,6 +163,8 @@ describe('OpenSpec rulebook', () => {
       'Host review gate refuses managed implementation writes without current spec-review PASS',
     )
     expect(apply?.notes.join('\n')).toContain('A local GIF path is not an attachment')
+    expect(apply?.notes.join('\n')).toContain('milestone Apply gate requires a merged plan PR')
+    expect(apply?.notes.join('\n')).toContain('merged implementationPr and every task checked')
   })
 
   it('includes the additive Host-backed reviewer view in the rulebook', () => {

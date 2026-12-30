@@ -569,6 +569,12 @@ describe('openspec plugin skills', () => {
       'Explicit draft discussion carries the leading «Ревью не завершено» notice',
     )
     expect(text).toContain('draft/cancelled persist until explicit retry starts a fresh review')
+    expect(text).toContain('reviews/delivery.json')
+    expect(text).toContain('planPr.mergeCommit')
+    expect(text).toContain('not-required')
+    expect(text).toContain('owner-confirmed plan merge')
+    expect(text).toContain('records-only PR')
+    expect(text).toContain('Confirmed milestones/Done-Done')
   })
 
   it('derives update polish audit from current customizations without duplicating policy', () => {

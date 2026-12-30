@@ -411,6 +411,77 @@ describe('openspec archive route', () => {
     expect(archiveMock).not.toHaveBeenCalled()
   })
 
+  it('refuses an invalid delivery record and leaves the change active', async () => {
+    const cwd = workspace()
+    const reviews = join(cwd, 'openspec', 'changes', 'add-auth', 'reviews')
+    mkdirSync(reviews, { recursive: true })
+    writeFileSync(join(reviews, 'delivery.json'), '{broken')
+    rowsMock.mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
+    const target = harness(new Map([['s1', cwd]]))
+    const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
+    expect(response.status).toBe(409)
+    const error = String((await bodyOf(response)).error)
+    expect(error).toContain('delivery record is invalid')
+    expect(error).toContain('delivery.json')
+    expect(archiveMock).not.toHaveBeenCalled()
+  })
+
+  it('refuses Archive while the implementation PR is unmerged even when every task is checked', async () => {
+    const cwd = workspace()
+    const reviews = join(cwd, 'openspec', 'changes', 'add-auth', 'reviews')
+    mkdirSync(reviews, { recursive: true })
+    writeFileSync(
+      join(reviews, 'delivery.json'),
+      JSON.stringify({
+        schema: 1,
+        planPr: {
+          url: 'https://github.com/o/r/pull/1',
+          state: 'merged',
+          mergeCommit: 'abcdef0',
+        },
+        implementationPr: { url: 'https://github.com/o/r/pull/2', state: 'open' },
+      }),
+    )
+    rowsMock.mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
+    const target = harness(new Map([['s1', cwd]]))
+    const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
+    expect(response.status).toBe(409)
+    expect(String((await bodyOf(response)).error)).toMatch(/implementation PR .* not merged/u)
+    expect(archiveMock).not.toHaveBeenCalled()
+  })
+
+  it('archives a milestone change only with a valid merged implementation PR record', async () => {
+    const cwd = workspace()
+    const reviews = join(cwd, 'openspec', 'changes', 'add-auth', 'reviews')
+    mkdirSync(reviews, { recursive: true })
+    writeFileSync(
+      join(reviews, 'delivery.json'),
+      JSON.stringify({
+        schema: 1,
+        planPr: {
+          url: 'https://github.com/o/r/pull/1',
+          state: 'merged',
+          mergeCommit: 'abcdef0',
+        },
+        implementationPr: {
+          url: 'https://github.com/o/r/pull/2',
+          state: 'merged',
+          mergeCommit: 'abcdef1',
+        },
+      }),
+    )
+    rowsMock
+      .mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
+      .mockResolvedValueOnce(
+        rowsOf([], [{ name: '2026-11-11-add-auth', completedTasks: 2, totalTasks: 2 }]),
+      )
+    archiveMock.mockResolvedValue(undefined)
+    const target = harness(new Map([['s1', cwd]]))
+    const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
+    expect(response.status).toBe(200)
+    expect(archiveMock).toHaveBeenCalledWith(canonicalWorkspace(cwd), 'add-auth')
+  })
+
   it('refuses a stale active row before the archive', async () => {
     const cwd = workspace()
     rowsMock.mockResolvedValueOnce(rowsOf([]))
