@@ -1750,7 +1750,10 @@ window.__ModuleLoader__.load({
       ctx.effect(
         () => slots.inject(
           "conversation.input.dock",
-          () => slots.register({ name: "conversation.input.dock", key: OPENSPEC_ID, locale: NS }, (props) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(OpenSpecLifeLine, { sessionId: props.sessionId, t: props.t ?? t, handoff }))
+          () => slots.register(
+            { name: "conversation.input.dock", id: OPENSPEC_ID, order: 30, locale: NS },
+            (props) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(OpenSpecLifeLine, { sessionId: props.sessionId, t: props.t ?? t, handoff })
+          )
         )
       );
       ctx.effect(
@@ -5261,6 +5264,7 @@ window.__ModuleLoader__.load({
         }
       );
       return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: `dsh-openspec-lifeline dsh-openspec-lifeline-${state}`, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("style", { children: PANEL_CSS }),
         /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-openspec-lifeline-head", children: [
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-lifeline-brand", children: "\u25C7 OpenSpec" }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-lifeline-context", children: name ?? t(`life.phase.${session.mode === "explore" ? "explore" : "plan"}`) }),
