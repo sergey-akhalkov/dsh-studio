@@ -111,8 +111,8 @@ const REVIEW_ASSIGN_RE =
   /\b(?:run|perform|conduct|do|start)\s+(?:a\s+)?(?:(?:fresh|read-only|independent)\s+)*(?:(?:spec|lane|integration)[-\s]+)?review\b|(?:запусти|проведи|выполни)\s+(?:независимое\s+)?ревью/iu
 const REVIEW_VERDICT_RE =
   /\b(?:return|give|provide|write|record)\s+(?:a\s+)?(?:verdict|PASS\b|FINDINGS\b)|\bPASS\s*(?:\/|or)\s*FINDINGS\b|(?:верни|возвращаешь|return)[^.\n]{0,30}(?:verdict|вердикт|PASS|FINDINGS)/iu
-const REVIEW_ROLE_PHRASE_RE =
-  /\b(?:fresh|read-only|independent)[-\s]+(?:(?:spec|lane|integration)[-\s]+)?reviewer\b/iu
+const REVIEW_ROLE_START_RE =
+  /^\s*(?:(?:fresh|read-only|independent)\s+)*(?:(?:spec|lane|integration)[-\s]+)?review(?:er)?\b/iu
 const SHELL_TOOL_RE = /^(?:bash|shell|exec|run_command|powershell|pwsh)$/iu
 const WORKFLOW_SKILLS = new Set([
   'openspec-explore',
@@ -241,7 +241,7 @@ function reviewAttemptInfo(
     REVIEW_ROLE_RE.test(text) ||
     REVIEW_ASSIGN_RE.test(text) ||
     REVIEW_VERDICT_RE.test(text) ||
-    REVIEW_ROLE_PHRASE_RE.test(text)
+    REVIEW_ROLE_START_RE.test(text)
   if (!intent) return null
   return {
     ...(label === undefined || label === '' ? {} : { label }),
@@ -296,6 +296,7 @@ export class ReviewGate {
   readonly #reviewerTool = new Map<string, string>()
   readonly #reviewDone = new Set<string>()
   readonly #failedTools = new Map<string, Set<string>>()
+  readonly #settling = new Map<string, Set<Promise<void>>>()
   readonly #seenChanges = new Set<string>()
   readonly #archivedBySession = new Map<string, string>()
   readonly #workspaceOf?: (sessionId: string) => string | undefined
@@ -610,7 +611,9 @@ export class ReviewGate {
         this.failReviewAttempt(sessionId)
       } else {
         this.#pendingReviewer.delete(sessionId)
-        await this.settleReviewAttempt(sessionId)
+        const settling = this.settleReviewAttempt(sessionId)
+        this.trackSettling(sessionId, settling)
+        await settling
       }
       return
     }
@@ -683,8 +686,21 @@ export class ReviewGate {
       if (tool !== '') this.recordFailedTool(parentId, tool)
       this.failReviewAttempt(parentId)
     } else {
-      await this.settleReviewAttempt(parentId)
+      const settling = this.settleReviewAttempt(parentId)
+      this.trackSettling(parentId, settling)
+      await settling
     }
+  }
+
+  private trackSettling(sessionId: string, promise: Promise<void>): void {
+    const set = this.#settling.get(sessionId) ?? new Set<Promise<void>>()
+    set.add(promise)
+    this.#settling.set(sessionId, set)
+    const cleanup = (): void => {
+      set.delete(promise)
+      if (set.size === 0) this.#settling.delete(sessionId)
+    }
+    void promise.then(cleanup, cleanup)
   }
 
   private replaySession(agent: BridgeAgent): void {
@@ -966,6 +982,7 @@ export class ReviewGate {
     const key = binding.change
     if (this.overlays.get(sessionId, key) !== 'reviewing') return
     const canonical = await this.#evaluateCanonical(binding.workspace, binding.change)
+    if (this.#disposed || this.#bindings.get(sessionId)?.change !== binding.change) return
     if (
       canonical.state === 'pass' ||
       canonical.state === 'findings' ||
@@ -1146,6 +1163,12 @@ export class ReviewGate {
 
   async onTurnStopping(agent: BridgeAgent): Promise<void> {
     if (this.#disposed || agent.id === undefined) return
+    for (let round = 0; round < 2; round += 1) {
+      const pending = this.#settling.get(agent.id)
+      if (pending === undefined || pending.size === 0) break
+      await Promise.all([...pending].map((promise) => promise.catch(() => {})))
+    }
+    if (this.#disposed) return
     let state = await this.stateFor(agent.id)
     if (this.#disposed) return
     if (state.binding === undefined || state.binding.interactive === false) return
@@ -1191,6 +1214,7 @@ export class ReviewGate {
     this.#reviewerTool.clear()
     this.#reviewDone.clear()
     this.#failedTools.clear()
+    this.#settling.clear()
     this.#seenChanges.clear()
     this.#archivedBySession.clear()
   }

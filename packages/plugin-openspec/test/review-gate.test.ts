@@ -645,6 +645,26 @@ describe('binding and roles', () => {
         allow,
       ),
     ).toMatchObject({ kind: 'allow' })
+    for (const prompt of [
+      'Implement the changes requested by the independent spec reviewer.',
+      'Address the findings from the fresh lane reviewer.',
+      'Fix the issues noted by the read-only integration reviewer.',
+    ]) {
+      expect(
+        await gate.preTool(
+          {
+            agent: { id: 'parent' },
+            name: 'subagent',
+            arguments: {
+              description: 'Apply feedback',
+              name: 'feedback-worker',
+              prompt,
+            },
+          },
+          allow,
+        ),
+      ).toMatchObject({ kind: 'allow' })
+    }
     expect((await gate.stateFor('parent')).overlay).toBeUndefined()
     gate.observeSubagentStart({
       id: 'worker',
@@ -1888,7 +1908,7 @@ describe('implementation guard and multi-session lifecycle', () => {
       provider: 'spawn',
       stopReason: 'completed',
     })
-    await reloaded.flush()
+    // DSH publish events without awaiting async listeners; turn-stopping can race them.
     await reloaded.emit('agent/turn-stopping', { agent: b })
     expect(b.steerMessages).toHaveLength(1)
     expect(JSON.stringify(b.steerMessages[0])).toContain('Независимое ревью')
