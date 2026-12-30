@@ -13,3 +13,10 @@
   - Confirmed only the three read routes (`CHANGES_ROUTE`, `CHANGE_DETAIL_ROUTE`, `SPECS_ROUTE`) are registered and the panel's only POST is the existing session review-overlay action, not a project write.
   - Active guidance, rulebook and tests contain no old records-only or manual-Archive rule; remaining mentions are negative assertions or historical statements that the archive PR replaces a records-only PR.
 - **Checks**: `DSH_SKIP_UPDATE=1 pnpm exec vitest run budget skill-provider rulebook review-gate panel life-line change-detail change-list` — 8 files, 529 tests passed; `pnpm exec tsc -p tsconfig.check.json` — clean.
+
+## 3.2 Regenerated and built outputs
+
+- `DSH_SKIP_UPDATE=1 pnpm gen` — wrote 999 files for 27 plugins, 1 library, 20 defaults and 970 vendored files.
+- `DSH_SKIP_UPDATE=1 pnpm build` — built 27 workspace packages against DSH 0.4.0-rc.2 and wrote 12 client bundles.
+- `DSH_SKIP_UPDATE=1 pnpm gen` after build — refreshed the vendored plugin build; `DSH_SKIP_UPDATE=1 pnpm gen:check` — 999 generated files match.
+- Committed generated/vendored changes in `4ae970567`; `git diff --exit-code` is clean after staging/commit.
