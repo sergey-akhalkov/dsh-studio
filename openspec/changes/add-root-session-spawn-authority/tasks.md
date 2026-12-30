@@ -152,7 +152,7 @@ Tracked tasks are implementation work only; planning review is recorded separate
   `git diff --exit-code`; verify `dsh.json` still pins `0.4.0-rc.1` and no DSH dependency pin moved.
   Fix failures and rerun affected checks until every gate passes; record commands/results in the
   integration review.
-- [ ] 3.5 Integration review: an independent read-only reviewer checks the combined tree, both lane
+- [x] 3.5 Integration review: an independent read-only reviewer checks the combined tree, both lane
   reviews, every requirement/scenario with met/gap evidence, the full gate, owner/restart/unload
   failure paths, and preservation of board/native UI/workspace boundaries; record verdict and
   closure in `openspec/changes/add-root-session-spawn-authority/reviews/integration-review.md`.

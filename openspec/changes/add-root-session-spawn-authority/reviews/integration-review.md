@@ -1,8 +1,8 @@
 # Integration review
 
-Status: **lane reviews PASS on
-`c1079b1617439cae1115c99c307065a913564a0f`; final integration review pending**. No merge, release,
-deployment, or PR was performed.
+Status: **PASS on `11bea0ff5bb236d365f2ca31d20a707f24cbd57f`** (code identical to
+`c1079b1617439cae1115c99c307065a913564a0f` plus review/task records). No merge, release, or
+deployment was performed; PR status is recorded below.
 
 ## Seam pass (task 3.2)
 
@@ -28,7 +28,7 @@ No code was removed in the seam pass. Affected tests and generated outputs were 
 | Owner-issued grants, scope, quotas, expiry, revoke, restart fail-closed | `grant-authority.ts` | grant-authority.test (13), session-tools.test | met |
 | Non-inheritance, finite depth/child-policy reduction, no depth-zero child | `grant-authority.ts`, `root-session-transport.ts` | grant-authority.test, root-session-transport.test | met |
 | Unknown/idempotent reservation, post-create unknown, active quota live sync | `grant-authority.ts`, `session-tools.ts` | grant-authority.test, session-tools.test | met |
-| Local root lifecycle tools, strict wait evidence, bounded output/events, cursor continuation | `session-tools.ts` | session-tools.test (10) | met |
+| Local root lifecycle tools, strict wait evidence, bounded output/events, cursor continuation | `session-tools.ts` | session-tools.test (11) | met |
 | Local-only operation without Remote agents / no local fallback | `index.ts`, `session-tools.ts` | plugin.test, integration local-only test | met |
 | Remote trust/revocation/address/workspace and forwarded delegation validation | `root-session-transport.ts`, `runtime.ts` | root-session-transport.test (13), integration pair tests | met |
 | Remote spawn/prompt/wait/stop, childPolicy lifecycle, lineage, active depth chain | transport + integration tests | integration tests 13 | met |
@@ -63,11 +63,13 @@ Lane reviews are **PASS** on `c1079b161`: lane 1 (fresh read-only Codex `lane1-f
 B7, guard coverage, and remote catalog scope closed) and lane 2 (fresh read-only Codex
 `lane2-final8`, P1 1-3 and all coverage/helper/restart blockers closed). Integration review history:
 `integration-review` on `210467e7f` **FAIL** on guard coverage and remote catalog filtering; fixes
-`43a5e2f83`, `e5722c7cf`, `c1079b161` closed those findings. A new independent final integration
-review is pending on this tree. GIF pass is not applicable: the change is Host-only with no visible
-Client UI behavior; no visual artifact is presented as current. Task 3.6 is recorded here.
+`43a5e2f83`, `e5722c7cf`, `c1079b161` closed those findings. Fresh independent read-only Codex
+`integration-review-final` on `11bea0ff5`: **PASS**, 20 requirements / 55 scenarios covered with no
+gap rows, targeted 8 files / 87 tests PASS, lane PASS records and full gate verified, setup/vendor
+and DSH pin intact. GIF pass is not applicable: the change is Host-only with no visible Client UI
+behavior; no visual artifact is presented as current. Task 3.6 is recorded here.
 
 ## PR (task 3.7)
 
-Not opened: final independent integration review has not yet passed. No merge or release action
-taken.
+Opening PR after syncing the branch with `origin/main` and confirming mergeability; no merge,
+auto-merge, release, or deployment will be performed.
