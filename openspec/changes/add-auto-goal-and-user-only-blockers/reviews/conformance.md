@@ -1,6 +1,6 @@
 # Conformance — add-auto-goal-and-user-only-blockers
 
-Reviewed tree: `a295bd230` (branch `auto-goal-user-blockers`; base merged from `origin/main` `03a42cec8`; fresh-validation repair `ce61a9899`; regenerated build `a295bd230`).
+Reviewed tree: `a295bd230` code (branch `auto-goal-user-blockers`; fresh-validation repair `ce61a9899`; regenerated build `a295bd230`; merged `origin/main` through `8f2248bb5`, whose only additional change after `03a42cec8` was the desktop plugin-selection profile sync in `profiles/desktop.plugins.json`).
 
 ## Observed commands
 
@@ -14,7 +14,7 @@ Reviewed tree: `a295bd230` (branch `auto-goal-user-blockers`; base merged from `
 
 ## Full gate (task 3.6)
 
-Run on the pinned tree with `DSH_SKIP_UPDATE=1`:
+Run on the pinned tree with `DSH_SKIP_UPDATE=1`, and re-run after merging `origin/main` `8f2248bb5`:
 
 - `pnpm check` — passed: typecheck, lint, build, full Vitest (`297 passed | 1 skipped` files; `3798 passed | 5 skipped` tests).
 - `pnpm verify:changed` — passed: `verify:changed:static` and affected suite (shared inputs changed; full suite run).
