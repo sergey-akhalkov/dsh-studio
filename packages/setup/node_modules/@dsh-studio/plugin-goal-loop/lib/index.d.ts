@@ -173,6 +173,7 @@ export declare class GoalLoopRuntime {
     constructor(host: GoalLoopHost, deps?: GoalLoopDeps);
     attach(agent: Agent, continuation?: GoalContinuationState): void;
     private applyContinuation;
+    private armContinuation;
     private cancelClassification;
     private initializeClassification;
     detach(agentId: string): void;
