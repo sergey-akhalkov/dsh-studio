@@ -44,6 +44,7 @@ export declare class HostHindsightActivationRuntime implements ActivationRuntime
     }): Promise<void>;
     verifyComposition(expected: ExpectedComposition): Promise<CompositionVerification>;
     openGateway(): Promise<void>;
+    finishRestore(): Promise<void>;
     enableExportPush(): Promise<void>;
     close(): Promise<void>;
 }

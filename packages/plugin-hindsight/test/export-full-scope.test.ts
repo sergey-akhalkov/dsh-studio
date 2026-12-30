@@ -807,4 +807,43 @@ describe('complete transfer backup and fail-closed sanitizer', () => {
       expect.objectContaining({ code: 'sentinel-hit' }),
     )
   })
+
+  it('strips URL userinfo/query components from operation result and error JSON without webhook or task payload', async () => {
+    const h = sidecar()
+    const token = 'sentinel-result-url-token'
+    const secretUrl = `https://owner:sentinel-result-url-password@hooks.example.test/path?token=${token}`
+    const result = await sanitizeTransferBackup({
+      entries: fullArchive({
+        webhooks: [],
+        operations: [
+          operationRow('completed', {
+            operation_id: 'op-result-url',
+            operation_type: 'retain',
+            task_payload: undefined,
+            result_metadata: { url: secretUrl, message: `copy ${token}` },
+            error_message: JSON.stringify({ url: secretUrl, message: `error ${token}` }),
+          }),
+        ],
+      }),
+      bankId: 'bank-1',
+      clusterId: 'home',
+      sidecar: h.sidecar,
+    })
+    const output = [...result.entries.values()].map((bytes) => allText(bytes)).join('\n')
+    for (const value of [secretUrl, token, 'sentinel-result-url-password']) {
+      expect(output).not.toContain(value)
+    }
+    const registry = (await h.sidecar.readPayload()).redactionRegistry
+    expect(registry).toEqual(
+      expect.arrayContaining([secretUrl, token, 'sentinel-result-url-password']),
+    )
+    const built = buildGeneration({
+      banks: [{ bankId: 'bank-1', sanitized: result }],
+      writerNodeId: 'pc-1',
+      writerGeneration: 1,
+    })
+    expect(() =>
+      validateGenerationForPublication(built.files, { sentinels: registry }),
+    ).not.toThrow()
+  })
 })

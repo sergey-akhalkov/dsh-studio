@@ -54,6 +54,7 @@ import {
 import {
   type HindsightAuthority,
   type HindsightOwnerApprovalPort,
+  type HindsightPageState,
   type HindsightRecoveryResult,
   HindsightSettingsWorkflow,
   type HindsightStatusSource,
@@ -125,7 +126,18 @@ interface SecretsServiceLike extends HindsightSecretProvisionerPort {}
 type OwnerApprovalsLike = HindsightOwnerApprovalPort
 
 const GATEWAY_RPC_METHOD = 'plugin.hindsight.gateway'
+const READINESS_RPC_METHOD = 'plugin.hindsight.readiness'
 const MEMORY_CAPABILITY = 'memory-writer'
+
+interface WriterReadiness {
+  readonly nodeId: string
+  readonly generation: number
+  readonly ready: boolean
+  readonly health: string
+  readonly state: HindsightPageState
+  readonly stateReason?: string
+  readonly runtimeVersion?: string
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -457,8 +469,11 @@ export class HindsightHostController {
     return undefined
   }
 
-  private async runtimeEnvironment(): Promise<NodeJS.ProcessEnv> {
-    const settings = this.workflowSettingsStore?.get().settings
+  private async runtimeEnvironment(
+    settingsOverride?: HindsightSettingsV1,
+  ): Promise<NodeJS.ProcessEnv> {
+    const settings =
+      settingsOverride ?? this.activationSettings ?? this.workflowSettingsStore?.get().settings
     const env: NodeJS.ProcessEnv = {}
     if (settings !== undefined) {
       env.HINDSIGHT_API_LLM_PROVIDER = settings.llm.provider
@@ -553,7 +568,10 @@ export class HindsightHostController {
     return changed
   }
 
-  private async clusterDeps(settings: HindsightSettingsV1): Promise<
+  private async clusterDeps(
+    settings: HindsightSettingsV1,
+    expectedOwner?: { readonly nodeId: string; readonly generation: number },
+  ): Promise<
     | {
         mirror: FollowerMirror
         publisher: GenerationPublisher
@@ -580,7 +598,7 @@ export class HindsightHostController {
       remote,
       branch,
       readSentinels: async () => (await this.sidecar.readPayload()).redactionRegistry,
-      assertWriter: () => this.ownershipCheck(),
+      assertWriter: () => this.ownershipCheck(expectedOwner),
       gitEnv,
     })
     const webhookApi = createHttpHindsightWebhookApi(`http://127.0.0.1:${this.hindsightPort}`)
@@ -629,7 +647,7 @@ export class HindsightHostController {
     const localWriter = owner !== null && owner.nodeId === this.localNodeId() && this.isOwnerNode()
     const ownerKey = owner === null ? undefined : `${owner.nodeId}:${owner.generation}`
     const settingsView = this.workflowSettingsStore?.get()
-    const settings = settingsView?.settings
+    const settings = this.activationSettings ?? settingsView?.settings
     const deps = settings === undefined ? undefined : await this.clusterDeps(settings)
     const pendingList = deps === undefined ? [] : await deps.publisher.listPendingGenerations()
     const queued = pendingList.length
@@ -731,22 +749,73 @@ export class HindsightHostController {
       }
     }
     if (activation === undefined) {
-      if (!localWriter && owner !== null && settings?.enabled !== false) {
+      if (!localWriter && owner !== null) {
+        const readiness =
+          settings?.enabled === false ? undefined : await this.refreshWriterReadiness(owner)
+        if (readiness?.ready === true) {
+          return {
+            state: 'ready',
+            ready: true,
+            health:
+              readiness.health === 'healthy' ||
+              readiness.health === 'starting' ||
+              readiness.health === 'problem' ||
+              readiness.health === 'unavailable'
+                ? readiness.health
+                : 'unavailable',
+            ...(readiness.runtimeVersion === undefined
+              ? {}
+              : { runtimeVersion: readiness.runtimeVersion, apiVersion: readiness.runtimeVersion }),
+            ...(writer === undefined ? {} : { writer }),
+            ...(lastComplete === undefined ? {} : { lastCompleteRemoteGeneration: lastComplete }),
+            mirror,
+            unpushedCount: queued,
+            ...(queued > 0
+              ? {
+                  queuedGenerationIds: pendingList.map(
+                    (entry) => entry.manifest.snapshot.generationId,
+                  ),
+                }
+              : {}),
+          }
+        }
+        if (readiness !== undefined) {
+          const state: HindsightPageState =
+            readiness.state === 'first-run'
+              ? 'first-run'
+              : readiness.state === 'restore-blocked'
+                ? 'restore-blocked'
+                : readiness.state === 'outage'
+                  ? 'outage'
+                  : readiness.state === 'loading'
+                    ? 'loading'
+                    : 'unavailable'
+          return {
+            state,
+            ready: false,
+            health:
+              readiness.health === 'healthy' ||
+              readiness.health === 'starting' ||
+              readiness.health === 'problem' ||
+              readiness.health === 'unavailable'
+                ? readiness.health
+                : 'unavailable',
+            stateReason: readiness.stateReason ?? 'Remote memory writer is not ready.',
+            ...(writer === undefined ? {} : { writer }),
+            ...(lastComplete === undefined ? {} : { lastCompleteRemoteGeneration: lastComplete }),
+            mirror,
+            unpushedCount: queued,
+          }
+        }
         return {
-          state: 'ready',
-          ready: true,
-          health: 'healthy',
+          state: 'loading',
+          ready: false,
+          health: 'starting',
+          stateReason:
+            settings?.enabled === false
+              ? 'Hindsight memory is disabled.'
+              : 'Waiting for the active memory writer to confirm readiness.',
           ...(writer === undefined ? {} : { writer }),
-          ...(lastComplete === undefined ? {} : { lastCompleteRemoteGeneration: lastComplete }),
-          mirror,
-          unpushedCount: queued,
-          ...(queued > 0
-            ? {
-                queuedGenerationIds: pendingList.map(
-                  (entry) => entry.manifest.snapshot.generationId,
-                ),
-              }
-            : {}),
         }
       }
       return {
@@ -862,9 +931,12 @@ export class HindsightHostController {
       },
       checkRemote: async (): Promise<HindsightRecoveryResult> => {
         if (!this.clusterConfigured()) return { ok: true }
-        const settings = this.workflowSettingsStore?.get().settings
+        const settings = this.activationSettings ?? this.workflowSettingsStore?.get().settings
         if (settings === undefined) return { ok: false, message: 'Settings are unavailable.' }
-        const deps = await this.clusterDeps(settings)
+        const owner = this.currentOwner()
+        const expectedOwner =
+          owner !== null && owner.nodeId === this.localNodeId() ? owner : undefined
+        const deps = await this.clusterDeps(settings, expectedOwner)
         if (deps === undefined) return { ok: false, message: 'No backup remote is configured.' }
         try {
           const synced = await deps.mirror.sync()
@@ -910,17 +982,36 @@ export class HindsightHostController {
     }
   }
 
-  private async runBackup(): Promise<HindsightRecoveryResult> {
+  private async runBackup(
+    settingsOverride?: HindsightSettingsV1,
+  ): Promise<HindsightRecoveryResult> {
     if (!this.clusterConfigured())
       return { ok: false, message: 'Standalone memory has no backup remote.' }
-    const settings = this.workflowSettingsStore?.get().settings
+    const settings =
+      settingsOverride ?? this.activationSettings ?? this.workflowSettingsStore?.get().settings
     if (settings === undefined) return { ok: false, message: 'Settings are unavailable.' }
     if (!settings.enabled) return { ok: false, message: 'Hindsight memory is disabled.' }
-    const deps = await this.clusterDeps(settings)
+    const owner = this.currentOwner()
+    const ownerKey = owner === null ? undefined : `${owner.nodeId}:${owner.generation}`
+    if (
+      owner === null ||
+      owner.nodeId !== this.localNodeId() ||
+      !this.isOwnerNode() ||
+      !this.runtimeReady ||
+      !this.gatewayAdmitted ||
+      ownerKey === undefined ||
+      this.lastActivatedOwnerKey !== ownerKey
+    ) {
+      return {
+        ok: false,
+        message: 'Memory ownership changed; publication was stopped.',
+      }
+    }
+    const expectedOwner = { nodeId: owner.nodeId, generation: owner.generation }
+    const deps = await this.clusterDeps(settings, expectedOwner)
     if (deps === undefined) return { ok: false, message: 'No backup remote is configured.' }
-    if (!this.runtimeReady) return { ok: false, message: 'Memory is not available.' }
     try {
-      this.ownershipCheck()
+      this.ownershipCheck(expectedOwner)
     } catch {
       return { ok: false, message: 'Memory ownership changed; publication was stopped.' }
     }
@@ -929,7 +1020,7 @@ export class HindsightHostController {
       apiUrl: `http://127.0.0.1:${this.hindsightPort}`,
       clusterId: this.clusterId(),
       writerNodeId: this.localNodeId(),
-      writerGeneration: this.currentOwner()?.generation ?? 1,
+      writerGeneration: owner.generation,
       sidecar: this.sidecar,
       publisher: deps.publisher,
       historyStore: this.historyStore,
@@ -938,11 +1029,10 @@ export class HindsightHostController {
     })
     if (result.status === 'deferred') {
       this.outageSince ??= Date.now()
-      const owner = this.currentOwner()
       this.diagnosticsReport = this.diagnostics.update({
         writer: {
-          nodeId: owner?.nodeId ?? this.localNodeId(),
-          generation: owner?.generation ?? 1,
+          nodeId: owner.nodeId,
+          generation: owner.generation,
           ownershipMode: 'normal',
         },
         health: 'unavailable',
@@ -967,7 +1057,6 @@ export class HindsightHostController {
     }
     this.outageSince = undefined
     this.mirrorLastSyncedAt = Date.now()
-    const owner = this.currentOwner()
     this.lastPublished = {
       ...(result.publish?.commit === undefined ? {} : { commit: result.publish.commit }),
       ...(result.manifest === undefined
@@ -978,8 +1067,8 @@ export class HindsightHostController {
     await this.publishManifestWebhookSidecars(result.manifest)
     this.diagnosticsReport = this.diagnostics.update({
       writer: {
-        nodeId: owner?.nodeId ?? this.localNodeId(),
-        generation: owner?.generation ?? 1,
+        nodeId: owner.nodeId,
+        generation: owner.generation,
         ownershipMode: 'normal',
       },
       health: 'healthy',
@@ -994,6 +1083,7 @@ export class HindsightHostController {
   }
 
   private currentMirror: FollowerMirror | undefined
+  private confirmedWriterReadiness: WriterReadiness | undefined
 
   private currentOwner(): { readonly nodeId: string; readonly generation: number } | null {
     const cluster = this.clusterService()
@@ -1027,7 +1117,127 @@ export class HindsightHostController {
       )
     }
     const settings = this.workflowSettingsStore?.get().settings
-    return settings === undefined || settings.enabled !== false
+    const confirmed = this.confirmedWriterReadiness
+    return (
+      settings?.enabled !== false &&
+      confirmed !== undefined &&
+      confirmed.nodeId === owner.nodeId &&
+      confirmed.generation === owner.generation &&
+      confirmed.ready === true
+    )
+  }
+
+  private writerReadinessResponse(params: unknown): WriterReadiness {
+    const owner = this.currentOwner()
+    const localNodeId = this.localNodeId()
+    if (owner === null || owner.nodeId !== localNodeId || !this.isOwnerNode()) {
+      throw Object.assign(new Error('this node is not the active memory writer'), {
+        code: 'not-leader',
+      })
+    }
+    if (
+      isRecord(params) &&
+      typeof params.generation === 'number' &&
+      params.generation !== owner.generation
+    ) {
+      throw Object.assign(new Error('memory writer generation changed'), {
+        code: 'ownership-changed',
+      })
+    }
+    const ownerKey = `${owner.nodeId}:${owner.generation}`
+    const supervisorStatus = this.activationAdapter?.supervisorInstance?.status()
+    const health =
+      supervisorStatus?.state === 'ready'
+        ? 'healthy'
+        : supervisorStatus?.state === 'problem'
+          ? 'problem'
+          : 'unavailable'
+    const activation = this.activationResult
+    const ready =
+      activation?.status === 'ready' &&
+      this.runtimeReady &&
+      this.gatewayAdmitted &&
+      this.lastActivatedOwnerKey === ownerKey &&
+      health === 'healthy'
+    const state: HindsightPageState = ready
+      ? 'ready'
+      : activation?.status === 'blocked'
+        ? activation.code === 'snapshot-missing'
+          ? 'first-run'
+          : activation.code === 'required-unmet'
+            ? 'unavailable'
+            : 'restore-blocked'
+        : activation?.status === 'ready'
+          ? 'unavailable'
+          : 'loading'
+    return {
+      nodeId: localNodeId,
+      generation: owner.generation,
+      ready,
+      health: ready ? 'healthy' : health,
+      state,
+      ...(ready
+        ? {}
+        : {
+            stateReason:
+              activation?.reason ?? supervisorStatus?.reason ?? 'Memory writer is not ready.',
+          }),
+      ...(this.activationAdapter?.version === undefined
+        ? {}
+        : { runtimeVersion: this.activationAdapter.version }),
+    }
+  }
+
+  private async refreshWriterReadiness(owner: {
+    readonly nodeId: string
+    readonly generation: number
+  }): Promise<WriterReadiness | undefined> {
+    const cluster = this.clusterService()
+    if (cluster?.callCurrentWriter === undefined) {
+      this.confirmedWriterReadiness = undefined
+      return undefined
+    }
+    try {
+      const response = await cluster.callCurrentWriter<unknown>(
+        MEMORY_CAPABILITY,
+        READINESS_RPC_METHOD,
+        { generation: owner.generation },
+        { timeoutMs: 2_000 },
+      )
+      if (
+        !isRecord(response) ||
+        response.nodeId !== owner.nodeId ||
+        response.generation !== owner.generation ||
+        typeof response.ready !== 'boolean' ||
+        typeof response.health !== 'string' ||
+        (response.state !== 'ready' &&
+          response.state !== 'loading' &&
+          response.state !== 'unavailable' &&
+          response.state !== 'first-run' &&
+          response.state !== 'outage' &&
+          response.state !== 'restore-blocked' &&
+          response.state !== 'standalone')
+      ) {
+        this.confirmedWriterReadiness = undefined
+        return undefined
+      }
+      const readiness: WriterReadiness = {
+        nodeId: owner.nodeId,
+        generation: owner.generation,
+        ready: response.ready === true,
+        health: response.health,
+        state: response.state,
+        ...(typeof response.stateReason === 'string' ? { stateReason: response.stateReason } : {}),
+        ...(typeof response.runtimeVersion === 'string'
+          ? { runtimeVersion: response.runtimeVersion }
+          : {}),
+      }
+      this.confirmedWriterReadiness = readiness
+      return readiness
+    } catch {
+      this.confirmedWriterReadiness = undefined
+      return undefined
+    }
   }
 
   private async publishManifestWebhookSidecars(
@@ -1069,11 +1279,20 @@ export class HindsightHostController {
     }
   }
 
-  private ownershipCheck(): void {
+  private ownershipCheck(expected?: {
+    readonly nodeId: string
+    readonly generation: number
+  }): void {
     if (!this.clusterConfigured()) return
     const owner = this.currentOwner()
     if (owner === null || owner.nodeId !== this.localNodeId()) {
       throw new Error('this node is not the active memory writer')
+    }
+    if (
+      expected !== undefined &&
+      (expected.nodeId !== owner.nodeId || expected.generation !== owner.generation)
+    ) {
+      throw new Error('memory writer ownership generation changed')
     }
   }
 
@@ -1093,7 +1312,19 @@ export class HindsightHostController {
         restored: false,
       }
     }
-    const deps = await this.clusterDeps(settings)
+    const owner = this.currentOwner()
+    if (owner === null || owner.nodeId !== this.localNodeId() || !this.isOwnerNode()) {
+      return {
+        status: 'blocked',
+        code: 'ownership-lost',
+        reason: 'this node is not the active memory writer',
+        created: false,
+        restored: false,
+      }
+    }
+    const ownerKey = `${owner.nodeId}:${owner.generation}`
+    const expectedOwner = { nodeId: owner.nodeId, generation: owner.generation }
+    const deps = await this.clusterDeps(settings, expectedOwner)
     if (deps === undefined) {
       return {
         status: 'blocked',
@@ -1104,8 +1335,6 @@ export class HindsightHostController {
       }
     }
     await this.refreshDeliveredSidecars()
-    const owner = this.currentOwner()
-    const ownerKey = owner === null ? undefined : `${owner.nodeId}:${owner.generation}`
     let runtimeDirectory: string
     try {
       runtimeDirectory = await this.ensureRuntimeDirectory('cluster')
@@ -1121,7 +1350,7 @@ export class HindsightHostController {
       }
     }
     await this.activationAdapter?.close()
-    const runtimeEnv = await this.runtimeEnvironment()
+    const runtimeEnv = await this.runtimeEnvironment(settings)
     this.activationAdapter = new HostHindsightActivationRuntime({
       rootDir: this.dataRoot,
       stateDir: join(this.dataRoot, 'state'),
@@ -1142,14 +1371,14 @@ export class HindsightHostController {
     const bootstrap = new HindsightBootstrapService({
       clusterId: this.clusterId(),
       nodeId: this.localNodeId(),
-      writerGeneration: owner?.generation ?? 1,
+      writerGeneration: owner.generation,
       stateDir: join(this.dataRoot, 'state'),
       mirror: deps.mirror,
       runtime: this.activationAdapter,
       sidecar: this.sidecar,
       publisher: deps.publisher,
       webhookApi: deps.webhookApi,
-      ownership: () => this.ownershipCheck(),
+      ownership: () => this.ownershipCheck(expectedOwner),
       authorized: () => true,
       trigger: 'owner-explicit',
       historyStore: this.historyStore,
@@ -1164,10 +1393,11 @@ export class HindsightHostController {
       this.activationResult = result.activation
       this.runtimeReady = result.status === 'ready'
       this.gatewayAdmitted = result.status === 'ready'
-      if (result.status === 'ready' && ownerKey !== undefined) {
+      if (result.status === 'ready') {
         this.lastActivatedOwnerKey = ownerKey
         this.activationSettings = settings
         this.activationSettingsKey = runtimeSettingsKey(settings)
+        this.lastAppliedSettingsKey = runtimeSettingsKey(settings)
       }
       this.setWebhookRefs(result.activation.manifest)
       this.noteActivatedManifest(result.activation.manifest)
@@ -1192,7 +1422,20 @@ export class HindsightHostController {
       }
     }
     await this.refreshDeliveredSidecars()
-    const deps = await this.clusterDeps(settings)
+    const owner = this.currentOwner()
+    if (owner === null || owner.nodeId !== this.localNodeId() || !this.isOwnerNode()) {
+      return {
+        status: 'blocked',
+        code: 'ownership-lost',
+        reason: 'this node is not the active memory writer',
+        quarantinedLocalGenerations: [],
+        historyEntries: 0,
+        webhooks: [],
+      }
+    }
+    const ownerKey = `${owner.nodeId}:${owner.generation}`
+    const expectedOwner = { nodeId: owner.nodeId, generation: owner.generation }
+    const deps = await this.clusterDeps(settings, expectedOwner)
     if (deps === undefined) {
       return {
         status: 'blocked',
@@ -1204,25 +1447,10 @@ export class HindsightHostController {
         webhooks: [],
       }
     }
-    try {
-      this.ownershipCheck()
-    } catch {
-      return {
-        status: 'blocked',
-        code: 'ownership-lost',
-        reason: 'this node is not the active memory writer',
-        quarantinedLocalGenerations: [],
-        historyEntries: 0,
-        webhooks: [],
-      }
-    }
-    const owner = this.currentOwner()
-    const ownerKey = owner === null ? undefined : `${owner.nodeId}:${owner.generation}`
     const settingsKey = runtimeSettingsKey(settings)
     if (
       !force &&
       this.activationResult?.status === 'ready' &&
-      ownerKey !== undefined &&
       this.lastActivatedOwnerKey === ownerKey &&
       this.activationSettingsKey === settingsKey
     ) {
@@ -1253,7 +1481,7 @@ export class HindsightHostController {
       this.activationResult = blocked
       return blocked
     }
-    const runtimeEnv = await this.runtimeEnvironment()
+    const runtimeEnv = await this.runtimeEnvironment(settings)
     this.activationAdapter = new HostHindsightActivationRuntime({
       rootDir: this.dataRoot,
       stateDir: join(this.dataRoot, 'state'),
@@ -1274,14 +1502,14 @@ export class HindsightHostController {
     const service = new HindsightActivationService({
       clusterId: this.clusterId(),
       nodeId: this.localNodeId(),
-      writerGeneration: owner?.generation ?? 1,
+      writerGeneration: owner.generation,
       stateDir: join(this.dataRoot, 'state'),
       mirror: deps.mirror,
       runtime: this.activationAdapter,
       sidecar: this.sidecar,
       publisher: deps.publisher,
       webhookApi: deps.webhookApi,
-      ownership: () => this.ownershipCheck(),
+      ownership: () => this.ownershipCheck(expectedOwner),
       requiredReadiness: async () => await this.activationReadiness(),
       historyStore: this.historyStore,
       mergeApi: createHttpDocumentMergeApi(`http://127.0.0.1:${this.hindsightPort}`),
@@ -1295,9 +1523,10 @@ export class HindsightHostController {
     this.runtimeReady = result.status === 'ready'
     this.gatewayAdmitted = result.status === 'ready'
     if (result.status === 'ready') {
-      if (ownerKey !== undefined) this.lastActivatedOwnerKey = ownerKey
+      this.lastActivatedOwnerKey = ownerKey
       this.activationSettings = settings
       this.activationSettingsKey = settingsKey
+      if (settingsOverride === undefined) this.lastAppliedSettingsKey = settingsKey
       this.setWebhookRefs(result.manifest)
       this.noteActivatedManifest(result.manifest)
       this.startBackupTimer(settings)
@@ -1559,6 +1788,13 @@ export class HindsightHostController {
         cluster.registerPeerRpc(GATEWAY_RPC_METHOD, registerGatewayRpcHandler(core)),
       )
     }
+    if (cluster?.registerPeerRpc !== undefined) {
+      this.disposers.push(
+        cluster.registerPeerRpc(READINESS_RPC_METHOD, (params) =>
+          this.writerReadinessResponse(params),
+        ),
+      )
+    }
     const subscribable = this.clusterService() as
       | (ClusterServiceLike & { subscribe?(listener: () => void): () => void })
       | undefined
@@ -1580,7 +1816,7 @@ export class HindsightHostController {
     this.standaloneStarting = true
     try {
       const runtimeDirectory = await this.ensureRuntimeDirectory('standalone')
-      const runtimeEnv = await this.runtimeEnvironment()
+      const runtimeEnv = await this.runtimeEnvironment(this.workflowSettingsStore?.get().settings)
       this.supervisor = new HindsightSupervisor({
         rootDir: this.dataRoot,
         mode: 'standalone',
@@ -1682,6 +1918,25 @@ export class HindsightHostController {
       return false
     }
     if (changed) {
+      if (
+        previousRuntime !== undefined &&
+        previousRuntime.remote.url !== null &&
+        previousRuntime.remote.branch !== null &&
+        this.runtimeReady &&
+        this.currentOwner()?.nodeId === this.localNodeId() &&
+        this.isOwnerNode()
+      ) {
+        const backup = await this.runBackup(previousRuntime)
+        if (!backup.ok) {
+          this.log(
+            `hindsight reconfiguration deferred; final backup failed: ${backup.message ?? 'unknown error'}`,
+          )
+          this.lastAppliedSettingsKey = key
+          this.fallbackSettings = previousRuntime
+          this.startBackupTimer(previousRuntime)
+          return false
+        }
+      }
       await this.resetClusterRuntime()
       if (previousRuntime !== undefined) this.fallbackSettings = previousRuntime
     }
@@ -1818,16 +2073,23 @@ export class HindsightHostController {
       if (!this.clusterConfigured()) return
       const view = this.workflowSettingsStore?.get()
       if (view === undefined || !view.initialized) return
-      const settings = view.settings
+      const settings = this.activationSettings ?? view.settings
       if (settings.remote.url === null || settings.remote.branch === null) return
       const changedSidecars = await this.refreshDeliveredSidecars()
-      const deps = await this.clusterDeps(settings)
-      if (deps === undefined) return
       const owner = this.currentOwner()
       const localWriter =
         owner !== null && owner.nodeId === this.localNodeId() && this.isOwnerNode()
+      const expectedOwner =
+        owner !== null && owner.nodeId === this.localNodeId() ? owner : undefined
+      const deps = await this.clusterDeps(settings, expectedOwner)
+      if (deps === undefined) return
       if (localWriter) {
-        if (this.activationResult?.status === 'ready') {
+        const ownerKey = owner === null ? undefined : `${owner.nodeId}:${owner.generation}`
+        if (
+          this.activationResult?.status === 'ready' &&
+          ownerKey !== undefined &&
+          this.lastActivatedOwnerKey === ownerKey
+        ) {
           try {
             const retried = await deps.publisher.retryPending()
             const published = retried.find((entry) => entry.status === 'published')

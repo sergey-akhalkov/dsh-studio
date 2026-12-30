@@ -161,19 +161,21 @@ function addValue(target, value) {
     if (typeof value === 'string' && value.trim().length >= 4)
         target.add(value);
 }
+function addUrlSensitive(target, url) {
+    for (const value of deliverySensitiveValues(url, null, {
+        method: 'POST',
+        timeout_seconds: 30,
+        headers: {},
+        params: {},
+    })) {
+        addValue(target, value);
+    }
+}
 function extractUrlsFromText(text, target) {
     for (const match of text.matchAll(/https?:\/\/[^\s"'<>]+/giu)) {
         const url = match[0]?.replace(/[),.;]+$/u, '');
-        if (url === undefined)
-            continue;
-        for (const value of deliverySensitiveValues(url, null, {
-            method: 'POST',
-            timeout_seconds: 30,
-            headers: {},
-            params: {},
-        })) {
-            addValue(target, value);
-        }
+        if (url !== undefined)
+            addUrlSensitive(target, url);
     }
 }
 function parseMaybeJson(value) {
@@ -273,6 +275,9 @@ function walkSensitive(value, path, sensitive, opaqueRef, strip) {
         const childPath = `${path}.${key}`;
         if (isSensitiveKey(key)) {
             addValue(sensitive, entry);
+            if (key.toLowerCase() === 'url' && typeof entry === 'string') {
+                addUrlSensitive(sensitive, entry);
+            }
             if (strip)
                 continue;
         }
@@ -321,7 +326,13 @@ function sanitizeStrictJson(raw, path, sensitive, opaqueRef, allowedKeys, what) 
         const output = {};
         for (const [key, entry] of Object.entries(value)) {
             const fieldPath = `${childPath}.${key}`;
-            if (key === 'url' || key === 'secret') {
+            if (key === 'url') {
+                addValue(sensitive, entry);
+                if (typeof entry === 'string')
+                    addUrlSensitive(sensitive, entry);
+                continue;
+            }
+            if (key === 'secret') {
                 addValue(sensitive, entry);
                 continue;
             }

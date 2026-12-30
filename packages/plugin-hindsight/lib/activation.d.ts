@@ -88,6 +88,8 @@ export interface ActivationRuntime {
         readonly bankId: string;
         readonly archive: Uint8Array;
     }): Promise<void>;
+    /** Remove temporary restore-only banks after every target bank was imported. */
+    finishRestore?(): Promise<void>;
     /** Verify composition and counts before the gateway opens. */
     verifyComposition(expected: ExpectedComposition): Promise<CompositionVerification>;
     /** Open the loopback gateway only after admission. */

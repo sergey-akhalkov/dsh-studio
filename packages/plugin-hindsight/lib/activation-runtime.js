@@ -167,6 +167,9 @@ export class HostHindsightActivationRuntime {
             const ids = new Set((Array.isArray(document.banks) ? document.banks : [])
                 .map((entry) => isRecord(entry) && typeof entry.bank_id === 'string' ? entry.bank_id : undefined)
                 .filter((id) => id !== undefined));
+            if (ids.has('__dsh_hindsight_restore_anchor__')) {
+                errors.push('restore anchor bank is still present in memory');
+            }
             for (const bank of expected.banks) {
                 if (!ids.has(bank.bankId)) {
                     errors.push(`restored bank ${bank.bankId} is missing`);
@@ -301,6 +304,16 @@ export class HostHindsightActivationRuntime {
             throw new Error('Hindsight memory is not running');
         this.gatewayOpened = true;
         this.options.onGatewayOpened?.();
+    }
+    async finishRestore() {
+        const anchor = '__dsh_hindsight_restore_anchor__';
+        const response = await fetch(`${this.apiUrl}/v1/default/banks/${encodeURIComponent(anchor)}`, {
+            method: 'DELETE',
+            signal: AbortSignal.timeout(15_000),
+        });
+        if (!response.ok && response.status !== 404) {
+            throw new Error(`Hindsight restore anchor could not be removed (HTTP ${response.status})`);
+        }
     }
     async enableExportPush() {
         this.exportPushEnabled = true;

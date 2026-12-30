@@ -236,6 +236,9 @@ export class HostHindsightActivationRuntime implements ActivationRuntime, Bootst
           )
           .filter((id): id is string => id !== undefined),
       )
+      if (ids.has('__dsh_hindsight_restore_anchor__')) {
+        errors.push('restore anchor bank is still present in memory')
+      }
       for (const bank of expected.banks) {
         if (!ids.has(bank.bankId)) {
           errors.push(`restored bank ${bank.bankId} is missing`)
@@ -381,6 +384,17 @@ export class HostHindsightActivationRuntime implements ActivationRuntime, Bootst
     if (this.supervisor === undefined) throw new Error('Hindsight memory is not running')
     this.gatewayOpened = true
     this.options.onGatewayOpened?.()
+  }
+
+  async finishRestore(): Promise<void> {
+    const anchor = '__dsh_hindsight_restore_anchor__'
+    const response = await fetch(`${this.apiUrl}/v1/default/banks/${encodeURIComponent(anchor)}`, {
+      method: 'DELETE',
+      signal: AbortSignal.timeout(15_000),
+    })
+    if (!response.ok && response.status !== 404) {
+      throw new Error(`Hindsight restore anchor could not be removed (HTTP ${response.status})`)
+    }
   }
 
   async enableExportPush(): Promise<void> {

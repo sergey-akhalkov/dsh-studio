@@ -93,8 +93,11 @@ export declare class HindsightHostController {
     private statusSource;
     private runBackup;
     private currentMirror;
+    private confirmedWriterReadiness;
     private currentOwner;
     private clusterMemoryServing;
+    private writerReadinessResponse;
+    private refreshWriterReadiness;
     private publishManifestWebhookSidecars;
     private setWebhookRefs;
     private ownershipCheck;

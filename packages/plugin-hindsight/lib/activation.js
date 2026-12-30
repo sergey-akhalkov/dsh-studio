@@ -427,6 +427,7 @@ export class HindsightActivationService {
                     archive: packArchive(entries),
                 });
             }
+            await this.options.runtime.finishRestore?.();
         }
         catch (error) {
             await cleanup();

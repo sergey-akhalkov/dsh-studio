@@ -22,13 +22,18 @@ vi.mock('@vectorize-io/hindsight-coding-agents/dsh', () => ({
 
 import {
   apply,
+  buildGeneration,
   HindsightHostController,
   type HindsightOwnerApprovalPort,
   type HindsightOwnerApprovalRequest,
+  HostHindsightActivationRuntime,
   inject,
   name,
   RuntimeError,
   type RuntimeManager,
+  sanitizeTransferBackup,
+  unpackArchive,
+  WebhookDeliverySidecar,
 } from '../lib/index.js'
 import { FakeOwnerBroker, VALID_SETTINGS } from './settings-harness.js'
 
@@ -192,6 +197,7 @@ function fakeCluster(options: { configured?: boolean; settings?: unknown } = {})
     owners: Record<string, { ownerNodeId: string | null; generation: number; mode?: string }>
     currentWriter: string | null
     entry: { value: unknown; revision: number } | undefined
+    writerReadiness: 'ready' | 'unavailable' | 'mismatch' | 'throw'
   } = {
     configured: options.configured ?? true,
     clusterId: 'home',
@@ -200,6 +206,7 @@ function fakeCluster(options: { configured?: boolean; settings?: unknown } = {})
     leaderId: 'pc-1',
     owners: {},
     currentWriter: 'pc-1',
+    writerReadiness: 'ready',
     entry: options.settings === undefined ? undefined : { value: options.settings, revision: 1 },
   }
   const listeners: Array<() => void> = []
@@ -249,7 +256,35 @@ function fakeCluster(options: { configured?: boolean; settings?: unknown } = {})
     },
     currentWriter: (capability?: string) =>
       capability === 'memory-writer' ? state.currentWriter : null,
-    callCurrentWriter: async () => ({ status: 200, body: new Uint8Array() }),
+    callCurrentWriter: async (capability: string, method: string, params: unknown) => {
+      if (capability === 'memory-writer' && method === 'plugin.hindsight.readiness') {
+        if (state.writerReadiness === 'throw') throw new Error('writer unavailable')
+        const owner = state.owners['memory-writer']
+        if (owner === undefined || owner.ownerNodeId === null) {
+          throw new Error('no memory writer')
+        }
+        if (state.writerReadiness === 'unavailable') {
+          return {
+            nodeId: owner.ownerNodeId,
+            generation: owner.generation,
+            ready: false,
+            health: 'unavailable',
+            state: 'restore-blocked',
+            stateReason: 'restore is blocked on the writer',
+          }
+        }
+        void params
+        return {
+          nodeId: owner.ownerNodeId,
+          generation:
+            state.writerReadiness === 'mismatch' ? owner.generation + 1 : owner.generation,
+          ready: true,
+          health: 'healthy',
+          state: 'ready',
+        }
+      }
+      return { status: 200, body: new Uint8Array() }
+    },
     registerPeerRpc: () => () => undefined,
     subscribe: (listener: () => void) => {
       listeners.push(listener)
@@ -943,6 +978,13 @@ describe('plugin-hindsight Host entry', () => {
         snapshot: { generationId: 'old-generation', createdAt },
       })
       expect(raw.lastPublished?.completedAt).toBe(createdAt)
+      for (const mode of ['unavailable', 'mismatch', 'throw'] as const) {
+        cluster.state.writerReadiness = mode
+        const negative = await controller.workflow.getStatus()
+        expect(negative.ready).toBe(false)
+        expect(negative.state).not.toBe('ready')
+      }
+      cluster.state.writerReadiness = 'ready'
       const status = await controller.workflow.getStatus()
       expect(status).toMatchObject({
         policy: 'cluster',
@@ -1000,6 +1042,18 @@ describe('plugin-hindsight Host entry', () => {
           force?: boolean,
           settingsOverride?: typeof VALID_SETTINGS,
         ): Promise<{ status: string }>
+        runBackup(settingsOverride?: typeof VALID_SETTINGS): Promise<{
+          ok: boolean
+          message?: string
+          remoteDurable?: boolean
+        }>
+        runtimeEnvironment(
+          settingsOverride?: typeof VALID_SETTINGS,
+        ): Promise<Record<string, string | undefined>>
+        clusterDeps(
+          settings: typeof VALID_SETTINGS,
+          expectedOwner?: { nodeId: string; generation: number },
+        ): Promise<unknown>
       }
       const raw = controller as unknown as Raw
       const close = vi.fn(async () => undefined)
@@ -1011,6 +1065,11 @@ describe('plugin-hindsight Host entry', () => {
       raw.lastAppliedSettingsKey = settingsKey(VALID_SETTINGS)
       raw.runtimeReady = true
       raw.gatewayAdmitted = true
+      const finalBackups: Array<typeof VALID_SETTINGS> = []
+      raw.runBackup = async (settingsOverride?: typeof VALID_SETTINGS) => {
+        finalBackups.push(settingsOverride ?? VALID_SETTINGS)
+        return { ok: true, remoteDurable: true }
+      }
 
       cluster.setSettings({
         ...VALID_SETTINGS,
@@ -1055,6 +1114,7 @@ describe('plugin-hindsight Host entry', () => {
       cluster.setSettings(changed)
       await raw.syncLifecycle()
       expect(close).toHaveBeenCalledTimes(1)
+      expect(finalBackups).toEqual([VALID_SETTINGS])
       expect(activated).toEqual(['reconfigured-model', 'deepseek-chat'])
       expect(raw.activationResult?.status).toBe('ready')
       expect(raw.activationSettings).toEqual(VALID_SETTINGS)
@@ -1065,6 +1125,339 @@ describe('plugin-hindsight Host entry', () => {
         generation: 1,
         localIsWriter: true,
       })
+      const environment = await raw.runtimeEnvironment()
+      expect(environment.HINDSIGHT_API_LLM_MODEL).toBe('deepseek-chat')
+      let backupRemoteUrl: string | null | undefined
+      raw.clusterDeps = async (settings: typeof VALID_SETTINGS) => {
+        backupRemoteUrl = settings.remote.url
+        return undefined
+      }
+      raw.runBackup = (
+        Object.getPrototypeOf(controller) as {
+          runBackup(settingsOverride?: typeof VALID_SETTINGS): Promise<{
+            ok: boolean
+            message?: string
+            remoteDurable?: boolean
+          }>
+        }
+      ).runBackup.bind(controller)
+      expect(await raw.runBackup()).toMatchObject({ ok: false })
+      expect(backupRemoteUrl).toBe(VALID_SETTINGS.remote.url)
+
+      raw.clusterDeps = async () => undefined
+      raw.runBackup = async () => ({ ok: false, message: 'final backup failed' })
+      const third = {
+        ...VALID_SETTINGS,
+        llm: { provider: 'deepseek', model: 'third-model' },
+      }
+      desired = third
+      cluster.setSettings(third)
+      await raw.syncLifecycle()
+      expect(close).toHaveBeenCalledTimes(1)
+      expect(raw.activationResult?.status).toBe('ready')
+      expect(raw.activationSettings).toEqual(VALID_SETTINGS)
+      expect(raw.lastAppliedSettingsKey).toBe(settingsKey(third))
+      expect(raw.gatewayOwnership()).toEqual({
+        writerNodeId: 'pc-1',
+        generation: 1,
+        localIsWriter: true,
+      })
+    } finally {
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
+    }
+  })
+
+  it('runs fallback activation through the real Host adapter with the previous settings context', async () => {
+    const root = tempDir()
+    const cluster = fakeCluster({ settings: VALID_SETTINGS })
+    cluster.state.owners = {
+      'memory-writer': { ownerNodeId: 'pc-1', generation: 1, mode: 'normal' },
+    }
+    const { ctx, disposers, credentials } = fakeContext({
+      remoteAgentsCluster: cluster.service,
+    })
+    const controller = new HindsightHostController(ctx, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_122,
+      autoStartRuntime: false,
+    })
+    await controller.prepare()
+    credentials.records.set(secretCredentialKey('hindsight-memory/llm-api-key'), {
+      kind: 'api-key',
+      key: 'sentinel-llm',
+    })
+    credentials.records.set(secretCredentialKey('hindsight-memory/git-access-token'), {
+      kind: 'api-key',
+      key: 'sentinel-git',
+    })
+    const encoder = new TextEncoder()
+    const sidecar = new WebhookDeliverySidecar({
+      async readRecord() {
+        return undefined
+      },
+      async modifyRecord(_key, mutate) {
+        return await mutate(undefined)
+      },
+    })
+    const buildFor = async (document: string) => {
+      const archive = new Map<string, Uint8Array>([
+        [
+          'manifest.json',
+          encoder.encode(
+            JSON.stringify({
+              schema_version: 1,
+              source_bank_id: 'bank-1',
+              exported_at: '2026-12-30T10:00:00Z',
+              archive_type: 'bank',
+              document_count: 1,
+              fact_count: 0,
+              observation_count: 0,
+              mental_model_count: 0,
+              knowledge_page_count: 0,
+              directive_count: 0,
+              webhook_count: 0,
+              attachment_count: 0,
+              operation_count: 0,
+              includes_history: true,
+              scope: { data: true, bank_config: true, history: true },
+            }),
+          ),
+        ],
+        [
+          'documents/000000.json',
+          encoder.encode(JSON.stringify({ id: 'doc-1', original_text: document })),
+        ],
+        ['banks.json', encoder.encode(JSON.stringify([{ bank_id: 'bank-1' }]))],
+        ['history/audit_log.json', encoder.encode('[]')],
+        ['history/llm_requests.json', encoder.encode('[]')],
+        ['data/async_operations.json', encoder.encode('[]')],
+      ])
+      const sanitized = await sanitizeTransferBackup({
+        entries: archive,
+        bankId: 'bank-1',
+        clusterId: 'home',
+        sidecar,
+      })
+      return buildGeneration({
+        banks: [{ bankId: 'bank-1', sanitized }],
+        writerNodeId: 'pc-1',
+        writerGeneration: 1,
+      })
+    }
+    let built = await buildFor('initial memory')
+    const mirror = {
+      get commit() {
+        return 'remote-commit'
+      },
+      async sync() {
+        return { updated: true, commit: 'remote-commit', manifest: built.manifest }
+      },
+      async readCurrent() {
+        return {
+          commit: 'remote-commit',
+          files: built.files,
+          manifest: built.manifest,
+        }
+      },
+    }
+    const publisher = {
+      async listPendingGenerations() {
+        return []
+      },
+      async publishStaged() {
+        return { status: 'unchanged', attempts: 1 }
+      },
+      async retryPending() {
+        return []
+      },
+    }
+    const prototype = HostHindsightActivationRuntime.prototype as unknown as Record<string, unknown>
+    const original = {
+      startClosed: prototype.startClosed,
+      importBank: prototype.importBank,
+      finishRestore: prototype.finishRestore,
+      verifyComposition: prototype.verifyComposition,
+      openGateway: prototype.openGateway,
+      enableExportPush: prototype.enableExportPush,
+      close: prototype.close,
+    }
+    const activatedModels: Array<string | undefined> = []
+    const importedDocuments: string[] = []
+    const events: string[] = []
+    let failNewModel = false
+    prototype.startClosed = async function (this: {
+      options?: { env?: Record<string, string | undefined> }
+    }) {
+      const model = this.options?.env?.HINDSIGHT_API_LLM_MODEL
+      activatedModels.push(model)
+      events.push(`start:${model}`)
+      if (failNewModel && model === 'reconfigured-model') {
+        throw new Error('new model runtime could not start')
+      }
+    }
+    prototype.importBank = async (input: { archive: Uint8Array }) => {
+      const entries = unpackArchive(input.archive)
+      const documents = entries.get('documents/000000.json')
+      if (documents !== undefined) {
+        const parsed = JSON.parse(new TextDecoder().decode(documents)) as { original_text: string }
+        importedDocuments.push(parsed.original_text)
+        events.push(`import:${parsed.original_text}`)
+      }
+    }
+    prototype.finishRestore = async () => {}
+    prototype.verifyComposition = async () => ({ ok: true })
+    prototype.openGateway = async function (this: {
+      options?: { onGatewayOpened?: () => void }
+    }) {
+      this.options?.onGatewayOpened?.()
+    }
+    prototype.enableExportPush = async () => {}
+    prototype.close = async function (this: { options?: { onGatewayClosed?: () => void } }) {
+      events.push('close')
+      this.options?.onGatewayClosed?.()
+    }
+    try {
+      const raw = controller as unknown as {
+        runtimeReady: boolean
+        gatewayAdmitted: boolean
+        activationResult?: { status: string; code?: string }
+        lastActivatedOwnerKey?: string
+        activationSettings?: typeof VALID_SETTINGS
+        activationSettingsKey?: string
+        lastAppliedSettingsKey?: string
+        fallbackSettings?: typeof VALID_SETTINGS
+        activationAdapter?: unknown
+        ensureRuntimeDirectory(mode: 'standalone' | 'cluster'): Promise<string>
+        activateClusterIfPossible(
+          force?: boolean,
+          settingsOverride?: typeof VALID_SETTINGS,
+        ): Promise<{ status: string; code?: string }>
+        syncLifecycle(): Promise<void>
+        runtimeEnvironment(
+          settingsOverride?: typeof VALID_SETTINGS,
+        ): Promise<Record<string, string | undefined>>
+        clusterDeps(
+          settings: typeof VALID_SETTINGS,
+          expectedOwner?: { nodeId: string; generation: number },
+        ): Promise<unknown>
+        gatewayOwnership(): unknown
+        runBackup(settingsOverride?: typeof VALID_SETTINGS): Promise<{
+          ok: boolean
+          remoteDurable?: boolean
+        }>
+      }
+      const remoteCalls: Array<string | null> = []
+      raw.ensureRuntimeDirectory = async () => join(root, 'runtime', 'runtimes', 'fake')
+      raw.clusterDeps = async (settings: typeof VALID_SETTINGS) => {
+        remoteCalls.push(settings.remote.url)
+        return { mirror, publisher, webhookApi: {} } as never
+      }
+      const finalBackups: Array<string | null> = []
+      raw.runBackup = async (settingsOverride?: typeof VALID_SETTINGS) => {
+        finalBackups.push((settingsOverride ?? VALID_SETTINGS).remote.url)
+        events.push('final-backup')
+        built = await buildFor('retained after last backup')
+        return { ok: true, remoteDurable: true }
+      }
+      const initial = await raw.activateClusterIfPossible()
+      expect(initial.status, JSON.stringify(initial)).toBe('ready')
+      expect(activatedModels).toEqual(['deepseek-chat'])
+      expect(importedDocuments).toEqual(['initial memory'])
+      expect(raw.activationSettings).toEqual(VALID_SETTINGS)
+      expect(raw.gatewayOwnership()).toMatchObject({ writerNodeId: 'pc-1', generation: 1 })
+
+      failNewModel = true
+      const changed = {
+        ...VALID_SETTINGS,
+        llm: { provider: 'deepseek', model: 'reconfigured-model' },
+      }
+      cluster.setSettings(changed)
+      remoteCalls.length = 0
+      await raw.syncLifecycle()
+      expect(finalBackups).toEqual([VALID_SETTINGS.remote.url])
+      expect(importedDocuments.at(-1)).toBe('retained after last backup')
+      expect(events.indexOf('final-backup')).toBeLessThan(events.indexOf('close'))
+      expect(activatedModels).toEqual(['deepseek-chat', 'reconfigured-model', 'deepseek-chat'])
+      expect(remoteCalls).toEqual([changed.remote.url, VALID_SETTINGS.remote.url])
+      expect(raw.activationResult?.status).toBe('ready')
+      expect(raw.activationSettings).toEqual(VALID_SETTINGS)
+      expect(raw.lastAppliedSettingsKey).toBe(
+        JSON.stringify({
+          remote: changed.remote,
+          llm: changed.llm,
+          enabled: changed.enabled,
+        }),
+      )
+      expect(raw.gatewayOwnership()).toMatchObject({ writerNodeId: 'pc-1', generation: 1 })
+      expect((await raw.runtimeEnvironment()).HINDSIGHT_API_LLM_MODEL).toBe('deepseek-chat')
+      expect(raw.runtimeReady).toBe(true)
+      expect(raw.gatewayAdmitted).toBe(true)
+    } finally {
+      Object.assign(prototype, original)
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
+    }
+  })
+
+  it('fences ownership checks and backup publication by the captured writer generation', async () => {
+    const root = tempDir()
+    const cluster = fakeCluster({ settings: VALID_SETTINGS })
+    cluster.state.owners = {
+      'memory-writer': { ownerNodeId: 'pc-1', generation: 5, mode: 'normal' },
+    }
+    const { ctx, disposers } = fakeContext({ remoteAgentsCluster: cluster.service })
+    const controller = new HindsightHostController(ctx, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_121,
+      autoStartRuntime: false,
+    })
+    await controller.prepare()
+    try {
+      const raw = controller as unknown as {
+        ownershipCheck(expected?: { nodeId: string; generation: number }): void
+        runBackup(): Promise<{ ok: boolean; message?: string }>
+        runtimeReady: boolean
+        gatewayAdmitted: boolean
+        lastActivatedOwnerKey?: string
+        activationSettings?: typeof VALID_SETTINGS
+        clusterDeps(
+          settings: typeof VALID_SETTINGS,
+          expectedOwner?: { nodeId: string; generation: number },
+        ): Promise<unknown>
+      }
+      expect(() => raw.ownershipCheck({ nodeId: 'pc-1', generation: 5 })).not.toThrow()
+      const deps = (await raw.clusterDeps(VALID_SETTINGS, {
+        nodeId: 'pc-1',
+        generation: 5,
+      })) as {
+        publisher: { options?: { assertWriter?: () => void } }
+      }
+      expect(() => deps.publisher.options?.assertWriter?.()).not.toThrow()
+      cluster.state.owners = {
+        'memory-writer': { ownerNodeId: 'pc-1', generation: 6, mode: 'normal' },
+      }
+      expect(() => raw.ownershipCheck({ nodeId: 'pc-1', generation: 5 })).toThrow(
+        'ownership generation changed',
+      )
+      expect(() => deps.publisher.options?.assertWriter?.()).toThrow('ownership generation changed')
+      expect(() => raw.ownershipCheck({ nodeId: 'pc-1', generation: 6 })).not.toThrow()
+      raw.runtimeReady = true
+      raw.gatewayAdmitted = true
+      raw.lastActivatedOwnerKey = 'pc-1:5'
+      raw.activationSettings = VALID_SETTINGS
+      let depsCalled = false
+      raw.clusterDeps = async () => {
+        depsCalled = true
+        return undefined
+      }
+      expect(await raw.runBackup()).toMatchObject({ ok: false })
+      expect(depsCalled).toBe(false)
+      raw.lastActivatedOwnerKey = 'pc-1:6'
+      expect(await raw.runBackup()).toMatchObject({ ok: false })
+      expect(depsCalled).toBe(true)
     } finally {
       await controller.dispose()
       for (const dispose of disposers) dispose()

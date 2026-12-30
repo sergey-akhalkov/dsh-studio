@@ -262,18 +262,21 @@ function addValue(target: Set<string>, value: unknown): void {
   if (typeof value === 'string' && value.trim().length >= 4) target.add(value)
 }
 
+function addUrlSensitive(target: Set<string>, url: string): void {
+  for (const value of deliverySensitiveValues(url, null, {
+    method: 'POST',
+    timeout_seconds: 30,
+    headers: {},
+    params: {},
+  })) {
+    addValue(target, value)
+  }
+}
+
 function extractUrlsFromText(text: string, target: Set<string>): void {
   for (const match of text.matchAll(/https?:\/\/[^\s"'<>]+/giu)) {
     const url = match[0]?.replace(/[),.;]+$/u, '')
-    if (url === undefined) continue
-    for (const value of deliverySensitiveValues(url, null, {
-      method: 'POST',
-      timeout_seconds: 30,
-      headers: {},
-      params: {},
-    })) {
-      addValue(target, value)
-    }
+    if (url !== undefined) addUrlSensitive(target, url)
   }
 }
 
@@ -399,6 +402,9 @@ function walkSensitive(
     const childPath = `${path}.${key}`
     if (isSensitiveKey(key)) {
       addValue(sensitive, entry)
+      if (key.toLowerCase() === 'url' && typeof entry === 'string') {
+        addUrlSensitive(sensitive, entry)
+      }
       if (strip) continue
     }
     if (key === 'http_config') {
@@ -449,7 +455,12 @@ function sanitizeStrictJson(
     const output: Record<string, unknown> = {}
     for (const [key, entry] of Object.entries(value)) {
       const fieldPath = `${childPath}.${key}`
-      if (key === 'url' || key === 'secret') {
+      if (key === 'url') {
+        addValue(sensitive, entry)
+        if (typeof entry === 'string') addUrlSensitive(sensitive, entry)
+        continue
+      }
+      if (key === 'secret') {
         addValue(sensitive, entry)
         continue
       }

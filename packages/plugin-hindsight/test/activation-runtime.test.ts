@@ -166,6 +166,8 @@ describe('Host Hindsight activation runtime', () => {
       })
       await runtime.importBank({ bankId: 'bank-1', archive: new Uint8Array([1, 2, 3]) })
       await runtime.importBank({ bankId: 'bank-2', archive: new Uint8Array([4, 5, 6]) })
+      await runtime.finishRestore()
+      expect(banks.has('__dsh_hindsight_restore_anchor__')).toBe(false)
       const expected: ExpectedComposition = {
         inertOperations: 0,
         banks: [
