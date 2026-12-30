@@ -46,7 +46,8 @@ so the lane-reviewed runtime bundle is unchanged.
   details, no horizontal overflow). Frame tables are in `reviews/ui/README.md`.
 - `reviews/conformance.md` maps every proposal goal, delta requirement/scenario, design decision
   D1–D6, and approved variant C state to code, tests, and fixture evidence.
-- **Open gap (owner-approved deferral):** task 2.2 requires live DSH Desktop capture. The owner
+- **Historical open gap (owner-approved deferral; closed by Round 2 live verification below):**
+  task 2.2 requires live DSH Desktop capture. The owner
   chose on 2026-12-30 to merge the implementation PR and release/rollout first, then capture live
   DSH frames with real Host `spawnedSessions` and `uiWorkspace.openSession` navigation. Tasks
   2.2, 2.3 and 2.5 stay open; `reviews/conformance.md` records the gap. Integration verdict is
@@ -104,3 +105,57 @@ Run on code tree `4fa920181989e619226784b46de0d5ae4cb28137` with `DSH_SKIP_UPDAT
 - Confirmed sound by reviewer: approved prototype identical to variant C; runtime bundle matches
   lane-reviewed hash; vendored copies match; spec/lane records, delivery planPr merge, gate logs,
   GIF parameters/hash and tree cleanliness; no new runtime-code defect found.
+
+### Round 1 findings closure — live rollout verification (task 2.2)
+
+- **Release**: interim RC `v11.0.0-rc137` published from tag `2f05282fc` after the owner approved
+  the Hindsight interim trailer (`Hindsight-Interim-Release: owner-requested`); CI/release/index
+  green (market index lists `11.0.0-rc137`); `pnpm dogfood` passed against a copy of the desktop
+  profile.
+- **Rollout**: desktop profile backed up to `.tmp/profile-backup-rc137-20261230-233452`; released
+  `@dsh-studio/setup` `11.0.0-rc137` applied in-process via `plugin_manager` `install_bundle`
+  (released commit spec); live profile package version `11.0.0-rc137`, live client bundle hash
+  equals tested build (`7525809588C6DAFA209FCD70BA1C0485D62C11782292EF62B3527076A93BFC76`), host
+  `owner-consent.js` includes `spawnedSessions`.
+- **Live DSH Desktop verification** (`reviews/ui/live/README.md`): real `root_sessions_spawn`
+  request `live-rc137-verification-2026-12-30` accepted by the live Host and created
+  `session-ts-ad089e6b6ed0ab252b4e6ccb`; cropped live frames show dock collapsed aligned with
+  Goal/OpenSpec rows (`live-collapsed.png`), `Details` click expanding inline details with
+  `Spawned sessions → New session · 6ccb` (`live-expanded.png`), real click on the link navigating
+  to the spawned session (`live-session-link-opened.png`), `Revoke access` click showing
+  `Revoking…` with disabled controls (`live-revoking.png`), and dock absent after confirmed
+  revocation (`live-revoked.png`). Network-fault stale/revoke-error feedback and narrow layout
+  remain covered by the interactive production-CSS fixture and unit tests (faults were not
+  injected into the live Host).
+- Round 1 must-fix #2 (interactive fixture/GIF journey) and #3 (fixture DOM parity) were fixed
+  before rollout; must-fix #1 (live evidence) is now addressed by the frames/record above.
+  Conformance gap row replaced with live closure; tasks 2.2/2.3 checked; final PASS recorded below
+  after round-2 independent review.
+
+### Round 2 — PASS
+
+- **Reviewer**: Codex (`subagent_codex`), independent read-only review, round 2; preferred reviewer
+  Codex, actual reviewer Codex (no fallback).
+- **Session**: `/root` (UUID not exposed).
+- **Reviewed Commit**: 34afd1e3a2090eed41f2c94e712071df99b47af9
+- **Verdict**: PASS
+- **Findings**: none must-fix. Optional record clarifications applied: the historical open-gap
+  paragraph is marked as superseded; live README `09:51` corrected to the visible `09:42`; live
+  capture notes now state that the crop keeps a small related conversation fragment and that the
+  child id is verified by the tool response rather than the cropped transition frame.
+- **Closure of round-1 must-fix items**:
+  1. Live evidence — closed: inspected all five live PNGs; dock aligned with Goal/OpenSpec,
+     expands inline, shows `New session · 6ccb`, shows `Revoking…`, and disappears after revoke;
+     child identity/action sequence confirmed by the operator record. Fixture-only coverage for
+     network faults and 390px width explicitly accepted alongside live primary integration and
+     existing tests, with limitations disclosed.
+  2. Interactive fixture/GIF journey — closed: handlers for expand/collapse/Revoke/Retry/link/
+     Escape; all nine GIF frames inspected showing error → collapse keeping Retry → retry with
+     auto-expand → hidden panel; size/duration/SHA-256 match the record.
+  3. Fixture DOM parity — closed: `data-stale` covers both errors; `aria-controls` matches body
+     `id`; production CSS embedded verbatim; revoke-error capture shows warn indicator.
+- **Checks performed**: compared proposal, delta scenarios, D1–D6, approved variant C, source and
+  tests; inspected all PNGs, generated/vendored copies, conformance, tasks and delivery.json;
+  bundle hash matches; runtime code unchanged since `4fa92018` (diff since release is records/
+  evidence only); clean tree. Reviewer did not rerun build/tests/network.
+- Tasks 2.2/2.3 marks justified; 2.5 ready to tick with this verdict. Ready for records-only PR.

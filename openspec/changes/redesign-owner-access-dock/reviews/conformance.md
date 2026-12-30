@@ -40,7 +40,7 @@ later commits are task/review/evidence records only). Base:
 | D3 inline disclosure replaces popover; error outside body; auto-expand rules; revoke forced open; narrow grid; Escape/focus | met | Component/effects/helpers, CSS media query, contract and helper tests, fixture frames, approved-prototype CDP verification; old popover/chip/close CSS and markup absent (contract test asserts absence). |
 | D4 keep APIs/behavior; add labels | met | Slot registration `dsh-studio-session-tools-owner-access`/order 40/session inject preserved; poller/routes/revoke logic unchanged (existing tests green); dictionaries assertions. |
 | D5 spawned-session links Host→Client, sanitized, optional navigation, fallbacks | met | Host types/view/test; client parser/helper/inject/component/tests; fixture expanded frame with local link + remote entry. |
-| D6 tests and evidence | gap (live capture deferred) | 59 affected tests pass; contract test covers CSS/DOM/labels/absence of old popover; host route test; interactive production-CSS fixture frames/README and 9-frame clicked-journey GIF recorded. Live DSH Desktop capture remains open per owner-approved sequencing (merge implementation PR → release/rollout → live capture); see gap row below. |
+| D6 tests and evidence | met | 59 affected tests pass; contract test covers CSS/DOM/labels/absence of old popover; host route test; interactive production-CSS fixture frames/README and 9-frame clicked-journey GIF; live DSH Desktop rc137 rollout verification recorded in `reviews/ui/live/README.md` with real spawned-session link, `uiWorkspace.openSession` navigation, revoking and revoked state. |
 
 ## Approved variant C states → evidence
 
@@ -53,11 +53,11 @@ later commits are task/review/evidence records only). Base:
 | Revoke failure (danger alert+Retry visible even collapsed; Retry auto-expands while revoking; confirmed revoke hides dock) | met (fixture) | `dock-desktop-revoke-error-expanded.png`, `dock-desktop-revoke-error.png`, `dock-desktop-revoking-retry.png`, `dock-desktop-revoked.png`; poller tests; auto-expand helper tests. |
 | Revoked / expired (dock hidden, composer normal) | met (fixture + unit) | Confirmed revoke captured in `dock-desktop-revoked.png`; poller tests assert `grant null`/hidden and local expiry; component returns `null`. |
 
-## Open gap (owner-approved deferral)
+## Live DSH closure
 
-| Gap | Status | Closure plan |
+| Item | Status | Evidence |
 | --- | --- | --- |
-| Task 2.2 live DSH Desktop capture (real Host `spawnedSessions`, real `uiWorkspace.openSession` navigation, live composer/composer-stack context) | gap — integration review round 1 must-fix #1 | Owner chose on 2026-12-30: merge the implementation PR and release/rollout first, then capture live DSH frames (collapsed, expanded with spawned-session links, stale/revoke feedback, narrow) and update this matrix, `reviews/ui/README.md`, `reviews/integration-review.md`, and tasks 2.2–2.5. Until then integration verdict is FINDINGS, not PASS. |
+| Task 2.2 live DSH Desktop capture (real Host `spawnedSessions`, real `uiWorkspace.openSession` navigation, live composer/Goal/OpenSpec context) | met | Interim RC `v11.0.0-rc137` released (tag commit `2f05282fc`) and applied in-process to desktop profile (`@dsh-studio/setup` 11.0.0-rc137, bundle hash matches tested build). Real `root_sessions_spawn` accepted and created `session-ts-ad089e6b6ed0ab252b4e6ccb`; live frames `reviews/ui/live/{live-collapsed,live-expanded,live-session-link-opened,live-revoking,live-revoked}.png` show collapsed dock aligned with Goal/OpenSpec rows, inline expanded details with `Spawned sessions → New session · 6ccb`, real link navigation to the child session, in-flight `Revoking…`, and hidden dock after confirmed revoke. Network-fault stale/revoke-error feedback and narrow capture remain covered by the interactive production-CSS fixture; live frames were cropped to the composer region, raw frames removed. |
 
 All other proposal goals, delta requirements/scenarios, design decisions, and approved variant C
 states are met by code, tests, and the interactive production-CSS fixture evidence above.
