@@ -917,4 +917,24 @@ describe('SessionToolsHost disposal', () => {
     ).rejects.toMatchObject({ code: 'session-service-unavailable' })
     expect(h.createdRequests).toEqual([])
   })
+
+  it('settles the reservation without creating a session when cancelled after reservation', async () => {
+    const h = makeHarness()
+    const controller = new AbortController()
+    const original = h.authority.reserveSpawn.bind(h.authority)
+    vi.spyOn(h.authority, 'reserveSpawn').mockImplementation((input) => {
+      const result = original(input)
+      queueMicrotask(() => controller.abort())
+      return result
+    })
+    await expect(
+      h.host.spawn(
+        'caller',
+        { workspaceId: 'ws1', requestId: 'cancelled-mid-spawn' },
+        controller.signal,
+      ),
+    ).rejects.toMatchObject({ code: 'cancelled' })
+    expect(h.createdRequests).toEqual([])
+    expect(h.authority.getGrant('caller')).toMatchObject({ totalSpawns: 0, reservedSpawns: 0 })
+  })
 })

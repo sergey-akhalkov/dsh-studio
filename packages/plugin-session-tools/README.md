@@ -130,8 +130,9 @@ The Client mounts:
 - A `conversation.input.dock` entry showing a chip with remaining time (from Host `remainingMs`)
   and usage while access is active, a details popover with target, expiry, limits, and the
   descendant note, and a revoke button. Polling uses same-origin credentials every 2 seconds, pauses
-  while hidden, aborts on unmount/session change, and ignores stale responses from a previous
-  session. Poll or revoke failures keep the last known active state with a visible localized error
+  while hidden, stops timers and ignores late responses on unmount or session change, and ignores
+  stale responses from a previous session. Poll or revoke failures keep the last known active state
+  with a visible localized error
   and Retry action; polling requests are coalesced while one is in flight, and unmount or session
   change stops timers and ignores late responses (in-flight fetches themselves are not aborted). The
   chip hides only when the Host confirms revocation/absence or local expiry elapses.
@@ -172,7 +173,7 @@ include: `unauthenticated`, `invalid-request`, `invalid-response`, `grant-requir
 `grant-revoked`, `grant-expired`, `operation-not-allowed`, `target-not-allowed`, `quota-exhausted`,
 `request-id-conflict`, `not-session-owner`, `workspace-not-found`, `unknown-node`,
 `session-service-unavailable`, `remote-unavailable`, `create-refused`, `prompt-refused`,
-`stop-refused`, `delivery-unknown`, `owner-consent-pending`, `owner-consent-denied`,
+`stop-refused`, `delivery-unknown`, `cancelled`, `owner-consent-pending`, `owner-consent-denied`,
 `owner-consent-cancelled`, `owner-consent-unavailable`, `managed-child-state-pending`,
 `managed-child-state-uncertain`, `managed-child-state-persist-failed`, `policy-not-found`,
 `policy-expired`, `policy-suspended`, `policy-state-corrupt`, `policy-state-persist-failed`, and

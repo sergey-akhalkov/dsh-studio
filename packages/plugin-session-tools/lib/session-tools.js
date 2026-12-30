@@ -565,6 +565,8 @@ export class SessionToolsHost {
         }
         const reserved = await this.withSpawnLock(callerSessionId, async () => {
             const activeChildren = await this.activeChildren(callerSessionId);
+            if (input.signal?.aborted === true)
+                return undefined;
             return this.authority.reserveSpawn({
                 callerSessionId,
                 requestId: input.requestId,
@@ -574,10 +576,21 @@ export class SessionToolsHost {
                 activeChildren,
             });
         });
+        if (reserved === undefined) {
+            throw new SessionToolsError('cancelled', 'the spawn was cancelled before reservation');
+        }
         if (reserved.kind === 'replay')
             return reserved.outcome;
         if (this.authority.isDisposed()) {
             throw new SessionToolsError('session-service-unavailable', 'the session spawn authority is disposed');
+        }
+        if (input.signal?.aborted === true) {
+            this.authority.completeSpawn(input.requestId, {
+                outcome: 'refused',
+                code: 'cancelled',
+                message: 'spawn was cancelled before session creation',
+            });
+            throw new SessionToolsError('cancelled', 'the spawn was cancelled before session creation');
         }
         const reservation = reserved.reservation;
         if (remote) {
