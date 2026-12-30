@@ -165,7 +165,7 @@ export function apply(ctx: Context, config: OpenSpecPluginConfig = {}): void {
   registerChangeRoute(
     ctx,
     runtime,
-    (name, archivedName) => reviewGate.archiveChange(name, archivedName),
+    (name, archivedName, workspace) => reviewGate.archiveChange(name, archivedName, workspace),
     reviewGate,
   )
   const agentsService = (): { list?(): readonly never[] } | undefined =>
@@ -816,7 +816,7 @@ function readResponse(workspace: string, version: number): Record<string, number
 function registerRoutes(
   ctx: Context,
   runtime: OpenSpecRuntimeManager,
-  onArchived?: (name: string, archivedName?: string) => void,
+  onArchived?: (name: string, archivedName?: string, workspace?: string) => void,
   reviewGate?: ReviewGate,
 ): void {
   const services = changeRouteServices(ctx)
@@ -1647,7 +1647,7 @@ function registerRoutes(
         } catch {
           archivedName = undefined
         }
-        onArchived?.(name, archivedName)
+        onArchived?.(name, archivedName, workspace)
         return jsonResponse(200, {
           ok: true,
           version: reads.versionOf(workspace),
@@ -1765,7 +1765,7 @@ export function registerRulebookRoute(
 export function registerChangeRoute(
   ctx: Context,
   runtime: OpenSpecRuntimeManager,
-  onArchived?: (name: string, archivedName?: string) => void,
+  onArchived?: (name: string, archivedName?: string, workspace?: string) => void,
   reviewGate?: ReviewGate,
 ): void {
   if (changeRouteServices(ctx) !== undefined) {

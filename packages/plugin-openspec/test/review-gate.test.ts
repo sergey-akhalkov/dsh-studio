@@ -951,6 +951,76 @@ describe('persistent session overlays across reload', () => {
     await second.onTurnStopping({ id: 's2', steer })
     expect(steer).not.toHaveBeenCalled()
   })
+
+  it('keeps an explicit cancelled overlay over a replayed open reviewer call', async () => {
+    const storage = memoryStorage()
+    const states: Record<string, CanonicalAdmission> = { 'change-a': pending }
+    const workspace = makeWorkspace()
+    const first = makeGate(states, { workspace, overlayStorage: storage })
+    first.observeText('s', '/openspec-apply-change change-a')
+    first.transition('s', 'start-review', 'change-a')
+    first.transition('s', 'cancel-review', 'change-a')
+    expect((await first.stateFor('s')).overlay).toBe('cancelled')
+
+    const second = makeGate(states, { workspace, overlayStorage: storage })
+    second.rebuildFromSession({
+      id: 's',
+      session: {
+        snapshotEvents: () => [
+          {
+            type: 'user/message',
+            data: { content: [{ type: 'text', text: '/openspec-apply-change change-a' }] },
+          },
+          {
+            type: 'tool/call',
+            data: {
+              callId: 'call-open',
+              name: 'subagent_codex',
+              arguments: JSON.stringify(reviewArgs),
+            },
+          },
+        ],
+      },
+    })
+    expect((await second.stateFor('s')).overlay).toBe('cancelled')
+    const steer = vi.fn()
+    await second.onTurnStopping({ id: 's', steer })
+    expect(steer).not.toHaveBeenCalled()
+  })
+
+  it('archives one workspace change without clearing a same-named change in another workspace', async () => {
+    const storage = memoryStorage()
+    const workspaceA = makeWorkspace(['change-a'])
+    const workspaceB = makeWorkspace(['change-a'])
+    const gate = new ReviewGate({
+      workspaceOf: (sessionId) => (sessionId === 's1' ? workspaceA : workspaceB),
+      changesOf: () => ['change-a'],
+      evaluateCanonical: async () => pending,
+      isReviewerCallable: () => true,
+      overlayStorage: storage,
+    })
+    gate.observeText('s1', '/openspec-apply-change change-a')
+    gate.observeText('s2', '/openspec-apply-change change-a')
+    gate.transition('s2', 'review-unavailable', 'change-a')
+    gate.transition('s2', 'discuss-draft', 'change-a')
+    gate.archiveChange('change-a', '2026-12-30-change-a', workspaceA)
+    expect(gate.binding('s1')).toBeUndefined()
+    expect(gate.binding('s2')?.change).toBe('change-a')
+    expect((await gate.stateFor('s2')).overlay).toBe('draft')
+    expect(
+      storage
+        .load()
+        .some(
+          (entry) =>
+            entry.sessionId === 's2' && entry.change === 'change-a' && entry.overlay === 'draft',
+        ),
+    ).toBe(true)
+    const denied = await gate.preTool(
+      { agent: { id: 's2' }, name: 'edit', arguments: { file_path: join(workspaceB, 'src.ts') } },
+      allow,
+    )
+    expect(denied.kind).toBe('deny')
+  })
 })
 
 describe('controlled publication, overlays and reviewer fallback', () => {
