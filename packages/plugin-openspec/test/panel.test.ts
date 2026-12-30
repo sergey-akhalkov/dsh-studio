@@ -5414,6 +5414,498 @@ describe('OpenSpec panel snapshot paint', () => {
     specs.destroy()
   })
 
+  it('re-reads mounted views at the announced version without forcing another Host version', async () => {
+    let hostVersion = 0
+    let archived = false
+    const activeRow = row('done-move', 'complete', 1, 1, EMPTY_PRESENCE, { phase: 'complete' })
+    const archivedRow = row('2026-11-11-done-move', 'complete', 1, 1, EMPTY_PRESENCE, {
+      phase: 'archived',
+      archived: true,
+      archivedAt: '2026-11-11',
+    })
+    const fetchMock = vi.fn(async (url: string, _init?: { method?: string }) => {
+      const target = new URL(String(url), 'http://host')
+      const fresh = target.searchParams.get('fresh') === '1'
+      const observed = target.searchParams.get('version')
+      if (fresh && (observed === null || Number(observed) === hostVersion)) hostVersion += 1
+      if (target.searchParams.get('archive') === '1') {
+        return response({
+          changes: [],
+          archived: archived ? [archivedRow] : [],
+          counts: { active: 0, archived: archived ? 1 : 0, capabilities: 0 },
+          pending: [],
+          workspace: 'w',
+          version: hostVersion,
+        })
+      }
+      if (target.searchParams.get('preview') === '1') {
+        return response({
+          changes: [],
+          archived: archived ? [archivedRow] : [],
+          counts: { active: 0, archived: archived ? 1 : 0, capabilities: 0 },
+          pending: [],
+          workspace: 'w',
+          version: hostVersion,
+        })
+      }
+      return response({
+        changes: archived ? [] : [activeRow],
+        archived: [],
+        counts: { active: archived ? 0 : 1, archived: 0, capabilities: 0 },
+        pending: [],
+        workspace: 'w',
+        version: hostVersion,
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const firstTab = fakeTab(ROOT_ADDRESS)
+    const first = mount(RootBody as never, rootBodyProps({ tab: firstTab.tab }) as never)
+    const secondTab = fakeTab(ROOT_ADDRESS)
+    const second = mount(
+      RootBody as never,
+      rootBodyProps({ sessionId: 's2', tab: secondTab.tab }) as never,
+    )
+    first.render()
+    second.render()
+    await settle()
+    first.render()
+    second.render()
+    expect(hostVersion).toBe(0)
+    const secondTree = (): unknown => RootView(viewProps(second.tree, RootView) as never)
+    chooseSegment(secondTree(), 'archive')
+    second.render()
+    await settle()
+    second.render()
+    chooseSegment(secondTree(), 'changes')
+    second.render()
+
+    // The external archive is first seen by a manual Refresh at the current version.
+    archived = true
+    const before = fetchMock.mock.calls.length
+    firstTab.commands[0]?.refresh?.()
+    await settle()
+    first.render()
+    second.render()
+    await settle()
+    second.render()
+    await settle()
+    second.render()
+    const forced = fetchMock.mock.calls.filter(([url]) => String(url).includes('fresh=1'))
+    expect(forced).toHaveLength(1)
+    expect(hostVersion).toBe(1)
+    expect(fetchMock.mock.calls.length - before).toBeLessThanOrEqual(6)
+    expect(
+      (
+        viewProps(second.tree, RootView).changes as {
+          value?: { changes: Array<{ name: string }> }
+        }
+      ).value?.changes,
+    ).toEqual([])
+    chooseSegment(secondTree(), 'archive')
+    second.render()
+    await settle()
+    second.render()
+    expect(textOf(secondTree())).toContain('2026-11-11-done-move')
+    expect(
+      fetchMock.mock.calls.some(
+        ([, init]) => (init as { method?: string } | undefined)?.method === 'POST',
+      ),
+    ).toBe(false)
+    first.destroy()
+    second.destroy()
+  })
+
+  it('refreshes neighboring views and preloaded Archive when a row check discovers a new version', async () => {
+    let archived = false
+    const activeRow = row('done-move', 'complete', 1, 1, EMPTY_PRESENCE, { phase: 'complete' })
+    const archivedRow = row('2026-11-11-done-move', 'complete', 1, 1, EMPTY_PRESENCE, {
+      phase: 'archived',
+      archived: true,
+      archivedAt: '2026-11-11',
+    })
+    const producer = {
+      name: '2026-11-11-done-move',
+      date: '2026-11-11',
+      completedTasks: 1,
+      totalTasks: 1,
+      commit: null,
+    }
+    let archiveReads = 0
+    let restReads = 0
+    const fetchMock = vi.fn(async (url: string, _init?: { method?: string }) => {
+      const target = String(url)
+      if (target.includes('row=done-move')) {
+        return response({ row: null, workspace: 'w', version: 1 })
+      }
+      if (target.includes('totals=1')) {
+        return response({
+          counts: target.includes('segment=specs')
+            ? { capabilities: 0 }
+            : { archived: archived ? 1 : 0 },
+          pending: [],
+          workspace: 'w',
+          version: archived ? 1 : 0,
+        })
+      }
+      if (target.includes('archive=1')) {
+        archiveReads += 1
+        return response({
+          changes: [],
+          archived: archived ? [archivedRow] : [],
+          counts: { active: 0, archived: archived ? 1 : 0, capabilities: 0 },
+          pending: [],
+          workspace: 'w',
+          version: archived ? 1 : 0,
+        })
+      }
+      if (target.includes('preview=1')) {
+        return response({
+          changes: [],
+          archived: archived ? [archivedRow] : [],
+          counts: { active: 0, archived: archived ? 1 : 0, capabilities: 0 },
+          pending: [],
+          workspace: 'w',
+          version: archived ? 1 : 0,
+        })
+      }
+      if (target.includes('/specs') && target.includes('rest=1')) {
+        restReads += 1
+        return response({
+          extra: {
+            purpose: 'Auth.',
+            requirements: [],
+            history: archived ? [producer] : [],
+            commit: null,
+          },
+          workspace: 'w',
+          version: archived ? 1 : 0,
+        })
+      }
+      if (target.includes('/specs')) {
+        return response({
+          capability: {
+            id: 'auth',
+            requirementCount: 0,
+            body: '# auth',
+            modified: '2026-10-01T00:00:00',
+          },
+          pending: ['requirements', 'history', 'commit'],
+          workspace: 'w',
+          version: archived ? 1 : 0,
+        })
+      }
+      return response({
+        changes: archived ? [] : [activeRow],
+        archived: [],
+        counts: { active: archived ? 0 : 1, archived: 0, capabilities: 0 },
+        pending: [],
+        workspace: 'w',
+        version: archived ? 1 : 0,
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const firstTab = fakeTab(ROOT_ADDRESS)
+    const first = mount(RootBody as never, rootBodyProps({ tab: firstTab.tab }) as never)
+    const secondTab = fakeTab(ROOT_ADDRESS)
+    const second = mount(
+      RootBody as never,
+      rootBodyProps({ sessionId: 's2', tab: secondTab.tab }) as never,
+    )
+    first.render()
+    second.render()
+    await settle()
+    first.render()
+    second.render()
+    const firstTree = (): unknown => RootView(viewProps(first.tree, RootView) as never)
+    const secondTree = (): unknown => RootView(viewProps(second.tree, RootView) as never)
+    chooseSegment(firstTree(), 'archive')
+    first.render()
+    await settle()
+    first.render()
+    chooseSegment(secondTree(), 'archive')
+    second.render()
+    await settle()
+    second.render()
+    chooseSegment(firstTree(), 'changes')
+    first.render()
+    chooseSegment(secondTree(), 'changes')
+    second.render()
+    expect(archiveReads).toBe(2)
+    const capability = mount(
+      CapabilityBody as never,
+      {
+        tab: fakeTab(capabilityAddress('auth')).tab,
+        id: 'auth',
+        sessionId: 's1',
+        t,
+        open: () => {},
+      } as never,
+    )
+    capability.render()
+    await settle()
+    capability.render()
+    expect(restReads).toBe(1)
+
+    // The external archive is first discovered by a row read returning null.
+    archived = true
+    const observation = nodes(first.tree).find((node) => node.type === ChangeListObservation)
+    if (observation === undefined) throw new Error('change-list observation missing')
+    ;(observation.props.refreshRow as (name: string, fresh?: boolean) => void)('done-move', false)
+    await settle()
+    first.render()
+    second.render()
+    capability.render()
+    await settle()
+    first.render()
+    second.render()
+    capability.render()
+    expect(archiveReads).toBeGreaterThan(2)
+    expect(restReads).toBeGreaterThan(1)
+    expect(
+      (
+        viewProps(second.tree, RootView).changes as {
+          value?: { changes: Array<{ name: string }> }
+        }
+      ).value?.changes,
+    ).toEqual([])
+    chooseSegment(firstTree(), 'archive')
+    first.render()
+    await settle()
+    first.render()
+    expect(textOf(firstTree())).toContain('2026-11-11-done-move')
+    ;(viewProps(capability.tree, CapabilityView).onSection as (next: string) => void)('history')
+    capability.render()
+    expect(textOf(CapabilityView(viewProps(capability.tree, CapabilityView) as never))).toContain(
+      '2026-11-11-done-move',
+    )
+    expect(
+      fetchMock.mock.calls.some(
+        ([, init]) => (init as { method?: string } | undefined)?.method === 'POST',
+      ),
+    ).toBe(false)
+    first.destroy()
+    second.destroy()
+    capability.destroy()
+  })
+
+  it('reloads the capability header when the second stage arrives at a newer version', async () => {
+    let version = 0
+    const restHeld = deferred<Response>()
+    let restCalls = 0
+    let fastCalls = 0
+    const producer = {
+      name: '2026-11-11-add-auth',
+      date: '2026-11-11',
+      completedTasks: 2,
+      totalTasks: 2,
+      commit: null,
+    }
+    const fetchMock = vi.fn(async (url: string, _init?: { method?: string }) => {
+      const target = String(url)
+      if (target.includes('/specs') && target.includes('rest=1')) {
+        restCalls += 1
+        if (restCalls === 1) return restHeld.promise
+        return response({
+          extra: {
+            purpose: 'Auth.',
+            requirements: [],
+            history: version === 0 ? [] : [producer],
+            commit: null,
+          },
+          workspace: 'w',
+          version,
+        })
+      }
+      if (target.includes('/specs')) {
+        fastCalls += 1
+        return response({
+          capability: {
+            id: 'auth',
+            requirementCount: 1,
+            body: version === 0 ? '# A body' : '# B body',
+            modified: version === 0 ? '2026-10-01T00:00:00' : '2026-10-02T00:00:00',
+          },
+          pending: ['requirements', 'history', 'commit'],
+          workspace: 'w',
+          version,
+        })
+      }
+      return response({
+        changes: [],
+        archived: [],
+        counts: { active: 0, archived: 0, capabilities: version === 0 ? 1 : 2 },
+        pending: [],
+        workspace: 'w',
+        version,
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const rootTab = fakeTab(ROOT_ADDRESS)
+    const root = mount(RootBody as never, rootBodyProps({ tab: rootTab.tab }) as never)
+    root.render()
+    await settle()
+    root.render()
+    const capability = mount(
+      CapabilityBody as never,
+      {
+        tab: fakeTab(capabilityAddress('auth')).tab,
+        id: 'auth',
+        sessionId: 's1',
+        t,
+        open: () => {},
+      } as never,
+    )
+    capability.render()
+    await settle()
+    capability.render()
+    expect(fastCalls).toBe(1)
+    expect(restCalls).toBe(1)
+    expect((viewProps(capability.tree, CapabilityView).capability as CapabilityDetail).body).toBe(
+      '# A body',
+    )
+
+    // Another session's Refresh discovers a synced spec while the old rest is held.
+    version = 1
+    rootTab.commands[0]?.refresh?.()
+    await settle()
+    root.render()
+    restHeld.resolve(
+      response({
+        extra: { purpose: 'Auth.', requirements: [], history: [], commit: null },
+        workspace: 'w',
+        version: 0,
+      }),
+    )
+    await settle()
+    capability.render()
+    await settle()
+    capability.render()
+    expect(fastCalls).toBeGreaterThan(1)
+    expect(restCalls).toBeGreaterThan(2)
+    const detail = viewProps(capability.tree, CapabilityView).capability as CapabilityDetail
+    expect(detail.body).toBe('# B body')
+    expect(detail.modified).toBe('2026-10-02T00:00:00')
+    expect(detail.history?.some((entry) => entry.name === '2026-11-11-add-auth')).toBe(true)
+    expect(
+      fetchMock.mock.calls.some(
+        ([, init]) => (init as { method?: string } | undefined)?.method === 'POST',
+      ),
+    ).toBe(false)
+    root.destroy()
+    capability.destroy()
+  })
+
+  it('reloads the change header when a deferred part arrives at a newer version', async () => {
+    let version = 0
+    const bodiesHeld = deferred<Response>()
+    let bodiesCalls = 0
+    let fastCalls = 0
+    const fetchMock = vi.fn(async (url: string, _init?: { method?: string }) => {
+      const target = String(url)
+      if (target.includes('part=bodies')) {
+        bodiesCalls += 1
+        if (bodiesCalls === 1) return bodiesHeld.promise
+        return response({
+          bodies: {
+            artifacts: { proposal: version === 0 ? '# A' : '# B', design: null, tasks: null },
+            specs: [],
+          },
+          workspace: 'w',
+          version,
+        })
+      }
+      if (target.includes('part=deltas')) {
+        return response({ deltas: [], workspace: 'w', version })
+      }
+      if (target.includes('part=tasks')) {
+        return response({ taskFiles: [], workspace: 'w', version })
+      }
+      if (target.includes('part=commit')) {
+        return response({ commit: null, workspace: 'w', version })
+      }
+      if (target.includes('part=progress')) {
+        return response({
+          progress: { status: 'in-progress', completedTasks: 0, totalTasks: 1 },
+          workspace: 'w',
+          version,
+        })
+      }
+      if (target.includes('fast=1')) {
+        fastCalls += 1
+        return response({
+          change: {
+            name: 'add-auth',
+            status: 'in-progress',
+            completedTasks: 0,
+            totalTasks: 1,
+            artifacts: {
+              proposal: version === 0 ? '# A' : '# B',
+              design: null,
+              tasks: null,
+            },
+            specs: [],
+            modified: '2026-10-01T00:00:00',
+            presence: { proposal: true, design: false, tasks: false, specs: 0 },
+            initial: 'proposal',
+            review: PASS_REVIEW,
+          },
+          pending: ['bodies', 'deltas', 'tasks', 'commit', 'progress'],
+          parts: true,
+          workspace: 'w',
+          version,
+        })
+      }
+      return response({
+        changes: [],
+        archived: [],
+        counts: { active: 0, archived: 0, capabilities: 0 },
+        pending: [],
+        workspace: 'w',
+        version,
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const rootTab = fakeTab(ROOT_ADDRESS)
+    const root = mount(RootBody as never, rootBodyProps({ tab: rootTab.tab }) as never)
+    root.render()
+    await settle()
+    root.render()
+    const body = mount(ChangeBody as never, changeProps() as never)
+    body.render()
+    await settle()
+    body.render()
+    const proposal = (): unknown =>
+      typed(ChangeView(viewProps(body.tree, ChangeView) as never), 'MarkdownText')[0]?.props.text
+    expect(proposal()).toBe('# A')
+
+    // Another session's Refresh discovers version 1 while the old bodies part is held.
+    version = 1
+    rootTab.commands[0]?.refresh?.()
+    await settle()
+    root.render()
+    bodiesHeld.resolve(
+      response({
+        bodies: { artifacts: { proposal: '# A', design: null, tasks: null }, specs: [] },
+        workspace: 'w',
+        version: 0,
+      }),
+    )
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    expect(fastCalls).toBeGreaterThan(1)
+    expect(bodiesCalls).toBeGreaterThan(1)
+    expect(proposal()).toBe('# B')
+    expect(
+      fetchMock.mock.calls.some(
+        ([, init]) => (init as { method?: string } | undefined)?.method === 'POST',
+      ),
+    ).toBe(false)
+    root.destroy()
+    body.destroy()
+  })
+
   it('clears the body as soon as the session loses access', () => {
     const state = { openState: 'open' as 'open' | 'loading' }
     const mounted = mount(
@@ -7394,7 +7886,6 @@ describe('OpenSpec panel snapshot paint', () => {
     let archivedElsewhere = false
     const fetchMock = vi.fn(async (url: string, _init?: { method?: string }) => {
       const target = String(url)
-      if (target.includes('session=s2') && target.includes('fresh=1')) archivedElsewhere = true
       if (target.includes('session=s1')) {
         return response({
           change: { ...COMPLETE, name: 'other', version: archivedElsewhere ? 1 : 0 },
@@ -7432,6 +7923,9 @@ describe('OpenSpec panel snapshot paint', () => {
     ).toBe('# Why')
 
     // Another change is archived outside the panel; the writer session's Refresh sees the new version.
+    const readerReads = (): number =>
+      fetchMock.mock.calls.filter(([url]) => String(url).includes('session=s2')).length
+    const before = readerReads()
     archivedElsewhere = true
     writerTab.commands[0]?.refresh?.()
     await settle()
@@ -7442,11 +7936,7 @@ describe('OpenSpec panel snapshot paint', () => {
     expect(
       typed(ChangeView(viewProps(reader.tree, ChangeView) as never), 'MarkdownText')[0]?.props.text,
     ).toBe('# Why repainted')
-    expect(
-      fetchMock.mock.calls.some(
-        ([url]) => String(url).includes('session=s2') && String(url).includes('fresh=1'),
-      ),
-    ).toBe(true)
+    expect(readerReads()).toBeGreaterThan(before)
     expect(
       fetchMock.mock.calls.some(
         ([, init]) => (init as { method?: string } | undefined)?.method === 'POST',
@@ -7590,7 +8080,7 @@ describe('OpenSpec panel snapshot paint', () => {
               counts: { active: 1, archived: 0, capabilities: 0 },
               pending: [],
               workspace: 'w',
-              version: 0,
+              version: saved ? 1 : 0,
             }),
           )
         }

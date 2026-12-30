@@ -1573,6 +1573,8 @@ export type BindingNotice =
       readonly sessionId: string
       readonly workspace?: string
       readonly version?: number
+      /** The list that already holds the new rows; other views still refresh. */
+      readonly origin?: object
     }
   /** One active row's progress was confirmed by another view of this workspace. */
   | {
@@ -1596,6 +1598,27 @@ export function onBindingNotice(listener: (notice: BindingNotice) => void): () =
 
 function notifyBinding(notice: BindingNotice): void {
   for (const listener of [...bindingListeners]) listener(notice)
+}
+
+/**
+ * Announce a newer workspace version. Mounted views join that version without
+ * forcing another Host reconcile; the originating list may ignore the notice
+ * when it already adopted the new rows incrementally.
+ */
+export function notifyVersionAdvanced(
+  sessionId: string,
+  workspace: string,
+  version: number,
+  origin?: object,
+): void {
+  invalidateWorkspaceReads(workspace, version)
+  notifyBinding({
+    kind: 'invalidated',
+    sessionId,
+    workspace,
+    version,
+    ...(origin === undefined ? {} : { origin }),
+  })
 }
 
 /** Ask mounted list views of one workspace to refresh one affected active row. */
@@ -1915,6 +1938,7 @@ async function request<T>(
   store = true,
   stale?: { readonly version: number; readonly count: number },
   announce = true,
+  origin?: object,
 ): Promise<T> {
   const generation = bindingGeneration(sessionId)
   // Only a connection that holds this session may grant paint permission; a
@@ -1977,13 +2001,15 @@ async function request<T>(
       store,
       { version, count: (stale?.count ?? 0) + 1 },
       announce,
+      origin,
     )
   }
   if (version !== undefined && (knownVersion === undefined || version > knownVersion)) {
     workspaceVersions.set(workspace, version)
     if (knownVersion !== undefined) {
-      invalidateWorkspaceReads(workspace, version)
-      if (announce) notifyBinding({ kind: 'invalidated', sessionId, workspace, version })
+      if (announce || origin !== undefined) {
+        notifyVersionAdvanced(sessionId, workspace, version, origin)
+      } else invalidateWorkspaceReads(workspace, version)
     }
   }
   if (store) lastReads.set(readKey(workspace, view, item, archived), value)
@@ -2405,6 +2431,7 @@ export async function requestActiveRow(
   sessionId: string,
   name: string,
   fresh: ReadFreshness = false,
+  origin?: object,
 ): Promise<ActiveRowResponse> {
   return request(
     sessionId,
@@ -2418,6 +2445,7 @@ export async function requestActiveRow(
     false,
     undefined,
     false,
+    origin,
   )
 }
 
