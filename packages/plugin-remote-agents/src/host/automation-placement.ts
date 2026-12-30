@@ -123,7 +123,11 @@ export interface CreateAutomationPlacementOptions {
 
 export interface PlacementHost {
   get(name: string): unknown
-  on?(event: string, listener: (...args: never[]) => unknown): (() => boolean) | undefined
+  on?(
+    event: string,
+    listener: (...args: never[]) => unknown,
+    options?: { readonly prepend?: boolean },
+  ): (() => boolean) | undefined
   effect?(callback: () => () => void, label?: string): unknown
   provide?(name: string, value: unknown): unknown
 }
@@ -681,10 +685,12 @@ export function installAutomationPlacement(
   })
   const offPreStep =
     typeof ctx.on === 'function'
-      ? ctx.on('agent/pre-step', ((
-          payload: PreStepPayloadLike,
-          next: () => Promise<PreStepDecisionLike>,
-        ) => runtime.onPreStep(payload, next)) as (...args: never[]) => unknown)
+      ? ctx.on(
+          'agent/pre-step',
+          ((payload: PreStepPayloadLike, next: () => Promise<PreStepDecisionLike>) =>
+            runtime.onPreStep(payload, next)) as (...args: never[]) => unknown,
+          { prepend: true },
+        )
       : undefined
   const offStatus =
     typeof ctx.on === 'function'

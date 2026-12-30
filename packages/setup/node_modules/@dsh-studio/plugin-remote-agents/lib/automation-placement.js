@@ -454,7 +454,7 @@ export function installAutomationPlacement(ctx, options) {
         warn: options.warn,
     });
     const offPreStep = typeof ctx.on === 'function'
-        ? ctx.on('agent/pre-step', ((payload, next) => runtime.onPreStep(payload, next)))
+        ? ctx.on('agent/pre-step', ((payload, next) => runtime.onPreStep(payload, next)), { prepend: true })
         : undefined;
     const offStatus = typeof ctx.on === 'function'
         ? ctx.on('agent/status', ((payload) => runtime.onAgentStatus(payload)))
