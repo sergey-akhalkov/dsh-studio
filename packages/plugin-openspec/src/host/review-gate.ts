@@ -236,12 +236,21 @@ function reviewAttemptInfo(
   const label = typeof labelValue === 'string' ? labelValue.trim() : undefined
   const name = typeof nameValue === 'string' ? nameValue.trim() : undefined
   const text = argumentText(args)
+  const promptFields: string[] = []
+  if (record !== undefined) {
+    for (const key of ['prompt', 'task', 'message', 'instruction']) {
+      const value = record[key]
+      if (typeof value === 'string') promptFields.push(value)
+    }
+  } else if (typeof args === 'string') {
+    promptFields.push(args)
+  }
   const intent =
     (label !== undefined && REVIEW_LABEL_RE.test(label)) ||
     REVIEW_ROLE_RE.test(text) ||
     REVIEW_ASSIGN_RE.test(text) ||
     REVIEW_VERDICT_RE.test(text) ||
-    REVIEW_ROLE_START_RE.test(text)
+    promptFields.some((field) => REVIEW_ROLE_START_RE.test(field))
   if (!intent) return null
   return {
     ...(label === undefined || label === '' ? {} : { label }),
@@ -324,6 +333,29 @@ export class ReviewGate {
 
   mode(sessionId: string): Mode | undefined {
     return this.#modes.get(sessionId)
+  }
+
+  sessionState(sessionId: string): {
+    readonly specFlow: boolean
+    readonly mode?: Mode
+    readonly binding?: Readonly<{
+      workspace: string
+      change?: string
+      pendingNewChange: boolean
+      role: Role
+      interactive: boolean
+    }>
+    readonly archivedChange?: string
+  } {
+    const binding = this.#bindings.get(sessionId)
+    const mode = this.#modes.get(sessionId)
+    const archivedChange = this.#archivedBySession.get(sessionId)
+    return {
+      specFlow: this.#specFlow.has(sessionId),
+      ...(mode === undefined ? {} : { mode }),
+      ...(binding === undefined ? {} : { binding }),
+      ...(archivedChange === undefined ? {} : { archivedChange }),
+    }
   }
 
   binding(sessionId: string):
@@ -933,10 +965,12 @@ export class ReviewGate {
   transition(
     sessionId: string,
     action: Parameters<SessionOverlayTable['transition']>[2],
+    change?: string,
   ): SessionReviewOverlay | undefined {
     const binding = this.#bindings.get(sessionId)
-    if (binding === undefined) return undefined
-    const key = binding.change ?? `pending:${sessionId}`
+    const target = change ?? binding?.change
+    if (binding === undefined && target === undefined) return undefined
+    const key = target ?? `pending:${sessionId}`
     let current = this.overlays.get(sessionId, key)
     if (
       action === 'discuss-draft' &&
@@ -954,6 +988,22 @@ export class ReviewGate {
     }
     if (next === 'unavailable') this.#failedTools.delete(sessionId)
     return next
+  }
+
+  reviewOverlay(
+    sessionId: string,
+    change: string,
+    canonical: CanonicalAdmission,
+  ): SessionReviewOverlay | undefined {
+    const stored = this.overlays.get(sessionId, change)
+    if (stored !== undefined) return stored
+    if (canonical.state === 'pass' || canonical.state === 'incomplete') return undefined
+    if (this.callableReviewer(sessionId) !== null) return undefined
+    return this.overlays.transition(sessionId, change, 'review-unavailable')
+  }
+
+  activeReviewer(sessionId: string): string | undefined {
+    return this.#activeReviewer.get(sessionId)
   }
 
   private recordFailedTool(sessionId: string, tool: string): void {

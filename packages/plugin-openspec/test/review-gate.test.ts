@@ -12,6 +12,27 @@ import type { GateChunk } from '../src/host/review-gate.ts'
 import { GATE_NOTICES, ReviewGate } from '../src/host/review-gate.ts'
 
 const runtimeMocks = vi.hoisted(() => ({ instances: [] as Array<Record<string, unknown>> }))
+const childProcessMock = vi.hoisted(() => ({
+  holdGit: false,
+  heldCalls: [] as Array<() => void>,
+}))
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>()
+  return {
+    ...actual,
+    execFile: ((...args: unknown[]) => {
+      const run = (): unknown => (actual.execFile as (...input: unknown[]) => unknown)(...args)
+      if (childProcessMock.holdGit && args[0] === 'git') {
+        childProcessMock.heldCalls.push(() => {
+          run()
+        })
+        return undefined
+      }
+      return run()
+    }) as typeof actual.execFile,
+  }
+})
 
 vi.mock('../src/host/runtime.ts', () => {
   class OpenSpecRuntimeError extends Error {
@@ -689,6 +710,26 @@ describe('binding and roles', () => {
       allow,
     )
     expect(workerDenied.kind).toBe('deny')
+  })
+
+  it('recognizes an explicit reviewer role at the start of the prompt without a review label', async () => {
+    const gate = makeGate({ 'change-a': pending })
+    gate.observeText('parent', '/openspec-apply-change change-a')
+    expect(
+      await gate.preTool(
+        {
+          agent: { id: 'parent' },
+          name: 'subagent_codex',
+          arguments: {
+            description: 'Check plan',
+            name: 'checker',
+            prompt: 'Fresh read-only independent spec reviewer: inspect the plan for correctness.',
+          },
+        },
+        allow,
+      ),
+    ).toMatchObject({ kind: 'allow' })
+    expect((await gate.stateFor('parent')).overlay).toBe('reviewing')
   })
 
   it('refuses a reviewer call on an incomplete plan or pending new change', async () => {
@@ -1897,6 +1938,7 @@ describe('implementation guard and multi-session lifecycle', () => {
     expect(reviewerWrite.reason).toContain('read-only')
 
     b.events.push({ type: 'tool/result', data: { message: { toolCallId: 'call-b' } } })
+    childProcessMock.holdGit = true
     reloaded.publish(
       'tools/result',
       { agent: { id: 'b' }, name: 'subagent', arguments: reviewArgs },
@@ -1908,8 +1950,17 @@ describe('implementation guard and multi-session lifecycle', () => {
       provider: 'spawn',
       stopReason: 'completed',
     })
-    // DSH publish events without awaiting async listeners; turn-stopping can race them.
-    await reloaded.emit('agent/turn-stopping', { agent: b })
+    let turnSettled = false
+    const turn = reloaded.emit('agent/turn-stopping', { agent: b }).then(() => {
+      turnSettled = true
+    })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(turnSettled).toBe(false)
+    expect(b.steerMessages).toHaveLength(0)
+    childProcessMock.holdGit = false
+    for (const run of childProcessMock.heldCalls.splice(0)) run()
+    await turn
+    expect(turnSettled).toBe(true)
     expect(b.steerMessages).toHaveLength(1)
     expect(JSON.stringify(b.steerMessages[0])).toContain('Независимое ревью')
     await writeReviewRecord(root, changeBDir, commitB)
