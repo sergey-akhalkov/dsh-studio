@@ -21,6 +21,7 @@ import { installAutomationPlacement, type PlacementHost } from './automation-pla
 import { GitWorkspaceCheckout } from './git-workspace.js'
 import { OwnerVerificationService } from './owner-verification.js'
 import type { RemoteReadModelOptions } from './read-model.js'
+import type { RootSessionAuthorityPort, RootSessionHostPort } from './root-session-transport.js'
 import {
   createRemoteAgentsHost,
   type RemoteAgentsWorkerFactoryContext,
@@ -331,6 +332,14 @@ export async function apply(rawCtx: Context, rawConfig?: unknown): Promise<void>
       },
     },
     workerFactory,
+    rootSessionServices: {
+      get sessionToolsHost() {
+        return ctx.get('sessionToolsHost') as RootSessionHostPort | undefined
+      },
+      get sessionSpawnAuthority() {
+        return ctx.get('sessionSpawnAuthority') as RootSessionAuthorityPort | undefined
+      },
+    },
     localWorkerInfo: {
       os: process.platform,
       labels: [...config.labels],
@@ -376,6 +385,7 @@ export async function apply(rawCtx: Context, rawConfig?: unknown): Promise<void>
   } catch (error) {
     logger.warn?.(`automation placement is unavailable: ${messageOf(error)}`)
   }
+  ctx.provide?.('remoteRootSessionTransport', runtime.remoteRootSessionTransport)
   const offApproval =
     typeof ctx.on === 'function'
       ? ctx.on('approval/request', ((event: unknown, next: () => Promise<unknown>) =>

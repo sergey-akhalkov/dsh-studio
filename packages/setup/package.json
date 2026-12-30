@@ -38,6 +38,7 @@
     "@dsh-studio/plugin-rust": "11.0.0-rc120",
     "@dsh-studio/plugin-selection-sync": "11.0.0-rc120",
     "@dsh-studio/plugin-session-retro": "11.0.0-rc120",
+    "@dsh-studio/plugin-session-tools": "11.0.0-rc120",
     "@dsh-studio/plugin-telegram": "11.0.0-rc120",
     "@dsh-studio/plugin-weekly-git-cleanup": "11.0.0-rc120",
     "@dsh-studio/plugin-working-principles": "11.0.0-rc120",
@@ -72,6 +73,7 @@
     "@dsh-studio/plugin-rust",
     "@dsh-studio/plugin-selection-sync",
     "@dsh-studio/plugin-session-retro",
+    "@dsh-studio/plugin-session-tools",
     "@dsh-studio/plugin-telegram",
     "@dsh-studio/plugin-weekly-git-cleanup",
     "@dsh-studio/plugin-working-principles"

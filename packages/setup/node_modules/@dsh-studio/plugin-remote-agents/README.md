@@ -48,3 +48,31 @@ configuration; it is not part of the shipped setup and leaves task cleanup to th
 
 Activation states, pairing, owner-device authority, approvals, backup/restore and first-version
 limits are documented in [`remote-agents.md`](../../remote-agents.md).
+
+## Root-session tools transport
+
+While this plugin is active, its Host publishes the optional `remoteRootSessionTransport` service
+consumed by `@dsh-studio/plugin-session-tools`; when the plugin is disabled or absent, remote
+root-session calls fail explicitly as unavailable and never create a local fallback session. The
+Host registers authenticated mesh RPCs `remote-agents.root-session.catalog`, `.spawn`, `.prompt`,
+`.wait`, `.stop`, and `.ownerCommand`. Ordinary root-session operations require peer trust,
+non-revocation, matching node/cluster/profile/instance address, a registered target workspace
+(within this plugin's configured workspace access), and a valid forwarded caller grant. They do not
+require a leader lease, quorum, or bound lead session; existing lead-bound board tools keep their
+own authority. Forwarded caller grants and child policies must carry finite remaining depth,
+expiry, quota, and target/workspace scope, with child depth reduced by one and expiry/scope inside
+the parent; malformed, inflated, expired, or out-of-scope assertions are refused before any
+session or grant change. The target Host records the reduced child grant in memory and returns the
+real session identity; caller lineage remains owner/plugin metadata, not native subagent parentage.
+
+Owner grant, revocation, and Automation-policy commands use the Host POST route
+`/api/plugins/dsh-studio-remote-agents/session-tools` (and the matching `sessionTools.command`
+verification action on `/admin/begin`). The owning Host verifies current
+owner-device proof bound to `session-tools.owner-command`, the owning node, cluster, and command
+payload against fresh quorum-confirmed owner trust, rejects replayed, altered, expired, untrusted,
+or revoked proof, and calls only its own `sessionSpawnAuthority` after verification; model tools
+never expose grant or policy mutation. Native Workspaces/UI read-model routes, board lifecycle,
+helper sessions, and lead binding are unchanged by this transport. Root-session service errors use
+the `session-spawn-authority` codes plus `invalid-delegation`, `owner-proof-required`,
+`invalid-proof`, `proof-replayed`, `trust-unconfirmed`, `unconfigured`, and mesh
+`not-trusted`/`node-revoked`/`address-mismatch` failures.

@@ -1,0 +1,4 @@
+# Composition fragment for @dsh-studio/plugin-session-tools.
+# Local root-session tools are enabled by default and do not require Remote agents.
+rows:
+  - id: dsh-studio-session-tools
