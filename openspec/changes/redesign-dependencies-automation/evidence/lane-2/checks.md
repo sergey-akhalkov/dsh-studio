@@ -3,7 +3,7 @@
 All commands ran in the `redesign-deps-lane-2` worktree with Node 24 on `PATH`. No secrets, tokens,
 or absolute machine paths are recorded here.
 
-## RED (tests added before implementation)
+## Round 1 RED (tests added before implementation)
 
 ```text
 pnpm exec vitest run packages/plugin-dependencies/test/host
@@ -18,13 +18,29 @@ pnpm exec vitest run packages/plugin-dependencies/test/host
   (`check-inventory.test.ts`, `check.test.ts`, `fixture.ts`, `managed-runtime.test.ts`,
   `presence.test.ts`, `routes.test.ts`) were removed and replaced by the new Host modules/tests.
 
+## Round 2 RED (independent review findings, tests added before fixes)
+
+```text
+pnpm exec vitest run packages/plugin-dependencies/test/host/review-fixes.test.ts
+```
+
+- 1 test file failed, 12 tests failed | 2 passed (14 tests) before the review fixes.
+- Failures reproduced: observations acknowledged before journal persistence, follower/local
+  suppression occurrence never promotable to `started`, GET status creating tasks/acking/writing,
+  `nextRunAt` ignoring binding anchors, crash/outside-window Host evidence misclassified as
+  `host-offline`, stale `started` occurrences never reconciled to `interrupted`, no durable
+  creation intent/adoption after binding write failure, and no background timer/event reconciliation
+  lifecycle.
+- Two extra regressions (injected dead-session check and shutdown clean-stop recording) were added
+  with the same fix round.
+
 ## GREEN (Host suites)
 
 ```text
 pnpm exec vitest run packages/plugin-dependencies/test/host
 ```
 
-- 7 test files passed, 82 tests passed (0 failed).
+- 8 test files passed, 98 tests passed (0 failed).
 
 Covered scenarios:
 
@@ -37,8 +53,8 @@ Covered scenarios:
 - `status.test.ts`: local Workspace Git resolution, `mainDirectory` with path fallback, remote
   Workspace exclusion, non-Git disabled/not selected, canonical id deduplication, first-run default
   selection, explicit selection, unreadable Git runner, status payload/route, journal escalations,
-  weekly/biweekly/monthly `nextRunAt` in local time, all placement modes and confirmation binding
-  including a later removal cycle.
+  weekly/biweekly/monthly rule fallback, all placement modes and confirmation binding including a
+  later removal cycle.
 - `lifecycle.test.ts`: configured cluster leader-only creation through `createLeaderTask` with
   `new` target/local Workspace id, bootstrap-only task prompt and 120-char title bound, fresh
   standalone ordinary Schedule tasks, configured-without-placement blocking, unknown status
@@ -56,12 +72,23 @@ Covered scenarios:
   finish outcomes with filtered string links, idempotent finish, other-session isolation, interrupted
   outcome through `turn/end` and `sessionEnded`, cross-PC best-effort local starts.
 - `incidents.test.ts`: standalone proven miss with durable pending escalation reachable through
-  status/incidents without maintenance, host-offline and insufficient-evidence paths, production
-  Host-start evidence for running/offline/unknown, cluster no-local-evidence and suppression
-  observation causes, acknowledgment, repeated-observation convergence, isolated node/leader
-  change/quorum-restored local evidence without auto-escalation, owner confirmation and
-  non-confirmable states, incidents list/instructions/record/dismiss, URL preservation, single
-  record updates, no maintenance start, any-session availability.
+  status/incidents after reconciliation without maintenance, host-offline and insufficient-evidence
+  paths, production Host-interval evidence for running/clean-offline/unknown, cluster
+  no-local-evidence and suppression observation causes, acknowledgment, repeated-observation
+  convergence, isolated node/leader change/quorum-restored local evidence without auto-escalation,
+  owner confirmation and non-confirmable states, incidents list/instructions/record/dismiss, URL
+  preservation, single record updates, no maintenance start, any-session availability.
+- `review-fixes.test.ts`: journal-before-ack ordering with injected journal write failure and replay
+  convergence; suppression `unknown` → `started` promotion inside the window while follower/refusal
+  and owner-confirmed refusal are preserved; read-only GET status with selected repo without binding
+  and pending observations (no Schedule create/edit/delete, no state writes, no ack, correct
+  snapshot); binding-anchor `nextRunAt` for biweekly/weekly/monthly/multiple/fallback; Host
+  availability intervals for running/clean-off/ crashed-restart/partial-overlap/stopped-after-window
+  and seam intervals; stale `started` recovery (new Host process, legacy record, injected
+  dead-session check) while current-process active start stays untouched; creation intent before
+  create, adoption after binding write failure, and no create on intent write failure; timer ticks
+  for placement-loss pause and standalone missed escalation, `schedule/changed` subscription, timer
+  cleanup on dispose, shutdown clean-stop recording, and logged timer reconcile errors.
 - `host-cleanup.test.ts`: exact new Host source/test file sets, absent obsolete files, no old
   inventory/list/sidebar/handoff identifiers, Host entry exports `name`, `inject`, `Config`,
   `apply`.

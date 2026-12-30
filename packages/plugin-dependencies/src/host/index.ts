@@ -112,30 +112,86 @@ export function apply(ctx: Context, rawConfig: unknown = {}, options: HostOption
   }
   hostCtx.effect(() => {
     void runtime.start().catch((error: unknown) => log(`startup failed: ${String(error)}`))
+    let disposed = false
+    let tickInFlight: Promise<void> | undefined
+    let tickQueued = false
+    const runTick = (): void => {
+      if (disposed) return
+      if (tickInFlight !== undefined) {
+        tickQueued = true
+        return
+      }
+      const run = runtime
+        .reconcile()
+        .catch((error: unknown) => {
+          log(`background reconciliation failed: ${String(error)}`)
+        })
+        .then(() => {
+          tickInFlight = undefined
+          if (tickQueued && !disposed) {
+            tickQueued = false
+            runTick()
+          }
+        })
+      tickInFlight = run
+    }
+
+    const intervalMs = options.reconcileIntervalMs ?? 60_000
+    let stopTimer: (() => void) | undefined
+    if (intervalMs > 0) {
+      if (typeof hostCtx.setInterval === 'function') {
+        const dispose = hostCtx.setInterval(() => {
+          runTick()
+        }, intervalMs)
+        if (typeof dispose === 'function') stopTimer = dispose as () => void
+      } else {
+        const handle = globalThis.setInterval(() => {
+          runTick()
+        }, intervalMs)
+        ;(handle as { unref?: () => void }).unref?.()
+        stopTimer = () => globalThis.clearInterval(handle)
+      }
+    }
+
     const on = hostCtx.on
-    const offConfig =
-      typeof on === 'function'
-        ? on.call(hostCtx, 'loader/volatile-update', () => {
-            void runtime
-              .reconcile()
-              .catch((error: unknown) => log(`config update failed: ${String(error)}`))
-          })
-        : undefined
-    const offSession =
-      typeof on === 'function'
-        ? on.call(hostCtx, 'session/event', (session: unknown, event: unknown) => {
-            if (!isRecord(event) || event.type !== 'turn/end') return
-            const id = isRecord(session) && typeof session.id === 'string' ? session.id : undefined
-            if (id === undefined) return
-            void runtime
-              .sessionEnded(id)
-              .catch((error: unknown) => log(`session end handling failed: ${String(error)}`))
-          })
-        : undefined
+    const offs: Array<() => void> = []
+    if (typeof on === 'function') {
+      for (const event of [
+        'loader/volatile-update',
+        'schedule/changed',
+        'loader/config-update',
+        'plugin-manager/changed',
+        'hmr/reload',
+      ]) {
+        const off = on.call(hostCtx, event, () => {
+          runTick()
+        })
+        if (typeof off === 'function') offs.push(off as () => void)
+      }
+      const offSession = on.call(hostCtx, 'session/event', (session: unknown, event: unknown) => {
+        if (!isRecord(event) || event.type !== 'turn/end') return
+        const id = isRecord(session) && typeof session.id === 'string' ? session.id : undefined
+        if (id === undefined) return
+        void runtime
+          .sessionEnded(id)
+          .catch((error: unknown) => log(`session end handling failed: ${String(error)}`))
+      })
+      if (typeof offSession === 'function') offs.push(offSession as () => void)
+    }
     return async () => {
-      if (typeof offConfig === 'function') offConfig()
-      if (typeof offSession === 'function') offSession()
+      disposed = true
+      stopTimer?.()
+      for (const off of offs) off()
+      if (tickInFlight !== undefined) await tickInFlight.catch(() => undefined)
       const kind = classifyDisposal(entry)
+      if (kind === 'shutdown') {
+        try {
+          await runtime.stopHostCleanly()
+        } catch (error: unknown) {
+          log(`clean Host stop could not be recorded: ${String(error)}`)
+        }
+        return
+      }
       if (kind !== 'row-disabled' && kind !== 'bundle-removed') return
       try {
         await runtime.teardown(kind)

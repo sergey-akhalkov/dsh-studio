@@ -45,6 +45,7 @@ export interface Occurrence {
   readonly provenMiss?: boolean
   readonly confirmedByOwner?: boolean
   readonly escalationKey?: string
+  readonly processId?: string
 }
 
 export type EscalationStatus = 'pending' | 'published' | 'blocked' | 'dismissed'
@@ -68,12 +69,36 @@ export interface EscalationRecord {
 export interface JournalState {
   readonly version: 1
   readonly hostStartedAt?: string
+  readonly hostIntervals?: readonly HostInterval[]
   readonly occurrences: Readonly<Record<string, Occurrence>>
   readonly escalations: Readonly<Record<string, EscalationRecord>>
 }
 
+/** One Host process availability interval; `stoppedAt` is present only after a clean stop. */
+export interface HostInterval {
+  readonly id: string
+  readonly startedAt: string
+  readonly stoppedAt?: string
+  readonly lastConfirmedAt?: string
+}
+
+/** Durable intent recorded before creating one owned Schedule task. */
+export interface CreationIntent {
+  readonly repoId: string
+  readonly title: string
+  readonly taskTitle: string
+  readonly workspaceId: string
+  readonly frequency: Frequency
+  readonly timeZone: string
+  readonly anchorAt: string
+  readonly scheduleRevision: string
+  readonly promptHash: string
+  readonly createdAt: string
+}
+
 const BINDINGS_FILE = 'bindings.json'
 const JOURNAL_FILE = 'journal.json'
+const INTENTS_FILE = 'intents.json'
 
 export function bindingsPath(stateDir: string): string {
   return join(stateDir, BINDINGS_FILE)
@@ -81,6 +106,10 @@ export function bindingsPath(stateDir: string): string {
 
 export function journalPath(stateDir: string): string {
   return join(stateDir, JOURNAL_FILE)
+}
+
+export function intentsPath(stateDir: string): string {
+  return join(stateDir, INTENTS_FILE)
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -185,12 +214,41 @@ function parseJournal(value: unknown, file: string): JournalState {
   if (value.hostStartedAt !== undefined && typeof value.hostStartedAt !== 'string') {
     throw new Error(`dependencies: invalid journal in ${file}`)
   }
+  const hostIntervals = parseHostIntervals(value.hostIntervals, file)
   return {
     version: 1,
     ...(value.hostStartedAt === undefined ? {} : { hostStartedAt: value.hostStartedAt }),
+    hostIntervals,
     occurrences: occurrences as unknown as Record<string, Occurrence>,
     escalations: escalations as unknown as Record<string, EscalationRecord>,
   }
+}
+
+function parseHostIntervals(value: unknown, file: string): HostInterval[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) throw new Error(`dependencies: invalid host intervals in ${file}`)
+  return value.map((entry) => {
+    if (
+      !isRecord(entry) ||
+      typeof entry.id !== 'string' ||
+      entry.id.trim() === '' ||
+      typeof entry.startedAt !== 'string' ||
+      Number.isNaN(Date.parse(entry.startedAt)) ||
+      (entry.stoppedAt !== undefined &&
+        (typeof entry.stoppedAt !== 'string' || Number.isNaN(Date.parse(entry.stoppedAt)))) ||
+      (entry.lastConfirmedAt !== undefined &&
+        (typeof entry.lastConfirmedAt !== 'string' ||
+          Number.isNaN(Date.parse(entry.lastConfirmedAt))))
+    ) {
+      throw new Error(`dependencies: invalid host intervals in ${file}`)
+    }
+    return {
+      id: entry.id,
+      startedAt: entry.startedAt,
+      ...(entry.stoppedAt === undefined ? {} : { stoppedAt: entry.stoppedAt }),
+      ...(entry.lastConfirmedAt === undefined ? {} : { lastConfirmedAt: entry.lastConfirmedAt }),
+    }
+  })
 }
 
 export function readJournal(stateDir: string): JournalState {
@@ -204,9 +262,58 @@ export function writeJournal(stateDir: string, journal: JournalState): void {
   writeJsonAtomic(journalPath(stateDir), {
     version: 1,
     ...(journal.hostStartedAt === undefined ? {} : { hostStartedAt: journal.hostStartedAt }),
+    hostIntervals: journal.hostIntervals ?? [],
     occurrences: journal.occurrences,
     escalations: journal.escalations,
   })
+}
+
+function parseIntent(value: unknown, file: string): CreationIntent {
+  if (!isRecord(value)) throw new Error(`dependencies: invalid creation intent in ${file}`)
+  const textFields = [
+    'repoId',
+    'title',
+    'taskTitle',
+    'workspaceId',
+    'timeZone',
+    'anchorAt',
+    'scheduleRevision',
+    'promptHash',
+    'createdAt',
+  ] as const
+  for (const field of textFields) {
+    if (typeof value[field] !== 'string' || (value[field] as string).trim() === '') {
+      throw new Error(`dependencies: invalid creation intent in ${file}`)
+    }
+  }
+  if (typeof value.frequency !== 'string' || !FREQUENCIES.has(value.frequency)) {
+    throw new Error(`dependencies: invalid creation intent in ${file}`)
+  }
+  return {
+    repoId: value.repoId as string,
+    title: value.title as string,
+    taskTitle: value.taskTitle as string,
+    workspaceId: value.workspaceId as string,
+    frequency: value.frequency as Frequency,
+    timeZone: value.timeZone as string,
+    anchorAt: value.anchorAt as string,
+    scheduleRevision: value.scheduleRevision as string,
+    promptHash: value.promptHash as string,
+    createdAt: value.createdAt as string,
+  }
+}
+
+export function readIntents(stateDir: string): CreationIntent[] {
+  const file = intentsPath(stateDir)
+  const parsed = readJsonFile(file)
+  if (parsed === undefined) return []
+  const list = isRecord(parsed) ? parsed.intents : parsed
+  if (!Array.isArray(list)) throw new Error(`dependencies: invalid creation intents in ${file}`)
+  return list.map((entry) => parseIntent(entry, file))
+}
+
+export function writeIntents(stateDir: string, intents: readonly CreationIntent[]): void {
+  writeJsonAtomic(intentsPath(stateDir), { version: 1, intents })
 }
 
 /** Incident and occurrence key: logical repository id plus scheduled UTC instant. */

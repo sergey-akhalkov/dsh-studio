@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { join, resolve } from 'node:path'
 import { type ClusterSetupStatus, readClusterSetupStatus } from '@dsh-studio/mesh-core'
 import { type Frequency, type ResolvedConfig, resolveConfig } from './config.js'
@@ -35,17 +36,21 @@ import {
 } from './schedule-rule.js'
 import {
   type Binding,
+  type CreationIntent,
   type EscalationRecord,
   type EscalationStatus,
+  type HostInterval,
   type JournalState,
   type Occurrence,
   type OccurrenceState,
   occurrenceKey,
   readBindings,
+  readIntents,
   readJournal,
   withStateLock,
-  writeBindings,
-  writeJournal,
+  writeBindings as writeBindingsFile,
+  writeIntents as writeIntentsFile,
+  writeJournal as writeJournalFile,
 } from './state.js'
 
 export type { Frequency } from './config.js'
@@ -63,6 +68,7 @@ export type {
   WorkspaceLike,
   WorkspaceRegistryLike,
 } from './repositories.js'
+export type { CreationIntent, HostInterval } from './state.js'
 
 export interface ScheduleTargetRequest {
   readonly kind: 'session' | 'new_once' | 'new'
@@ -144,6 +150,7 @@ export interface HostContextLike {
   on?(event: string, listener: (...args: any[]) => unknown): (() => unknown) | undefined
   effect?(callback: () => (() => unknown) | void): unknown
   inject?(names: readonly string[], callback: (scope: HostContextLike) => void): unknown
+  setInterval?(callback: () => void, delayMs: number): (() => void) | unknown
   readonly fiber?: { readonly entry?: LoaderEntryLike }
   readonly logger?: () => { warn?: (message: string) => void; info?: (message: string) => void }
 }
@@ -153,6 +160,7 @@ export type RuntimeEvidence = 'running' | 'offline' | 'unknown'
 export type RuntimeEvidenceFn = (
   occurrenceStart: number,
   occurrenceEnd: number,
+  intervals: readonly HostInterval[],
 ) => RuntimeEvidence | Promise<RuntimeEvidence>
 
 export interface HostOptions {
@@ -162,6 +170,12 @@ export interface HostOptions {
   readonly stateDir?: string
   readonly runtimeEvidence?: RuntimeEvidenceFn
   readonly readSetupStatus?: (stateDir: string) => ClusterSetupStatus
+  readonly writeBindings?: (stateDir: string, bindings: readonly Binding[]) => void
+  readonly writeJournal?: (stateDir: string, journal: JournalState) => void
+  readonly writeIntents?: (stateDir: string, intents: readonly CreationIntent[]) => void
+  readonly sessionLive?: (sessionId: string) => boolean | Promise<boolean>
+  readonly reconcileIntervalMs?: number
+  readonly hostInstanceId?: string
   readonly log?: (message: string) => void
   readonly env?: NodeJS.ProcessEnv
   readonly home?: string
@@ -334,13 +348,100 @@ async function deleteTask(
   return false
 }
 
+/**
+ * Evaluate honest Host availability for one occurrence window from recorded
+ * process intervals. Only a confirmed interval covering the whole window
+ * proves the Host was running; only a clean stop before the window plus a
+ * later launch after the window proves the Host was offline. Anything else is
+ * unknown.
+ */
+export function evaluateHostAvailability(
+  intervals: readonly HostInterval[],
+  occurrenceStart: number,
+  occurrenceEnd: number,
+  nowMs: number,
+  currentInstanceId?: string,
+): RuntimeEvidence {
+  const resolved: Array<{
+    readonly started: number
+    readonly end: number
+    readonly cleanStop: boolean
+    readonly current: boolean
+  }> = []
+  for (const interval of intervals) {
+    const started = Date.parse(interval.startedAt)
+    if (Number.isNaN(started)) continue
+    const stopped = interval.stoppedAt === undefined ? undefined : Date.parse(interval.stoppedAt)
+    const cleanStop = stopped !== undefined && !Number.isNaN(stopped)
+    const current =
+      !cleanStop && currentInstanceId !== undefined && interval.id === currentInstanceId
+    let end: number
+    if (cleanStop) {
+      end = stopped as number
+    } else if (current) {
+      end = nowMs
+    } else {
+      const confirmed =
+        interval.lastConfirmedAt === undefined ? Number.NaN : Date.parse(interval.lastConfirmedAt)
+      end = Number.isNaN(confirmed) ? started : confirmed
+    }
+    if (end < started) continue
+    resolved.push({ started, end, cleanStop, current })
+  }
+  if (resolved.some((item) => item.started <= occurrenceStart && item.end >= occurrenceEnd)) {
+    return 'running'
+  }
+  const cleanStopBefore = resolved.some((item) => item.cleanStop && item.end <= occurrenceStart)
+  const unprovenOverlap = resolved.some((item) =>
+    item.cleanStop
+      ? item.started < occurrenceEnd && item.end > occurrenceStart
+      : item.started < occurrenceEnd,
+  )
+  const nextLaunchAfter = resolved.some((item) => item.started >= occurrenceEnd)
+  if (cleanStopBefore && nextLaunchAfter && !unprovenOverlap) return 'offline'
+  return 'unknown'
+}
+
 /** Runtime state for one Host plugin instance. */
 export class DependenciesRuntime {
+  readonly instanceId: string
+
   constructor(
     private readonly ctx: HostContextLike,
     private readonly rawConfig: unknown,
     private readonly options: HostOptions = {},
-  ) {}
+  ) {
+    this.instanceId = options.hostInstanceId ?? randomUUID()
+  }
+
+  private persistBindings(stateDir: string, bindings: readonly Binding[]): void {
+    ;(this.options.writeBindings ?? writeBindingsFile)(stateDir, bindings)
+  }
+
+  private persistJournal(stateDir: string, journal: JournalState): void {
+    ;(this.options.writeJournal ?? writeJournalFile)(stateDir, journal)
+  }
+
+  private persistIntents(stateDir: string, intents: readonly CreationIntent[]): void {
+    ;(this.options.writeIntents ?? writeIntentsFile)(stateDir, intents)
+  }
+
+  private persistJournalChange(
+    stateDir: string,
+    journal: JournalState,
+    changes: {
+      readonly occurrences?: Readonly<Record<string, Occurrence>>
+      readonly escalations?: Readonly<Record<string, EscalationRecord>>
+    },
+  ): void {
+    this.persistJournal(stateDir, {
+      version: 1,
+      ...(journal.hostStartedAt === undefined ? {} : { hostStartedAt: journal.hostStartedAt }),
+      hostIntervals: journal.hostIntervals ?? [],
+      occurrences: changes.occurrences ?? journal.occurrences,
+      escalations: changes.escalations ?? journal.escalations,
+    })
+  }
 
   private get log(): (message: string) => void {
     return this.options.log ?? ((message: string) => console.error(`[dependencies] ${message}`))
@@ -421,29 +522,49 @@ export class DependenciesRuntime {
     }
   }
 
-  private defaultRuntimeEvidence(
-    hostStartedAt: string | undefined,
-    occurrenceStart: number,
-    occurrenceEnd: number,
-  ): RuntimeEvidence {
-    const started = hostStartedAt === undefined ? Number.NaN : Date.parse(hostStartedAt)
-    if (Number.isNaN(started)) return 'unknown'
-    if (started <= occurrenceStart) return 'running'
-    if (started > occurrenceEnd) return 'offline'
-    return 'unknown'
-  }
-
   /** Record the current Host process start and reconcile owned tasks. */
   async start(): Promise<void> {
     return this.withLock(async (config, stateDir) => {
       const journal = readJournal(stateDir)
-      writeJournal(stateDir, {
+      const nowIso = new Date(this.now()).toISOString()
+      const intervals = [...(journal.hostIntervals ?? [])]
+      const existingIndex = intervals.findIndex((interval) => interval.id === this.instanceId)
+      const nextIntervals: HostInterval[] =
+        existingIndex >= 0
+          ? intervals.map((interval, index) =>
+              index === existingIndex ? { ...interval, lastConfirmedAt: nowIso } : interval,
+            )
+          : [...intervals, { id: this.instanceId, startedAt: nowIso, lastConfirmedAt: nowIso }]
+      this.persistJournal(stateDir, {
         version: 1,
-        hostStartedAt: new Date(this.now()).toISOString(),
+        hostStartedAt: nowIso,
+        hostIntervals: nextIntervals,
         occurrences: journal.occurrences,
         escalations: journal.escalations,
       })
       await this.reconcileLocked(config, stateDir)
+    })
+  }
+
+  /** Record a clean Host stop for this process interval. */
+  async stopHostCleanly(): Promise<void> {
+    return this.withLock(async (_config, stateDir) => {
+      const journal = readJournal(stateDir)
+      const nowIso = new Date(this.now()).toISOString()
+      let changed = false
+      const intervals = (journal.hostIntervals ?? []).map((interval) => {
+        if (interval.id !== this.instanceId) return interval
+        changed = true
+        return { ...interval, stoppedAt: interval.stoppedAt ?? nowIso, lastConfirmedAt: nowIso }
+      })
+      if (!changed) return
+      this.persistJournal(stateDir, {
+        version: 1,
+        ...(journal.hostStartedAt === undefined ? {} : { hostStartedAt: journal.hostStartedAt }),
+        hostIntervals: intervals,
+        occurrences: journal.occurrences,
+        escalations: journal.escalations,
+      })
     })
   }
 
@@ -485,7 +606,7 @@ export class DependenciesRuntime {
 
     const saveBindings = (): void => {
       if (!bindingsChanged) return
-      writeBindings(stateDir, bindings)
+      this.persistBindings(stateDir, bindings)
       bindingsChanged = false
     }
 
@@ -534,6 +655,47 @@ export class DependenciesRuntime {
     } else {
       const prompt = bootstrapPrompt()
       const promptDigest = promptHash(prompt)
+      let intents = readIntents(stateDir)
+      const removeStaleIntents = (): void => {
+        const activeRepos = new Set(bindings.map((binding) => binding.repoId))
+        const keptIntents = intents.filter((intent) => !activeRepos.has(intent.repoId))
+        if (keptIntents.length === intents.length) return
+        try {
+          this.persistIntents(stateDir, keptIntents)
+          intents = keptIntents
+        } catch (error) {
+          this.log(`stale creation intents could not be cleared: ${errorText(error)}`)
+        }
+      }
+      const clearIntentFor = (repoId: string): void => {
+        const nextIntents = intents.filter((intent) => intent.repoId !== repoId)
+        if (nextIntents.length === intents.length) return
+        try {
+          this.persistIntents(stateDir, nextIntents)
+          intents = nextIntents
+        } catch (error) {
+          this.log(`creation intent for ${repoId} could not be cleared: ${errorText(error)}`)
+        }
+      }
+      const findAdoptableTask = (
+        intent: CreationIntent,
+        workspaceId: string,
+      ): ScheduleTask | undefined => {
+        if (catalog === undefined) return undefined
+        const occupied = new Set(bindings.map((binding) => binding.taskId))
+        const candidates = [...catalog.values()].filter(
+          (task) =>
+            !occupied.has(task.id) &&
+            task.prompt.trim() === prompt &&
+            task.title === intent.taskTitle,
+        )
+        return (
+          candidates.find(
+            (task) =>
+              task.target?.kind === 'new' && task.target?.create?.workspaceId === workspaceId,
+          ) ?? candidates[0]
+        )
+      }
       // Deselect or removed repositories lose their owned task and mark.
       const kept: Binding[] = []
       for (const binding of bindings) {
@@ -557,11 +719,52 @@ export class DependenciesRuntime {
         bindingsChanged = true
       }
       bindings = kept
+      removeStaleIntents()
 
       for (const repo of selected.values()) {
         try {
           let index = bindings.findIndex((binding) => binding.repoId === repo.id)
           let binding = index >= 0 ? bindings[index] : undefined
+          if (binding === undefined) {
+            const existingIntent = intents.find((intent) => intent.repoId === repo.id)
+            if (existingIntent !== undefined && schedule !== undefined) {
+              if (catalog === undefined) {
+                this.log(
+                  `Schedule catalog is unavailable; creation intent for ${repo.title} is deferred`,
+                )
+                continue
+              }
+              const candidate = findAdoptableTask(existingIntent, repo.workspaceId)
+              if (candidate !== undefined) {
+                const adopted: Binding = {
+                  repoId: repo.id,
+                  taskId: candidate.id,
+                  title: repo.title,
+                  workspaceId: existingIntent.workspaceId,
+                  frequency: existingIntent.frequency,
+                  timeZone: existingIntent.timeZone,
+                  anchorAt: existingIntent.anchorAt,
+                  scheduleRevision: existingIntent.scheduleRevision,
+                  promptHash: existingIntent.promptHash,
+                  createdAt: existingIntent.createdAt,
+                }
+                bindings.push(adopted)
+                try {
+                  this.persistBindings(stateDir, bindings)
+                  bindingsChanged = false
+                } catch (error) {
+                  bindings.pop()
+                  this.log(
+                    `adopted binding for ${repo.title} could not be saved: ${errorText(error)}`,
+                  )
+                  continue
+                }
+                clearIntentFor(repo.id)
+                index = bindings.length - 1
+                binding = adopted
+              }
+            }
+          }
           if (binding !== undefined && schedule !== undefined && catalog !== undefined) {
             const task = catalog.get(binding.taskId)
             if (task === undefined) {
@@ -684,10 +887,30 @@ export class DependenciesRuntime {
               undefined,
               new Date(nowMs),
             ).toISOString()
-            const timing = buildTiming(config.frequency, timeZone, anchorAt)
             const title = taskTitleFor(repo.title)
+            const intent: CreationIntent = {
+              repoId: repo.id,
+              title: repo.title,
+              taskTitle: title,
+              workspaceId: repo.workspaceId,
+              frequency: config.frequency,
+              timeZone,
+              anchorAt,
+              scheduleRevision: scheduleRevision(config.frequency, timeZone, anchorAt),
+              promptHash: promptDigest,
+              createdAt: nowIso,
+            }
+            const nextIntents = [...intents.filter((entry) => entry.repoId !== repo.id), intent]
+            try {
+              this.persistIntents(stateDir, nextIntents)
+              intents = nextIntents
+            } catch (error) {
+              this.log(`creation intent for ${repo.title} could not be saved: ${errorText(error)}`)
+              continue
+            }
+            const timing = buildTiming(intent.frequency, intent.timeZone, intent.anchorAt)
             const request: ScheduleCreateRequest = {
-              title,
+              title: intent.taskTitle,
               prompt,
               timing,
               target: { kind: 'new', create: { workspaceId: repo.workspaceId } },
@@ -710,34 +933,44 @@ export class DependenciesRuntime {
                 this.log(`task for ${repo.title} could not be created: ${errorText(error)}`)
                 continue
               }
-              if (placement !== undefined) {
-                try {
-                  if (placement.isLeaderOnly(created.id)) await placement.clear(created.id)
-                } catch (error) {
-                  this.log(
-                    `leader-only mark for ${created.id} could not be cleared: ${errorText(error)}`,
-                  )
-                }
-              }
             }
             if (!isTaskLike(created)) {
               this.log(`task creation for ${repo.title} returned no task id`)
               continue
+            }
+            if (decision.mode !== 'cluster' && placement !== undefined) {
+              try {
+                if (placement.isLeaderOnly(created.id)) await placement.clear(created.id)
+              } catch (error) {
+                this.log(
+                  `leader-only mark for ${created.id} could not be cleared: ${errorText(error)}`,
+                )
+              }
             }
             const nextBinding: Binding = {
               repoId: repo.id,
               taskId: created.id,
               title: repo.title,
               workspaceId: repo.workspaceId,
-              frequency: config.frequency,
-              timeZone,
-              anchorAt,
-              scheduleRevision: scheduleRevision(config.frequency, timeZone, anchorAt),
-              promptHash: promptDigest,
-              createdAt: nowIso,
+              frequency: intent.frequency,
+              timeZone: intent.timeZone,
+              anchorAt: intent.anchorAt,
+              scheduleRevision: intent.scheduleRevision,
+              promptHash: intent.promptHash,
+              createdAt: intent.createdAt,
             }
             bindings.push(nextBinding)
-            bindingsChanged = true
+            try {
+              this.persistBindings(stateDir, bindings)
+              bindingsChanged = false
+            } catch (error) {
+              bindings.pop()
+              this.log(
+                `binding for ${repo.title} could not be saved after task creation: ${errorText(error)}`,
+              )
+              continue
+            }
+            clearIntentFor(repo.id)
           }
         } catch (error) {
           this.log(`reconciliation for repository ${repo.title} failed: ${errorText(error)}`)
@@ -770,6 +1003,50 @@ export class DependenciesRuntime {
     const occurrences: Record<string, Occurrence> = { ...journal.occurrences }
     const escalations: Record<string, EscalationRecord> = { ...journal.escalations }
     let changed = false
+    let heartbeatChanged = false
+    const nextIntervals = (journal.hostIntervals ?? []).map((interval) => {
+      if (
+        interval.id !== this.instanceId ||
+        interval.stoppedAt !== undefined ||
+        interval.lastConfirmedAt === input.nowIso
+      ) {
+        return interval
+      }
+      heartbeatChanged = true
+      return { ...interval, lastConfirmedAt: input.nowIso }
+    })
+    if (heartbeatChanged) changed = true
+
+    // Started occurrences from previous Host processes or dead sessions can never
+    // be rerun; record them as outcome-unknown interrupted.
+    for (const [key, occurrence] of Object.entries(occurrences)) {
+      if (occurrence.state !== 'started') continue
+      let stale = false
+      if (occurrence.processId !== undefined) {
+        stale = occurrence.processId !== this.instanceId
+      } else if (occurrence.startedAt !== undefined && journal.hostStartedAt !== undefined) {
+        const startedMs = Date.parse(occurrence.startedAt)
+        const hostStartMs = Date.parse(journal.hostStartedAt)
+        stale = !Number.isNaN(startedMs) && !Number.isNaN(hostStartMs) && startedMs < hostStartMs
+      }
+      if (!stale && this.options.sessionLive !== undefined && occurrence.sessionId !== undefined) {
+        try {
+          const live = await this.options.sessionLive(occurrence.sessionId)
+          if (live === false) stale = true
+        } catch (error) {
+          this.log(`session live check failed for ${occurrence.sessionId}: ${errorText(error)}`)
+        }
+      }
+      if (!stale) continue
+      occurrences[key] = {
+        ...occurrence,
+        state: 'unknown',
+        reason: 'interrupted',
+        updatedAt: input.nowIso,
+      }
+      changed = true
+    }
+    const acknowledge: string[] = []
 
     if (input.decisionMode === 'standalone') {
       const evidenceFn = this.options.runtimeEvidence
@@ -790,16 +1067,18 @@ export class DependenciesRuntime {
           let evidence: RuntimeEvidence
           if (evidenceFn !== undefined) {
             try {
-              evidence = await evidenceFn(occurrenceMs, occurrenceEnd)
+              evidence = await evidenceFn(occurrenceMs, occurrenceEnd, nextIntervals)
             } catch (error) {
               this.log(`runtime evidence failed: ${errorText(error)}`)
               evidence = 'unknown'
             }
           } else {
-            evidence = this.defaultRuntimeEvidence(
-              journal.hostStartedAt,
+            evidence = evaluateHostAvailability(
+              nextIntervals,
               occurrenceMs,
               occurrenceEnd,
+              input.nowMs,
+              this.instanceId,
             )
           }
           const scheduledAt = new Date(occurrenceMs).toISOString()
@@ -864,7 +1143,6 @@ export class DependenciesRuntime {
         } catch (error) {
           this.log(`suppression observations could not be read: ${errorText(error)}`)
         }
-        const acknowledge: string[] = []
         for (const observation of observations) {
           if (
             !isRecord(observation) ||
@@ -921,13 +1199,6 @@ export class DependenciesRuntime {
           changed = true
           acknowledge.push(observation.id)
         }
-        if (acknowledge.length > 0 && typeof placement.acknowledgeSuppressions === 'function') {
-          try {
-            await placement.acknowledgeSuppressions(acknowledge)
-          } catch (error) {
-            this.log(`suppression observations could not be acknowledged: ${errorText(error)}`)
-          }
-        }
       }
       for (const binding of input.bindings) {
         const expected = occurrencesUpTo(
@@ -964,20 +1235,27 @@ export class DependenciesRuntime {
       const next: JournalState = {
         version: 1,
         ...(journal.hostStartedAt === undefined ? {} : { hostStartedAt: journal.hostStartedAt }),
+        hostIntervals: nextIntervals,
         occurrences,
         escalations,
       }
-      writeJournal(input.stateDir, next)
+      this.persistJournal(input.stateDir, next)
+    }
+    if (
+      acknowledge.length > 0 &&
+      input.placement !== undefined &&
+      typeof input.placement.acknowledgeSuppressions === 'function'
+    ) {
+      try {
+        await input.placement.acknowledgeSuppressions(acknowledge)
+      } catch (error) {
+        this.log(`suppression observations could not be acknowledged: ${errorText(error)}`)
+      }
     }
   }
 
   async status(): Promise<DependenciesStatusPayload> {
     return this.withLock(async (config, stateDir) => {
-      try {
-        await this.reconcileLocked(config, stateDir)
-      } catch (error) {
-        this.log(`reconciliation failed while building status: ${errorText(error)}`)
-      }
       const nowMs = this.now()
       const timeZone = this.timeZone()
       const setup = this.setupStatus(config.remoteAgentsStateDir)
@@ -990,11 +1268,24 @@ export class DependenciesRuntime {
         this.log,
       )
       const journal = readJournal(stateDir)
-      const nextRunAt = nextOccurrence(
-        config.frequency,
-        timeZone,
-        undefined,
-        new Date(nowMs),
+      const bindings = readBindings(stateDir)
+      let earliest: number | undefined
+      for (const binding of bindings) {
+        try {
+          const next = nextOccurrence(
+            binding.frequency,
+            binding.timeZone,
+            binding.anchorAt,
+            new Date(nowMs),
+          ).getTime()
+          if (earliest === undefined || next < earliest) earliest = next
+        } catch (error) {
+          this.log(`binding ${binding.repoId} has an invalid schedule rule: ${errorText(error)}`)
+        }
+      }
+      const nextRunAt = new Date(
+        earliest ??
+          nextOccurrence(config.frequency, timeZone, undefined, new Date(nowMs)).getTime(),
       ).toISOString()
       const escalations = Object.values(journal.escalations)
         .map((escalation) => ({
@@ -1133,13 +1424,8 @@ export class DependenciesRuntime {
             localEvidence: true,
             updatedAt: nowIso,
           }
-          writeJournal(stateDir, {
-            version: 1,
-            ...(journal.hostStartedAt === undefined
-              ? {}
-              : { hostStartedAt: journal.hostStartedAt }),
+          this.persistJournalChange(stateDir, journal, {
             occurrences: { ...journal.occurrences, [key]: occurrence },
-            escalations: journal.escalations,
           })
         }
         return this.refusal(
@@ -1147,46 +1433,56 @@ export class DependenciesRuntime {
           'This delivery does not match a scheduled maintenance occurrence.',
         )
       }
-      if (journal.occurrences[key] !== undefined || journal.escalations[key] !== undefined) {
+      const existingOccurrence = journal.occurrences[key]
+      const existingEscalation = journal.escalations[key]
+      const promotable =
+        existingOccurrence !== undefined &&
+        existingOccurrence.state === 'unknown' &&
+        existingOccurrence.scope === 'local' &&
+        existingOccurrence.startedAt === undefined &&
+        existingOccurrence.sessionId === undefined &&
+        existingOccurrence.confirmedByOwner !== true &&
+        existingOccurrence.escalationKey === undefined &&
+        existingOccurrence.processId === undefined &&
+        existingOccurrence.reason !== 'interrupted'
+      if (existingEscalation !== undefined || (existingOccurrence !== undefined && !promotable)) {
         return this.refusal('already-recorded', 'This maintenance occurrence was already recorded.')
       }
       if (nowMs - scheduledMs > ACCEPTANCE_WINDOW_MS) {
-        const occurrence: Occurrence = {
-          occurrenceKey: key,
-          ...base,
-          state: 'skipped',
-          reason: 'late-delivery',
-          scope: 'local',
-          localEvidence: true,
-          updatedAt: nowIso,
+        if (existingOccurrence === undefined) {
+          const occurrence: Occurrence = {
+            occurrenceKey: key,
+            ...base,
+            state: 'skipped',
+            reason: 'late-delivery',
+            scope: 'local',
+            localEvidence: true,
+            updatedAt: nowIso,
+          }
+          this.persistJournalChange(stateDir, journal, {
+            occurrences: { ...journal.occurrences, [key]: occurrence },
+          })
         }
-        writeJournal(stateDir, {
-          version: 1,
-          ...(journal.hostStartedAt === undefined ? {} : { hostStartedAt: journal.hostStartedAt }),
-          occurrences: { ...journal.occurrences, [key]: occurrence },
-          escalations: journal.escalations,
-        })
         return this.refusal(
           'late-delivery',
           'The maintenance occurrence missed its 15-minute acceptance window.',
         )
       }
       if (nowMs < scheduledMs) {
-        const occurrence: Occurrence = {
-          occurrenceKey: key,
-          ...base,
-          state: 'skipped',
-          reason: 'outside-window',
-          scope: 'local',
-          localEvidence: true,
-          updatedAt: nowIso,
+        if (existingOccurrence === undefined) {
+          const occurrence: Occurrence = {
+            occurrenceKey: key,
+            ...base,
+            state: 'skipped',
+            reason: 'outside-window',
+            scope: 'local',
+            localEvidence: true,
+            updatedAt: nowIso,
+          }
+          this.persistJournalChange(stateDir, journal, {
+            occurrences: { ...journal.occurrences, [key]: occurrence },
+          })
         }
-        writeJournal(stateDir, {
-          version: 1,
-          ...(journal.hostStartedAt === undefined ? {} : { hostStartedAt: journal.hostStartedAt }),
-          occurrences: { ...journal.occurrences, [key]: occurrence },
-          escalations: journal.escalations,
-        })
         return this.refusal('outside-window', 'The delivery is before its scheduled occurrence.')
       }
       const setup = this.setupStatus(config.remoteAgentsStateDir)
@@ -1228,12 +1524,10 @@ export class DependenciesRuntime {
         state: 'started',
         startedAt: nowIso,
         updatedAt: nowIso,
+        processId: this.instanceId,
       }
-      writeJournal(stateDir, {
-        version: 1,
-        ...(journal.hostStartedAt === undefined ? {} : { hostStartedAt: journal.hostStartedAt }),
+      this.persistJournalChange(stateDir, journal, {
         occurrences: { ...journal.occurrences, [key]: occurrence },
-        escalations: journal.escalations,
       })
       return {
         admitted: true,
@@ -1288,11 +1582,8 @@ export class DependenciesRuntime {
         ...(links === undefined ? {} : { links }),
         ...(blocker === undefined ? {} : { blocker }),
       }
-      writeJournal(stateDir, {
-        version: 1,
-        ...(journal.hostStartedAt === undefined ? {} : { hostStartedAt: journal.hostStartedAt }),
+      this.persistJournalChange(stateDir, journal, {
         occurrences: { ...journal.occurrences, [started.occurrenceKey]: updated },
-        escalations: journal.escalations,
       })
       return { recorded: true, occurrenceKey: started.occurrenceKey, outcome }
     })
@@ -1315,12 +1606,7 @@ export class DependenciesRuntime {
         changed = true
       }
       if (!changed) return
-      writeJournal(stateDir, {
-        version: 1,
-        ...(journal.hostStartedAt === undefined ? {} : { hostStartedAt: journal.hostStartedAt }),
-        occurrences,
-        escalations: journal.escalations,
-      })
+      this.persistJournalChange(stateDir, journal, { occurrences })
     })
   }
 
@@ -1413,9 +1699,7 @@ export class DependenciesRuntime {
           escalationKey: requested,
           updatedAt: nowIso,
         }
-        writeJournal(stateDir, {
-          version: 1,
-          ...(journal.hostStartedAt === undefined ? {} : { hostStartedAt: journal.hostStartedAt }),
+        this.persistJournalChange(stateDir, journal, {
           occurrences: { ...journal.occurrences, [requested]: updatedOccurrence },
           escalations: { ...journal.escalations, [requested]: escalation },
         })
@@ -1454,10 +1738,7 @@ export class DependenciesRuntime {
           ...(note === undefined ? {} : { note }),
           updatedAt: nowIso,
         }
-        writeJournal(stateDir, {
-          version: 1,
-          ...(journal.hostStartedAt === undefined ? {} : { hostStartedAt: journal.hostStartedAt }),
-          occurrences: journal.occurrences,
+        this.persistJournalChange(stateDir, journal, {
           escalations: { ...journal.escalations, [incidentKey]: updated },
         })
         return { recorded: true, escalation: { ...updated } }
@@ -1499,7 +1780,7 @@ export class DependenciesRuntime {
           const outcome = await updateTask(schedule, task, { active: false }, this.log)
           next.push(outcome.kind === 'updated' ? { ...binding, pausedByPlugin: true } : binding)
         }
-        writeBindings(stateDir, next)
+        this.persistBindings(stateDir, next)
         return
       }
       const remaining: Binding[] = []
@@ -1520,7 +1801,7 @@ export class DependenciesRuntime {
           }
         }
       }
-      writeBindings(stateDir, remaining)
+      this.persistBindings(stateDir, remaining)
     })
   }
 }

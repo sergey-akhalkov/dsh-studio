@@ -198,6 +198,8 @@ describe('Standalone missed-occurrence evidence', () => {
     const offline = makeWorld()
     await offline.host.start()
     expect(readBindings(offline.stateDir)).toHaveLength(1)
+    offline.now = Date.parse('2026-12-28T08:30:00.000Z')
+    await offline.host.stopHostCleanly()
     const offlineRestart = createDependenciesHost(offline.fake.ctx, offline.config, offline.options)
     offline.now = PAST_DEADLINE
     await offlineRestart.start()
@@ -228,6 +230,7 @@ describe('Standalone missed-occurrence evidence', () => {
     const world = makeWorld({ runtimeEvidence: () => 'running' })
     await world.host.start()
     world.now = PAST_DEADLINE
+    await world.host.reconcile()
     const status = await world.host.status()
     expect(status.escalations.map((escalation) => escalation.key)).toEqual([KEY])
     const listed = (await world.host.incidents({ action: 'list' })) as {
