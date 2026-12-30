@@ -281,7 +281,7 @@ const EN: Record<string, string> = {
   'rulebook.off': 'Off',
   'rulebook.skill': 'Skill',
   'rulebook.draft': 'Panel draft',
-  'rulebook.noDraft': 'Panel Archive action',
+  'rulebook.noDraft': 'No panel draft',
   'rulebook.custom': 'Plugin-managed rules',
   'rulebook.officialOnly': 'Official skill only',
   'rulebook.instructions': 'Custom instructions',

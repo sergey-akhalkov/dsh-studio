@@ -256,7 +256,7 @@ const COPY: Record<string, string> = {
   'rulebook.failureBackoff': 'Failure backoff',
   'rulebook.skill': 'Skill',
   'rulebook.draft': 'Panel draft',
-  'rulebook.noDraft': 'Panel Archive action',
+  'rulebook.noDraft': 'No panel draft',
   'rulebook.target': 'Applied to',
   'rulebook.custom': 'Managed project context',
   'rulebook.officialOnly': 'Official skill only',
@@ -2793,9 +2793,9 @@ describe('OpenSpec root view', () => {
             label: 'Propose',
             skill: 'openspec-propose',
             draft: '/openspec-propose ',
-            custom: false,
-            instructions: 'No plugin-owned instructions for Propose.',
-            notes: [],
+            custom: true,
+            instructions: 'Plan PR is PR #1; three-PR flow.',
+            notes: ['Plugin-owned delivery guidance.'],
           },
           {
             id: 'update',
@@ -2811,18 +2811,20 @@ describe('OpenSpec root view', () => {
             label: 'Apply',
             skill: 'openspec-apply-change',
             draft: '/openspec-apply-change <name>',
-            custom: false,
-            instructions: 'No plugin-owned instructions for Apply.',
-            notes: [],
+            custom: true,
+            instructions: 'Implementation PR is PR #2; archive command prepares PR #3.',
+            notes: ['Plugin-owned delivery guidance.'],
           },
           {
             id: 'archive',
             label: 'Archive',
             skill: 'openspec-archive-change',
-            draft: null,
-            custom: false,
-            instructions: 'No plugin-owned instructions for Archive.',
-            notes: ['Panel Archive is the only panel-initiated project write.'],
+            draft: '/openspec-archive-change <name>',
+            custom: true,
+            instructions: 'Archive completion guidance.',
+            notes: [
+              'The panel Archive action only inserts the archive command into the composer; the panel never archives directly.',
+            ],
           },
         ],
       },
@@ -2837,14 +2839,42 @@ describe('OpenSpec root view', () => {
     expect(text).toContain('Explore')
     expect(text).toContain('Two independent drafts.')
     expect(text).toContain('Appended to the delivered skill body at load time.')
-    expect(text).toContain('Official skill only')
-    expect(text).toContain('No plugin-owned instructions for Propose.')
+    expect(text).toContain('Plan PR is PR #1; three-PR flow.')
     expect(text).toContain('Update')
     expect(text).toContain('/openspec-update-change <name>')
     expect(text).toContain('Audit against current customizations.')
     expect(text).toContain('No panel button for Update; enter the command in chat.')
     expect(text).toContain('/openspec-apply-change <name>')
-    expect(text).toContain('Panel Archive is the only panel-initiated project write.')
+    expect(text).toContain('Implementation PR is PR #2; archive command prepares PR #3.')
+    expect(text).toContain('/openspec-archive-change <name>')
+    expect(text).toContain('Archive completion guidance.')
+    expect(text).toContain(
+      'The panel Archive action only inserts the archive command into the composer; the panel never archives directly.',
+    )
+  })
+
+  it('labels an official-only workflow and its absent panel draft', () => {
+    const tree = RulebookView({
+      t,
+      rulebook: {
+        runtime: null,
+        workflows: [
+          {
+            id: 'update',
+            label: 'Probe',
+            skill: 'openspec-probe',
+            draft: null,
+            custom: false,
+            instructions: 'Official instructions.',
+            notes: [],
+          },
+        ],
+      },
+    })
+    const text = textOf(tree)
+    expect(text).toContain('Official skill only')
+    expect(text).toContain('No panel draft')
+    expect(text).toContain('Official instructions.')
   })
 
   it('names Update in the rulebook row summary', () => {
