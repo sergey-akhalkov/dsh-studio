@@ -2,7 +2,7 @@
 
 ## Context
 
-See `proposal.md` for motivation. The design was checked against fresh `main` at `1ddb3249ca889d594f241f55cbf1eb314ab080c5` (rc123) and the installed DSH packages `0.4.0-rc.1`.
+See `proposal.md` for motivation. The design was originally checked against fresh `main` at `1ddb3249ca889d594f241f55cbf1eb314ab080c5` (rc123) and the installed DSH packages `0.4.0-rc.1`; the change was then merged with `origin/main` at `1b49ea8e2` (rc125, installed DSH packages `0.4.0-rc.2`) and the merged tree was built and verified on `0.4.0-rc.2`.
 
 Verified contracts that shape the approach:
 
