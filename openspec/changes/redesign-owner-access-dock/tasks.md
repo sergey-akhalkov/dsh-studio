@@ -61,7 +61,7 @@
 - [x] 2.3 Conformance — map the proposal goals, design decisions D1–D6, and every approved
   variant C state to code, tests, and evidence in
   `openspec/changes/redesign-owner-access-dock/reviews/conformance.md`; fix gaps before the gate.
-- [ ] 2.4 Full gate — run `DSH_SKIP_UPDATE=1 pnpm check`, `DSH_SKIP_UPDATE=1 pnpm gen:check`,
+- [x] 2.4 Full gate — run `DSH_SKIP_UPDATE=1 pnpm check`, `DSH_SKIP_UPDATE=1 pnpm gen:check`,
   `DSH_SKIP_UPDATE=1 pnpm validate:repo`, `DSH_SKIP_UPDATE=1 pnpm verify:changed`,
   `git diff --exit-code`, and `openspec validate --specs` on the pinned tree; record exact results
   in `openspec/changes/redesign-owner-access-dock/reviews/integration-review.md`.
@@ -69,7 +69,7 @@
   combined tree after the lane review and full gate, the CSS/tokens against the house dock family
   and approved variant C, the rendered evidence, and the conformance matrix; records PASS or
   blockers in `openspec/changes/redesign-owner-access-dock/reviews/integration-review.md`.
-- [ ] 2.6 GIF pass — inspect the live path and record a sanitized GIF of the redesigned dock in
+- [x] 2.6 GIF pass — inspect the live path and record a sanitized GIF of the redesigned dock in
   `openspec/changes/redesign-owner-access-dock/reviews/ui/` showing collapsed → expanded → revoking/revoked
   and error/retry; check alignment, spacing, controls, and feedback; fix findings, rerun checks,
   and repeat integration review if code changes.

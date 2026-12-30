@@ -14,6 +14,13 @@
 | 1 | `94bafe33033a9556d3e72a9d85af48a3fd73eb1b` | PASS | No must-fix findings. Optional: plain-text fallback for a local spawned session without navigation rendered a trailing `·` because `nodeLabel` was undefined (`src/client/index.tsx`). Closed in `507642662f552290a5ff255887fefaf0f2874f56`: local fallback renders only `entry.label`; entries with a node label keep `label · nodeLabel`; rebuilt `lib/client.js` and setup copy updated; rebuild/gen/narrow tests rerun by author (59 tests passed). |
 | 2 | `507642662f552290a5ff255887fefaf0f2874f56` | PASS | Fresh Codex reviewer verified the only source change is the fallback separator fix; both `lib/client.js` copies are byte-identical (Git blob `609f6f4fd1e8ec1c5995f3899c11c3ad034e7967`); compiled fallback matches source; no other source/test/README/tasks changes. Previous PASS remains valid for all other code. Lane 1 ready for tasks 2.1+. |
 
+Post-lane type-only repair `4fa920181989e619226784b46de0d5ae4cb28137`: `src/client/index.tsx`
+drops the React `KeyboardEvent` type import so the document listener uses the DOM
+`KeyboardEvent` (fixing `tsconfig.check`), and `test/client/client.test.ts` widens the test
+`PollerState.grant` type with `spawnedSessions`. Runtime output is unchanged: rebuilding produced
+the identical `lib/client.js` SHA-256 `7525809588C6DAFA209FCD70BA1C0485D62C11782292EF62B3527076A93BFC76`
+before and after the repair, so both lane round-2 reviewed bundles remain byte-identical.
+
 ## Scope verified
 
 - Task 1.1: approved variant C implemented in `packages/plugin-session-tools/src/client/index.tsx`: full-width composer-dock geometry via `--dsh-composer-side-clearance` / four `--dsh-composer-dock-inset` / `--dsh-composer-card-max-width`, elevated menu surface with `::before`, compact header with dot/title/remaining/usage/Details-Collapse toggle and chevron (`aria-expanded`, `aria-controls`, disabled while revoking), inline body with target/expires/used/limits grid (two columns desktop, single column ≤720px), spawned-session entries (local buttons through optional `ctx.get('uiWorkspace').openSession`, plain-text when navigation is unavailable, untitled fallback with last four id characters, remote children non-clickable with node label, section hidden when empty), descendant note, Revoke inside the panel; error alert + Retry outside the collapsible body; auto-expand only on new poll/revoke failure or revocation start; collapse allowed during stale/revoke-error; Escape collapses and returns focus to toggle unless revoking; old chip/popover/close markup and CSS removed.

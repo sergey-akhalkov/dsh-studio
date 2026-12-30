@@ -29,7 +29,7 @@
 | Light theme expanded | `dock-desktop-light-expanded.png` | 1440×900 light | Same geometry with light tokens; text, link, note, and danger-outline revoke readable on the light elevated surface. |
 | Narrow expanded | `dock-narrow-expanded.png` | 390×844 dark | Card fits within 390px with no horizontal overflow; details grid collapses to one column; spawned-session link and remote entry remain readable; revoke reachable; header wraps its toggle cleanly. |
 | Narrow collapsed | `dock-narrow-collapsed.png` | 390×844 dark | Single full-width header row fits the narrow composer column without overflow. |
-| Revoked / expired | (not a separate frame) | — | The component returns `null` when `grant === null`; existing poller tests cover confirmed revoke and local expiry hiding the card; no surface remains. |
+| Revoked / expired | `dock-desktop-revoked.png` | 1440×900 dark | After confirmed revocation the dock is absent; Goal/Timeline rows and composer remain; the same hidden state is returned for expiry (`grant === null`) and covered by poller tests. |
 
 ## Comparison with the approved prototype
 
@@ -62,3 +62,20 @@ Compared with `design/approved/index.html` (variant C, owner-selected) and the a
   horizontal overflow); implementation unit tests cover the same helper contracts.
   Temporary CDP/browser processes were stopped after capture; only sanitized PNG frames, the
   fixture, and this record are tracked.
+
+## GIF pass (task 2.6)
+
+- **Artifact**: `dock-states.gif` (1280×800, 6 frames, loop forever).
+- **Frames and durations**: collapsed active (`dock-desktop-collapsed.png`, 2000ms) → expanded
+  with spawned-session links (`dock-desktop-expanded.png`, 2400ms) → revoking with disabled
+  toggle/button (`dock-desktop-revoking.png`, 1600ms) → stale alert visible while collapsed
+  (`dock-desktop-stale.png`, 2200ms) → revoke-error danger alert visible while collapsed
+  (`dock-desktop-revoke-error.png`, 2200ms) → revoked hidden dock (`dock-desktop-revoked.png`,
+  1800ms). Total 12.2s, 298,163 bytes, SHA-256
+  `d580199c7f8b429212bd2cf3a3dfdb844ecd0565b13d9778c305356c4da7a8e8`.
+- **Inspection**: frames are readable at 1280×800; the dock shares the Goal/Timeline width and
+  edge alignment; collapsed height is one compact row; expanded details show target/limits,
+  local spawned-session link, remote child with node label, note, and revoke action; stale/error
+  alerts remain visible without expanding; revoking state is distinct and disabled; revoked
+  frame shows no dock; no clipping, overlap, secrets, or unrelated application data. No visible
+  defect found after the lane repair; no code changed for the GIF pass.
