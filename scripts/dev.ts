@@ -13,7 +13,7 @@ import {
 } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { checkCli, cliSpawnLine, quoteShellArgument, resolveDshCli } from './lib/cli.ts'
+import { checkCli, cliSpawnLine, resolveDshCli } from './lib/cli.ts'
 import {
   assertDevHome,
   classifyArtifacts,
@@ -95,63 +95,8 @@ export interface DevRunOptions {
   watcherCommand?: string
   log?: (line: string) => void
   signal?: AbortSignal
-  /** Set false in tests: a real run runs the installer's Hindsight phase before the host. */
-  hindsight?: boolean
   /** Commit-pinned third-party bundles to ensure in the dev profile; defaults to dsh.json. */
   gitBundles?: readonly string[]
-}
-
-/** The inputs of the installer's Hindsight phase; every process seam is injectable. */
-export interface HindsightSetupOptions {
-  scriptPath: string
-  home: string
-  platform?: NodeJS.Platform
-  interactive?: boolean
-  shell?: string
-  run?: (command: string, args: readonly string[], env: NodeJS.ProcessEnv) => number | null
-  log: (line: string) => void
-}
-
-/**
- * Run the installer's Hindsight-only phase, so the development host gets the
- * same memory setup prompt as `install.ps1`: a healthy runtime is skipped
- * without a prompt, and anything missing is asked for by the installer. A
- * piped run prints the command instead, because the secure key prompt needs a
- * terminal. The host starts either way; memory is optional.
- */
-export function runHindsightSetup(options: HindsightSetupOptions): void {
-  if ((options.platform ?? process.platform) !== 'win32') return
-  const shell = options.shell ?? 'powershell.exe'
-  const args = [
-    '-NoProfile',
-    '-ExecutionPolicy',
-    'Bypass',
-    '-File',
-    options.scriptPath,
-    '-HindsightOnly',
-    '-DshHome',
-    options.home,
-  ]
-  const commandLine = [shell, ...args].map(quoteShellArgument).join(' ')
-  const interactive =
-    options.interactive ?? (Boolean(process.stdin.isTTY) && Boolean(process.stdout.isTTY))
-  if (!interactive) {
-    options.log(`Hindsight setup needs an interactive terminal; run: ${commandLine}`)
-    return
-  }
-  options.log('running the Hindsight phase from install.ps1 before the host starts')
-  // PowerShell 7's module path must not reach Windows PowerShell 5.1: 5.1 then
-  // auto-loads the incompatible PowerShell 7 Security module and Get-Acl fails.
-  const childEnv: NodeJS.ProcessEnv = { ...process.env }
-  delete childEnv.PSModulePath
-  const run =
-    options.run ??
-    ((command: string, argv: readonly string[], env: NodeJS.ProcessEnv) =>
-      spawnSync(command, [...argv], { stdio: 'inherit', env }).status)
-  const status = run(shell, args, childEnv)
-  if (status !== 0) {
-    options.log(`Hindsight phase exited with ${String(status)}; the host starts without memory`)
-  }
 }
 
 /**
@@ -522,12 +467,6 @@ export async function runDev(options: DevRunOptions): Promise<number> {
       log(`pnpm gen failed: ${detail(gen)}`)
       return 1
     }
-  }
-
-  if (options.hindsight !== false) {
-    // Hindsight is a machine-level daemon; its readiness and export config live
-    // in the live home, so the existing provisioning phase keeps that target.
-    runHindsightSetup({ scriptPath: join(rootDir, 'install.ps1'), home: liveHome, log })
   }
 
   const children: OwnedChild[] = []

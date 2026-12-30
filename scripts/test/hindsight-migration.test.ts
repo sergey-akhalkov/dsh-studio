@@ -1,0 +1,262 @@
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, relative } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { rootDir } from '../lib/workspace.ts'
+
+const SCRIPT = join(rootDir, 'migrate-hindsight.ps1')
+const PWSH = process.env.PWSH ?? 'pwsh'
+const hasPwsh =
+  spawnSync(PWSH, ['-NoProfile', '-NonInteractive', '-Command', 'exit 0'], {
+    stdio: 'ignore',
+  }).status === 0
+
+const tempDirs: string[] = []
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    if (!dir.startsWith(tmpdir())) throw new Error(`refusing to remove ${dir}`)
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
+  }
+})
+
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'hindsight-migration-test-'))
+  tempDirs.push(dir)
+  return dir
+}
+
+function writeFile(path: string, content: string): void {
+  mkdirSync(join(path, '..'), { recursive: true })
+  writeFileSync(path, content)
+}
+
+function treeSnapshot(root: string): Record<string, string> {
+  const files: Record<string, string> = {}
+  const walk = (current: string): void => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const full = join(current, entry.name)
+      if (entry.isDirectory()) walk(full)
+      else {
+        files[relative(root, full).replaceAll('\\', '/')] = createHash('sha256')
+          .update(readFileSync(full))
+          .digest('hex')
+      }
+    }
+  }
+  walk(root)
+  return files
+}
+
+interface Fixture {
+  readonly root: string
+  readonly dshHome: string
+  readonly hindsightHome: string
+  readonly pgHome: string
+  readonly backupDir: string
+  readonly exportDir: string
+  readonly startScript: string
+  readonly harness: string
+  readonly log: string
+}
+
+function createFixture(): Fixture {
+  const root = tempDir()
+  const dshHome = join(root, 'dsh-home')
+  const hindsightHome = join(root, 'hindsight-home')
+  const pgHome = join(root, 'pg-home')
+  const backupDir = join(root, 'backup')
+  const exportDir = join(root, 'legacy-export')
+  const profile = join(dshHome, 'profiles', 'desktop')
+  writeFile(join(profile, 'package.json'), '{"name":"desktop-profile"}\n')
+  writeFile(join(profile, 'cordis.patch.yml'), '- id: owner-row\n  config:\n    keep: true\n')
+  writeFile(
+    join(dshHome, 'hindsight-export.json'),
+    `${JSON.stringify({ dir: exportDir, remote: 'https://git.example.invalid/private/legacy.git' })}\n`,
+  )
+  writeFile(join(hindsightHome, 'embed'), 'HINDSIGHT_API_MODEL=deepseek-chat\n')
+  writeFile(join(hindsightHome, 'coding-agent.json'), '{"serverMode":"self-hosted"}\n')
+  writeFile(join(hindsightHome, 'start-hindsight.ps1'), 'Write-Host start\n')
+  writeFile(join(hindsightHome, 'deepseek.key'), 'synthetic-key-placeholder\n')
+  writeFile(join(pgHome, 'instances', 'hindsight-embed-default', 'PG_VERSION'), '16\n')
+  writeFile(
+    join(pgHome, 'instances', 'hindsight-embed-default', 'base', 'memory.bin'),
+    'legacy-bank-bytes\n',
+  )
+  writeFile(join(exportDir, 'banks', 'bank-one', 'export.json'), '{"bank_id":"legacy-bank"}\n')
+  writeFile(join(exportDir, 'banks', 'bank-one', 'documents', '000000.json'), 'legacy memory\n')
+  const harness = join(root, 'harness.ps1')
+  writeFile(
+    harness,
+    [
+      '$ErrorActionPreference = "Stop"',
+      '$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:MIGRATE_SCRIPT, [ref]$null, [ref]$null)',
+      'foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) { . ([scriptblock]::Create($f.Extent.Text)) }',
+      'function Get-CimInstance {',
+      '  [CmdletBinding()]',
+      '  param([Parameter(Position=0)][string]$ClassName, [string]$Filter)',
+      '  if ($env:FAKE_DAEMON -eq "verified") {',
+      '    return [pscustomobject]@{ ProcessId = 4242; Name = "python.exe"; ExecutablePath = "fake\\python.exe"; CommandLine = "python -m hindsight_api" }',
+      '  }',
+      '  if ($env:FAKE_DAEMON -eq "foreign") {',
+      '    return [pscustomobject]@{ ProcessId = 9999; Name = "notepad.exe"; ExecutablePath = "fake\\notepad.exe"; CommandLine = "notepad.exe" }',
+      '  }',
+      '  return @()',
+      '}',
+      'function Stop-Process {',
+      '  [CmdletBinding()]',
+      '  param([Parameter(Mandatory=$true)][int]$Id, [switch]$Force)',
+      '  $manifest = Join-Path $env:EXPECTED_BACKUP "backup-manifest.json"',
+      '  if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) { throw "daemon stopped before verified backup" }',
+      '  Add-Content -LiteralPath $env:MIGRATION_LOG -Value ("stop:" + $Id)',
+      '}',
+      'function Get-ScheduledTask {',
+      '  [CmdletBinding()]',
+      '  param([string]$TaskName)',
+      '  if ($env:FAKE_TASK -eq "verified") {',
+      '    return [pscustomobject]@{ TaskName = $TaskName; Actions = @([pscustomobject]@{ Execute = "powershell.exe"; Arguments = ("-NoProfile -File "" + $env:FAKE_START_SCRIPT + """) }) }',
+      '  }',
+      '  if ($env:FAKE_TASK -eq "foreign") {',
+      '    return [pscustomobject]@{ TaskName = $TaskName; Actions = @([pscustomobject]@{ Execute = "powershell.exe"; Arguments = "-File other\\task.ps1" }) }',
+      '  }',
+      '  return $null',
+      '}',
+      'function Unregister-ScheduledTask {',
+      '  [CmdletBinding(SupportsShouldProcess = $true)]',
+      '  param([string]$TaskName)',
+      '  $manifest = Join-Path $env:EXPECTED_BACKUP "backup-manifest.json"',
+      '  if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) { throw "logon task removed before verified backup" }',
+      '  Add-Content -LiteralPath $env:MIGRATION_LOG -Value ("unregister:" + $TaskName)',
+      '}',
+      '$apply = $env:APPLY_MIGRATION -eq "1"',
+      '$result = Invoke-HindsightMigration -DshHome $env:TEST_DSH_HOME -HindsightHome $env:TEST_HINDSIGHT_HOME -PgHome $env:TEST_PG_HOME -BackupDir $env:TEST_BACKUP_DIR -Apply:$apply',
+      '$result | ConvertTo-Json -Depth 6 -Compress',
+    ].join('\n'),
+  )
+  return {
+    root,
+    dshHome,
+    hindsightHome,
+    pgHome,
+    backupDir,
+    exportDir,
+    startScript: join(hindsightHome, 'start-hindsight.ps1'),
+    harness,
+    log: join(root, 'effects.log'),
+  }
+}
+
+function runMigration(
+  fixture: Fixture,
+  options: { apply?: boolean; daemon?: string; task?: string } = {},
+): { status: number | null; stdout: string; stderr: string } {
+  const result = spawnSync(PWSH, ['-NoProfile', '-File', fixture.harness], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      MIGRATE_SCRIPT: SCRIPT,
+      TEST_DSH_HOME: fixture.dshHome,
+      TEST_HINDSIGHT_HOME: fixture.hindsightHome,
+      TEST_PG_HOME: fixture.pgHome,
+      TEST_BACKUP_DIR: fixture.backupDir,
+      EXPECTED_BACKUP: fixture.backupDir,
+      MIGRATION_LOG: fixture.log,
+      FAKE_DAEMON: options.daemon ?? 'none',
+      FAKE_TASK: options.task ?? 'none',
+      FAKE_START_SCRIPT: fixture.startScript,
+      APPLY_MIGRATION: options.apply === false ? '0' : '1',
+    },
+  })
+  return { status: result.status, stdout: result.stdout, stderr: result.stderr }
+}
+
+describe.skipIf(!hasPwsh)('migrate-hindsight.ps1', () => {
+  it('verifies the backup before stopping the daemon and logon task, preserving all legacy state', () => {
+    const fixture = createFixture()
+    const before = {
+      dsh: treeSnapshot(fixture.dshHome),
+      hindsight: treeSnapshot(fixture.hindsightHome),
+      pg: treeSnapshot(fixture.pgHome),
+      export: treeSnapshot(fixture.exportDir),
+    }
+    const result = runMigration(fixture, { daemon: 'verified', task: 'verified' })
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stdout).toContain('verified backup')
+    expect(result.stdout).toContain('no memory banks were merged automatically')
+    const manifest = JSON.parse(
+      readFileSync(join(fixture.backupDir, 'backup-manifest.json'), 'utf8'),
+    ) as { verified: boolean; files: Array<{ path: string; sha256: string }> }
+    expect(manifest.verified).toBe(true)
+    const paths = manifest.files.map((file) => file.path)
+    expect(paths).toContain('hindsight-home/embed')
+    expect(paths).toContain('hindsight-home/coding-agent.json')
+    expect(paths).toContain('hindsight-home/start-hindsight.ps1')
+    expect(paths).toContain('pg0-instances/hindsight-embed-default/base/memory.bin')
+    expect(paths).toContain('dsh-home/hindsight-export.json')
+    expect(paths).toContain('export-dir/banks/bank-one/documents/000000.json')
+    for (const file of manifest.files) {
+      const copied = readFileSync(join(fixture.backupDir, ...file.path.split('/')))
+      expect(createHash('sha256').update(copied).digest('hex')).toBe(file.sha256)
+    }
+    expect(readFileSync(fixture.log, 'utf8').trim().split(/\r?\n/u)).toEqual([
+      'stop:4242',
+      'unregister:Hindsight embed daemon',
+    ])
+    // Only the backup directory was written; legacy data, configuration and banks stay untouched.
+    expect(treeSnapshot(fixture.dshHome)).toEqual(before.dsh)
+    expect(treeSnapshot(fixture.hindsightHome)).toEqual(before.hindsight)
+    expect(treeSnapshot(fixture.pgHome)).toEqual(before.pg)
+    expect(treeSnapshot(fixture.exportDir)).toEqual(before.export)
+  })
+
+  it('ignores unverified processes and logon tasks while still preserving a backup', () => {
+    const fixture = createFixture()
+    const result = runMigration(fixture, { daemon: 'foreign', task: 'foreign' })
+    expect(result.status, result.stderr).toBe(0)
+    expect(existsSync(join(fixture.backupDir, 'backup-manifest.json'))).toBe(true)
+    expect(existsSync(fixture.log)).toBe(false)
+  })
+
+  it('does not stop anything when the backup cannot be verified', () => {
+    const fixture = createFixture()
+    writeFileSync(fixture.backupDir, 'not a directory')
+    const before = {
+      dsh: treeSnapshot(fixture.dshHome),
+      hindsight: treeSnapshot(fixture.hindsightHome),
+      pg: treeSnapshot(fixture.pgHome),
+      export: treeSnapshot(fixture.exportDir),
+    }
+    const result = runMigration(fixture, { daemon: 'verified', task: 'verified' })
+    expect(result.status).not.toBe(0)
+    expect(`${result.stdout}\n${result.stderr}`).toContain('backup')
+    expect(existsSync(fixture.log)).toBe(false)
+    expect(treeSnapshot(fixture.dshHome)).toEqual(before.dsh)
+    expect(treeSnapshot(fixture.hindsightHome)).toEqual(before.hindsight)
+    expect(treeSnapshot(fixture.pgHome)).toEqual(before.pg)
+    expect(treeSnapshot(fixture.exportDir)).toEqual(before.export)
+  })
+
+  it('plans without touching anything when -Apply is omitted', () => {
+    const fixture = createFixture()
+    const result = runMigration(fixture, {
+      apply: false,
+      daemon: 'verified',
+      task: 'verified',
+    })
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stdout).toContain('dry run: no changes will be made')
+    expect(result.stdout).toContain('would stop verified legacy daemon PIDs: 4242')
+    expect(existsSync(fixture.backupDir)).toBe(false)
+    expect(existsSync(fixture.log)).toBe(false)
+  })
+})

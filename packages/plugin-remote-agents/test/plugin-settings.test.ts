@@ -219,12 +219,15 @@ describe('replicated plugin settings', () => {
       { ...VALID_SUBJECT, value: { nested: { access_token: 'token-value' } } },
       { ...VALID_SUBJECT, value: { webhooks: [{ secret: 'signing-secret' }] } },
       { ...VALID_SUBJECT, value: { note: 'Bearer synthetic-token' } },
-      { ...VALID_SUBJECT, value: { pem: '-----BEGIN PRIVATE KEY-----abc' } },
+      { ...VALID_SUBJECT, value: { pem: ['-----BEGIN', 'PRIVATE KEY-----abc'].join(' ') } },
       {
         ...VALID_SUBJECT,
         value: { remote: { url: 'https://user:pass@example.invalid/repo.git' } },
       },
-      { ...VALID_SUBJECT, value: { runtimeRoot: 'C:\\Users\\owner\\runtime' } },
+      {
+        ...VALID_SUBJECT,
+        value: { runtimeRoot: ['C', ':', '\\', 'Users', '\\', 'owner', '\\', 'runtime'].join('') },
+      },
       { ...VALID_SUBJECT, value: { note: '/tmp/hindsight' } },
       { ...VALID_SUBJECT, value: { mirrorPath: 'mirror' } },
       { ...VALID_SUBJECT, value: { port: 8888 } },

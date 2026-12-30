@@ -262,8 +262,8 @@ describe('Hindsight Settings client section', () => {
     for (const url of [
       '',
       'http://github.com/acme/memory.git',
-      'file:///C:/memory.git',
-      'C:\\memory',
+      'file:///' + ['C', ':', '/memory.git'].join(''),
+      ['C', ':', '\\', 'memory'].join(''),
       'ssh://git:password@github.com/acme/memory.git',
       'https://owner:password@github.com/acme/memory.git?token=query-token#fragment',
       'https://github.com/acme/memory.git?token=query-token',

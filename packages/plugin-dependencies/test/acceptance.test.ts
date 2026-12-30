@@ -87,30 +87,10 @@ describe('dated acceptance replay', () => {
       current: '24.22.3',
       latest: '25.0.0',
     })
-    expect(byId.get('hindsight-embed')).toMatchObject({
-      shape: 'release',
-      state: 'decision',
-      target: null,
-      latest: '2.0.0',
-      presence: { state: 'installed' },
-      usedBy: 'Hindsight',
-    })
-    expect(byId.get('uv')).toMatchObject({
-      shape: 'presence',
-      state: 'installed',
-      presence: { state: 'installed' },
-      usedBy: 'Hindsight',
-    })
-    const hindsight = inventory.rows.find((entry) => entry.id === 'hindsight-embed')
-    expect(hindsight?.update.command).toContain('$ToolVersion')
-    expect(hindsight?.update.command).toContain('$ApiVersion')
-    expect(hindsight?.owner.field).toContain('$ApiVersion')
-
     const selection = defaultSelection(rows)
     expect([...selection].sort()).toEqual(['huashu-design', 'pnpm', 'ponytail-assets'])
-    // Range and presence rows live in the Environment, never in the selection.
+    // Range rows live in the Environment, never in the selection.
     expect(selection.has('node')).toBe(false)
-    expect(selection.has('uv')).toBe(false)
 
     const prompt = explorePrompt(rows, selection)
     expect(prompt.count).toBe(3)
@@ -120,7 +100,7 @@ describe('dated acceptance replay', () => {
     expect(prompt.text).toContain('— used by Ponytail')
     expect(prompt.text).toContain('— used by Workspace')
     expect(prompt.text.endsWith('do not edit files or create a change yet.')).toBe(true)
-    expect(network.calls).toHaveLength(7)
+    expect(network.calls).toHaveLength(6)
   })
 
   it('uses the short commit form in the prompt', () => {

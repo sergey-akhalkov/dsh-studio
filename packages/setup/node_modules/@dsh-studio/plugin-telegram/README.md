@@ -20,7 +20,12 @@ native settings page; saving uses the profile configuration editor and restarts 
 The default **automatic LAN mesh** runs every Host as a Connector + Raft voter + standby Hub. One
 configured Hub discovers enabled PCs on the LAN and offers them in Telegram; selected PCs receive the
 bot token, owner/chat ids and cluster roster encrypted and join as full Hub candidates through Raft
-joint consensus. One quorum-elected leader with a renewable lease is the only Telegram consumer.
+joint consensus. With quorum, the active Raft leader with a renewable lease is the Telegram
+consumer. A one-voter cluster runs directly. At every voter count, after the configured timeout
+(default five minutes) without an active quorum leader, reachable voters select one emergency Hub
+owner per connected component by fixed roster priority with node-id tie-break; a single available
+voter selects itself and lower-priority reachable voters yield before serving. Without an owner,
+work waits. An emergency Hub opens no public inbound listener or webhook.
 Topics are quiet by default: a completed turn sends one completion with its final assistant reply
 rendered as Telegram HTML, while intermediate assistant text and GUI prompt echoes stay suppressed.
 `/verbose` in a topic restores constant streaming and the quoted `You:` echo of direct GUI prompts
@@ -138,8 +143,9 @@ The agent shares a finished local file with the `telegram_send_file` tool:
 Relative paths resolve against the session working directory. GIFs use `sendAnimation`, other
 files use `sendDocument`, and the upload limit is 50 MiB. Source-code files (by extension) and
 obvious credential files are refused. File bytes are sent in bounded chunks to the active Hub and
-then only through its leader-lease gate; they are not written to Raft or retried automatically after
-an unknown outcome.
+then only through its ownership-lease gate, including when an emergency Hub holds the lease. A
+transfer whose ownership changes mid-stream does not complete, sends no partial file and reports
+failure; file bytes are not written to Raft or retried automatically after an unknown outcome.
 
 While the bridge runtime is active, the plugin registers an always-on `dsh-studio:telegram-bridge`
 prompt section telling agents that replies mirror to the session's Telegram topic and to send
@@ -158,7 +164,29 @@ commands, question replies, subagent and fork sessions, and archived topics are 
 oversized echo is trimmed to the message budget with its blockquote closed.
 
 All cluster nodes run a Connector, a Raft voter, and a standby Hub; only the elected leader with a
-valid lease polls Telegram and sends messages. Incoming Telegram pages and outgoing sends are
-recorded in Raft. A leader change fenced in-flight calls and leaves old `sending` items marked
-unknown in `/inbox` instead of resending them. The security model, profile override, firewall ports,
-shared-token limits, failover, and the unbounded Raft log live in `src/host/`.
+valid lease (or the emergency Hub owner after the quorum-absence timeout) polls Telegram and sends
+messages. Emergency ownership keeps full Bridge behavior — commands, questions, approvals, topics,
+notifications, history, rate-limited delivery, audience checks and `telegram_send_file` — through a
+durable local journal that stores received updates before advancing the offset and restores after
+reload/crash. The journal replays into Raft in deterministic identity order before normal ownership
+resumes without overwriting unconfirmed work. Notification retries with an unknown outcome may
+duplicate; commands execute once at their target-session PC and are never blindly re-executed or
+migrated, and questions/approvals resolve once.
+
+Connector events and delivery receipts are copied asynchronously over authenticated mesh to trusted
+peers using stable event/part/receipt identifiers and merged by identifier. A replacement owner can
+deliver only events whose durable copy reached an available trusted peer; an uncopied last event may
+be lost, and already-confirmed delivery receipts suppress duplicate retries. Queue bounds and durable
+write failures are reported explicitly instead of claiming durable storage.
+
+During a network partition each isolated connected component can have its own emergency Hub, so two
+Hubs may poll one bot token. This can cause Telegram `getUpdates` `409 Conflict` responses (the Hub
+backs off without consuming updates), duplicate notifications, unavailable updates, duplicate topics
+and divergent interactions. Returning Hubs check for a newer/current owner and yield before polling
+or sending; reconciliation selects one authoritative topic binding deterministically (committed
+binding first, otherwise journal priority/node-id tie-break), marks others superseded, rejects
+inbound text in superseded topics and routes no new sends there. Returning yield cannot undo
+concurrent partition actions; strict single-owner safety under partition requires an external arbiter
+or gateway, which is not claimed. A leader change fences in-flight calls and leaves old `sending`
+items marked unknown in `/inbox` instead of resending them. The security model, profile override,
+firewall ports, shared-token limits, failover, and the unbounded Raft log live in `src/host/`.

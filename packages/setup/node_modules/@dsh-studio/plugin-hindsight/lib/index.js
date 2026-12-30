@@ -1,245 +1,59 @@
-import { spawn } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
-import { apply as applyHindsight } from '@vectorize-io/hindsight-coding-agents/dsh';
-import { resolveExportConfig } from './export-config.js';
-import { createExportScheduler } from './export-scheduler.js';
+import { HindsightHostController } from './host-controller.js';
+export * from './activation.js';
+export * from './activation-runtime.js';
+export * from './backup-cycle.js';
+export * from './backup-sanitizer.js';
+export * from './bootstrap.js';
+export * from './cluster-settings.js';
+export * from './conflict-merge.js';
+export * from './credentials.js';
+export * from './diagnostics.js';
+export * from './effective-config.js';
 export { applyArchiveScope, BANK_METADATA_FILE, BANKS_DIR, bankFolderName, buildBankFiles, buildRepositoryIndex, INDEX_FILE, METADATA_SCHEMA_VERSION, parseBankMetadata, parseRepositoryIndex, sanitizeBankId, sha256Hex, TRANSFER_SCHEMA_VERSION, unsanitizeBankId, } from './export-archive.js';
 export { TransferClient } from './export-client.js';
 export { DEFAULT_EXPORT_CONFIG, EXPORT_CONFIG_FILE, isForbiddenExportDir, machineExportConfigPath, readMachineExportConfig, resolveExportConfig, } from './export-config.js';
 export { runExportCycle } from './export-cycle.js';
 export { ExportError, messageOf } from './export-errors.js';
+export * from './export-generations.js';
 export { bootstrapRepository, clearStaleIndexLock, commitSnapshot, currentBranch, EXPORT_GIT_IDENTITY, EXPORT_GITIGNORE, gitOutput, hasCommits, hasUnpushedCommits, LOOSE_OBJECT_LIMIT, MAX_PUSHABLE_BLOB_BYTES, packLooseObjects, pushSnapshot, rememberedExportRemote, STALE_INDEX_LOCK_MS, } from './export-git.js';
 export { createExportScheduler } from './export-scheduler.js';
 export { acquireSnapshotLock, DEFAULT_LOCK_STALE_MS, LOCK_FILE, normalizedContentHash, PENDING_FILE, recoverPendingSnapshot, STAGING_DIR, writeSnapshot, } from './export-snapshot.js';
 export { packArchive, unpackArchive } from './export-zip.js';
-/**
- * Hindsight memory plugin: delegates the whole memory lifecycle (seeding,
- * recall, injection, retention, native tools, companion skill) to the official
- * native DSH plugin. This module supplies the setup's local-server defaults,
- * only when the machine has not set them already, and starts the installed
- * local daemon if it is missing.
- */
-/** How often a down managed daemon is probed and restarted. */
-const DAEMON_RECOVERY_INTERVAL_MS = 5 * 60_000;
-/** A detached start can take up to its 900 s timeout; do not race it. */
-const DAEMON_START_WINDOW_MS = 16 * 60_000;
+export * from './gateway.js';
+export * from './host-controller.js';
+export * from './runtime-manager.js';
+export * from './settings-routes.js';
+export * from './settings-schema.js';
+export * from './settings-workflow.js';
+export * from './snapshot-version.js';
+export * from './supervisor.js';
+export * from './webhook-delivery-sidecar.js';
 /** Cordis plugin name, equal to the package name. */
 export const name = '@dsh-studio/plugin-hindsight';
-/** The official plugin binds the agent lifecycle events. */
-export const inject = ['agents'];
-/** Whether a URL addresses the machine itself. */
-export function isLoopbackUrl(apiUrl) {
-    if (apiUrl === undefined)
-        return false;
-    try {
-        const host = new URL(apiUrl).hostname;
-        return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
-    }
-    catch {
-        return false;
-    }
-}
-/** Whether a URL is the managed hindsight-embed default profile endpoint. */
-export function isManagedEndpoint(apiUrl) {
-    if (apiUrl === undefined)
-        return false;
-    try {
-        const url = new URL(apiUrl);
-        return url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.port === '8888';
-    }
-    catch {
-        return false;
-    }
-}
-/** Upstream's environment fallback for the disabled switch. */
-function environmentDisabled() {
-    const value = process.env.HINDSIGHT_DISABLED;
-    if (value === undefined)
-        return false;
-    return ['true', '1', 'yes', 'on'].includes(value.trim().toLowerCase());
-}
-/** A path or bank override makes the Host-wide connection unknowable for autostart. */
-function hasScopedConnectionOverrides(machine) {
-    const harness = machine.harnesses?.dsh;
-    const paths = { ...(machine.paths ?? {}), ...(harness?.paths ?? {}) };
-    const banks = { ...(machine.banks ?? {}), ...(harness?.banks ?? {}) };
-    const scoped = [...Object.values(paths), ...Object.values(banks)];
-    return scoped.some((entry) => entry.serverMode !== undefined ||
-        entry.apiUrl !== undefined ||
-        entry.disabled !== undefined ||
-        entry.autostart !== undefined);
-}
-/** Read the upstream's machine-local connection file; invalid or missing means no overrides. */
-function readMachineConfig() {
-    const path = process.env.HINDSIGHT_CONFIG ?? join(homedir(), '.hindsight', 'coding-agent.json');
-    try {
-        const parsed = JSON.parse(readFileSync(path, 'utf8'));
-        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed))
-            return {};
-        return parsed;
-    }
-    catch {
-        return {};
-    }
-}
+/** The official plugin binds the agent lifecycle events when dynamically loaded. */
+export const inject = [];
+export { HindsightHostController };
 /**
- * Autostart only for an explicitly local self-hosted connection, unless the
- * row or machine-local config disables it. The upstream file wins over the
- * environment and the row.
+ * Generate the effective loopback-gateway config before dynamically importing
+ * the official Hindsight client. The Host owns the managed runtime, gateway,
+ * replicated settings/readiness, routes and status-first Settings surface.
  */
-export function shouldAutostart(config, machine = readMachineConfig()) {
-    if (hasScopedConnectionOverrides(machine))
-        return false;
-    const harness = machine.harnesses?.dsh;
-    if (config.autostart === false || (harness?.autostart ?? machine.autostart) === false) {
-        return false;
-    }
-    if ((harness?.disabled ?? machine.disabled ?? environmentDisabled()) === true)
-        return false;
-    const serverMode = harness?.serverMode ??
-        machine.serverMode ??
-        process.env.HINDSIGHT_SERVER_MODE ??
-        config.serverMode;
-    if (serverMode !== 'self-hosted')
-        return false;
-    const apiUrl = harness?.apiUrl ?? machine.apiUrl ?? process.env.HINDSIGHT_API_URL ?? config.apiUrl;
-    return isManagedEndpoint(apiUrl);
-}
-/** The user-level tool installed by setup-hindsight.ps1, or the PATH command. */
-function embedCommand() {
-    const executable = process.platform === 'win32' ? 'hindsight-embed.exe' : 'hindsight-embed';
-    const local = join(homedir(), '.local', 'bin', executable);
-    return existsSync(local) ? local : 'hindsight-embed';
-}
-/**
- * The command that starts the installed local daemon: the installer's start
- * script when it exists on Windows (it selects the default profile and the TLS
- * bundle even when the uv tool is off PATH), otherwise the tool itself.
- */
-export function daemonStartCommand(platform, startScript, scriptExists) {
-    if (platform === 'win32' && scriptExists) {
-        return {
-            command: 'powershell.exe',
-            args: [
-                '-NoProfile',
-                '-NonInteractive',
-                '-WindowStyle',
-                'Hidden',
-                '-ExecutionPolicy',
-                'Bypass',
-                '-File',
-                startScript,
-            ],
-        };
-    }
-    return { command: embedCommand(), args: ['daemon', 'start'] };
-}
-function resolvedApiUrl(config, machine) {
-    return (machine.harnesses?.dsh?.apiUrl ??
-        machine.apiUrl ??
-        process.env.HINDSIGHT_API_URL ??
-        config.apiUrl ??
-        '');
-}
-/**
- * Probe the local endpoint and, only when it is down, spawn the installed
- * daemon start detached. Every failure is ignored: the upstream plugin already
- * fails open, and the session must never wait for this. The recovery timer and
- * the boot call share `recovery` so a start that is still initializing is never
- * raced by a second one.
- */
-async function startLocalDaemon(config, recovery) {
+export async function apply(rawCtx, config = {}) {
+    const ctx = rawCtx;
+    const controller = new HindsightHostController(ctx, config);
+    await controller.prepare();
     try {
-        const machine = readMachineConfig();
-        if (!shouldAutostart(config, machine))
-            return;
-        const apiUrl = resolvedApiUrl(config, machine);
-        try {
-            const health = await fetch(new URL('/health', apiUrl), {
-                signal: AbortSignal.timeout(1500),
-            });
-            if (health.ok) {
-                recovery.startDeadline = 0;
-                return;
-            }
-        }
-        catch {
-            // Unhealthy or unreachable: attempt a detached start below.
-        }
-        if (recovery.startDeadline > Date.now())
-            return;
-        const env = {
-            ...process.env,
-            HINDSIGHT_EMBED_PROFILE: 'default',
-            // A first start loads local models; the CLI's 180 s default kills a slow
-            // but healthy start.
-            HINDSIGHT_EMBED_DAEMON_STARTUP_TIMEOUT: process.env.HINDSIGHT_EMBED_DAEMON_STARTUP_TIMEOUT ?? '900',
-        };
-        const cert = join(homedir(), '.hindsight', 'windows-certs.pem');
-        if (existsSync(cert)) {
-            env.SSL_CERT_FILE = cert;
-            env.REQUESTS_CA_BUNDLE = cert;
-        }
-        const startScript = join(homedir(), '.hindsight', 'start-hindsight.ps1');
-        const start = daemonStartCommand(process.platform, startScript, existsSync(startScript));
-        const child = spawn(start.command, start.args, {
-            detached: true,
-            stdio: 'ignore',
-            windowsHide: true,
-            env,
-        });
-        recovery.startDeadline = Date.now() + DAEMON_START_WINDOW_MS;
-        child.on('error', () => undefined);
-        child.unref();
+        const official = (await import('@vectorize-io/hindsight-coding-agents/dsh'));
+        if (typeof official.apply === 'function')
+            await official.apply(rawCtx);
     }
-    catch {
-        // Fail open: a missing tool, config, or detached process must not affect the Host.
+    catch (error) {
+        const logger = ctx;
+        logger.logger?.warn?.(`Hindsight official client could not be loaded: ${error instanceof Error ? error.message : 'import error'}`);
     }
-}
-/**
- * Apply the row's connection defaults as environment fallbacks, then start the
- * official plugin. The upstream config file wins over these values, and an
- * explicit environment variable is never overwritten. The export scheduler is
- * a timer plus two lifecycle hooks: no tool, command, or prompt surface.
- */
-export function apply(ctx, config = {}) {
-    if (config.serverMode)
-        process.env.HINDSIGHT_SERVER_MODE ??= config.serverMode;
-    if (config.apiUrl)
-        process.env.HINDSIGHT_API_URL ??= config.apiUrl;
-    const recovery = { startDeadline: 0 };
-    void startLocalDaemon(config, recovery);
-    applyHindsight(ctx);
-    if (shouldAutostart(config)) {
-        ctx.effect(() => {
-            const timer = setInterval(() => void startLocalDaemon(config, recovery), DAEMON_RECOVERY_INTERVAL_MS);
-            timer.unref();
-            return () => clearInterval(timer);
-        });
+    if (typeof ctx.effect === 'function') {
+        ctx.effect(() => () => {
+            void controller.dispose();
+        }, 'hindsight host runtime');
     }
-    const exportConfig = resolveExportConfig(config.export);
-    if (!exportConfig.enabled)
-        return;
-    const scheduler = createExportScheduler({
-        config: exportConfig,
-        apiUrl: resolvedApiUrl(config, readMachineConfig()) || 'http://127.0.0.1:8888',
-        minBackoffMs: exportConfig.minBackoffMs,
-        maxBackoffMs: exportConfig.maxBackoffMs,
-        log: (line) => console.error(line),
-    });
-    ctx.effect(() => {
-        const timer = setInterval(() => void scheduler.run('interval'), exportConfig.intervalMinutes * 60_000);
-        timer.unref();
-        // An idle session is the safe moment to catch up: no turn is waiting.
-        ctx.on('agent/status', (payload) => {
-            if (payload.status === 'idle')
-                void scheduler.run('idle');
-        });
-        return () => {
-            clearInterval(timer);
-            void scheduler.dispose();
-        };
-    });
 }

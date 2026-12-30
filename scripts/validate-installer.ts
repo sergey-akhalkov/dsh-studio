@@ -567,7 +567,6 @@ function main(): number {
   const manifestPath = join(profileDir, 'package.json')
   const patchPath = join(profileDir, 'cordis.patch.yml')
   const failures: string[] = []
-  const basePath = env.PATH ?? env.Path ?? ''
 
   const cleanup = (dir: string): void => {
     if (process.env.DSH_KEEP === '1') return
@@ -693,18 +692,6 @@ function main(): number {
         throw new Error(`${label}: the refused run created ${backup}`)
       }
     }
-  }
-
-  const makeUvStub = (): string => {
-    const dir = mkdtempSync(join(tmpRoot, 'installer-stub-uv-'))
-    writeFileSync(join(dir, 'uv.cmd'), '@exit /b 0\r\n')
-    return dir
-  }
-
-  const makeInvalidExport = (): string => {
-    const dir = mkdtempSync(join(tmpRoot, 'installer-export-'))
-    writeFileSync(join(dir, 'keep.txt'), 'keep')
-    return dir
   }
 
   const step = (name: string, body: () => void): void => {
@@ -862,17 +849,12 @@ function main(): number {
           if (result.stdout.includes('github.com/sergey-akhalkov/dsh-studio')) {
             throw new Error(`the plan used the live GitHub URL\n${result.stdout.trim()}`)
           }
-          const planIndex = result.stdout.indexOf('==> Plan')
-          const hindsightIndex = result.stdout.indexOf('hindsight:')
-          if (planIndex < 0 || hindsightIndex <= planIndex) {
-            throw new Error(
-              `the plan does not report the profile phase before Hindsight\n${result.stdout.trim()}`,
+          if (
+            /==> Hindsight|^\s*hindsight:|Hindsight dry run|Hindsight was not provisioned|hindsight-embed/imu.test(
+              result.stdout,
             )
-          }
-          const disabled = shell(pwsh, [...args, '-NoHindsight'], env, 120_000)
-          if (disabled.status !== 0) throw fail(disabled)
-          if (!disabled.stdout.includes('hindsight: skip (-NoHindsight)')) {
-            throw new Error(`the -NoHindsight plan lacks its skip line\n${disabled.stdout.trim()}`)
+          ) {
+            throw new Error(`the plan mentions Hindsight provisioning\n${result.stdout.trim()}`)
           }
         } finally {
           index.stop()
@@ -943,7 +925,6 @@ function main(): number {
             '-SetupVersion',
             '2.1.0-rc.1',
             '-DryRun',
-            '-NoHindsight',
           ]
           if (cli !== undefined) args.push('-DshCli', cli)
           const result = shell(pwsh, args, env, 180_000)
@@ -980,7 +961,6 @@ function main(): number {
         '-DshHome',
         home,
         '-DryRun',
-        '-NoHindsight',
       ]
       if (cli !== undefined) args.push('-DshCli', cli)
       const result = shell(pwsh, args, env, 120_000)
@@ -992,125 +972,6 @@ function main(): number {
       ]) {
         if (!result.stdout.includes(fragment)) {
           throw new Error(`the local plan lacks "${fragment}"\n${result.stdout.trim()}`)
-        }
-      }
-    })
-
-    // The Hindsight phase is machine-level and CI has no key or daemon, so the
-    // Hindsight-only mode must plan without a DSH profile, a CLI, or a prompt.
-    step('the Hindsight-only mode plans without a profile or CLI', () => {
-      const hindsightHome = mkdtempSync(join(tmpRoot, 'installer-hindsight-'))
-      try {
-        const restrictedEnv: NodeJS.ProcessEnv = {
-          ...env,
-          PATH: `${join(windowsRoot, 'System32')};${windowsRoot}`,
-        }
-        const plans = [
-          { runner: pwsh, runEnv: env, label: 'the normal PATH', prefix: [] as string[] },
-          {
-            runner: powershell51,
-            runEnv: restrictedEnv,
-            label: 'a PATH without uv',
-            prefix: ['-ExecutionPolicy', 'Bypass'],
-          },
-        ]
-        for (const plan of plans) {
-          const result = shell(
-            plan.runner,
-            [
-              '-NoProfile',
-              ...plan.prefix,
-              '-File',
-              join(rootDir, 'install.ps1'),
-              '-HindsightOnly',
-              '-DryRun',
-              '-DshHome',
-              hindsightHome,
-            ],
-            plan.runEnv,
-            120_000,
-          )
-          if (result.status !== 0) throw fail(result)
-          for (const fragment of [
-            'Hindsight dry run: no changes will be made',
-            'hindsight:',
-            'http://127.0.0.1:',
-          ]) {
-            if (!result.stdout.includes(fragment)) {
-              throw new Error(
-                `the Hindsight-only plan on ${plan.label} lacks "${fragment}"\n${result.stdout.trim()}`,
-              )
-            }
-          }
-          if (result.stdout.includes('Reading the DeepSeek Harness installation')) {
-            throw new Error(
-              `the Hindsight-only plan on ${plan.label} read a DSH profile\n${result.stdout.trim()}`,
-            )
-          }
-        }
-      } finally {
-        if (process.env.DSH_KEEP !== '1') {
-          try {
-            rmSync(hindsightHome, { recursive: true, force: true })
-          } catch (error) {
-            console.warn(
-              `validate-installer: could not remove ${relative(rootDir, hindsightHome)}: ${error instanceof Error ? error.message : String(error)}`,
-            )
-          }
-        }
-      }
-    })
-
-    // The contradictory switches must fail before the installer reads a profile
-    // or writes the isolated home; a guard removal has to fail this step.
-    step('contradictory Hindsight options are rejected before any change', () => {
-      const conflictHome = mkdtempSync(join(tmpRoot, 'installer-conflict-'))
-      try {
-        for (const [args, message] of [
-          [
-            ['-HindsightOnly', '-NoHindsight'],
-            '-HindsightOnly and -NoHindsight cannot be combined.',
-          ],
-          [
-            ['-NoHindsight', '-RepairHindsight'],
-            '-NoHindsight and -RepairHindsight cannot be combined.',
-          ],
-        ] as const) {
-          const result = shell(
-            pwsh,
-            [
-              '-NoProfile',
-              '-File',
-              join(rootDir, 'install.ps1'),
-              ...args,
-              '-DshHome',
-              conflictHome,
-            ],
-            env,
-            120_000,
-          )
-          const output = `${result.stdout}\n${result.stderr}`
-          if (result.status === 0) {
-            throw new Error(`the installer accepted ${args.join(' ')}\n${output.trim()}`)
-          }
-          if (!output.includes(message)) {
-            throw new Error(
-              `the refusal for ${args.join(' ')} lacks "${message}"\n${output.trim()}`,
-            )
-          }
-        }
-        if (readdirSync(conflictHome).length > 0) {
-          throw new Error('contradictory options changed the isolated Harness home')
-        }
-      } finally {
-        if (process.env.DSH_KEEP !== '1') {
-          try {
-            rmSync(conflictHome, { recursive: true, force: true })
-          } catch (error) {
-            console.warn(
-              `validate-installer: could not remove ${relative(rootDir, conflictHome)}: ${error instanceof Error ? error.message : String(error)}`,
-            )
-          }
         }
       }
     })
@@ -1209,7 +1070,6 @@ function main(): number {
             '-NoStopApp',
             '-NoRestart',
             '-NoDesktopShortcut',
-            '-NoHindsight',
           ]
           if (options.setupVersion !== undefined) args.push('-SetupVersion', options.setupVersion)
           try {
@@ -1432,7 +1292,6 @@ function main(): number {
             '-NoStopApp',
             '-NoRestart',
             '-NoDesktopShortcut',
-            '-NoHindsight',
           ])
           const refusal = expectRefused(result, legacyCase.fragments, legacyCase.label)
           // The Desktop CLI is not always on PATH, so the printed removal must
@@ -1452,7 +1311,6 @@ function main(): number {
             '-SetupSpec',
             setupSpec,
             '-DryRun',
-            '-NoHindsight',
           ])
           expectRefused(dryRun, legacyCase.fragments, `${legacyCase.label} dry run`)
           assertRefusalLeftProfileAlone(
@@ -1477,8 +1335,8 @@ function main(): number {
       try {
         const before = hashTree(versionFixture.caseProfile)
         for (const extra of [
-          ['-SetupVersion', '0.62.2', '-NoHindsight'],
-          ['-SetupVersion', '0.62.2', '-DryRun', '-NoHindsight'],
+          ['-SetupVersion', '0.62.2'],
+          ['-SetupVersion', '0.62.2', '-DryRun'],
         ]) {
           const result = runInstaller(versionFixture.caseHome, 'ci', versionFixture.stub, extra)
           expectRefused(result, ['0.62.2', '2.0.0', '@dsh-studio/setup'], '-SetupVersion floor')
@@ -1515,7 +1373,6 @@ function main(): number {
           '-NoStopApp',
           '-NoRestart',
           '-NoDesktopShortcut',
-          '-NoHindsight',
         ])
         expectRefused(result, ['v1.1.0', '2.0.0', '@dsh-studio/setup'], 'legacy tag fallback')
         assertRefusalLeftProfileAlone(
@@ -1561,7 +1418,7 @@ function main(): number {
           try {
             const before = hashTree(fixture.caseProfile)
             for (const mode of ['normal', 'dry run'] as const) {
-              const extra = ['-NoStopApp', '-NoRestart', '-NoDesktopShortcut', '-NoHindsight']
+              const extra = ['-NoStopApp', '-NoRestart', '-NoDesktopShortcut']
               if (mode === 'dry run') extra.push('-DryRun')
               const result = shell(
                 pwsh,
@@ -1622,7 +1479,7 @@ function main(): number {
         try {
           const before = hashTree(checkoutFixture.caseProfile)
           for (const mode of ['normal', 'dry run'] as const) {
-            const extra = ['-NoStopApp', '-NoRestart', '-NoDesktopShortcut', '-NoHindsight']
+            const extra = ['-NoStopApp', '-NoRestart', '-NoDesktopShortcut']
             if (mode === 'dry run') extra.push('-DryRun')
             const result = shell(
               pwsh,
@@ -1664,7 +1521,7 @@ function main(): number {
         try {
           const before = hashTree(registryFixture.caseProfile)
           for (const mode of ['normal', 'dry run'] as const) {
-            const extra = ['-SetupSpec', '@DSH-Studio/setup', '-NoHindsight']
+            const extra = ['-SetupSpec', '@DSH-Studio/setup']
             if (mode === 'dry run') extra.push('-DryRun')
             const result = runInstaller(registryFixture.caseHome, 'ci', registryFixture.stub, extra)
             expectRefused(
@@ -1723,7 +1580,6 @@ function main(): number {
               '-NoStopApp',
               '-NoRestart',
               '-NoDesktopShortcut',
-              '-NoHindsight',
             ]
             if (mode === 'dry run') extra.push('-DryRun')
             const result = runDownloadedInstaller(
@@ -1797,7 +1653,6 @@ function main(): number {
             '-NoStopApp',
             '-NoRestart',
             '-NoDesktopShortcut',
-            '-NoHindsight',
           ])
           expectRefused(result, ['@dsh-setup/setup', '@dsh-studio/setup'], 'legacy index manifest')
           assertRefusalLeftProfileAlone(
@@ -1847,7 +1702,6 @@ function main(): number {
             '-NoStopApp',
             '-NoRestart',
             '-NoDesktopShortcut',
-            '-NoHindsight',
           ])
           expectRefused(result, ['2.0.1', '2.0.0'], 'mismatched index manifest')
           assertRefusalLeftProfileAlone(
@@ -1877,7 +1731,6 @@ function main(): number {
             '-NoStopApp',
             '-NoRestart',
             '-NoDesktopShortcut',
-            '-NoHindsight',
           ])
           expectRefused(result, ['v2.0.0', '2.0.1', '2.0.0'], 'mismatched fallback tag')
           assertRefusalLeftProfileAlone(
@@ -1921,7 +1774,7 @@ function main(): number {
         )
         const before = hashTree(fixture.caseProfile)
         for (const mode of ['normal', 'dry run'] as const) {
-          const extra = ['-SetupSpec', legacyDirectory, '-NoHindsight']
+          const extra = ['-SetupSpec', legacyDirectory]
           if (mode === 'dry run') extra.splice(2, 0, '-DryRun')
           const result = runInstaller(fixture.caseHome, 'ci', fixture.stub, extra)
           expectRefused(
@@ -2005,14 +1858,7 @@ function main(): number {
                 fixture.caseHome,
                 'ci',
                 fixture.stub,
-                [
-                  '-SetupSpec',
-                  specCase.spec,
-                  '-NoStopApp',
-                  '-NoRestart',
-                  '-NoDesktopShortcut',
-                  '-NoHindsight',
-                ],
+                ['-SetupSpec', specCase.spec, '-NoStopApp', '-NoRestart', '-NoDesktopShortcut'],
                 { STUB_INSTALLED_VERSION: '2.0.0' },
                 runner.command,
                 runner.prefix,
@@ -2080,7 +1926,7 @@ function main(): number {
               fixture.caseHome,
               'ci',
               fixture.stub,
-              ['-SetupSpec', shorthand, '-DryRun', '-NoHindsight'],
+              ['-SetupSpec', shorthand, '-DryRun'],
               {
                 GIT_CONFIG_GLOBAL: gitConfig,
                 GIT_CONFIG_NOSYSTEM: '1',
@@ -2131,14 +1977,7 @@ function main(): number {
           fixture.caseHome,
           'ci',
           fixture.stub,
-          [
-            '-SetupSpec',
-            `${url}#${commit}`,
-            '-NoStopApp',
-            '-NoRestart',
-            '-NoDesktopShortcut',
-            '-NoHindsight',
-          ],
+          ['-SetupSpec', `${url}#${commit}`, '-NoStopApp', '-NoRestart', '-NoDesktopShortcut'],
           { STUB_INSTALLED_VERSION: '2.0.0' },
         )
         if (result.status !== 0) throw fail(result)
@@ -2205,7 +2044,6 @@ function main(): number {
             '-NoStopApp',
             '-NoRestart',
             '-NoDesktopShortcut',
-            '-NoHindsight',
           ],
           { STUB_INSTALLED_VERSION: '2.0.0', STUB_PROFILE_LOCKFILE: '1' },
         )
@@ -2245,7 +2083,6 @@ function main(): number {
             '-NoStopApp',
             '-NoRestart',
             '-NoDesktopShortcut',
-            '-NoHindsight',
           ],
           {
             STUB_INSTALLED_VERSION: '2.0.0',
@@ -2289,7 +2126,6 @@ function main(): number {
             '-NoStopApp',
             '-NoRestart',
             '-NoDesktopShortcut',
-            '-NoHindsight',
           ],
           { STUB_INSTALLED_VERSION: '2.0.0' },
         )
@@ -2477,7 +2313,7 @@ function main(): number {
           try {
             const before = hashTree(fixture.caseProfile)
             for (const mode of ['normal', 'dry run'] as const) {
-              const extra = [...packedCase.extra, '-NoHindsight']
+              const extra = [...packedCase.extra]
               if (mode === 'dry run') extra.push('-DryRun')
               const result = runInstaller(
                 fixture.caseHome,
@@ -2535,7 +2371,7 @@ function main(): number {
         writeFileSync(retained, 'damaged bytes')
         const before = hashTree(fixture.caseProfile)
         for (const mode of ['normal', 'dry run'] as const) {
-          const extra = ['-NoHindsight']
+          const extra: string[] = []
           if (mode === 'dry run') extra.push('-DryRun')
           const result = runInstaller(fixture.caseHome, 'ci', fixture.stub, [
             '-SetupSpec',
@@ -2599,7 +2435,6 @@ function main(): number {
               spec,
               '-SetupVersion',
               '2.0.0',
-              '-NoHindsight',
               '-NoStopApp',
               '-NoRestart',
               '-NoDesktopShortcut',
@@ -2634,7 +2469,7 @@ function main(): number {
           for (const mode of ['normal', 'dry run'] as const) {
             const extra = ['-SetupSpec', pin.spec]
             if (pin.requested !== undefined) extra.push('-SetupVersion', pin.requested)
-            extra.push('-NoHindsight', '-NoStopApp', '-NoRestart', '-NoDesktopShortcut')
+            extra.push('-NoStopApp', '-NoRestart', '-NoDesktopShortcut')
             if (mode === 'dry run') extra.push('-DryRun')
             const result = runInstaller(fixture.caseHome, 'ci', fixture.stub, extra, {
               ...registryEnv,
@@ -2661,7 +2496,7 @@ function main(): number {
           fixture.caseHome,
           'ci',
           fixture.stub,
-          ['-SetupSpec', '@dsh-studio/setup', '-SetupVersion', '2.0.1', '-DryRun', '-NoHindsight'],
+          ['-SetupSpec', '@dsh-studio/setup', '-SetupVersion', '2.0.1', '-DryRun'],
           registryEnv,
         )
         if (matching.status !== 0) throw fail(matching)
@@ -2680,7 +2515,7 @@ function main(): number {
           fixture.caseHome,
           'ci',
           fixture.stub,
-          ['-SetupSpec', '@dsh-studio/setup@latest', '-DryRun', '-NoHindsight'],
+          ['-SetupSpec', '@dsh-studio/setup@latest', '-DryRun'],
           registryEnv,
         )
         if (tagged.status !== 0) throw fail(tagged)
@@ -2691,14 +2526,7 @@ function main(): number {
           fixture.caseHome,
           'ci',
           fixture.stub,
-          [
-            '-SetupSpec',
-            '@dsh-studio/setup@latest',
-            '-SetupVersion',
-            '2.0.1',
-            '-DryRun',
-            '-NoHindsight',
-          ],
+          ['-SetupSpec', '@dsh-studio/setup@latest', '-SetupVersion', '2.0.1', '-DryRun'],
           registryEnv,
         )
         if (taggedPin.status !== 0) throw fail(taggedPin)
@@ -2711,14 +2539,7 @@ function main(): number {
           fixture.caseHome,
           'ci',
           fixture.stub,
-          [
-            '-SetupSpec',
-            '@dsh-studio/setup@latest',
-            '-SetupVersion',
-            '2.0.0',
-            '-DryRun',
-            '-NoHindsight',
-          ],
+          ['-SetupSpec', '@dsh-studio/setup@latest', '-SetupVersion', '2.0.0', '-DryRun'],
           registryEnv,
         )
         expectRefused(
@@ -2783,7 +2604,6 @@ function main(): number {
               '-NoStopApp',
               '-NoRestart',
               '-NoDesktopShortcut',
-              '-NoHindsight',
             ],
             {
               ...env,
@@ -2868,14 +2688,7 @@ function main(): number {
           dsh: { profile: { bundles: [registryName] } },
         })
         try {
-          const extra = [
-            '-SetupSpec',
-            setupSpec,
-            '-NoStopApp',
-            '-NoRestart',
-            '-NoDesktopShortcut',
-            '-NoHindsight',
-          ]
+          const extra = ['-SetupSpec', setupSpec, '-NoStopApp', '-NoRestart', '-NoDesktopShortcut']
           const envOverrides = { STUB_INSTALLED_VERSION: localSetupVersion }
           const updated = runInstaller(
             fixture.caseHome,
@@ -2941,7 +2754,6 @@ function main(): number {
             '-SetupSpec',
             setupSpec,
             '-DryRun',
-            '-NoHindsight',
           ],
           { ...env, STUB_DSH_VERSION: '0.4.0-rc.999' },
           120_000,
@@ -2982,7 +2794,6 @@ function main(): number {
                 '-DshCli',
                 stub,
                 '-DryRun',
-                '-NoHindsight',
               ],
               { ...env, DSH_HOME: refusedHome, STUB_DSH_VERSION: gateCase.version },
               120_000,
@@ -3070,7 +2881,6 @@ function main(): number {
       '-NoStopApp',
       '-NoRestart',
       '-NoDesktopShortcut',
-      '-NoHindsight',
       '-SetupSpec',
       setupSpec,
     ]
@@ -3081,13 +2891,15 @@ function main(): number {
       first = shell(pwsh, installerArgs, env, 240_000)
       if (first.status !== 0) throw fail(first)
       const verificationIndex = first.stdout.indexOf('Verifying the installed profile')
-      const phaseIndex = first.stdout.indexOf('==> Hindsight')
-      const summaryIndex = first.stdout.indexOf('Hindsight: skipped (-NoHindsight)')
-      if (verificationIndex < 0 || phaseIndex <= verificationIndex) {
-        throw new Error('the Hindsight phase did not run after the profile verification')
+      if (verificationIndex < 0) {
+        throw new Error('the installer did not verify the installed profile')
       }
-      if (summaryIndex <= phaseIndex) {
-        throw new Error('the run summary does not report the skipped Hindsight phase')
+      if (
+        /==> Hindsight|^\s*hindsight:|Hindsight dry run|Hindsight was not provisioned|hindsight-embed/imu.test(
+          first.stdout,
+        )
+      ) {
+        throw new Error('the installer performed Hindsight provisioning')
       }
     })
     if (first?.status === null) {
@@ -3322,248 +3134,6 @@ function main(): number {
         throw new Error('the bundle selection changed on the second run')
       }
       if (hashFile(patchPath) !== patchBefore) throw new Error('cordis.patch.yml changed')
-    })
-
-    // A missing key must skip, not fail, even when the host cannot prompt.
-    step('a non-interactive run without a key skips the Hindsight phase', () => {
-      const noKeyHome = mkdtempSync(join(tmpRoot, 'installer-no-key-'))
-      const hindsightHome = mkdtempSync(join(tmpRoot, 'installer-no-key-hindsight-'))
-      const uvStub = makeUvStub()
-      try {
-        const noKeyEnv: NodeJS.ProcessEnv = {
-          ...env,
-          PATH: `${uvStub};${basePath}`,
-          DSH_SETUP_HINDSIGHT_HOME: hindsightHome,
-        }
-        delete noKeyEnv.DEEPSEEK_API_KEY
-        const result = shell(
-          pwsh,
-          [
-            '-NoProfile',
-            '-NonInteractive',
-            '-File',
-            join(rootDir, 'install.ps1'),
-            '-HindsightOnly',
-            '-DshHome',
-            noKeyHome,
-          ],
-          noKeyEnv,
-          120_000,
-        )
-        const output = `${result.stdout}\n${result.stderr}`
-        if (result.status !== 0) throw fail(result)
-        if (!output.includes('no DeepSeek key is available')) {
-          throw new Error(`the no-key run does not report the skip\n${output.trim()}`)
-        }
-        if (readdirSync(noKeyHome).length > 0 || readdirSync(hindsightHome).length > 0) {
-          throw new Error('the no-key run changed the isolated or Hindsight home')
-        }
-      } finally {
-        cleanup(noKeyHome)
-        cleanup(hindsightHome)
-        cleanup(uvStub)
-      }
-    })
-
-    // An attempted phase that fails must exit non-zero without touching the runtime.
-    step('a failed Hindsight phase exits non-zero without changing the runtime', () => {
-      const failureHome = mkdtempSync(join(tmpRoot, 'installer-hindsight-fail-'))
-      const hindsightHome = mkdtempSync(join(tmpRoot, 'installer-hindsight-fail-home-'))
-      const uvStub = makeUvStub()
-      const exportDir = makeInvalidExport()
-      try {
-        const failureEnv: NodeJS.ProcessEnv = {
-          ...env,
-          PATH: `${uvStub};${basePath}`,
-          DSH_SETUP_HINDSIGHT_HOME: hindsightHome,
-        }
-        const result = shell(
-          pwsh,
-          [
-            '-NoProfile',
-            '-File',
-            join(rootDir, 'install.ps1'),
-            '-HindsightOnly',
-            '-RepairHindsight',
-            '-SkipVerify',
-            '-DeepSeekApiKey',
-            'deliberately-invalid',
-            '-ExportDir',
-            exportDir,
-            '-DshHome',
-            failureHome,
-          ],
-          failureEnv,
-          120_000,
-        )
-        const output = `${result.stdout}\n${result.stderr}`
-        if (result.status === 0) throw new Error(`the failed phase passed\n${output.trim()}`)
-        for (const fragment of [
-          'The Hindsight phase failed',
-          'not empty and is not a Git repository',
-        ]) {
-          if (!output.includes(fragment)) {
-            throw new Error(`the failed phase lacks "${fragment}"\n${output.trim()}`)
-          }
-        }
-        if (readdirSync(hindsightHome).length > 0) {
-          throw new Error('the failed phase changed the Hindsight home')
-        }
-      } finally {
-        cleanup(failureHome)
-        cleanup(hindsightHome)
-        cleanup(uvStub)
-        cleanup(exportDir)
-      }
-    })
-
-    // The real phase must skip with a warning when uv is unavailable.
-    step('a run without uv skips the Hindsight phase', () => {
-      const noUvHome = mkdtempSync(join(tmpRoot, 'installer-no-uv-'))
-      const hindsightHome = mkdtempSync(join(tmpRoot, 'installer-no-uv-hindsight-'))
-      try {
-        const restrictedEnv: NodeJS.ProcessEnv = {
-          ...env,
-          PATH: `${join(windowsRoot, 'System32')};${windowsRoot}`,
-          DSH_SETUP_HINDSIGHT_HOME: hindsightHome,
-        }
-        const result = shell(
-          powershell51,
-          [
-            '-NoProfile',
-            '-ExecutionPolicy',
-            'Bypass',
-            '-File',
-            join(rootDir, 'install.ps1'),
-            '-HindsightOnly',
-            '-DshHome',
-            noUvHome,
-          ],
-          restrictedEnv,
-          120_000,
-        )
-        const output = `${result.stdout}\n${result.stderr}`
-        if (result.status !== 0) throw fail(result)
-        if (!output.includes('uv is not installed')) {
-          throw new Error(`the no-uv run does not report the skip\n${output.trim()}`)
-        }
-        if (readdirSync(noUvHome).length > 0 || readdirSync(hindsightHome).length > 0) {
-          throw new Error('the no-uv run changed the isolated or Hindsight home')
-        }
-      } finally {
-        cleanup(noUvHome)
-        cleanup(hindsightHome)
-      }
-    })
-
-    // A rejected key must fail the attempted phase before any runtime change.
-    step('a rejected key fails the phase without changing the runtime', () => {
-      const failureHome = mkdtempSync(join(tmpRoot, 'installer-rejected-key-'))
-      const hindsightHome = mkdtempSync(join(tmpRoot, 'installer-rejected-key-home-'))
-      const uvStub = makeUvStub()
-      try {
-        const failureEnv: NodeJS.ProcessEnv = {
-          ...env,
-          PATH: `${uvStub};${basePath}`,
-          DSH_SETUP_HINDSIGHT_HOME: hindsightHome,
-        }
-        const result = shell(
-          pwsh,
-          [
-            '-NoProfile',
-            '-File',
-            join(rootDir, 'install.ps1'),
-            '-HindsightOnly',
-            '-RepairHindsight',
-            '-DeepSeekApiKey',
-            'deliberately-invalid',
-            '-DshHome',
-            failureHome,
-          ],
-          failureEnv,
-          120_000,
-        )
-        const output = `${result.stdout}\n${result.stderr}`
-        if (result.status === 0) throw new Error(`the rejected key passed\n${output.trim()}`)
-        if (!output.includes('DeepSeek API key was rejected')) {
-          throw new Error(`the rejected key is not reported\n${output.trim()}`)
-        }
-        if (readdirSync(hindsightHome).length > 0) {
-          throw new Error('the rejected key changed the Hindsight home')
-        }
-      } finally {
-        cleanup(failureHome)
-        cleanup(hindsightHome)
-        cleanup(uvStub)
-      }
-    })
-
-    // The default mode must report the installed profile when the phase fails.
-    step('a default-mode Hindsight failure reports the installed profile', () => {
-      const hindsightHome = mkdtempSync(join(tmpRoot, 'installer-hindsight-default-'))
-      const uvStub = makeUvStub()
-      const exportDir = makeInvalidExport()
-      try {
-        const failureEnv: NodeJS.ProcessEnv = {
-          ...env,
-          PATH: `${uvStub};${basePath}`,
-          DSH_SETUP_HINDSIGHT_HOME: hindsightHome,
-        }
-        const args = [
-          '-NoProfile',
-          '-File',
-          join(rootDir, 'install.ps1'),
-          '-Profile',
-          'ci',
-          '-DshHome',
-          home,
-          '-NoStopApp',
-          '-NoRestart',
-          '-NoDesktopShortcut',
-          '-SetupSpec',
-          setupSpec,
-          '-SkipVerify',
-          '-DeepSeekApiKey',
-          'deliberately-invalid',
-          '-ExportDir',
-          exportDir,
-        ]
-        if (cli !== undefined) args.push('-DshCli', cli)
-        const result = shell(pwsh, args, failureEnv, 240_000)
-        const output = `${result.stdout}\n${result.stderr}`
-        if (result.status === 0) throw new Error(`the default failure passed\n${output.trim()}`)
-        for (const fragment of [
-          'The setup profile was installed, but the Hindsight phase failed',
-          'not empty and is not a Git repository',
-        ]) {
-          if (!output.includes(fragment)) {
-            throw new Error(`the default failure lacks "${fragment}"\n${output.trim()}`)
-          }
-        }
-        const manifest = readJson<ProfileManifest>(manifestPath)
-        if (manifest.dependencies?.['@dsh-studio/setup'] === undefined) {
-          throw new Error('the failed run removed the installed setup dependency')
-        }
-      } finally {
-        cleanup(hindsightHome)
-        cleanup(uvStub)
-        cleanup(exportDir)
-      }
-    })
-
-    // The phase failure must leave the app restart in the unchanged finally path;
-    // a desktop-app fixture is unsafe on a machine that runs the app.
-    step('the failed phase keeps the app restart in finally', () => {
-      const text = readFileSync(join(rootDir, 'install.ps1'), 'utf8')
-      const phaseIndex = text.indexOf('$hindsightStatus = Invoke-HindsightPhase')
-      const finallyIndex = text.lastIndexOf('} finally {')
-      const restartIndex = text.indexOf('Start-Process -FilePath $launch')
-      if (phaseIndex < 0 || finallyIndex <= phaseIndex) {
-        throw new Error('the Hindsight phase call is not inside the main try before finally')
-      }
-      if (restartIndex <= finallyIndex) {
-        throw new Error('the app restart is not in the finally block')
-      }
     })
   } catch (error) {
     console.error(`validate-installer: ${error instanceof Error ? error.message : String(error)}`)

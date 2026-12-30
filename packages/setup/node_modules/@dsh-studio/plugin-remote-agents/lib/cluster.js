@@ -457,6 +457,18 @@ export class RemoteAgentsCluster {
                 return raft.state;
             },
             propose: (command) => raft.propose(command),
+            leaderObservation: (maxStalenessMs = 10_000) => {
+                const status = raft.status();
+                const lease = raft.activeLease();
+                if (lease !== null) {
+                    return { nodeId: status.id, term: lease.term, epoch: lease.epoch };
+                }
+                if (status.leaderId === null)
+                    return null;
+                if (raft.quorumConfirmedAt(maxStalenessMs) === null)
+                    return null;
+                return { nodeId: status.leaderId, term: status.term, epoch: 0 };
+            },
         };
     }
     constructor(options) {
