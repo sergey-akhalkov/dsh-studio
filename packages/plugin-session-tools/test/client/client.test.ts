@@ -32,6 +32,21 @@ interface ClientModule {
   readonly createOwnerAccessPoller?: (options: Record<string, unknown>) => Poller
   readonly ownerAccessUrl?: (sessionId: string) => string
   readonly formatRemaining?: (ms: number) => string
+  readonly ownerAccessSessionEntries?: (
+    sessions: readonly Record<string, unknown>[],
+    options?: Record<string, unknown>,
+  ) => readonly Record<string, unknown>[]
+  readonly shouldAutoExpandOwnerAccess?: (
+    previousError: 'poll' | 'revoke' | null,
+    previousRevoking: boolean,
+    error: 'poll' | 'revoke' | null,
+    revoking: boolean,
+  ) => boolean
+  readonly shouldCloseOwnerAccessOnEscape?: (
+    key: string,
+    open: boolean,
+    revoking: boolean,
+  ) => boolean
 }
 
 interface PollerState {
@@ -87,6 +102,7 @@ function grantView(overrides: Record<string, unknown> = {}): Record<string, unkn
     allowedWorkspaceIds: ['ws1'],
     remainingDepth: 0,
     workspaceTitle: 'Work',
+    spawnedSessions: [],
     ...overrides,
   }
 }
@@ -108,7 +124,7 @@ function loadClient(): LoaderRegistration {
   return registration
 }
 
-function applyClient(): {
+function applyClient(services?: Record<string, unknown>): {
   readonly module: ClientModule
   readonly slots: SlotRegistration[]
   readonly dictionaries: Record<string, Record<string, string>>
@@ -120,6 +136,9 @@ function applyClient(): {
   const dictionaries: Record<string, Record<string, string>> = {}
   const injected: string[] = []
   const ctx = {
+    get(name: string) {
+      return services?.[name]
+    },
     effect(callback: () => () => void) {
       callback()
       return () => {}
@@ -188,7 +207,37 @@ describe('owner consent Client registration', () => {
       order: 40,
       locale: 'dsh-studio-session-tools',
     })
-    expect(dock?.options.inject?.('session-a')).toEqual({ sessionId: 'session-a' })
+    const dockProps = dock?.options.inject?.('session-a')
+    expect(dockProps).toMatchObject({ sessionId: 'session-a' })
+    expect(dockProps).not.toHaveProperty('openSession')
+    expect(typeof dockProps?.resolveSessionTitle).toBe('function')
+  })
+
+  it('exposes session navigation and title lookup only when DSH services are available', () => {
+    const openSession = vi.fn()
+    const registration = applyClient({
+      uiWorkspace: { openSession },
+      sessions: {
+        list: {
+          getSnapshot: () => ({
+            byId: {
+              'child-1': { title: 'Investigate failure' },
+              'child-2': { title: '' },
+            },
+          }),
+        },
+      },
+    })
+    const dock = registration.slots.find((slot) => slot.options.name === 'conversation.input.dock')
+    const props = dock?.options.inject?.('session-a')
+    const openProp = props?.openSession
+    expect(typeof openProp).toBe('function')
+    if (typeof openProp === 'function') openProp('child-1')
+    expect(openSession).toHaveBeenCalledWith('child-1')
+    const resolveTitle = props?.resolveSessionTitle as (sessionId: string) => string | undefined
+    expect(resolveTitle('child-1')).toBe('Investigate failure')
+    expect(resolveTitle('child-2')).toBeUndefined()
+    expect(resolveTitle('missing')).toBeUndefined()
   })
 
   it('matches only the single owner consent approval question', () => {
@@ -324,6 +373,150 @@ describe('owner consent Client registration', () => {
     )
     expect(module.formatRemaining?.(65_000)).toBe('01:05')
     expect(module.formatRemaining?.(0)).toBe('00:00')
+  })
+
+  it('renders the approved variant C inline dock instead of the old chip and popover', () => {
+    const code = readFileSync(join(packageDir, 'lib', 'client.js'), 'utf8')
+    for (const expected of [
+      '--dsh-composer-side-clearance',
+      '--dsh-composer-dock-inset',
+      '--dsh-composer-card-max-width',
+      'max-width: calc(var(--dsh-composer-card-max-width) - 4 * var(--dsh-composer-dock-inset))',
+      'margin: 0 auto',
+      '--dsw-elevation-stroke-color: var(--dsw-alias-border-l1)',
+      'box-shadow: var(--dsw-elevation-panel)',
+      'background: var(--dsw-specific-menu)',
+      'backdrop-filter: var(--dsw-menu-backdrop-filter)',
+      "content: ''",
+      'grid-template-columns: 1fr',
+      'dsh-owner-access-head',
+      'dsh-owner-access-toggle',
+      'dsh-owner-access-body',
+      'dsh-owner-access-details',
+      'dsh-owner-access-sessions',
+      'dsh-owner-access-session-link',
+      'dsh-owner-access-session-remote',
+      'dsh-owner-access-alert',
+      'dsh-owner-access-revoke',
+      'aria-expanded',
+      'aria-controls',
+    ]) {
+      expect(code).toContain(expected)
+    }
+    for (const removed of [
+      'dsh-owner-access-popover',
+      'dsh-owner-access-chip',
+      'dsh-owner-access-close',
+      'aria-haspopup="dialog"',
+    ]) {
+      expect(code).not.toContain(removed)
+    }
+    const { dictionaries } = applyClient()
+    expect(dictionaries.en).toMatchObject({
+      'details.expand': 'Details',
+      'details.collapse': 'Collapse',
+      'details.used': 'Used',
+      'details.sessions': 'Spawned sessions',
+      'details.sessionUntitled': 'New session',
+      'details.openSession': 'Open session',
+    })
+    expect(dictionaries.ru).toMatchObject({
+      'details.expand': 'Подробнее',
+      'details.collapse': 'Свернуть',
+      'details.used': 'Использовано',
+      'details.sessions': 'Заспавненные сессии',
+      'details.sessionUntitled': 'Новая сессия',
+      'details.openSession': 'Открыть сессию',
+    })
+  })
+
+  it('maps spawned sessions to local links, plain-text fallback, and remote labels', () => {
+    const { module } = applyClient()
+    const sessions = [
+      { sessionId: 'session-child-1', nodeId: 'local', workspaceId: 'ws1', createdAt: 10 },
+      { sessionId: 'session-child-2', nodeId: 'local', workspaceId: 'ws1', createdAt: 11 },
+      { sessionId: 'session-remote-3', nodeId: 'pc-2', workspaceId: 'ws1', createdAt: 12 },
+    ]
+    const openSession = vi.fn()
+    const entries = module.ownerAccessSessionEntries?.(sessions, {
+      openSession,
+      resolveTitle: (sessionId: string) =>
+        sessionId === 'session-child-1' ? 'Investigate failure' : undefined,
+      nodeLabel: (nodeId: string) => (nodeId === 'pc-2' ? 'Office PC' : nodeId),
+      t: (key: string) => ({ 'details.sessionUntitled': 'New session' })[key] ?? key,
+    }) as readonly Record<string, unknown>[]
+    expect(entries).toHaveLength(3)
+    expect(entries[0]).toMatchObject({
+      sessionId: 'session-child-1',
+      label: 'Investigate failure',
+      local: true,
+    })
+    const firstOpen = entries[0]?.open
+    expect(typeof firstOpen).toBe('function')
+    if (typeof firstOpen === 'function') firstOpen()
+    expect(openSession).toHaveBeenCalledWith('session-child-1')
+    expect(entries[1]).toMatchObject({ label: 'New session · ld-2', local: true })
+    expect(entries[2]).toMatchObject({
+      label: 'New session · te-3',
+      local: false,
+      nodeLabel: 'Office PC',
+    })
+    expect(entries[2]).not.toHaveProperty('open')
+
+    const plain = module.ownerAccessSessionEntries?.(sessions.slice(0, 1), {
+      t: (key: string) => key,
+    }) as readonly Record<string, unknown>[]
+    expect(plain[0]).not.toHaveProperty('open')
+    expect(module.ownerAccessSessionEntries?.([])?.length).toBe(0)
+  })
+
+  it('auto-expands only on new errors or revocation start and closes on Escape unless revoking', () => {
+    const { module } = applyClient()
+    expect(module.shouldAutoExpandOwnerAccess?.(null, false, 'poll', false)).toBe(true)
+    expect(module.shouldAutoExpandOwnerAccess?.('poll', false, 'poll', false)).toBe(false)
+    expect(module.shouldAutoExpandOwnerAccess?.('poll', false, null, false)).toBe(false)
+    expect(module.shouldAutoExpandOwnerAccess?.(null, false, 'revoke', true)).toBe(true)
+    expect(module.shouldAutoExpandOwnerAccess?.(null, false, null, true)).toBe(true)
+    expect(module.shouldAutoExpandOwnerAccess?.(null, true, 'poll', false)).toBe(true)
+    expect(module.shouldCloseOwnerAccessOnEscape?.('Escape', true, false)).toBe(true)
+    expect(module.shouldCloseOwnerAccessOnEscape?.('Escape', true, true)).toBe(false)
+    expect(module.shouldCloseOwnerAccessOnEscape?.('Escape', false, false)).toBe(false)
+    expect(module.shouldCloseOwnerAccessOnEscape?.('Enter', true, false)).toBe(false)
+  })
+
+  it('parses spawned sessions from the owner-access payload and rejects malformed entries', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(1_000_000)
+    const { module } = applyClient()
+    const spawnedSessions = [
+      { sessionId: 'child-1', nodeId: 'local', workspaceId: 'ws1', createdAt: 999_000 },
+    ]
+    const fetcher = vi.fn(async () =>
+      response({ ok: true, grant: grantView({ spawnedSessions }), serverNow: 1_000_000 }),
+    )
+    const poller = module.createOwnerAccessPoller?.({
+      sessionId: 'session-a',
+      fetcher,
+      isHidden: () => false,
+      subscribeVisibility: () => () => {},
+    }) as Poller
+    poller.start()
+    await flush()
+    expect(poller.snapshot().grant?.spawnedSessions).toEqual(spawnedSessions)
+    poller.dispose()
+
+    const bad = module.createOwnerAccessPoller?.({
+      sessionId: 'session-a',
+      fetcher: vi.fn(async () =>
+        response({ ok: true, grant: grantView({ spawnedSessions: [{ sessionId: 'child-1' }] }) }),
+      ),
+      isHidden: () => false,
+      subscribeVisibility: () => () => {},
+    }) as Poller
+    bad.start()
+    await flush()
+    expect(bad.snapshot().error).toBe('poll')
+    bad.dispose()
   })
 })
 

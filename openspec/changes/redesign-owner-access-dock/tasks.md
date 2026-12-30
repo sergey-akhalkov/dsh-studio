@@ -11,7 +11,7 @@
 `packages/plugin-session-tools/README.md` (if it names the popover interaction), and generated
 `packages/plugin-session-tools/lib/client.js` plus the setup-vendored copy.
 
-- [ ] 1.1 Add a failing contract test in `packages/plugin-session-tools/test/client/client.test.ts`
+- [x] 1.1 Add a failing contract test in `packages/plugin-session-tools/test/client/client.test.ts`
   covering the approved variant C: full-width composer-dock geometry (centered width/max-width
   using `--dsh-composer-side-clearance` and four `--dsh-composer-dock-inset` values), elevated menu
   surface with `::before`, inline disclosure button (`Details`/`Collapse`, `Подробнее`/`Свернуть`,
@@ -39,7 +39,7 @@
   `DSH_SKIP_UPDATE=1 node scripts/build.ts`; confirm GREEN with
   `DSH_SKIP_UPDATE=1 pnpm exec vitest run packages/plugin-session-tools/test/client/client.test.ts packages/plugin-session-tools/test/host/owner-access.test.ts packages/plugin-session-tools/test/host/owner-consent.test.ts --retry=0`;
   run the bounded simplification pass and record its result.
-- [ ] 1.2 Generate the vendored setup copy and check consistency: `DSH_SKIP_UPDATE=1 pnpm gen`;
+- [x] 1.2 Generate the vendored setup copy and check consistency: `DSH_SKIP_UPDATE=1 pnpm gen`;
   verify `DSH_SKIP_UPDATE=1 pnpm gen:check`,
   `DSH_SKIP_UPDATE=1 pnpm validate:repo`, and `openspec validate redesign-owner-access-dock`.
 - [ ] 1.3 Lane review — a fresh independent read-only reviewer (Codex preferred) checks task 1.1

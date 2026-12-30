@@ -407,6 +407,15 @@ export class OwnerConsentService {
       return null
     }
     const labels = this.labels.get(sessionId)
+    const spawnedSessions = this.authority
+      .lineageChildren(grant.sessionId)
+      .filter((record) => record.campaign === OWNER_CONSENT_CAMPAIGN)
+      .map((record) => ({
+        sessionId: record.sessionId,
+        nodeId: record.nodeId,
+        workspaceId: record.workspaceId,
+        createdAt: record.createdAt,
+      }))
     return {
       sessionId: grant.sessionId,
       expiresAt: grant.expiresAt,
@@ -420,6 +429,7 @@ export class OwnerConsentService {
       remainingDepth: grant.remainingDepth,
       ...(labels?.nodeLabel === undefined ? {} : { nodeLabel: labels.nodeLabel }),
       ...(labels?.workspaceTitle === undefined ? {} : { workspaceTitle: labels.workspaceTitle }),
+      spawnedSessions,
     }
   }
 
