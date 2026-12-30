@@ -61,7 +61,7 @@ An owner-consent grant SHALL be memory-only and bound to the calling session, re
 #### Scenario: Limits and expiry are enforced
 
 - **WHEN** the grant expires, is revoked, or reaches its active, total, or rate limit
-- **THEN** further spawns are refused without widening or silently replacing the grant
+- **THEN** further spawns under that grant are refused without widening; expiry or revocation requires a fresh explicit owner decision before another grant, and an exhausted active grant grants no more access without expiry or revocation
 
 #### Scenario: Host restarts
 
@@ -75,36 +75,46 @@ An owner-consent grant SHALL be memory-only and bound to the calling session, re
 
 ### Requirement: Durable managed-child identification
 
-The Host MUST identify managed children across restart and unload on local and paired-PC targets while keeping grants memory-only. It MUST persist only actual spawned session ids from accepted spawns on caller and target Hosts and MUST recognize the deterministic legacy spawned-session id grammar for pre-upgrade children.
+The Host MUST identify managed children across restart and unload on local and paired-PC targets while keeping grants memory-only. Before creating a session it MUST persist a pending spawn intent; after an accepted spawn it MUST atomically record the actual returned session id and clear the intent on caller and target Hosts. Pre-upgrade deterministic spawned-session ids MUST stay recognized.
 
-#### Scenario: Local child after restart or unload
+#### Scenario: Local child with controller-returned id after restart or unload
 
-- **WHEN** a locally spawned child has no active grant, the session-tools Host restarts or reloads, and the child calls `root_sessions_spawn`
+- **WHEN** a locally spawned child is created with an actual session id that differs from the deterministic reservation id, has no active grant, the session-tools Host restarts or reloads, and the child calls `root_sessions_spawn`
 - **THEN** the Host refuses with `grant-required` without prompting the owner
 
-#### Scenario: Paired-PC child after target restart or unload
+#### Scenario: Paired-PC child with controller-returned id after target restart or unload
 
-- **WHEN** a child spawned on a paired target has no active grant, the target Host restarts or reloads, and the child calls `root_sessions_spawn`
+- **WHEN** a child on a paired target is created with an actual session id that differs from the deterministic reservation id, has no active grant, the target Host restarts or reloads, and the child calls `root_sessions_spawn`
 - **THEN** the target Host refuses with `grant-required` without prompting the owner
 
-#### Scenario: Legacy child without a registry record
+#### Scenario: Legacy deterministic child without a registry record
 
 - **WHEN** a pre-upgrade child session has an id matching the deterministic spawned-session id grammar and no durable child record exists
 - **THEN** the Host still refuses with `grant-required` without prompting the owner
 
+#### Scenario: Legacy child with nonmatching actual id
+
+- **WHEN** a pre-upgrade child's actual session id did not match the deterministic grammar and no durable child record exists, and the Host restarts
+- **THEN** the child is indistinguishable from an ordinary root and follows the unknown-provenance rule: eligible for a fresh explicit owner decision, never auto-granted
+
 ### Requirement: Managed-child and subagent boundaries
 
-The Host MUST refuse owner consent without prompting for DSH subagents identified by persisted subagent origin or non-zero delegation depth. A corrupt, unreadable, or unwritable managed-child record MUST disable owner consent fail-closed without affecting existing active grants. Sessions without managed, legacy, or subagent provenance SHALL be treated as ordinary roots eligible for a fresh owner decision and never auto-granted.
+The Host MUST refuse owner consent without prompting for DSH subagents identified by persisted origin or delegation depth. Corrupt, unreadable, unwritable, or unresolved durable provenance state MUST disable owner consent fail-closed without affecting active grants. Sessions with no managed, legacy, or subagent provenance SHALL stay eligible for a fresh owner decision and never be auto-granted.
 
 #### Scenario: Subagent asks for consent
 
 - **WHEN** a DSH subagent with persisted subagent origin or non-zero delegation depth calls `root_sessions_spawn`
 - **THEN** the Host refuses with `grant-required` without prompting the owner
 
-#### Scenario: Registry unavailable or corrupt
+#### Scenario: Provenance persistence fails
 
-- **WHEN** the durable managed-child record cannot be read, validated, or written
-- **THEN** owner consent fails closed for ungranted sessions without prompting, legacy spawned-id children are still refused, and existing active grants keep working
+- **WHEN** the pending intent cannot be persisted before session creation, or recording an accepted child id fails after creation
+- **THEN** the first case aborts the spawn before creating a session, and the second keeps owner consent fail-closed in the current process and after restart without prompting, while active grants keep working
+
+#### Scenario: Unresolved intent or corrupt provenance record
+
+- **WHEN** the durable managed-child record cannot be read or validated, or holds an unresolved pending spawn intent at Host startup
+- **THEN** owner consent fails closed with `owner-consent-unavailable` for ungranted sessions without prompting, known legacy spawned-id children are still refused, and existing active grants keep working
 
 #### Scenario: Ordinary session without managed provenance
 
@@ -113,11 +123,11 @@ The Host MUST refuse owner consent without prompting for DSH subagents identifie
 
 ### Requirement: Owner-wide owner-access routes
 
-The Host SHALL expose authenticated same-origin routes to read or revoke the matching active owner-consent grant for a selected session id. DSH authenticates the owner across the Host, so the id is a selector, not an isolation boundary. Routes MUST return only sanitized active owner-consent state and MUST NOT expose or mutate automation or child grants.
+The Host SHALL expose authenticated same-origin routes through DSH's owner-only exact Fetch channel to read or revoke the matching active owner-consent grant for a selected session id. DSH authenticates the owner across the Host, so the id is a selector, not an isolation boundary. Routes MUST return only sanitized active owner-consent state and MUST NOT expose or mutate automation or child grants.
 
-#### Scenario: Unauthenticated access is refused
+#### Scenario: Unauthenticated or non-owner access is refused
 
-- **WHEN** a request to the owner-access route lacks valid owner authentication or uses a wrong method or malformed input
+- **WHEN** a request lacks a valid owner credential, carries a non-owner authenticated principal, comes from a cross-origin or disposed peer, or uses an unsupported method or malformed input
 - **THEN** the Host refuses it without reading or changing grant state
 
 #### Scenario: Authenticated owner selects another session
