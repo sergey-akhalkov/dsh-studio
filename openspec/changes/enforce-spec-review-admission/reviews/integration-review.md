@@ -1,13 +1,17 @@
 # Integration Review
 
 - **Change**: `enforce-spec-review-admission`
-- **Reviewed head**: `6849c760a1c00cb94489387f4745e7f265e54b3d` (code `e78d3f759`; lane-2/3
-  delta reviews PASS; full gate on `e78d3f759`)
-- **Reviewer**: fresh read-only `subagent_codex` session `integration-reviewer-admission-3`;
-  implementation author `lead`; prior rounds `integration-reviewer-admission` (on `44f277355`) and
-  `integration-reviewer-admission-2` (on `2bbdbe112`)
-- **Verdict**: **GAP** — any visual PASS/PR is blocked on required live/GIF evidence; all
-  functional and documentary findings from the prior integration rounds are closed.
+- **Latest completed review**: fresh read-only `subagent_codex` session
+  `integration-reviewer-admission-4` on `7e0a47682f5ebaaec238f34f57998a2f83a7b868` (code
+  `cc451d829373b1a82eb214ff9e33cd9d83b69ee8`): **FINDINGS** (three visual-state issues below).
+- **Current tree**: `c379ba882dfe7c0de4bc107e76d13b2b033701ea` (visual-state fixes
+  `5e1b3be5c0dd4c0430fdabbb5529bafb34b99b0a`, Chat-column width
+  `91aa9d7e0cdb49a1d9f1ec755c5037d367c38a0b`) plus refreshed live captures/GIF/docs. A fresh
+  final integration review is required before PASS and PR.
+- **Implementation author**: `lead`. Prior integration rounds:
+  `integration-reviewer-admission` (on `44f277355`), `integration-reviewer-admission-2` (on
+  `2bbdbe112`), `integration-reviewer-admission-3` (on `6849c760a`, GAP for visual evidence only),
+  `integration-reviewer-admission-4` (on `7e0a47682`, FINDINGS below).
 
 ## Functional closure
 
@@ -29,27 +33,70 @@
   + `Session` field format; the shipped parser accepts it and `readCanonicalAdmission` returns
   `pass` (`review-admission.test.ts`); delivery guidance documents the format within 11264 bytes
   (11259).
-- Lane-1/2/3 records include their post-PASS delta reviews; `3.5`, `4.1`, `4.2` and `4.4` are
-  ticked with their commits/checks. Full gate evidence is in `reviews/gate.md` (on `e78d3f759`:
-  290 passed / 1 skipped test files, 3829 passed / 5 skipped tests, `gen:check` 902 files,
-  `validate:repo`, `validate:composition`, `dogfood`).
+- Lane-1/2/3 records include their post-PASS delta reviews. The live audit fixed dock registration
+  (`id` rather than `key` for the list slot) and life-line style mounting in `914a2f11f`; a fresh
+  lane-3 delta review passed on `cc451d829`.
 
-## Blocking gap — visual/GIF acceptance
+## Review round history
 
-- `reviews/ui/comparison.md` records that live inspection could not mount the OpenSpec client in
-  the isolated dev host, so there are no final-tree state captures, no sanitized final-tree GIF,
-  and no rendered verification of the approved E states (including `ready` vs `applying`,
-  FINDINGS, unavailable/draft, cancel/return, narrow layout). Static code/test references and the
-  blocked live attempt are recorded honestly but do not replace required rendered/interaction
-  evidence.
-- Therefore tasks `4.3` (final rendered/interaction evidence), `4.5` (integration PASS),
-  `4.6` (GIF/UX audit) and `4.7` (PR) remain open; **no PR was opened**. Visual PASS is not
-  claimed. Resolving this requires a working live dev host with the OpenSpec client mounted,
-  capturing every approved E state plus narrow layout and a sanitized final-tree GIF, then
-  repeating the integration review on the same final tree.
+### Round 3 — visual GAP (on `6849c760a`)
+
+`integration-reviewer-admission-3` returned **GAP** because rendered/interaction and GIF evidence
+was missing; all functional and documentary findings were closed. The isolated dev-host Host route
+worked, but the OpenSpec client did not mount because the list-slot registration used `key`
+instead of `id`; that was fixed in `914a2f11f` and live captures were produced.
+
+### Round 4 — three visual findings (on `7e0a47682` / code `cc451d829`)
+
+`integration-reviewer-admission-4` returned **FINDINGS**:
+
+1. Life line styles referenced unsupported `--dsw-alias-*` tokens
+   (`border-default`, `radius-m`, `bg-subtle`, `label-warning`), so borders/backgrounds and
+   warning/error distinction were missing in `findings.png` / `unavailable.png`.
+2. The panel gate step list used a wrapping flex row with outer markers, so step numbers overlapped
+   the previous labels in wide and narrow captures.
+3. A complete PASS change showed “Apply is enabled” although Apply is replaced by Archive.
+
+All three were fixed in `5e1b3be5c`:
+
+- Styles now use supported DSH tokens (`border-l2`, `radius-md`/`sm`, `bg-layer-1`,
+  `bg-module-platform`, `state-warn-primary`, `state-error-primary`,
+  `state-success-primary`, `state-business-primary`, `button-primary-fill`/`hover`,
+  `label-primary-foreground`), restoring visible container borders/background, warning/error/done
+  colors and primary button fill.
+- `.dsh-openspec-gate-steps` is a vertical `flex-direction: column` list with 4px gap and 18px
+  marker padding, so `1. Full plan`, `2. Independent review`, `3. Plan and Apply` no longer overlap.
+- `ChangeView` uses new `review.completeCopy` (“Current independent spec review PASS; all tasks are
+  complete, so Archive is available.”) when current PASS and tasks are complete; incomplete PASS
+  keeps `review.passCopy`. `test/panel.test.ts` has a regression test for the complete state.
+
+The owner additionally required the life line to match the Chat/composer column width instead of
+spanning the full dock. Fixed in `91aa9d7e0` using DSH's shared geometry variables
+(`--dsh-composer-side-clearance` and the composer card max width) on `.dsh-openspec-lifeline`,
+with wide and 1080px captures re-recorded.
+
+### Final verification after fixes
+
+- A fresh read-only lane-3 review (`lane3-reviewer-final-visual`) on `c379ba882` returned **PASS**
+  for the final client delta, generated bundles and non-regression.
+- Full gate on `c379ba882` passed: `DSH_SKIP_UPDATE=1 pnpm check` (`Test Files 290 passed | 1
+  skipped (291)`, `Tests 3830 passed | 5 skipped (3835)`), `gen:check` 902 files,
+  `validate:repo`, `validate:composition`, `dogfood`. The first attempt hit one unrelated flaky
+  `ENOTEMPTY` cleanup error in `plugin-github-cli/test/index.test.ts`; that file passed alone (7/7)
+  and the full gate rerun passed. Details are in `reviews/gate.md`.
+- Live evidence was fully re-recorded from the final tree: 16 PNG captures under
+  `reviews/ui/captures/` (wide 1456x1100, narrow 1080x919) and
+  `reviews/ui/final-life-line.gif` (13 live frames, 1200x907, 19.8s, 1.69 MB). All approved E
+  states, cancel/return, unavailable/draft, Apply handoff and narrow layout are covered and compared
+  in `reviews/ui/comparison.md`; tasks 4.3 and 4.6 are now ticked.
+- A fresh integration review on this final tree with the re-recorded evidence is the remaining step
+  before integration PASS; task 4.5 and 4.7 (PR) remain open, and no PR has been opened.
 
 ## Scope and limits
 
-The reviewer performed static source/diff review and read-only checks; it did not run Vitest,
-installation, build or servers, and did not produce visual evidence. A code, merge, base or
-comparison-evidence change invalidates this review and requires a fresh integration review.
+The completed reviews performed static source/diff and evidence checks; reviewers did not run
+Vitest, installation, build or servers. The live audit ran in an isolated dev host with Microsoft
+Edge, throwaway DSH homes under `%TEMP%` and a temporary audit workspace; the missing model
+credential produced only the environment's `MISSING_CREDENTIAL` chat card while all OpenSpec Host
+routes and UI states worked. A code, merge, base or comparison-evidence change invalidates an
+integration review and requires a fresh one.

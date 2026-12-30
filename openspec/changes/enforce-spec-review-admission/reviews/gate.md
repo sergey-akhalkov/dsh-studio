@@ -1,7 +1,7 @@
 # Full Gate Results
 
 - **Change**: `enforce-spec-review-admission`
-- **Tree**: `cc451d829373b1a82eb214ff9e33cd9d83b69ee8` (code `914a2f11fae738ab915a7d53d1388ebdef65d6c0`; branch `enforce-spec-review-admission`)
+- **Tree**: `c379ba882dfe7c0de4bc107e76d13b2b033701ea` (visual-state fixes `5e1b3be5c0dd4c0430fdabbb5529bafb34b99b0a`, Chat-column width `91aa9d7e0cdb49a1d9f1ec755c5037d367c38a0b`, earlier client fix `914a2f11fae738ab915a7d53d1388ebdef65d6c0`; branch `enforce-spec-review-admission`)
 - **Environment**: Windows, Node v26.15.1, pnpm 11.28.5, DSH pins unchanged at 0.4.0-rc.1.
   `DSH_SKIP_UPDATE=1` was set for all commands because the repository's `prebuild`/`pretest`/
   `pretypecheck` hooks run `scripts/update-dsh.ts`, which attempts a DSH pin bump and fails spawning
@@ -12,7 +12,7 @@
 
 | Command | Result |
 | --- | --- |
-| `DSH_SKIP_UPDATE=1 pnpm check` | PASS — `tsc -p tsconfig.check.json`, Biome check, build (26 workspace packages, 10 client bundles) and Vitest all passed. `Test Files 290 passed | 1 skipped (291)`, `Tests 3829 passed | 5 skipped (3834)`; the skipped file is `packages/plugin-computer-use-recorder/test/windows-acceptance.test.ts` (2 skipped) and five platform-gated tests were skipped. |
+| `DSH_SKIP_UPDATE=1 pnpm check` | PASS — `tsc -p tsconfig.check.json`, Biome check, build (26 workspace packages, 10 client bundles) and Vitest all passed. `Test Files 290 passed | 1 skipped (291)`, `Tests 3830 passed | 5 skipped (3835)`; the skipped file is `packages/plugin-computer-use-recorder/test/windows-acceptance.test.ts` (2 skipped) and five platform-gated tests were skipped. |
 | `pnpm gen:check` | PASS — `gen:check: 902 generated files match (26 plugin(s), 1 library(ies))`. |
 | `pnpm validate:repo` | PASS — `validate-repo: 2164 file(s) scanned, 26 plugin package(s), AGENTS.md 13275 bytes (budget 16000), no problems`. |
 | `pnpm validate:composition` | PASS — all composition checks `ok`; script reported composing on `@deepseek-ai/dsh@0.4.0-rc.2` (its own latest-rc resolution), pinned tree unchanged. |
@@ -36,6 +36,12 @@
   typecheck/lint/build and Vitest all passed again (`Test Files 290 passed | 1 skipped (291)`,
   `Tests 3829 passed | 5 skipped (3834)`), with `gen:check`, `validate:repo`,
   `validate:composition` and `dogfood` all passing.
+- It was rerun after the visual-state and Chat-column-width fixes (`5e1b3be5c`/`91aa9d7e0`,
+  outputs `c379ba882`): the first run hit one flaky `ENOTEMPTY` cleanup error in the unrelated
+  `packages/plugin-github-cli/test/index.test.ts`; that file passed alone (7/7), and the full gate
+  rerun passed with `Test Files 290 passed | 1 skipped (291)`, `Tests 3830 passed | 5 skipped
+  (3835)` (including the new complete-PASS copy test), plus `gen:check`, `validate:repo`,
+  `validate:composition` and `dogfood`.
 - `pnpm gen:check` and `git diff --exit-code` after `pnpm build` were clean at the time of task 4.1;
   the final tree keeps generated outputs in sync (verified again by `gen:check` above).
 - Live UI/GIF inspection is recorded in `reviews/ui/comparison.md` and `reviews/ui/captures/`; this

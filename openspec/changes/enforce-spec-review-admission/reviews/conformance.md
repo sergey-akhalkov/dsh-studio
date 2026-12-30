@@ -1,7 +1,7 @@
 # Conformance Matrix
 
 - **Change**: `enforce-spec-review-admission`
-- **Branch/HEAD**: `enforce-spec-review-admission` at `cc451d829373b1a82eb214ff9e33cd9d83b69ee8` (final client fix `914a2f11fae738ab915a7d53d1388ebdef65d6c0`; earlier lane 3 source through `5362bfdcf`; integration fixes `117c44023`, `b5c08a6f6`, `41b10e09e`; generated outputs refreshed)
+- **Branch/HEAD**: `enforce-spec-review-admission` at `c379ba882dfe7c0de4bc107e76d13b2b033701ea` (visual-state fixes `5e1b3be5c0dd4c0430fdabbb5529bafb34b99b0a`, Chat-column width `91aa9d7e0cdb49a1d9f1ec755c5037d367c38a0b`, earlier client fix `914a2f11fae738ab915a7d53d1388ebdef65d6c0`; earlier lane 3 source through `5362bfdcf`; integration fixes `117c44023`, `b5c08a6f6`, `41b10e09e`; generated outputs refreshed)
 - **Author**: `lead` (implementation); independent reviewers recorded in `reviews/`
 - **Scope**: every delta requirement and scenario in `specs/**/spec.md`, proposal goals, design
   decisions D1–D8 and approved reference states in `design/approved/`.
@@ -319,21 +319,22 @@ in `reviews/ui/captures/` and the final-tree GIF is `reviews/ui/final-life-line.
 | `explore` | `LL` Explore-before-change test; `CI` dock registration | `captures/explore.png` — Explore active, status, no change; live Edge session |
 | `planning` | `LL` Propose-direct/planning test | `captures/planning.png` — Explore done, Plan active, locked panel |
 | `reviewing` | `LL` review-state test; `PT` locked gate | `captures/reviewing.png` — Retry review -> Review running, Cancel action |
-| `findings` | `LL` findings actions; `PT` findings gate | `captures/findings.png` — FINDINGS badge, View findings opened locked panel, Repair action |
-| `ready` | `PT` PASS gate; `LL` readiness test | `captures/ready.png` — PASS, tabs unlocked, Apply enabled; Apply click inserted draft (`captures/ready-apply-draft-1080.png`) |
+| `findings` | `LL` findings actions; `PT` findings gate | `captures/findings.png` — FINDINGS badge/error mark, visible gate border and vertical steps, View findings opened locked panel, Repair action |
+| `ready` | `PT` PASS gate; `LL` readiness test | `captures/ready.png` / `ready-1080.png` — PASS, tabs unlocked, Apply enabled; Apply click inserted draft (`captures/ready-apply-draft-1080.png`) |
 | `applying` | `LL` Implementation progress test | `captures/applying.png` — 1/3 progress, open plan/tasks, Apply enabled |
 | `verification` | `LL` Verification/Done test | `captures/verification.png` — 3/3 tasks, Verification active, integration missing |
-| `complete` | `LL` Done/current integration test | `captures/complete.png` — Done active, 3/3 tasks, integration PASS, Archive offered |
-| `unavailable` | `LL` unavailable actions; `PT` unavailable gate | `captures/unavailable.png` — restored unavailable overlay, draft/retry actions, Apply disabled |
+| `complete` | `LL` Done/current integration test; `PT` complete PASS copy test | `captures/complete.png` — Done active, 3/3 tasks, integration PASS, Archive offered, complete-copy says Archive is available |
+| `unavailable` | `LL` unavailable actions; `PT` unavailable gate | `captures/unavailable.png` — restored unavailable overlay, warning color/border, draft/retry actions, Apply disabled |
 | `draft` | `RG` labelled draft replies; `PT` draft gate | `captures/draft.png` — Discuss draft -> draft status, explicit Retry, Apply disabled |
 | cancel/return controls | `LL` Cancel/Restart; `RA` overlay transitions | `captures/cancelled.png`, `captures/reviewing-from-draft.png` — Cancel -> Restart -> Review running; Draft -> Retry -> Review running |
-| narrow layout (`ready-1080`, `complete-1080`) | `PT` narrow facts; `CI` wrapping layout | `captures/ready-1080.png`, `captures/complete-1080.png` — 1080px-wide window, phases wrap without clipping |
+| narrow layout (`ready-1080`, `complete-1080`) | `PT` narrow facts; `CI` wrapping layout | `captures/ready-1080.png`, `captures/complete-1080.png` — 1080px-wide window, life line matches composer width, phases wrap without clipping |
 
 Live audit interaction coverage: Explore before change; direct planning; pending -> Retry review ->
 reviewing -> Cancel review -> cancelled -> Restart review -> reviewing; unavailable -> Discuss draft
 -> draft -> Retry review -> reviewing; findings -> View findings; ready -> Apply change (draft only);
 applying via Open tasks; verification; complete via current integration PASS. The final-tree GIF
-`final-life-line.gif` is assembled from 13 live captured frames of the final tree (1200x907, 19.8s).
+`final-life-line.gif` is assembled from 13 live captured frames of the final tree (1200x907, 19.8s,
+1.69 MB). All 16 PNG captures are committed under `reviews/ui/captures/`.
 Captures were cropped to the app viewport; browser chrome, tokens and credentials are absent. The
 throwaway dev host lacks a model credential, so chat turns show the environment's
 `MISSING_CREDENTIAL` card; session binding and all OpenSpec states/actions still run against the
@@ -341,14 +342,16 @@ real Host routes.
 
 ## Verification notes and remaining gates
 
-- Full gate on final tree `cc451d829` (code `914a2f11f`): `DSH_SKIP_UPDATE=1 pnpm check` passed typecheck/lint/build/tests
-  (`Test Files 290 passed | 1 skipped (291)`, `Tests 3829 passed | 5 skipped (3834)`),
+- Full gate on final tree `c379ba882` (source fixes `5e1b3be5c`, `91aa9d7e0`): `DSH_SKIP_UPDATE=1 pnpm check` passed typecheck/lint/build/tests
+  (`Test Files 290 passed | 1 skipped (291)`, `Tests 3830 passed | 5 skipped (3835)`),
   `pnpm gen:check` (902 generated files match), `pnpm validate:repo`, `pnpm validate:composition`
   and `pnpm dogfood` all passed. Exact commands/results are in `reviews/gate.md`.
-- Post-PASS lane-3 delta review on `cc451d829` returned PASS (read-only reviewer
-  `lane3-reviewer-post-visual`): dock list-slot registration uses `id`/`order`, life line renders its
-  own styles, tests track both, generated client bundles match, and prior lane-3 behavior is not
-  regressed. Recorded in `reviews/lane-3.md`.
+- Post-PASS lane-3 delta reviews returned PASS: on `cc451d829` (`lane3-reviewer-post-visual`) for
+  dock list-slot registration/style mounting, and on `c379ba882`
+  (`lane3-reviewer-final-visual`) for supported DSH tokens/borders and warning/error/success
+  distinction, vertical gate steps, complete-PASS Archive copy, Chat/composer-column width and
+  matching generated client bundles; prior lane-3 behavior is not regressed. Recorded in
+  `reviews/lane-3.md`.
 - Seam pass (task 4.2): bounded review of the merged diff found no safe further removal after the
   shared mechanisms already used (`readStable` in `workspace-reads.ts`, `reviewPrompt` and
   `handoff.startReview` shared by panel and life line, `notifyAdmissionChanged`, `review-gate` reuse
@@ -376,11 +379,13 @@ real Host routes.
   `reviews/spec-review.md` uses the portable single-SHA `Reviewed Commit` + `Session` fields and
   is parsed by the real `ADM` repository-record test; delivery guidance states the field format
   within its 11259-byte budget.
-- Live/GIF audit task 4.6 is complete: the two defects found during the first live attempt (dock
-  list-slot `id` registration and life-line styles missing without the panel) were fixed in
-  `914a2f11f` and re-captured on `cc451d829`; every approved E state, cancel/return, unavailable/
-  draft, pending, Apply handoff and 1080px narrow layout was exercised in Edge. Evidence is recorded
-  in `reviews/ui/comparison.md`, `reviews/ui/captures/` and `reviews/ui/final-life-line.gif`.
+- Live/GIF audit task 4.6 is complete: the defects found during live/integration review (dock
+  list-slot `id` registration, life-line styles missing without the panel, unsupported CSS tokens,
+  overlapping gate step markers, incorrect Apply copy on a complete PASS change, and full-dock
+  width instead of Chat-column width) were fixed in `914a2f11f`, `5e1b3be5c` and `91aa9d7e0` and
+  re-captured on `c379ba882`; every approved E state, cancel/return, unavailable/draft, pending,
+  Apply handoff and 1080px narrow layout was exercised in Edge. Evidence is recorded in
+  `reviews/ui/comparison.md`, `reviews/ui/captures/` and `reviews/ui/final-life-line.gif`.
 - Earlier integration review on `6849c760a` (code `e78d3f759`) returned **GAP** solely for the
   missing rendered/interaction/GIF evidence; all functional and documentary findings were closed
   (`reviews/integration-review.md`). A fresh integration review on the final tree with the live

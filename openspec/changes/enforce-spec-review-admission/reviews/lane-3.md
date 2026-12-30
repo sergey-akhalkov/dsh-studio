@@ -98,3 +98,21 @@ without weakening prior checks; the repeated `PANEL_CSS` is identical to the pan
 conflicting selectors; states/copy/actions and handlers remain intact; both generated client
 bundles match and contain the fixes. The reviewer did not run Vitest, build or live UI; visual/
 integration acceptance remains separate and is recorded in `reviews/ui/comparison.md`.
+
+## Final visual-fix lane review
+
+Integration review and the owner's width requirement then produced three more client fixes:
+supported DSH tokens for visible borders and warning/error/success distinction, a vertical
+non-overlapping panel gate step list, a `review.completeCopy` for complete PASS changes whose
+action is Archive, and a Chat/composer-column width on the life line using
+`--dsh-composer-side-clearance`/`--dsh-composer-card-max-width`. Fixed in
+`5e1b3be5c0dd4c0430fdabbb5529bafb34b99b0a` and
+`91aa9d7e0cdb49a1d9f1ec755c5037d367c38a0b`; outputs refreshed in
+`c379ba882dfe7c0de4bc107e76d13b2b033701ea`. A fresh read-only reviewer
+`lane3-reviewer-final-visual` checked the delta against tasks 3.1–3.4, D7–D8, delta specs,
+approved E and lane-3 records and returned **PASS**: unsupported tokens are gone and replacements
+match installed DSH primitives; gate steps are vertical with marker spacing; complete PASS uses
+Archive copy while incomplete PASS keeps Apply copy; life-line width matches
+ConversationRoot/InputBar geometry with wrapping intact; both generated client copies contain the
+fixes; no behavior/action regressions found; `git diff --check` passed. The reviewer did not run
+Vitest, build or servers; live captures, gate and integration re-review remain separate.
