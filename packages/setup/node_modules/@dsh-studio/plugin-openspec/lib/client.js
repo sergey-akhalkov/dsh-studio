@@ -5146,6 +5146,7 @@ window.__ModuleLoader__.load({
       const [error, setError] = (0, import_react.useState)(false);
       const lastAdmission = (0, import_react.useRef)(void 0);
       const loadSequence = (0, import_react.useRef)(0);
+      const lifecycle = (0, import_react.useRef)(0);
       const publish = (originSession, next) => {
         if (sessionRef.current !== originSession) return;
         const signature = lifeAdmissionSignature(next);
@@ -5159,6 +5160,7 @@ window.__ModuleLoader__.load({
       };
       (0, import_react.useEffect)(() => {
         let disposed = false;
+        const generation = ++lifecycle.current;
         lastAdmission.current = void 0;
         loadSequence.current += 1;
         setSnapshotState(void 0);
@@ -5167,10 +5169,12 @@ window.__ModuleLoader__.load({
           const seq = ++loadSequence.current;
           try {
             const next = await requestLifeLine(sessionId, true);
-            if (disposed || seq !== loadSequence.current) return;
+            if (disposed || lifecycle.current !== generation || seq !== loadSequence.current) return;
             publish(sessionId, next);
           } catch {
-            if (!disposed && seq === loadSequence.current) setError(true);
+            if (!disposed && lifecycle.current === generation && seq === loadSequence.current) {
+              setError(true);
+            }
           }
         };
         void load();
@@ -5179,6 +5183,7 @@ window.__ModuleLoader__.load({
         }, 2500);
         return () => {
           disposed = true;
+          lifecycle.current += 1;
           loadSequence.current += 1;
           clearInterval(timer);
         };
@@ -5201,14 +5206,16 @@ window.__ModuleLoader__.load({
         if (name === void 0) return;
         const originSession = sessionId;
         const originName = name;
+        const originGeneration = lifecycle.current;
+        const current = () => sessionRef.current === originSession && lifecycle.current === originGeneration;
         void requestReviewAction(sessionId, name, action).then(
           () => {
-            if (sessionRef.current !== originSession) return;
+            if (!current()) return;
             if (action === "retry-review") startReview(originSession, originName);
             const seq = ++loadSequence.current;
             requestLifeLine(sessionId, true).then(
               (next) => {
-                if (seq !== loadSequence.current) return;
+                if (!current() || seq !== loadSequence.current) return;
                 publish(originSession, next);
               },
               () => {
@@ -5216,7 +5223,7 @@ window.__ModuleLoader__.load({
             );
           },
           () => {
-            if (sessionRef.current === originSession) setError(true);
+            if (current()) setError(true);
           }
         );
       };
