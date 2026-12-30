@@ -2,7 +2,7 @@
 
 - **Reviewer**: Subagent (`agent-32`; read-only Subagent fallback because preferred reviewer tool `subagent_codex` was not callable in this session; same reviewer used for the prior integration rounds, including the suspended review at `3eb15c75e`)
 - **Session**: `agent-32`
-- **Reviewed commit**: b6571fefb
+- **Reviewed commit**: 5e0654c93
 - **Verdict**: PASS
 - **Findings**: none open (no must-fix; one optional documentation cleanup applied post-verdict in a reviews-only commit)
 - **Redaction**: no credentials, tokens, API keys, passwords, or other secret values were present in the reviewed tree or reviewer requests; nothing secret was transmitted or repeated.
@@ -82,3 +82,15 @@ No rendered session UI behavior was added or changed by this change: no client, 
 - Spec sync into `openspec/specs/` and archive remain human-owned after implementation and review.
 - Release/version bump follows the repository release workflow after merge.
 - Same-repository concurrent-run exclusion for `target.kind = new` Dependencies tasks and a future explicit reminder/task policy remain deferred as recorded in `tasks.md`.
+
+## Second merged-base addendum — PASS
+
+- **Reviewer**: Subagent (`agent-32`, read-only fallback)
+- **Session**: `agent-32`
+- **Reviewed commit**: 5e0654c93
+- **Verdict**: PASS — no must-fix or optional findings.
+- `origin/main` advanced from `1b49ea8e2` to `84abd8170` (PR #116 `align-openspec-lifeline-dock`), adding only `openspec/changes/align-openspec-lifeline-dock/*` files (proposal, design, tasks, reviews, README, approved PNG). It merged cleanly in `0b9180690`; the conformance record was updated in `5e0654c93`.
+- Diff `b6571fefb..5e0654c93` contains no changes to `packages/**`, `scripts/**`, `package.json`, `pnpm-lock.yaml`, `dsh.json`, `install.ps1`, or this change's `proposal.md`, `design.md`, or `specs/**`; only the unrelated OpenSpec proposal, review evidence, and tasks 3.5/3.6 checkboxes differ.
+- Re-verified on `5e0654c93`: `node scripts/generate.ts --check` → 937 generated files match; `tsc -p tsconfig.check.json --incremental false` → exit 0; `node scripts/validate-repo.ts` → 2261 files, no problems; strict OpenSpec validation valid; `biome check .` → exit 0; `node scripts/affected-tests.ts` → exit 0 (3,989 passed, 5 skipped; 305 files passed, 1 skipped). The build recorded at `0b9180690` covers the identical implementation/package tree, and generated parity matches.
+- Spec review remains PASS at `f5be11b9f`; lane-1 PASS at `3a37fc22c` and lane-2 PASS at `48a34c87b` remain current for unchanged branch files. All 19 requirements and 48 scenarios remain met; D7/GIF N/A is unchanged.
+- This addendum supersedes `b6571fefb` as the current reviewed commit.
