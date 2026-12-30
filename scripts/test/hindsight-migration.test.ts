@@ -466,9 +466,10 @@ describe.skipIf(!hasPwsh)('migrate-hindsight.ps1', () => {
       ) as { verified: boolean; databases: string[]; files: Array<{ path: string }> }
       expect(manifest.verified, form.name).toBe(true)
       expect(manifest.databases, form.name).toContain('pg0-data/personal-memory')
-      expect(manifest.files.map((file) => file.path), form.name).toContain(
-        'pg0-data/personal-memory/base/personal.bin',
-      )
+      expect(
+        manifest.files.map((file) => file.path),
+        form.name,
+      ).toContain('pg0-data/personal-memory/base/personal.bin')
       expect(
         readFileSync(
           join(fixture.backupDir, 'pg0-data', 'personal-memory', 'base', 'personal.bin'),
