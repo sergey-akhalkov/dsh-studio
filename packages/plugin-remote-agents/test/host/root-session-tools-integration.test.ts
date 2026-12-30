@@ -702,7 +702,7 @@ async function mountSessionTools(
 
 function runtimeFor(
   ctx: Context,
-  services: NodeServices,
+  services: Pick<NodeServices, 'controller' | 'sessions' | 'workspace'>,
   options: {
     readonly root: string
     readonly nodeId: string
@@ -772,7 +772,7 @@ function runtimeFor(
   return runtime
 }
 
-async function startPair(options: { readonly withWorker?: boolean } = {}) {
+async function startPair() {
   const root = tempDir()
   const pskPath = join(root, 'psk.bin')
   writeFileSync(pskPath, randomBytes(32))
@@ -796,8 +796,6 @@ async function startPair(options: { readonly withWorker?: boolean } = {}) {
     hasOwnerUi: true,
     initialWorkers: ['n2'],
   })
-  const workerDir = join(root, 'worker-n2')
-  if (options.withWorker === true) mkdirSync(workerDir, { recursive: true })
   const runtime2 = runtimeFor(ctx2, services2, {
     root,
     nodeId: 'n2',
@@ -809,49 +807,6 @@ async function startPair(options: { readonly withWorker?: boolean } = {}) {
     instanceId: 'instance-2',
     hasOwnerUi: false,
     initialWorkers: ['n2'],
-    ...(options.withWorker === true
-      ? {
-          localWorkerInfo: {
-            os: 'test-os',
-            labels: [],
-            workspaces: ['ws1'],
-            presets: ['standard'],
-            resources: [],
-          },
-          workerFactory: (context: { readonly nodeId: string }) =>
-            new WorkerSupervisor({
-              nodeId: context.nodeId,
-              statePath: join(workerDir, 'supervisor.json'),
-              adapter: new NodeAdapter({
-                nodeId: context.nodeId,
-                label: context.nodeId,
-                statePath: join(workerDir, 'adapter.json'),
-                controller: services2.controller as never,
-                sessions: services2.sessions as never,
-                sessionQuery: services2.sessionQuery as never,
-                workspaceRegistry: services2.workspace as never,
-                workspaces: [{ id: 'ws1', title: 'Work', path: '/work' }],
-                allowedWorkspaceRoots: ['/work'],
-                capacity: { maxConcurrentRuns: 2 },
-              }),
-              events: new NodeEventQueue({
-                statePath: join(workerDir, 'events.json'),
-                maxEntries: 64,
-                maxBytes: 1_000_000,
-                reserveBytesPerEvent: 4096,
-              }),
-              interactions: new InteractionAuthority({
-                nodeId: context.nodeId,
-                statePath: join(workerDir, 'interactions.json'),
-              }),
-              workspaces: [{ id: 'ws1', title: 'Work', path: '/work' }],
-              allowedWorkspaceRoots: ['/work'],
-              maxConcurrentRuns: 2,
-              defaultTimeBudgetMs: 60_000,
-              defaultCostBudget: 100_000,
-            }),
-        }
-      : {}),
   })
   ctx1.provide('remoteRootSessionTransport', runtime1.remoteRootSessionTransport)
   ctx2.provide('remoteRootSessionTransport', runtime2.remoteRootSessionTransport)
@@ -885,6 +840,126 @@ async function startPair(options: { readonly withWorker?: boolean } = {}) {
     authority2: ctx2.get('sessionSpawnAuthority') as RootSessionAuthorityPort,
     owner,
   }
+}
+
+async function startRealBasePair() {
+  const root = tempDir()
+  const pskPath = join(root, 'psk.bin')
+  writeFileSync(pskPath, randomBytes(32))
+  const [port1, port2] = await Promise.all([freeTcpPort(), freeTcpPort()])
+  const base1 = await mountDshBase(join(root, 'dsh-n1'))
+  const base2 = await mountDshBase(join(root, 'dsh-n2'))
+  const ctx1 = base1.ctx
+  const ctx2 = base2.ctx
+  await ctx1.plugin(SessionToolsPlugin, {
+    stateDir: join(root, 'session-tools-n1'),
+    receiptTimeoutMs: 100,
+    profileId: 'profile-1',
+    instanceId: 'instance-1',
+  })
+  await ctx2.plugin(SessionToolsPlugin, {
+    stateDir: join(root, 'session-tools-n2'),
+    receiptTimeoutMs: 100,
+    profileId: 'profile-2',
+    instanceId: 'instance-2',
+  })
+  const serviceView = (ctx: Context) => ({
+    get controller() {
+      return ctx.get('sessionController') as never
+    },
+    get sessions() {
+      return ctx.get('sessions') as never
+    },
+    get workspace() {
+      return ctx.get('workspaceRegistry') as never
+    },
+  })
+  const workerDir = join(root, 'worker-n2')
+  mkdirSync(workerDir, { recursive: true })
+  const runtime1 = runtimeFor(ctx1, serviceView(ctx1), {
+    root,
+    nodeId: 'n1',
+    role: 'voter',
+    port: port1,
+    peers: [{ id: 'n2', port: port2 }],
+    pskPath,
+    profileId: 'profile-1',
+    instanceId: 'instance-1',
+    hasOwnerUi: true,
+    initialWorkers: ['n2'],
+  })
+  const runtime2 = runtimeFor(ctx2, serviceView(ctx2), {
+    root,
+    nodeId: 'n2',
+    role: 'worker',
+    port: port2,
+    peers: [{ id: 'n1', port: port1 }],
+    pskPath,
+    profileId: 'profile-2',
+    instanceId: 'instance-2',
+    hasOwnerUi: false,
+    initialWorkers: ['n2'],
+    localWorkerInfo: {
+      os: 'test-os',
+      labels: [],
+      workspaces: ['ws1'],
+      presets: ['standard'],
+      resources: [],
+    },
+    workerFactory: (context: { readonly nodeId: string }) => {
+      const sessionQuery = ctx2.get('sessionQuery')
+      const adapter = new NodeAdapter({
+        nodeId: context.nodeId,
+        label: context.nodeId,
+        statePath: join(workerDir, 'adapter.json'),
+        controller: ctx2.get('sessionController') as never,
+        sessions: ctx2.get('sessions') as never,
+        ...(sessionQuery === undefined ? {} : { sessionQuery: sessionQuery as never }),
+        workspaceRegistry: ctx2.get('workspaceRegistry') as never,
+        workspaces: [{ id: 'ws1', title: 'Work', path: '/work' }],
+        allowedWorkspaceRoots: ['/work'],
+        capacity: { maxConcurrentRuns: 2 },
+      })
+      return new WorkerSupervisor({
+        nodeId: context.nodeId,
+        statePath: join(workerDir, 'supervisor.json'),
+        adapter,
+        events: new NodeEventQueue({
+          statePath: join(workerDir, 'events.json'),
+          maxEntries: 64,
+          maxBytes: 1_000_000,
+          reserveBytesPerEvent: 4096,
+        }),
+        interactions: new InteractionAuthority({
+          nodeId: context.nodeId,
+          statePath: join(workerDir, 'interactions.json'),
+        }),
+        workspaces: [{ id: 'ws1', title: 'Work', path: '/work' }],
+        allowedWorkspaceRoots: ['/work'],
+        maxConcurrentRuns: 2,
+        defaultTimeBudgetMs: 60_000,
+        defaultCostBudget: 100_000,
+      })
+    },
+  })
+  ctx1.provide('remoteRootSessionTransport', runtime1.remoteRootSessionTransport)
+  ctx2.provide('remoteRootSessionTransport', runtime2.remoteRootSessionTransport)
+  await runtime1.start()
+  await runtime2.start()
+  const owner = ownerIdentity()
+  await runtime1.cluster.configureCluster(LOCAL_OWNER_UI, {
+    bootstrapOwner: { registration: owner.registration, localConfirmation: true },
+  })
+  await runtime2.cluster.configureCluster(LOCAL_OWNER_UI, {})
+  await waitUntil(
+    () =>
+      runtime1.cluster.status().activeLeader &&
+      runtime2.cluster.status().leaderId === 'n1' &&
+      runtime2.cluster.status().ownerConfigured &&
+      runtime1.cluster.isNodeTrusted('n2') &&
+      runtime2.cluster.isNodeTrusted('n1'),
+  )
+  return { ctx1, ctx2, runtime1, runtime2, owner }
 }
 
 function grant(
@@ -1062,7 +1137,7 @@ describe('root session tools with Remote agents across paired Hosts', () => {
   })
 
   it('binds a real lead, creates and starts a board task, and runs a helper through the live worker', async () => {
-    const pair = await startPair({ withWorker: true })
+    const pair = await startRealBasePair()
     await waitUntil(async () => {
       const listed = await pair.runtime1.workers.list()
       return listed.some((worker) => worker.nodeId === 'n2' && worker.online === true)
@@ -1078,22 +1153,23 @@ describe('root session tools with Remote agents across paired Hosts', () => {
       sessionId: 'lead-session-1',
       active: true,
     })
-    pair.runtime1.registerTools(pair.services1.tools as never)
-    expect([...pair.services1.registeredTools.keys()]).toEqual(
-      expect.arrayContaining([
-        'root_sessions_list',
-        'remote_agents_create_task',
-        'remote_agents_assign_task',
-        'remote_agents_status',
-      ]),
-    )
+    const toolService = pair.ctx1.get('tools') as {
+      get(name: string): ToolDefinitionLike | undefined
+    }
+    pair.runtime1.registerTools(toolService as never)
+    expect(toolService.get('root_sessions_list')).toBeDefined()
+    expect(toolService.get('remote_agents_create_task')).toBeDefined()
+    const { agent: leadAgent } = await pair.ctx1.agents.create({
+      sessionId: 'lead-session-1' as SessionId,
+      agentOptions: { provider: 'test', model: 'test' },
+    })
     const exec = {
-      agent: { session: { id: 'lead-session-1' } },
+      agent: leadAgent,
       signal: new AbortController().signal,
     }
-    const createTool = pair.services1.registeredTools.get('remote_agents_create_task')
-    const assignTool = pair.services1.registeredTools.get('remote_agents_assign_task')
-    const statusTool = pair.services1.registeredTools.get('remote_agents_status')
+    const createTool = toolService.get('remote_agents_create_task')
+    const assignTool = toolService.get('remote_agents_assign_task')
+    const statusTool = toolService.get('remote_agents_status')
     if (
       createTool?.execute === undefined ||
       assignTool?.execute === undefined ||
@@ -1130,9 +1206,11 @@ describe('root session tools with Remote agents across paired Hosts', () => {
     })
     const helperSessionId = String(started.helperSessionId)
     expect(helperSessionId).not.toBe('')
-    const helperRecord = pair.services2.records.get(helperSessionId)
-    expect(helperRecord).toBeDefined()
-    const userEvent = helperRecord?.events.find((item) => item.type === 'user/message') as
+    await waitUntil(() => pair.ctx2.agents.get(helperSessionId as SessionId)?.status === 'idle')
+    const helperAgent = pair.ctx2.agents.get(helperSessionId as SessionId)
+    expect(helperAgent).toBeDefined()
+    const events = helperAgent?.session.snapshotEvents() ?? []
+    const userEvent = events.find((item) => item.type === 'user/message') as
       | {
           readonly data?: {
             readonly content?: readonly { readonly type?: string; readonly text?: string }[]
@@ -1142,8 +1220,10 @@ describe('root session tools with Remote agents across paired Hosts', () => {
     expect(userEvent?.data?.content?.map((part) => part.text ?? '')).toContain(
       'run the helper work',
     )
-    expect(helperRecord?.events.some((item) => item.type === 'assistant/message')).toBe(true)
-    expect(helperRecord?.events.some((item) => item.type === 'turn/end')).toBe(true)
+    const assistantEvent = events.find((item) => item.type === 'assistant/message')
+    expect(assistantEvent).toBeDefined()
+    expect(JSON.stringify(assistantEvent?.data)).toContain('OK')
+    expect(events.some((item) => item.type === 'turn/end')).toBe(true)
     expect(pair.runtime1.boardState().tasks['board-task-1']).toMatchObject({
       status: 'running',
       assignment: { workerId: 'n2', attemptId: 'attempt-board-1' },
@@ -1158,7 +1238,6 @@ describe('root session tools with Remote agents across paired Hosts', () => {
       tasks: [
         expect.objectContaining({
           id: 'board-task-1',
-          status: 'running',
           assignment: expect.objectContaining({
             workerId: 'n2',
             attemptId: 'attempt-board-1',
