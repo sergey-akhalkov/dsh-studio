@@ -931,4 +931,41 @@ describe('SessionSpawnAuthority managed-child provenance', () => {
     expect(after.managedChildStateError()).toBe('managed-child-state-pending')
     expect(after.isManagedChild('session-new-actual')).toBe(true)
   })
+
+  it('makes dispose terminal for every grant-creation and reactivation entry', () => {
+    const authority = new SessionSpawnAuthority({ now: () => 1_000 })
+    authority.setGuardActive(true)
+    authority.setPolicy(policy())
+    authority.approvePolicy('task-1')
+    authority.dispose()
+    expect(authority.isDisposed()).toBe(true)
+    const disposed = expect.objectContaining({ code: 'session-service-unavailable' })
+    expect(() => authority.grant(limits())).toThrowError(disposed)
+    expect(() => authority.revoke('s1')).toThrowError(disposed)
+    expect(() =>
+      authority.reserveSpawn({
+        callerSessionId: 's1',
+        requestId: 'after-dispose',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        activeChildren: 0,
+      }),
+    ).toThrowError(disposed)
+    expect(() => authority.completeSpawn('after-dispose', { outcome: 'refused' })).toThrowError(
+      disposed,
+    )
+    expect(() => authority.setGuardActive(true)).toThrowError(disposed)
+    expect(() => authority.setPolicy(policy())).toThrowError(disposed)
+    expect(() => authority.approvePolicy('task-1')).toThrowError(disposed)
+    expect(() => authority.suspendPolicy('task-1')).toThrowError(disposed)
+    expect(() => authority.clearPolicy('task-1')).toThrowError(disposed)
+    expect(() =>
+      authority.attachAutomationGrant({
+        taskId: 'task-1',
+        sessionId: 'automation-session',
+        occurrenceKey: 'msg-1',
+      }),
+    ).toThrowError(disposed)
+    expect(authority.getGrant('automation-session')).toBeUndefined()
+  })
 })

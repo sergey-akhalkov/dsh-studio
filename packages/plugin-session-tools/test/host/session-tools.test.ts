@@ -902,3 +902,19 @@ describe('SessionToolsHost', () => {
     dispose()
   })
 })
+
+describe('SessionToolsHost disposal', () => {
+  it('does not create a session when the authority is disposed after reservation', async () => {
+    const h = makeHarness()
+    const original = h.authority.reserveSpawn.bind(h.authority)
+    vi.spyOn(h.authority, 'reserveSpawn').mockImplementation((input) => {
+      const result = original(input)
+      h.authority.dispose()
+      return result
+    })
+    await expect(
+      h.host.spawn('caller', { workspaceId: 'ws1', requestId: 'disposed-mid-spawn' }),
+    ).rejects.toMatchObject({ code: 'session-service-unavailable' })
+    expect(h.createdRequests).toEqual([])
+  })
+})

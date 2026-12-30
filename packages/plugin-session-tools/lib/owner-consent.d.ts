@@ -68,7 +68,9 @@ export declare class OwnerConsentService {
     constructor(options: OwnerConsentServiceOptions);
     private spawnInput;
     spawnFromTool(exec: unknown, input: OwnerConsentSpawnInput): Promise<SpawnOutcome>;
-    private assertConsentEligible;
+    private assertSyncConsentEligible;
+    private assertRequestLive;
+    private revalidateConsentEligible;
     view(sessionId: string): OwnerAccessView | null;
     revoke(sessionId: string): boolean;
     dispose(): void;

@@ -47,6 +47,7 @@ export declare class SessionSpawnAuthority {
     getActiveGrant(sessionId: string): GrantView | undefined;
     hasActiveGrant(sessionId: string): boolean;
     nowMs(): number;
+    isDisposed(): boolean;
     isManagedChild(sessionId: string): boolean;
     managedChildStateError(): string | undefined;
     listGrants(): readonly GrantView[];

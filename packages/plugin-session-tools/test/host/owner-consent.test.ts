@@ -565,6 +565,145 @@ describe('owner consent at spawn', () => {
   })
 })
 
+describe('owner consent race guards', () => {
+  function degradeProvenance(h: ReturnType<typeof makeHarness>): void {
+    h.authority.grant(
+      grant(10_000_000, {
+        sessionId: 'other',
+        allowedNodeIds: ['local'],
+        allowedWorkspaceIds: ['ws1'],
+        maxTotalSpawns: 1,
+      }),
+    )
+    const reserved = h.authority.reserveSpawn({
+      callerSessionId: 'other',
+      requestId: 'unknown-race',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      activeChildren: 0,
+    })
+    if (reserved.kind !== 'reserved') throw new Error('expected reservation')
+    h.authority.completeSpawn('unknown-race', { outcome: 'unknown' })
+  }
+
+  function markManagedChild(h: ReturnType<typeof makeHarness>): void {
+    h.authority.grant(
+      grant(10_000_000, {
+        sessionId: 'parent-race',
+        allowedNodeIds: ['local'],
+        allowedWorkspaceIds: ['ws1'],
+        maxTotalSpawns: 1,
+      }),
+    )
+    const reserved = h.authority.reserveSpawn({
+      callerSessionId: 'parent-race',
+      requestId: 'child-race',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      activeChildren: 0,
+    })
+    if (reserved.kind !== 'reserved') throw new Error('expected reservation')
+    h.authority.completeSpawn('child-race', { outcome: 'accepted', sessionId: 'caller' })
+  }
+
+  it.each([
+    ['metadata', 'provenance', 'owner-consent-unavailable'],
+    ['metadata', 'managed-child', 'grant-required'],
+    ['target', 'provenance', 'owner-consent-unavailable'],
+    ['target', 'managed-child', 'grant-required'],
+  ] as const)(
+    'revalidates when %s verification observes a %s change',
+    async (phase, kind, expectedCode) => {
+      const h = makeHarness()
+      const mutate = (): void => {
+        if (kind === 'provenance') degradeProvenance(h)
+        else markManagedChild(h)
+      }
+      if (phase === 'metadata') {
+        const original = h.host.sessionBinding.bind(h.host)
+        vi.spyOn(h.host, 'sessionBinding').mockImplementation(async (sessionId) => {
+          const binding = await original(sessionId)
+          mutate()
+          return binding
+        })
+      } else {
+        const original = h.host.resolveConsentTarget.bind(h.host)
+        vi.spyOn(h.host, 'resolveConsentTarget').mockImplementation(async (input) => {
+          const target = await original(input)
+          mutate()
+          return target
+        })
+      }
+      h.setAsk(allow)
+      await expect(h.spawn({ workspaceId: 'ws1' })).rejects.toMatchObject({ code: expectedCode })
+      expect(h.ask).not.toHaveBeenCalled()
+      expect(h.authority.getGrant('caller')).toBeUndefined()
+      expect(h.createRequests).toEqual([])
+    },
+  )
+
+  it('aborts before issuing authority when the caller cancels during post-approval metadata', async () => {
+    const h = makeHarness()
+    const controller = new AbortController()
+    let bindingCalls = 0
+    const original = h.host.sessionBinding.bind(h.host)
+    vi.spyOn(h.host, 'sessionBinding').mockImplementation(async (sessionId) => {
+      const binding = await original(sessionId)
+      bindingCalls += 1
+      if (bindingCalls === 2) controller.abort()
+      return binding
+    })
+    h.setAsk(allow)
+    await expect(
+      h.spawn({ workspaceId: 'ws1' }, { ...h.execFor(), signal: controller.signal }),
+    ).rejects.toMatchObject({ code: 'owner-consent-cancelled' })
+    expect(h.authority.getGrant('caller')).toBeUndefined()
+    expect(h.createRequests).toEqual([])
+  })
+
+  it('preserves a grant that becomes active during the approval wait instead of replacing it', async () => {
+    const h = makeHarness()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    h.setAsk(async (request) => {
+      await gate
+      return allow(request)
+    })
+    const pending = h.spawn({ workspaceId: 'ws1' })
+    await vi.waitFor(() => expect(h.ask).toHaveBeenCalledTimes(1))
+    h.authority.grant(
+      grant(10_000_000, {
+        allowedNodeIds: ['local'],
+        allowedWorkspaceIds: ['ws2'],
+        maxActiveChildren: 5,
+        maxTotalSpawns: 2,
+        maxSpawnsPerMinute: 2,
+        campaign: 'concurrent',
+      }),
+    )
+    await expect(
+      h.host.spawn('caller', { workspaceId: 'ws2', requestId: 'concurrent-spawn' }),
+    ).resolves.toMatchObject({ outcome: 'accepted' })
+    expect(h.authority.getGrant('caller')).toMatchObject({
+      campaign: 'concurrent',
+      allowedWorkspaceIds: ['ws2'],
+      maxTotalSpawns: 2,
+      totalSpawns: 1,
+    })
+    release()
+    await expect(pending).rejects.toMatchObject({ code: 'target-not-allowed' })
+    expect(h.authority.getGrant('caller')).toMatchObject({
+      campaign: 'concurrent',
+      allowedWorkspaceIds: ['ws2'],
+      maxTotalSpawns: 2,
+      totalSpawns: 1,
+    })
+    expect(h.createRequests).toHaveLength(1)
+  })
+})
+
 describe('owner consent managed-child boundaries', () => {
   it('refuses a spawned child with a controller-returned nonmatching id after reload', async () => {
     const first = makeHarness({ createActualId: () => 'session-custom-child-1' })

@@ -87,6 +87,10 @@ function nonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim() !== ''
 }
 
+function isAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted ?? false
+}
+
 function liveAgent(exec: unknown): LiveAgent | undefined {
   if (!isRecord(exec)) return undefined
   const agent = exec.agent
@@ -103,7 +107,10 @@ function callerOf(exec: unknown): string {
   const agent = liveAgent(exec)
   if (agent !== undefined) {
     if (nonEmptyString(exec.sessionId) && exec.sessionId.trim() !== agent.sessionId) {
-      throw new SessionToolsError('unauthenticated', 'the caller session does not match the live agent')
+      throw new SessionToolsError(
+        'unauthenticated',
+        'the caller session does not match the live agent',
+      )
     }
     return agent.sessionId
   }
@@ -118,14 +125,22 @@ function questionErrorCode(error: unknown): string | undefined {
 function mapQuestionError(error: unknown): SessionToolsError {
   const code = questionErrorCode(error)
   if (code === 'ASK_ABORTED' || code === 'ASK_TIMED_OUT') {
-    return new SessionToolsError('owner-consent-cancelled', 'the owner consent request was cancelled', {
-      cause: error,
-    })
+    return new SessionToolsError(
+      'owner-consent-cancelled',
+      'the owner consent request was cancelled',
+      {
+        cause: error,
+      },
+    )
   }
   if (code === 'DELEGATED_CALLER') {
-    return new SessionToolsError('grant-required', 'delegated sessions cannot request owner consent', {
-      cause: error,
-    })
+    return new SessionToolsError(
+      'grant-required',
+      'delegated sessions cannot request owner consent',
+      {
+        cause: error,
+      },
+    )
   }
   return new SessionToolsError('owner-consent-unavailable', 'owner approval is unavailable', {
     cause: error,
@@ -139,7 +154,10 @@ function isExactAllow(result: unknown): boolean {
   const answer = result.answers[0]
   if (!isRecord(answer)) return false
   if (answer.id !== OWNER_CONSENT_QUESTION_ID) return false
-  if (answer.custom !== undefined && (typeof answer.custom !== 'string' || answer.custom.trim() !== '')) {
+  if (
+    answer.custom !== undefined &&
+    (typeof answer.custom !== 'string' || answer.custom.trim() !== '')
+  ) {
     return false
   }
   return (
@@ -221,7 +239,10 @@ export class OwnerConsentService {
       return await this.host.spawn(caller, this.spawnInput(input), signal)
     }
     if (this.authority.isManagedChild(caller)) {
-      throw new SessionToolsError('grant-required', 'managed child sessions cannot request owner consent')
+      throw new SessionToolsError(
+        'grant-required',
+        'managed child sessions cannot request owner consent',
+      )
     }
     const live = liveAgent(exec)
     if (live === undefined || live.sessionId !== caller) {
@@ -230,7 +251,12 @@ export class OwnerConsentService {
         'a live calling agent is required for owner consent',
       )
     }
-    await this.assertConsentEligible(caller)
+    if (isAborted(signal)) {
+      throw new SessionToolsError(
+        'owner-consent-cancelled',
+        'the owner consent request was cancelled',
+      )
+    }
     if (this.pending.has(caller)) {
       throw new SessionToolsError(
         'owner-consent-pending',
@@ -244,10 +270,20 @@ export class OwnerConsentService {
         ...(input.nodeId === undefined ? {} : { nodeId: input.nodeId }),
         workspaceId: input.workspaceId,
       })
+      await this.revalidateConsentEligible(caller, controller, signal)
       const questions = this.userQuestions?.()
       if (questions === undefined || typeof questions.ask !== 'function') {
-        throw new SessionToolsError('owner-consent-unavailable', 'no human approval service is available')
+        throw new SessionToolsError(
+          'owner-consent-unavailable',
+          'no human approval service is available',
+        )
       }
+      if (this.authority.getActiveGrant(caller) !== undefined) {
+        this.assertRequestLive(caller, controller, signal)
+        return await this.host.spawn(caller, this.spawnInput(input), signal)
+      }
+      this.assertRequestLive(caller, controller, signal)
+      this.assertSyncConsentEligible(caller)
       let result: UserQuestionsAnswerLike
       try {
         result = await questions.ask({
@@ -256,7 +292,7 @@ export class OwnerConsentService {
           questions: [ownerQuestion(target)],
         })
       } catch (error) {
-        if (controller.signal.aborted || this.disposed) {
+        if (controller.signal.aborted || this.disposed || isAborted(signal)) {
           throw new SessionToolsError(
             'owner-consent-cancelled',
             'the owner consent request was cancelled',
@@ -265,16 +301,18 @@ export class OwnerConsentService {
         }
         throw mapQuestionError(error)
       }
-      if (controller.signal.aborted || this.disposed || this.pending.get(caller) !== controller) {
-        throw new SessionToolsError(
-          'owner-consent-cancelled',
-          'the owner consent request was cancelled',
-        )
-      }
+      this.assertRequestLive(caller, controller, signal)
       if (!isExactAllow(result)) {
         throw new SessionToolsError('owner-consent-denied', 'the owner did not allow spawn access')
       }
-      await this.assertConsentEligible(caller)
+      await this.revalidateConsentEligible(caller, controller, signal)
+      this.assertRequestLive(caller, controller, signal)
+      this.assertSyncConsentEligible(caller)
+      if (this.authority.getActiveGrant(caller) !== undefined) {
+        return await this.host.spawn(caller, this.spawnInput(input), signal)
+      }
+      this.assertRequestLive(caller, controller, signal)
+      this.assertSyncConsentEligible(caller)
       const grant: OwnerGrantRequest = {
         sessionId: caller,
         operations: [...ROOT_SESSION_OPERATIONS],
@@ -298,12 +336,15 @@ export class OwnerConsentService {
     }
   }
 
-  private async assertConsentEligible(caller: string): Promise<void> {
+  private assertSyncConsentEligible(caller: string): void {
     if (this.disposed) {
       throw new SessionToolsError('owner-consent-unavailable', 'owner consent is no longer active')
     }
     if (this.authority.isManagedChild(caller)) {
-      throw new SessionToolsError('grant-required', 'managed child sessions cannot request owner consent')
+      throw new SessionToolsError(
+        'grant-required',
+        'managed child sessions cannot request owner consent',
+      )
     }
     const provenanceError = this.authority.managedChildStateError()
     if (provenanceError !== undefined) {
@@ -312,10 +353,35 @@ export class OwnerConsentService {
         `owner consent is disabled because child provenance is unavailable (${provenanceError})`,
       )
     }
-    const binding = await this.host.sessionBinding(caller)
-    if (this.disposed) {
-      throw new SessionToolsError('owner-consent-unavailable', 'owner consent is no longer active')
+  }
+
+  private assertRequestLive(
+    caller: string,
+    controller: AbortController,
+    signal: AbortSignal | undefined,
+  ): void {
+    if (
+      this.disposed ||
+      controller.signal.aborted ||
+      isAborted(signal) ||
+      this.pending.get(caller) !== controller
+    ) {
+      throw new SessionToolsError(
+        'owner-consent-cancelled',
+        'the owner consent request was cancelled',
+      )
     }
+  }
+
+  private async revalidateConsentEligible(
+    caller: string,
+    controller: AbortController,
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    this.assertSyncConsentEligible(caller)
+    const binding = await this.host.sessionBinding(caller)
+    this.assertRequestLive(caller, controller, signal)
+    this.assertSyncConsentEligible(caller)
     if (binding === undefined) {
       throw new SessionToolsError(
         'owner-consent-unavailable',
@@ -323,7 +389,10 @@ export class OwnerConsentService {
       )
     }
     if (binding.origin === 'subagent' || (binding.delegationDepth ?? 0) > 0) {
-      throw new SessionToolsError('grant-required', 'subagent sessions cannot request owner consent')
+      throw new SessionToolsError(
+        'grant-required',
+        'subagent sessions cannot request owner consent',
+      )
     }
   }
 

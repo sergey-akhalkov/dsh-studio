@@ -577,6 +577,7 @@ export class SessionSpawnAuthority {
         return this.viewOf(grant);
     }
     revoke(sessionId) {
+        this.assertNotDisposed();
         const grant = this.grants.get(sessionId);
         if (grant === undefined)
             return false;
@@ -600,6 +601,9 @@ export class SessionSpawnAuthority {
     }
     nowMs() {
         return this.now();
+    }
+    isDisposed() {
+        return this.disposed;
     }
     isManagedChild(sessionId) {
         return (this.lineages.has(sessionId) ||
@@ -907,6 +911,7 @@ export class SessionSpawnAuthority {
         return outcome;
     }
     setGuardActive(active) {
+        this.assertNotDisposed();
         if (active) {
             this.guardActive = true;
             return;
@@ -952,6 +957,7 @@ export class SessionSpawnAuthority {
         return true;
     }
     setPolicy(input) {
+        this.assertNotDisposed();
         this.assertPolicyStore();
         if (!this.isGuardActive()) {
             throw new SessionToolsError('schedule-guard-unavailable', 'the Schedule edit guard is not installed; Automation policies are inactive');
@@ -980,6 +986,7 @@ export class SessionSpawnAuthority {
         return policyView(record);
     }
     approvePolicy(taskId) {
+        this.assertNotDisposed();
         this.assertPolicyStore();
         if (!this.isGuardActive()) {
             throw new SessionToolsError('schedule-guard-unavailable', 'the Schedule edit guard is not installed; Automation policies are inactive');
@@ -1011,6 +1018,7 @@ export class SessionSpawnAuthority {
         return policyView(updated);
     }
     suspendPolicy(taskId, reason) {
+        this.assertNotDisposed();
         this.assertPolicyStore();
         if (!nonEmptyString(taskId))
             throw invalid('taskId is required');
@@ -1031,6 +1039,7 @@ export class SessionSpawnAuthority {
         return policyView(updated);
     }
     clearPolicy(taskId) {
+        this.assertNotDisposed();
         this.assertPolicyStore();
         const policy = this.policies.get(taskId);
         if (policy === undefined)
@@ -1058,6 +1067,7 @@ export class SessionSpawnAuthority {
         return [...this.policies.values()].map((policy) => policyView(policy));
     }
     attachAutomationGrant(request) {
+        this.assertNotDisposed();
         if (this.policyStoreError !== undefined) {
             throw new SessionToolsError(this.policyStoreError, 'owner Automation policy state is unavailable');
         }

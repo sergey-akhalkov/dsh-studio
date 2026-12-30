@@ -124,7 +124,8 @@ function normalizePendingIntent(value: unknown): PendingSpawnIntent {
   const workspaceId = value.workspaceId
   const reservationSessionId = value.reservationSessionId
   if (!nonEmptyString(requestId)) throw invalid('stored spawn intent requestId is invalid')
-  if (!nonEmptyString(callerSessionId)) throw invalid('stored spawn intent callerSessionId is invalid')
+  if (!nonEmptyString(callerSessionId))
+    throw invalid('stored spawn intent callerSessionId is invalid')
   if (!nonEmptyString(nodeId)) throw invalid('stored spawn intent nodeId is invalid')
   if (!nonEmptyString(workspaceId)) throw invalid('stored spawn intent workspaceId is invalid')
   if (!nonEmptyString(reservationSessionId)) {
@@ -718,6 +719,7 @@ export class SessionSpawnAuthority {
   }
 
   revoke(sessionId: string): boolean {
+    this.assertNotDisposed()
     const grant = this.grants.get(sessionId)
     if (grant === undefined) return false
     if (grant.revoked) return false
@@ -742,6 +744,10 @@ export class SessionSpawnAuthority {
 
   nowMs(): number {
     return this.now()
+  }
+
+  isDisposed(): boolean {
+    return this.disposed
   }
 
   isManagedChild(sessionId: string): boolean {
@@ -1081,6 +1087,7 @@ export class SessionSpawnAuthority {
   }
 
   setGuardActive(active: boolean): void {
+    this.assertNotDisposed()
     if (active) {
       this.guardActive = true
       return
@@ -1124,6 +1131,7 @@ export class SessionSpawnAuthority {
   }
 
   setPolicy(input: OwnerAutomationPolicyRequest): AutomationPolicyView {
+    this.assertNotDisposed()
     this.assertPolicyStore()
     if (!this.isGuardActive()) {
       throw new SessionToolsError(
@@ -1153,6 +1161,7 @@ export class SessionSpawnAuthority {
   }
 
   approvePolicy(taskId: string): AutomationPolicyView {
+    this.assertNotDisposed()
     this.assertPolicyStore()
     if (!this.isGuardActive()) {
       throw new SessionToolsError(
@@ -1186,6 +1195,7 @@ export class SessionSpawnAuthority {
   }
 
   suspendPolicy(taskId: string, reason?: string): AutomationPolicyView {
+    this.assertNotDisposed()
     this.assertPolicyStore()
     if (!nonEmptyString(taskId)) throw invalid('taskId is required')
     const policy = this.policies.get(taskId)
@@ -1206,6 +1216,7 @@ export class SessionSpawnAuthority {
   }
 
   clearPolicy(taskId: string): boolean {
+    this.assertNotDisposed()
     this.assertPolicyStore()
     const policy = this.policies.get(taskId)
     if (policy === undefined) return false
@@ -1232,6 +1243,7 @@ export class SessionSpawnAuthority {
   }
 
   attachAutomationGrant(request: AttachAutomationGrantRequest): GrantView | undefined {
+    this.assertNotDisposed()
     if (this.policyStoreError !== undefined) {
       throw new SessionToolsError(
         this.policyStoreError,
@@ -1305,7 +1317,10 @@ export class SessionSpawnAuthority {
 
   private assertNotDisposed(): void {
     if (this.disposed) {
-      throw new SessionToolsError('session-service-unavailable', 'the session spawn authority is disposed')
+      throw new SessionToolsError(
+        'session-service-unavailable',
+        'the session spawn authority is disposed',
+      )
     }
   }
 }

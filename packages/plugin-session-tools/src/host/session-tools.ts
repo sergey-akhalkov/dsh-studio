@@ -820,6 +820,12 @@ export class SessionToolsHost implements RootSessionToolsService {
       })
     })
     if (reserved.kind === 'replay') return reserved.outcome
+    if (this.authority.isDisposed()) {
+      throw new SessionToolsError(
+        'session-service-unavailable',
+        'the session spawn authority is disposed',
+      )
+    }
     const reservation = reserved.reservation
     if (remote) {
       try {

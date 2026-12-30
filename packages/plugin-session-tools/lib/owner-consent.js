@@ -6,6 +6,9 @@ function isRecord(value) {
 function nonEmptyString(value) {
     return typeof value === 'string' && value.trim() !== '';
 }
+function isAborted(signal) {
+    return signal?.aborted ?? false;
+}
 function liveAgent(exec) {
     if (!isRecord(exec))
         return undefined;
@@ -58,7 +61,8 @@ function isExactAllow(result) {
         return false;
     if (answer.id !== OWNER_CONSENT_QUESTION_ID)
         return false;
-    if (answer.custom !== undefined && (typeof answer.custom !== 'string' || answer.custom.trim() !== '')) {
+    if (answer.custom !== undefined &&
+        (typeof answer.custom !== 'string' || answer.custom.trim() !== '')) {
         return false;
     }
     return (Array.isArray(answer.selected) &&
@@ -129,7 +133,9 @@ export class OwnerConsentService {
         if (live === undefined || live.sessionId !== caller) {
             throw new SessionToolsError('owner-consent-unavailable', 'a live calling agent is required for owner consent');
         }
-        await this.assertConsentEligible(caller);
+        if (isAborted(signal)) {
+            throw new SessionToolsError('owner-consent-cancelled', 'the owner consent request was cancelled');
+        }
         if (this.pending.has(caller)) {
             throw new SessionToolsError('owner-consent-pending', 'another owner consent request is already pending for this session');
         }
@@ -140,10 +146,17 @@ export class OwnerConsentService {
                 ...(input.nodeId === undefined ? {} : { nodeId: input.nodeId }),
                 workspaceId: input.workspaceId,
             });
+            await this.revalidateConsentEligible(caller, controller, signal);
             const questions = this.userQuestions?.();
             if (questions === undefined || typeof questions.ask !== 'function') {
                 throw new SessionToolsError('owner-consent-unavailable', 'no human approval service is available');
             }
+            if (this.authority.getActiveGrant(caller) !== undefined) {
+                this.assertRequestLive(caller, controller, signal);
+                return await this.host.spawn(caller, this.spawnInput(input), signal);
+            }
+            this.assertRequestLive(caller, controller, signal);
+            this.assertSyncConsentEligible(caller);
             let result;
             try {
                 result = await questions.ask({
@@ -153,18 +166,23 @@ export class OwnerConsentService {
                 });
             }
             catch (error) {
-                if (controller.signal.aborted || this.disposed) {
+                if (controller.signal.aborted || this.disposed || isAborted(signal)) {
                     throw new SessionToolsError('owner-consent-cancelled', 'the owner consent request was cancelled', { cause: error });
                 }
                 throw mapQuestionError(error);
             }
-            if (controller.signal.aborted || this.disposed || this.pending.get(caller) !== controller) {
-                throw new SessionToolsError('owner-consent-cancelled', 'the owner consent request was cancelled');
-            }
+            this.assertRequestLive(caller, controller, signal);
             if (!isExactAllow(result)) {
                 throw new SessionToolsError('owner-consent-denied', 'the owner did not allow spawn access');
             }
-            await this.assertConsentEligible(caller);
+            await this.revalidateConsentEligible(caller, controller, signal);
+            this.assertRequestLive(caller, controller, signal);
+            this.assertSyncConsentEligible(caller);
+            if (this.authority.getActiveGrant(caller) !== undefined) {
+                return await this.host.spawn(caller, this.spawnInput(input), signal);
+            }
+            this.assertRequestLive(caller, controller, signal);
+            this.assertSyncConsentEligible(caller);
             const grant = {
                 sessionId: caller,
                 operations: [...ROOT_SESSION_OPERATIONS],
@@ -189,7 +207,7 @@ export class OwnerConsentService {
                 this.pending.delete(caller);
         }
     }
-    async assertConsentEligible(caller) {
+    assertSyncConsentEligible(caller) {
         if (this.disposed) {
             throw new SessionToolsError('owner-consent-unavailable', 'owner consent is no longer active');
         }
@@ -200,10 +218,20 @@ export class OwnerConsentService {
         if (provenanceError !== undefined) {
             throw new SessionToolsError('owner-consent-unavailable', `owner consent is disabled because child provenance is unavailable (${provenanceError})`);
         }
-        const binding = await this.host.sessionBinding(caller);
-        if (this.disposed) {
-            throw new SessionToolsError('owner-consent-unavailable', 'owner consent is no longer active');
+    }
+    assertRequestLive(caller, controller, signal) {
+        if (this.disposed ||
+            controller.signal.aborted ||
+            isAborted(signal) ||
+            this.pending.get(caller) !== controller) {
+            throw new SessionToolsError('owner-consent-cancelled', 'the owner consent request was cancelled');
         }
+    }
+    async revalidateConsentEligible(caller, controller, signal) {
+        this.assertSyncConsentEligible(caller);
+        const binding = await this.host.sessionBinding(caller);
+        this.assertRequestLive(caller, controller, signal);
+        this.assertSyncConsentEligible(caller);
         if (binding === undefined) {
             throw new SessionToolsError('owner-consent-unavailable', 'the calling session could not be verified for owner consent');
         }
