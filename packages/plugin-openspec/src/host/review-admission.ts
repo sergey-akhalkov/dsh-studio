@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import type { Dirent } from 'node:fs'
 import { readFileSync } from 'node:fs'
 import { readdir, readFile } from 'node:fs/promises'
-import { join, relative } from 'node:path'
+import { basename, dirname, join, relative, resolve } from 'node:path'
 import { parse as parseYaml } from 'yaml'
 import { REVIEWER_TOOLS, type ReviewerId, reviewerCandidates } from './reviewers.js'
 
@@ -166,19 +166,33 @@ async function readOptional(file: string): Promise<Uint8Array | undefined> {
   }
 }
 
+function repositoryRootOf(start: string): string | undefined {
+  let current = resolve(start)
+  while (basename(current) !== 'openspec') {
+    const parent = dirname(current)
+    if (parent === current) return undefined
+    current = parent
+  }
+  return dirname(current)
+}
+
 function gitTrackedApproved(changeDir: string): Promise<string[] | null> {
-  return new Promise((resolve) => {
+  const root = repositoryRootOf(changeDir)
+  if (root === undefined) return Promise.resolve(null)
+  const prefix = `${relative(root, resolve(changeDir)).replaceAll('\\', '/')}/`
+  return new Promise((resolveResult) => {
     execFile(
       'git',
-      ['-C', changeDir, 'ls-files', '-z', '--', 'design/approved'],
-      { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 },
+      ['ls-files', '-z', '--', `${prefix}design/approved`],
+      { cwd: root, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 },
       (error, stdout) => {
-        if (error) resolve(null)
+        if (error) resolveResult(null)
         else
-          resolve(
+          resolveResult(
             String(stdout)
               .split('\0')
-              .filter((entry) => entry !== ''),
+              .filter((entry) => entry !== '')
+              .map((entry) => (entry.startsWith(prefix) ? entry.slice(prefix.length) : entry)),
           )
       },
     )

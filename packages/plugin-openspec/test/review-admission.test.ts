@@ -39,6 +39,30 @@ afterEach(() => {
 })
 
 describe('plan input digest', () => {
+  it('reads tracked approved files when the change directory exceeds the legacy Windows path limit', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-openspec-longpath-'))
+    temporary.push(root)
+    const changeDir = join(root, 'openspec', 'changes', 'n'.repeat(190))
+    mkdirSync(join(changeDir, 'specs', 'cap'), { recursive: true })
+    mkdirSync(join(changeDir, 'design', 'approved'), { recursive: true })
+    writeFileSync(join(changeDir, 'proposal.md'), '# Proposal\n')
+    writeFileSync(join(changeDir, 'design.md'), '# Design\n')
+    writeFileSync(join(changeDir, 'tasks.md'), '- [ ] 1.1 Do work\n')
+    writeFileSync(join(changeDir, 'specs', 'cap', 'spec.md'), '# Delta\n')
+    writeFileSync(join(changeDir, 'design', 'approved', 'approval.md'), 'approved\n')
+    const git = (...args: string[]): string =>
+      execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim()
+    git('init')
+    git('config', 'user.email', 'review-test@example.com')
+    git('config', 'user.name', 'Review Test')
+    git('config', 'core.longpaths', 'true')
+    git('add', '-A')
+    git('commit', '-m', 'plan')
+    const collection = await collectPlanInputs(changeDir)
+    expect(collection.complete).toBe(true)
+    expect(collection.files.has('design/approved/approval.md')).toBe(true)
+  })
+
   it('accepts only commit objects when reading the plan at a recorded commit', async () => {
     const root = mkdtempSync(join(tmpdir(), 'dsh-openspec-plan-merge-'))
     temporary.push(root)
