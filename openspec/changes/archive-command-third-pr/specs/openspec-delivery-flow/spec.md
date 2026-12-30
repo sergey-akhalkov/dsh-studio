@@ -116,8 +116,8 @@ It MUST NOT merge, auto-merge, push to main, tick unevidenced work or create dup
   merge commit, `release` released, `sync: true`, synchronized main specs, checked closeout tasks
   with evidence, and the change moved under `openspec/changes/archive/`
 - **AND** the agent does not merge the PR; the owner merges it
-- **AND** main shows Done-Done with all three PRs merged only after the archive PR merges, while
-  before merge main keeps the previous committed state
+- **AND** main shows Done-Done only after the archive PR merges, while before merge main keeps
+  the previous committed state
 
 #### Scenario: No self-recorded PR merge
 
@@ -131,10 +131,20 @@ It MUST NOT merge, auto-merge, push to main, tick unevidenced work or create dup
 
 #### Scenario: Idempotent retry and recovery
 
-- **WHEN** the command is repeated after a partial failure or a closed archive PR
-- **THEN** the agent resumes or reuses the existing archive branch or PR without creating a
+- **WHEN** the command is repeated after a partial failure, a failed push or a failed PR creation,
+  including after the change folder was already moved on the archive branch
+- **THEN** the agent resumes or reuses the existing archive branch or PR, verifies its final facts
+  and validation, pushes or updates it and reopens a closed PR when possible without creating a
   duplicate
-- **AND** when the change is already archived, it reports completion without creating another PR
+- **AND** when the change is already archived in fresh `origin/main`, it reports completion
+  without creating another PR
+
+#### Scenario: Unmerged archive branch is not completion
+
+- **WHEN** the change is archived only on a prepared branch or unmerged archive PR and fresh
+  `origin/main` still has the active change
+- **THEN** the agent does not report the change as completed in main and resumes that branch or PR
+- **AND** only the archive present in fresh `origin/main` counts as final completion
 
 #### Scenario: Failure or cancel leaves main unchanged
 
@@ -144,10 +154,10 @@ It MUST NOT merge, auto-merge, push to main, tick unevidenced work or create dup
 
 ### Requirement: Archive command binding and managed-write scope
 
-The review gate SHALL recognize `/openspec-archive-change <name>`, bind the session to that active
-change and spec-flow state, and keep existing managed-write safeguards unchanged. Archive
-preparation SHALL run on a fresh branch or worktree from `origin/main` and MUST NOT receive
-reviewer-routing guidance or require new lane or integration reviews for its documentation-only PR.
+The review gate SHALL recognize `/openspec-archive-change <name>` and bind an active named change
+without widening managed writes. Archive preparation SHALL run on a fresh branch or worktree and
+MUST NOT receive reviewer routing or require new implementation reviews for its documentation-only
+PR.
 
 #### Scenario: Explicit archive command binds the change
 
@@ -171,7 +181,17 @@ reviewer-routing guidance or require new lane or integration reviews for its doc
 
 - **WHEN** archive preparation starts
 - **THEN** the agent works on a separate branch or worktree from fresh `origin/main`
+- **AND** when an unmerged archive branch or PR already exists, it resumes that branch or PR
+  instead of creating a duplicate
 - **AND** main remains untouched until the owner merges the archive PR
+
+#### Scenario: Binding after an archive move
+
+- **WHEN** archive move removes the active change directory from the working branch
+- **THEN** clearing the session's active-change binding is expected and does not mark the change
+  complete
+- **AND** a repeat of the command checks fresh `origin/main` for final completion and otherwise
+  resumes the prepared archive branch/PR by branch and PR state
 
 #### Scenario: Documentation-only archive PR needs no new implementation review
 

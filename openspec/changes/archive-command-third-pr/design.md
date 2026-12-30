@@ -42,6 +42,7 @@ States and flows:
 | Error | A remaining task lacks evidence; nothing is changed or archived | [error.png](design/approved/states/error.png) |
 | Cancel/return | PR #3 closed without merge; main is unchanged and the command can be repeated | [cancel.png](design/approved/states/cancel.png) |
 | Narrow viewport | Fragment stacks without horizontal overflow | [narrow.png](design/approved/states/narrow.png) |
+| Panel Archive → draft (supporting path) | Active change panel action inserts the archive command into the composer without mutating | [panel-archive-action.png](design/approved/states/panel-archive-action.png), [panel-draft.png](design/approved/states/panel-draft.png) |
 
 The approved prototype uses synthetic demonstration data with one remaining closeout task (`2.8 Release verification`) to show verified task closure. Existing real changes may already have all tasks checked. Before PR #3 merges, the card in the main checkout shows the previous committed state; after merge it shows Done-Done.
 
@@ -61,7 +62,7 @@ Why a separate asset: Archive needs operational completion steps, not the whole 
 
 On an explicit `/openspec-archive-change <name>` invocation, the agent:
 
-1. Starts from fresh `origin/main` on a separate archive branch/worktree and binds the named active change.
+1. Starts from fresh `origin/main`. If the change is already archived in fresh `origin/main`, reports it as complete and creates nothing. Otherwise, if an unmerged archive branch or PR for this change already exists, resumes that branch/PR instead of starting over. A fresh active change starts on a separate archive branch/worktree and binds the named change.
 2. Verifies the implementation PR is merged and obtains its merge commit; verifies the confirmed release version and records `release`. Invocation is the owner's confirmation that the release was published and verified; the agent must not invent a missing version or infer release from branch/task state.
 3. Audits every unchecked task. Marks only closeout tasks whose completion is evidenced by the confirmed merge/release; if any implementation, review or verification task is incomplete or unevidenced, stops and reports it without ticking it.
 4. Synchronizes every delta spec into main specs with the official sync workflow, respecting accepted requirements from other changes; stops on conflict or validation failure.
@@ -69,13 +70,13 @@ On an explicit `/openspec-archive-change <name>` invocation, the agent:
 6. Archives the change using the official archive flow and validates main specs and the change state.
 7. Commits and pushes the archive branch and opens PR #3 with the change link, synced capabilities, closed tasks and evidence, release version, delivery record and validation results. The agent never merges or enables auto-merge.
 
-On preflight failure, the agent stops before opening a PR and leaves `main` unchanged. A failed or closed PR leaves the change active; repeating the command reuses the existing archive branch/PR when present and reports an already archived change as complete.
+On preflight failure, the agent stops before opening a PR and leaves `main` unchanged. A failed or closed PR leaves the change active in `main`. Repeating the command distinguishes two states: archive present in fresh `origin/main` means complete; archive present only on an unmerged branch/PR means resume that branch/PR, verify its final facts and validation, reopen a closed PR when possible and push/update it without creating a duplicate. It never treats an unmerged branch archive as complete.
 
 ### D4. Final delivery facts stay in schema 1
 
 No new delivery field is added. PR #3 cannot record its own merge commit, and no post-merge PR is added. Final confirmation in `main` is the presence of the archived change with final role facts and all tasks checked; `main` receives them atomically with PR #3's merge. The archive branch may display final state before PR #3 merges; this is an internal branch view, and `main` remains authoritative. This avoids a fourth PR and keeps `delivery.json` valid for existing readers.
 
-Done-Done copy changes from "both PRs are merged" to "all three PRs are merged ..." while its computed condition stays archive + `sync: true` + `release.released` + all tasks checked. Between implementation merge and archive merge, main still holds the previous committed record and can show Verify/Awaiting PR merge; the panel must not claim Done-Done early. Host git/forge merge detection is out of scope; this known lifecycle lag is the accepted cost of three PRs.
+Done-Done copy uses only confirmed schema-1 facts and does not assert a PR count: "Done-Done: implementation is merged, release is confirmed, specs synced and the change archived." This stays truthful for legacy two-PR records and the new three-PR cycle; the computed condition stays archive + `sync: true` + `release.released` + all tasks checked. Between implementation merge and archive merge, main still holds the previous committed record and can show Verify/Awaiting PR merge; the panel must not claim Done-Done early. Host git/forge merge detection is out of scope; this known lifecycle lag is the accepted cost of three PRs.
 
 ### D5. Evidence-based task closure
 
@@ -83,7 +84,7 @@ Archive invocation confirms release verification, not that every checkbox is don
 
 ### D6. Command binding without relaxing the gate
 
-Add `openspec-archive-change` to command binding recognition (`NAMED_COMMAND_RE` and workflow skill recognition) so a session invoked with `/openspec-archive-change <name>` binds the named change and spec-flow state. No managed-write permission is widened: on the fresh main branch the plan PR is merged and its plan digest is current, so spec writes are authorized by the existing rule; change/review directory writes remain allowed. After the archive move, no further managed writes occur. The archive command is not a reviewer workflow and gets no reviewer routing.
+Add `openspec-archive-change` to command binding recognition (`NAMED_COMMAND_RE` and workflow skill recognition) so a session invoked with `/openspec-archive-change <name>` binds the named active change and spec-flow state. No managed-write permission is widened: on the fresh main branch the plan PR is merged and its plan digest is current, so spec writes are authorized by the existing rule; change/review directory writes remain allowed. After the archive move, no further managed writes occur. Resuming an unmerged archive branch relies on branch/PR state, not on re-binding an archived folder; the review gate may clear a binding when the active directory leaves main, and only an archive present in fresh `origin/main` counts as completion. The archive command is not a reviewer workflow and gets no reviewer routing.
 
 ### D7. Panel is read-only again; Archive becomes a draft
 
@@ -93,7 +94,7 @@ Alternative rejected: keeping the direct route as a hidden/fallback mutation wou
 
 ### D8. Rulebook and spec cleanup
 
-Update the Archive rulebook workflow to `custom=true`, draft `/openspec-archive-change <name>`, archive guidance instructions and notes describing preflight, sync, task audit, archive PR and owner merge. Remove the superseded legacy `Plugin settings rulebook` requirement from `openspec-skills` whose official-only Propose/Apply/Archive scenarios contradict current implementation and the newer `Plugin settings rulebook with plugin-managed workflows` requirement; keep and update the newer requirement.
+Update the Archive rulebook workflow to `custom=true`, draft `/openspec-archive-change <name>`, exact archive guidance instructions from the same asset delivered to the skill, and notes describing preflight, sync, task audit, archive PR and owner merge. Pass that asset text explicitly from the Host rulebook registration to `buildOpenSpecRulebook`; do not reuse the Explore guidance argument. Update Propose and Apply rulebook instructions and notes too so they no longer require a records-only PR or describe Archive/sync as human-owned. Remove the superseded legacy `Plugin settings rulebook` requirement from `openspec-skills` whose official-only Propose/Apply/Archive scenarios contradict current implementation and the newer `Plugin settings rulebook with plugin-managed workflows` requirement; keep and update the newer requirement.
 
 ## Risks / Trade-offs
 
@@ -109,7 +110,8 @@ Update the Archive rulebook workflow to `custom=true`, draft `/openspec-archive-
 1. Ship the updated guidance, archive skill asset, rulebook and panel behavior in one release.
 2. Existing active changes keep their current records; invoking `/openspec-archive-change <name>` finalizes them into PR #3 without a records-only PR.
 3. Existing archived changes remain readable; their records are already schema 1.
-4. Rollback restores the previous plugin version; no data migration is required and archive PRs already merged remain valid history.
+4. Historical archived changes with two-PR records keep their state and show the neutral confirmed-facts Done-Done copy rather than a false three-PR claim.
+5. Rollback restores the previous plugin version; no data migration is required and archive PRs already merged remain valid history.
 
 ## Open Questions
 

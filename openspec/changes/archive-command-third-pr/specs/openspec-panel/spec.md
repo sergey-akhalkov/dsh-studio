@@ -15,13 +15,6 @@ file, archive a change, or send a request that mutates project data.
 - **WHEN** the user activates the apply action on a change that is not complete, named `add-auth`
 - **THEN** the composer draft becomes `/openspec-apply-change add-auth` and no message is sent
 
-#### Scenario: Archive fills the draft
-
-- **WHEN** the user activates the archive action on an active change named `add-auth`, including
-  when some tasks remain unchecked
-- **THEN** the composer draft becomes `/openspec-archive-change add-auth`, no message is sent, and
-  no archive request or project mutation occurs
-
 #### Scenario: Explore fills the draft
 
 - **WHEN** the user activates Explore
@@ -50,15 +43,22 @@ file, archive a change, or send a request that mutates project data.
 
 #### Scenario: Authorized completed-change Archive
 
-- **WHEN** the user activates Archive for a completed active change
-- **THEN** the panel only fills the archive command draft and does not request Host archive
-  authorization or run an archive operation
+- **WHEN** the user activates Archive for an active change, including a completed change
+- **THEN** the panel only fills `/openspec-archive-change <name>` in the composer without
+  submitting it, and does not request Host archive authorization or run an archive operation
 - **AND** no project data changes
 
 #### Scenario: Archive is ineligible
 
 - **WHEN** a change is archived or a former direct archive request is sent
 - **THEN** no archive action is offered, no archive route exists, and nothing is mutated
+
+#### Scenario: Archive fills the draft
+
+- **WHEN** the user activates the archive action on an active change named `add-auth`, including
+  when some tasks remain unchecked
+- **THEN** the composer draft becomes `/openspec-archive-change add-auth`, no message is sent, and
+  no archive request or project mutation occurs
 
 ### Requirement: Change-card actions
 
@@ -120,8 +120,8 @@ actions for active changes; archived changes offer neither action.
 #### Scenario: Archived change appears in Archive
 
 - **WHEN** an archive PR is merged by the owner and the change is archived
-- **THEN** the next change-list read no longer lists the change under `Changes` and the `Archive`
-  segment lists it
+- **THEN** the next change-list read no longer lists the change under `Changes` and the
+  `Archive` segment lists it
 
 #### Scenario: The Host cannot name the archived row
 
@@ -199,19 +199,176 @@ weaken review or archive gates.
 - **THEN** their data, authorization, workflow availability, and context status remain bound to their respective workspaces
 - **AND** shared runtime availability does not grant cross-workspace access
 
+### Requirement: Snapshot paint
+
+After the Host confirms the live session's workspace and root, the panel SHALL paint successful
+data with a refreshing indicator. Readers SHALL share current results and in-flight work per
+version. Obsolete responses MUST NOT enter the cache or overwrite newer display, and a retained
+snapshot MUST NOT authorize a path. External file changes appear through fresh reads on
+observation, open, Refresh or Retry.
+
+#### Scenario: Reopening the panel paints at once
+
+- **WHEN** the panel reopens with a successful snapshot for its confirmed workspace and view
+- **THEN** the rows are usable with the refreshing indicator before verification finishes, and the indicator clears when the displayed version is confirmed or replaced
+
+#### Scenario: A fresh view has nothing to paint
+
+- **WHEN** neither page memory nor the first authorized Host response has a successful snapshot for the selected view
+- **THEN** the panel shows its loading line until the first read settles
+
+#### Scenario: A watched file change reads fresh
+
+- **WHEN** an observed proposal, design, tasks, or delta spec file of an active row changes
+- **THEN** the list and detail may share one read started after that write, and a result from before the write cannot satisfy verification
+
+#### Scenario: A router read inside the window reuses the last result
+
+- **WHEN** a second authorized reader requests the same data while its version is verified current
+- **THEN** the Host serves the successful result or joins the read for that version without starting another OpenSpec CLI call
+
+#### Scenario: The archive action clears the snapshot
+
+- **WHEN** an archive PR is merged outside the panel or files change on disk and the workspace version advances
+- **THEN** affected Changes, Archive, Specs and history data use the new version across sessions of that workspace
+- **AND** a response started before the change cannot restore the removed active row or overwrite the new archive state
+
+#### Scenario: A second session opens on a warm workspace
+
+- **WHEN** a second session opens the same view and its connection confirms the same workspace identity
+- **THEN** it can paint that workspace's last successful rows from page memory, including a snapshot older than five seconds
+- **AND** before confirmation it shows no cached rows, even for one frame, and its actions and tab addresses belong to the second session
+
+#### Scenario: The page reloads while the Host is warm
+
+- **WHEN** page memory is empty after a reload and the Host has a successful snapshot for the confirmed workspace
+- **THEN** the first authorized Host response can supply the rows for paint while their currency is checked
+
+#### Scenario: A second write arrives during verification
+
+- **WHEN** a second external file change affects the same data while the read for the first change is running
+- **THEN** verification covers the second change, and the first read cannot publish an obsolete result to the shared cache or the display
+
+#### Scenario: A background read fails
+
+- **WHEN** verification of a painted snapshot fails while the workspace binding remains valid
+- **THEN** the failure is not stored as a successful snapshot, the last successful content remains marked with the cause and Retry, and a later verification can replace it
+
+#### Scenario: Observation starts or resumes
+
+- **WHEN** subscriptions become ready after the initial read and the provider cannot prove continuity
+- **THEN** one reconciliation covers writes in the gap
+- **AND** a later return with continuous observation and matching versions starts no CLI call, while a return after lost observation rechecks the affected source and family membership
+
+#### Scenario: Manual Refresh forces verification
+
+- **WHEN** the user invokes native Refresh or Retry on a view with cached data
+- **THEN** the selected view is checked against its source even if the cached version was previously current
+
+#### Scenario: Detail membership belongs to a workspace and family
+
+- **WHEN** an active or archived detail opens
+- **THEN** it reuses current CLI membership for its confirmed workspace and requested family, or obtains it from `list --json` for active changes or `list --all --json` for archived changes
+- **AND** it refuses an unreported name, a name reported only in the other family, or an escaping path before reading the item
+
+#### Scenario: The requested detail renders before unrelated work
+
+- **WHEN** membership and containment are confirmed and the header and requested artifact are ready
+- **THEN** the panel renders them without waiting for unrelated artifacts, structured deltas, task-path discovery or Git provenance
+
+#### Scenario: Accepted spec text is independent of history
+
+- **WHEN** a user opens a capability reported by the current Specs inventory
+- **THEN** its count, inventory entry and name check reuse the same CLI inventory, and the accepted text can render before its archive history is loaded
+
+### Requirement: Selected runtime for every CLI operation
+
+Every panel CLI read operation SHALL acquire and use one immutable selection of the runtime
+manager's absolute executable, including membership, status, spec and detail reads. Successful
+selection changes MUST invalidate affected CLI verification. Responses from an obsolete runtime
+generation MUST NOT become current cached results or verify the new generation. The panel
+launches no project-writing CLI operation.
+
+#### Scenario: Global npm copy coexists
+
+- **WHEN** the global npm OpenSpec 1.15.0 installation coexists with a usable private managed runtime
+- **THEN** panel reads use the selected absolute executable
+- **AND** external command resolution and npm files remain unchanged
+
+#### Scenario: DSH shell resolves another copy
+
+- **WHEN** an existing or customized DSH shell resolves a different OpenSpec command
+- **THEN** panel operations continue to use their selected absolute executable independently of that shell's PATH
+
+#### Scenario: Runtime changes during a read
+
+- **WHEN** a new validated executable replaces the selection while an earlier read is in flight
+- **THEN** the earlier result cannot mark the new runtime generation verified
+- **AND** affected views reconcile using the new selection
+
+#### Scenario: Runtime changes during Archive
+
+- **WHEN** runtime selection changes while the panel is idle or a read is pending
+- **THEN** no project-writing CLI command is started or duplicated
+- **AND** only read verification is invalidated
+
+### Requirement: Preserved browsing and snapshot behavior
+
+The panel SHALL preserve segment browsing, artifact and task views, review presentation, history,
+provenance, live updates, visual language, and workspace-confirmed snapshots. Readers SHALL share
+current results per workspace, view, source version, and runtime generation; obsolete or unstored
+responses MUST NOT restore cleared or newer content. The panel has no project-write operations;
+external archive and spec updates appear through fresh reads and observation.
+
+#### Scenario: Reopening with confirmed content
+
+- **WHEN** the panel reopens with a successful snapshot for its confirmed workspace and view
+- **THEN** it can paint that content with a refreshing indicator while currency is checked
+- **AND** unrelated views and workspaces contribute no rows
+
+#### Scenario: Access has not been confirmed
+
+- **WHEN** a session has not yet confirmed its workspace and root
+- **THEN** the panel shows no cached workspace content, even briefly
+
+#### Scenario: Recoverable background read failure
+
+- **WHEN** verification fails while the workspace binding remains valid
+- **THEN** the last successful content stays visible and marked as last known
+- **AND** the failure is not stored as a successful snapshot
+
+#### Scenario: Authorized Archive invalidates snapshots
+
+- **WHEN** an archive PR merge or spec sync changes files outside the panel and the affected view is reopened, focused, refreshed, or covered by live observation
+- **THEN** reads use the new workspace version and update Changes, Archive, Specs, and history data
+- **AND** a pre-change response cannot restore the removed active row or overwrite newer state
+
+#### Scenario: Root changes with a read in flight
+
+- **WHEN** the workspace root changes while an earlier read is pending
+- **THEN** prior content is cleared immediately
+- **AND** the late result cannot repopulate the display or authorize an old path
+
 ## ADDED Requirements
 
 ### Requirement: Three-PR lifecycle copy
 
 The OpenSpec life line SHALL describe archive completion as the command-driven third PR and MUST
-NOT present Archive as an available direct panel mutation. Its Done-Done status SHALL state that
-all three PRs are merged, release is confirmed, specs are synced and the change is archived.
+NOT present Archive as an available direct panel mutation. Its Done-Done status SHALL state
+confirmed schema-1 facts without asserting a specific PR count, so historical two-PR records remain
+truthful.
 
-#### Scenario: Done-Done wording names all three PRs
+#### Scenario: Done-Done wording names confirmed facts
 
 - **WHEN** the life line renders the Done-Done status
-- **THEN** the status names all three merged PRs, confirmed release, synced specs and archived
-  change
+- **THEN** the status states implementation merged, release confirmed, specs synced and archived
+  change, without claiming a specific number of PRs
+
+#### Scenario: Historical two-PR record stays truthful
+
+- **WHEN** an archived change with a schema-1 record from the previous two-PR cycle renders the
+  Done-Done status
+- **THEN** it shows the neutral confirmed-facts copy without a false three-PR claim
 
 #### Scenario: Archive guidance replaces panel mutation wording
 
