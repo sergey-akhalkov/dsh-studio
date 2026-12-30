@@ -79,6 +79,7 @@ export function apply(rawCtx: Context, rawConfig?: unknown): void {
     (nonEmptyString(process.env.DSH_INSTANCE_ID) ? process.env.DSH_INSTANCE_ID.trim() : 'default')
   const authority = new SessionSpawnAuthority({
     statePath: join(stateDir, 'policies.json'),
+    managedChildrenPath: join(stateDir, 'managed-children.json'),
     profileId,
     instanceId,
   })

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -83,14 +83,20 @@ function makeHarness(
     readonly remoteTargets?: readonly Record<string, unknown>[]
     readonly createActualId?: (request: Record<string, unknown>) => string
     readonly withoutUserQuestions?: boolean
+    readonly managedChildrenPath?: string
+    readonly initialProvenance?: string
   } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), 'owner-consent-'))
   dirs.push(dir)
   let clock = 1_000_000
+  const managedChildrenPath = options.managedChildrenPath ?? join(dir, 'managed-children.json')
+  if (options.initialProvenance !== undefined) {
+    writeFileSync(managedChildrenPath, options.initialProvenance, 'utf8')
+  }
   const authority = new SessionSpawnAuthority({
     now: () => clock,
-    managedChildrenPath: join(dir, 'managed-children.json'),
+    managedChildrenPath,
   })
   const workspaces = [
     { id: 'ws1', title: 'Work', path: '/work' },
@@ -217,6 +223,7 @@ function makeHarness(
   ) => spawnTool.execute(args, exec)
   return {
     dir,
+    managedChildrenPath,
     authority,
     host,
     consent,
@@ -539,6 +546,142 @@ describe('owner consent at spawn', () => {
     ).rejects.toMatchObject({ code: 'invalid-request' })
     expect(h.ask).not.toHaveBeenCalled()
     expect(h.authority.getGrant('caller')).toBeUndefined()
+    expect(h.createRequests).toEqual([])
+  })
+})
+
+describe('owner consent managed-child boundaries', () => {
+  it('refuses a spawned child with a controller-returned nonmatching id after reload', async () => {
+    const first = makeHarness({ createActualId: () => 'session-custom-child-1' })
+    first.authority.grant(grant())
+    const child = await first.host.spawn('caller', {
+      workspaceId: 'ws1',
+      requestId: 'custom-child',
+    })
+    expect(child).toMatchObject({
+      outcome: 'accepted',
+      sessionId: 'session-custom-child-1',
+    })
+    first.authority.dispose()
+    const reloaded = makeHarness({ managedChildrenPath: first.managedChildrenPath })
+    reloaded.addSession('session-custom-child-1')
+    reloaded.setAsk(allow)
+    await expect(
+      reloaded.spawn(
+        { workspaceId: 'ws1' },
+        reloaded.execFor('session-custom-child-1'),
+      ),
+    ).rejects.toMatchObject({ code: 'grant-required' })
+    expect(reloaded.ask).not.toHaveBeenCalled()
+    expect(reloaded.authority.getGrant('session-custom-child-1')).toBeUndefined()
+  })
+
+  it('refuses a target-Host child with a controller-returned nonmatching id after reload', async () => {
+    const target = makeHarness({ createActualId: () => 'session-target-child-9' })
+    target.authority.grant(grant(10_000_000, { sessionId: 'remote-caller-key' }))
+    const child = await target.host.spawn('remote-caller-key', {
+      workspaceId: 'ws1',
+      requestId: 'target-child',
+    })
+    expect(child).toMatchObject({
+      outcome: 'accepted',
+      sessionId: 'session-target-child-9',
+    })
+    target.authority.dispose()
+    const reloaded = makeHarness({ managedChildrenPath: target.managedChildrenPath })
+    reloaded.addSession('session-target-child-9')
+    reloaded.setAsk(allow)
+    await expect(
+      reloaded.spawn(
+        { workspaceId: 'ws1' },
+        reloaded.execFor('session-target-child-9'),
+      ),
+    ).rejects.toMatchObject({ code: 'grant-required' })
+    expect(reloaded.ask).not.toHaveBeenCalled()
+  })
+
+  it('refuses legacy deterministic ids and subagent sessions without prompting', async () => {
+    const h = makeHarness()
+    const legacyId = `session-ts-${'a'.repeat(24)}`
+    h.addSession(legacyId)
+    await expect(
+      h.spawn({ workspaceId: 'ws1' }, h.execFor(legacyId)),
+    ).rejects.toMatchObject({ code: 'grant-required' })
+    h.addSession('subagent-session', {
+      header: { origin: 'subagent', delegationDepth: 1 },
+    })
+    await expect(
+      h.spawn({ workspaceId: 'ws1' }, h.execFor('subagent-session')),
+    ).rejects.toMatchObject({ code: 'grant-required' })
+    h.addSession('deep-session', { header: { delegationDepth: 1 } })
+    await expect(
+      h.spawn({ workspaceId: 'ws1' }, h.execFor('deep-session')),
+    ).rejects.toMatchObject({ code: 'grant-required' })
+    expect(h.ask).not.toHaveBeenCalled()
+  })
+
+  it('treats a legacy nonmatching id without a marker as unknown provenance', async () => {
+    const h = makeHarness()
+    h.addSession('session-legacy-custom')
+    await expect(
+      h.spawn({ workspaceId: 'ws1' }, h.execFor('session-legacy-custom')),
+    ).resolves.toMatchObject({ outcome: 'accepted' })
+    expect(h.ask).toHaveBeenCalledTimes(1)
+    expect(h.authority.getGrant('session-legacy-custom')).toMatchObject({
+      campaign: 'owner-consent',
+      allowedWorkspaceIds: ['ws1'],
+    })
+  })
+
+  it('fails closed on an unresolved pending intent at startup and across restart', async () => {
+    const pending = JSON.stringify({
+      version: 1,
+      children: [],
+      pending: [
+        {
+          requestId: 'interrupted',
+          callerSessionId: 'caller',
+          nodeId: 'local',
+          workspaceId: 'ws1',
+          reservationSessionId: `session-ts-${'b'.repeat(24)}`,
+          createdAt: 1,
+        },
+      ],
+    })
+    const first = makeHarness({ initialProvenance: pending })
+    await expect(first.spawn({ workspaceId: 'ws1' })).rejects.toMatchObject({
+      code: 'owner-consent-unavailable',
+    })
+    expect(first.ask).not.toHaveBeenCalled()
+    expect(first.authority.getGrant('caller')).toBeUndefined()
+    expect(first.createRequests).toEqual([])
+
+    const legacy = `session-ts-${'c'.repeat(24)}`
+    first.addSession(legacy)
+    await expect(first.spawn({ workspaceId: 'ws1' }, first.execFor(legacy))).rejects.toMatchObject({
+      code: 'grant-required',
+    })
+    expect(first.ask).not.toHaveBeenCalled()
+
+    const restarted = makeHarness({ managedChildrenPath: first.managedChildrenPath })
+    await expect(restarted.spawn({ workspaceId: 'ws1' })).rejects.toMatchObject({
+      code: 'owner-consent-unavailable',
+    })
+    expect(restarted.ask).not.toHaveBeenCalled()
+  })
+
+  it('fails closed on a corrupt provenance record while keeping the active grant', async () => {
+    const h = makeHarness({ initialProvenance: '{not-json' })
+    await expect(h.spawn({ workspaceId: 'ws1' })).rejects.toMatchObject({
+      code: 'owner-consent-unavailable',
+    })
+    expect(h.ask).not.toHaveBeenCalled()
+    h.authority.grant(grant())
+    await expect(h.spawn({ workspaceId: 'ws1' })).rejects.toMatchObject({
+      code: 'managed-child-state-persist-failed',
+    })
+    expect(h.ask).not.toHaveBeenCalled()
+    expect(h.authority.getGrant('caller')).toMatchObject({ campaign: 'existing', revoked: false })
     expect(h.createRequests).toEqual([])
   })
 })

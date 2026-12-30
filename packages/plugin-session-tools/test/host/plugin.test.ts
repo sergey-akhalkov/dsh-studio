@@ -112,4 +112,45 @@ describe('session tools plugin lifecycle', () => {
     await reloadedFiber.dispose()
     expect(registered.size).toBe(0)
   })
+
+  it('persists managed-child ids across plugin unload and reload without persisting grants', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    const stateDir = tempDir()
+    ctx.provide('tools', { register: () => () => undefined })
+    const fiber = await ctx.plugin(SessionToolsPlugin, { stateDir })
+    const authority = ctx.get('sessionSpawnAuthority') as SessionSpawnAuthority
+    authority.grant({
+      sessionId: 'caller',
+      operations: [...ROOT_SESSION_OPERATIONS],
+      allowedNodeIds: ['local'],
+      allowedWorkspaceIds: ['ws1'],
+      maxActiveChildren: 2,
+      maxTotalSpawns: 2,
+      maxSpawnsPerMinute: 2,
+      remainingDepth: 0,
+      expiresAt: Date.now() + 60_000,
+    })
+    const reserved = authority.reserveSpawn({
+      callerSessionId: 'caller',
+      requestId: 'child-request',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      activeChildren: 0,
+    })
+    if (reserved.kind !== 'reserved') throw new Error('expected reservation')
+    authority.completeSpawn('child-request', {
+      outcome: 'accepted',
+      sessionId: 'session-controller-child',
+    })
+    await fiber.dispose()
+
+    const reloadedFiber = await ctx.plugin(SessionToolsPlugin, { stateDir })
+    const reloadedAuthority = ctx.get('sessionSpawnAuthority') as SessionSpawnAuthority
+    expect(reloadedAuthority).not.toBe(authority)
+    expect(reloadedAuthority.isManagedChild('session-controller-child')).toBe(true)
+    expect(reloadedAuthority.managedChildStateError()).toBeUndefined()
+    expect(reloadedAuthority.getGrant('caller')).toBeUndefined()
+    await reloadedFiber.dispose()
+  })
 })
