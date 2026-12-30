@@ -31,7 +31,6 @@ import {
 } from '../src/host/change-list.ts'
 import { withOpenSpecCli } from '../src/host/cli-context.ts'
 import {
-  ARCHIVE_ROUTE,
   CHANGE_DETAIL_ROUTE,
   CHANGES_ROUTE,
   canonicalWorkspace,
@@ -1810,22 +1809,12 @@ function spawnQueue(): FakeChild[] {
 }
 
 describe('openspec read routes', () => {
-  it('registers the three exact GET routes and the archive POST on the desktop shell carrier', () => {
+  it('registers the three exact read routes on the desktop shell carrier', () => {
     const harness = routeHarness(new Map())
-    expect([...harness.routes.keys()]).toEqual([
-      CHANGES_ROUTE,
-      CHANGE_DETAIL_ROUTE,
-      SPECS_ROUTE,
-      ARCHIVE_ROUTE,
-    ])
+    expect([...harness.routes.keys()]).toEqual([CHANGES_ROUTE, CHANGE_DETAIL_ROUTE, SPECS_ROUTE])
     for (const route of harness.routes.values()) {
       expect(route).toMatchObject({
-        methods:
-          route.path === ARCHIVE_ROUTE
-            ? ['POST']
-            : route.path === CHANGES_ROUTE
-              ? ['GET', 'POST']
-              : ['GET'],
+        methods: route.path === CHANGES_ROUTE ? ['GET', 'POST'] : ['GET'],
         requestBody: 'buffered',
       })
     }
@@ -4089,16 +4078,10 @@ describe('openspec read routes', () => {
       CHANGES_ROUTE,
       CHANGE_DETAIL_ROUTE,
       SPECS_ROUTE,
-      ARCHIVE_ROUTE,
     ])
     for (const route of registered) {
       expect(route).toMatchObject({
-        methods:
-          route.path === ARCHIVE_ROUTE
-            ? ['POST']
-            : route.path === CHANGES_ROUTE
-              ? ['GET', 'POST']
-              : ['GET'],
+        methods: route.path === CHANGES_ROUTE ? ['GET', 'POST'] : ['GET'],
         requestBody: 'buffered',
       })
     }
@@ -4133,7 +4116,7 @@ describe('openspec read routes', () => {
       },
     }
     registerChangeRoute(ctx as never, testRuntime())
-    expect(registered).toEqual([CHANGES_ROUTE, CHANGE_DETAIL_ROUTE, SPECS_ROUTE, ARCHIVE_ROUTE])
+    expect(registered).toEqual([CHANGES_ROUTE, CHANGE_DETAIL_ROUTE, SPECS_ROUTE])
     expect(injectCalled).toBe(false)
   })
 
@@ -4474,25 +4457,6 @@ describe('spec-review regressions', () => {
     const progressBody = (await (await progress).json()) as { progress: { completedTasks: number } }
     expect(progressBody.progress.completedTasks).toBe(2)
     expect((await (await list).json()) as { version: number }).toMatchObject({ version: 1 })
-  })
-
-  it('returns the root loss marker from an archive POST without running the CLI', async () => {
-    const cwd = workspace(false)
-    const harness = routeHarness(new Map([['s1', cwd]]))
-    const route = harness.routes.get(ARCHIVE_ROUTE)
-    if (route === undefined) throw new Error('archive route not registered')
-    const response = await withoutRuntimeMetadata(
-      route.fetch(
-        new Request(`http://localhost${ARCHIVE_ROUTE}`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ session: 's1', name: 'add-auth' }),
-        }),
-      ),
-    )
-    expect(response.status).toBe(500)
-    await expect(response.json()).resolves.toEqual({ error: NO_LOCAL_ROOT_MESSAGE, code: 'root' })
-    expect(spawnMock).not.toHaveBeenCalled()
   })
 
   it('updates a saved delta text, capabilities and requirement counts on the affected row only', async () => {
