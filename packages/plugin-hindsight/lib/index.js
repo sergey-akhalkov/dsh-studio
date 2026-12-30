@@ -15,6 +15,7 @@ export { createExportScheduler } from './export-scheduler.js';
 export { acquireSnapshotLock, DEFAULT_LOCK_STALE_MS, LOCK_FILE, normalizedContentHash, PENDING_FILE, recoverPendingSnapshot, STAGING_DIR, writeSnapshot, } from './export-snapshot.js';
 export { packArchive, unpackArchive } from './export-zip.js';
 export * from './runtime-manager.js';
+export * from './supervisor.js';
 /**
  * Hindsight memory plugin: delegates the whole memory lifecycle (seeding,
  * recall, injection, retention, native tools, companion skill) to the official

@@ -19,6 +19,7 @@ export { acquireSnapshotLock, DEFAULT_LOCK_STALE_MS, LOCK_FILE, normalizedConten
 export type { ArchiveEntries } from './export-zip.js';
 export { packArchive, unpackArchive } from './export-zip.js';
 export * from './runtime-manager.js';
+export * from './supervisor.js';
 /** Cordis plugin name, equal to the package name. */
 export declare const name = "@dsh-studio/plugin-hindsight";
 /** The official plugin binds the agent lifecycle events. */
