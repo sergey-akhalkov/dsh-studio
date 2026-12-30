@@ -31,10 +31,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { pathToFileURL } from 'node:url'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import type {
-  HindsightOwnerApprovalHandle,
   HindsightOwnerApprovalPort,
-  HindsightOwnerApprovalRequest,
-  HindsightOwnerApprovalStatus,
   HindsightSettingsV1,
   OperationHistoryArtifact,
   WebhookCredentialStoreLike,
@@ -44,6 +41,10 @@ import {
   parseHindsightRemoteUrl,
 } from '../packages/plugin-hindsight/src/host/settings-rules.ts'
 import { cliSpawnLine, installedCliPath, resolveDshCli } from './lib/cli.ts'
+import {
+  isHindsightOwnerCeremonyEvidence,
+  REQUIRED_LIVE_CHECKS,
+} from './lib/hindsight-acceptance-contract.ts'
 import { readDshVersions, rootDir } from './lib/workspace.ts'
 
 type PluginLib = typeof import('../packages/plugin-hindsight/lib/index.js')
@@ -349,7 +350,8 @@ function gitInfo(): AcceptanceReport['commit'] {
   }
   const head = run(['rev-parse', 'HEAD'])
   const branch = run(['branch', '--show-current'])
-  const status = run(['status', '--porcelain'])
+  // Untracked scratch dirs (.agents worktrees, .tmp outputs) are not part of the candidate tree.
+  const status = run(['status', '--porcelain', '--untracked-files=no'])
   return {
     head,
     branch: branch === null || branch === '' ? null : branch,
@@ -388,29 +390,6 @@ interface PreflightResult {
   readonly enginesDsh: string
   readonly cli?: ReturnType<typeof resolveDshCli>
 }
-
-const REQUIRED_LIVE_CHECKS: ReadonlyArray<readonly [string, string]> = [
-  ['candidate-build', 'install'],
-  ['candidate-install', 'install'],
-  ['runtime-staging', 'runtime'],
-  ['standalone-retain', 'standalone'],
-  ['standalone-restart-recall', 'standalone'],
-  ['standalone-forced-stop-recall', 'standalone'],
-  ['standalone-corrupt-locked-refusal', 'standalone'],
-  ['cluster-isolation', 'cluster'],
-  ['diagnose-gateway-writer', 'gateway'],
-  ['row-disable', 'row'],
-  ['webhook-delivery-rotate-delete', 'webhook'],
-  ['pending-processing-webhook-ops', 'webhook'],
-  ['full-generation-publish', 'backup'],
-  ['sentinel-absence', 'sanitization'],
-  ['restore-matching-sidecar', 'restore'],
-  ['restore-missing-sidecar', 'restore'],
-  ['restore-restart-idempotent', 'restore'],
-  ['conflict-merge', 'merge'],
-  ['settings-owner-flow', 'settings'],
-  ['two-voter-failover-return', 'failover'],
-]
 
 function recordCheck(
   checks: Map<string, CheckRecord>,
@@ -883,8 +862,8 @@ function buildReport(
     checks: checkList,
     summary: summarize(checkList),
     limitations: [
-      'Owner-device WebAuthn approval is exercised through the plugin workflow approval port; an interactive browser ceremony is not automated.',
-      'Cross-PC two-voter orchestration requires a documented remote control channel for the supplied --cluster-pcs endpoints; when unavailable this check reports failed/blocked explicitly.',
+      'settings-owner-flow requires an interactive owner WebAuthn registration and approval ceremony in Microsoft Edge; an automated run without the owner completing it stays blocked and the acceptance never fabricates owner approval.',
+      'two-voter-failover-return requires a real authenticated remote peer control transport to the supplied PCs; when that transport is absent the check stays blocked and in-process capability controllers are not acceptance evidence.',
       ...(live.limitations ?? []),
     ],
   }
@@ -1211,6 +1190,57 @@ function freePort(): Promise<number> {
       })
     })
   })
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolvePromise) => setTimeout(resolvePromise, ms))
+}
+
+function edgeExecutable(): string | undefined {
+  const candidates = [
+    process.env['ProgramFiles(x86)'] === undefined
+      ? undefined
+      : join(process.env['ProgramFiles(x86)'], 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    process.env.ProgramFiles === undefined
+      ? undefined
+      : join(process.env.ProgramFiles, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    process.env.LOCALAPPDATA === undefined
+      ? undefined
+      : join(process.env.LOCALAPPDATA, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+  ]
+  return candidates.find(
+    (candidate): candidate is string => candidate !== undefined && existsSync(candidate),
+  )
+}
+
+/**
+ * Interactive owner ceremonies cannot be synthesized: print the one-time URL,
+ * open Microsoft Edge when available, and let the owner complete WebAuthn.
+ */
+function openOwnerCeremonyPage(url: string, prompt: string): void {
+  process.stdout.write(
+    `accept-hindsight: OWNER ACTION REQUIRED - ${prompt}\naccept-hindsight: complete the WebAuthn prompt in Microsoft Edge at ${url}\n`,
+  )
+  const edge = edgeExecutable()
+  if (edge === undefined) {
+    process.stdout.write(
+      'accept-hindsight: Microsoft Edge was not found; open the printed URL manually.\n',
+    )
+    return
+  }
+  try {
+    const child = spawn(edge, [url], { detached: true, stdio: 'ignore', windowsHide: false })
+    child.once('error', () => {
+      process.stdout.write(
+        'accept-hindsight: Microsoft Edge could not be launched; open the printed URL manually.\n',
+      )
+    })
+    child.unref()
+  } catch {
+    process.stdout.write(
+      'accept-hindsight: Microsoft Edge could not be launched; open the printed URL manually.\n',
+    )
+  }
 }
 
 function canConnect(host: string, port: number, timeoutMs = 1500): Promise<boolean> {
@@ -1970,194 +2000,6 @@ interface LiveHarness {
     status: TimelineEntry['status'],
     detail?: string,
   ): void
-}
-
-interface AcceptanceFailoverStatus {
-  configured: boolean
-  running: boolean
-  nodeId: string | null
-  clusterId: string | null
-  role: string | null
-  leaderId: string | null
-  activeLeader: boolean
-  term: number
-  commitIndex: number
-  quorum: number
-  voters: string[]
-  workers: string[]
-  lease: null
-}
-
-interface AcceptanceFailoverSnapshot {
-  readonly returning: {
-    readonly required: boolean
-    readonly checked: boolean
-    readonly absentMs: number
-  }
-  readonly capabilities: Readonly<
-    Record<
-      string,
-      {
-        readonly mode: string
-        readonly ownerNodeId: string | null
-        readonly localIsOwner: boolean
-        readonly servingAllowed: boolean
-        readonly reason?: string
-      }
-    >
-  >
-}
-
-interface AcceptanceFailoverController {
-  setDurableReady(capability: string, ready: boolean): void
-  observeActiveLeader(
-    leader: { readonly nodeId: string; readonly term: number; readonly epoch: number } | null,
-  ): void
-  completeReturnCheck(observation?: {
-    readonly owners?: Readonly<
-      Record<string, { readonly ownerNodeId: string | null; readonly generation?: number }>
-    >
-  }): void
-  completeReconciliation(capability?: string): void
-  evaluate(): AcceptanceFailoverSnapshot
-}
-
-interface AcceptanceFailoverService {
-  currentWriter(capability: string): string | null
-  applyCapabilityFailover(snapshot: AcceptanceFailoverSnapshot): void
-  status(): {
-    readonly owners: Readonly<
-      Record<string, { readonly ownerNodeId: string | null; readonly mode: string }>
-    >
-  }
-  createCapabilityFailover(options: Record<string, unknown>): AcceptanceFailoverController
-}
-
-class AcceptanceOwnerApprovalBroker implements HindsightOwnerApprovalPort {
-  readonly requests: Array<{
-    readonly action: string
-    readonly targetNode: string
-    readonly credentialKind?: string
-    readonly credentialMode?: string
-  }> = []
-
-  private readonly records = new Map<
-    string,
-    {
-      request: HindsightOwnerApprovalRequest
-      status: HindsightOwnerApprovalStatus
-      approved: boolean
-      consumed: boolean
-    }
-  >()
-
-  beginApproval(input: HindsightOwnerApprovalRequest): HindsightOwnerApprovalHandle {
-    const requestId = randomUUID()
-    const expiresAt = Date.now() + 300_000
-    const label = input.context.title
-    const status: HindsightOwnerApprovalStatus = {
-      requestId,
-      action: input.action,
-      targetNode: input.targetNode,
-      state: 'pending',
-      expiresAt,
-      label,
-      consumed: false,
-    }
-    this.records.set(requestId, {
-      request: input,
-      status,
-      approved: false,
-      consumed: false,
-    })
-    this.requests.push({
-      action: input.action,
-      targetNode: input.targetNode,
-      ...(input.credentialKind === undefined ? {} : { credentialKind: input.credentialKind }),
-      ...(input.credentialMode === undefined ? {} : { credentialMode: input.credentialMode }),
-    })
-    return {
-      requestId,
-      url: `acceptance-owner://${requestId}`,
-      expiresAt,
-      label,
-      action: input.action,
-      targetNode: input.targetNode,
-    }
-  }
-
-  approve(requestId: string): void {
-    const entry = this.records.get(requestId)
-    if (entry === undefined)
-      throw Object.assign(new Error('owner approval was not found'), { code: 'not-found' })
-    entry.approved = true
-    entry.status = { ...entry.status, state: 'approved' }
-  }
-
-  deny(requestId: string): void {
-    const entry = this.records.get(requestId)
-    if (entry === undefined)
-      throw Object.assign(new Error('owner approval was not found'), { code: 'not-found' })
-    entry.approved = false
-    entry.status = { ...entry.status, state: 'denied' }
-  }
-
-  getApproval(requestId: string): HindsightOwnerApprovalStatus {
-    const entry = this.records.get(requestId)
-    if (entry === undefined)
-      throw Object.assign(new Error('owner approval was not found'), { code: 'not-found' })
-    return entry.status
-  }
-
-  cancelApproval(requestId: string): HindsightOwnerApprovalStatus {
-    const entry = this.records.get(requestId)
-    if (entry === undefined)
-      throw Object.assign(new Error('owner approval was not found'), { code: 'not-found' })
-    entry.status = { ...entry.status, state: 'cancelled' }
-    return entry.status
-  }
-
-  browserUnavailable(requestId: string): HindsightOwnerApprovalStatus {
-    const entry = this.records.get(requestId)
-    if (entry === undefined)
-      throw Object.assign(new Error('owner approval was not found'), { code: 'not-found' })
-    entry.status = { ...entry.status, state: 'failed' }
-    return entry.status
-  }
-
-  async authorize<T>(
-    requestId: string,
-    expectedInput: HindsightOwnerApprovalRequest,
-    operation: (proof: unknown) => T | Promise<T>,
-  ): Promise<T> {
-    const entry = this.records.get(requestId)
-    if (entry === undefined)
-      throw Object.assign(new Error('owner approval was not found'), { code: 'not-found' })
-    if (entry.request.action !== expectedInput.action) {
-      throw Object.assign(new Error('owner approval action mismatch'), {
-        code: 'operation-mismatch',
-      })
-    }
-    if (entry.status.state === 'denied') {
-      throw Object.assign(new Error('owner denied the operation'), { code: 'owner-denied' })
-    }
-    if (entry.status.state === 'cancelled') {
-      throw Object.assign(new Error('owner cancelled the operation'), {
-        code: 'owner-approval-cancelled',
-      })
-    }
-    if (entry.consumed) {
-      throw Object.assign(new Error('owner proof was already consumed'), { code: 'proof-replayed' })
-    }
-    if (!entry.approved) {
-      throw Object.assign(new Error('owner approval is pending'), {
-        code: 'owner-approval-pending',
-      })
-    }
-    entry.consumed = true
-    entry.status = { ...entry.status, consumed: true }
-    return await operation({ proofId: requestId, action: expectedInput.action })
-  }
 }
 
 function cleanNonSecretEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
@@ -3802,7 +3644,136 @@ async function runClusterPipeline(
         readonly ownershipMode: 'normal'
       }
     } = { state: 'first-run', ready: false, health: 'unavailable' }
-    const broker = new AcceptanceOwnerApprovalBroker()
+    const ownerVerificationModule = (await import(
+      pathToFileURL(
+        join(rootDir, 'packages', 'plugin-remote-agents', 'lib', 'owner-verification.js'),
+      ).href
+    )) as {
+      OwnerVerificationService: new (options: {
+        readonly origin?: string
+        readonly rpId?: string
+        readonly requestTtlMs?: number
+      }) => {
+        readonly origin: string
+        readonly rpId: string
+        start(): Promise<{ state: string; error?: { message?: string } }>
+        stop(): Promise<void>
+        beginRegistration(input?: { readonly label?: string }): {
+          readonly requestId: string
+          readonly url: string
+          readonly expiresAt: number
+        }
+        getRequest(requestId: string):
+          | {
+              readonly state: 'pending' | 'completed' | 'failed'
+              readonly registration?: {
+                readonly credentialId: string
+                readonly publicKey: string
+                readonly rpId: string
+                readonly origin: string
+                readonly userVerified: boolean
+                readonly label?: string
+              }
+              readonly error?: { readonly code?: string; readonly message?: string }
+            }
+          | undefined
+      }
+    }
+    const ownerApprovalModule = (await import(
+      pathToFileURL(
+        join(rootDir, 'packages', 'plugin-remote-agents', 'lib', 'owner-approval-broker.js'),
+      ).href
+    )) as {
+      OwnerApprovalBroker: new (options: {
+        readonly verification: unknown
+        readonly owners: () => {
+          readonly clusterId?: string
+          readonly owners: readonly {
+            readonly credentialId: string
+            readonly publicKey: string
+            readonly rpId: string
+            readonly origin: string
+            readonly label?: string
+            readonly addedAt: number
+          }[]
+        }
+        readonly openBrowser?: (url: string, requestId: string) => void
+        readonly ttlMs?: number
+      }) => HindsightOwnerApprovalPort
+    }
+    const ownerVerificationPort = await freePort()
+    const verification = new ownerVerificationModule.OwnerVerificationService({
+      origin: `http://localhost:${String(ownerVerificationPort)}`,
+      rpId: 'localhost',
+      requestTtlMs: 180_000,
+    })
+    const verificationStatus = await verification.start()
+    if (verificationStatus.state !== 'running') {
+      throw new BlockedError(
+        `owner WebAuthn verification service could not start: ${verificationStatus.error?.message ?? verificationStatus.state}`,
+      )
+    }
+    harness.cleanups.push(() => verification.stop())
+    const registrationHandle = verification.beginRegistration({ label: 'acceptance-owner' })
+    openOwnerCeremonyPage(
+      registrationHandle.url,
+      'enroll this PC as the acceptance owner authenticator',
+    )
+    let ownerDevice:
+      | {
+          readonly credentialId: string
+          readonly publicKey: string
+          readonly rpId: string
+          readonly origin: string
+          readonly label: string
+          readonly addedAt: number
+        }
+      | undefined
+    while (ownerDevice === undefined) {
+      const view = verification.getRequest(registrationHandle.requestId)
+      if (view?.state === 'failed') {
+        throw new BlockedError(
+          `owner WebAuthn registration failed: ${view.error?.message ?? view.error?.code ?? 'unknown error'}`,
+        )
+      }
+      if (view?.state === 'completed') {
+        const registration = view.registration
+        if (
+          registration === undefined ||
+          registration.userVerified !== true ||
+          registration.rpId !== verification.rpId ||
+          registration.origin !== verification.origin
+        ) {
+          throw new Error(
+            'owner WebAuthn registration returned incomplete or unverified device evidence',
+          )
+        }
+        ownerDevice = {
+          credentialId: registration.credentialId,
+          publicKey: registration.publicKey,
+          rpId: registration.rpId,
+          origin: registration.origin,
+          label: registration.label ?? 'acceptance-owner',
+          addedAt: Date.now(),
+        }
+        break
+      }
+      if (Date.now() >= registrationHandle.expiresAt) {
+        throw new BlockedError(
+          'owner WebAuthn registration ceremony was not completed before expiry',
+        )
+      }
+      await sleep(500)
+    }
+    if (ownerDevice === undefined) {
+      throw new Error('owner WebAuthn registration produced no device')
+    }
+    const ownerDeviceRecord = ownerDevice
+    const broker = new ownerApprovalModule.OwnerApprovalBroker({
+      verification,
+      owners: () => ({ clusterId, owners: [ownerDeviceRecord] }),
+      ttlMs: 180_000,
+    })
     let initializeCalls = 0
     let bootstrapResult:
       | Awaited<ReturnType<InstanceType<PluginLib['HindsightBootstrapService']>['bootstrap']>>
@@ -3825,7 +3796,93 @@ async function runClusterPipeline(
         logs.push(redactor.redact(line))
       },
     })
+    harness.state.limitations.push(
+      'settings-owner-flow uses the production Hindsight Settings routes and workflow, OwnerApprovalBroker and OwnerVerificationService in-process with an isolated temporary credential file and cluster settings port; the Remote Agents cluster wiring and DSH credential store are covered by unit/integration tests, not by this live check.',
+    )
     try {
+      const settingsRoutes = new plugin.HindsightSettingsRoutes({
+        workflow,
+        log: (line) => {
+          logs.push(redactor.redact(line))
+        },
+      })
+      const ownerApprovalOperations: string[] = []
+      const credentialModes: string[] = []
+      let assertionsApproved = 0
+      const routeBody = async (
+        method: string,
+        url: string,
+        body?: Record<string, unknown>,
+      ): Promise<Record<string, unknown>> => {
+        const response = await settingsRoutes.handle({
+          method,
+          url,
+          ...(body === undefined ? {} : { body }),
+          authenticated: true,
+          sameOrigin: true,
+        })
+        const parsed = record(response.body)
+        if (response.status !== 200 || parsed.ok !== true) {
+          const error = record(parsed.error)
+          throw new Error(
+            `settings route ${method} ${url.split('?')[0] ?? url} returned ${String(response.status)}${typeof error.code === 'string' ? ` (${error.code})` : ''}`,
+          )
+        }
+        return parsed
+      }
+      const waitForOwnerApproval = async (
+        requestId: string,
+        action: string,
+        expiresAt: number,
+      ): Promise<void> => {
+        for (;;) {
+          const status = await routeBody(
+            'GET',
+            `${plugin.HINDSIGHT_ROUTES.ownerStatus}?requestId=${encodeURIComponent(requestId)}`,
+          )
+          if (status.state === 'approved') {
+            assertionsApproved += 1
+            return
+          }
+          if (status.state !== 'pending') {
+            const error = record(status.error)
+            throw new BlockedError(
+              `owner WebAuthn ceremony for ${action} ended as ${String(status.state)}${typeof error.message === 'string' ? `: ${error.message}` : ''}`,
+            )
+          }
+          if (Date.now() >= expiresAt) {
+            throw new BlockedError(
+              `owner WebAuthn ceremony for ${action} was not completed before expiry`,
+            )
+          }
+          await sleep(500)
+        }
+      }
+      const beginOwnerApproval = async (
+        input: Record<string, unknown>,
+        prompt: string,
+      ): Promise<{
+        readonly requestId: string
+        readonly operation: unknown
+      }> => {
+        const handle = await routeBody('POST', plugin.HINDSIGHT_ROUTES.ownerBegin, input)
+        const requestId = handle.requestId
+        const action = handle.action
+        const expiresAt = handle.expiresAt
+        const url = handle.url
+        if (
+          typeof requestId !== 'string' ||
+          typeof action !== 'string' ||
+          typeof expiresAt !== 'number' ||
+          typeof url !== 'string'
+        ) {
+          throw new Error('owner approval route returned an incomplete approval handle')
+        }
+        ownerApprovalOperations.push(action)
+        openOwnerCeremonyPage(url, prompt)
+        await waitForOwnerApproval(requestId, action, expiresAt)
+        return { requestId, operation: handle.operation }
+      }
       const firstStatus = await workflow.getStatus()
       if (
         firstStatus.state !== 'first-run' ||
@@ -3847,40 +3904,51 @@ async function runClusterPipeline(
       const invalidToken = `acceptance-invalid-${nonce}`
       redactor.add(invalidToken)
       const invalidUrl = `https://owner:${invalidToken}@example.com/repo.git?token=${invalidToken}`
-      let invalidUrlRejected = false
-      try {
-        await workflow.verifyRepository({ url: invalidUrl, branch })
-      } catch (error) {
-        const code = record(error).code
-        if (code === 'invalid-request') invalidUrlRejected = true
-      }
-      if (!invalidUrlRejected)
+      const invalidVerify = await settingsRoutes.handle({
+        method: 'POST',
+        url: plugin.HINDSIGHT_ROUTES.verifyRepository,
+        body: { url: invalidUrl, branch },
+        authenticated: true,
+        sameOrigin: true,
+      })
+      if (
+        invalidVerify.status !== 400 ||
+        record(record(invalidVerify.body).error).code !== 'invalid-request'
+      ) {
         throw new Error('Settings validation accepted a credential-bearing remote URL')
-      const brokerBeforeInvalid = broker.requests.length
-      let invalidApprovalRejected = false
-      try {
-        await workflow.beginOwnerApproval({
+      }
+      const invalidOwnerRequests = ownerApprovalOperations.length
+      const invalidBegin = await settingsRoutes.handle({
+        method: 'POST',
+        url: plugin.HINDSIGHT_ROUTES.ownerBegin,
+        body: {
           operation: 'initialize',
           settings: { ...initialSettings, remote: { url: invalidUrl, branch } },
           expectedRevision: 0,
-        })
-      } catch (error) {
-        const code = record(error).code
-        if (code === 'invalid-request') invalidApprovalRejected = true
-      }
-      if (!invalidApprovalRejected || broker.requests.length !== brokerBeforeInvalid) {
+        },
+        authenticated: true,
+        sameOrigin: true,
+      })
+      if (
+        invalidBegin.status !== 400 ||
+        record(record(invalidBegin.body).error).code !== 'invalid-request' ||
+        ownerApprovalOperations.length !== invalidOwnerRequests
+      ) {
         throw new Error('invalid Settings input reached the owner approval broker')
       }
-      const initHandle = await workflow.beginOwnerApproval({
-        operation: 'initialize',
-        settings: initialSettings,
-        expectedRevision: 0,
-      })
-      if (initHandle.operation !== 'initialize')
+      const initHandle = await beginOwnerApproval(
+        {
+          operation: 'initialize',
+          settings: initialSettings,
+          expectedRevision: 0,
+        },
+        'initialize Hindsight cluster memory',
+      )
+      if (initHandle.operation !== 'initialize') {
         throw new Error('Settings initialize approval has the wrong operation')
-      broker.approve(initHandle.requestId)
-      const initResult = await workflow.consumeOwnerApproval(initHandle.requestId, {
-        expectedOperation: 'initialize',
+      }
+      const initResult = await routeBody('POST', plugin.HINDSIGHT_ROUTES.initialize, {
+        requestId: initHandle.requestId,
       })
       if (
         initResult.status !== 'ready' ||
@@ -3911,53 +3979,69 @@ async function runClusterPipeline(
       }
       const gitToken = `acceptance-git-token-${nonce}`
       redactor.add(gitToken)
-      const llmHandle = await workflow.beginOwnerApproval({
-        operation: 'credential.write',
-        credentialKind: 'llm',
-        credentialMode: 'set',
-        revision: 1,
-      })
-      broker.approve(llmHandle.requestId)
-      const llmSaved = await workflow.consumeOwnerApproval(llmHandle.requestId, {
-        expectedOperation: 'credential.write',
-        expectedCredentialKind: 'llm',
+      const llmHandle = await beginOwnerApproval(
+        {
+          operation: 'credential.write',
+          credentialKind: 'llm',
+          credentialMode: 'set',
+          revision: 1,
+        },
+        'save the Hindsight LLM API key',
+      )
+      credentialModes.push('set')
+      const llmSaved = await routeBody('POST', plugin.HINDSIGHT_ROUTES.credentials, {
+        requestId: llmHandle.requestId,
+        kind: 'llm',
         value: llmKey,
       })
-      if (llmSaved.status !== 'saved')
+      if (llmSaved.status !== 'saved') {
         throw new Error('owner-confirmed LLM credential write failed')
+      }
       if (workflowCredentialStore.getRef('HINDSIGHT_API_LLM_API_KEY') !== llmKey) {
         throw new Error('LLM credential was not stored in the protected credential store')
       }
-      const gitHandle = await workflow.beginOwnerApproval({
-        operation: 'credential.write',
-        credentialKind: 'git',
-        credentialMode: 'set',
-        revision: 1,
-      })
-      broker.approve(gitHandle.requestId)
-      await workflow.consumeOwnerApproval(gitHandle.requestId, {
-        expectedOperation: 'credential.write',
-        expectedCredentialKind: 'git',
+      const gitHandle = await beginOwnerApproval(
+        {
+          operation: 'credential.write',
+          credentialKind: 'git',
+          credentialMode: 'set',
+          revision: 1,
+        },
+        'save the Hindsight Git access token',
+      )
+      credentialModes.push('set')
+      const gitSaved = await routeBody('POST', plugin.HINDSIGHT_ROUTES.credentials, {
+        requestId: gitHandle.requestId,
+        kind: 'git',
         value: gitToken,
       })
+      if (gitSaved.status !== 'saved') {
+        throw new Error('owner-confirmed Git credential write failed')
+      }
       const gitRecord = await workflowCredentialStore.readRecord(
         'dsh-studio-hindsight/git-access-token',
       )
       if (gitRecord === undefined || gitRecord.key !== gitToken) {
         throw new Error('Git credential was not stored in the protected credential store')
       }
-      const replaceHandle = await workflow.beginOwnerApproval({
-        operation: 'credential.write',
-        credentialKind: 'llm',
-        credentialMode: 'replace',
-        revision: 1,
-      })
-      broker.approve(replaceHandle.requestId)
-      await workflow.consumeOwnerApproval(replaceHandle.requestId, {
-        expectedOperation: 'credential.write',
-        expectedCredentialKind: 'llm',
+      const replaceHandle = await beginOwnerApproval(
+        {
+          operation: 'credential.write',
+          credentialKind: 'llm',
+          credentialMode: 'replace',
+          revision: 1,
+        },
+        'replace the Hindsight LLM API key',
+      )
+      credentialModes.push('replace')
+      const replaced = await routeBody('POST', plugin.HINDSIGHT_ROUTES.credentials, {
+        requestId: replaceHandle.requestId,
+        kind: 'llm',
         value: llmKey,
       })
+      if (replaced.status !== 'saved') {
+        throw new Error('owner-confirmed LLM credential replacement failed')
+      }
       const credentialStatus = await workflow.getCredentialStatus()
       if (!credentialStatus.llm.configured || !credentialStatus.git.configured) {
         throw new Error('Settings credential status does not report the stored credentials')
@@ -3966,14 +4050,16 @@ async function runClusterPipeline(
         ...initialSettings,
         backup: { scheduleMinutes: 60 },
       }
-      const saveHandle = await workflow.beginOwnerApproval({
-        operation: 'settings.save',
-        settings: updatedSettings,
-        expectedRevision: 1,
-      })
-      broker.approve(saveHandle.requestId)
-      const saved = await workflow.consumeOwnerApproval(saveHandle.requestId, {
-        expectedOperation: 'settings.save',
+      const saveHandle = await beginOwnerApproval(
+        {
+          operation: 'settings.save',
+          settings: updatedSettings,
+          expectedRevision: 1,
+        },
+        'save the Hindsight backup schedule',
+      )
+      const saved = await routeBody('POST', plugin.HINDSIGHT_ROUTES.settings, {
+        requestId: saveHandle.requestId,
       })
       if (saved.status !== 'saved' || saved.revision !== 2) {
         throw new Error(
@@ -3988,17 +4074,20 @@ async function runClusterPipeline(
       ) {
         throw new Error('Settings status did not reflect the confirmed reconfiguration')
       }
-      let staleRejected = false
-      try {
-        await workflow.beginOwnerApproval({
+      const staleBegin = await settingsRoutes.handle({
+        method: 'POST',
+        url: plugin.HINDSIGHT_ROUTES.ownerBegin,
+        body: {
           operation: 'settings.save',
           settings: initialSettings,
           expectedRevision: 1,
-        })
-      } catch (error) {
-        if (record(error).code === 'conflict') staleRejected = true
+        },
+        authenticated: true,
+        sameOrigin: true,
+      })
+      if (staleBegin.status !== 409 || record(record(staleBegin.body).error).code !== 'conflict') {
+        throw new Error('Settings accepted a stale expected revision')
       }
-      if (!staleRejected) throw new Error('Settings accepted a stale expected revision')
       const statusText = JSON.stringify(await workflow.getStatus())
       const logText = logs.join('\n')
       for (const value of [llmKey, gitToken, invalidToken, ...sentinelValues]) {
@@ -4006,13 +4095,24 @@ async function runClusterPipeline(
           throw new Error('Settings status or log contains a credential or webhook sentinel')
         }
       }
+      const ownerCeremony = {
+        kind: 'interactive-webauthn' as const,
+        registration: 'completed' as const,
+        verification: 'owner-approval-broker' as const,
+        assertionsApproved,
+        operations: [...new Set(ownerApprovalOperations)],
+      }
+      if (!isHindsightOwnerCeremonyEvidence(ownerCeremony)) {
+        throw new Error(
+          'owner WebAuthn ceremony evidence does not cover the required approval operations',
+        )
+      }
       harness.setDetails('settings-owner-flow', {
         firstRun: true,
         policy: 'cluster',
-        ownerApprovalOperations: broker.requests.map((entry) => entry.action),
-        credentialModes: broker.requests
-          .filter((entry) => entry.action === 'hindsight.credential.write')
-          .map((entry) => entry.credentialMode ?? 'unknown'),
+        ownerApprovalOperations,
+        credentialModes,
+        ownerCeremony,
         initialized: true,
         restored: true,
         credentialsConfigured: { llm: true, git: true },
@@ -4030,311 +4130,29 @@ async function runClusterPipeline(
       )
     } finally {
       await settingsRuntime.close()
+      await verification.stop()
     }
   })
 
   await harness.step('two-voter-failover-return', 'failover', async () => {
-    if (pre.clusterPcs.length < 2) throw new BlockedError('two distinct cluster PCs are required')
-    const pcA = pre.clusterPcs[0]
-    const pcB = pre.clusterPcs[1]
-    if (pcA === undefined || pcB === undefined) {
+    if (pre.clusterPcs.length < 2) {
       throw new BlockedError('two distinct cluster PCs are required')
     }
-    const remoteAgentsModule = (await import(
-      pathToFileURL(join(rootDir, 'packages', 'plugin-remote-agents', 'lib', 'plugin-service.js'))
-        .href
-    )) as {
-      ClusterPluginService: new (options: {
-        readonly host: unknown
-        readonly pollIntervalMs?: number
-      }) => AcceptanceFailoverService
-    }
-    const meshModule = (await import(
-      pathToFileURL(join(rootDir, 'packages', 'mesh-core', 'lib', 'capability-failover.js')).href
-    )) as { readonly MEMORY_WRITER_CAPABILITY: string }
-    const memoryCapability = meshModule.MEMORY_WRITER_CAPABILITY
-    let mono = 0
-    let wall = 10_000
-    const advance = (ms: number): void => {
-      mono += ms
-      wall += ms
-    }
-    const makeNode = (
-      nodeId: string,
-      voters: readonly string[],
-      initialLeader: {
-        readonly nodeId: string
-        readonly term: number
-        readonly epoch: number
-      } | null,
-      now: () => number,
-    ): {
-      status: AcceptanceFailoverStatus
-      service: AcceptanceFailoverService
-      setLeader(
-        next: { readonly nodeId: string; readonly term: number; readonly epoch: number } | null,
-      ): void
-    } => {
-      const status: AcceptanceFailoverStatus = {
-        configured: true,
-        running: true,
-        nodeId,
-        clusterId,
-        role: 'voter',
-        leaderId: initialLeader?.nodeId ?? null,
-        activeLeader: initialLeader !== null,
-        term: initialLeader?.term ?? 1,
-        commitIndex: 1,
-        quorum: Math.floor(voters.length / 2) + 1,
-        voters: [...voters],
-        workers: [],
-        lease: null,
-      }
-      let leader = initialLeader
-      const service = new remoteAgentsModule.ClusterPluginService({
-        host: {
-          status: () => status,
-          authorizePeer: () => undefined,
-          requestPeer: async () => {
-            throw new Error('peer transport is unavailable in single-PC acceptance')
-          },
-          registerInbound: () => () => undefined,
-          activeLeaderObservation: () => leader,
-          capabilityLastSeen: () => undefined,
-          saveCapabilityLastSeen: () => undefined,
-          now,
-        },
-        pollIntervalMs: 0,
-      })
-      return {
-        status,
-        service,
-        setLeader: (next) => {
-          leader = next
-          status.leaderId = next?.nodeId ?? null
-          status.activeLeader = next !== null
-          if (next !== null) status.term = next.term
-        },
-      }
-    }
     const state = harness.state.failover
-    const timelineEvents: string[] = []
-    const recordFailureEvent = (event: string, status: TimelineEntry['status']): void => {
-      state.timeline.push({ at: nowIso(), phase: 'failover', event, status })
-    }
-    try {
-      const nodeA = makeNode(pcA, [pcA, pcB], { nodeId: pcA, term: 1, epoch: 1 }, () => wall)
-      const controllerA = nodeA.service.createCapabilityFailover({
-        timeoutMs: 1_000,
-        startupMono: mono,
-        startupWall: wall,
-        nowMono: () => mono,
-        nowWall: () => wall,
-      })
-      controllerA.setDurableReady(memoryCapability, true)
-      controllerA.observeActiveLeader({ nodeId: pcA, term: 1, epoch: 1 })
-      const initial = controllerA.evaluate()
-      if (
-        initial.capabilities[memoryCapability]?.mode !== 'raft-leader' ||
-        initial.capabilities[memoryCapability]?.ownerNodeId !== pcA ||
-        initial.capabilities[memoryCapability]?.servingAllowed !== true
-      ) {
-        throw new Error('two-voter initial writer ownership is not the active leader')
-      }
-      nodeA.service.applyCapabilityFailover(initial)
-      if (nodeA.service.currentWriter(memoryCapability) !== pcA) {
-        throw new Error('two-voter initial currentWriter is not the leader')
-      }
-      timelineEvents.push('leader/writer active on first voter')
-      state.timeline.push({
-        at: nowIso(),
-        phase: 'failover',
-        event: 'leader/writer active on first voter',
-        status: 'passed',
-      })
-
-      const nodeB = makeNode(pcB, [pcA, pcB], { nodeId: pcA, term: 1, epoch: 1 }, () => wall)
-      const controllerB = nodeB.service.createCapabilityFailover({
-        timeoutMs: 1_000,
-        startupMono: mono,
-        startupWall: wall,
-        nowMono: () => mono,
-        nowWall: () => wall,
-      })
-      controllerB.setDurableReady(memoryCapability, true)
-      controllerB.observeActiveLeader({ nodeId: pcA, term: 1, epoch: 1 })
-      const follower = controllerB.evaluate()
-      if (
-        follower.capabilities[memoryCapability]?.ownerNodeId !== pcA ||
-        follower.capabilities[memoryCapability]?.servingAllowed !== false
-      ) {
-        throw new Error('second voter did not follow the active writer')
-      }
-      nodeB.service.applyCapabilityFailover(follower)
-      if (nodeB.service.currentWriter(memoryCapability) !== pcA) {
-        throw new Error('second voter did not report the active writer')
-      }
-
-      nodeA.setLeader(null)
-      nodeB.setLeader(null)
-      controllerB.observeActiveLeader(null)
-      advance(1_000)
-      const takeover = controllerB.evaluate()
-      if (
-        takeover.capabilities[memoryCapability]?.mode !== 'emergency' ||
-        takeover.capabilities[memoryCapability]?.ownerNodeId !== pcB ||
-        takeover.capabilities[memoryCapability]?.localIsOwner !== true ||
-        takeover.capabilities[memoryCapability]?.servingAllowed !== true
-      ) {
-        throw new Error('surviving voter did not take over after two-voter quorum absence')
-      }
-      nodeB.service.applyCapabilityFailover(takeover)
-      if (nodeB.service.currentWriter(memoryCapability) !== pcB) {
-        throw new Error('surviving voter does not own the writer capability after takeover')
-      }
-      timelineEvents.push('writer removed; surviving voter took over after timeout')
-      state.timeline.push({
-        at: nowIso(),
-        phase: 'failover',
-        event: 'writer removed; surviving voter took over after timeout',
-        status: 'passed',
-      })
-
-      const returningA = nodeA.service.createCapabilityFailover({
-        timeoutMs: 1_000,
-        startupMono: mono,
-        startupWall: wall,
-        lastSeenWall: 0,
-        nowMono: () => mono,
-        nowWall: () => wall,
-      })
-      returningA.setDurableReady(memoryCapability, true)
-      const blockedA = returningA.evaluate()
-      if (
-        !blockedA.returning.required ||
-        blockedA.returning.checked ||
-        blockedA.capabilities[memoryCapability]?.reason !== 'returning-check-required' ||
-        blockedA.capabilities[memoryCapability]?.servingAllowed !== false
-      ) {
-        throw new Error('returning writer was not blocked before restore-before-serving checks')
-      }
-      nodeA.service.applyCapabilityFailover(blockedA)
-      if (nodeA.service.currentWriter(memoryCapability) !== null) {
-        throw new Error('returning writer still claims the writer capability before checks')
-      }
-      timelineEvents.push('returning writer blocked before serving checks')
-      state.timeline.push({
-        at: nowIso(),
-        phase: 'failover',
-        event: 'returning writer blocked before serving checks',
-        status: 'passed',
-      })
-      returningA.completeReturnCheck({
-        owners: { [memoryCapability]: { ownerNodeId: pcB, generation: 7 } },
-      })
-      const yieldedA = returningA.evaluate()
-      if (
-        yieldedA.capabilities[memoryCapability]?.reason !== 'yielded-to-current-owner' ||
-        yieldedA.capabilities[memoryCapability]?.ownerNodeId !== pcB ||
-        yieldedA.capabilities[memoryCapability]?.servingAllowed !== false
-      ) {
-        throw new Error('returning writer did not yield to the current owner')
-      }
-      nodeA.service.applyCapabilityFailover(yieldedA)
-      if (nodeA.service.currentWriter(memoryCapability) !== pcB) {
-        throw new Error('returning writer did not observe the current owner')
-      }
-      timelineEvents.push('returning writer yielded to current owner')
-      state.timeline.push({
-        at: nowIso(),
-        phase: 'failover',
-        event: 'returning writer yielded to current owner',
-        status: 'passed',
-      })
-      returningA.completeReconciliation()
-      nodeA.setLeader({ nodeId: pcA, term: 3, epoch: 1 })
-      returningA.observeActiveLeader({ nodeId: pcA, term: 3, epoch: 1 })
-      const resumedA = returningA.evaluate()
-      if (
-        resumedA.capabilities[memoryCapability]?.mode !== 'raft-leader' ||
-        resumedA.capabilities[memoryCapability]?.ownerNodeId !== pcA ||
-        resumedA.capabilities[memoryCapability]?.localIsOwner !== true ||
-        resumedA.capabilities[memoryCapability]?.servingAllowed !== true
-      ) {
-        throw new Error('returned writer did not resume after reconciliation and leadership')
-      }
-      nodeA.service.applyCapabilityFailover(resumedA)
-      if (nodeA.service.currentWriter(memoryCapability) !== pcA) {
-        throw new Error('returned writer did not reclaim ownership after reconciliation')
-      }
-      timelineEvents.push('returned writer resumed after reconciliation')
-      state.timeline.push({
-        at: nowIso(),
-        phase: 'failover',
-        event: 'returned writer resumed after reconciliation',
-        status: 'passed',
-      })
-
-      const returningB = nodeB.service.createCapabilityFailover({
-        timeoutMs: 1_000,
-        startupMono: mono,
-        startupWall: wall,
-        lastSeenWall: 0,
-        nowMono: () => mono,
-        nowWall: () => wall,
-      })
-      returningB.setDurableReady(memoryCapability, true)
-      nodeB.setLeader(null)
-      returningB.observeActiveLeader(null)
-      const blockedB = returningB.evaluate()
-      if (
-        !blockedB.returning.required ||
-        blockedB.capabilities[memoryCapability]?.servingAllowed !== false
-      ) {
-        throw new Error('returning voter was not blocked before serving')
-      }
-      returningB.completeReturnCheck({
-        owners: { [memoryCapability]: { ownerNodeId: pcA, generation: 8 } },
-      })
-      const yieldedB = returningB.evaluate()
-      if (
-        yieldedB.capabilities[memoryCapability]?.reason !== 'yielded-to-current-owner' ||
-        yieldedB.capabilities[memoryCapability]?.ownerNodeId !== pcA ||
-        yieldedB.capabilities[memoryCapability]?.servingAllowed !== false
-      ) {
-        throw new Error('returning voter did not yield to the current writer')
-      }
-      nodeB.service.applyCapabilityFailover(yieldedB)
-      if (nodeB.service.currentWriter(memoryCapability) !== pcA) {
-        throw new Error('returning voter did not report the current writer')
-      }
-      timelineEvents.push('returning voter yielded to current writer')
-      state.timeline.push({
-        at: nowIso(),
-        phase: 'failover',
-        event: 'returning voter yielded to current writer',
-        status: 'passed',
-      })
-      state.status = 'passed'
-      harness.setDetails('two-voter-failover-return', {
-        pcCount: 2,
-        implementation: 'ClusterPluginService+CapabilityFailoverController',
-        transitions: timelineEvents,
-        restoreBeforeServingVerified: true,
-        yieldingVerified: true,
-        crossPcRemovalAutomated: false,
-      })
-      harness.timelineEvent(
-        'failover',
-        'two-voter writer/voter removal, restore-before-serving and yielding verified',
-        'passed',
-      )
-    } catch (error) {
-      state.status = 'failed'
-      state.reason = reasonFromError(redactor, error)
-      recordFailureEvent('two-voter failover sequence failed', 'failed')
-      throw error
-    }
+    const reason =
+      'real cross-PC orchestration is unavailable: the two supplied --cluster-pcs identifiers have no authenticated peer control transport in this acceptance harness; in-process capability controllers are not counted as acceptance evidence'
+    state.status = 'blocked'
+    state.reason = reason
+    state.timeline.push({
+      at: nowIso(),
+      phase: 'failover',
+      event: 'real peer transport unavailable; two-voter failover remains blocked',
+      status: 'blocked',
+    })
+    harness.state.limitations.push(
+      'two-voter-failover-return requires a real authenticated remote peer control transport to both supplied PCs; when that transport is absent the check is blocked and no in-process simulation can pass it.',
+    )
+    throw new BlockedError(reason)
   })
 
   await harness.step('sentinel-absence', 'sanitization', async () => {

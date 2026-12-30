@@ -2,6 +2,10 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import {
+  hindsightCheckEvidenceProblem,
+  REQUIRED_LIVE_CHECKS,
+} from './lib/hindsight-acceptance-contract.ts'
 import { rootDir } from './lib/workspace.ts'
 
 const CHANGE = 'rework-hindsight-cluster-memory'
@@ -50,6 +54,7 @@ function validateReport(path: string): string | undefined {
     return `acceptance result is ${String(report.result ?? 'missing')}; it must be pass`
   }
   if (!Array.isArray(report.checks)) return 'acceptance report has no checks'
+  const passedRequired = new Map<string, Record<string, unknown>>()
   for (const raw of report.checks) {
     if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
       return 'acceptance report contains an invalid check'
@@ -59,6 +64,14 @@ function validateReport(path: string): string | undefined {
     if (check.status !== 'passed') {
       return `required acceptance check ${String(check.id ?? 'unknown')} is ${String(check.status ?? 'missing')}`
     }
+    passedRequired.set(typeof check.id === 'string' ? check.id : 'unknown', check)
+  }
+  for (const [id] of REQUIRED_LIVE_CHECKS) {
+    if (!passedRequired.has(id)) return `required acceptance check ${id} is missing or not passed`
+  }
+  for (const check of passedRequired.values()) {
+    const problem = hindsightCheckEvidenceProblem(check)
+    if (problem !== undefined) return problem
   }
   const summary = report.summary
   if (typeof summary === 'object' && summary !== null && !Array.isArray(summary)) {
