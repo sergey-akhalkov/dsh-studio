@@ -23,12 +23,15 @@
   `packages/plugin-session-tools/src/client/index.tsx` with the variant C dock: compact header row
   (dot, title, remaining time, used/total, disclosure button), inline details grid (Target,
   Remaining, Used, Limits; single column at narrow widths with sufficient specificity), spawned
-  sessions list (local link buttons calling `uiWorkspace.openSession`, untitled fallback, remote
-  entries as non-clickable node-labeled text, hidden when empty), descendant note, inline error
+  sessions list (local link buttons calling `uiWorkspace.openSession`, plain-text fallback when
+  `uiWorkspace` is unavailable, untitled fallback, remote entries as non-clickable node-labeled
+  text, hidden when empty), descendant note, inline error
   alert outside the collapsible body with Retry, and the Revoke button inside the panel. Implement
   the D3 disclosure rules: auto-expand on revocation start and new poll/revoke failure; allow
   collapse during stale/revoke-error while alert+Retry stay visible; keep expanded and disable
-  toggle while revoking; Escape closes and returns focus to the toggle when not revoking.
+  toggle while revoking; Escape closes and returns focus to the toggle when not revoking. Add
+  client tests for Escape/focus behavior (or the exported disclosure state contract) and for the
+  missing-navigation plain-text fallback.
   Extend `OwnerAccessView`/`OwnerConsentService.view` with `spawnedSessions` from
   `authority.lineageChildren` filtered to direct `owner-consent` campaign children. Add the new
   EN/RU labels; keep poller/revoke logic and slot registration unchanged. Add the spawn-link

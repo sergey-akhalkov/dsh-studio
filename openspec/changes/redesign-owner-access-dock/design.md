@@ -103,7 +103,7 @@ the body again. The body, when expanded, renders inside the same card below a 1p
 `--dsw-alias-border-l2` divider: a two-column detail grid (`.owner-b-details`, one column at
 max-width 720px via a media rule with sufficient specificity to beat `.owner-c-body
 .owner-b-details`) with `Target` (workspace · node), `Remaining`, `Used` (total / max), and
-`Limits` (up to 3 launches, up to 2 active, 10 minutes); the spawned-sessions list (D6); the
+`Limits` (up to 3 launches, up to 2 active, 10 minutes); the spawned-sessions list (D5); the
 existing descendant note; and a footer with the right-aligned `Revoke access` button
 (danger-outline style; disabled with `Revoking…` while in flight). The old
 `.dsh-owner-access-popover`, close button and `right: 0` popover positioning are removed.

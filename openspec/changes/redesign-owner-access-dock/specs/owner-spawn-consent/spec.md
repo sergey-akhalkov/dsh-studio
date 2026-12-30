@@ -21,7 +21,7 @@ The Host SHALL expose authenticated same-origin routes through DSH's owner-only 
 
 ### Requirement: Active access visibility and recovery
 
-The Client MUST show active access near the composer in a full-width composer-dock card with remaining time, usage, target scope, revoke, and the sessions spawned under that access. A compact header row shows the status, remaining time, usage, and a Details/Collapse disclosure; expanding it in place reveals the target, limits, spawned-session links, and Revoke access without a floating popover. Local spawned sessions SHALL be keyboard-accessible links that open that session in the Client; paired-PC children are shown with their node label as non-clickable text, and the spawned-sessions section is hidden when there are none. The Client MUST hide access only after confirmed revocation or expiry or local expiry, keep the last known state with error and retry when polling or revocation fails, keep that error and Retry action visible even when the details are collapsed, keep the panel expanded with the disclosure disabled while revocation is in flight, and ignore stale responses after switching sessions. Access remains unavailable to model tools.
+The Client MUST show active access near the composer in a full-width composer-dock card with remaining time, usage, target scope, revoke, and the sessions spawned under that access. A compact header row shows the status, remaining time, usage, and a Details/Collapse disclosure; expanding it in place reveals the target, limits, spawned-session entries, and Revoke access without a floating popover. Local spawned sessions SHALL be keyboard-accessible links that open that session when the Client's session-navigation service is available; when that service is unavailable they render as plain text instead of dead links. Paired-PC children are shown with their node label as non-clickable text, and the spawned-sessions section is hidden when there are none. The Client MUST hide access only after confirmed revocation or expiry or local expiry, keep the last known state with error and retry when polling or revocation fails, keep that error and Retry action visible even when the details are collapsed, keep the panel expanded with the disclosure disabled while revocation is in flight, and ignore stale responses after switching sessions. Access remains unavailable to model tools.
 
 #### Scenario: Active access is visible
 
@@ -31,7 +31,12 @@ The Client MUST show active access near the composer in a full-width composer-do
 #### Scenario: Spawned sessions open from the details
 
 - **WHEN** the expanded access details list a local spawned child session
-- **THEN** activating that entry opens the spawned session, an untitled child shows a localized fallback plus a short id suffix, a paired-PC child is shown with its node label but is not clickable locally, and an empty list is omitted
+- **THEN** activating that entry opens the spawned session when session navigation is available, an untitled child shows a localized fallback plus a short id suffix, a paired-PC child is shown with its node label but is not clickable locally, and an empty list is omitted
+
+#### Scenario: Session navigation is unavailable
+
+- **WHEN** the Client's session-navigation service is unavailable while the details list a local spawned child
+- **THEN** the child's title is rendered as plain text without a link or button, and the rest of the details and Revoke access remain usable
 
 #### Scenario: Owner revokes access
 

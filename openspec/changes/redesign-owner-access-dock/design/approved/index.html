@@ -854,6 +854,15 @@ document.addEventListener('click', (event) => {
   else if (name === 'open-session') openSessionAction();
 });
 
+document.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape') return;
+  if (!state.expanded || state.scenario === 'revoking') return;
+  state.expanded = false;
+  render();
+  const toggle = document.querySelector('.owner-toggle');
+  if (toggle) toggle.focus();
+});
+
 const initialScenario = new URLSearchParams(location.search).get('scenario');
 if (initialScenario && SCENES.includes(initialScenario)) {
   state.scenario = initialScenario;
