@@ -403,5 +403,7 @@ real Host routes.
   no code/evidence blockers (`reviews/integration-review.md`). Merging `origin/main` then changed
   the base and delivery guidance; round 7 on merged `fb52e77e5` returned FINDINGS for Planning
   tab-label overflow, fixed in `61f349bb0` with `planning.png`/`planning-1080.png` and GIF frame
-  refreshed. A fresh final integration review on `3af467c7c` (plus docs) is the next delivery
-  step; task 4.5/4.7 stay open and no PR is opened before its PASS.
+  refreshed. Final integration review round 8 on `ca10d1ffe` (code `3af467c7c`) returned **PASS**
+  with all 23 requirements/135 scenarios represented, Planning readable at both widths, 17
+  captures/13 GIF frames verified, guidance 11233 bytes and generated/vendored equality; task 4.5
+  is now satisfied and no PR is opened before this PASS.
