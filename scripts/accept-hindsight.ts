@@ -1356,8 +1356,8 @@ function failoverSnapshotFromStatus(status: AcceptanceNodeStatus): FailoverNodeS
           }),
     },
     localServing: {
-      healthy: status.probe.localHindsightHealthy,
-      recallMatched: status.probe.localRecallMatched,
+      healthy: status.probe.localHindsightHealthy && status.probe.gatewayHealthy,
+      recallMatched: status.probe.localRecallMatched && status.probe.gatewayHealthy,
     },
   }
 }

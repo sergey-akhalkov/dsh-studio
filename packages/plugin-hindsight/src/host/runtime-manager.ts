@@ -214,7 +214,9 @@ function minorOf(version: string): string {
 async function latestStableFromPypi(packageName: string, fetchImpl: typeof fetch): Promise<string> {
   let response: Response
   try {
-    response = await fetchImpl(`https://pypi.org/pypi/${encodeURIComponent(packageName)}/json`)
+    response = await fetchImpl(`https://pypi.org/pypi/${encodeURIComponent(packageName)}/json`, {
+      signal: AbortSignal.timeout(10_000),
+    })
   } catch (error) {
     throw new RuntimeError(
       'catalog-unavailable',

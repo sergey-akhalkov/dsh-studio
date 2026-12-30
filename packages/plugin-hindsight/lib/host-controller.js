@@ -221,8 +221,13 @@ export class HindsightHostController {
         }
         const verificationEnv = await this.runtimeEnvironment(settingsOverride);
         const current = manager.currentGeneration();
+        const emergency = this.clusterService()?.status().owners?.[MEMORY_CAPABILITY]?.mode === 'emergency';
         let targetId;
-        if (current === null) {
+        if (emergency && current !== null) {
+            await manager.verifyGeneration(current);
+            targetId = current;
+        }
+        else if (current === null) {
             targetId = (await manager.stageCandidate(undefined, { env: verificationEnv })).id;
         }
         else {
@@ -2108,9 +2113,11 @@ export class HindsightHostController {
                     await this.resetClusterRuntime();
                 }
                 this.lastActivatedOwnerKey = undefined;
-                this.syncCapabilityDurableReady(false);
                 const deps = await this.clusterDeps(settings);
-                if (deps !== undefined) {
+                if (deps === undefined) {
+                    this.syncCapabilityDurableReady(false);
+                }
+                else {
                     try {
                         const synced = await deps.mirror.sync();
                         this.mirrorLastSyncedAt = Date.now();

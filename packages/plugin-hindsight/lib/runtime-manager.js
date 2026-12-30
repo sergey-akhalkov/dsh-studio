@@ -67,7 +67,9 @@ function minorOf(version) {
 async function latestStableFromPypi(packageName, fetchImpl) {
     let response;
     try {
-        response = await fetchImpl(`https://pypi.org/pypi/${encodeURIComponent(packageName)}/json`);
+        response = await fetchImpl(`https://pypi.org/pypi/${encodeURIComponent(packageName)}/json`, {
+            signal: AbortSignal.timeout(10_000),
+        });
     }
     catch (error) {
         throw new RuntimeError('catalog-unavailable', `cannot query the ${packageName} release catalog: ${error instanceof Error ? error.message : 'network error'}`, { cause: error });

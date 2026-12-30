@@ -587,6 +587,56 @@ describe('plugin-hindsight Host entry', () => {
     }
   })
 
+  it('activates the verified current runtime during emergency ownership without consulting the catalog', async () => {
+    const root = tempDir()
+    const cluster = fakeCluster({ settings: VALID_SETTINGS })
+    cluster.state.owners = {
+      'memory-writer': { ownerNodeId: 'pc-1', generation: 1, mode: 'emergency' },
+    }
+    const { ctx, disposers } = fakeContext({ remoteAgentsCluster: cluster.service })
+    const controller = new HindsightHostController(ctx, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_119,
+      autoStartRuntime: false,
+    })
+    await controller.prepare()
+    try {
+      const calls: string[] = []
+      const raw = controller as unknown as {
+        runtimeManager?: unknown
+        ensureRuntimeDirectory(
+          mode: 'standalone' | 'cluster',
+          settings?: typeof VALID_SETTINGS,
+        ): Promise<string>
+      }
+      raw.runtimeManager = {
+        currentGeneration: () => 'a',
+        stageCandidate: async () => {
+          calls.push('stage')
+          throw new Error('catalog must not be read during emergency')
+        },
+        verifyGeneration: async (id: string) => {
+          calls.push(`verify:${id}`)
+          return { id, directory: join(root, 'runtime', 'runtimes', id), manifest: {} }
+        },
+        activateGeneration: async (id: string) => {
+          calls.push(`activate:${id}`)
+          return {
+            generation: { id, directory: join(root, 'runtime', 'runtimes', id), manifest: {} },
+            previousGeneration: 'a',
+          }
+        },
+      }
+      const directory = await raw.ensureRuntimeDirectory('cluster', VALID_SETTINGS)
+      expect(directory.endsWith(join('runtimes', 'a'))).toBe(true)
+      expect(calls).toEqual(['verify:a', 'activate:a'])
+    } finally {
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
+    }
+  })
+
   it('keeps cluster gateway ownership explicit, publishes credentials and consumes delivered sidecar secrets', async () => {
     const root = tempDir()
     const cluster = fakeCluster()
@@ -838,6 +888,33 @@ describe('plugin-hindsight Host entry', () => {
       }
       await raw.syncLifecycle()
       expect(cluster.state.durableReady['memory-writer']).toBe(true)
+      let releaseSync!: () => void
+      let holdSync = true
+      const mirror = {
+        sync: async () => {
+          if (holdSync) {
+            await new Promise<void>((resolvePromise) => {
+              releaseSync = resolvePromise
+            })
+          }
+          return { manifest }
+        },
+      }
+      raw.clusterDeps = async () => ({ mirror, publisher: {}, webhookApi: {} })
+      const slowSync = raw.syncLifecycle()
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 10))
+      expect(cluster.state.durableReady['memory-writer']).toBe(true)
+      holdSync = false
+      releaseSync()
+      await slowSync
+      expect(cluster.state.durableReady['memory-writer']).toBe(true)
+      raw.clusterDeps = async () => ({
+        mirror: {
+          sync: async () => ({ manifest }),
+        },
+        publisher: {},
+        webhookApi: {},
+      })
       manifest = undefined
       await raw.syncLifecycle()
       expect(cluster.state.durableReady['memory-writer']).toBe(false)
