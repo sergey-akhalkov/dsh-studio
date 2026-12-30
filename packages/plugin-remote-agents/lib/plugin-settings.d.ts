@@ -7,6 +7,7 @@ export interface PluginSettingsEntry<T = unknown> {
     readonly revision: number;
     readonly updatedAt: number;
     readonly updatedBy: string;
+    readonly proofId: string;
 }
 export interface PluginSettingsState {
     readonly schema: 1;

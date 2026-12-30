@@ -42,6 +42,7 @@ export class OwnerApprovalBroker {
     openBrowser;
     approvals = new Map();
     consumed = new Map();
+    inFlight = new Set();
     constructor(options) {
         this.verification = options.verification;
         this.owners = options.owners;
@@ -141,6 +142,9 @@ export class OwnerApprovalBroker {
         if (record.consumed) {
             throw new ClusterError('proof-replayed', 'owner approval was already consumed');
         }
+        if (record.proof !== undefined) {
+            this.consumeProof(record.proof, requestId, this.now());
+        }
         try {
             this.verification.failRequest(requestId, 'cancelled', 'Owner approval was cancelled');
         }
@@ -168,6 +172,11 @@ export class OwnerApprovalBroker {
     async authorize(requestId, expectedInput, operation) {
         const record = this.refresh(requestId);
         const expected = this.validateInput(expectedInput);
+        const ownerState = this.owners();
+        if (ownerState.clusterId === undefined || ownerState.clusterId === '') {
+            throw new ClusterError('not-configured', 'cluster is not configured');
+        }
+        const currentBinding = ownerApprovalBinding(ownerState.clusterId, expected);
         if (expected.action !== record.input.action ||
             expected.targetNode !== record.input.targetNode ||
             expected.revision !== record.input.revision ||
@@ -175,8 +184,9 @@ export class OwnerApprovalBroker {
             expected.payloadHash !== record.input.payloadHash ||
             expected.credentialKind !== record.input.credentialKind ||
             expected.credentialMode !== record.input.credentialMode ||
-            expected.targetNode !== record.binding.targetNode ||
-            expected.action !== record.binding.action) {
+            currentBinding.action !== record.binding.action ||
+            currentBinding.targetNode !== record.binding.targetNode ||
+            currentBinding.payloadHash !== record.binding.payloadHash) {
             throw new ClusterError('binding-mismatch', 'owner approval is for another operation');
         }
         if (record.consumed) {
@@ -194,13 +204,35 @@ export class OwnerApprovalBroker {
             record.error = { code: 'timed-out', message: 'Owner approval expired' };
             throw new ClusterError('owner-approval-expired', 'owner approval has expired');
         }
-        this.verifyProof(proof, record.binding, now);
+        this.verifyProof(proof, currentBinding, now);
         if (proof.credentialId !== record.device.credentialId) {
             throw new ClusterError('unknown-owner-device', 'owner device is not trusted');
         }
-        this.consumeProof(proof, requestId, now);
-        record.consumed = true;
-        return await operation(proof);
+        if (this.consumed.has(proof.proofId) ||
+            this.consumed.has(`request:${requestId}`) ||
+            this.inFlight.has(proof.proofId) ||
+            this.inFlight.has(`request:${requestId}`)) {
+            throw new ClusterError('proof-replayed', 'owner proof was already consumed');
+        }
+        const deferredConsume = record.binding.action === 'hindsight.settings.update';
+        this.inFlight.add(proof.proofId);
+        this.inFlight.add(`request:${requestId}`);
+        try {
+            if (!deferredConsume) {
+                this.consumeProof(proof, requestId, now);
+                record.consumed = true;
+            }
+            const result = await operation(proof);
+            if (deferredConsume) {
+                this.consumeProof(proof, requestId, now);
+                record.consumed = true;
+            }
+            return result;
+        }
+        finally {
+            this.inFlight.delete(proof.proofId);
+            this.inFlight.delete(`request:${requestId}`);
+        }
     }
     async authorizeProof(proof, expectedInput, operation) {
         const expected = this.validateInput(expectedInput);
@@ -209,6 +241,9 @@ export class OwnerApprovalBroker {
             throw new ClusterError('not-configured', 'cluster is not configured');
         }
         const binding = ownerApprovalBinding(ownerState.clusterId, expected);
+        if (binding.action === 'hindsight.settings.update') {
+            throw new ClusterError('invalid-request', 'settings approvals must commit through the replicated settings API');
+        }
         const now = this.now();
         this.verifyProof(proof, binding, now);
         this.consumeProof(proof, proof.requestId ?? `direct:${proof.proofId}`, now);
@@ -488,6 +523,13 @@ export class OwnerApprovalBroker {
     }
 }
 export function ownerApprovalBinding(clusterId, input) {
+    if (input.action === 'hindsight.settings.update') {
+        return {
+            action: input.action,
+            targetNode: input.targetNode,
+            payloadHash: input.payloadHash ?? '',
+        };
+    }
     const common = {
         clusterId,
         action: input.action,

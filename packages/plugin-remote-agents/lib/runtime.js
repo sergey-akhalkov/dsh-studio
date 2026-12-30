@@ -6,9 +6,10 @@
  * and lead binding. The lead service, worker supervisor and model-facing
  * orchestration tools share that combined state and the resulting lease.
  */
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { MeshRpcError, RAFT_APPEND_ENTRIES_METHOD, RAFT_REQUEST_VOTE_METHOD, } from '@dsh-studio/mesh-core';
+import { MeshRpcError, RAFT_APPEND_ENTRIES_METHOD, RAFT_REQUEST_VOTE_METHOD, verifyOwnerProofAtIngress, } from '@dsh-studio/mesh-core';
 import { ClusterError, LOCAL_OWNER_UI, RemoteAgentsCluster, } from './cluster.js';
 import { BridgeError, PendingInteractionBridge } from './interaction-bridge.js';
 import { RemoteJoinCoordinator } from './join.js';
@@ -362,6 +363,28 @@ export class RemoteAgentsHostRuntime {
                     return host.propose(command);
                 },
                 now: () => this.options.wallClock?.() ?? Date.now(),
+                verifyOwnerProofIngress: async (proof, binding) => {
+                    const host = this.cluster.replicationHost;
+                    if (host === undefined) {
+                        throw new ClusterError('not-configured', 'cluster service is not running');
+                    }
+                    try {
+                        await verifyOwnerProofAtIngress(proof, binding, host.state.ownerTrust, {
+                            clusterId: host.state.clusterId,
+                            rpId: this.options.rpId,
+                            origin: this.options.origin,
+                        }, this.options.verifier, this.options.wallClock?.() ?? Date.now());
+                    }
+                    catch (error) {
+                        const code = typeof error === 'object' && error !== null && 'code' in error
+                            ? String(error.code)
+                            : 'invalid-proof';
+                        throw new ClusterError(code, error instanceof Error ? error.message : 'owner proof verification failed');
+                    }
+                },
+                activeLeaderObservation: () => this.cluster.replicationHost?.leaderObservation?.() ?? null,
+                capabilityLastSeen: () => this.readCapabilityLastSeen(),
+                saveCapabilityLastSeen: (wallTime) => this.saveCapabilityLastSeen(wallTime),
             },
         });
         this.secrets =
@@ -394,10 +417,13 @@ export class RemoteAgentsHostRuntime {
         }
         this.startTrustWatch();
         this.plugins.start();
+        this.plugins.startLiveCapabilityFailover({ intervalMs: 1000 });
         this.secrets?.start();
         return status;
     }
     async stop() {
+        this.saveCapabilityLastSeen(this.options.wallClock?.() ?? Date.now());
+        this.plugins.stopLiveCapabilityFailover();
         this.secrets?.stop();
         this.plugins.stop();
         this.disposeTools();
@@ -737,7 +763,8 @@ export class RemoteAgentsHostRuntime {
     }
     pluginHostStatus() {
         const status = this.cluster.status();
-        const lease = this.cluster.replicationHost?.status().lease ?? null;
+        const replication = this.cluster.replicationHost?.status();
+        const lease = replication?.lease ?? null;
         return {
             configured: status.configured,
             running: status.running,
@@ -751,10 +778,43 @@ export class RemoteAgentsHostRuntime {
             quorum: status.quorum,
             voters: [...status.voters],
             workers: [...status.workers],
+            ...(replication?.jointWith === undefined
+                ? {}
+                : { jointWith: [...replication.jointWith] }),
             lease: lease === null
                 ? null
                 : { term: lease.term, epoch: lease.epoch, leaderId: lease.leaderId },
         };
+    }
+    readCapabilityLastSeen() {
+        const file = join(this.options.stateDir, 'capability-state.json');
+        if (!existsSync(file))
+            return undefined;
+        try {
+            const parsed = JSON.parse(readFileSync(file, 'utf8'));
+            if (typeof parsed === 'object' &&
+                parsed !== null &&
+                typeof parsed.lastSeenWall === 'number' &&
+                Number.isFinite(parsed.lastSeenWall)) {
+                return parsed.lastSeenWall;
+            }
+        }
+        catch {
+            // A corrupt last-seen marker simply disables the returning-absence shortcut.
+        }
+        return undefined;
+    }
+    saveCapabilityLastSeen(wallTime) {
+        try {
+            mkdirSync(this.options.stateDir, { recursive: true });
+            const file = join(this.options.stateDir, 'capability-state.json');
+            const temporary = `${file}.tmp`;
+            writeFileSync(temporary, JSON.stringify({ schema: 1, lastSeenWall: wallTime }), 'utf8');
+            renameSync(temporary, file);
+        }
+        catch {
+            // Persistence is best-effort; capability ownership still follows live Raft/mesh state.
+        }
     }
     registerPluginInbound(method, handler) {
         this.pluginRpcInbound.set(method, handler);

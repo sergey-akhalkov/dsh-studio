@@ -6,6 +6,7 @@
  * and lead binding. The lead service, worker supervisor and model-facing
  * orchestration tools share that combined state and the resulting lease.
  */
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -25,6 +26,7 @@ import {
   type RaftPeerEndpoint,
   type RequestVoteRequest,
   type TrustedNode,
+  verifyOwnerProofAtIngress,
 } from '@dsh-studio/mesh-core'
 import type { BoardCommand, BoardCommandResult, BoardState } from './board.js'
 import {
@@ -651,6 +653,39 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
           return host.propose(command)
         },
         now: () => this.options.wallClock?.() ?? Date.now(),
+        verifyOwnerProofIngress: async (proof, binding) => {
+          const host = this.cluster.replicationHost
+          if (host === undefined) {
+            throw new ClusterError('not-configured', 'cluster service is not running')
+          }
+          try {
+            await verifyOwnerProofAtIngress(
+              proof,
+              binding,
+              host.state.ownerTrust,
+              {
+                clusterId: host.state.clusterId,
+                rpId: this.options.rpId,
+                origin: this.options.origin,
+              },
+              this.options.verifier,
+              this.options.wallClock?.() ?? Date.now(),
+            )
+          } catch (error) {
+            const code =
+              typeof error === 'object' && error !== null && 'code' in error
+                ? String((error as { code: unknown }).code)
+                : 'invalid-proof'
+            throw new ClusterError(
+              code,
+              error instanceof Error ? error.message : 'owner proof verification failed',
+            )
+          }
+        },
+        activeLeaderObservation: () =>
+          this.cluster.replicationHost?.leaderObservation?.() ?? null,
+        capabilityLastSeen: () => this.readCapabilityLastSeen(),
+        saveCapabilityLastSeen: (wallTime) => this.saveCapabilityLastSeen(wallTime),
       },
     })
     this.secrets =
@@ -684,11 +719,14 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
     }
     this.startTrustWatch()
     this.plugins.start()
+    this.plugins.startLiveCapabilityFailover({ intervalMs: 1000 })
     this.secrets?.start()
     return status
   }
 
   async stop(): Promise<void> {
+    this.saveCapabilityLastSeen(this.options.wallClock?.() ?? Date.now())
+    this.plugins.stopLiveCapabilityFailover()
     this.secrets?.stop()
     this.plugins.stop()
     this.disposeTools()
@@ -1060,7 +1098,8 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
 
   private pluginHostStatus(): ClusterPluginHostStatus {
     const status = this.cluster.status()
-    const lease = this.cluster.replicationHost?.status().lease ?? null
+    const replication = this.cluster.replicationHost?.status()
+    const lease = replication?.lease ?? null
     return {
       configured: status.configured,
       running: status.running,
@@ -1074,10 +1113,44 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
       quorum: status.quorum,
       voters: [...status.voters],
       workers: [...status.workers],
+      ...(replication?.jointWith === undefined
+        ? {}
+        : { jointWith: [...replication.jointWith] }),
       lease:
         lease === null
           ? null
           : { term: lease.term, epoch: lease.epoch, leaderId: lease.leaderId },
+    }
+  }
+
+  private readCapabilityLastSeen(): number | undefined {
+    const file = join(this.options.stateDir, 'capability-state.json')
+    if (!existsSync(file)) return undefined
+    try {
+      const parsed = JSON.parse(readFileSync(file, 'utf8')) as unknown
+      if (
+        typeof parsed === 'object' &&
+        parsed !== null &&
+        typeof (parsed as { lastSeenWall?: unknown }).lastSeenWall === 'number' &&
+        Number.isFinite((parsed as { lastSeenWall: number }).lastSeenWall)
+      ) {
+        return (parsed as { lastSeenWall: number }).lastSeenWall
+      }
+    } catch {
+      // A corrupt last-seen marker simply disables the returning-absence shortcut.
+    }
+    return undefined
+  }
+
+  private saveCapabilityLastSeen(wallTime: number): void {
+    try {
+      mkdirSync(this.options.stateDir, { recursive: true })
+      const file = join(this.options.stateDir, 'capability-state.json')
+      const temporary = `${file}.tmp`
+      writeFileSync(temporary, JSON.stringify({ schema: 1, lastSeenWall: wallTime }), 'utf8')
+      renameSync(temporary, file)
+    } catch {
+      // Persistence is best-effort; capability ownership still follows live Raft/mesh state.
     }
   }
 

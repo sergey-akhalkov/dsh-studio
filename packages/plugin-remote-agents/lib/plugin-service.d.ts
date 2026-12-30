@@ -1,4 +1,4 @@
-import { CapabilityFailoverController, type CapabilityFailoverControllerOptions, type CapabilityFailoverSnapshot, type CapabilityNodeRole, type OwnerProof } from '@dsh-studio/mesh-core';
+import { CapabilityFailoverController, type CapabilityFailoverControllerOptions, type CapabilityFailoverSnapshot, type CapabilityNodeRole, type OwnerProof, type OwnerProofBinding } from '@dsh-studio/mesh-core';
 import { type PluginSettingsEntry, type PluginSettingsState } from './plugin-settings.js';
 export type ClusterCapabilityMode = 'normal' | 'emergency' | 'none';
 /** Last known fixed owner for one capability. Null means no permitted owner. */
@@ -24,6 +24,7 @@ export interface ClusterPluginHostStatus {
     readonly quorum: number;
     readonly voters: readonly string[];
     readonly workers: readonly string[];
+    readonly jointWith?: readonly string[];
     readonly lease: {
         readonly term: number;
         readonly epoch: number;
@@ -43,6 +44,14 @@ export interface ClusterPluginServiceHost {
     pluginSettingsState?(): PluginSettingsState | undefined;
     propose?(command: unknown): Promise<unknown>;
     now?(): number;
+    verifyOwnerProofIngress?(proof: OwnerProof, binding: OwnerProofBinding): Promise<void>;
+    activeLeaderObservation?(): {
+        readonly nodeId: string;
+        readonly term: number;
+        readonly epoch: number;
+    } | null;
+    capabilityLastSeen?(): number | undefined;
+    saveCapabilityLastSeen?(wallTime: number): void;
 }
 export interface ClusterPluginServiceOptions {
     readonly host: ClusterPluginServiceHost;
@@ -74,6 +83,13 @@ export declare class ClusterPluginService {
     private readonly rpcs;
     private timer;
     private lastPublished;
+    private liveCapabilityActive;
+    private liveCapabilityController;
+    private liveCapabilityTimer;
+    private liveCapabilityDispose;
+    private liveCapabilityTimeoutMs;
+    private readonly pendingDurableReady;
+    private capabilitySnapshot;
     constructor(options: ClusterPluginServiceOptions);
     status(): ClusterPluginStatus;
     subscribe(listener: ClusterPluginListener): () => void;
@@ -86,6 +102,14 @@ export declare class ClusterPluginService {
     currentWriter(capability?: string): string | null;
     createCapabilityFailover(options?: ClusterCapabilityFailoverOptions): CapabilityFailoverController;
     applyCapabilityFailover(snapshot: CapabilityFailoverSnapshot): void;
+    setCapabilityDurableReady(capability: string, ready: boolean): void;
+    capabilityFailoverSnapshot(): CapabilityFailoverSnapshot | undefined;
+    startLiveCapabilityFailover(options?: {
+        readonly timeoutMs?: number;
+        readonly intervalMs?: number;
+    }): void;
+    stopLiveCapabilityFailover(): void;
+    refreshCapabilityFailover(): Promise<CapabilityFailoverSnapshot | undefined>;
     getPluginSettings<T = unknown>(namespace: string): PluginSettingsEntry<T> | undefined;
     setPluginSettings(input: PluginSettingsWriteInput): Promise<PluginSettingsEntry>;
     registerPeerRpc(method: string, handler: ClusterPeerRpcHandler): () => void;

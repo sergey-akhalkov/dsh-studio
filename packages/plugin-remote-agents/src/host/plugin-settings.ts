@@ -22,6 +22,7 @@ export interface PluginSettingsEntry<T = unknown> {
   readonly revision: number
   readonly updatedAt: number
   readonly updatedBy: string
+  readonly proofId: string
 }
 
 export interface PluginSettingsState {
@@ -181,11 +182,11 @@ export function pluginSettingsProofBinding(
   actorNodeId: string,
 ): OwnerProofBinding {
   return {
-    action: 'plugin.settings.update',
-    targetNode: clusterId,
+    action: 'hindsight.settings.update',
+    targetNode: actorNodeId,
     payloadHash: ownerPayloadHash({
       clusterId,
-      kind: 'plugin.settings.update',
+      kind: 'hindsight.settings.update',
       actorNodeId,
       namespace: subject.namespace,
       schemaVersion: subject.schemaVersion,
@@ -276,6 +277,7 @@ export async function applyPluginSettingsCommand<T extends PluginSettingsCarrier
     revision: currentRevision + 1,
     updatedAt: command.at,
     updatedBy: command.actorNodeId,
+    proofId: proof.proofId,
   }
   return {
     ...state,

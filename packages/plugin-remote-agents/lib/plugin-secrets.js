@@ -18,14 +18,36 @@ function digestOf(value) {
     return createHash('sha256').update(value, 'utf8').digest('hex');
 }
 function cloneDescriptor(descriptor) {
-    return { ...descriptor };
+    return {
+        secretId: descriptor.secretId,
+        revision: descriptor.revision,
+        digest: descriptor.digest,
+        required: descriptor.required,
+        exportable: descriptor.exportable,
+        updatedAt: descriptor.updatedAt,
+        updatedBy: descriptor.updatedBy,
+    };
 }
 function descriptorKey(secretId, revision) {
     return `${secretId}@${revision}`;
 }
 function validDescriptor(value) {
-    return (isRecord(value) &&
-        typeof value.secretId === 'string' &&
+    if (!isRecord(value))
+        return false;
+    const allowedKeys = [
+        'secretId',
+        'revision',
+        'digest',
+        'required',
+        'exportable',
+        'updatedAt',
+        'updatedBy',
+    ];
+    const keys = Object.keys(value);
+    if (keys.length !== allowedKeys.length || !allowedKeys.every((key) => key in value)) {
+        return false;
+    }
+    return (typeof value.secretId === 'string' &&
         SECRET_ID_PATTERN.test(value.secretId) &&
         Number.isSafeInteger(value.revision) &&
         value.revision >= 1 &&
@@ -38,6 +60,19 @@ function validDescriptor(value) {
         typeof value.updatedBy === 'string' &&
         value.updatedBy.length > 0 &&
         value.updatedBy.length <= 128);
+}
+function compareDescriptors(incoming, existing) {
+    if (incoming.revision !== existing.revision)
+        return incoming.revision - existing.revision;
+    if (incoming.digest !== existing.digest)
+        return incoming.digest.localeCompare(existing.digest);
+    if (incoming.exportable !== existing.exportable)
+        return incoming.exportable ? -1 : 1;
+    if (incoming.required !== existing.required)
+        return incoming.required ? 1 : -1;
+    if (incoming.updatedAt !== existing.updatedAt)
+        return incoming.updatedAt - existing.updatedAt;
+    return incoming.updatedBy.localeCompare(existing.updatedBy);
 }
 /** DSH credentials-record adapter; the derived key is not a secret value. */
 export function createDshSecretStore(credentials) {
@@ -272,7 +307,7 @@ export class ClusterSecretProvisioner {
     mergeDescriptors(incoming) {
         for (const descriptor of incoming) {
             const existing = this.descriptors.get(descriptor.secretId);
-            if (existing !== undefined && existing.revision >= descriptor.revision)
+            if (existing !== undefined && compareDescriptors(descriptor, existing) <= 0)
                 continue;
             this.descriptors.set(descriptor.secretId, cloneDescriptor(descriptor));
         }

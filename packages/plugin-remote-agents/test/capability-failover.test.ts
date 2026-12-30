@@ -90,6 +90,82 @@ describe('capability failover policy', () => {
     })
   })
 
+  it('tracks live Raft leader observations, joint membership and timeout through refresh without manual ownership updates', async () => {
+    let status: ClusterPluginStatus = {
+      configured: true,
+      running: true,
+      nodeId: 'n1',
+      clusterId: 'home',
+      role: 'voter',
+      leaderId: null,
+      activeLeader: false,
+      term: 1,
+      commitIndex: 1,
+      quorum: 2,
+      voters: ['n1', 'n2'],
+      workers: [],
+      jointWith: ['n3'],
+      lease: null,
+      owners: {},
+    }
+    let leader: { nodeId: string; term: number; epoch: number } | null = null
+    const host: ClusterPluginServiceHost = {
+      status: () => status,
+      authorizePeer: () => undefined,
+      requestPeer: async () => {
+        throw new Error('peer offline')
+      },
+      registerInbound: () => () => undefined,
+      activeLeaderObservation: () => leader,
+      now: () => Date.now(),
+    }
+    const service = new ClusterPluginService({ host, pollIntervalMs: 0 })
+    try {
+      service.startLiveCapabilityFailover({ intervalMs: 0, timeoutMs: 20 })
+      service.setCapabilityDurableReady(MEMORY_WRITER_CAPABILITY, true)
+      let snapshot = await service.refreshCapabilityFailover()
+      expect(snapshot?.voterCount).toBe(3)
+      expect(snapshot?.capabilities[MEMORY_WRITER_CAPABILITY]).toMatchObject({
+        mode: 'none',
+        reason: 'quorum-absent',
+      })
+      expect(service.currentWriter(MEMORY_WRITER_CAPABILITY)).toBeNull()
+
+      leader = { nodeId: 'n2', term: 3, epoch: 2 }
+      snapshot = await service.refreshCapabilityFailover()
+      expect(snapshot?.capabilities[MEMORY_WRITER_CAPABILITY]).toMatchObject({
+        mode: 'raft-leader',
+        ownerNodeId: 'n2',
+      })
+      expect(service.currentWriter(MEMORY_WRITER_CAPABILITY)).toBe('n2')
+      expect(service.status().owners[MEMORY_WRITER_CAPABILITY]).toMatchObject({
+        ownerNodeId: 'n2',
+        mode: 'normal',
+        term: 3,
+        epoch: 2,
+      })
+
+      status = { ...status, jointWith: undefined, voters: ['n1', 'n2'] }
+      leader = null
+      await service.refreshCapabilityFailover()
+      await new Promise((resolve) => setTimeout(resolve, 35))
+      snapshot = await service.refreshCapabilityFailover()
+      expect(snapshot?.capabilities[MEMORY_WRITER_CAPABILITY]).toMatchObject({
+        mode: 'emergency',
+        ownerNodeId: 'n1',
+        localIsOwner: true,
+        servingAllowed: true,
+      })
+      expect(service.currentWriter(MEMORY_WRITER_CAPABILITY)).toBe('n1')
+      expect(service.status().owners[MEMORY_WRITER_CAPABILITY]).toMatchObject({
+        ownerNodeId: 'n1',
+        mode: 'emergency',
+      })
+    } finally {
+      service.stopLiveCapabilityFailover()
+    }
+  })
+
   it('operates directly on a single voter and follows an active quorum leader', () => {
     const single = makeController({ voters: ['n1'] })
     const direct = single.controller.evaluate()
@@ -338,6 +414,36 @@ describe('capability failover policy', () => {
     expect(yielded.capabilities[TELEGRAM_HUB_CAPABILITY]).toMatchObject({
       servingAllowed: false,
       reason: 'yielded-to-current-owner',
+    })
+
+    returning.controller.observeActiveLeader({ nodeId: 'n1', term: 3, epoch: 1 })
+    const resumed = returning.controller.evaluate()
+    expect(resumed.capabilities[MEMORY_WRITER_CAPABILITY]).toMatchObject({
+      mode: 'raft-leader',
+      ownerNodeId: 'n1',
+      localIsOwner: true,
+      servingAllowed: true,
+    })
+    expect(resumed.capabilities[TELEGRAM_HUB_CAPABILITY]).toMatchObject({
+      mode: 'raft-leader',
+      ownerNodeId: 'n1',
+      localIsOwner: true,
+    })
+
+    const removedOwner = makeController({
+      voters: ['n1', 'n2'],
+      startupWall: 5000,
+      lastSeenWall: 0,
+    })
+    removedOwner.ready(MEMORY_WRITER_CAPABILITY)
+    removedOwner.controller.completeReturnCheck({
+      owners: { [MEMORY_WRITER_CAPABILITY]: { ownerNodeId: 'n2', generation: 2 } },
+    })
+    removedOwner.controller.updateMembership({ voters: ['n1'] })
+    expect(removedOwner.controller.evaluate().capabilities[MEMORY_WRITER_CAPABILITY]).toMatchObject({
+      mode: 'direct',
+      ownerNodeId: 'n1',
+      servingAllowed: true,
     })
   })
 

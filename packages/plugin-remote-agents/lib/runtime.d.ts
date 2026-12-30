@@ -213,6 +213,8 @@ export declare class RemoteAgentsHostRuntime implements OrchestrationLeadService
     private revokeLocalWorker;
     private checkClusterTrust;
     private pluginHostStatus;
+    private readCapabilityLastSeen;
+    private saveCapabilityLastSeen;
     private registerPluginInbound;
     private installPluginRpcHandler;
     private createNetworkListener;

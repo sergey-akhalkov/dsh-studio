@@ -116,11 +116,11 @@ function cloneJson(value) {
 }
 export function pluginSettingsProofBinding(clusterId, subject, actorNodeId) {
     return {
-        action: 'plugin.settings.update',
-        targetNode: clusterId,
+        action: 'hindsight.settings.update',
+        targetNode: actorNodeId,
         payloadHash: ownerPayloadHash({
             clusterId,
-            kind: 'plugin.settings.update',
+            kind: 'hindsight.settings.update',
             actorNodeId,
             namespace: subject.namespace,
             schemaVersion: subject.schemaVersion,
@@ -198,6 +198,7 @@ export async function applyPluginSettingsCommand(state, _entry, commandInput, co
         revision: currentRevision + 1,
         updatedAt: command.at,
         updatedBy: command.actorNodeId,
+        proofId: proof.proofId,
     };
     return {
         ...state,

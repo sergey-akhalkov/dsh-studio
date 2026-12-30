@@ -70,14 +70,16 @@ cluster is configured; otherwise the handler never runs. Errors use `ClusterErro
 ### Replicated plugin settings
 
 `getPluginSettings(namespace)` returns the current versioned entry (`namespace`, `schemaVersion`,
-`value`, `revision`, `updatedAt`, `updatedBy`) or undefined. `setPluginSettings({ namespace,
+`value`, `revision`, `updatedAt`, `updatedBy`, `proofId`) or undefined. `setPluginSettings({ namespace,
 schemaVersion, value, expectedRevision, proof })` requires the active leader Host, a complete JSON
 object value, and an owner-device proof bound with `pluginSettingsProofBinding` (`action:
-plugin.settings.update`, target `clusterId`, payload hash over namespace, schema version, complete
-value, expected revision and acting node). The update is replicated through the shared Raft log;
+`hindsight.settings.update`, target node = acting node, payload hash over cluster, namespace, schema
+version, complete value, expected revision and acting node). The Host verifies the proof at ingress
+including issue/expiry time and signature, then replicates the update through the shared Raft log;
 every node validates it again, consumes the proof id once, increments the namespace revision, and a
-later-joined node receives the current entry from replicated state. Stale revisions fail with
-`conflict`; a proof or command rejected by the reducer fails with `proposal-rejected`. Settings
+later-joined node receives the current entry from replicated state. Stale revisions and a losing
+concurrent proposal fail with `conflict`; a proof or command rejected by the reducer fails with
+`proposal-rejected`. Settings
 must not carry credential fields or credential-shaped values, machine-local paths/ports/roots, or
 non-JSON data; validation errors name the field path without echoing the rejected value.
 
@@ -113,6 +115,13 @@ binding and expiry, atomically record the single-use proof id in durable
 restart. Missing owner enrollment, unavailable verification service and browser failures return
 explicit `ClusterError` causes without running the operation.
 
+Settings approval uses action `hindsight.settings.update`, passes the `pluginSettingsProofBinding`
+hash and commits through `setPluginSettings`; the Raft reducer consumes that proof together with
+the settings revision, while the broker records the same proof locally and rejects replay through
+either path. Approval is invalidated when the current cluster identity changes, and cancelling an
+approved request durably revokes its proof id. `authorizeProof` rejects settings approvals so they
+cannot bypass replicated consumption.
+
 ### Capability ownership policy
 
 `@dsh-studio/mesh-core` exports `CapabilityFailoverController` for the shared memory-writer and
@@ -132,3 +141,10 @@ other plugins. Pass `timeoutMs` (default `300000`), optional `definitions`, cloc
 `startupWall` and `lastSeenWall`; durable state is required before emergency serving and is supplied
 with `setDurableReady(capability, true)`. The policy never weakens Raft control-plane authority and
 exposes partition state so concurrent emergency owners are observable.
+
+The running Host enables live failover wiring: `startLiveCapabilityFailover` periodically reads the
+Raft leader observation (including follower leader-contact evidence), voters plus joint-consensus
+members, authenticated peer exchange reachability, and persisted last-seen wall time under
+`<stateDir>/capability-state.json`. It publishes ownership automatically and accepts durable
+readiness through `setCapabilityDurableReady(capability, ready)`. A returning node yields only until
+a confirmed leader, reconciliation, or membership change supersedes that temporary owner.

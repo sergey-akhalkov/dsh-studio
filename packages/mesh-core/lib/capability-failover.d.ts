@@ -110,6 +110,8 @@ export declare class CapabilityFailoverController {
     }): void;
     setDurableReady(capability: string, ready: boolean): void;
     completeReturnCheck(observation?: ReturningObservation): void;
+    /** Clear temporary returning yield once the node has reconciled with the current owner. */
+    completeReconciliation(capability?: string): void;
     evaluate(): CapabilityFailoverSnapshot;
     private isVoterNode;
     private isVoter;

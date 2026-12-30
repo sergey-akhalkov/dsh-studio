@@ -78,6 +78,7 @@ export class CapabilityFailoverController {
         }
         this.activeLeader = { ...leader };
         this.absenceSinceMono = now;
+        this.returningOwners.clear();
     }
     /** Peer contact only informs selection; it never moves absenceSinceMono. */
     observeReachableVoters(voters) {
@@ -101,6 +102,11 @@ export class CapabilityFailoverController {
             // Membership changes do not reset an already running timer.
             this.absenceSinceMono = Math.min(this.absenceSinceMono, this.nowMono());
         }
+        for (const [capability, owner] of [...this.returningOwners.entries()]) {
+            if (owner.ownerNodeId === null || !this.roster.includes(owner.ownerNodeId)) {
+                this.returningOwners.delete(capability);
+            }
+        }
     }
     setDurableReady(capability, ready) {
         if (ready)
@@ -123,6 +129,13 @@ export class CapabilityFailoverController {
                 }
             }
         }
+    }
+    /** Clear temporary returning yield once the node has reconciled with the current owner. */
+    completeReconciliation(capability) {
+        if (capability === undefined)
+            this.returningOwners.clear();
+        else
+            this.returningOwners.delete(capability);
     }
     evaluate() {
         const nowMono = this.nowMono();

@@ -149,6 +149,7 @@ function makeBroker(options: {
   statePath?: string
   openBrowser?: (url: string, requestId: string) => void
   allowedActions?: readonly string[]
+  cluster?: { id: string }
 }) {
   let nowValue = 1000
   const now = options.now ?? (() => nowValue)
@@ -158,7 +159,7 @@ function makeBroker(options: {
       OwnerVerificationService,
       'beginAssertion' | 'getRequest' | 'failRequest' | 'verify'
     >,
-    owners: () => ({ clusterId: 'home', owners: options.owners ?? [DEVICE] }),
+    owners: () => ({ clusterId: options.cluster?.id ?? 'home', owners: options.owners ?? [DEVICE] }),
     now,
     ...(options.statePath === undefined ? {} : { statePath: options.statePath }),
     ...(options.openBrowser === undefined ? {} : { openBrowser: options.openBrowser }),
@@ -177,7 +178,7 @@ function makeBroker(options: {
           OwnerVerificationService,
           'beginAssertion' | 'getRequest' | 'failRequest' | 'verify'
         >,
-        owners: () => ({ clusterId: 'home', owners: [DEVICE] }),
+        owners: () => ({ clusterId: options.cluster?.id ?? 'home', owners: [DEVICE] }),
         now,
         statePath,
       })
@@ -406,5 +407,46 @@ describe('OwnerApprovalBroker', () => {
     expect(() => unavailable.broker.beginApproval(INITIALIZE)).toThrow(
       expect.objectContaining({ code: 'owner-verification-unavailable' }),
     )
+  })
+
+  it('invalidates a pending approval when the cluster identity changes before authorization', async () => {
+    const cluster = { id: 'home' }
+    const h = makeBroker({ cluster })
+    const handle = h.broker.beginApproval(INITIALIZE)
+    h.verification.approve(handle.requestId)
+    cluster.id = 'other-cluster'
+    const operation = vi.fn()
+    await expect(h.broker.authorize(handle.requestId, INITIALIZE, operation)).rejects.toMatchObject({
+      code: 'binding-mismatch',
+    })
+    expect(operation).not.toHaveBeenCalled()
+  })
+
+  it('durably revokes an approved proof when the approval is cancelled', async () => {
+    const dir = tempDir()
+    const statePath = join(dir, 'consumed.json')
+    const h = makeBroker({ statePath })
+    const handle = h.broker.beginApproval(INITIALIZE)
+    h.verification.approve(handle.requestId)
+    const proof = h.verification.requests.get(handle.requestId)?.proof
+    expect(proof).toBeDefined()
+    expect(h.broker.getApproval(handle.requestId).state).toBe('approved')
+    expect(h.broker.cancelApproval(handle.requestId)).toMatchObject({ state: 'cancelled' })
+
+    const direct = vi.fn()
+    await expect(h.broker.authorizeProof(proof!, INITIALIZE, direct)).rejects.toMatchObject({
+      code: 'proof-replayed',
+    })
+    expect(direct).not.toHaveBeenCalled()
+    await expect(h.broker.authorize(handle.requestId, INITIALIZE, direct)).rejects.toMatchObject({
+      code: 'owner-approval-cancelled',
+    })
+    expect(direct).not.toHaveBeenCalled()
+
+    const restarted = h.makeBrokerForState(statePath)
+    await expect(restarted.authorizeProof(proof!, INITIALIZE, direct)).rejects.toMatchObject({
+      code: 'proof-replayed',
+    })
+    expect(direct).not.toHaveBeenCalled()
   })
 })

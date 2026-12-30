@@ -5,7 +5,9 @@ import {
   type CapabilityFailoverControllerOptions,
   type CapabilityFailoverSnapshot,
   type CapabilityNodeRole,
+  type ObservedCapabilityOwner,
   type OwnerProof,
+  type OwnerProofBinding,
 } from '@dsh-studio/mesh-core'
 import { ClusterError } from './cluster.js'
 import {
@@ -42,6 +44,7 @@ export interface ClusterPluginHostStatus {
   readonly quorum: number
   readonly voters: readonly string[]
   readonly workers: readonly string[]
+  readonly jointWith?: readonly string[]
   readonly lease: {
     readonly term: number
     readonly epoch: number
@@ -71,6 +74,14 @@ export interface ClusterPluginServiceHost {
   pluginSettingsState?(): PluginSettingsState | undefined
   propose?(command: unknown): Promise<unknown>
   now?(): number
+  verifyOwnerProofIngress?(proof: OwnerProof, binding: OwnerProofBinding): Promise<void>
+  activeLeaderObservation?(): {
+    readonly nodeId: string
+    readonly term: number
+    readonly epoch: number
+  } | null
+  capabilityLastSeen?(): number | undefined
+  saveCapabilityLastSeen?(wallTime: number): void
 }
 
 export interface ClusterPluginServiceOptions {
@@ -101,6 +112,12 @@ interface RegisteredRpc {
   readonly handler: ClusterPeerRpcHandler
   readonly disposeInbound: () => void
 }
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+const CAPABILITY_EXCHANGE_RPC = 'plugin.remote-agents.capability.exchange'
 
 const PLUGIN_RPC_METHOD = /^plugin\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$/
 const MAX_PLUGIN_RPC_METHOD_LENGTH = 128
@@ -140,6 +157,13 @@ export class ClusterPluginService {
   private readonly rpcs = new Map<string, RegisteredRpc>()
   private timer: ReturnType<typeof setInterval> | undefined
   private lastPublished: string | undefined
+  private liveCapabilityActive = false
+  private liveCapabilityController: CapabilityFailoverController | undefined
+  private liveCapabilityTimer: ReturnType<typeof setInterval> | undefined
+  private liveCapabilityDispose: (() => void) | undefined
+  private liveCapabilityTimeoutMs = 5 * 60_000
+  private readonly pendingDurableReady = new Set<string>()
+  private capabilitySnapshot: CapabilityFailoverSnapshot | undefined
 
   constructor(options: ClusterPluginServiceOptions) {
     this.host = options.host
@@ -183,6 +207,7 @@ export class ClusterPluginService {
   }
 
   dispose(): void {
+    this.stopLiveCapabilityFailover()
     this.stop()
     this.listeners.clear()
     for (const rpc of [...this.rpcs.values()]) rpc.disposeInbound()
@@ -217,10 +242,14 @@ export class ClusterPluginService {
       (base.role === 'worker' || base.role === 'both' || base.role === 'voter'
         ? base.role
         : 'voter')
+    const voters = [
+      ...base.voters,
+      ...(base.jointWith ?? []).filter((nodeId) => !base.voters.includes(nodeId)),
+    ]
     return new CapabilityFailoverController({
       ...options,
       localNodeId: base.nodeId,
-      voters: base.voters,
+      voters,
       role,
       ...(this.host.now === undefined ? {} : { nowWall: this.host.now }),
     })
@@ -244,6 +273,131 @@ export class ClusterPluginService {
         updatedAt,
       })
     }
+  }
+
+  setCapabilityDurableReady(capability: string, ready: boolean): void {
+    if (ready) this.pendingDurableReady.add(capability)
+    else this.pendingDurableReady.delete(capability)
+    this.liveCapabilityController?.setDurableReady(capability, ready)
+    this.refresh()
+  }
+
+  capabilityFailoverSnapshot(): CapabilityFailoverSnapshot | undefined {
+    return this.capabilitySnapshot
+  }
+
+  startLiveCapabilityFailover(
+    options: { readonly timeoutMs?: number; readonly intervalMs?: number } = {},
+  ): void {
+    if (this.liveCapabilityActive) return
+    this.liveCapabilityActive = true
+    this.liveCapabilityTimeoutMs = options.timeoutMs ?? 5 * 60_000
+    this.liveCapabilityDispose = this.registerPeerRpc(
+      CAPABILITY_EXCHANGE_RPC,
+      async () => ({
+        nodeId: this.host.status().nodeId,
+        capabilities: this.capabilitySnapshot?.capabilities ?? {},
+      }),
+    )
+    const intervalMs = options.intervalMs ?? 1000
+    if (intervalMs > 0) {
+      void this.refreshCapabilityFailover().catch(() => undefined)
+      this.liveCapabilityTimer = setInterval(() => {
+        void this.refreshCapabilityFailover().catch(() => undefined)
+      }, intervalMs)
+      this.liveCapabilityTimer.unref?.()
+    }
+  }
+
+  stopLiveCapabilityFailover(): void {
+    if (!this.liveCapabilityActive) return
+    this.liveCapabilityActive = false
+    if (this.liveCapabilityTimer !== undefined) {
+      clearInterval(this.liveCapabilityTimer)
+      this.liveCapabilityTimer = undefined
+    }
+    this.liveCapabilityDispose?.()
+    this.liveCapabilityDispose = undefined
+    this.liveCapabilityController = undefined
+    this.capabilitySnapshot = undefined
+  }
+
+  async refreshCapabilityFailover(): Promise<CapabilityFailoverSnapshot | undefined> {
+    if (!this.liveCapabilityActive) return undefined
+    const base = this.host.status()
+    if (!base.configured || base.nodeId === null) return undefined
+    const role: CapabilityNodeRole =
+      base.role === 'worker' || base.role === 'both' || base.role === 'voter'
+        ? base.role
+        : 'voter'
+    const roster = [
+      ...new Set([...base.voters, ...(base.jointWith ?? [])]),
+    ]
+    let controller = this.liveCapabilityController
+    if (controller === undefined) {
+      const lastSeenWall = this.host.capabilityLastSeen?.()
+      const wall = this.host.now?.()
+      controller = new CapabilityFailoverController({
+        localNodeId: base.nodeId,
+        voters: roster,
+        role,
+        timeoutMs: this.liveCapabilityTimeoutMs,
+        ...(lastSeenWall === undefined ? {} : { lastSeenWall }),
+        ...(wall === undefined ? {} : { startupWall: wall, nowWall: this.host.now }),
+      })
+      this.liveCapabilityController = controller
+      for (const capability of this.pendingDurableReady) {
+        controller.setDurableReady(capability, true)
+      }
+    }
+    controller.updateMembership({ voters: roster, role })
+    const activeLeader = this.host.activeLeaderObservation?.() ?? null
+    controller.observeActiveLeader(activeLeader)
+
+    const reachable = [base.nodeId]
+    const observedOwners: Record<string, ObservedCapabilityOwner> = {}
+    const peers = roster.filter((nodeId) => nodeId !== base.nodeId)
+    await Promise.all(
+      peers.map(async (peer) => {
+        try {
+          const response = await this.host.requestPeer<unknown>(
+            peer,
+            CAPABILITY_EXCHANGE_RPC,
+            {},
+            200,
+          )
+          if (!isRecord(response) || response.nodeId !== peer) return
+          reachable.push(peer)
+          if (!isRecord(response.capabilities)) return
+          for (const [capability, ownership] of Object.entries(response.capabilities)) {
+            if (
+              isRecord(ownership) &&
+              typeof ownership.ownerNodeId === 'string' &&
+              ownership.ownerNodeId.length > 0
+            ) {
+              observedOwners[capability] = { ownerNodeId: ownership.ownerNodeId }
+            }
+          }
+        } catch {
+          // An offline or revoked peer is outside the reachable component.
+        }
+      }),
+    )
+    controller.observeReachableVoters(reachable)
+    let snapshot = controller.evaluate()
+    if (snapshot.returning.required && !snapshot.returning.checked) {
+      if (activeLeader !== null && activeLeader.nodeId !== base.nodeId) {
+        for (const capability of Object.keys(snapshot.capabilities)) {
+          observedOwners[capability] = { ownerNodeId: activeLeader.nodeId }
+        }
+      }
+      controller.completeReturnCheck({ owners: observedOwners })
+      snapshot = controller.evaluate()
+    }
+    this.capabilitySnapshot = snapshot
+    this.applyCapabilityFailover(snapshot)
+    this.host.saveCapabilityLastSeen?.(this.host.now?.() ?? Date.now())
+    return snapshot
   }
 
   getPluginSettings<T = unknown>(namespace: string): PluginSettingsEntry<T> | undefined {
@@ -293,18 +447,49 @@ export class ClusterPluginService {
     ) {
       throw new ClusterError('binding-mismatch', 'owner proof does not match this settings update')
     }
+    const now = this.host.now()
+    if (
+      !Number.isFinite(proof.issuedAt) ||
+      !Number.isFinite(proof.expiresAt) ||
+      proof.expiresAt <= proof.issuedAt
+    ) {
+      throw new ClusterError('invalid-proof', 'owner proof timestamps are invalid')
+    }
+    if (now < proof.issuedAt) {
+      throw new ClusterError('proof-not-yet-valid', 'owner proof is not valid yet')
+    }
+    if (now > proof.expiresAt) {
+      throw new ClusterError('proof-expired', 'owner proof has expired')
+    }
+    if (this.host.verifyOwnerProofIngress !== undefined) {
+      try {
+        await this.host.verifyOwnerProofIngress(proof, binding)
+      } catch (error) {
+        const code =
+          typeof error === 'object' && error !== null && 'code' in error
+            ? String((error as { code: unknown }).code)
+            : 'invalid-proof'
+        throw new ClusterError(
+          code,
+          error instanceof Error ? error.message : 'owner proof verification failed',
+        )
+      }
+    }
     await this.host.propose({
       type: 'plugin.settings.update',
       id: `settings-${randomUUID()}`,
       clusterId: base.clusterId,
       actorNodeId: base.nodeId,
       ...subject,
-      at: this.host.now(),
+      at: now,
       proof,
     })
     const next = this.host.pluginSettingsState?.()?.entries[input.namespace]
     if (next === undefined || next.revision <= currentRevision) {
       throw new ClusterError('proposal-rejected', 'plugin settings update was rejected')
+    }
+    if (next.revision !== currentRevision + 1 || next.proofId !== proof.proofId) {
+      throw new ClusterError('conflict', 'plugin settings revision changed concurrently')
     }
     return JSON.parse(JSON.stringify(next)) as PluginSettingsEntry
   }

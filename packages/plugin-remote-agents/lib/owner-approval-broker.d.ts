@@ -64,6 +64,7 @@ export declare class OwnerApprovalBroker {
     private readonly openBrowser;
     private readonly approvals;
     private readonly consumed;
+    private readonly inFlight;
     constructor(options: OwnerApprovalBrokerOptions);
     beginApproval(input: OwnerApprovalRequestInput): OwnerApprovalHandle;
     getApproval(requestId: string): OwnerApprovalStatus;

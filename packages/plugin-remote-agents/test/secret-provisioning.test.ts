@@ -360,4 +360,73 @@ describe('ClusterSecretProvisioner', () => {
     expect(persisted).toContain('hindsight/llm-api-key')
     expect(persisted).not.toContain(LLM_KEY)
   })
+
+  it('rejects peer descriptors with extra fields instead of carrying a value into metadata', async () => {
+    const mesh = new FakeMesh()
+    const dir = tempDir()
+    const source = new ClusterSecretProvisioner({
+      cluster: mesh.add('pc-1', ['pc-1', 'pc-2']),
+      store: memoryStore().store,
+      statePath: join(dir, 'source.json'),
+      pollIntervalMs: 0,
+    })
+    const recipient = new ClusterSecretProvisioner({
+      cluster: mesh.add('pc-2', ['pc-1', 'pc-2']),
+      store: memoryStore().store,
+      statePath: join(dir, 'recipient.json'),
+      pollIntervalMs: 0,
+    })
+    await source.publishSecret({ secretId: 'hindsight/llm-api-key', value: LLM_KEY, required: true })
+    const valid = source.getSecretDescriptor('hindsight/llm-api-key')!
+    mesh.replaceHandler('pc-1', PLUGIN_SECRET_RPC_METHODS.manifest, async () => ({
+      descriptors: [{ ...valid, value: LLM_KEY }],
+    }))
+    await recipient.syncSecrets(['pc-1'])
+    expect(recipient.listSecrets()).toEqual([])
+    expect(JSON.stringify(recipient.listSecrets())).not.toContain(LLM_KEY)
+    expect(existsSync(join(dir, 'recipient.json'))).toBe(false)
+    expect((await recipient.secretReadiness(READINESS)).entries[0].state).toBe('missing')
+  })
+
+  it('converges deterministically after concurrent rotations during a partition', async () => {
+    const mesh = new FakeMesh()
+    const firstStore = memoryStore()
+    const secondStore = memoryStore()
+    const first = new ClusterSecretProvisioner({
+      cluster: mesh.add('pc-1', ['pc-1', 'pc-2']),
+      store: firstStore.store,
+      pollIntervalMs: 0,
+    })
+    const second = new ClusterSecretProvisioner({
+      cluster: mesh.add('pc-2', ['pc-1', 'pc-2']),
+      store: secondStore.store,
+      pollIntervalMs: 0,
+    })
+    await first.publishSecret({ secretId: 'hindsight/llm-api-key', value: 'initial-value', required: true })
+    await second.syncSecrets(['pc-1'])
+    expect((await second.secretReadiness(READINESS)).coreReady).toBe(true)
+
+    mesh.setOnline('pc-1', false)
+    await second.publishSecret({ secretId: 'hindsight/llm-api-key', value: 'partition-value-B', required: true })
+    mesh.setOnline('pc-2', false)
+    mesh.setOnline('pc-1', true)
+    await first.publishSecret({ secretId: 'hindsight/llm-api-key', value: 'partition-value-A', required: true })
+    expect(first.getSecretDescriptor('hindsight/llm-api-key')?.revision).toBe(2)
+    expect(second.getSecretDescriptor('hindsight/llm-api-key')?.revision).toBe(2)
+    expect(first.getSecretDescriptor('hindsight/llm-api-key')?.digest).not.toBe(
+      second.getSecretDescriptor('hindsight/llm-api-key')?.digest,
+    )
+
+    mesh.setOnline('pc-2', true)
+    await first.syncSecrets(['pc-2'])
+    await second.syncSecrets(['pc-1'])
+    expect(first.getSecretDescriptor('hindsight/llm-api-key')?.digest).toBe(
+      second.getSecretDescriptor('hindsight/llm-api-key')?.digest,
+    )
+    expect(firstStore.values.get('hindsight/llm-api-key')).toBe(
+      secondStore.values.get('hindsight/llm-api-key'),
+    )
+    expect((await first.secretReadiness(READINESS)).coreReady).toBe(true)
+    expect((await second.secretReadiness(READINESS)).coreReady).toBe(true)
+  })
 })

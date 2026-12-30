@@ -85,6 +85,11 @@ export interface ClusterReplicationHost {
     status(): RaftStatus;
     readonly state: ClusterReplicatedState;
     propose(command: unknown): Promise<ProposalResult>;
+    leaderObservation?(maxStalenessMs?: number): {
+        readonly nodeId: string;
+        readonly term: number;
+        readonly epoch: number;
+    } | null;
 }
 export interface RemoteAgentsClusterOptions {
     /** Owner-protected state directory, for example `$DSH_HOME/remote-agents`. */

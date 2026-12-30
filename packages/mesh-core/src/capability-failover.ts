@@ -172,6 +172,7 @@ export class CapabilityFailoverController {
     }
     this.activeLeader = { ...leader }
     this.absenceSinceMono = now
+    this.returningOwners.clear()
   }
 
   /** Peer contact only informs selection; it never moves absenceSinceMono. */
@@ -204,6 +205,11 @@ export class CapabilityFailoverController {
       // Membership changes do not reset an already running timer.
       this.absenceSinceMono = Math.min(this.absenceSinceMono, this.nowMono())
     }
+    for (const [capability, owner] of [...this.returningOwners.entries()]) {
+      if (owner.ownerNodeId === null || !this.roster.includes(owner.ownerNodeId)) {
+        this.returningOwners.delete(capability)
+      }
+    }
   }
 
   setDurableReady(capability: string, ready: boolean): void {
@@ -226,6 +232,12 @@ export class CapabilityFailoverController {
         }
       }
     }
+  }
+
+  /** Clear temporary returning yield once the node has reconciled with the current owner. */
+  completeReconciliation(capability?: string): void {
+    if (capability === undefined) this.returningOwners.clear()
+    else this.returningOwners.delete(capability)
   }
 
   evaluate(): CapabilityFailoverSnapshot {
