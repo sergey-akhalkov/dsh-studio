@@ -4518,12 +4518,15 @@ window.__ModuleLoader__.load({
       const findings = change.review?.canonical?.findings ?? null;
       const deltas = change.deltas ?? [];
       const baseId = `dsh-openspec-artifacts-${archived ? "archived" : "active"}-${encodeURIComponent(change.name)}`;
+      const missingArtifacts = ARTIFACT_KINDS.filter((kind) => !hasArtifact(change, kind)).map(
+        (kind) => artifactLabel(kind, change, t)
+      );
       const options = ARTIFACT_KINDS.map((kind) => {
         const available = hasArtifact(change, kind);
         const label = artifactLabel(kind, change, t);
         return {
           value: kind,
-          label: available ? label : `${label} (${t("artifact.notWritten")})`,
+          label,
           disabled: !available || locked,
           ...available ? {} : { title: t("artifact.notWritten") }
         };
@@ -4661,6 +4664,7 @@ window.__ModuleLoader__.load({
             label: t("change.artifactLabel")
           }
         ),
+        missingArtifacts.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-openspec-missing-artifacts", children: `${missingArtifacts.join(", ")}: ${t("artifact.notWritten")}` }),
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
           "div",
           {
@@ -5341,6 +5345,11 @@ window.__ModuleLoader__.load({
     }
     .dsh-openspec-segments {
       min-width: 0;
+    }
+    .dsh-openspec-missing-artifacts {
+      margin: 0;
+      font: var(--dsw-font-xxs-12);
+      color: var(--dsw-alias-label-tertiary);
     }
     .dsh-openspec-scroll {
       display: flex;
