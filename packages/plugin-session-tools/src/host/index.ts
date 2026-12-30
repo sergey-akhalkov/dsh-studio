@@ -3,6 +3,7 @@ import { join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { type AutomationPolicyRuntime, installAutomationPolicy } from './automation-policy.js'
 import { SessionSpawnAuthority } from './grant-authority.js'
+import { OwnerConsentService, type UserQuestionsLike } from './owner-consent.js'
 import {
   registerRootSessionTools,
   type SessionControllerLike,
@@ -90,6 +91,11 @@ export function apply(rawCtx: Context, rawConfig?: unknown): void {
     remoteTransport: () =>
       ctx.get('remoteRootSessionTransport') as RemoteRootSessionTransport | undefined,
   })
+  const ownerConsent = new OwnerConsentService({
+    authority,
+    host,
+    userQuestions: () => ctx.get('userQuestions') as UserQuestionsLike | undefined,
+  })
   ctx.provide?.('sessionSpawnAuthority', authority)
   ctx.provide?.('sessionToolsHost', host)
   let automation: AutomationPolicyRuntime | undefined
@@ -124,7 +130,10 @@ export function apply(rawCtx: Context, rawConfig?: unknown): void {
         }
       | undefined
     if (tools === undefined || typeof tools.register !== 'function') return
-    owner.effect?.(() => registerRootSessionTools(tools as never, host), 'root session tools')
+    owner.effect?.(
+      () => registerRootSessionTools(tools as never, host, { ownerConsent }),
+      'root session tools',
+    )
   }
   if (typeof ctx.inject === 'function') ctx.inject(['tools'], registerTools)
   else registerTools(ctx)
@@ -134,6 +143,7 @@ export function apply(rawCtx: Context, rawConfig?: unknown): void {
       disposed = true
       automation?.dispose()
       automation = undefined
+      ownerConsent.dispose()
       authority.dispose()
     },
     'session tools lifecycle',

@@ -23,6 +23,7 @@ import {
 
 const OPERATION_SET = new Set<string>(ROOT_SESSION_OPERATIONS)
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/
+const LEGACY_SPAWNED_SESSION_ID_PATTERN = /^session-ts-[0-9a-f]{24}$/
 const STATE_VERSION = 1
 
 interface NormalizedLimits extends SpawnLimits {}
@@ -73,6 +74,7 @@ interface StoredPolicyFile {
 
 export interface SessionSpawnAuthorityOptions {
   readonly statePath?: string
+  readonly managedChildrenPath?: string
   readonly now?: () => number
   readonly profileId?: string
   readonly instanceId?: string
@@ -348,6 +350,7 @@ export class SessionSpawnAuthority {
   private policyStoreError?: string
   private guardActive = false
   private guardVerifier: (() => boolean) | undefined
+  private managedChildrenError?: string
 
   constructor(options: SessionSpawnAuthorityOptions = {}) {
     this.now = options.now ?? Date.now
@@ -602,6 +605,28 @@ export class SessionSpawnAuthority {
   getGrant(sessionId: string): GrantView | undefined {
     const grant = this.grants.get(sessionId)
     return grant === undefined ? undefined : this.viewOf(grant)
+  }
+
+  getActiveGrant(sessionId: string): GrantView | undefined {
+    const grant = this.grants.get(sessionId)
+    if (grant === undefined || grant.revoked || grant.expiresAt <= this.now()) return undefined
+    return this.viewOf(grant)
+  }
+
+  hasActiveGrant(sessionId: string): boolean {
+    return this.getActiveGrant(sessionId) !== undefined
+  }
+
+  nowMs(): number {
+    return this.now()
+  }
+
+  isManagedChild(sessionId: string): boolean {
+    return this.lineages.has(sessionId) || LEGACY_SPAWNED_SESSION_ID_PATTERN.test(sessionId)
+  }
+
+  managedChildStateError(): string | undefined {
+    return this.managedChildrenError
   }
 
   listGrants(): readonly GrantView[] {

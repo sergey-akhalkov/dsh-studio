@@ -79,6 +79,7 @@ interface SessionHeaderLike {
   readonly agentPreset?: unknown
   readonly parentSession?: unknown
   readonly origin?: unknown
+  readonly delegationDepth?: unknown
 }
 
 interface LiveSessionLike {
@@ -166,6 +167,13 @@ export interface SessionToolsHostOptions {
   readonly sessions?: ServiceSource<SessionsLike>
   readonly sessionQuery?: ServiceSource<SessionQueryLike>
   readonly remoteTransport?: ServiceSource<RemoteRootSessionTransport>
+}
+
+export interface ResolvedConsentTarget {
+  readonly nodeId: string
+  readonly nodeLabel?: string
+  readonly workspaceId: string
+  readonly workspaceTitle?: string
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -492,6 +500,8 @@ export class SessionToolsHost implements RootSessionToolsService {
         readonly cwd?: string
         readonly workspaceId?: string
         readonly agentPreset?: string
+        readonly origin?: string
+        readonly delegationDepth?: number
       }
     | undefined
   > {
@@ -527,12 +537,21 @@ export class SessionToolsHost implements RootSessionToolsService {
             cwd.startsWith(`${workspace.path}/`)),
       )?.id
     }
+    const origin = typeof header.origin === 'string' ? header.origin : undefined
+    const delegationDepth =
+      typeof header.delegationDepth === 'number' &&
+      Number.isSafeInteger(header.delegationDepth) &&
+      header.delegationDepth >= 0
+        ? header.delegationDepth
+        : undefined
     return {
       sessionId,
       createdAt: header.createdAt,
       ...(cwd === undefined ? {} : { cwd }),
       ...(workspaceId === undefined ? {} : { workspaceId }),
       ...(agentPreset === undefined ? {} : { agentPreset }),
+      ...(origin === undefined ? {} : { origin }),
+      ...(delegationDepth === undefined ? {} : { delegationDepth }),
     }
   }
 
@@ -643,6 +662,78 @@ export class SessionToolsHost implements RootSessionToolsService {
     }[]
   }> {
     return { nodeId: 'local', workspaces: this.localWorkspaces() }
+  }
+
+  async resolveConsentTarget(input: {
+    readonly nodeId?: string
+    readonly workspaceId: string
+  }): Promise<ResolvedConsentTarget> {
+    if (!isRecord(input) || !nonEmptyString(input.workspaceId)) {
+      throw new SessionToolsError('invalid-request', 'workspaceId is required')
+    }
+    const workspaceId = input.workspaceId.trim()
+    const rawNode = input.nodeId === undefined ? 'local' : input.nodeId
+    if (!nonEmptyString(rawNode)) {
+      throw new SessionToolsError('invalid-request', 'nodeId is invalid')
+    }
+    const nodeId = rawNode.trim() === 'local' ? 'local' : rawNode.trim()
+    if (nodeId !== 'local') {
+      const transport = this.remoteTransport()
+      if (transport === undefined) {
+        throw new SessionToolsError('remote-unavailable', 'Remote agents transport is unavailable')
+      }
+      let targets: readonly RemoteSessionTarget[]
+      try {
+        targets = await transport.listTargets()
+      } catch (error) {
+        throw new SessionToolsError(
+          codeOf(error, 'remote-unavailable'),
+          messageOf(error, 'remote target list failed'),
+        )
+      }
+      const target = targets.find((candidate) => candidate.nodeId === nodeId)
+      if (target === undefined) {
+        throw new SessionToolsError('unknown-node', `target PC ${nodeId} is not available`)
+      }
+      if (!target.reachable) {
+        throw new SessionToolsError(
+          target.error?.code ?? 'remote-unavailable',
+          target.error?.message ?? 'target PC is unavailable',
+        )
+      }
+      const workspace = target.workspaces.find((candidate) => candidate.id === workspaceId)
+      if (workspace === undefined) {
+        throw new SessionToolsError(
+          'workspace-not-found',
+          'the requested workspace is not registered on this Host',
+        )
+      }
+      return {
+        nodeId,
+        ...(target.label === undefined ? {} : { nodeLabel: target.label }),
+        workspaceId,
+        ...(workspace.title === undefined ? {} : { workspaceTitle: workspace.title }),
+      }
+    }
+    const controller = this.controller()
+    if (controller?.create === undefined) {
+      throw new SessionToolsError(
+        'session-service-unavailable',
+        'the session controller cannot create sessions',
+      )
+    }
+    const workspace = this.localWorkspaces().find((candidate) => candidate.id === workspaceId)
+    if (workspace === undefined) {
+      throw new SessionToolsError(
+        'workspace-not-found',
+        'the requested workspace is not registered on this Host',
+      )
+    }
+    return {
+      nodeId: 'local',
+      workspaceId,
+      ...(workspace.title === undefined ? {} : { workspaceTitle: workspace.title }),
+    }
   }
 
   async spawn(
@@ -1332,6 +1423,22 @@ export interface RootSessionToolExec {
   readonly signal?: AbortSignal
 }
 
+export interface RootSessionToolOptions {
+  readonly ownerConsent?: OwnerConsentPort
+}
+
+export interface OwnerConsentPort {
+  spawnFromTool(
+    exec: RootSessionToolExec,
+    input: {
+      readonly nodeId?: string
+      readonly workspaceId: string
+      readonly agentPreset?: string
+      readonly requestId?: string
+    },
+  ): Promise<SpawnOutcome>
+}
+
 export interface RootSessionToolDefinition {
   readonly name: string
   readonly description: string
@@ -1416,6 +1523,7 @@ const NODE_ID = {
 
 export function rootSessionToolDefinitions(
   host: RootSessionToolsService,
+  options: RootSessionToolOptions = {},
 ): readonly RootSessionToolDefinition[] {
   return [
     {
@@ -1439,7 +1547,7 @@ export function rootSessionToolDefinitions(
     {
       name: 'root_sessions_spawn',
       description:
-        'Spawn an ordinary root session in an existing registered workspace on this Host or a paired PC. Requires an active owner-issued grant with spawn scope and quota. Arbitrary cwd, workspace registry mutation, and grant arguments are forbidden; the new session receives no spawn grant unless the owner grant has a child policy.',
+        'Spawn an ordinary root session in an existing registered workspace on this Host or a paired PC. Uses an active owner-issued grant with spawn scope and quota, or asks the owner for a bounded grant when none is active. Arbitrary cwd, workspace registry mutation, and grant arguments are forbidden; the new session receives no spawn grant unless the owner grant has a child policy.',
       parameters: {
         type: 'object',
         properties: {
@@ -1456,23 +1564,22 @@ export function rootSessionToolDefinitions(
       },
       output: JSON_OUTPUT,
       execute: async (args, exec) => {
-        const caller = callerFromExec(exec)
         const record = argumentsRecord(args)
         rejectUnknown(record, ['nodeId', 'workspaceId', 'agentPreset', 'requestId'])
         const nodeId = stringArg(record, 'nodeId', false)
         const workspaceId = stringArg(record, 'workspaceId', true) as string
         const agentPreset = stringArg(record, 'agentPreset', false)
         const requestId = stringArg(record, 'requestId', false)
-        return await host.spawn(
-          caller,
-          {
-            ...(nodeId === undefined ? {} : { nodeId }),
-            workspaceId,
-            ...(agentPreset === undefined ? {} : { agentPreset }),
-            ...(requestId === undefined ? {} : { requestId }),
-          },
-          exec.signal,
-        )
+        const input = {
+          ...(nodeId === undefined ? {} : { nodeId }),
+          workspaceId,
+          ...(agentPreset === undefined ? {} : { agentPreset }),
+          ...(requestId === undefined ? {} : { requestId }),
+        }
+        if (options.ownerConsent !== undefined) {
+          return await options.ownerConsent.spawnFromTool(exec, input)
+        }
+        return await host.spawn(callerFromExec(exec), input, exec.signal)
       },
     },
     {
@@ -1624,9 +1731,10 @@ export function rootSessionToolDefinitions(
 export function registerRootSessionTools(
   registry: RootSessionToolRegistry,
   host: RootSessionToolsService,
+  options: RootSessionToolOptions = {},
 ): () => void {
   const disposers: (() => void)[] = []
-  for (const definition of rootSessionToolDefinitions(host)) {
+  for (const definition of rootSessionToolDefinitions(host, options)) {
     const result = registry.register(definition)
     if (typeof result === 'function') disposers.push(result as () => void)
   }
