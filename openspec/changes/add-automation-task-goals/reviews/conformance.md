@@ -3,7 +3,7 @@
 - Base: `1ddb3249c` plus branch `add-automation-task-goals`
 - Code/test evidence through `e01aec740`; generated output rebuilt in `a25204ac6`; final full affected suite ran after the last production/test change and exited 0.
 - Final gate: `node scripts/build.ts` → 27 packages, DSH 0.4.0-rc.1, 10 client bundles; `node scripts/generate.ts --check` → 928 generated files match; `tsc -p tsconfig.check.json --incremental false` → pass; `biome check .` → exit 0 (existing warnings/infos only, changed files clean); `node scripts/affected-tests.ts` → exit 0 full affected suite; `node scripts/validate-repo.ts` → 2231 files, no problems.
-- Targeted suite after final code changes: goal-loop runtime (48), schedule-service integration (3: real Schedule target-new goal, existing-session reminder exclusion, combined real ScheduleService + Dependencies admission/finish), and full-lifecycle integration (8, including technical-pause and retryable-block across actual Host restart) all passed.
+- Targeted suite after final code changes: goal-loop runtime (49), schedule-service integration (3: real Schedule target-new goal, existing-session reminder exclusion, combined real ScheduleService + Dependencies admission/finish), and full-lifecycle integration (8, including technical-pause and retryable-block across actual Host restart) all passed.
 - Note: `pnpm build`/prebuild auto-updated the pinned DSH to rc.2 as a pre-hook side effect; that unrelated update was reverted, DSH remains `0.4.0-rc.1`, and the gate above was rerun without the auto-update hook.
 - Schedule boundary: production goal-loop and Dependencies communicate with the installed DSH SessionStore, AgentLoop, Goal Service, goal tools, goal-round driver, goal-loop plugin, and real Dependencies plugin entry. `test/schedule-service.integration.test.ts` mounts the real installed `dsh-schedule` service and verifies actual target-new delivery (goal before model request), existing-session reminder delivery (no hook goal), and Dependencies admission/finish driven by a real ScheduleService delivery. Dependencies deterministic lifecycle tests use the repository's `FakeSchedule` test double so admission/history failures can be controlled deterministically; technical-pause and retryable-block across an actual Host restart use the real driver and production classifier (`a251da289`), with the retryable `prompt-rejected` state seeded via host Goal Service directly rather than through the driver's pre-step rejection path; runtime tests cover the 5s blocked backoff on restore and goal-change.
 
@@ -39,7 +39,7 @@
 ## Proposal goals and design decisions
 
 - D1 DSH target-new eligibility via Schedule view: runtime+pre-step tests, deferred/bootstrap exclusions.
-- D2 deferred bootstrap marker: bootstrap asset, prompt reconciliation test, omitted goal in full-lifecycle bootstrap.
+- D2 deferred bootstrap marker: bootstrap asset, prompt reconciliation test, and runtime deferred-exclusion test (the Dependencies bootstrap delivery reaches no hook-created goal).
 - D3 Dependencies occurrence goal direct Goal Service creation: objective/foreign/refusal/failure tests.
 - D4 shared durable continuation classification and restart lifecycle: goal-loop classifier/service tests, Dependencies shared helper tests, real-driver restart/technical-pause/owner-stop scenarios.
 - D5 standard goal-round completion only: pre-step authority test, full-lifecycle finish/replay/complete tests, no complete/clear shortcut source check.
@@ -56,7 +56,7 @@ Evidence abbreviations: `runtime` = `packages/plugin-goal-loop/test/runtime.test
 | Reminder or reusable-session task gets no hook goal | unit + integration | runtime `excludes session/new_once targets...`; schedule existing-session reminder test; prestep non-new/rejected test |
 | Batch delivery gets no hook goal | unit | runtime exclusions batch case; parser negative framing test |
 | Unknown Schedule task is ignored | unit | runtime exclusions missing id/view failure |
-| Deferred bootstrap creates no hook goal | unit + integration | runtime deferred exclusion; lifecycle Dependencies bootstrap creates no hook goal before admission |
+| Deferred bootstrap creates no hook goal | unit | runtime deferred exclusion and parser negative tests; admission bootstrap marker/reconciliation test |
 | Accepted message gets a goal before the request | integration | prestep accepted schedule test; schedule actual target-new `observed[0]` active/armed; runtime before-consumption test |
 | Downstream rejection creates no goal | integration | prestep removed/rejected schedule test; runtime aborted/no-mutation test |
 | Listener error or abort creates no goal | integration + unit | prestep throwing/async-lookup-abort tests; runtime aborted test |
@@ -64,11 +64,11 @@ Evidence abbreviations: `runtime` = `packages/plugin-goal-loop/test/runtime.test
 | Owner controls stay closed | unit | runtime paused/blocked tests; lifecycle restart owner-stop goal unchanged test |
 | Disarmed active goal is resumed | unit | runtime recoverable disarmed test; restored attach test |
 | Later delivery does not revive an owner-stopped active goal | unit + integration | runtime stopped active/disarmed test; lifecycle restart owner-stop later-delivery test |
-| Sessions stay independent | integration | prestep `keeps two root sessions isolated`; runtime direct multi-session test |
+| Sessions stay independent | integration (indirect for mixed schedule/direct) | prestep `keeps two root sessions isolated`; runtime direct multi-session isolation; separate schedule-session tests show no cross-session mutation |
 | New occurrence does not extend an active goal | unit | runtime scheduled state policy existing active goal unchanged; duplicate/fresh identity parser tests |
 | Duplicate occurrence has no repeated work | unit + integration | runtime duplicate pre-step and history-failure reject tests; lifecycle persisted duplicate after restart |
 | Schedule message cannot confirm a user-only action | unit | runtime `keeps schedule triggers out of direct-human resume evidence` |
-| Direct human evidence stays authoritative | unit + integration | runtime direct-message hook/validator suite; prestep direct resume tests |
+| Direct human evidence stays authoritative | unit + integration (indirect for same-turn mix) | runtime direct-message hook/validator suite and schedule evidence-isolation test; prestep direct resume tests |
 | First schedule turn cannot complete the goal through the hook | integration | prestep first-turn `update_goal complete` authority rejection test |
 | Next standard goal round completes the recorded task | integration | prestep authority/next-round test; lifecycle Dependencies normal standard-round completion |
 | Technical stop and restart recover a scheduled goal | unit + integration | runtime technical-pause/retryable classifier tests; lifecycle technical pause recovery scenario |
@@ -76,7 +76,7 @@ Evidence abbreviations: `runtime` = `packages/plugin-goal-loop/test/runtime.test
 | Owner Stop survives restart | unit + integration | runtime classifier/restored attach owner-stop tests; lifecycle restart owner-stop test |
 | Explicit user resume clears owner-stop classification | unit | runtime classifier explicit resume test |
 | Technical pause recovers after restart | unit + integration | runtime technical-pause classifier/restored attach tests; lifecycle technical pause recovery |
-| Retryable block recovers after restart | unit | runtime `queue-failed`/`prompt-rejected` classifier tests; admission restart queue-failed synthetic scenario |
+| Retryable block recovers after restart | unit + integration | runtime `queue-failed`/`prompt-rejected` classifier and 5s blocked-backoff tests; admission restart queue-failed scenario; lifecycle retryable `prompt-rejected` across actual Host restart (block seeded via Host Goal Service) |
 | Successful admission creates one occurrence goal | integration | admission success/objective test; lifecycle admitted Dependencies standard round |
 | Refused admission creates no goal | unit | admission refusal/duplicate replay tests |
 | Foreign or owner-controlled goal is untouched | unit | admission parameterized active/paused/blocked/validated-stop matrix |
@@ -85,7 +85,7 @@ Evidence abbreviations: `runtime` = `packages/plugin-goal-loop/test/runtime.test
 | Goal service failure does not revoke admission | unit | admission missing-goals/missing-agent/throwing-agent/create-failure tests |
 | Replayed admission creates no goal or second start | unit | admission duplicate/replay refusal tests |
 | Normal turn end preserves an active occurrence | integration | lifecycle normal admitted standard-round test (journal started before finish) |
-| Technical stop preserves continuation | unit + integration | admission technical stop test; lifecycle technical pause recovery |
+| Technical stop preserves continuation | unit + integration | runtime technical-pause classifier/restored-attach tests; lifecycle technical pause recovery and restart |
 | Technical pause and retryable block preserve continuation | unit + integration | lifecycle technical pause recovery; admission technical-pause/queue-failed synthetic state tests |
 | Validated stop waits without losing the occurrence | unit | admission validated-stop turn-end test |
 | Owner Stop or pause interrupts without a finish | unit + integration | admission owner abort/terminal tests; lifecycle owner Stop and interrupted replay test |
