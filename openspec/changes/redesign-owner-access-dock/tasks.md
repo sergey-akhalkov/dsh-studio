@@ -73,7 +73,7 @@
   `openspec/changes/redesign-owner-access-dock/reviews/ui/` showing collapsed → expanded → revoking/revoked
   and error/retry; check alignment, spacing, controls, and feedback; fix findings, rerun checks,
   and repeat integration review if code changes.
-- [ ] 2.7 PR handoff — before opening the implementation PR, fetch `origin/main`, merge or rebase
+- [x] 2.7 PR handoff — before opening the implementation PR, fetch `origin/main`, merge or rebase
   it into the working branch, resolve conflicts, rerun affected checks and the integration review
   if code or base changed, push, open the PR with the change link, lane/integration reviews, gate
   results, GIF and deferred findings, and confirm `gh pr view --json mergeable,mergeStateStatus`
