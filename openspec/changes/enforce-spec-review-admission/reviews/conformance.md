@@ -1,7 +1,7 @@
 # Conformance Matrix
 
 - **Change**: `enforce-spec-review-admission`
-- **Branch/HEAD**: `enforce-spec-review-admission` merged with `origin/main` at `801cb00b9d5ebafe211a7a5a43224f43a754d5a6` (client fixes `914a2f11fae738ab915a7d53d1388ebdef65d6c0`, `5e1b3be5c0dd4c0430fdabbb5529bafb34b99b0a`, `91aa9d7e0cdb49a1d9f1ec755c5037d367c38a0b`; earlier lane 3 source through `5362bfdcf`; integration fixes `117c44023`, `b5c08a6f6`, `41b10e09e`; generated outputs refreshed)
+- **Branch/HEAD**: `enforce-spec-review-admission` merged with `origin/main` (`801cb00b9d5ebafe211a7a5a43224f43a754d5a6`) plus tab-label fix `61f349bb07eb9369cbdf7362d9655ea6a7171e85`, outputs `3af467c7c6b1a3fa457042009ae95ef0e2349317` (client fixes `914a2f11fae738ab915a7d53d1388ebdef65d6c0`, `5e1b3be5c0dd4c0430fdabbb5529bafb34b99b0a`, `91aa9d7e0cdb49a1d9f1ec755c5037d367c38a0b`; earlier lane 3 source through `5362bfdcf`; integration fixes `117c44023`, `b5c08a6f6`, `41b10e09e`; generated outputs refreshed)
 - **Author**: `lead` (implementation); independent reviewers recorded in `reviews/`
 - **Scope**: every delta requirement and scenario in `specs/**/spec.md`, proposal goals, design
   decisions D1–D8 and approved reference states in `design/approved/`.
@@ -317,7 +317,7 @@ in `reviews/ui/captures/` and the final-tree GIF is `reviews/ui/final-life-line.
 | Approved state | Implementation/automated evidence | Final rendered/interaction evidence |
 | --- | --- | --- |
 | `explore` | `LL` Explore-before-change test; `CI` dock registration | `captures/explore.png` — Explore active, status, no change; live Edge session |
-| `planning` | `LL` Propose-direct/planning test | `captures/planning.png` — Explore done, Plan active, locked panel |
+| `planning` | `LL` Propose-direct/planning test; `PT` missing-artifact label/tooltip test | `captures/planning.png` / `planning-1080.png` — Explore done, Plan active, locked panel, short readable tabs with visible `Design, Specs (0), Tasks: Not written yet.` note |
 | `reviewing` | `LL` review-state test; `PT` locked gate | `captures/reviewing.png` — Retry review -> Review running, Cancel action |
 | `findings` | `LL` findings actions; `PT` findings gate | `captures/findings.png` — FINDINGS badge/error mark, visible gate border and vertical steps, View findings opened locked panel, Repair action |
 | `ready` | `PT` PASS gate; `LL` readiness test | `captures/ready.png` / `ready-1080.png` — PASS, tabs unlocked, Apply enabled; Apply click inserted draft (`captures/ready-apply-draft-1080.png`) |
@@ -327,14 +327,14 @@ in `reviews/ui/captures/` and the final-tree GIF is `reviews/ui/final-life-line.
 | `unavailable` | `LL` unavailable actions; `PT` unavailable gate | `captures/unavailable.png` — restored unavailable overlay, warning color/border, draft/retry actions, Apply disabled |
 | `draft` | `RG` labelled draft replies; `PT` draft gate | `captures/draft.png` — Discuss draft -> draft status, explicit Retry, Apply disabled |
 | cancel/return controls | `LL` Cancel/Restart; `RA` overlay transitions | `captures/cancelled.png`, `captures/reviewing-from-draft.png` — Cancel -> Restart -> Review running; Draft -> Retry -> Review running |
-| narrow layout (`ready-1080`, `complete-1080`) | `PT` narrow facts; `CI` wrapping layout | `captures/ready-1080.png`, `captures/complete-1080.png` — 1080px-wide window, life line matches composer width, phases wrap without clipping |
+| narrow layout (`ready-1080`, `complete-1080`, `planning-1080`) | `PT` narrow facts; `CI` wrapping layout | `captures/ready-1080.png`, `captures/complete-1080.png`, `captures/planning-1080.png` — 1080px-wide window, life line matches composer width, phases wrap without clipping, tabs/note fit |
 
 Live audit interaction coverage: Explore before change; direct planning; pending -> Retry review ->
 reviewing -> Cancel review -> cancelled -> Restart review -> reviewing; unavailable -> Discuss draft
 -> draft -> Retry review -> reviewing; findings -> View findings; ready -> Apply change (draft only);
 applying via Open tasks; verification; complete via current integration PASS. The final-tree GIF
 `final-life-line.gif` is assembled from 13 live captured frames of the final tree (1200x907, 19.8s,
-1.64 MB). All 16 PNG captures are committed under `reviews/ui/captures/`; the
+1.64 MB). All 17 PNG captures are committed under `reviews/ui/captures/`; the
 `reviewing-from-draft.png` frame was regenerated from the final tree after round 5.
 Captures were cropped to the app viewport; browser chrome, tokens and credentials are absent. The
 throwaway dev host lacks a model credential, so chat turns show the environment's
@@ -353,12 +353,17 @@ real Host routes.
   2243 files, `validate:composition` and `dogfood`; all 587 `plugin-openspec` tests passed. The
   guidance conflict was resolved at 11233 ≤ 11264 bytes preserving both main's latest rules and
   this change's clauses.
+- After the Planning tab-label fix (`61f349bb0` / outputs `3af467c7c`), the full gate was rerun on
+  the merged tree and passed again with the same totals (`Test Files 300 passed | 1 skipped (301)`,
+  `Tests 3879 passed | 5 skipped (3884)`, `gen:check` 932 files, `validate:repo` 2243 files,
+  composition and dogfood).
 - Post-PASS lane-3 delta reviews returned PASS: on `cc451d829` (`lane3-reviewer-post-visual`) for
   dock list-slot registration/style mounting, and on `c379ba882`
   (`lane3-reviewer-final-visual`) for supported DSH tokens/borders and warning/error/success
   distinction, vertical gate steps, complete-PASS Archive copy, Chat/composer-column width and
-  matching generated client bundles; prior lane-3 behavior is not regressed. Recorded in
-  `reviews/lane-3.md`.
+  matching generated client bundles; and on `3af467c7c` (`lane3-reviewer-tab-label`) for readable
+  missing-artifact tab labels, preserved tooltip/explanation/pre-PASS lock and matching generated
+  client bundles; prior lane-3 behavior is not regressed. Recorded in `reviews/lane-3.md`.
 - Seam pass (task 4.2): bounded review of the merged diff found no safe further removal after the
   shared mechanisms already used (`readStable` in `workspace-reads.ts`, `reviewPrompt` and
   `handoff.startReview` shared by panel and life line, `notifyAdmissionChanged`, `review-gate` reuse
@@ -396,5 +401,7 @@ real Host routes.
 - Integration review round 6 returned **PASS** on `f2c90697e` (code `c379ba882`): all 135
   conformance scenarios represented, corrected frame/GIF match, generated/vendored equality and
   no code/evidence blockers (`reviews/integration-review.md`). Merging `origin/main` then changed
-  the base and delivery guidance, so a fresh final integration review on merged tree `801cb00b9`
-  is the next delivery step; task 4.5/4.7 stay open and no PR is opened before its PASS.
+  the base and delivery guidance; round 7 on merged `fb52e77e5` returned FINDINGS for Planning
+  tab-label overflow, fixed in `61f349bb0` with `planning.png`/`planning-1080.png` and GIF frame
+  refreshed. A fresh final integration review on `3af467c7c` (plus docs) is the next delivery
+  step; task 4.5/4.7 stay open and no PR is opened before its PASS.

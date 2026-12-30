@@ -11,20 +11,22 @@
 - **Implementation paths**: `packages/plugin-openspec/src/client/index.tsx` (`OpenSpecLifeLine`,
   `ChangeView`, `ChangeBody`), `src/client/panel.ts` (phase/watch helpers),
   `src/host/index.ts` (`life=1` and change routes).
-- **Final audited tree**: source commits `5e1b3be5c0dd4c0430fdabbb5529bafb34b99b0a` (visual states/copy)
-  and `91aa9d7e0cdb49a1d9f1ec755c5037d367c38a0b` (Chat-column width), generated outputs
-  `c379ba882dfe7c0de4bc107e76d13b2b033701ea`. Full gate results: `reviews/gate.md`.
-- **Merge note**: `origin/main` was merged at `801cb00b9` after the captures were recorded; the
-  merge changed guidance/rulebook/tests and generated outputs but left `plugin-openspec` client
-  code and the live life-line/panel behavior identical, so these final-tree captures and GIF still
-  describe the merged tree.
+- **Final audited tree**: source commits `5e1b3be5c0dd4c0430fdabbb5529bafb34b99b0a` (visual states/copy),
+  `91aa9d7e0cdb49a1d9f1ec755c5037d367c38a0b` (Chat-column width) and
+  `61f349bb07eb9369cbdf7362d9655ea6a7171e85` (readable missing-artifact tabs), generated outputs
+  `3af467c7c6b1a3fa457042009ae95ef0e2349317` on top of merged `origin/main` (`801cb00b9`). Full gate
+  results: `reviews/gate.md`.
+- **Merge note**: `origin/main` was merged at `801cb00b9`; client code is identical to `c379ba882`
+  except the missing-artifact tab-label fix `61f349bb0`. Planning captures (`planning.png`,
+  `planning-1080.png`) were re-recorded after that fix; all other captures remain final-tree
+  evidence because only missing-artifact tab labels changed (only `add-auth` has missing artifacts).
 - **Evidence**: sanitized live captures in `reviews/ui/captures/` and the animated final-tree GIF
   `reviews/ui/final-life-line.gif`.
 
 | Approved state / capture | Approved E content | Implementation and automated evidence | Live result and capture |
 | --- | --- | --- | --- |
 | Explore — `explore.png` | Line visible before a change, Explore active, other phases future, status explains Explore and next capture step | `lifeState('explore')`, `lifeMarks` Explore active; `LL` “stays hidden in ordinary sessions and shows Explore before a change exists”; registered via `conversation.input.dock` in `CI` | PASS — [captures/explore.png](captures/explore.png): Explore active, other phases future, status “Clarifying the task and boundaries; no change is created yet.”; dock mounted in the chat above the composer, with the same column width as the composer and a visible border/background. |
-| Planning — `planning.png` | Explore done, Plan active; line shows planning status, no plan content | `lifeState('planning')`; `LL` “marks Explore done and Plan active when Propose starts directly” | PASS — [captures/planning.png](captures/planning.png): `add-auth` incomplete plan shows Explore done, Plan active, planning status; no plan content in the line; panel add-auth locked. |
+| Planning — `planning.png` | Explore done, Plan active; line shows planning status, no plan content | `lifeState('planning')`; `LL` “marks Explore done and Plan active when Propose starts directly” | PASS — [captures/planning.png](captures/planning.png) and [captures/planning-1080.png](captures/planning-1080.png): `add-auth` incomplete plan shows Explore done, Plan active, planning status; no plan content in the line; panel add-auth locked, with readable `Why`, `Design`, `Specs (0)`, `Tasks` tabs and visible `Design, Specs (0), Tasks: Not written yet.` note (also at 1080px). |
 | Reviewing — `reviewing.png` | Review active, status says independent review is running, Cancel action | `lifeState('reviewing')`; `LL` review-state test asserts `life.reviewingStatus` and Cancel POST; summary/handoff stays closed | PASS — [captures/reviewing.png](captures/reviewing.png): clicked Retry review in live UI; Review active, “The independent reviewer is checking the plan.”, Cancel review shown; panel gate `Review running` with Apply change disabled. |
 | Findings — `findings.png` | Review warning/bad, findings status, View findings and Repair actions, plan closed | `lifeMarks('findings')`; `LL` review-state test asserts `life.findingsStatus`, `life.viewFindings` change address, `review.repair` draft; `PT` findings gate locked | PASS — [captures/findings.png](captures/findings.png): FINDINGS badge and Review warning mark use the supported error color, View findings and Repair and re-review actions; clicking View findings opened the locked panel with blocking findings, a visible gate border, vertical step list and disabled Apply. |
 | Ready — `ready.png` / `ready-1080.png` | Current PASS opens plan tabs and enables Apply; Review done, Implementation active, status says ready and offers Open plan only | `PT` “opens readable tabs and Apply on current PASS”; `LL` “shows readiness after PASS before any task is done and progress once implementation starts” asserts `life.readyStatus`, Implementation active and Open plan address; `PT` invalidation unlock test | PASS — [captures/ready.png](captures/ready.png): PASS badge, Explore/Plan/Review done, Implementation active, `PASS received; implementation can start.`, Open plan; panel tabs unlocked, proposal readable and `Apply change` enabled. Live click of Apply filled composer with `/openspec-apply-change add-export` without submitting: [captures/ready-apply-draft-1080.png](captures/ready-apply-draft-1080.png). |
@@ -35,7 +37,7 @@
 | Draft — `draft.png` | Draft discussion explicitly labelled, never a plan handoff; retry remains explicit | `lifeState('draft')`; `LL` draft status/actions and overlay-under-incomplete test; `RG` draft publication labels replies; `GT` draft tests; `PT` draft gate locked | PASS — [captures/draft.png](captures/draft.png): clicked Discuss draft; status “Draft discussion is active; this is not an approval or handoff.”, badge Review not completed, explicit Retry review; panel gate Draft discussion with Apply change disabled. |
 | Cancel / return controls | Cancel while reviewing; restart after cancellation; overlay stays until explicit retry | `LL` cancelled state and Cancel/Restart tests; `RA` transition table; `GT` cancelled persistence; `HI` review action route tests | PASS — clicked Cancel review -> [captures/cancelled.png](captures/cancelled.png) (Review cancelled, Restart review, panel Review cancelled); clicked Restart review -> live UI returned to Review running with Cancel review; from Draft, Retry review returned to [captures/reviewing-from-draft.png](captures/reviewing-from-draft.png) with Review running. |
 | Pending (additional honest state) | — | `RA` canonical pending; `LL` pending action/status tests; `PT` locked gate | PASS — [captures/pending.png](captures/pending.png): pending change with no record shows Review pending, Review active, Retry review; panel gate Review pending and disabled Apply. |
-| Narrow layout — `ready-1080.png`, `complete-1080.png` | Life line and panel remain legible at 1080px with facts and actions wrapped rather than clipped | `PT` narrow card tests; `CI` responsive flex/wrap life-line layout; `LL` phase/action rendering | PASS — [captures/ready-1080.png](captures/ready-1080.png) and [captures/complete-1080.png](captures/complete-1080.png): 1080px-wide window; the life line keeps the composer/chat column width instead of spanning the dock, phases wrap to a second line, status and action remain visible; panel detail and task facts remain readable without horizontal scrolling. |
+| Narrow layout — `ready-1080.png`, `complete-1080.png`, `planning-1080.png` | Life line and panel remain legible at 1080px with facts and actions wrapped rather than clipped | `PT` narrow card tests; `CI` responsive flex/wrap life-line layout; `LL` phase/action rendering | PASS — [captures/ready-1080.png](captures/ready-1080.png), [captures/complete-1080.png](captures/complete-1080.png) and [captures/planning-1080.png](captures/planning-1080.png): 1080px-wide window; the life line keeps the composer/chat column width instead of spanning the dock, phases wrap to a second line, status and action remain visible; panel detail, tabs and task facts remain readable without horizontal scrolling. |
 
 ## Final live/GIF audit
 
@@ -83,12 +85,17 @@ fixed before the final captures and GIF were recorded:
   the full dock. Fixed in `91aa9d7e0` using DSH's shared geometry variables
   (`--dsh-composer-side-clearance`, `--dsh-composer-card-max-width`) on `.dsh-openspec-lifeline`;
   wide and 1080px captures show aligned widths and intact wrapping.
+- In Planning, appending `(Not written yet.)` to unavailable tab labels overflowed the panel
+  segments. Fixed in `61f349bb0`: tab labels stay short (`Why`, `Design`, `Specs (0)`, `Tasks`),
+  the `Not written yet.` tooltip remains on disabled options, and a separate visible note
+  (`Design, Specs (0), Tasks: Not written yet.`) explains missing artifacts for the selected/locked
+  view; captured in `planning.png` and `planning-1080.png`.
 
 The sanitized final-tree GIF [final-life-line.gif](final-life-line.gif) was assembled from live
 captured frames of the final tree (13 frames, 1200x907, 19.8 seconds; no browser chrome, tokens or
 credentials). It walks Explore -> Planning -> Pending -> Reviewing -> Cancelled -> Unavailable ->
 Draft -> Reviewing-from-Draft -> Findings -> Ready -> Applying -> Verification -> Complete. The
-16 individual PNG captures above preserve the same live states at full app-viewport resolution
+17 individual PNG captures above preserve the same live states at full app-viewport resolution
 (wide 1456x1100, narrow 1080x919).
 
 ## Surface consistency notes

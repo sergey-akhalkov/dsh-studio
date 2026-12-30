@@ -116,3 +116,15 @@ Archive copy while incomplete PASS keeps Apply copy; life-line width matches
 ConversationRoot/InputBar geometry with wrapping intact; both generated client copies contain the
 fixes; no behavior/action regressions found; `git diff --check` passed. The reviewer did not run
 Vitest, build or servers; live captures, gate and integration re-review remain separate.
+
+## Final Planning tab-label lane review
+
+Integration review found missing-artifact tab labels with `(Not written yet.)` overflowed the panel
+segments in Planning. Fixed in `61f349bb0` (outputs `3af467c7c` on top of merged `origin/main`):
+short tab labels, preserved `Not written yet.` tooltips on disabled missing artifacts, and a
+visible separate missing-artifact note; `test/panel.test.ts` updated without weakening locking or
+selection refusal. A fresh read-only `lane3-reviewer-tab-label` checked the delta against tasks
+3.1–3.4, D7–D8, delta specs and approved E and returned **PASS**: labels readable with no overflow
+at 1456px/1080px captures, explanation and pre-PASS lock preserved, only expected files changed,
+both generated client copies match, `git diff --check` clean, no regressions found. The reviewer
+did not run Vitest/build/servers; full gate and final integration review remain separate.

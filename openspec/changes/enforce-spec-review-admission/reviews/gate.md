@@ -1,7 +1,7 @@
 # Full Gate Results
 
 - **Change**: `enforce-spec-review-admission`
-- **Tree**: `801cb00b9d5ebafe211a7a5a43224f43a754d5a6` (merged `origin/main` `1ddb3249c`; client fixes `914a2f11fae738ab915a7d53d1388ebdef65d6c0`, `5e1b3be5c0dd4c0430fdabbb5529bafb34b99b0a`, `91aa9d7e0cdb49a1d9f1ec755c5037d367c38a0b`; branch `enforce-spec-review-admission`)
+- **Tree**: `3af467c7c6b1a3fa457042009ae95ef0e2349317` (merged `origin/main` `801cb00b9`/`1ddb3249c`; client fixes `914a2f11fae738ab915a7d53d1388ebdef65d6c0`, `5e1b3be5c0dd4c0430fdabbb5529bafb34b99b0a`, `91aa9d7e0cdb49a1d9f1ec755c5037d367c38a0b`, `61f349bb07eb9369cbdf7362d9655ea6a7171e85`; branch `enforce-spec-review-admission`)
 - **Environment**: Windows, Node v26.15.1, pnpm 11.28.5, DSH pins unchanged at 0.4.0-rc.1.
   `DSH_SKIP_UPDATE=1` was set for all commands because the repository's `prebuild`/`pretest`/
   `pretypecheck` hooks run `scripts/update-dsh.ts`, which attempts a DSH pin bump and fails spawning
@@ -47,6 +47,9 @@
   all commands passed with `Test Files 300 passed | 1 skipped (301)`, `Tests 3879 passed | 5
   skipped (3884)`, 932 generated files, 2243 scanned files and all plugins composed; the 587
   `plugin-openspec` tests also passed. Table totals above are from this final merged-tree run.
+- It was rerun again on `3af467c7c` after the Planning tab-label fix `61f349bb0`: all commands
+  passed with the same totals (`Test Files 300 passed | 1 skipped (301)`, `Tests 3879 passed | 5
+  skipped (3884)`, `gen:check` 932 files, `validate:repo` 2243 files, composition and dogfood).
 - `pnpm gen:check` and `git diff --exit-code` after `pnpm build` were clean at the time of task 4.1;
   the final tree keeps generated outputs in sync (verified again by `gen:check` above).
 - Live UI/GIF inspection is recorded in `reviews/ui/comparison.md` and `reviews/ui/captures/`; this

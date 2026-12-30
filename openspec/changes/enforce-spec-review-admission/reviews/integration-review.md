@@ -2,24 +2,28 @@
 
 - **Change**: `enforce-spec-review-admission`
 - **Latest completed review**: fresh read-only `subagent_codex` session
-  `integration-reviewer-admission-6` on `f2c90697e5c9f3a15cf77f6c06a9563e419a9333` (code
-  `c379ba882dfe7c0de4bc107e76d13b2b033701ea`): **PASS**, reported below. Earlier round 5 on
-  `cc54b48a6` found one stale `reviewing-from-draft.png`/GIF frame (corrected); round 4 on
-  `7e0a47682` had three visual-state findings, all fixed in `5e1b3be5c`.
-- **Current tree**: merged `origin/main` (`1ddb3249c` / release rc123) into the change branch at
-  `801cb00b9d5ebafe211a7a5a43224f43a754d5a6`, plus review-evidence/docs updates. The merge resolved
+  `integration-reviewer-admission-7` on `fb52e77e55ec67abb9d2602b24208d14a81f3455` (merged tree):
+  **FINDINGS** — missing-artifact tab labels overflowed the panel in Planning (fixed in
+  `61f349bb0`, below). Round 6 on `f2c90697e` (code `c379ba882`) had returned **PASS**; earlier
+  round 5 found one stale `reviewing-from-draft.png`/GIF frame and round 4 had three visual-state
+  findings, all fixed.
+- **Current tree**: merged `origin/main` (`1ddb3249c` / release rc123) at
+  `801cb00b9d5ebafe211a7a5a43224f43a754d5a6`, plus tab-label fix
+  `61f349bb07eb9369cbdf7362d9655ea6a7171e85` and outputs
+  `3af467c7c6b1a3fa457042009ae95ef0e2349317`, plus review-evidence/docs updates. The merge resolved
   the `delivery-guidance.md` conflict by combining main's latest review/finding and feasibility
   rules with this change's plan/record/routing/unavailable clauses within **11233 ≤ 11264 bytes**;
   generated/vendored outputs were refreshed (932 files, 27 plugins). Client code is unchanged from
-  `c379ba882`, so the final live captures/GIF remain applicable. Because the base and guidance
-  changed, a fresh final integration review on the merged tree is required before task 4.5/4.7
-  close.
+  `c379ba882` except the Planning tab-label fix `61f349bb0`; Planning captures were re-recorded,
+  and all other captures remain applicable. A fresh final integration review on the merged+fixed
+  tree is required before task 4.5/4.7 close.
 - **Implementation author**: `lead`. Prior integration rounds:
   `integration-reviewer-admission` (on `44f277355`), `integration-reviewer-admission-2` (on
   `2bbdbe112`), `integration-reviewer-admission-3` (on `6849c760a`, GAP for visual evidence only),
   `integration-reviewer-admission-4` (on `7e0a47682`, FINDINGS below),
   `integration-reviewer-admission-5` (on `cc54b48a6`, one stale visual frame, corrected below),
-  `integration-reviewer-admission-6` (on `f2c90697e`, PASS below).
+  `integration-reviewer-admission-6` (on `f2c90697e`, PASS below),
+  `integration-reviewer-admission-7` (on `fb52e77e5`, Planning tab overflow, fixed below).
 
 ## Functional closure
 
@@ -105,6 +109,19 @@ built `lib`; 43 vendored plugin files were byte-equal; `git diff --check` passed
 tree was clean. It noted tasks 4.5/4.7 were still open at that point and found no code/evidence
 blockers.
 
+### Round 7 — Planning tab overflow on merged tree (on `fb52e77e5`)
+
+`integration-reviewer-admission-7` returned **FINDINGS** on the merged tree: missing-artifact tab
+labels appended `(Not written yet.)`, making `Tasks (Not written yet.)` overflow the panel segments
+at 1456px and 1080px. Fixed in `61f349bb0`: tab labels stay short (`Why`, `Design`, `Specs (0)`,
+`Tasks`), disabled options keep the `Not written yet.` title tooltip, and a visible note
+(`Design, Specs (0), Tasks: Not written yet.`) explains missing artifacts; `panel.test.ts` updated
+to assert the concise label, tooltip and visible explanation. `planning.png` and
+`planning-1080.png` were re-recorded on the final code and the GIF Planning frame regenerated.
+The reviewer also confirmed all 23 requirements/135 scenarios represented, guidance at
+11233 ≤ 11264 bytes, 43 vendored files byte-equal, spec-review PASS via built `lib`, and unchanged
+frame counts.
+
 ### Final verification after fixes
 
 - A fresh read-only lane-3 review (`lane3-reviewer-final-visual`) on `c379ba882` returned **PASS**
@@ -124,9 +141,11 @@ blockers.
 - Merging `origin/main` after round 6 changed the base and delivery guidance: full gate on merged
   tree `801cb00b9` passed (`Test Files 300 passed | 1 skipped (301)`, `Tests 3879 passed | 5
   skipped (3884)`, `gen:check` 932 files, `validate:repo` 2243 files, `validate:composition`,
-  `dogfood`), and all 587 `plugin-openspec` tests passed. A fresh final integration review on this
-  merged tree is the remaining step before integration PASS; task 4.5 and 4.7 (PR) remain open, and
-  no PR has been opened.
+  `dogfood`), and all 587 `plugin-openspec` tests passed. After the round-7 tab-label fix
+  (`61f349bb0`/`3af467c7c`), the final merged tree gate is recorded in `reviews/gate.md` and
+  `planning-1080.png` was added (17 captures total). A fresh final integration review on this
+  merged+fixed tree is the remaining step before integration PASS; task 4.5 and 4.7 (PR) remain
+  open, and no PR has been opened.
 
 ## Scope and limits
 
