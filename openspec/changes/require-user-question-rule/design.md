@@ -2,7 +2,7 @@
 
 ## Context
 
-See `proposal.md` — Why. The plan is based on `main` at `1ddb3249` (`11.0.0-rc123`) and installed DSH `0.4.0-rc.1`.
+See `proposal.md` — Why. The plan is based on `main` at `eb78eab4d` (`11.0.0-rc123`) with pinned DSH `0.4.0-rc.2`; the machine's hosted runtime remains DSH `0.4.0-rc.1`.
 
 Current verified state:
 
@@ -11,13 +11,13 @@ Current verified state:
 - The existing line `On material ambiguity ask one options question, recommended first, costs; verify facts.` is 89 bytes. The contract declares itself fallback-only; active workflow guidance wins.
 - `explore-context.md` and `delivery-guidance.md` reach different subsets of workflows. After the owner's choice, the Explore-only draft is replaced by this universal rule; neither file is changed here.
 
-### Platform evidence (DSH 0.4.0-rc.1)
+### Platform evidence (DSH 0.4.0-rc.2 and installed 0.4.0-rc.1)
 
-The mechanism is verified against the installed runtime packages, read without modifying them:
+The mechanism is verified against the pinned DSH 0.4.0-rc.2 package sources fetched read-only for review and the installed 0.4.0-rc.1 runtime; the same symbols and question-card contract are present in both:
 
-- `@deepseek-ai/dsh-tool-ask-user@0.4.0-rc.1` `src/index.ts` and `src/timed.ts`: `ask_user_question` accepts `id`, `question`, `header`, `options[{label, description}]`, `multi_select` and `timeout`; the schema imposes no maximum option count. The description tells the model to put a recommended option first with `(Recommended)`, describes a skipped answer, and says a timed `pending` result is not an answer.
-- `@deepseek-ai/dsh-user-questions@0.4.0-rc.1` `src/types.ts`: single-select `custom` replaces the selected label; multi-select `custom` may supplement selections; a skipped item has empty `selected` and no `custom`. The service type has an optional `detail` field, but the tool schema does not expose it, so the recommendation rationale must fit in `question`.
-- `@deepseek-ai/dsh-client-ui-user-questions@0.4.0-rc.1` `src/client/QuestionComposer.tsx`: `parseRecommendedLabel` recognizes `(Recommended)` and `(推荐)`; `recommendedOptions` preselects the marked first single-select option or marked multi-select options; the Web card renders descriptions, accepts free text and skip, requires submission, and shows a timed countdown. Its README documents these states.
+- `@deepseek-ai/dsh-tool-ask-user@0.4.0-rc.2` `src/index.ts` and `src/timed.ts`: `ask_user_question` accepts `id`, `question`, `header`, `options[{label, description}]`, `multi_select` and `timeout`; the schema imposes no maximum option count. The description tells the model to put a recommended option first with `(Recommended)`, describes a skipped answer, and says a timed `pending` result is not an answer.
+- `@deepseek-ai/dsh-user-questions@0.4.0-rc.2` `src/types.ts`: single-select `custom` replaces the selected label; multi-select `custom` may supplement selections; a skipped item has empty `selected` and no `custom`. The service type has an optional `detail` field, but the tool schema does not expose it, so the recommendation rationale must fit in `question`.
+- `@deepseek-ai/dsh-client-ui-user-questions@0.4.0-rc.2` `src/client/QuestionComposer.tsx`: `parseRecommendedLabel` recognizes `(Recommended)` and `(推荐)`; `recommendedOptions` preselects the marked first single-select option or marked multi-select options; the Web card renders descriptions, accepts free text and skip, requires submission, and shows a timed countdown. Its README documents these states.
 - `packages/plugin-question-timeout/src/host/index.ts` derives the timed ask-user row; `packages/setup/defaults.yml` sets the foreground wait to 300 seconds.
 
 Unresolved assumption: live model compliance with prompt text cannot be proven by repository tests; a manual smoke check is still required. No missing platform capability was found.
