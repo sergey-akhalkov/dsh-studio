@@ -154,6 +154,7 @@ interface Memory {
   technical: boolean
   technicalPauseExpected: boolean
   ownerStopped: boolean
+  classified: boolean
   applying: boolean
   disposed: boolean
   goalId: string | undefined
@@ -201,11 +202,16 @@ function scheduledObjective(prompt: string): string {
 
 export function parseScheduleReminder(text: string): ScheduleReminder | undefined {
   const lines = text.split('\n')
-  if (!lines.includes('[SCHEDULE REMINDER]') || lines.includes('[SCHEDULE REMINDER BATCH]'))
+  if (
+    lines[0] !== '[SCHEDULE REMINDER]' ||
+    lines.filter((line) => line.trim() === '[SCHEDULE REMINDER]').length !== 1 ||
+    lines.some((line) => line.trim() === '[SCHEDULE REMINDER BATCH]')
+  )
     return undefined
   const field = (prefix: string): string | undefined => {
-    const line = lines.find((candidate) => candidate.startsWith(prefix))
-    return line === undefined ? undefined : line.slice(prefix.length).trim()
+    const matches = lines.filter((candidate) => candidate.startsWith(prefix))
+    if (matches.length !== 1) return undefined
+    return matches[0]?.slice(prefix.length).trim()
   }
   const taskRaw = field('schedule_id_json: ')
   const occurrenceAt = field('occurrence_at: ')
@@ -242,6 +248,7 @@ export function classifyGoalContinuation(
   let goal:
     | {
         id?: string
+        revision?: number
         objective?: string
         phase?: string
         blockedCode?: string
@@ -250,17 +257,37 @@ export function classifyGoalContinuation(
   let ownerStopped = false
   let ownerPaused = false
   let technicalPause = false
-  let lastTurnTechnical = false
+  let goalRound: { goalId?: string; revision?: number } | undefined
+  let technicalRoundGoal: { goalId?: string; revision?: number } | undefined
   for (const event of events) {
     const data = event.data as unknown as Record<string, unknown>
+    if (event.type === 'turn/start') {
+      goalRound = undefined
+      continue
+    }
+    if (event.type === 'user/message') {
+      const source =
+        typeof data.source === 'object' && data.source !== null
+          ? (data.source as Record<string, unknown>)
+          : undefined
+      if (source?.kind === 'goal') {
+        goalRound = {
+          ...(typeof source.goalId === 'string' ? { goalId: source.goalId } : {}),
+          ...(typeof source.revision === 'number' ? { revision: source.revision } : {}),
+        }
+      }
+      continue
+    }
     if (event.type === 'goal/change') {
       const operation = typeof data.operation === 'string' ? data.operation : undefined
+      const previous = goal
       if (operation === 'clear') {
         goal = undefined
         ownerStopped = false
         ownerPaused = false
         technicalPause = false
-        lastTurnTechnical = false
+        goalRound = undefined
+        technicalRoundGoal = undefined
         continue
       }
       const nextGoal = data.goal
@@ -272,6 +299,7 @@ export function classifyGoalContinuation(
             : undefined
         goal = {
           ...(typeof value.id === 'string' ? { id: value.id } : {}),
+          ...(typeof value.revision === 'number' ? { revision: value.revision } : {}),
           ...(typeof value.objective === 'string' ? { objective: value.objective } : {}),
           ...(typeof value.phase === 'string' ? { phase: value.phase } : {}),
           ...(typeof blocked?.code === 'string' ? { blockedCode: blocked.code } : {}),
@@ -281,31 +309,47 @@ export function classifyGoalContinuation(
         ownerStopped = false
         ownerPaused = false
         technicalPause = false
-        lastTurnTechnical = false
+        goalRound = undefined
+        technicalRoundGoal = undefined
       } else if (operation === 'pause') {
+        const matchingRound =
+          technicalRoundGoal !== undefined &&
+          technicalRoundGoal.goalId !== undefined &&
+          technicalRoundGoal.goalId === previous?.id &&
+          technicalRoundGoal.revision === previous?.revision
         if (ownerStopped) {
           technicalPause = false
-        } else if (lastTurnTechnical) {
+        } else if (matchingRound) {
           technicalPause = true
         } else {
           ownerPaused = true
         }
+        technicalRoundGoal = undefined
       }
       continue
     }
     if (event.type === 'turn/end') {
       const reason = data.reason as { kind?: unknown; reason?: { kind?: unknown } } | undefined
       if (reason?.kind === 'completed') {
-        lastTurnTechnical = false
+        goalRound = undefined
       } else if (reason?.kind === 'aborted' && reason.reason?.kind === 'user') {
         ownerStopped = true
         ownerPaused = false
         technicalPause = false
-        lastTurnTechnical = false
+        goalRound = undefined
+        technicalRoundGoal = undefined
       } else if (reason?.kind === 'aborted' && reason.reason?.kind === 'disposed') {
-        lastTurnTechnical = false
+        goalRound = undefined
       } else {
-        lastTurnTechnical = true
+        if (
+          goalRound?.goalId !== undefined &&
+          goalRound.revision !== undefined &&
+          goal?.id === goalRound.goalId &&
+          goal.revision === goalRound.revision
+        ) {
+          technicalRoundGoal = goalRound
+        }
+        goalRound = undefined
       }
     }
   }
@@ -671,15 +715,24 @@ export class GoalLoopRuntime {
   }
 
   attach(agent: Agent, continuation?: GoalContinuationState): void {
-    if (this.stopped || isSubagent(agent) || this.states.has(agent.id)) return
-    this.states.set(agent.id, {
+    if (this.stopped || isSubagent(agent)) return
+    const existing = this.states.get(agent.id)
+    if (existing !== undefined) {
+      if (continuation === undefined) return
+      this.applyContinuation(existing, continuation)
+      existing.classified = true
+      this.cancel(existing)
+      if (continuation.recoverable || !continuation.present) this.arm(agent, 0)
+      return
+    }
+    const state: Memory = {
       failures: 0,
       nextAt: 0,
       timer: undefined,
-      technical: continuation?.phase === 'paused' && continuation.recoverable,
+      technical: false,
       technicalPauseExpected: false,
-      ownerStopped:
-        continuation?.reason === 'owner-stopped' || continuation?.reason === 'owner-paused',
+      ownerStopped: false,
+      classified: continuation !== undefined,
       applying: false,
       disposed: false,
       goalId: undefined,
@@ -695,8 +748,37 @@ export class GoalLoopRuntime {
       pendingDirect: [],
       pendingSchedule: [],
       turnEvidence: [],
-    })
-    if (!continuation || continuation.recoverable) this.arm(agent, 0)
+    }
+    this.states.set(agent.id, state)
+    if (continuation !== undefined) {
+      this.applyContinuation(state, continuation)
+      if (continuation.recoverable || !continuation.present) this.arm(agent, 0)
+      return
+    }
+    this.schedule(agent, 0, () => this.initializeClassification(agent, state))
+  }
+
+  private applyContinuation(state: Memory, continuation: GoalContinuationState): void {
+    if (!continuation.present) {
+      state.technicalPauseExpected = false
+      return
+    }
+    state.technical = continuation.phase === 'paused' && continuation.recoverable
+    state.ownerStopped =
+      continuation.reason === 'owner-stopped' || continuation.reason === 'owner-paused'
+    state.technicalPauseExpected = false
+  }
+
+  private initializeClassification(agent: Agent, state: Memory): void {
+    void readSessionEvents(agent)
+      .catch(() => [])
+      .then((events) => {
+        if (this.stopped || state.disposed || this.states.get(agent.id) !== state) return
+        const classified = classifyGoalContinuation(events)
+        this.applyContinuation(state, classified)
+        state.classified = true
+        if (classified.recoverable || !classified.present) this.evaluate(agent)
+      })
   }
 
   detach(agentId: string): void {
@@ -774,6 +856,7 @@ export class GoalLoopRuntime {
   private evaluate(agent: Agent): void {
     const state = this.states.get(agent.id)
     if (this.stopped || state === undefined || state.disposed || state.ownerStopped) return
+    if (!state.classified) return
     if (state.validating || state.auditHold) return
     if (this.host.agents.get(agent.id) !== agent || agent.status !== 'idle') return
     if (this.now() < state.nextAt) return
@@ -1323,24 +1406,34 @@ export class GoalLoopRuntime {
     if (pending.length !== 1) return
     const trigger = pending[0]
     if (trigger === undefined || trigger.deferred) return
-    const kind = await this.scheduleTargetKind(trigger.taskId)
-    if (
-      kind !== 'new' ||
+    const stopped = (): boolean =>
       signal?.aborted === true ||
       state.disposed ||
       state.ownerStopped ||
       state.validating ||
-      state.auditHold
-    )
-      return
+      state.auditHold ||
+      this.host.agents.get(agent.id) !== agent
+    const kind = await this.scheduleTargetKind(trigger.taskId)
+    if (kind !== 'new' || stopped()) return
     const goal = this.readGoal(agent)
     if (goal?.phase === 'active' && goal.activation === 'disarmed') {
       const events = await readSessionEvents(agent)
+      if (stopped()) return
+      const current = this.readGoal(agent)
+      if (
+        current === undefined ||
+        current.id !== goal.id ||
+        current.revision !== goal.revision ||
+        current.phase !== 'active' ||
+        current.activation !== 'disarmed'
+      )
+        return
       const classified = classifyGoalContinuation(events)
       const recoverable = classified.present ? classified.recoverable : !state.ownerStopped
-      if (recoverable)
-        this.host.goals.resume(agent, { id: goal.id, revision: goal.revision })
+      if (!recoverable || stopped()) return
+      this.host.goals.resume(agent, { id: goal.id, revision: goal.revision })
     } else if (goal === undefined || goal.phase === 'complete') {
+      if (stopped()) return
       this.host.goals.create(agent, { objective: scheduledObjective(trigger.prompt) })
     }
   }

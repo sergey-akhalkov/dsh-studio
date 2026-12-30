@@ -68,6 +68,7 @@ class Harness {
   events: Array<{ type: string; data: Record<string, unknown> }> = []
   scheduleKinds = new Map<string, string>()
   failScheduleView = false
+  readEventsGate: Promise<void> | undefined
   validateCalls: ValidationRequest[] = []
   validator: (request: ValidationRequest) => Promise<ValidatorOutcome> = async () => ({
     kind: 'unavailable',
@@ -83,7 +84,10 @@ class Harness {
       readEvents: () => Promise<readonly unknown[]>
     }
     session.snapshotEvents = () => this.events
-    session.readEvents = async () => this.events
+    session.readEvents = async () => {
+      if (this.readEventsGate !== undefined) await this.readEventsGate
+      return this.events
+    }
     let id = 0
     this.runtime = new GoalLoopRuntime(
       {
@@ -1327,7 +1331,14 @@ describe('scheduled automation goals', () => {
       classifyGoalContinuation([
         {
           type: 'goal/change',
-          data: { operation: 'create', goal: { id: 'g', objective: 'o', phase: 'active' } },
+          data: {
+            operation: 'create',
+            goal: { id: 'g', revision: 1, objective: 'o', phase: 'active' },
+          },
+        },
+        {
+          type: 'user/message',
+          data: { source: { kind: 'goal', goalId: 'g', revision: 1, round: 1 } },
         },
         {
           type: 'turn/end',
@@ -1335,10 +1346,35 @@ describe('scheduled automation goals', () => {
         },
         {
           type: 'goal/change',
-          data: { operation: 'pause', goal: { id: 'g', objective: 'o', phase: 'paused' } },
+          data: {
+            operation: 'pause',
+            goal: { id: 'g', revision: 2, objective: 'o', phase: 'paused' },
+          },
         },
       ] as never),
     ).toMatchObject({ recoverable: true, reason: 'technical-pause' })
+    expect(
+      classifyGoalContinuation([
+        {
+          type: 'goal/change',
+          data: {
+            operation: 'create',
+            goal: { id: 'g', revision: 1, objective: 'o', phase: 'active' },
+          },
+        },
+        {
+          type: 'turn/end',
+          data: { reason: { kind: 'aborted', reason: { kind: 'hook', reason: 'reset' } } },
+        },
+        {
+          type: 'goal/change',
+          data: {
+            operation: 'pause',
+            goal: { id: 'g', revision: 2, objective: 'o', phase: 'paused' },
+          },
+        },
+      ] as never),
+    ).toMatchObject({ recoverable: false, reason: 'owner-paused' })
     for (const code of ['queue-failed', 'prompt-rejected']) {
       expect(
         classifyGoalContinuation([
@@ -1372,14 +1408,119 @@ describe('scheduled automation goals', () => {
       classifyGoalContinuation([
         {
           type: 'goal/change',
-          data: { operation: 'create', goal: { id: 'g', objective: 'o', phase: 'active' } },
+          data: {
+            operation: 'create',
+            goal: { id: 'g', revision: 1, objective: 'o', phase: 'active' },
+          },
         },
         { type: 'turn/end', data: { reason: { kind: 'aborted', reason: { kind: 'user' } } } },
         {
           type: 'goal/change',
-          data: { operation: 'resume', goal: { id: 'g', objective: 'o', phase: 'active' } },
+          data: {
+            operation: 'resume',
+            goal: { id: 'g', revision: 2, objective: 'o', phase: 'active' },
+          },
         },
       ] as never),
     ).toMatchObject({ recoverable: true, reason: 'active' })
+  })
+
+  it('rejects ambiguous schedule framing and aborts during the async read without mutation', async () => {
+    expect(
+      parseScheduleReminder(
+        [
+          '[SCHEDULE REMINDER]',
+          'This is a scheduled message from the user',
+          'schedule_id_json: "task-1"',
+          'schedule_id_json: "task-2"',
+          `occurrence_at: ${occurrence}`,
+          'reminder_prompt_json: "Do the work"',
+        ].join('\n'),
+      ),
+    ).toBeUndefined()
+    expect(
+      parseScheduleReminder(
+        `${reminderText('task-1', 'Do the work')}\n${reminderText('task-2', 'Do it again')}`,
+      ),
+    ).toBeUndefined()
+
+    const h = new Harness()
+    h.current = goal({ phase: 'active', activation: 'disarmed' })
+    h.goalEvent('create', {
+      id: 'goal-1',
+      revision: 1,
+      objective: 'Ship',
+      phase: 'active',
+    })
+    h.scheduleKinds.set('task-1', 'new')
+    h.schedule('m1', 'task-1', occurrence, 'Do the work')
+    let release!: () => void
+    h.readEventsGate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const abort = new AbortController()
+    const stream = h.runtime.onLlmStream(
+      { sessionId: 'session-1', signal: abort.signal },
+      () => (async function* () {})(),
+    )
+    const consumed = (async () => {
+      for await (const _chunk of stream) {
+        // wait for stream completion
+      }
+    })()
+    await flush()
+    abort.abort()
+    release()
+    await consumed
+    expect(h.resumes).toEqual([])
+    expect(h.created).toEqual([])
+  })
+
+  it('applies durable classification to an already-attached restored agent', async () => {
+    const stopped = new Harness()
+    stopped.current = goal({ phase: 'active', activation: 'disarmed' })
+    stopped.goalEvent('create', {
+      id: 'goal-1',
+      revision: 1,
+      objective: 'Ship',
+      phase: 'active',
+    })
+    stopped.events.push({
+      type: 'turn/end',
+      data: { reason: { kind: 'aborted', reason: { kind: 'user' } } },
+    })
+    stopped.runtime.attach(stopped.agent, classifyGoalContinuation(stopped.events as never))
+    await stopped.advance(86_400_000)
+    expect(stopped.resumes).toEqual([])
+
+    const technical = new Harness()
+    technical.current = goal({ phase: 'paused', activation: 'disarmed' })
+    technical.events.push(
+      {
+        type: 'goal/change',
+        data: {
+          operation: 'create',
+          goal: { id: 'goal-1', revision: 1, objective: 'Ship', phase: 'active' },
+        },
+      },
+      {
+        type: 'user/message',
+        data: { source: { kind: 'goal', goalId: 'goal-1', revision: 1, round: 1 } },
+      },
+      {
+        type: 'turn/end',
+        data: { reason: { kind: 'aborted', reason: { kind: 'hook', reason: 'reset' } } },
+      },
+      {
+        type: 'goal/change',
+        data: {
+          operation: 'pause',
+          goal: { id: 'goal-1', revision: 2, objective: 'Ship', phase: 'paused' },
+        },
+      },
+    )
+    technical.runtime.attach(technical.agent, classifyGoalContinuation(technical.events as never))
+    await technical.advance(0)
+    expect(technical.resumes).toHaveLength(1)
   })
 })
