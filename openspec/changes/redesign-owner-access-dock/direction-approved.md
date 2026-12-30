@@ -13,4 +13,9 @@ the owner in the session on 2026-12-30 (together with a comparison page containi
 ## Owner choice
 
 The owner selected **C — Раскрывающаяся панель** ("C — Раскрывающаяся панель") in response to the
-three-option question. Approved prototype copy: `design/approved/index.html`.
+three-option question. The owner then added one requirement to the chosen variant: the expanded
+`Details` panel must list links to the sessions spawned by this session ("в Подробнее не хватает
+ссылок на заспавненные сессии"). The chosen variant C prototype was extended with a
+`Заспавненные сессии` list (local session link buttons) and its height/geometry kept matching the
+Goal/Timeline dock rows; the other two variants were not changed. Approved prototype copy:
+`design/approved/index.html` (identical to `design/demos/variant-c.html`).

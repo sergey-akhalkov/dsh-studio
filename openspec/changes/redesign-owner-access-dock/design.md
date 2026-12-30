@@ -31,9 +31,13 @@ revoked, expired):
 - `design/demos/variant-b.html` — always-expanded full-width details card, revoke at the bottom.
 - `design/demos/variant-c.html` — compact full-width header with `Details` / `Collapse` inline
   disclosure; details grid, note, and revoke inside the panel.
-The owner chose **variant C** ("C — Раскрывающаяся панель"). `design/approved/index.html` is a
-copy of `variant-c.html`; `direction-approved.md` records the choice. Because a variant was chosen
-by the owner before implementation, the plan does not proceed with other variants.
+The owner chose **variant C** ("C — Раскрывающаяся панель") and then asked for links to spawned
+sessions inside `Details` ("в Подробнее не хватает ссылок на заспавненные сессии"). The chosen
+prototype was extended with a `Заспавненные сессии` list in the expanded body; the compact header
+and dock height remain those of variant C (matching Goal/Timeline rows).
+`design/approved/index.html` is a copy of `variant-c.html`; `direction-approved.md` records the
+choice and the follow-up addition. Because a variant was chosen by the owner before
+implementation, the plan does not proceed with other variants.
 
 ## Goals / Non-Goals
 
@@ -44,7 +48,10 @@ by the owner before implementation, the plan does not proceed with other variant
 - Put revoke, target/remaining/usage/limits, and the descendant note inside the same inline card,
   revealed by a keyboard-accessible disclosure; remove the floating popover entirely.
 - Keep the compact default to one header row (title, remaining, usage, Details toggle) and
-  auto-expand for error/revoking feedback.
+  auto-expand for error/revoking feedback; keep error feedback visible outside the collapsible
+  body.
+- List the sessions spawned under this owner consent in the expanded details, with local sessions
+  opening through DSH's `uiWorkspace.openSession`.
 - Preserve all existing poller, revocation, expiry, session-switch, locator, and error-handling
   behavior.
 
@@ -82,16 +89,23 @@ numbers, a flexible spacer, and a borderless disclosure button at the right labe
 
 ### D3 — Inline disclosure replaces the popover
 
-`open` state defaults to false per session. The toggle flips it and sets `aria-expanded` /
-`aria-controls` (id from `useId`); Escape while open collapses the panel. An effect expands the
-panel when polling fails, revocation starts, or revoke fails; the owner can collapse it again and
-the next failure/attempt expands it again. The body is rendered inside the same card, below a 1px
-`--dsw-alias-border-l2` divider: a two-column detail grid (one column at narrow widths) with
-`Target` (workspace · node), `Remaining`, `Used` (total / max), and `Limits` (up to 3 launches,
-up to 2 active, 10 minutes), then the existing descendant note, then a footer with the
-right-aligned `Revoke access` button (danger-outline style; disabled with `Revoking…` while in
-flight). Error feedback (`status.pollError`/`status.revokeError` with a `Retry` link) renders as an
-inline alert row with `role="alert"` inside the card, not a floating layer. The old
+`open` state defaults to false per session and resets when the session changes. The toggle flips
+it and sets `aria-expanded` / `aria-controls` (id from `useId`); while `revoking` is true the
+toggle is disabled and the panel stays expanded. Escape while open and not revoking collapses the
+body and returns focus to the toggle. An effect auto-expands the body when revocation starts and
+when a new poll failure or revoke failure is observed; it does not auto-expand again on every
+timer tick while the same error persists. For `stale` and revoke-error states the owner may
+collapse the body, but the inline alert row (`role="alert"`, message and `Retry` action) is
+rendered inside the card **outside** the collapsible body, so the error and recovery action stay
+visible. Clicking `Retry` on a revoke error starts revocation, which auto-expands the body and
+disables the toggle; successful polling clears the stale error and a later new failure expands
+the body again. The body, when expanded, renders inside the same card below a 1px
+`--dsw-alias-border-l2` divider: a two-column detail grid (`.owner-b-details`, one column at
+max-width 720px via a media rule with sufficient specificity to beat `.owner-c-body
+.owner-b-details`) with `Target` (workspace · node), `Remaining`, `Used` (total / max), and
+`Limits` (up to 3 launches, up to 2 active, 10 minutes); the spawned-sessions list (D6); the
+existing descendant note; and a footer with the right-aligned `Revoke access` button
+(danger-outline style; disabled with `Revoking…` while in flight). The old
 `.dsh-owner-access-popover`, close button and `right: 0` popover positioning are removed.
 
 ### D4 — Keep behavior and APIs intact
@@ -99,18 +113,45 @@ inline alert row with `role="alert"` inside the card, not a floating layer. The 
 `OwnerAccessDock` keeps the same slot registration (id `dsh-studio-session-tools-owner-access`,
 order 40, session injection), `createOwnerAccessPoller`, `ownerAccessUrl`/revoke routes, polling
 cadence, local countdown, stale-response protection, and error/revoke state machine. Only the
-component's disclosure state and rendered markup/CSS change. Existing English/Russian copy keys
-stay; add `details.expand`, `details.collapse`, and `details.used` in both dictionaries.
+component's disclosure state, rendered markup/CSS, and link navigation change. Existing
+English/Russian copy keys stay; add `details.expand`, `details.collapse`, `details.used`
+(`Details`/`Collapse`/`Used`; `Подробнее`/`Свернуть`/`Использовано`), `details.sessions`
+(`Spawned sessions`/`Заспавненные сессии`), `details.sessionUntitled`
+(`New session`/`Новая сессия`), and `details.openSession` (`Open session`/`Открыть сессию`).
 
-### D5 — Tests and evidence
+### D5 — Spawned-session links from the Host view to the client
+
+Extend `OwnerAccessView` (`packages/plugin-session-tools/src/host/types.ts`) with
+`spawnedSessions: readonly OwnerAccessSpawnedSession[]`, where each entry has only `sessionId`,
+`nodeId`, `workspaceId`, and `createdAt`. `OwnerConsentService.view(sessionId)` builds the list
+from `authority.lineageChildren(grant.sessionId)` filtered to direct children with
+`campaign === OWNER_CONSENT_CAMPAIGN` (so automation/child grants and other sessions are never
+exposed). The existing owner-only owner-access route returns it in the same `grant` object; no new
+route or mutation is added. The client resolves a local session's title from DSH's session list
+when available; otherwise it displays the localized `New session` fallback plus a short id suffix
+(last four characters) so several untitled children stay distinguishable. Local entries render as
+keyboard-accessible buttons styled as links; clicking calls `uiWorkspace.openSession(sessionId)`
+obtained optionally through `ctx.get('uiWorkspace')` (not added to the plugin's required
+`inject` list; if the service is unavailable, render the title as plain text rather than a dead
+link). Children whose `nodeId !== 'local'` render as non-clickable text with the node label,
+because paired-PC sessions are not in the local session list. If the list is empty, the
+`Spawned sessions` block is omitted.
+
+### D6 — Tests and evidence
 
 Extend `packages/plugin-session-tools/test/client/client.test.ts` with a built-bundle contract
 regression asserting the new dock geometry (`--dsh-composer-side-clearance`,
 `--dsh-composer-dock-inset`, card max-width, centered), elevated menu surface/`::before`,
-presence of the inline disclosure/revoke markup and new dictionary labels, and absence of the old
-popover layer. Existing registration, approval-card, poller and revoke tests must stay green.
-Rendered evidence: live DSH Desktop capture of the fixed dock in both collapsed and expanded states
-plus a light/dark or narrow check, and a sanitized GIF of toggle → expanded → revoking/revoked.
+presence of the inline disclosure/revoke markup, new dictionary labels (including `Использовано`),
+the spawned-session list rendering (local link calls injected `openSession`, untitled fallback,
+remote child non-link, hidden when empty), and absence of the old popover layer. Extend
+`test/host/owner-access.test.ts` and/or `test/host/owner-consent.test.ts` to assert the route view
+includes only the selected session's direct owner-consent children with sanitized fields and
+excludes automation/child-campaign children. Existing registration, approval-card, poller, revoke
+and grant tests must stay green. Rendered evidence: live DSH Desktop capture of the fixed dock in
+collapsed and expanded states (including the spawned-session links) plus required narrow-width
+evidence (local fixture with real viewport emulation is acceptable if live narrow capture is
+unavailable), and a sanitized GIF of toggle → expanded → revoking/revoked and error/retry.
 
 ## Risks / Trade-offs
 

@@ -479,6 +479,37 @@ button:focus-visible { outline: 2px solid var(--blue-hover); outline-offset: 2px
   text-underline-offset: 2px;
 }
 .owner-link:hover { color: #9dc0ff; }
+.owner-sessions {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 8px 0 0;
+  border-top: 1px solid #2b2e36;
+}
+.owner-sessions-label {
+  color: var(--tertiary);
+  font-size: 12px;
+  line-height: 18px;
+}
+.owner-session-link {
+  align-self: flex-start;
+  border: 0;
+  border-radius: 6px;
+  padding: 2px 6px;
+  margin-left: -6px;
+  background: none;
+  color: var(--link);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  line-height: 20px;
+  text-align: left;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.owner-session-link:hover { color: #9dc0ff; background: rgba(122, 170, 255, .10); }
+.owner-session-link[aria-current="true"] { color: var(--text); background: rgba(122, 170, 255, .14); text-decoration: none; }
 .owner-note {
   margin: 0;
   color: var(--tertiary);
@@ -568,7 +599,8 @@ button:focus-visible { outline: 2px solid var(--blue-hover); outline-offset: 2px
   .owner-card--a .owner-a-row { flex-wrap: wrap; row-gap: 4px; }
   .owner-a-row .owner-spacer { display: none; }
   .owner-a-row .owner-revoke { margin-left: auto; }
-  .owner-b-details { grid-template-columns: 1fr; }
+  .owner-b-details,
+  .owner-c-body .owner-b-details { grid-template-columns: 1fr; }
 }
 @media (max-width: 560px) {
   .owner-card--b .owner-b-foot,
@@ -576,6 +608,8 @@ button:focus-visible { outline: 2px solid var(--blue-hover); outline-offset: 2px
   .owner-b-foot .owner-actions { align-self: flex-end; }
   .owner-card--b .owner-b-details dt { width: 82px; }
   .owner-meta .owner-target { display: none; }
+  .owner-c-head { flex-wrap: wrap; row-gap: 4px; }
+  .owner-c-head .owner-toggle { margin-left: auto; }
   .owner-card--a .owner-a-sub { white-space: normal; }
 }
 
@@ -630,7 +664,7 @@ function ownerDock() {
     : revokeError
       ? '<div class="owner-alert is-danger" role="alert"><span>Не удалось отозвать доступ.</span><button type="button" class="owner-link" data-action="retry">Повторить</button></div>'
       : '';
-  const expanded = state.expanded || stale || revokeError || revoking;
+  const expanded = state.expanded || revoking;
   const body = expanded
     ? '<div class="owner-c-body" id="owner-access-details">' +
         '<dl class="owner-b-details">' +
@@ -639,6 +673,10 @@ function ownerDock() {
           '<div><dt>Использовано</dt><dd>1 запуск из 3</dd></div>' +
           '<div><dt>Лимиты</dt><dd>до 3 запусков, до 2 активных, 10 минут</dd></div>' +
         '</dl>' +
+        '<div class="owner-sessions">' +
+          '<span class="owner-sessions-label">Заспавненные сессии</span>' +
+          '<button type="button" class="owner-session-link" data-action="open-session" title="Открыть сессию" aria-current="' + (state.openedSession ? 'true' : 'false') + '">Новая сессия · 7e4f</button>' +
+        '</div>' +
         '<p class="owner-note">Новые сессии не получают доступ к запуску. Доступ действует только для этой сессии и workspace «dsh-setup».</p>' +
         '<div class="owner-c-foot"><span class="owner-spacer"></span>' +
           '<button type="button" class="btn owner-revoke" data-action="revoke" ' + (revoking ? 'disabled' : '') + '>' + (revoking ? 'Отзыв…' : 'Отозвать доступ') + '</button>' +
@@ -651,13 +689,12 @@ function ownerDock() {
       '<span class="owner-title">Доступ к запуску</span>' +
       '<span class="owner-meta"><span data-remaining>9:58</span><span class="owner-sep" aria-hidden="true">·</span><span>1 из 3</span></span>' +
       '<span class="owner-spacer"></span>' +
-      '<button type="button" class="btn owner-toggle" data-action="toggle" aria-expanded="' + expanded + '" aria-controls="owner-access-details">' + (expanded ? 'Свернуть' : 'Подробнее') + icon('chevron') + '</button>' +
+      '<button type="button" class="btn owner-toggle" data-action="toggle" aria-expanded="' + expanded + '" aria-controls="owner-access-details" ' + (revoking ? 'disabled' : '') + '>' + (expanded ? 'Свернуть' : 'Подробнее') + icon('chevron') + '</button>' +
     '</div>' +
     alert +
     body +
   '</section>';
 }
-
 
 const state = {
   scenario: 'active',
@@ -665,6 +702,7 @@ const state = {
   expanded: false,
   timer: null,
   revokeToken: 0,
+  openedSession: false,
 };
 const SCENES = ['active', 'revoking', 'revoke-error', 'stale', 'revoked', 'expired'];
 
@@ -759,15 +797,18 @@ function scheduleRevoke() {
 function setScenario(next, opts = {}) {
   if (state.timer) { clearInterval(state.timer); state.timer = null; }
   state.revokeToken++;
+  state.openedSession = false;
   state.scenario = next;
   if (next === 'active') state.remaining = opts.keepRemaining ? state.remaining : 598;
-  state.expanded = next === 'stale' || next === 'revoke-error' || next === 'revoking';
+  if (next === 'stale' || next === 'revoke-error' || next === 'revoking') state.expanded = true;
+  if (next === 'active') state.expanded = false;
   render();
 }
 
 function retryAction() {
   if (state.scenario === 'stale') {
     state.scenario = 'active';
+    state.expanded = false;
     render();
     return;
   }
@@ -780,7 +821,13 @@ function revokeAction() {
 }
 
 function toggleAction() {
+  if (state.scenario === 'revoking') return;
   state.expanded = !state.expanded;
+  render();
+}
+
+function openSessionAction() {
+  state.openedSession = true;
   render();
 }
 
@@ -804,6 +851,7 @@ document.addEventListener('click', (event) => {
   if (name === 'revoke') revokeAction();
   else if (name === 'retry') retryAction();
   else if (name === 'toggle') toggleAction();
+  else if (name === 'open-session') openSessionAction();
 });
 
 const initialScenario = new URLSearchParams(location.search).get('scenario');

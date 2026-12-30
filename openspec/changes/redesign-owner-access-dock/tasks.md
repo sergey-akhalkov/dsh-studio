@@ -3,7 +3,11 @@
 ## 1. Redesign the owner-access dock as an inline disclosure
 
 **Owns:** `packages/plugin-session-tools/src/client/index.tsx`,
+`packages/plugin-session-tools/src/host/types.ts`,
+`packages/plugin-session-tools/src/host/owner-consent.ts`,
 `packages/plugin-session-tools/test/client/client.test.ts`,
+`packages/plugin-session-tools/test/host/owner-access.test.ts`,
+`packages/plugin-session-tools/test/host/owner-consent.test.ts`,
 `packages/plugin-session-tools/README.md` (if it names the popover interaction), and generated
 `packages/plugin-session-tools/lib/client.js` plus the setup-vendored copy.
 
@@ -12,14 +16,28 @@
   using `--dsh-composer-side-clearance` and four `--dsh-composer-dock-inset` values), elevated menu
   surface with `::before`, inline disclosure button (`Details`/`Collapse`, `Подробнее`/`Свернуть`,
   chevron) and inline details/Revoke markup, plus absence of the old popover layer/close button.
-  Confirm RED. Replace the chip + popover CSS/component in
+  Add Host coverage that the owner-access view includes only the selected session's direct
+  owner-consent children in `spawnedSessions` with sanitized fields and omits automation/child
+  campaign children. Confirm RED (the old built `lib/client.js` lacks the new dock contract and
+  `lib/` lacks the sparse build until the build step below). Replace the chip + popover CSS/component in
   `packages/plugin-session-tools/src/client/index.tsx` with the variant C dock: compact header row
   (dot, title, remaining time, used/total, disclosure button), inline details grid (Target,
-  Remaining, Used, Limits), descendant note, inline error alert with Retry, and the Revoke button
-  inside the panel; add the new EN/RU labels; keep poller/revoke logic and slot registration
-  unchanged. Confirm GREEN with `DSH_SKIP_UPDATE=1 pnpm exec vitest run packages/plugin-session-tools/test/client/client.test.ts --retry=0`; run the bounded simplification pass and record its result.
-- [ ] 1.2 Rebuild generated output: `DSH_SKIP_UPDATE=1 node scripts/build.ts` and
-  `DSH_SKIP_UPDATE=1 pnpm gen`; verify `DSH_SKIP_UPDATE=1 pnpm gen:check`,
+  Remaining, Used, Limits; single column at narrow widths with sufficient specificity), spawned
+  sessions list (local link buttons calling `uiWorkspace.openSession`, untitled fallback, remote
+  entries as non-clickable node-labeled text, hidden when empty), descendant note, inline error
+  alert outside the collapsible body with Retry, and the Revoke button inside the panel. Implement
+  the D3 disclosure rules: auto-expand on revocation start and new poll/revoke failure; allow
+  collapse during stale/revoke-error while alert+Retry stay visible; keep expanded and disable
+  toggle while revoking; Escape closes and returns focus to the toggle when not revoking.
+  Extend `OwnerAccessView`/`OwnerConsentService.view` with `spawnedSessions` from
+  `authority.lineageChildren` filtered to direct `owner-consent` campaign children. Add the new
+  EN/RU labels; keep poller/revoke logic and slot registration unchanged. Add the spawn-link
+  cases to client tests. Rebuild the client bundle **before** running the built-bundle tests:
+  `DSH_SKIP_UPDATE=1 node scripts/build.ts`; confirm GREEN with
+  `DSH_SKIP_UPDATE=1 pnpm exec vitest run packages/plugin-session-tools/test/client/client.test.ts packages/plugin-session-tools/test/host/owner-access.test.ts packages/plugin-session-tools/test/host/owner-consent.test.ts --retry=0`;
+  run the bounded simplification pass and record its result.
+- [ ] 1.2 Generate the vendored setup copy and check consistency: `DSH_SKIP_UPDATE=1 pnpm gen`;
+  verify `DSH_SKIP_UPDATE=1 pnpm gen:check`,
   `DSH_SKIP_UPDATE=1 pnpm validate:repo`, and `openspec validate redesign-owner-access-dock`.
 - [ ] 1.3 Lane review — a fresh independent read-only reviewer (Codex preferred) checks task 1.1
   against this proposal and design, the approved variant C prototype and composer-dock reference,
@@ -32,10 +50,12 @@
   record the result in
   `openspec/changes/redesign-owner-access-dock/reviews/integration-review.md`.
 - [ ] 2.2 Rendered evidence — capture the redesigned dock in the live DSH session (collapsed and
-  expanded, plus stale/revoke feedback and narrow viewport where available) next to Goal/OpenSpec
-  dock rows; record commit, viewport, alignment, legibility, and comparison in
+  expanded including spawned-session links, plus stale/revoke feedback) next to Goal/OpenSpec dock
+  rows, and required narrow-width evidence (≤390px viewport in a local fixture with DSH composer
+  variables if live narrow capture is unavailable); verify two-column desktop and single-column
+  narrow details grid; record commit, viewport, alignment, legibility, and comparison in
   `openspec/changes/redesign-owner-access-dock/reviews/ui/README.md`; fix visible gaps.
-- [ ] 2.3 Conformance — map the proposal goals, design decisions D1–D5, and every approved
+- [ ] 2.3 Conformance — map the proposal goals, design decisions D1–D6, and every approved
   variant C state to code, tests, and evidence in
   `openspec/changes/redesign-owner-access-dock/reviews/conformance.md`; fix gaps before the gate.
 - [ ] 2.4 Full gate — run `DSH_SKIP_UPDATE=1 pnpm check`, `DSH_SKIP_UPDATE=1 pnpm gen:check`,
