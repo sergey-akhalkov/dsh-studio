@@ -16,13 +16,7 @@ import { join, resolve } from 'node:path'
 export type HindsightMode = 'standalone' | 'cluster'
 
 export type SupervisorState =
-  | 'stopped'
-  | 'starting'
-  | 'ready'
-  | 'restarting'
-  | 'unavailable'
-  | 'conflict'
-  | 'problem'
+  'stopped' | 'starting' | 'ready' | 'restarting' | 'unavailable' | 'conflict' | 'problem'
 
 export interface StoreLayout {
   readonly mode: HindsightMode

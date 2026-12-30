@@ -26,13 +26,7 @@ import {
 } from './settings-schema.js'
 
 export type HindsightPageState =
-  | 'loading'
-  | 'standalone'
-  | 'first-run'
-  | 'ready'
-  | 'outage'
-  | 'restore-blocked'
-  | 'unavailable'
+  'loading' | 'standalone' | 'first-run' | 'ready' | 'outage' | 'restore-blocked' | 'unavailable'
 
 export const HINDSIGHT_FULL_BACKUP_CONTENTS = Object.freeze([
   'Documents, chunks and facts',

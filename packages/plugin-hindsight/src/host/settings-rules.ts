@@ -38,8 +38,7 @@ export const DEFAULT_HINDSIGHT_SETTINGS: HindsightSettingsV1 = Object.freeze({
 })
 
 export type RemoteUrlParseResult =
-  | { readonly ok: true; readonly value: string }
-  | { readonly ok: false; readonly reason: string }
+  { readonly ok: true; readonly value: string } | { readonly ok: false; readonly reason: string }
 
 function hasForbiddenControlOrWhitespace(value: string): boolean {
   for (const character of value) {

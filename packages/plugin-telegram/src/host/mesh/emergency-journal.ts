@@ -6,9 +6,7 @@ import { applyHubCommand } from './model.js'
 import { emptyHubState, type HubCommand, type HubState } from './protocol.js'
 
 export type EmergencyJournalErrorCode =
-  | 'durable-state-unavailable'
-  | 'durable-write-failed'
-  | 'invalid-journal'
+  'durable-state-unavailable' | 'durable-write-failed' | 'invalid-journal'
 
 export class EmergencyJournalError extends Error {
   readonly code: EmergencyJournalErrorCode

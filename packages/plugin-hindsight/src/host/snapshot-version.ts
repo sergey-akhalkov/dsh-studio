@@ -169,10 +169,7 @@ export function createSnapshotMetadata(input: CreateSnapshotMetadataInput): {
 export type SnapshotWinner = 'left' | 'right' | 'equal'
 
 export type SnapshotComparisonReason =
-  | 'causal-continuation'
-  | 'data-version'
-  | 'tie-break'
-  | 'equal'
+  'causal-continuation' | 'data-version' | 'tie-break' | 'equal'
 
 export interface SnapshotComparison {
   readonly winner: SnapshotWinner

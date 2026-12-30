@@ -461,7 +461,8 @@ window.__ModuleLoader__.load({
     var FOCUSABLE_SELECTOR = "a[href],button,input,select,textarea,[tabindex]";
     function modalFocusables(container) {
       return Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter((element) => {
-        if (element.disabled === true || element.hidden === true || element.hidden === "until-found") return false;
+        if (element.disabled === true || element.hidden === true || element.hidden === "until-found")
+          return false;
         const attribute = element.getAttribute?.bind(element);
         if (attribute?.("aria-hidden") === "true" || attribute?.("hidden") !== null) return false;
         const tabIndex = attribute?.("tabindex");

@@ -22,12 +22,7 @@ import type { ArchiveEntries } from './export-zip.js'
 import type { WebhookDeliverySidecar } from './webhook-delivery-sidecar.js'
 
 export type BootstrapTrigger =
-  | 'owner-explicit'
-  | 'activation'
-  | 'failover'
-  | 'emergency'
-  | 'restart'
-  | 'automatic'
+  'owner-explicit' | 'activation' | 'failover' | 'emergency' | 'restart' | 'automatic'
 
 export type BootstrapBlockCode =
   | 'unauthorized'

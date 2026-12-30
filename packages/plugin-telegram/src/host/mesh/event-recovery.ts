@@ -6,10 +6,7 @@ import type { EmergencyJournalFs } from './emergency-journal.js'
 import type { ConnectorEvent } from './protocol.js'
 
 export type RecoveryErrorCode =
-  | 'durable-state-unavailable'
-  | 'durable-write-failed'
-  | 'invalid-recovery-state'
-  | 'queue-overflow'
+  'durable-state-unavailable' | 'durable-write-failed' | 'invalid-recovery-state' | 'queue-overflow'
 
 export class RecoveryStoreError extends Error {
   readonly code: RecoveryErrorCode

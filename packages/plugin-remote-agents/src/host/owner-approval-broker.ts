@@ -45,12 +45,7 @@ export interface OwnerApprovalRequestInput {
 }
 
 export type OwnerApprovalState =
-  | 'pending'
-  | 'approved'
-  | 'denied'
-  | 'cancelled'
-  | 'expired'
-  | 'failed'
+  'pending' | 'approved' | 'denied' | 'cancelled' | 'expired' | 'failed'
 
 export interface OwnerApprovalHandle {
   readonly requestId: string

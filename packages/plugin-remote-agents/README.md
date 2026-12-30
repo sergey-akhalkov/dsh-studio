@@ -108,6 +108,7 @@ helper sessions, and lead binding are unchanged by this transport. Root-session 
 the `session-spawn-authority` codes plus `invalid-delegation`, `owner-proof-required`,
 `invalid-proof`, `proof-replayed`, `trust-unconfirmed`, `unconfigured`, and mesh
 `not-trusted`/`node-revoked`/`address-mismatch` failures.
+
 ## Cluster plugin service
 
 While its row is active, the Host publishes the `remoteAgentsCluster` Cordis service for other
