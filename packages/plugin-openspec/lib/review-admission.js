@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
-import { join, relative } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { REVIEWER_TOOLS, reviewerCandidates } from './reviewers.js';
 function normalizePath(path) {
@@ -102,15 +102,30 @@ async function readOptional(file) {
         return undefined;
     }
 }
+function repositoryRootOf(start) {
+    let current = resolve(start);
+    while (basename(current) !== 'openspec') {
+        const parent = dirname(current);
+        if (parent === current)
+            return undefined;
+        current = parent;
+    }
+    return dirname(current);
+}
 function gitTrackedApproved(changeDir) {
-    return new Promise((resolve) => {
-        execFile('git', ['-C', changeDir, 'ls-files', '-z', '--', 'design/approved'], { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => {
+    const root = repositoryRootOf(changeDir);
+    if (root === undefined)
+        return Promise.resolve(null);
+    const prefix = `${relative(root, resolve(changeDir)).replaceAll('\\', '/')}/`;
+    return new Promise((resolveResult) => {
+        execFile('git', ['ls-files', '-z', '--', `${prefix}design/approved`], { cwd: root, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => {
             if (error)
-                resolve(null);
+                resolveResult(null);
             else
-                resolve(String(stdout)
+                resolveResult(String(stdout)
                     .split('\0')
-                    .filter((entry) => entry !== ''));
+                    .filter((entry) => entry !== '')
+                    .map((entry) => (entry.startsWith(prefix) ? entry.slice(prefix.length) : entry)));
         });
     });
 }

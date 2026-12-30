@@ -238,7 +238,7 @@ function mockPlanCommit(
       _options: unknown,
       callback: (error: Error | null, stdout?: string | Buffer) => void,
     ) => {
-      const git = args.slice(2)
+      const git = args[0] === '-C' ? args.slice(2) : args
       if (git[0] === 'rev-parse') {
         callback(null, 'abcdef0\n')
         return
@@ -1541,7 +1541,7 @@ describe('change list route', () => {
         _options: unknown,
         callback: (error: Error | null, stdout?: string) => void,
       ) => {
-        const git = args.slice(2)
+        const git = args[0] === '-C' ? args.slice(2) : args
         if (git[0] === 'status' || git[0] === 'ls-files') {
           callback(null, '')
           return
@@ -1640,7 +1640,7 @@ describe('change list route', () => {
         _options: unknown,
         callback: (error: Error | null, stdout?: string) => void,
       ) => {
-        const git = args.slice(2)
+        const git = args[0] === '-C' ? args.slice(2) : args
         if (git[0] === 'status') {
           callback(null, '')
           return
@@ -1749,7 +1749,7 @@ describe('change list route', () => {
         _options: unknown,
         callback: (error: Error | null, stdout?: string | Buffer) => void,
       ) => {
-        const git = args.slice(2)
+        const git = args[0] === '-C' ? args.slice(2) : args
         if (git[0] === 'status' || git[0] === 'diff') {
           callback(null, '')
           return
