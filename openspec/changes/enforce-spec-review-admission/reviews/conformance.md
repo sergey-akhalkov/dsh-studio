@@ -328,11 +328,15 @@ Comparison is recorded in `reviews/ui/comparison.md`. Summary:
 
 ## Verification notes and remaining gates
 
-- Last full gate run on the lane-3 source before the final review round: `DSH_SKIP_UPDATE=1 pnpm check`
-  passed typecheck/lint/build/tests (290 test files passed, 1 skipped; 3817 tests passed, 5 skipped),
+- Full gate on final tree `a8ac50d3d`: `DSH_SKIP_UPDATE=1 pnpm check` passed typecheck/lint/build/tests
+  (`Test Files 290 passed | 1 skipped (291)`, `Tests 3821 passed | 5 skipped (3826)`),
   `pnpm gen:check` (902 generated files match), `pnpm validate:repo`, `pnpm validate:composition`
-  and `pnpm dogfood` passed. After the final lane-3 fixes (`752463427`/`52d53661a`) the package tests
-  (576) and full `tsc -p tsconfig.check.json` passed; the full gate is rerun before integration review.
+  and `pnpm dogfood` all passed. Exact commands/results are in `reviews/gate.md`.
+- Seam pass (task 4.2): bounded review of the merged diff found no safe further removal after the
+  shared mechanisms already used (`readStable` in `workspace-reads.ts`, `reviewPrompt` and
+  `handoff.startReview` shared by panel and life line, `notifyAdmissionChanged`, `review-gate` reuse
+  of `review-admission`, and the shared admission read model); behavior, contracts and tests are
+  unchanged.
 - `DSH_SKIP_UPDATE=1` was used because this machine runs Node v26.15.1 while the repo expects
   `>=24.22.3 <25`; the default `prebuild`/`pretest` hook runs `scripts/update-dsh.ts`, which attempts
   a DSH pin bump to rc.2 and fails spawning `pnpm.exe` through Node. No DSH pin was changed; builds
