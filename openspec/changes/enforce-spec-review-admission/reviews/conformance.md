@@ -334,7 +334,8 @@ reviewing -> Cancel review -> cancelled -> Restart review -> reviewing; unavaila
 -> draft -> Retry review -> reviewing; findings -> View findings; ready -> Apply change (draft only);
 applying via Open tasks; verification; complete via current integration PASS. The final-tree GIF
 `final-life-line.gif` is assembled from 13 live captured frames of the final tree (1200x907, 19.8s,
-1.69 MB). All 16 PNG captures are committed under `reviews/ui/captures/`.
+1.64 MB). All 16 PNG captures are committed under `reviews/ui/captures/`; the
+`reviewing-from-draft.png` frame was regenerated from the final tree after round 5.
 Captures were cropped to the app viewport; browser chrome, tokens and credentials are absent. The
 throwaway dev host lacks a model credential, so chat turns show the environment's
 `MISSING_CREDENTIAL` card; session binding and all OpenSpec states/actions still run against the
