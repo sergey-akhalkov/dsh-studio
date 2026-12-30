@@ -1,6 +1,6 @@
 # Integration Review — `add-owner-spawn-consent`
 
-Integration review verdict (task 3.5): **pending** — fresh independent read-only Codex review of the final merged tree is required before this section is filled. The full gate (task 3.4), GIF pass (task 3.6), and PR handoff (task 3.7) are recorded below as they complete.
+Integration review verdict (task 3.5): **PASS** — fresh independent read-only Codex review of the final tree `a7b29295f323a0173c43ec720ceefa5d740c3edc` returned PASS with no must-fix findings. The full gate (task 3.4), GIF pass (task 3.6), and PR handoff (task 3.7) are recorded below.
 
 ## Seam pass (task 3.1)
 
@@ -56,7 +56,14 @@ Round 1 (`integration-owner-consent`, fresh read-only Codex, commit `a648f5a2976
 - `design.md` reconciliation: request abort wording vs response invalidation and stopped timers, projected-question reconnect wording vs pending Gateway remote-event delivery, and rc1 vs rc2 dependency pins.
 - Optional note (deferred, not required): explicit focus restoration after closing the details popover would improve accessibility.
 
-The documentation findings were repaired in `708b33d3bec4c21948220e886f3f42fb95c23d81` (docs-only; no code change), with `reviews/conformance.md`, `reviews/ui/README.md`, and `design.md` corrected. A fresh read-only integration re-review of the final rc124-synced tree is pending; PASS will be recorded only after it returns no must-fix findings.
+The documentation findings were repaired in `708b33d3bec4c21948220e886f3f42fb95c23d81` (docs-only; no code change), with `reviews/conformance.md`, `reviews/ui/README.md`, and `design.md` corrected.
+
+Round 2 (`integration-owner-consent-final`: fresh independent Codex CLI `0.164.0` session `01a2c77e-c1c7-7c03-bd3e-0a2ffd01c9b6`, model `gpt-6.1-terra`, inspecting a disposable read-only snapshot of commit `a7b29295f323a0173c43ec720ceefa5d740c3edc`; snapshot and main worktree both remained clean, no files edited) returned **PASS**:
+
+- Both round-1 documentation findings are closed: pending-card descriptions now match the frames (approval card replaces the composer input surface while pending); subagent and concurrent-pending checks are attributed to their Host unit tests; corrupt-provenance row qualifies active grants vs new spawns; `design.md` now states stopped timers/response invalidation, pending Gateway remote-event delivery, and merged rc2 dependency pins.
+- Integration/task records are honest for final code tree `950c9a36f`: full gate recorded (including 301 files / 3864 tests passed, 933 generated matches, 2247-file repo validation, composition and rc2 installer override), 3.4/3.6 checked, 3.5 pending until this record. The reviewer verified records by inspection and did not rerun the gate/installer/tests.
+- Spot-checks found version `11.0.0-rc124`, engine `>=0.4.0-rc.2`, rc2 devDependency/lockfile pins and `dsh.json` runtime rc2 consistent; package and vendored `lib/client.js` hashes match; 18 PNGs and the GIF are present with matching GIF SHA-256; clean tree and `git diff --check`; no rc124 merge conflict with the change.
+- Remaining must-fix findings: **none**. Optional notes: the reviewer lacked Pillow so did not independently count GIF frames (author's Pillow inspection recorded 5 frames / 9.6 s / SHA-256 match); earlier subagent-based re-review attempts were interrupted by harness restarts and the final verdict came from the fresh Codex CLI session above.
 
 ## GIF pass (task 3.6)
 
