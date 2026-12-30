@@ -65,7 +65,7 @@
   existing DSH question card as the UX reference and waived new journey variants and GIF
   (recorded in `design.md`). Record that a GIF is not applicable in
   `openspec/changes/require-user-question-rule/reviews/gif-evidence.md`.
-- [ ] 2.8 PR — after owner authorization for publication, fetch the target branch, merge or rebase
+- [x] 2.8 PR — after owner authorization for publication, fetch the target branch, merge or rebase
   it into the working branch, resolve conflicts, rerun the full gate and integration review (and
   refresh the affected lane review) when code or the base changed, push and open the PR with the
   change link, review records and gate results; confirm it is mergeable with no conflicts and leave
