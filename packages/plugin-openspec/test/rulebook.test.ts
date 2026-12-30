@@ -1,7 +1,16 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { describe, expect, it, vi } from 'vitest'
 import { RULES_ROUTE, registerRulebookRoute } from '../src/host/index.ts'
 import { buildReviewerSettingsView } from '../src/host/reviewers.ts'
 import { buildOpenSpecRulebook } from '../src/host/rulebook.ts'
+
+const packageDir = fileURLToPath(new URL('..', import.meta.url))
+const archiveGuidance = readFileSync(
+  join(packageDir, 'assets', 'guidance', 'archive-guidance.md'),
+  'utf8',
+)
 
 const status = {
   phase: 'ready' as const,
@@ -20,7 +29,7 @@ const status = {
 describe('OpenSpec rulebook', () => {
   it('shows the delivered Explore guidance and the delivery guidance on propose, update and apply', () => {
     const guidance = '## DSH Explore collaboration\nUse two independent drafts.'
-    const rulebook = buildOpenSpecRulebook(guidance, status)
+    const rulebook = buildOpenSpecRulebook(guidance, status, archiveGuidance)
     expect(rulebook.runtime).toMatchObject({
       phase: 'ready',
       autoInstall: true,
@@ -85,8 +94,12 @@ describe('OpenSpec rulebook', () => {
     expect(propose?.instructions).toContain('unavailable draft-discussion rule')
     expect(propose?.instructions).toContain('reviews/delivery.json')
     expect(propose?.instructions).toContain('planPr open after the plan PR opens')
-    expect(propose?.instructions).toContain('release and sync recorded only on owner confirmation')
-    expect(propose?.instructions).toContain('Done-Done requires both PRs merged')
+    expect(propose?.instructions).toContain('after owner merge and release verification')
+    expect(propose?.instructions).toContain('/openspec-archive-change <name>')
+    expect(propose?.instructions).toContain('third (archive) PR')
+    expect(propose?.instructions).not.toContain('records-only')
+    expect(propose?.instructions).not.toContain('human-owned')
+    expect(propose?.instructions).toContain('Done-Done requires archive in main')
     expect(propose?.notes.join('\n')).toContain('delivery record reviews/delivery.json')
     expect(propose?.notes.join('\n')).toContain(
       'Host review gate withholds plan text and refuses implementation until current spec-review PASS',
@@ -137,9 +150,12 @@ describe('OpenSpec rulebook', () => {
       'Milestone Apply admission requires a valid reviews/delivery.json record',
     )
     expect(apply?.instructions).toContain('mergeCommit plan digest matches current plan inputs')
-    expect(apply?.instructions).toContain('records-only branch')
+    expect(apply?.instructions).toContain('/openspec-archive-change <name>')
+    expect(apply?.instructions).toContain('third archive PR')
+    expect(apply?.instructions).not.toContain('records-only')
+    expect(apply?.instructions).not.toContain('human-owned')
     expect(apply?.instructions).toContain('never accept not-required release')
-    expect(apply?.instructions).toContain('Done-Done requires both PRs merged')
+    expect(apply?.instructions).toContain('Done-Done requires archive in main')
     for (const workflow of [propose, apply]) {
       expect(workflow?.instructions).toContain('recorded journey and three-variant selection')
       expect(workflow?.instructions).toContain(
@@ -152,19 +168,28 @@ describe('OpenSpec rulebook', () => {
       'If the platform base, allowed scope, approved prototype reference or approved UX changes, update the plan and its review instead of applying stale feasibility assumptions.',
     )
     for (const workflow of rulebook.workflows.filter((entry) => entry.id === 'archive')) {
-      expect(workflow.custom).toBe(false)
-      expect(workflow.instructions).toContain('No plugin-owned instructions')
-      expect(workflow.notes.join(' ')).toContain(
-        'review records and whole-spec PASS are not required',
-      )
+      expect(workflow.custom).toBe(true)
+      expect(workflow.skill).toBe('openspec-archive-change')
+      expect(workflow.draft).toBe('/openspec-archive-change <name>')
+      expect(workflow.instructions).toBe(archiveGuidance.trim())
+      expect(workflow.notes.join(' ')).toContain('Preflight')
+      expect(workflow.notes.join(' ')).toContain('evidence-backed')
+      expect(workflow.notes.join(' ')).toContain('archive PR')
+      expect(workflow.notes.join(' ')).toContain('owner-only merge')
     }
-    expect(apply?.notes.join(' ')).toContain('does not consult review records or a whole-spec PASS')
+    expect(apply?.notes.join(' ')).toContain(
+      'does not mutate project files or call an archive route',
+    )
     expect(apply?.notes.join('\n')).toContain(
       'Host review gate refuses managed implementation writes without current spec-review PASS',
     )
     expect(apply?.notes.join('\n')).toContain('A local GIF path is not an attachment')
     expect(apply?.notes.join('\n')).toContain('milestone Apply gate requires a merged plan PR')
-    expect(apply?.notes.join('\n')).toContain('merged implementationPr and every task checked')
+    expect(apply?.notes.join('\n')).toContain(
+      'preflight verifies the merged implementation, release and evidence-backed closeout tasks',
+    )
+    expect(propose?.notes.join(' ')).toContain('three-PR')
+    expect(apply?.notes.join(' ')).toContain('only inserts')
   })
 
   it('includes the additive Host-backed reviewer view in the rulebook', () => {
@@ -172,7 +197,12 @@ describe('OpenSpec rulebook', () => {
       { spec: 'claude', lane: 'codex', integration: 'subagent' },
       (tool) => tool === 'subagent_codex' || tool === 'subagent',
     )
-    const rulebook = buildOpenSpecRulebook('## Policy\nManaged guidance.', status, reviewers)
+    const rulebook = buildOpenSpecRulebook(
+      '## Policy\nManaged guidance.',
+      status,
+      archiveGuidance,
+      reviewers,
+    )
     expect(rulebook.reviewers).toMatchObject({
       status: 'ready',
       available: ['codex', 'subagent'],
@@ -228,11 +258,17 @@ describe('OpenSpec rulebook', () => {
         return callback()
       },
     }
-    registerRulebookRoute(ctx as never, runtime as never, '## Policy\nManaged guidance.', () => ({
-      spec: 'claude',
-      lane: 'codex',
-      integration: 'subagent',
-    }))
+    registerRulebookRoute(
+      ctx as never,
+      runtime as never,
+      '## Policy\nManaged guidance.',
+      () => ({
+        spec: 'claude',
+        lane: 'codex',
+        integration: 'subagent',
+      }),
+      archiveGuidance,
+    )
     const route = routes.get(RULES_ROUTE)
     if (route === undefined) throw new Error('rulebook route was not registered')
     const response = await route.fetch(new Request(`http://localhost${RULES_ROUTE}`))
@@ -250,6 +286,9 @@ describe('OpenSpec rulebook', () => {
     expect(body.workflows.find((workflow) => workflow.id === 'explore')?.instructions).toContain(
       'Managed guidance.',
     )
+    expect(
+      body.workflows.find((workflow) => workflow.id === 'archive')?.instructions,
+    ).toBe(archiveGuidance.trim())
     expect(body.reviewers.status).toBe('ready')
     expect(body.reviewers.available).toEqual(['codex'])
     expect(body.reviewers.routes.spec).toMatchObject({

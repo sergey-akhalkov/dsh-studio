@@ -62,7 +62,7 @@ import {
 } from './reviewers.js'
 import { buildOpenSpecRulebook } from './rulebook.js'
 import { OpenSpecRuntimeError, OpenSpecRuntimeManager } from './runtime.js'
-import { registerOpenSpecSkills } from './skills.js'
+import { loadArchiveGuidance, registerOpenSpecSkills } from './skills.js'
 import { observeWorkflowAvailability } from './workflows.js'
 import {
   readStable,
@@ -116,6 +116,16 @@ export function apply(ctx: Context, config: OpenSpecPluginConfig = {}): void {
       }`,
     )
   }
+  let archiveGuidance = ''
+  try {
+    archiveGuidance = loadArchiveGuidance()
+  } catch (error: unknown) {
+    log(
+      `OpenSpec archive guidance was not registered: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    )
+  }
   if (typeof ctx.provide === 'function') {
     try {
       ctx.provide('openspecRuntime' as never, { status: () => runtime.status() } as never)
@@ -123,7 +133,7 @@ export function apply(ctx: Context, config: OpenSpecPluginConfig = {}): void {
       // Another generation already owns the optional observation service.
     }
   }
-  registerRulebookRoute(ctx, runtime, guidance, () => config.reviewers)
+  registerRulebookRoute(ctx, runtime, guidance, () => config.reviewers, archiveGuidance)
   const reviewGate = new ReviewGate({
     workspaceOf: (sessionId) => {
       const agents = ctx.get('agents') as
@@ -1797,6 +1807,7 @@ export function registerRulebookRoute(
   runtime: OpenSpecRuntimeManager,
   guidance: string,
   reviewers: () => unknown = () => ({}),
+  archiveGuidance = '',
 ): void {
   const connection = ctx.get('connection') as
     | { readonly fetch?: { register(route: FetchRoute): () => void } }
@@ -1805,7 +1816,7 @@ export function registerRulebookRoute(
   if (registry === undefined || typeof registry.register !== 'function') {
     if (typeof ctx.inject !== 'function') return
     ctx.inject(['connection'], (serviceCtx) => {
-      registerRulebookRoute(serviceCtx, runtime, guidance, reviewers)
+      registerRulebookRoute(serviceCtx, runtime, guidance, reviewers, archiveGuidance)
     })
     return
   }
@@ -1815,7 +1826,10 @@ export function registerRulebookRoute(
     requestBody: 'buffered',
     async fetch() {
       const reviewerView = rulebookReviewerView(ctx, reviewers())
-      return jsonResponse(200, buildOpenSpecRulebook(guidance, runtime.status(), reviewerView))
+      return jsonResponse(
+        200,
+        buildOpenSpecRulebook(guidance, runtime.status(), archiveGuidance, reviewerView),
+      )
     },
   }
   const register = (): (() => void) => registry.register(route)
