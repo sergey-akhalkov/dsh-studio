@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dependencies — вариант A</title>
+<style>
+  :root { color-scheme: dark; --bg:#161616; --layer:#1d1d1d; --layer2:#242424; --line:#333; --text:#f2f2f2; --muted:#a3a3a3; --dim:#7d7d7d; --accent:#6ea8ff; --accentSoft:rgba(110,168,255,.14); --ok:#65c89a; font-family:"Segoe UI",system-ui,sans-serif; }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100vh; background:var(--bg); color:var(--text); font-size:13px; }
+  .proto { padding:10px 18px; color:var(--dim); font-size:11px; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; }
+  .shell { display:grid; grid-template-columns:220px 200px 1fr; min-height:calc(100vh - 32px); }
+  .rail { border-right:1px solid var(--line); padding:18px 12px; background:#1a1a1a; }
+  .brand { display:flex; align-items:center; gap:8px; font-weight:700; font-size:15px; padding:0 8px 18px; }
+  .brand i { width:20px; height:20px; border-radius:50%; background:linear-gradient(135deg,#d9ecff,#8bbcff); display:block; }
+  .nav { display:grid; gap:2px; }
+  .nav div { padding:8px 10px; border-radius:7px; color:var(--muted); }
+  .nav .on { color:var(--text); background:var(--layer2); font-weight:600; }
+  .plist { border-right:1px solid var(--line); padding:20px 12px; background:#1b1b1b; }
+  .plist h4 { margin:0 8px 14px; font-size:13px; }
+  .search { height:32px; border:1px solid var(--line); border-radius:8px; background:var(--layer); padding:7px 9px; color:var(--dim); margin-bottom:16px; }
+  .group { margin:16px 8px 6px; color:var(--dim); font-size:11px; }
+  .prow { display:flex; align-items:center; gap:8px; padding:7px 8px; border-radius:7px; color:var(--muted); }
+  .prow.on { background:var(--layer2); color:var(--text); }
+  .prow b { color:#70a9e8; font-size:11px; }
+  .dot { width:8px; height:8px; border-radius:50%; background:#70a9e8; flex:none; }
+  .main { padding:24px 38px 34px; background:var(--layer); }
+  .crumb { color:var(--dim); font-size:12px; margin-bottom:26px; }
+  .page { max-width:700px; }
+  .hero { display:flex; align-items:flex-start; gap:12px; margin-bottom:22px; }
+  .icon { width:36px; height:36px; border-radius:9px; background:#24364d; color:#8ebeff; display:grid; place-items:center; font-weight:700; flex:none; }
+  h1 { margin:0 0 5px; font-size:20px; line-height:1.25; letter-spacing:-.01em; }
+  .lead { margin:0; color:var(--muted); line-height:1.55; max-width:58ch; }
+  .cluster { display:flex; align-items:center; gap:8px; margin:0 0 16px; padding:9px 12px; border:1px solid #33465b; border-radius:9px; background:#1c2a3a; color:#b7d4f8; font-size:12px; line-height:1.45; }
+  .cluster b { color:#ecf5ff; font-weight:600; }
+  .card { border:1px solid var(--line); border-radius:10px; background:#202020; overflow:hidden; }
+  .cardhead { display:flex; justify-content:space-between; align-items:center; padding:12px 14px; border-bottom:1px solid var(--line); }
+  .cardhead strong { font-size:13px; }
+  .link { color:var(--accent); background:none; border:0; padding:0; font:inherit; cursor:pointer; }
+  .repo { display:flex; align-items:flex-start; gap:11px; padding:11px 14px; border-bottom:1px solid #2b2b2b; }
+  .repo:last-child { border-bottom:0; }
+  .repo input { width:15px; height:15px; accent-color:var(--accent); margin:2px 0 0; flex:none; }
+  .repo .name { display:block; font-weight:600; margin-bottom:3px; }
+  .repo .meta { display:block; color:var(--dim); font-size:12px; line-height:1.45; }
+  .ws { padding:10px 14px 4px; color:var(--dim); font-size:11px; letter-spacing:.02em; background:#1e1e1e; }
+  .schedule { margin-top:18px; border:1px solid var(--line); border-radius:10px; background:#202020; }
+  .schedule .top { display:flex; align-items:center; justify-content:space-between; gap:20px; padding:14px; }
+  .schedule label { display:block; font-weight:600; margin-bottom:4px; }
+  .schedule p { margin:0; color:var(--dim); font-size:12px; line-height:1.45; }
+  select { min-width:180px; height:34px; border:1px solid #444; border-radius:8px; background:#161616; color:var(--text); padding:0 9px; font:inherit; }
+  .note { margin:10px 0 0; color:var(--dim); font-size:12px; line-height:1.5; }
+  .actions { display:flex; align-items:center; gap:9px; margin-top:22px; }
+  button.primary { height:34px; padding:0 16px; border:0; border-radius:8px; background:#e7e7e7; color:#171717; font:600 13px inherit; cursor:pointer; }
+  button.ghost { height:34px; padding:0 11px; border:0; border-radius:8px; background:transparent; color:var(--muted); font:inherit; cursor:pointer; }
+  .saved { color:var(--dim); font-size:12px; margin-left:4px; }
+</style>
+</head>
+<body>
+  <div class="proto"><span>Иллюстративный прототип · демонстрационные данные</span><span>Dependencies · направление A</span></div>
+  <div class="shell">
+    <aside class="rail">
+      <div class="brand"><i></i>deepseek <span style="font-size:8px;border:1px solid #666;padding:1px 3px;border-radius:3px;color:#bbb">HARNESS</span></div>
+      <div class="nav"><div>Новая сессия</div><div class="on">Плагины</div><div>Automation tasks</div><div>More</div></div>
+    </aside>
+    <aside class="plist">
+      <h4>Мои плагины</h4>
+      <div class="search">Поиск плагинов</div>
+      <div class="group">Установленные</div>
+      <div class="prow"><span class="dot"></span>Dependencies</div>
+      <div class="prow"><b>✦</b>OneDev CLI</div>
+      <div class="prow"><b>✦</b>Telegram</div>
+      <div class="prow"><b>✦</b>Hindsight</div>
+      <div class="group">Встроенные</div>
+      <div class="prow"><span class="dot"></span>Computer use</div>
+    </aside>
+    <main class="main">
+      <div class="crumb">Плагины / Dependencies</div>
+      <div class="page">
+        <header class="hero">
+          <div class="icon">↻</div>
+          <div>
+            <h1>Dependencies</h1>
+            <p class="lead">Еженедельно проверяет выбранные репозитории: готовит обновления и адаптирует код, а также предлагает заменить самописные решения готовыми библиотеками.</p>
+          </div>
+        </header>
+
+        <div class="cluster"><b>Кластер · лидер PC-B</b><span>Задача помечена «только на лидере». Сервис Remote agents отфильтрует её напоминание на ведомых ПК.</span></div>
+
+        <section class="card" aria-label="Репозитории">
+          <div class="cardhead"><strong>Репозитории</strong><button class="link" type="button">Снять все</button></div>
+          <div class="ws">dsh-setup · 2 репозитория</div>
+          <label class="repo"><input type="checkbox" checked><span><span class="name">dsh-setup</span><span class="meta">D:\sa-gh\dsh-setup · Git · выбран</span></span></label>
+          <label class="repo"><input type="checkbox" checked><span><span class="name">dsh-setup-tools</span><span class="meta">D:\sa-gh\dsh-setup-tools · Git · выбран</span></span></label>
+          <div class="ws">OneDev · 1 репозиторий</div>
+          <label class="repo"><input type="checkbox" checked><span><span class="name">saas-platform</span><span class="meta">D:\sa-gh\saas-platform · Git · выбран</span></span></label>
+          <div class="ws">Без Git</div>
+          <label class="repo" style="opacity:.55"><input type="checkbox" disabled><span><span class="name">Заметки</span><span class="meta">Не Git-репозиторий — не участвует</span></span></label>
+        </section>
+
+        <section class="schedule" aria-label="Расписание">
+          <div class="top">
+            <div><label for="freq">Частота</label><p>Локальная копия задачи создаётся на каждом ПК. После срабатывания напоминание получает только действующий лидер; остальные ПК его не видят.</p></div>
+            <select id="freq"><option>Раз в неделю</option><option>Раз в две недели</option><option>Раз в месяц</option></select>
+          </div>
+        </section>
+        <p class="note">Сессии запускаются в выбранных Workspace. Обновления и PR ведёт Renovate; DSH-сессия проверяет идеи замены и исправляет код под новые версии.</p>
+        <div class="actions"><button class="primary" type="button">Сохранить</button><button class="ghost" type="button">Отмена</button><span class="saved">Следующий запуск: пн, 09:00 на лиде PC-B</span></div>
+      </div>
+    </main>
+  </div>
+</body>
+</html>
