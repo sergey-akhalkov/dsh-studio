@@ -26,6 +26,7 @@ import {
   type RequestVoteRequest,
   type TrustedNode,
 } from '@dsh-studio/mesh-core'
+import type { PlacementLeadershipSnapshot } from './automation-placement.js'
 import type { BoardCommand, BoardCommandResult, BoardState } from './board.js'
 import {
   type AdminCaller,
@@ -50,6 +51,7 @@ import {
   type LeadReplicationHost,
   type LeadReplicationStatus,
   type LeadSessionHost,
+  leadershipSnapshotFromReplication,
   RemoteAgentsLeadService,
   type RemoteLeadPromptResult,
   type RemoteLeadSessionView,
@@ -566,6 +568,10 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
         }
         return host.propose(command)
       },
+      quorumConfirmedAt: (maxStalenessMs) => {
+        const host = runtime.cluster.replicationHost
+        return host === undefined ? null : host.quorumConfirmedAt(maxStalenessMs)
+      },
     }
     this.replication = replication
     const networkEndpoints: Record<string, RaftPeerEndpoint> = {}
@@ -967,6 +973,11 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
 
   leaseStatus(): LeaderLeaseStatus {
     return this.lead.leaseStatus()
+  }
+
+  leadershipSnapshot(): PlacementLeadershipSnapshot {
+    const status = this.replication.status()
+    return leadershipSnapshotFromReplication(status, status.id, this.replication)
   }
 
   resolveLeadCaller(input: { readonly sessionId: string; readonly nodeId?: string }): LeadCaller {

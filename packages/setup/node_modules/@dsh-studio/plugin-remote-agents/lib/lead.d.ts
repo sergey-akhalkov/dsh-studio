@@ -1,4 +1,5 @@
 import { type LeaderLease, type LogEntry, type OwnerAuthorityConfig, OwnerAuthorityPolicy, type OwnerProof, type OwnerProofBinding, type OwnerProofVerifier, type ProposalResult, type RaftClock, RaftNode, type RaftPeerEndpoint, type RaftStorage, type RaftTransport } from '@dsh-studio/mesh-core';
+import type { PlacementLeadershipSnapshot } from './automation-placement.js';
 import { type BoardCommand, type BoardCommandResult, type BoardState, type LeadBinding, type TaskAttention, type TaskStatus } from './board.js';
 import { type AdminCaller, type ClusterReplicatedCommand, type ClusterReplicatedState } from './cluster.js';
 export type LeadErrorCode = 'admin-forbidden' | 'admin-unavailable' | 'owner-ui-required' | 'owner-proof-required' | 'invalid-proof' | 'binding-mismatch' | 'proof-expired' | 'proof-not-yet-valid' | 'proof-replayed' | 'unknown-owner-device' | 'unconfigured' | 'stale-leadership' | 'leader-mismatch' | 'confirmation-required' | 'confirmation-mismatch' | 'not-leader' | 'no-active-lease' | 'lead-not-bound' | 'not-bound-lead' | 'leader-unavailable' | 'node-revoked' | 'not-trusted' | 'session-unavailable' | 'prompt-rejected' | 'proposal-rejected' | 'invalid-request' | 'invalid-command' | (string & {});
@@ -64,11 +65,15 @@ export interface LeadReplicationStatus {
     readonly lease: LeaderLease | null;
     readonly stopped: boolean;
 }
+export declare function leadershipSnapshotFromReplication(status: LeadReplicationStatus, nodeId: string, replication?: {
+    readonly quorumConfirmedAt?: (maxStalenessMs: number) => number | null;
+}): PlacementLeadershipSnapshot;
 /** Structural subset of a shared Raft node used by the lead service. */
 export interface LeadReplicationHost {
     status(): LeadReplicationStatus;
     readonly state: LeadReplicatedState;
     propose(command: unknown): Promise<ProposalResult>;
+    quorumConfirmedAt?(maxStalenessMs: number): number | null;
 }
 export interface LeadRaftNodeOptions {
     readonly id: string;
@@ -332,6 +337,7 @@ export declare class RemoteAgentsLeadService {
     stream(caller: AdminCaller, cursor?: number): Promise<RemoteLeadStream>;
     prompt(caller: AdminCaller, text: string, requestId?: string): Promise<RemoteLeadPromptResult>;
     leaseStatus(): LeaderLeaseStatus;
+    leadershipSnapshot(): PlacementLeadershipSnapshot;
     boardState(): BoardState;
     resolveLeadCaller(input: {
         readonly sessionId: string;

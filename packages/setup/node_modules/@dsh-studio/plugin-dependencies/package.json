@@ -1,7 +1,7 @@
 {
   "name": "@dsh-studio/plugin-dependencies",
   "version": "11.0.0-rc120",
-  "description": "Dependency dashboard: a validated inventory of the setup's third-party pins, a bounded read-only update check, and a right-sidebar tab that hands one /openspec-explore prompt for the selected updates to the current session",
+  "description": "Weekly maintenance of selected local repositories: dependency-update PRs with code adaptation and replacement-idea issues.",
   "license": "MIT",
   "icon": "./icon.svg",
   "type": "module",
@@ -22,11 +22,12 @@
   "files": [
     "icon.svg",
     "locale/*.json",
-    "dependencies.yml",
+    "assets/*.md",
     "lib/*.js",
     "lib/*.d.ts",
     "cordis.patch.yml",
-    "cordis.fragment.yml"
+    "cordis.fragment.yml",
+    "README.md"
   ],
   "engines": {
     "dsh": ">=0.4.0-rc.1"
@@ -34,9 +35,13 @@
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.3.0"
   },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "~3.18.5",
+    "@dsh-studio/mesh-core": "11.0.0-rc120"
+  },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.3.0",
-    "@deepseek-ai/dsh-client-ui-primitives": "0.4.0-rc.1"
+    "@deepseek-ai/dsh-tools": "0.4.0-rc.1"
   },
   "dsh": {
     "bundle": {
@@ -46,11 +51,9 @@
       "platform": "web",
       "immediately": true,
       "inject": [
-        "@deepseek-ai/dsh-client-ui-commands"
+        "@deepseek-ai/dsh-client-ui-plugin-manager"
       ],
-      "external": [
-        "@deepseek-ai/dsh-client-ui-primitives"
-      ]
+      "external": []
     }
   }
 }

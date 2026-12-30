@@ -303,6 +303,7 @@ export async function apply(rawCtx, rawConfig) {
         installAutomationPlacement(ctx, {
             stateDir: config.stateDir,
             isActiveLeader: () => runtime.leaseStatus().active === true,
+            getLeadershipSnapshot: () => runtime.leadershipSnapshot(),
             warn: (message) => logger.warn?.(message),
         });
     }

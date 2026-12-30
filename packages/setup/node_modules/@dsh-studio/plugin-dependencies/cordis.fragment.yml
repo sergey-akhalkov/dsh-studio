@@ -1,8 +1,8 @@
 # Composition fragment for @dsh-studio/plugin-dependencies.
 #
-# One row mounts this package's Host module (inventory, update check, one
-# read-only list route) and its root-scoped Settings section. The section needs
-# no session or workspace; it is absent from a profile that does not mount the
-# row.
+# One row mounts this package's Host module (local repository settings status,
+# task reconciliation, run admission/finish, incidents tool) and its Plugins
+# settings page. The row needs the Schedule and Workspace services; it is absent
+# from a profile that does not mount it.
 rows:
   - id: dsh-studio-dependencies

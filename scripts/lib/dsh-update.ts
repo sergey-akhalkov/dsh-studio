@@ -139,30 +139,6 @@ function updateManifest(
   }
 }
 
-function updateInventory(root: string, target: DshUpdateTarget, changed: string[]): void {
-  const relativePath = 'packages/plugin-dependencies/dependencies.yml'
-  const file = join(root, relativePath)
-  const before = readFileSync(file, 'utf8')
-  let row = ''
-  const lines = before.split('\n').map((line) => {
-    const id = /^ {2}- id: (.+)$/u.exec(line)?.[1]
-    if (id !== undefined) row = id
-    if (row === 'dsh-engine') {
-      if (/^ {4}range: ".*"$/u.test(line)) return `    range: "${target.enginesDsh}"`
-      if (/^ {6}"@deepseek-ai\/dsh[^"]*": /u.test(line)) {
-        return line.replace(/: .+$/u, `: ${target.dshVersion}`)
-      }
-    }
-    if (row === 'node' && /^ {4}range: ".*"$/u.test(line)) return `    range: "${target.nodeRange}"`
-    return line
-  })
-  const after = lines.join('\n')
-  if (after !== before) {
-    writeFileSync(file, after, 'utf8')
-    changed.push(relativePath)
-  }
-}
-
 /**
  * Write the resolved DSH suite version, Open compatibility floor, Cordis peer,
  * and Node floor into every owning source document. Generated setup output is
@@ -224,6 +200,5 @@ export function applyDshUpdate(root: string, target: DshUpdateTarget): string[] 
     changed.push(installPath)
   }
 
-  updateInventory(root, target, changed)
   return changed.sort((left, right) => left.localeCompare(right))
 }

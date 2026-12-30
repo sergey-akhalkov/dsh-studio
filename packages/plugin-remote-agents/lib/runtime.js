@@ -12,7 +12,7 @@ import { MeshRpcError, RAFT_APPEND_ENTRIES_METHOD, RAFT_REQUEST_VOTE_METHOD, } f
 import { ClusterError, LOCAL_OWNER_UI, RemoteAgentsCluster, } from './cluster.js';
 import { BridgeError, PendingInteractionBridge } from './interaction-bridge.js';
 import { RemoteJoinCoordinator } from './join.js';
-import { applyLeadReplicatedCommand, initialLeadReplicatedState, RemoteAgentsLeadService, } from './lead.js';
+import { applyLeadReplicatedCommand, initialLeadReplicatedState, leadershipSnapshotFromReplication, RemoteAgentsLeadService, } from './lead.js';
 import { createDeferredMeshRaftTransport, createHostDiscovery, createHostJoinTargetDiscovery, createHostMeshTransport, createManagedMeshTransport, DEFAULT_JOIN_DISCOVERY_PORT, parseDiscovery, parseHostNetworkConfig, REMOTE_AGENTS_RPC_METHODS, } from './network.js';
 import { resolveOwnerOrigin } from './owner-verification.js';
 import { assertHostAddress, ReadModelError, RemoteSessionReadModel, } from './read-model.js';
@@ -289,6 +289,10 @@ export class RemoteAgentsHostRuntime {
                     return Promise.reject(new ClusterError('leader-unavailable', 'cluster service is not running'));
                 }
                 return host.propose(command);
+            },
+            quorumConfirmedAt: (maxStalenessMs) => {
+                const host = runtime.cluster.replicationHost;
+                return host === undefined ? null : host.quorumConfirmedAt(maxStalenessMs);
             },
         };
         this.replication = replication;
@@ -654,6 +658,10 @@ export class RemoteAgentsHostRuntime {
     }
     leaseStatus() {
         return this.lead.leaseStatus();
+    }
+    leadershipSnapshot() {
+        const status = this.replication.status();
+        return leadershipSnapshotFromReplication(status, status.id, this.replication);
     }
     resolveLeadCaller(input) {
         return this.lead.resolveLeadCaller(input);

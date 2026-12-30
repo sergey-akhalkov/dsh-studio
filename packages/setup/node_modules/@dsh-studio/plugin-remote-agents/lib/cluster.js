@@ -15,10 +15,10 @@
  * registration fields, `userVerified`, rpId/origin and can additionally call an
  * injected `OwnerRegistrationVerifier`.
  */
-import { createPrivateKey, createPublicKey, randomBytes, sign } from 'node:crypto';
+import { createPrivateKey, createPublicKey, randomBytes, randomUUID, sign } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, } from 'node:fs';
 import { join } from 'node:path';
-import { applyOwnerTrustCommand, bootstrapOwnerTrust, confirmJoiner, consumeOwnerProof, createJoinRequest, deriveNodeFingerprint, derivePairingCode, emptyOwnerTrustState, FileRaftStorage, generateNodeIdentity, isMembershipChange, isRecord, OwnerAuthorityError, ownerPayloadHash, ownerTrustCommandBinding, PairingError, policyFailure, policyOk, RAFT_STATE_FORMAT, RAFT_STATE_VERSION, RaftError, RaftNode, TrustRegistry, verifyNodeCredential, verifyOwnerProofAtApply, verifyOwnerProofAtIngress, } from '@dsh-studio/mesh-core';
+import { applyOwnerTrustCommand, bootstrapOwnerTrust, confirmJoiner, consumeOwnerProof, createJoinRequest, deriveNodeFingerprint, derivePairingCode, emptyOwnerTrustState, FileRaftStorage, generateNodeIdentity, isMembershipChange, isRecord, OwnerAuthorityError, ownerPayloadHash, ownerTrustCommandBinding, PairingError, policyFailure, policyOk, RAFT_STATE_FORMAT, RAFT_STATE_VERSION, RaftError, RaftNode, readClusterSetupStatus, TrustRegistry, verifyNodeCredential, verifyOwnerProofAtApply, verifyOwnerProofAtIngress, writeClusterSetupStatus, } from '@dsh-studio/mesh-core';
 const SCHEMA = 1;
 const ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 const CLUSTER_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
@@ -457,6 +457,7 @@ export class RemoteAgentsCluster {
                 return raft.state;
             },
             propose: (command) => raft.propose(command),
+            quorumConfirmedAt: (maxStalenessMs) => raft.quorumConfirmedAt(maxStalenessMs),
         };
     }
     constructor(options) {
@@ -1197,9 +1198,16 @@ export class RemoteAgentsCluster {
         await this.stopServices();
         if (this.phase === 'disabled')
             return;
-        if (this.clusterConfig?.setupEnabled === true) {
-            this.clusterConfig = { ...this.clusterConfig, setupEnabled: false };
+        const activeConfig = this.clusterConfig;
+        if (activeConfig?.setupEnabled === true) {
+            this.clusterConfig = { ...activeConfig, setupEnabled: false };
             this.writePrivateJson(this.configPath, this.clusterConfig);
+            writeClusterSetupStatus(this.stateDir, {
+                status: 'unconfigured',
+                previouslyConfigured: true,
+                clusterId: activeConfig.clusterId,
+                removalId: randomUUID(),
+            });
         }
         this.invitations.clear();
         this.pendingJoins.clear();
@@ -1210,6 +1218,23 @@ export class RemoteAgentsCluster {
     /** Local-only trust reset used to re-bootstrap after all owner devices are lost. */
     async resetLocalCluster(caller) {
         this.assertAdminCaller(caller, { localOnly: true });
+        const priorStatus = readClusterSetupStatus(this.stateDir);
+        let priorClusterId = this.clusterConfig?.clusterId ?? priorStatus.clusterId;
+        if (priorClusterId === undefined) {
+            try {
+                priorClusterId = this.readClusterConfig()?.clusterId;
+            }
+            catch {
+                // A corrupt cluster configuration must not block the local reset.
+            }
+        }
+        const previouslyConfigured = this.phase === 'configured' ||
+            this.clusterConfig !== undefined ||
+            priorStatus.previouslyConfigured ||
+            priorStatus.status === 'configured' ||
+            existsSync(this.configPath);
+        if (priorClusterId === undefined && previouslyConfigured)
+            priorClusterId = this.options.clusterId;
         await this.stopServices();
         const stamp = `${this.now()}-${randomBytes(4).toString('hex')}`;
         for (const file of [
@@ -1241,6 +1266,12 @@ export class RemoteAgentsCluster {
         this.completedPairings.clear();
         this.candidates.clear();
         this.phase = 'enabled-unconfigured';
+        writeClusterSetupStatus(this.stateDir, {
+            status: 'unconfigured',
+            previouslyConfigured,
+            ...(priorClusterId === undefined ? {} : { clusterId: priorClusterId }),
+            ...(previouslyConfigured ? { removalId: randomUUID() } : {}),
+        });
     }
     async configureCluster(caller, input = {}) {
         this.assertAdminCaller(caller, { localOnly: true });
@@ -1405,6 +1436,11 @@ export class RemoteAgentsCluster {
         }
         this.phase = 'configured';
         this.syncLocalTrustFromReplicated();
+        writeClusterSetupStatus(this.stateDir, {
+            status: 'configured',
+            previouslyConfigured: true,
+            clusterId: configFile.clusterId,
+        });
         return this.buildAdminStatus();
     }
     clockNow() {
@@ -1851,6 +1887,11 @@ export class RemoteAgentsCluster {
         }
         this.phase = 'configured';
         this.syncLocalTrustFromReplicated();
+        writeClusterSetupStatus(this.stateDir, {
+            status: 'configured',
+            previouslyConfigured: true,
+            clusterId: configFile.clusterId,
+        });
         return this.buildAdminStatus();
     }
     createTransport() {

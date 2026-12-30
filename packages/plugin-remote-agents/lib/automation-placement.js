@@ -1,3 +1,4 @@
+import { randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 export class AutomationPlacementError extends Error {
@@ -10,11 +11,131 @@ export class AutomationPlacementError extends Error {
 }
 const REGISTRY_VERSION = 1;
 const REGISTRY_FILE = 'automation-placement.json';
+const OBSERVATIONS_VERSION = 1;
+const OBSERVATIONS_FILE = 'placement-observations.json';
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 function messageOf(error) {
     return error instanceof Error ? error.message : String(error);
+}
+const SUPPRESSION_CAUSES = [
+    'non-leader-active-leader',
+    'no-active-leader',
+    'no-quorum',
+    'unknown',
+];
+function isSuppressionCause(value) {
+    return typeof value === 'string' && SUPPRESSION_CAUSES.includes(value);
+}
+function copyLeadershipSnapshot(value) {
+    if (!isRecord(value) || typeof value['activeLeader'] !== 'boolean')
+        return undefined;
+    const snapshot = { activeLeader: value['activeLeader'] };
+    if (typeof value['quorum'] === 'boolean')
+        snapshot.quorum = value['quorum'];
+    if (value['leaderNodeId'] === null || typeof value['leaderNodeId'] === 'string') {
+        snapshot.leaderNodeId = value['leaderNodeId'];
+    }
+    if (typeof value['term'] === 'number' && Number.isFinite(value['term'])) {
+        snapshot.term = value['term'];
+    }
+    if (value['epoch'] === null ||
+        (typeof value['epoch'] === 'number' && Number.isFinite(value['epoch']))) {
+        snapshot.epoch = value['epoch'];
+    }
+    return snapshot;
+}
+function suppressionCause(snapshot) {
+    if (snapshot.activeLeader)
+        return 'unknown';
+    if (snapshot.quorum === false)
+        return 'no-quorum';
+    if (snapshot.quorum === true) {
+        return typeof snapshot.leaderNodeId === 'string' && snapshot.leaderNodeId.trim() !== ''
+            ? 'non-leader-active-leader'
+            : 'no-active-leader';
+    }
+    return 'unknown';
+}
+function copyObservation(value) {
+    if (!isRecord(value))
+        return undefined;
+    const id = value['id'];
+    const taskId = value['taskId'];
+    const cause = value['cause'];
+    const leadership = copyLeadershipSnapshot(value['leadership']);
+    const recordedAt = value['recordedAt'];
+    const messageId = value['messageId'];
+    const occurrenceAt = value['occurrenceAt'];
+    if (!validTaskId(id) ||
+        !validTaskId(taskId) ||
+        !isSuppressionCause(cause) ||
+        leadership === undefined ||
+        typeof recordedAt !== 'string' ||
+        recordedAt.length === 0 ||
+        (messageId !== undefined && typeof messageId !== 'string') ||
+        (occurrenceAt !== undefined && typeof occurrenceAt !== 'string')) {
+        return undefined;
+    }
+    return {
+        id,
+        taskId,
+        ...(messageId === undefined ? {} : { messageId }),
+        ...(occurrenceAt === undefined ? {} : { occurrenceAt }),
+        cause,
+        leadership,
+        recordedAt,
+    };
+}
+function mergeObservations(...groups) {
+    const merged = [];
+    const seen = new Set();
+    for (const group of groups) {
+        for (const observation of group) {
+            if (seen.has(observation.id))
+                continue;
+            seen.add(observation.id);
+            merged.push(observation);
+        }
+    }
+    return merged;
+}
+function loadObservationsFile(file) {
+    if (!existsSync(file))
+        return [];
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    if (!isRecord(parsed) ||
+        parsed['version'] !== OBSERVATIONS_VERSION ||
+        !Array.isArray(parsed['observations'])) {
+        throw new Error(`suppression observation file at ${file} is invalid`);
+    }
+    const result = [];
+    for (const raw of parsed['observations']) {
+        const copy = copyObservation(raw);
+        if (copy === undefined) {
+            throw new Error(`suppression observation file at ${file} is invalid`);
+        }
+        result.push(copy);
+    }
+    return result;
+}
+function writeJsonAtomic(file, value) {
+    mkdirSync(dirname(file), { recursive: true });
+    const temp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+    try {
+        writeFileSync(temp, `${JSON.stringify(value)}\n`, 'utf8');
+        renameSync(temp, file);
+    }
+    catch (error) {
+        try {
+            unlinkSync(temp);
+        }
+        catch {
+            // The temporary file may not exist when directory creation or rename failed.
+        }
+        throw error;
+    }
 }
 function validTaskId(value) {
     return typeof value === 'string' && value.length > 0 && value.trim() === value;
@@ -63,10 +184,17 @@ function locateScheduleMessage(message) {
         if (oneShot.present) {
             if (!lines.includes('[SCHEDULE REMINDER]') || !validTaskId(oneShot.value))
                 return undefined;
+            const occurrenceLine = lines.find((line) => line.startsWith('occurrence_at: '));
             return {
                 blockIndex,
                 lineIndex: oneShot.index,
-                parsed: { kind: 'one-shot', taskId: oneShot.value },
+                parsed: {
+                    kind: 'one-shot',
+                    taskId: oneShot.value,
+                    ...(occurrenceLine === undefined
+                        ? {}
+                        : { occurrenceAt: occurrenceLine.slice('occurrence_at: '.length) }),
+                },
             };
         }
     }
@@ -116,6 +244,7 @@ export function filterScheduleMessages(messages, isLeaderOnly, warn) {
     const droppedIds = new Set();
     const rewritten = new Map();
     let suppressed = false;
+    const suppressedReminders = [];
     for (const message of messages) {
         if (message.source.kind !== 'schedule') {
             kept.push(message);
@@ -156,6 +285,11 @@ export function filterScheduleMessages(messages, isLeaderOnly, warn) {
         };
         if (parsed.kind === 'one-shot') {
             if (isLeaderOnly(parsed.taskId)) {
+                suppressedReminders.push({
+                    messageId: message.id,
+                    taskId: parsed.taskId,
+                    ...(parsed.occurrenceAt === undefined ? {} : { occurrenceAt: parsed.occurrenceAt }),
+                });
                 removeReminder();
                 continue;
             }
@@ -165,10 +299,19 @@ export function filterScheduleMessages(messages, isLeaderOnly, warn) {
         const remaining = [];
         let leaderOnlyCount = 0;
         for (const reminder of parsed.reminders) {
-            if (isLeaderOnly(reminder.schedule_id))
+            if (isLeaderOnly(reminder.schedule_id)) {
                 leaderOnlyCount += 1;
-            else
+                suppressedReminders.push({
+                    messageId: message.id,
+                    taskId: reminder.schedule_id,
+                    ...(typeof reminder['occurrence_at'] === 'string'
+                        ? { occurrenceAt: reminder['occurrence_at'] }
+                        : {}),
+                });
+            }
+            else {
                 remaining.push(reminder);
+            }
         }
         if (leaderOnlyCount === 0) {
             kept.push(message);
@@ -185,7 +328,7 @@ export function filterScheduleMessages(messages, isLeaderOnly, warn) {
         rewritten.set(message.id, replacement);
         kept.push(replacement);
     }
-    return { messages: kept, droppedIds, rewritten, suppressed };
+    return { messages: kept, droppedIds, rewritten, suppressed, suppressedReminders };
 }
 class PlacementRegistry {
     file;
@@ -270,6 +413,100 @@ async function compensateCreatedTask(schedule, taskId) {
     }
 }
 export function createAutomationPlacement(options) {
+    const warn = (message) => {
+        try {
+            options.warn(message);
+        }
+        catch {
+            // Logging must never block the agent step.
+        }
+    };
+    const observationsPath = join(options.stateDir, OBSERVATIONS_FILE);
+    let observations = [];
+    let pendingObservations = [];
+    let observationsUnreadable = false;
+    try {
+        observations = loadObservationsFile(observationsPath);
+    }
+    catch (error) {
+        observationsUnreadable = true;
+        warn(`automation placement: suppression observations are unreadable at ${observationsPath}: ${messageOf(error)}`);
+    }
+    const persistObservations = (next) => {
+        writeJsonAtomic(observationsPath, { version: OBSERVATIONS_VERSION, observations: next });
+    };
+    const knownObservations = () => mergeObservations(observations, pendingObservations);
+    const tryReadObservations = () => {
+        if (!observationsUnreadable)
+            return true;
+        try {
+            observations = loadObservationsFile(observationsPath);
+            observationsUnreadable = false;
+            return true;
+        }
+        catch (error) {
+            warn(`automation placement: suppression observations are unreadable at ${observationsPath}: ${messageOf(error)}`);
+            return false;
+        }
+    };
+    const appendAndPersist = (created, action) => {
+        const next = mergeObservations(observations, pendingObservations, created);
+        try {
+            persistObservations(next);
+            observations = next;
+            pendingObservations = [];
+        }
+        catch (error) {
+            pendingObservations = mergeObservations(pendingObservations, created);
+            warn(`automation placement: could not ${action} suppression observations: ${messageOf(error)}`);
+        }
+    };
+    const readActiveLeader = () => {
+        try {
+            return options.isActiveLeader() === true;
+        }
+        catch {
+            return false;
+        }
+    };
+    const readLeadershipSnapshot = () => {
+        if (options.getLeadershipSnapshot !== undefined) {
+            try {
+                const snapshot = copyLeadershipSnapshot(options.getLeadershipSnapshot());
+                if (snapshot !== undefined)
+                    return snapshot;
+            }
+            catch {
+                // Fall back to the active-leader probe below.
+            }
+        }
+        return { activeLeader: readActiveLeader() };
+    };
+    const recordSuppressions = (reminders, snapshot) => {
+        if (reminders.length === 0)
+            return;
+        try {
+            const cause = suppressionCause(snapshot);
+            const recordedAt = new Date().toISOString();
+            const created = reminders.map((reminder) => ({
+                id: randomUUID(),
+                taskId: reminder.taskId,
+                messageId: reminder.messageId,
+                ...(reminder.occurrenceAt === undefined ? {} : { occurrenceAt: reminder.occurrenceAt }),
+                cause,
+                leadership: { ...snapshot },
+                recordedAt,
+            }));
+            if (!tryReadObservations()) {
+                pendingObservations = mergeObservations(pendingObservations, created);
+                return;
+            }
+            appendAndPersist(created, 'record');
+        }
+        catch (error) {
+            warn(`automation placement: could not record suppression observations: ${messageOf(error)}`);
+        }
+    };
     const registry = new PlacementRegistry(options.stateDir);
     const scheduleFor = () => {
         let schedule;
@@ -285,6 +522,7 @@ export function createAutomationPlacement(options) {
         return schedule;
     };
     const service = {
+        stateDir: options.stateDir,
         async createLeaderTask(request) {
             if (!isRecord(request)) {
                 throw new AutomationPlacementError('invalid-request', 'createLeaderTask requires a Schedule request object');
@@ -345,25 +583,43 @@ export function createAutomationPlacement(options) {
         list() {
             return registry.list();
         },
+        leadershipSnapshot() {
+            return readLeadershipSnapshot();
+        },
+        suppressionObservations() {
+            if (observationsUnreadable) {
+                const readable = tryReadObservations();
+                if (readable && pendingObservations.length > 0) {
+                    appendAndPersist([], 'record');
+                }
+            }
+            return knownObservations().map((observation) => ({
+                ...observation,
+                leadership: { ...observation.leadership },
+            }));
+        },
+        async acknowledgeSuppressions(ids) {
+            if (!tryReadObservations()) {
+                warn('automation placement: cannot acknowledge suppression observations while the journal is unreadable');
+                return;
+            }
+            try {
+                const remove = new Set(ids);
+                const current = knownObservations();
+                const remaining = current.filter((observation) => !remove.has(observation.id));
+                if (remaining.length === current.length && pendingObservations.length === 0)
+                    return;
+                persistObservations(remaining);
+                observations = remaining;
+                pendingObservations = [];
+            }
+            catch (error) {
+                warn(`automation placement: could not acknowledge suppression observations: ${messageOf(error)}`);
+            }
+        },
     };
     let pendingWake = new WeakSet();
     let disposed = false;
-    const warn = (message) => {
-        try {
-            options.warn(message);
-        }
-        catch {
-            // Logging must never block the agent step.
-        }
-    };
-    const isLeader = () => {
-        try {
-            return options.isActiveLeader() === true;
-        }
-        catch {
-            return false;
-        }
-    };
     const runtime = {
         service,
         async onPreStep(payload, next) {
@@ -380,7 +636,12 @@ export function createAutomationPlacement(options) {
                 warn(message);
             };
             const leaderOnly = new Set(registry.list());
-            if (isLeader() || leaderOnly.size === 0) {
+            if (leaderOnly.size === 0) {
+                warnUnrecognizedScheduleMessages(claimed, warnOnce);
+                return await next();
+            }
+            const snapshot = readLeadershipSnapshot();
+            if (snapshot.activeLeader) {
                 warnUnrecognizedScheduleMessages(claimed, warnOnce);
                 return await next();
             }
@@ -396,6 +657,7 @@ export function createAutomationPlacement(options) {
             if (!claimedFilter.suppressed)
                 return await next();
             if (claimedFilter.messages.length === 0) {
+                recordSuppressions(claimedFilter.suppressedReminders, snapshot);
                 if (payload.agent !== undefined)
                     pendingWake.add(payload.agent);
                 return { kind: 'enter', messages: [] };
@@ -411,6 +673,8 @@ export function createAutomationPlacement(options) {
                 warn(`automation placement: reminder filtering failed; messages left unchanged: ${messageOf(error)}`);
                 return decision;
             }
+            if (actual.suppressed)
+                recordSuppressions(actual.suppressedReminders, snapshot);
             if (actual.messages.length === 0 && payload.agent !== undefined)
                 pendingWake.add(payload.agent);
             return { ...decision, messages: actual.messages };
@@ -451,6 +715,9 @@ export function installAutomationPlacement(ctx, options) {
         stateDir: options.stateDir,
         getSchedule: () => ctx.get('schedule'),
         isActiveLeader: options.isActiveLeader,
+        ...(options.getLeadershipSnapshot === undefined
+            ? {}
+            : { getLeadershipSnapshot: options.getLeadershipSnapshot }),
         warn: options.warn,
     });
     const offPreStep = typeof ctx.on === 'function'
