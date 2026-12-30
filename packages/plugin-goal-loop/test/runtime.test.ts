@@ -1509,6 +1509,18 @@ describe('scheduled automation goals', () => {
     expect(forwarded).toBe(0)
   })
 
+  it('reserves objective space for the task completion contract on long prompts', async () => {
+    const h = new Harness()
+    h.noGoal = true
+    h.scheduleKinds.set('task-1', 'new')
+    h.schedule('m1', 'task-1', occurrence, 'x'.repeat(8_000))
+    await h.modelAsync()
+    expect(h.created).toHaveLength(1)
+    const objective = h.created[0]?.objective ?? ''
+    expect(objective.length).toBeLessThanOrEqual(8_000)
+    expect(objective).toContain('follow-up instructions returned by tools')
+  })
+
   it('applies durable classification to an already-attached restored agent', async () => {
     const stopped = new Harness()
     stopped.current = goal({ phase: 'active', activation: 'disarmed' })

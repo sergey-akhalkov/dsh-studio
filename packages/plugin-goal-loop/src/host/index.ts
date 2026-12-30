@@ -199,7 +199,11 @@ function boundedObjective(value: string): string {
 
 function scheduledObjective(prompt: string): string {
   const body = prompt.trim().length > 0 ? prompt.trim() : 'Fulfill the delivered scheduled task.'
-  return boundedObjective(`${body}\n\n${SCHEDULE_TASK_SUFFIX}`)
+  const suffix = `\n\n${SCHEDULE_TASK_SUFFIX}`
+  const budget = MAX_OBJECTIVE_CHARS - suffix.length
+  const boundedBody =
+    body.length <= budget ? body : `${body.slice(0, Math.max(0, budget - 1))}…`
+  return boundedObjective(`${boundedBody}${suffix}`)
 }
 
 export function parseScheduleReminder(text: string): ScheduleReminder | undefined {

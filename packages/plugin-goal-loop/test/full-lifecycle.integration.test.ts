@@ -37,6 +37,7 @@ import {
   fakeGit,
   registryOf,
 } from '../../plugin-dependencies/test/host/fakes.js'
+import { readJournal } from '../../plugin-dependencies/src/host/state.js'
 import * as GoalLoop from '../src/host/index.js'
 
 const ROOT_A = 'root-a' as SessionId
@@ -958,19 +959,23 @@ describe('full goal lifecycle over real DSH services', () => {
       validatorCalls: [],
     }
     const ctxRef = { ctx: undefined as unknown as Context }
+    const stateDir = join(workspace, 'dependencies-state')
+    let occurrenceBeforeFinish: string | undefined
     const script = (
       _options: GenerateOptions,
       index: number,
       ctx: Context,
     ): readonly StreamChunk[] => {
       if (index === 0) return toolCallChunks('call-admit', 'dependencies_admit', '{}')
-      if (index === 1)
+      if (index === 1) return textChunks('Work remains for a goal round.')
+      if (index === 2) {
+        occurrenceBeforeFinish = Object.values(readJournal(stateDir).occurrences)[0]?.state
         return toolCallChunks(
           'call-finish',
           'dependencies_finish',
           JSON.stringify({ outcome: 'completed', summary: 'done' }),
         )
-      if (index === 2) return textChunks('Maintenance finished.')
+      }
       if (index === 3) {
         const goal = ctx.goals.get(ctx.agents.get(scheduleRoot) as Agent)
         if (goal === undefined) throw new Error('dependencies goal missing')
@@ -986,7 +991,6 @@ describe('full goal lifecycle over real DSH services', () => {
     const fakeSchedule = new FakeSchedule()
     const host = await mountHost(shared, ctxRef, script, fakeSchedule)
     const { ctx } = host
-    const stateDir = join(workspace, 'dependencies-state')
     const options = {
       stateDir,
       now: () => Date.parse('2026-12-28T09:05:00.000Z'),
@@ -1019,14 +1023,26 @@ describe('full goal lifecycle over real DSH services', () => {
     root.followup(scheduleMessage(task.id, anchor, task.prompt))
     await waitFor(() => ctx.goals.get(root)?.phase === 'complete', 10_000)
     await root.whenIdle().catch(() => undefined)
-    expect(shared.counts.get(scheduleRoot)).toBeGreaterThanOrEqual(5)
+    expect(shared.counts.get(scheduleRoot)).toBe(5)
     expect(ctx.goals.get(root)?.phase).toBe('complete')
     if (ctx.goals.get(root) === undefined) throw new Error('expected dependencies goal')
     expect(goalCreations(root)).toHaveLength(1)
+    expect(goalRoundMessages(root)).toHaveLength(1)
+    expect(occurrenceBeforeFinish).toBe('started')
+    const occurrence = Object.values(readJournal(stateDir).occurrences)[0]
+    expect(occurrence).toMatchObject({ state: 'completed', summary: 'done' })
+    expect(occurrence?.finishedAt).toBeDefined()
     const results = toolResults(root)
-    expect(results.find((result) => result.callId === 'call-finish')).toMatchObject({
+    const finishResult = results.find((result) => result.callId === 'call-finish')
+    expect(finishResult).toMatchObject({
       name: 'dependencies_finish',
       isError: false,
+    })
+    const finishPayload = JSON.parse(finishResult?.text ?? '{}') as Record<string, unknown>
+    expect(finishPayload).toMatchObject({
+      recorded: true,
+      outcome: 'completed',
+      occurrenceKey: occurrence?.occurrenceKey,
     })
     expect(results.find((result) => result.callId === 'call-dependencies-complete')).toMatchObject({
       name: 'update_goal',

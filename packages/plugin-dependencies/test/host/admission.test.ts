@@ -955,27 +955,54 @@ describe('automation task goals', () => {
   })
 
   it('leaves foreign or owner-controlled goals untouched and ships the deferred marker', async () => {
-    const world = makeWorld()
-    const services = installGoalServices(world)
-    const agent = services.ensureAgent('sess-1')
-    const foreign = {
-      id: 'foreign',
-      revision: 3,
-      objective: 'Owner task',
-      phase: 'paused',
-      activation: 'disarmed',
+    const foreignStates = [
+      { phase: 'active', activation: 'armed', blockedReason: undefined },
+      { phase: 'paused', activation: 'disarmed', blockedReason: undefined },
+      {
+        phase: 'blocked',
+        activation: 'disarmed',
+        blockedReason: { code: 'queue-failed', message: 'retry' },
+      },
+      {
+        phase: 'blocked',
+        activation: 'disarmed',
+        blockedReason: { code: 'validated-stop', message: 'Waiting for you: login' },
+      },
+    ] as const
+    let world: World | undefined
+    for (const state of foreignStates) {
+      world = makeWorld()
+      const services = installGoalServices(world)
+      const agent = services.ensureAgent('sess-1')
+      const foreign = {
+        id: 'foreign',
+        revision: 3,
+        objective: 'Owner task',
+        phase: state.phase,
+        activation: state.activation,
+        ...(state.blockedReason === undefined ? {} : { blockedReason: state.blockedReason }),
+      }
+      services.goals.set(agent, foreign)
+      await admitReadyWorld(world)
+      expect(services.created).toEqual([])
+      expect(services.goals.get(agent)).toBe(foreign)
+      await world.host.sessionEnded('sess-1', { kind: 'completed' })
+      expect(
+        readJournal(world.stateDir).occurrences[`${REPO_A}|${ANCHOR}`]?.state,
+      ).toBe('unknown')
     }
-    services.goals.set(agent, foreign)
-    await admitReadyWorld(world)
-    expect(services.created).toEqual([])
-    expect(services.goals.get(agent)).toBe(foreign)
+    if (world === undefined) throw new Error('world missing')
+    const worldForPrompt = makeWorld()
+    await admitReadyWorld(worldForPrompt)
+    const servicesForPrompt = installGoalServices(worldForPrompt)
+    servicesForPrompt.ensureAgent('sess-1')
     expect(bootstrapPrompt()).toContain('<!-- dsh-studio:goal-deferred -->')
-    const task = world.schedule.tasks[0]
+    const task = worldForPrompt.schedule.tasks[0]
     if (task !== undefined) expect(task.prompt).toBe(bootstrapPrompt())
     if (task !== undefined) {
-      world.schedule.tasks[0] = { ...task, prompt: 'old bootstrap prompt' }
-      await world.host.reconcile()
-      expect(world.schedule.tasks[0]?.prompt).toBe(bootstrapPrompt())
+      worldForPrompt.schedule.tasks[0] = { ...task, prompt: 'old bootstrap prompt' }
+      await worldForPrompt.host.reconcile()
+      expect(worldForPrompt.schedule.tasks[0]?.prompt).toBe(bootstrapPrompt())
     }
   })
 
