@@ -1058,8 +1058,8 @@ function registerRoutes(
                 const row = rows.value.find((entry) => entry.name === rowName)
                 if (row === undefined) {
                   if (
-                    reads.retainedVersion(workspace, 'producers') !== undefined ||
-                    reads.retainedVersion(workspace, 'capabilities') !== undefined
+                    reads.isKept(workspace, 'producers') ||
+                    reads.isKept(workspace, 'capabilities')
                   ) {
                     reads.invalidate(workspace)
                   }

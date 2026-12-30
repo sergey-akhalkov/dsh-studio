@@ -39,6 +39,7 @@ import {
   SPECS_ROUTE,
   workspaceIdentity,
 } from '../src/host/index.ts'
+import { ReviewGate } from '../src/host/review-gate.ts'
 import { WORKSPACE_READ_ENTRIES_MAX, WorkspaceReads } from '../src/host/workspace-reads.ts'
 import { testRuntime, withoutRuntimeMetadata } from './helpers/runtime.ts'
 
@@ -1686,7 +1687,10 @@ interface RouteHarness {
 }
 
 /** A desktop shell host has `connection.fetch` but no `webServer` service. */
-function routeHarness(workspaces: ReadonlyMap<string, string>): RouteHarness {
+function routeHarness(
+  workspaces: ReadonlyMap<string, string>,
+  reviewGate?: ReviewGate,
+): RouteHarness {
   const routes = new Map<string, FetchRoute>()
   const removedServiceReads: string[] = []
   const services: Record<string, unknown> = {
@@ -1731,7 +1735,7 @@ function routeHarness(workspaces: ReadonlyMap<string, string>): RouteHarness {
       return callback()
     },
   }
-  registerChangeRoute(ctx as never, testRuntime())
+  registerChangeRoute(ctx as never, testRuntime(), reviewGate)
   return {
     routes,
     removedServiceReads,
@@ -4339,7 +4343,10 @@ describe('spec-review regressions', () => {
     )
     let archived = false
     let synced = false
+    let activeListCalls = 0
+    let cliCalls = 0
     autoCli((args) => {
+      cliCalls += 1
       const command = commandOf(args)
       if (command[0] === 'list' && command[1] === '--all' && command[2] === '--json') {
         return {
@@ -4389,6 +4396,7 @@ describe('spec-review regressions', () => {
         }
       }
       if (command[0] === 'list' && command[1] === '--json') {
+        activeListCalls += 1
         return {
           stdout: listOutput(
             cwd,
@@ -4400,7 +4408,18 @@ describe('spec-review regressions', () => {
       }
       return undefined
     })
-    const harness = routeHarness(new Map([['s1', cwd]]))
+    const gate = new ReviewGate({
+      workspaceOf: () => cwd,
+      changesOf: () => ['add-auth'],
+      evaluateCanonical: async () => ({ state: 'pending', reason: 'review pending' }),
+    })
+    const harness = routeHarness(
+      new Map([
+        ['s1', cwd],
+        ['s2', cwd],
+      ]),
+      gate,
+    )
     const warm = await harness.request(SPECS_ROUTE, '?session=s1')
     expect(warm.status).toBe(200)
     const warmBody = (await warm.json()) as {
@@ -4454,6 +4473,20 @@ describe('spec-review regressions', () => {
       '2026-11-11-add-auth',
       '2026-10-01-alpha-old',
     ])
+    expect(activeListCalls).toBe(2)
+    const callsAfterWarm = cliCalls
+    const duplicate = await harness.request(
+      CHANGES_ROUTE,
+      `?session=s2&row=add-auth&fresh=1&version=2&observe=${token}`,
+    )
+    expect(duplicate.status).toBe(200)
+    await expect(duplicate.json()).resolves.toMatchObject({ row: null, version: 2 })
+    const joined = await harness.request(CHANGES_ROUTE, '?session=s2&row=add-auth')
+    expect(joined.status).toBe(200)
+    await expect(joined.json()).resolves.toMatchObject({ row: null, version: 2 })
+    expect(activeListCalls).toBe(2)
+    expect(cliCalls).toBe(callsAfterWarm)
+    gate.dispose()
   })
 
   it('re-reads current state when an old workspace-state read finishes last', async () => {

@@ -67,6 +67,7 @@ interface WorkspaceState {
   readonly running: Map<string, RunningRead>
   readonly previewRunning: Map<string, RunningRead>
   readonly lastSuccess: Map<string, unknown>
+  readonly kept: Set<string>
   readonly recentTokens: string[]
   readonly appliedParts: Map<string, true>
   lastObservation?: string
@@ -99,6 +100,12 @@ export class WorkspaceReads {
   /** The retained version of one named read; absent when nothing is retained. */
   retainedVersion(workspace: string, name: string): number | undefined {
     return this.state(workspace).retained.get(name)?.version
+  }
+
+  /** Whether a retained read was carried across an invalidation instead of re-read. */
+  isKept(workspace: string, name: string): boolean {
+    const state = this.state(workspace)
+    return state.kept.has(name) && state.retained.get(name)?.version === state.version
   }
 
   /** One retained current value, for a route that only needs a known total. */
@@ -157,6 +164,7 @@ export class WorkspaceReads {
         ) {
           state.running.delete(name)
           state.retained.set(name, { version, value })
+          state.kept.delete(name)
           if (LAST_CONFIRMED_READS.has(name)) {
             state.lastSuccess.set(name, value)
             if (name === 'rows') {
@@ -261,8 +269,11 @@ export class WorkspaceReads {
     })
     state.version += 1
     state.retained.clear()
-    for (const entry of kept)
+    state.kept.clear()
+    for (const entry of kept) {
       state.retained.set(entry.name, { version: state.version, value: entry.value })
+      state.kept.add(entry.name)
+    }
     return state.version
   }
 
@@ -303,6 +314,7 @@ export class WorkspaceReads {
       running: new Map(),
       previewRunning: new Map(),
       lastSuccess: new Map(),
+      kept: new Set(),
       recentTokens: [],
       appliedParts: new Map(),
     }
