@@ -37,6 +37,9 @@ browser used.
 
 After archiving, the OpenSpec archive action also wrote the synced capability into
 `openspec/specs/`. That path is an implementation input outside the reviewed commit, so the archived
-integration review correctly reports `stale` while Done-Done remains shown. The warning text is
-visible in the live captures and matches the required precedence: confirmed milestones and Done-Done
-survive later technical warnings.
+integration review correctly reports `stale` while Done-Done remains shown. The captures were taken
+at `fa0168df8`; after the integration review's wording finding, the merged-implementation states
+use post-merge warning wording (`life.integrationStaleMergedStatus`,
+`life.integrationFindingsMergedStatus`, `life.integrationPendingMergedStatus`) verified by
+`test/life-line.test.ts`. The milestone marks, badges, Done-Done state and warning precedence shown
+in the captures are unchanged: confirmed milestones and Done-Done survive later technical warnings.
