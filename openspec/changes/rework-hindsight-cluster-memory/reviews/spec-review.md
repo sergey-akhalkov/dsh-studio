@@ -6,7 +6,7 @@
 - **Reviewer**: spec-reviewer-hindsight-r7
 - **Session**: spec-reviewer-hindsight-r7
 - **Latest verdict**: PASS (round 7)
-- **Reviewed commit**: `76d8390164dca2de455b16a55071027d934325f8`
+- **Reviewed commit**: 76d8390164dca2de455b16a55071027d934325f8
 - **Current status**: Plan review PASS recorded; implementation has not started
 
 ## Round 1 — reviewer `spec-reviewer-hindsight`, commit `f245ed554`
