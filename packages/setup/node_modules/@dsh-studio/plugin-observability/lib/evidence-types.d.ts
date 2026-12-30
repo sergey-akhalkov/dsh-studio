@@ -23,7 +23,7 @@ export declare function isObserved<T>(value: Observed<T>): value is {
     readonly status: 'value';
     readonly value: T;
 };
-export declare const USAGE_COMPONENTS: readonly ["inputTokens", "cacheReadTokens", "cacheWriteTokens", "outputTokens"];
+export declare const USAGE_COMPONENTS: readonly ['inputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens'];
 export type UsageComponent = (typeof USAGE_COMPONENTS)[number];
 /** Original usage presence and validity before the report's zero normalization. */
 export interface RecordedUsage {

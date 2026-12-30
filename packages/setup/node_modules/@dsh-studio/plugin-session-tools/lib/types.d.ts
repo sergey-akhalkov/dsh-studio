@@ -1,4 +1,4 @@
-export declare const ROOT_SESSION_OPERATIONS: readonly ["spawn", "prompt", "wait", "stop"];
+export declare const ROOT_SESSION_OPERATIONS: readonly ['spawn', 'prompt', 'wait', 'stop'];
 export type RootSessionOperation = (typeof ROOT_SESSION_OPERATIONS)[number];
 export declare const MAX_DELEGATION_DEPTH = 8;
 export declare const OWNER_CONSENT_QUESTION_ID = "root-session-spawn-consent";

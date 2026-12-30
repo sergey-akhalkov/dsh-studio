@@ -117,7 +117,7 @@ export interface TelegramUpdate {
 /** One `getUpdates` page at most; a full page that stalls is a monitoring risk. */
 export declare const UPDATE_PAGE_LIMIT = 100;
 /** The update kinds polling asks for; membership events are required for the audience gate. */
-export declare const ALLOWED_UPDATES: readonly ["message", "callback_query", "chat_member", "my_chat_member"];
+export declare const ALLOWED_UPDATES: readonly ['message', 'callback_query', 'chat_member', 'my_chat_member'];
 /** Telegram Bot API refuses `getFile` and file downloads above this size. */
 export declare const TELEGRAM_DOWNLOAD_LIMIT_BYTES: number;
 /** Telegram Bot API refuses one uploaded document above this size. */
