@@ -37,6 +37,9 @@ import * as ToolGoal from '@deepseek-ai/dsh-tool-goal'
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it } from 'vitest'
+import { apply as applyDependencies } from '../../plugin-dependencies/src/host/index.js'
+import { readJournal } from '../../plugin-dependencies/src/host/state.js'
+import { fakeGit } from '../../plugin-dependencies/test/host/fakes.js'
 import * as GoalLoop from '../src/host/index.js'
 
 const tempDirs: string[] = []
@@ -357,4 +360,72 @@ describe('real ScheduleService delivery with goal-loop', () => {
     expect(ctx.goals.get(human)).toBeUndefined()
     expect(adapter.requests).toHaveLength(1)
   }, 15_000)
+
+  it('runs Dependencies admission and finish from a real ScheduleService delivery', async () => {
+    const workspace = mkdtempSync(join(tmpdir(), 'dsh-goal-schedule-deps-ws-'))
+    const stateDir = mkdtempSync(join(tmpdir(), 'dsh-goal-schedule-deps-state-'))
+    const dependencyState = join(workspace, 'dependencies-state')
+    tempDirs.push(workspace, stateDir, dependencyState)
+    const { ctx, adapter } = await mountHost(workspace, stateDir)
+    const schedule = ctx.get('schedule') as unknown as {
+      catalog(): Promise<readonly { readonly id: string }[]>
+      run(request: { id: string }): Promise<unknown>
+    }
+    applyDependencies(ctx as never, { remoteAgentsStateDir: join(workspace, 'remote-agents') }, {
+      stateDir: dependencyState,
+      now: () => Date.now(),
+      timeZone: 'UTC',
+      git: fakeGit({
+        [workspace]: { git: true, remote: 'https://github.com/Org/RepoA.git' },
+      }),
+      log: () => undefined,
+      reconcileIntervalMs: 0,
+    } as never)
+    await waitFor(async () => (await schedule.catalog()).length === 1)
+    const task = (await schedule.catalog())[0]
+    if (task === undefined) throw new Error('dependencies schedule task missing')
+    adapter.script = (_options, index, innerCtx) => {
+      const agent = innerCtx.agents.list()[0]
+      const goal = agent === undefined ? undefined : innerCtx.goals.get(agent)
+      if (index === 0) return toolCallChunks('call-real-admit', 'dependencies_admit', '{}')
+      if (index === 1) return textChunks('Work remains.')
+      if (index === 2)
+        return toolCallChunks(
+          'call-real-finish',
+          'dependencies_finish',
+          JSON.stringify({ outcome: 'completed', summary: 'real schedule' }),
+        )
+      if (index === 3 && agent !== undefined && goal !== undefined) {
+        return toolCallChunks(
+          'call-real-complete',
+          'update_goal',
+          JSON.stringify({ goal_id: goal.id, revision: goal.revision, action: 'complete' }),
+        )
+      }
+      return textChunks('Goal completed.')
+    }
+    await schedule.run({ id: task.id })
+    await waitFor(() => {
+      const agent = ctx.agents.list()[0]
+      return agent !== undefined && ctx.goals.get(agent as Agent)?.phase === 'complete'
+    }, 15_000)
+    const occurrence = Object.values(readJournal(dependencyState).occurrences)[0]
+    expect(occurrence).toMatchObject({ state: 'completed', summary: 'real schedule' })
+    expect(adapter.requests.length).toBe(5)
+    const results = ctx.agents
+      .list()[0]
+      ?.session.snapshotEvents()
+      .filter((event) => event.type === 'tool/result')
+      .flatMap((event) => {
+        const content = (event.data as { message?: { content?: unknown } }).message?.content
+        return Array.isArray(content)
+          ? content.map((block) =>
+              typeof block === 'object' && block !== null && 'text' in block
+                ? String((block as { text?: unknown }).text ?? '')
+                : '',
+            )
+          : []
+      })
+    expect((results ?? []).some((text) => text.includes('"recorded": true'))).toBe(true)
+  }, 20_000)
 })
