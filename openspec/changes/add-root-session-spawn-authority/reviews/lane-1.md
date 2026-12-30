@@ -41,7 +41,19 @@ dumps were transmitted.
 - `lane1-final4` on `c88b65807243179d9c3e7cfc49d909e31fa3a0e6`: **PASS**. Fresh read-only Codex
   confirmation on the final tree; lane-1 production code and combined B7 test unchanged from
   `a06b5775e`, lane-1 host suite 39/39 PASS and combined lifecycle PASS, no blockers.
+- Integration review on `210467e7f`: **FAIL** on guard coverage fail-closed (partial install /
+  wrapper loss) and remote catalog workspace scope. Fixed in
+  `43a5e2f83910e9965d18381dfb3beac1c6886512`, `e5722c7cf1d3f19b2d0a57c20d30efd572bf63b6`, and
+  `c1079b1617439cae1115c99c307065a913564a0f`.
+- `lane1-final5` on `43a5e2f83`: **FAIL** (transient wrapper replacement restored before checking
+  bypassed coverage); `lane1-final6` on `e5722c7cf`: **FAIL** (`Object.defineProperty` could
+  replace the configurable accessor); `lane1-final8` on `c1079b161`: **PASS** with non-configurable
+  accessors, module-private WeakMap slots, immediate setter loss, and tests for partial install,
+  permanent/transient assignment loss, descriptor replacement refusal, and exposed-slot absence.
+  Remote catalog filtering by `grant.allowedWorkspaceIds` verified on both list paths. Lane-1 host
+  suite 42/42 PASS; combined real-entry lifecycle PASS; quota/B3/B5/B7 remain closed.
 
 ## Verdict
 
-**PASS.** Tasks 1.1-1.4 and task 1.5 are satisfied on `c88b65807`; all blocking findings are closed.
+**PASS.** Tasks 1.1-1.4 and task 1.5 are satisfied on `c1079b161`; all blocking findings including
+guard coverage and remote catalog scope are closed.

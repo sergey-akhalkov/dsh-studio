@@ -40,8 +40,12 @@ dumps were transmitted.
   pinned-session resume, no-quorum ordinary sessions with board refusal, native routes, real
   board/lead operations, owner-proof expiry/persist failure/workspace-root/access-change cases all
   verified. Command: transport 13 + integration 13 + API 19 = 45/45 PASS on `c88b65807`.
+- Integration follow-up fixes in `43a5e2f83`, `e5722c7cf`, `c1079b161` (shared session-tools
+  guard/catalog only; `plugin-remote-agents` production unchanged). `lane2-final5`, `lane2-final6`,
+  and `lane2-final8` each confirmed **PASS** with transport 13 + integration 13 + API 19 = 45/45
+  PASS on the respective HEAD, including shared combined Schedule/restart/helper/no-quorum tests.
 
 ## Verdict
 
-**PASS.** Tasks 2.1-2.4 and task 2.5 are satisfied on `c88b65807`; all P1 and blocking coverage
+**PASS.** Tasks 2.1-2.4 and task 2.5 are satisfied on `c1079b161`; all P1 and blocking coverage
 findings are closed.

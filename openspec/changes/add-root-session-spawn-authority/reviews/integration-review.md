@@ -1,7 +1,8 @@
 # Integration review
 
-Status: **lane reviews PASS on `c88b65807243179d9c3e7cfc49d909e31fa3a0e6`; integration review
-pending**. No merge, release, deployment, or PR was performed.
+Status: **lane reviews PASS on
+`c1079b1617439cae1115c99c307065a913564a0f`; final integration review pending**. No merge, release,
+deployment, or PR was performed.
 
 ## Seam pass (task 3.2)
 
@@ -32,11 +33,13 @@ No code was removed in the seam pass. Affected tests and generated outputs were 
 | Remote trust/revocation/address/workspace and forwarded delegation validation | `root-session-transport.ts`, `runtime.ts` | root-session-transport.test (13), integration pair tests | met |
 | Remote spawn/prompt/wait/stop, childPolicy lifecycle, lineage, active depth chain | transport + integration tests | integration tests 13 | met |
 | Owner-proof remote grant/policy changes, freshness, replay/restart/overflow, binding, unavailable authority | `root-session-transport.ts`, `api.ts`, `runtime.ts` | transport owner tests, api.test (19) | met |
-| Schedule parser/guard/pre-step, retarget/restore, unload/reload, old new_once, delayed receipt/timeout | `automation-policy.ts` | automation-policy.test (11), real Schedule tests (lane-1 4 + integration 4) | met per-scenario |
+| Schedule parser/guard/pre-step, retarget/restore, unload/reload, old new_once, delayed receipt/timeout | `automation-policy.ts` | automation-policy.test (13), real Schedule tests (lane-1 4 + integration 4) | met |
+| Automation guard coverage fail-closed (partial install, permanent/transient wrapper loss, descriptor replacement, hidden slot state, unload/reload) | `automation-policy.ts`, `grant-authority.ts` | automation-policy.test (13), plugin.test, automation-schedule-integration.test (4), lane-1-final8 PASS | met |
 | Full-lifecycle multi-session load (real Schedule grant before first model step, local/remote spawn, pending tool, new/new_once queued deliveries, retarget/restore, full Host Context restart, active grant loss, persisted suspension, fresh occurrences) | proposal/design | `root-session-tools-integration.test.ts` combined real-entry lifecycle test (both fresh Host Contexts, persisted Schedule/session/policy snapshots, new authority objects, cold pinned-session resume) | met |
 | Board/lead/helper/native UI unchanged | real `NodeAdapter`/`WorkerSupervisor` over real DSH base AgentLoop/SessionStore/SessionData, real lead/board task/helper execution, real native routes plus existing suites | `root-session-tools-integration.test.ts`: real lead bind, create/assign/start task, real helper prompt/assistant/turn-end events, catalog/session/stream/session-ui forge+worktree+revisit/relations routes | met |
 | No leader/quorum ordinary sessions with board refusal | `session-tools.ts`, `root-session-transport.ts`, real lead board tools | 3-node no-quorum test: lease loss, ordinary remote spawn/prompt/wait succeed, board mutation refused without board change | met |
 | Owner proof expiry, proof-state persist failure, allowed workspace roots, access-change wait/stop | `root-session-transport.ts` | `root-session-transport.test.ts` (13 tests) | met |
+| Remote catalog workspace filtering by caller grant on node-scoped and general list paths | `session-tools.ts` | `session-tools.test.ts` (11 tests, two-workspace remote target) | met |
 | Setup default-enabled session-tools, Remote agents disabled, vendored output | `packages/setup/cordis.patch.yml`, package.json | `pnpm gen`, `gen:check`, `validate:repo` | met |
 
 ## Full gate (task 3.4)
@@ -46,8 +49,8 @@ Base gate run on `87828acb3` (full repository): `pnpm check` passed
 (917 files), `pnpm validate:repo` passed (2201 files), `pnpm verify:changed` passed,
 `git diff --exit-code` passed. DSH pin stayed `0.4.0-rc.1`.
 
-Final tree `005ff297a` (code identical to `c88b65807`, plus review/task records): `pnpm check`
-passed with 293 test files passed / 1 skipped (3812 tests passed / 5 skipped); `pnpm gen:check`
+Final tree `c1079b161` (plus review/task records): `pnpm check`
+passed with 293 test files passed / 1 skipped (3815 tests passed / 5 skipped); `pnpm gen:check`
 passed (917 generated files); `pnpm validate:repo` passed (2201 files); `pnpm verify:changed`
 passed; `git diff --exit-code` passed; `FULL_GATE_PASS` printed. `dsh.json` stayed pinned to DSH
 `0.4.0-rc.1`.
@@ -56,11 +59,13 @@ No live profile, `~/.dsh`, `~/.pg0`, or `~/.hindsight` data was touched.
 
 ## Integration review (task 3.5) and GIF (task 3.6)
 
-Lane reviews are **PASS** on `c88b65807`: lane 1 (fresh read-only Codex `lane1-final4`, quota/B3/B5
-closed, B7 combined lifecycle closed) and lane 2 (fresh read-only Codex `lane2-final4`, P1 1-3 and
-all coverage/helper/restart blockers closed). Final independent integration review is pending on
-this tree. GIF pass is not applicable: the change is Host-only with no visible Client UI behavior;
-no visual artifact is presented as current. Task 3.6 is recorded here.
+Lane reviews are **PASS** on `c1079b161`: lane 1 (fresh read-only Codex `lane1-final8`, quota/B3/B5,
+B7, guard coverage, and remote catalog scope closed) and lane 2 (fresh read-only Codex
+`lane2-final8`, P1 1-3 and all coverage/helper/restart blockers closed). Integration review history:
+`integration-review` on `210467e7f` **FAIL** on guard coverage and remote catalog filtering; fixes
+`43a5e2f83`, `e5722c7cf`, `c1079b161` closed those findings. A new independent final integration
+review is pending on this tree. GIF pass is not applicable: the change is Host-only with no visible
+Client UI behavior; no visual artifact is presented as current. Task 3.6 is recorded here.
 
 ## PR (task 3.7)
 
