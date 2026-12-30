@@ -46,10 +46,12 @@ class ScriptedAdapter extends LlmAdapter {
   readonly requests: GenerateOptions[] = []
   onRequest?: (options: GenerateOptions) => void
   response?: (options: GenerateOptions, index: number) => readonly StreamChunk[]
+  gate?: Promise<void>
 
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     this.requests.push(options)
     this.onRequest?.(options)
+    if (this.gate !== undefined) await this.gate
     const chunks = this.response?.(options, this.requests.length - 1)
     if (chunks !== undefined) {
       for (const chunk of chunks) yield chunk
@@ -142,21 +144,40 @@ async function mountHost(
   return { ctx, adapter, dir }
 }
 
-function installAllowValidator(ctx: Context): void {
+async function until(check: () => boolean): Promise<void> {
+  const deadline = Date.now() + 1_000
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error('timed out waiting for state')
+    await new Promise((resolve) => setTimeout(resolve, 1))
+  }
+}
+
+function installCapturingValidator(
+  ctx: Context,
+  decide: (prompt: string) => 'allow' | 'deny',
+): string[] {
+  const prompts: string[] = []
   ;(ctx.provide as unknown as (name: string, value: unknown) => unknown)('subagents', {
     getProvider: () => ({
       name: 'spawn',
       capabilities: { agentPreset: true, agentOptions: true },
       inheritsParentContext: false,
     }),
-    startActivation: async () => ({
-      result: Promise.resolve({
-        stopReason: 'completed',
-        output: [{ type: 'text', text: '{"verdict":"allow","reason":"user confirmed"}' }],
-      }),
-      dispose: async () => undefined,
-    }),
+    startActivation: async (spec: { prompt?: readonly { type?: string; text?: string }[] }) => {
+      const prompt = (spec.prompt ?? []).map((block) => block.text ?? '').join('\n')
+      prompts.push(prompt)
+      const verdict = decide(prompt)
+      const reason = verdict === 'allow' ? 'user confirmed' : 'dependency not confirmed'
+      return {
+        result: Promise.resolve({
+          stopReason: 'completed',
+          output: [{ type: 'text', text: JSON.stringify({ verdict, reason }) }],
+        }),
+        dispose: async () => undefined,
+      }
+    },
   })
+  return prompts
 }
 
 async function addRoot(ctx: Context, dir: string, id = 'root-1') {
@@ -171,16 +192,19 @@ async function addRoot(ctx: Context, dir: string, id = 'root-1') {
   return agent
 }
 
-async function sendDirect(
-  agent: ReturnType<typeof addRoot> extends Promise<infer A> ? A : never,
-  text: string,
-) {
+type RootAgent = ReturnType<typeof addRoot> extends Promise<infer A> ? A : never
+
+function enqueueDirect(agent: RootAgent, text: string): void {
   agent.followup(
     createUserMessage({
       content: [{ type: 'text', text }],
       source: { kind: 'user' },
     }),
   )
+}
+
+async function sendDirect(agent: RootAgent, text: string) {
+  enqueueDirect(agent, text)
   await agent.whenIdle().catch(() => undefined)
 }
 
@@ -188,16 +212,17 @@ describe('published-message goal hook', () => {
   it('creates an armed goal before the adapter request for an accepted direct message', async () => {
     const { ctx, adapter, dir } = await mountHost()
     const agent = await addRoot(ctx, dir)
-    let phaseAtRequest: string | undefined
+    const atRequest: Array<{ phase: string | undefined; activation: string | undefined }> = []
     adapter.onRequest = (options) => {
       const target = options.sessionId === undefined ? undefined : ctx.agents.get(options.sessionId)
-      phaseAtRequest = target === undefined ? undefined : ctx.goals.get(target)?.phase
+      const goal = target === undefined ? undefined : ctx.goals.get(target)
+      atRequest.push({ phase: goal?.phase, activation: goal?.activation })
     }
 
     await sendDirect(agent, 'Do the work')
 
     expect(adapter.requests).toHaveLength(2)
-    expect(phaseAtRequest).toBe('active')
+    expect(atRequest[0]).toEqual({ phase: 'active', activation: 'armed' })
     expect(ctx.goals.get(agent)?.phase).toBe('blocked')
     expect(ctx.goals.get(agent)?.blockedReason?.code).toBe('round-limit')
   })
@@ -263,12 +288,65 @@ describe('published-message goal hook', () => {
     const { ctx, adapter, dir } = await mountHost()
     const first = await addRoot(ctx, dir, 'root-1')
     const second = await addRoot(ctx, dir, 'root-2')
+    let release!: () => void
+    adapter.gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
 
-    await sendDirect(first, 'First session work')
+    enqueueDirect(first, 'First session work')
+    enqueueDirect(second, 'Second session work')
+    await until(() => adapter.requests.length === 2)
 
-    expect(ctx.goals.get(first)?.phase).toBe('blocked')
-    expect(ctx.goals.get(second)).toBeUndefined()
-    expect(adapter.requests.every((request) => request.sessionId === 'root-1')).toBe(true)
+    const firstInFlight = ctx.goals.get(first)
+    const secondInFlight = ctx.goals.get(second)
+    expect(firstInFlight).toMatchObject({
+      objective: 'First session work',
+      phase: 'active',
+      activation: 'armed',
+    })
+    expect(secondInFlight).toMatchObject({
+      objective: 'Second session work',
+      phase: 'active',
+      activation: 'armed',
+    })
+    expect(firstInFlight?.id).not.toBe(secondInFlight?.id)
+    release()
+    await Promise.all([first.whenIdle(), second.whenIdle()]).catch(() => undefined)
+
+    expect(ctx.goals.get(first)).toMatchObject({
+      objective: 'First session work',
+      phase: 'blocked',
+      roundsStarted: 1,
+    })
+    expect(ctx.goals.get(second)).toMatchObject({
+      objective: 'Second session work',
+      phase: 'blocked',
+      roundsStarted: 1,
+    })
+    expect(ctx.goals.get(first)?.blockedReason?.code).toBe('round-limit')
+    expect(ctx.goals.get(second)?.blockedReason?.code).toBe('round-limit')
+    expect(adapter.requests.filter((request) => request.sessionId === 'root-1')).toHaveLength(2)
+    expect(adapter.requests.filter((request) => request.sessionId === 'root-2')).toHaveLength(2)
+    const userTexts = (agent: RootAgent): string[] =>
+      agent.session
+        .snapshotEvents()
+        .filter((event) => event.type === 'user/message')
+        .flatMap((event) =>
+          Array.isArray(event.data.content)
+            ? event.data.content
+                .filter(
+                  (block): block is { type: 'text'; text: string } =>
+                    typeof block === 'object' &&
+                    block !== null &&
+                    (block as { type?: unknown }).type === 'text',
+                )
+                .map((block) => block.text)
+            : [],
+        )
+    expect(userTexts(first).join('\n')).toContain('First session work')
+    expect(userTexts(first).join('\n')).not.toContain('Second session work')
+    expect(userTexts(second).join('\n')).toContain('Second session work')
+    expect(userTexts(second).join('\n')).not.toContain('First session work')
   })
 
   it('lets the explicit /goal resume command bypass the agent resume gate', async () => {
@@ -302,7 +380,9 @@ describe('published-message goal hook', () => {
 
   it('keeps turn evidence through get_goal and a real update_goal resume', async () => {
     const { ctx, adapter, dir } = await mountHost({ driver: false, toolGoal: true })
-    installAllowValidator(ctx)
+    const validatorPrompts = installCapturingValidator(ctx, (prompt) =>
+      prompt.includes('I logged in; continue') ? 'allow' : 'deny',
+    )
     const agent = await addRoot(ctx, dir)
     const created = ctx.goals.create(agent, { objective: 'Owner login task' })
     ctx.goals.block(
@@ -325,6 +405,19 @@ describe('published-message goal hook', () => {
           }),
         )
       }
+      if (index === 3) {
+        const current = ctx.goals.get(agent)
+        if (current === undefined) return textChunks('No goal')
+        return toolCallChunks(
+          'call-resume-2',
+          'update_goal',
+          JSON.stringify({
+            goal_id: current.id,
+            revision: current.revision,
+            action: 'resume',
+          }),
+        )
+      }
       return textChunks('Resumed.')
     }
 
@@ -333,10 +426,34 @@ describe('published-message goal hook', () => {
     expect(adapter.requests).toHaveLength(3)
     expect(ctx.goals.get(agent)?.phase).toBe('active')
     expect(ctx.goals.get(agent)?.activation).toBe('armed')
+    expect(validatorPrompts).toHaveLength(1)
+    expect(validatorPrompts[0]).toContain(
+      'Recorded user-only dependency: Waiting for you: enter MFA',
+    )
+    expect(validatorPrompts[0]).toContain('I logged in; continue')
     const toolNames = agent.session
       .snapshotEvents()
       .filter((event) => event.type === 'tool/call')
       .map((event) => (event.data as { name?: string }).name)
     expect(toolNames).toEqual(expect.arrayContaining(['get_goal', 'update_goal']))
+
+    const resumed = ctx.goals.get(agent)
+    if (resumed === undefined) throw new Error('goal disappeared')
+    ctx.goals.block(
+      agent,
+      { id: resumed.id, revision: resumed.revision },
+      { code: 'validated-stop', message: 'Waiting for you: enter MFA' },
+    )
+    await sendDirect(agent, 'Check status')
+
+    expect(adapter.requests).toHaveLength(5)
+    expect(validatorPrompts).toHaveLength(2)
+    expect(validatorPrompts[1]).toContain('Check status')
+    expect(validatorPrompts[1]).not.toContain('I logged in; continue')
+    expect(validatorPrompts[1]).toContain(
+      'Recorded user-only dependency: Waiting for you: enter MFA',
+    )
+    expect(ctx.goals.get(agent)?.phase).toBe('blocked')
+    expect(ctx.goals.get(agent)?.blockedReason?.code).toBe('validated-stop')
   })
 })
