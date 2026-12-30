@@ -407,6 +407,44 @@ describe('Lane 2 round 2 review fixes', () => {
     expect(readIntents(world.stateDir)).toEqual([])
   })
 
+  it('pauses an intent-only task under blocked placement when Git is unavailable', async () => {
+    const failBindings = true
+    let gitAvailable = true
+    const baseGit = git()
+    const world = makeWorld({
+      configured: 'cluster',
+      git: async (cwd, args) => {
+        if (!gitAvailable) throw new Error('git unavailable')
+        return baseGit(cwd, args)
+      },
+      options: {
+        writeBindings: (stateDir, bindings) => {
+          if (failBindings) throw new Error('injected binding write failure')
+          stateModule.writeBindings(stateDir, bindings)
+        },
+      },
+    })
+    await world.host.start()
+    const task = world.schedule.tasks[0]
+    if (task === undefined) throw new Error('missing task')
+    expect(world.schedule.task(task.id)?.status).toBe('active')
+    expect(readBindings(world.stateDir)).toEqual([])
+    expect(readIntents(world.stateDir)).toHaveLength(1)
+
+    gitAvailable = false
+    world.fake.setService('automationPlacement', undefined)
+    await world.host.reconcile()
+    expect(world.schedule.task(task.id)?.status).toBe('paused')
+    expect(
+      world.schedule.edits.some((edit) => edit.action === 'update' && edit.patch.active === false),
+    ).toBe(true)
+    expect(world.schedule.tasks).toHaveLength(1)
+    expect(world.schedule.creates).toHaveLength(1)
+    expect(readBindings(world.stateDir)).toEqual([])
+    expect(readIntents(world.stateDir)).toHaveLength(1)
+    expect(failBindings).toBe(true)
+  })
+
   it('removes an owned task when the repository identity changes under an explicit old selection', async () => {
     const world = makeWorld({
       configured: 'cluster',

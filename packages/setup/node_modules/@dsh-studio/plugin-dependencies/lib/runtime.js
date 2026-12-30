@@ -492,6 +492,7 @@ export class DependenciesRuntime {
         }
         const deferredIntentRepos = new Set();
         const deferredIntentWorkspaces = new Set();
+        const deferredIntentTasks = new Map();
         if (catalog !== undefined) {
             const occupied = new Set(bindings.map((binding) => binding.taskId));
             for (const intent of [...intents]) {
@@ -519,6 +520,7 @@ export class DependenciesRuntime {
                     if (unavailable) {
                         deferredIntentRepos.add(intent.repoId);
                         deferredIntentWorkspaces.add(intent.workspaceId);
+                        deferredIntentTasks.set(candidate.id, candidate);
                         continue;
                     }
                     if (schedule === undefined)
@@ -645,6 +647,14 @@ export class DependenciesRuntime {
                     remaining.push(binding);
                 }
                 bindings = remaining;
+                for (const task of deferredIntentTasks.values()) {
+                    if (task.status !== 'active')
+                        continue;
+                    const outcome = await updateTask(schedule, task, { active: false }, this.log);
+                    if (outcome.kind === 'missing') {
+                        await clearMark(task.id);
+                    }
+                }
             }
             else {
                 this.log('Schedule service is unavailable; placement-blocked reconciliation cannot pause tasks');
