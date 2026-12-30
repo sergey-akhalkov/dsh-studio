@@ -8,11 +8,13 @@ import {
   hashPlanInputs,
   parseSpecReviewRecord,
   resolveEffectiveReviewState,
+  SessionOverlayTable,
   selectCallableReviewer,
   transitionOverlay,
 } from '../src/host/review-admission.ts'
 
 const temporary: string[] = []
+const tracked = ['design/approved/index.html']
 function tempChange(): string {
   const root = mkdtempSync(join(tmpdir(), 'dsh-openspec-admission-'))
   temporary.push(root)
@@ -33,7 +35,7 @@ afterEach(() => {
 })
 
 describe('plan input digest', () => {
-  it('allows only plan inputs and normalizes task checkboxes', () => {
+  it('allows only plan inputs, normalizes checkboxes and preserves all other bytes', () => {
     const base = new Map<string, string>([
       ['proposal.md', 'p'],
       ['design.md', 'd'],
@@ -62,11 +64,15 @@ describe('plan input digest', () => {
     const approvedChanged = new Map(base)
     approvedChanged.set('design/approved/index.html', '<html>changed</html>\n')
     expect(hashPlanInputs(approvedChanged)).not.toBe(digest)
+
+    const lineEndings = new Map(base)
+    lineEndings.set('tasks.md', '- [ ] 1.1 Do work\r\n')
+    expect(hashPlanInputs(lineEndings)).not.toBe(digest)
   })
 
-  it('reports incomplete plans and supports skip_specs', async () => {
+  it('reports incomplete plans, supports skip_specs and ignores untracked approved files', async () => {
     const root = tempChange()
-    const complete = await collectPlanInputs(root)
+    const complete = await collectPlanInputs(root, { trackedApproved: tracked })
     expect(complete.complete).toBe(true)
     expect([...complete.files.keys()]).toEqual([
       'design.md',
@@ -77,15 +83,21 @@ describe('plan input digest', () => {
     ])
 
     rmSync(join(root, 'tasks.md'))
-    const missing = await collectPlanInputs(root)
+    const missing = await collectPlanInputs(root, { trackedApproved: tracked })
     expect(missing.complete).toBe(false)
     expect(missing.missing).toContain('tasks.md')
 
     const noSpecs = tempChange()
     rmSync(join(noSpecs, 'specs'), { recursive: true, force: true })
     writeFileSync(join(noSpecs, '.openspec.yaml'), 'skip_specs: true\n')
-    const skipped = await collectPlanInputs(noSpecs)
+    const skipped = await collectPlanInputs(noSpecs, { trackedApproved: tracked })
     expect(skipped.complete).toBe(true)
+
+    const untracked = tempChange()
+    const clean = await collectPlanInputs(untracked, { trackedApproved: tracked })
+    writeFileSync(join(untracked, 'design', 'approved', 'scratch.html'), 'untracked\n')
+    const withScratch = await collectPlanInputs(untracked, { trackedApproved: tracked })
+    expect([...withScratch.files.keys()]).toEqual([...clean.files.keys()])
   })
 })
 
@@ -94,7 +106,7 @@ describe('review record parsing and canonical admission', () => {
     '- **Reviewer**: Codex\n- **Session**: spec-reviewer-1\n- **Reviewed commit**: abcdef1234567\n- **Verdict**: PASS\n'
   const findings = pass.replace('**Verdict**: PASS', '**Verdict**: FINDINGS')
 
-  it('parses current and non-pass records and rejects malformed records', () => {
+  it('parses records and requires reviewer, session, commit and verdict', () => {
     expect(parseSpecReviewRecord(pass)).toMatchObject({
       ok: true,
       verdict: 'PASS',
@@ -107,6 +119,11 @@ describe('review record parsing and canonical admission', () => {
     expect(parseSpecReviewRecord('- **Reviewer**: Codex\n- **Verdict**: MAYBE\n')).toMatchObject({
       ok: false,
     })
+    expect(
+      parseSpecReviewRecord(
+        '- **Reviewer**: Codex\n- **Reviewed commit**: abcdef1234567\n- **Verdict**: PASS\n',
+      ),
+    ).toMatchObject({ ok: false, reason: 'review record has no reviewer session' })
   })
 
   it('evaluates canonical states without consulting session availability', () => {
@@ -126,15 +143,40 @@ describe('review record parsing and canonical admission', () => {
     expect(evaluateCanonicalAdmission({ ...base, complete: false }).state).toBe('incomplete')
     expect(evaluateCanonicalAdmission({ ...base, record: null }).state).toBe('pending')
     expect(evaluateCanonicalAdmission({ ...base, record: findingsRecord }).state).toBe('findings')
+    expect(evaluateCanonicalAdmission({ ...base, record: findingsRecord }).reviewer).toBe('Codex')
     expect(evaluateCanonicalAdmission({ ...base, reviewedDigest: 'b'.repeat(64) }).state).toBe(
       'stale',
+    )
+    expect(evaluateCanonicalAdmission({ ...base, reviewedCommitResolved: false }).state).toBe(
+      'pending',
     )
     expect(evaluateCanonicalAdmission({ ...base, recordCommitted: false }).state).toBe('pending')
     expect(evaluateCanonicalAdmission(base).state).toBe('pass')
     expect(evaluateCanonicalAdmission({ ...base, record: invalidRecord }).state).toBe('pending')
+
+    const fallback = parseSpecReviewRecord(pass.replace('Codex', 'Claude'))
+    if (!fallback.ok) throw new Error('fallback fixture must parse')
+    expect(
+      evaluateCanonicalAdmission({ ...base, record: fallback, reviewedDigest: currentDigest }),
+    ).toMatchObject({ state: 'pass', reviewer: 'Claude' })
+
+    const original = new Map([
+      ['proposal.md', 'p'],
+      ['design.md', 'd'],
+      ['tasks.md', '- [ ] 1.1 Original\n'],
+    ])
+    const edited = new Map(original)
+    edited.set('tasks.md', '- [ ] 1.1 Changed text\n')
+    expect(
+      evaluateCanonicalAdmission({
+        ...base,
+        currentDigest: hashPlanInputs(edited),
+        reviewedDigest: hashPlanInputs(original),
+      }).state,
+    ).toBe('stale')
   })
 
-  it('uses session-effective reviewer availability and keeps overlays isolated', () => {
+  it('uses session-effective reviewer availability and isolates overlays', () => {
     expect(selectCallableReviewer('codex', (tool) => tool === 'subagent_claude_code')).toEqual({
       reviewer: 'claude',
       tool: 'subagent_claude_code',
@@ -157,5 +199,19 @@ describe('review record parsing and canonical admission', () => {
     expect(transitionOverlay('reviewing', 'cancel-review')).toBe('cancelled')
     expect(transitionOverlay('draft', 'retry-review')).toBe('reviewing')
     expect(transitionOverlay('cancelled', 'retry-review')).toBe('reviewing')
+    expect(transitionOverlay('draft', 'start-review')).toBe('draft')
+    expect(transitionOverlay('cancelled', 'start-review')).toBe('cancelled')
+
+    const overlays = new SessionOverlayTable()
+    overlays.transition('session-a', 'change-a', 'start-review')
+    overlays.transition('session-a', 'change-a', 'review-unavailable')
+    overlays.transition('session-b', 'change-a', 'start-review')
+    expect(overlays.get('session-a', 'change-a')).toBe('unavailable')
+    expect(overlays.get('session-b', 'change-a')).toBe('reviewing')
+    overlays.transition('session-a', 'change-a', 'discuss-draft')
+    expect(overlays.get('session-a', 'change-a')).toBe('draft')
+    expect(overlays.get('session-b', 'change-a')).toBe('reviewing')
+    overlays.clearChange('change-a')
+    expect(overlays.get('session-a', 'change-a')).toBeUndefined()
   })
 })

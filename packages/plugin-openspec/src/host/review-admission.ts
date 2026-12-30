@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import type { Dirent } from 'node:fs'
 import { readdir, readFile } from 'node:fs/promises'
@@ -55,6 +56,10 @@ export interface PlanInputCollection {
   readonly files: ReadonlyMap<string, Uint8Array>
 }
 
+export interface CollectPlanInputOptions {
+  readonly trackedApproved?: readonly string[]
+}
+
 export interface CallableReviewer {
   readonly reviewer: ReviewerId
   readonly tool: string
@@ -79,11 +84,7 @@ export function isPlanInputPath(path: string): boolean {
 
 /** Task checkboxes are bookkeeping; every other byte of tasks.md is plan text. */
 export function normalizeTasksContent(content: string): string {
-  return content
-    .replace(/\r\n?/gu, '\n')
-    .split('\n')
-    .map((line) => line.replace(/^(\s*[-*]\s+)\[[ xX]\](?=\s)/u, '$1[ ]'))
-    .join('\n')
+  return content.replace(/^([ \t]*[-*][ \t]+)\[[ xX]\](?=[ \t])/gmu, '$1[ ]')
 }
 
 export function hashPlanInputs(files: ReadonlyMap<string, Uint8Array | string>): string {
@@ -143,8 +144,30 @@ async function readOptional(file: string): Promise<Uint8Array | undefined> {
   }
 }
 
+function gitTrackedApproved(changeDir: string): Promise<string[] | null> {
+  return new Promise((resolve) => {
+    execFile(
+      'git',
+      ['-C', changeDir, 'ls-files', '-z', '--', 'design/approved'],
+      { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 },
+      (error, stdout) => {
+        if (error) resolve(null)
+        else
+          resolve(
+            String(stdout)
+              .split('\0')
+              .filter((entry) => entry !== ''),
+          )
+      },
+    )
+  })
+}
+
 /** Read the allowlisted plan inputs from a working tree. */
-export async function collectPlanInputs(changeDir: string): Promise<PlanInputCollection> {
+export async function collectPlanInputs(
+  changeDir: string,
+  options: CollectPlanInputOptions = {},
+): Promise<PlanInputCollection> {
   let skipSpecs = false
   try {
     const metadata = parseYaml(await readFile(join(changeDir, '.openspec.yaml'), 'utf8')) as unknown
@@ -167,7 +190,12 @@ export async function collectPlanInputs(changeDir: string): Promise<PlanInputCol
     const value = await readOptional(join(changeDir, path))
     if (value !== undefined) files.set(path, value)
   }
-  const approved = await listFiles(changeDir, 'design/approved', () => true)
+  const trackedApproved = new Set(
+    options.trackedApproved ?? (await gitTrackedApproved(changeDir)) ?? [],
+  )
+  const approved = (await listFiles(changeDir, 'design/approved', () => true)).filter((path) =>
+    trackedApproved.has(path),
+  )
   for (const path of approved) {
     const value = await readOptional(join(changeDir, path))
     if (value !== undefined) files.set(path, value)
@@ -202,10 +230,14 @@ export function parseSpecReviewRecord(text: string): ReviewRecordParse {
   if (reviewedCommit === undefined || !/^[0-9a-f]{7,40}$/iu.test(reviewedCommit)) {
     return { ok: false, reason: 'review record has no valid reviewed commit' }
   }
+  const session = fields.get('session')
+  if (session === undefined || session.trim() === '') {
+    return { ok: false, reason: 'review record has no reviewer session' }
+  }
   return {
     ok: true,
     reviewer,
-    session: fields.get('session') ?? null,
+    session,
     reviewedCommit: reviewedCommit.toLowerCase(),
     verdict,
     findings: fields.get('findings') ?? fields.get('blocking findings') ?? null,
@@ -278,7 +310,7 @@ export function transitionOverlay(
 ): SessionReviewOverlay | undefined {
   switch (action) {
     case 'start-review':
-      return 'reviewing'
+      return current === undefined || current === 'reviewing' ? 'reviewing' : current
     case 'review-unavailable':
       return current === 'reviewing' || current === undefined ? 'unavailable' : current
     case 'discuss-draft':
@@ -292,5 +324,37 @@ export function transitionOverlay(
         current === undefined
         ? 'reviewing'
         : current
+  }
+}
+
+/** Per-session overlay table; a change's overlay in one session never touches another. */
+export class SessionOverlayTable {
+  readonly #overlays = new Map<string, SessionReviewOverlay>()
+
+  static #key(sessionId: string, change: string): string {
+    return `${sessionId}\0${change}`
+  }
+
+  get(sessionId: string, change: string): SessionReviewOverlay | undefined {
+    return this.#overlays.get(SessionOverlayTable.#key(sessionId, change))
+  }
+
+  transition(
+    sessionId: string,
+    change: string,
+    action: OverlayAction,
+  ): SessionReviewOverlay | undefined {
+    const key = SessionOverlayTable.#key(sessionId, change)
+    const next = transitionOverlay(this.#overlays.get(key), action)
+    if (next === undefined) this.#overlays.delete(key)
+    else this.#overlays.set(key, next)
+    return next
+  }
+
+  clearChange(change: string): void {
+    const suffix = `\0${change}`
+    for (const key of [...this.#overlays.keys()]) {
+      if (key.endsWith(suffix)) this.#overlays.delete(key)
+    }
   }
 }
