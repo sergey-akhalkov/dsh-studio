@@ -1,5 +1,6 @@
 import { type ApprovalOutcomeLike, type ApprovalRequestLike, type AskUserQuestionAnswerLike, type AskUserQuestionRequestLike, type BridgeLogger, type FileUploadsLike, type SessionControllerLike, type SessionEventLike, type SessionLike, type SessionsLike, type SessionTitleLike, type SpeechToTextLike } from '../surfaces.js';
 import { ConnectorInteractions, type HubRpc } from './connector-interactions.js';
+import type { EventRecoveryStatus, EventRecoveryStore } from './event-recovery.js';
 import type { ConnectorCreateRequest, ConnectorCreateResult, ConnectorMedia, ConnectorPromptResult, ConnectorStatus, ConnectorStopResult, MeshSessionRow } from './protocol.js';
 interface ColdSnapshot {
     readonly session: {
@@ -51,6 +52,7 @@ export interface ConnectorPromptRequest {
     readonly text?: string;
     readonly media?: ConnectorMedia;
 }
+export declare const CONNECTOR_EVENT_OVERFLOW_POLICY: "drop-oldest";
 /** Connector options supplied by the mesh plugin entry. */
 export interface ConnectorOptions {
     readonly nodeId: string;
@@ -75,6 +77,7 @@ export interface ConnectorOptions {
     readonly now?: () => number;
     readonly logger?: BridgeLogger;
     readonly interactions?: ConnectorInteractions;
+    readonly recovery?: EventRecoveryStore;
 }
 /** Every machine runs this service; it never calls Telegram and never decides a relayed prompt itself. */
 export declare class Connector {
@@ -89,11 +92,23 @@ export declare class Connector {
     private readonly activeTurns;
     private readonly typingSentAt;
     private readonly typingInFlight;
+    private lastWriteError;
+    private writeFailures;
+    private eventQueueOverflowed;
     private ticking;
     private stopped;
     constructor(options: ConnectorOptions);
     private caller;
     private save;
+    recoveryStatus(): {
+        readonly eventCount: number;
+        readonly eventMaximum: number;
+        readonly eventOverflowPolicy: typeof CONNECTOR_EVENT_OVERFLOW_POLICY;
+        readonly eventQueueOverflowed: boolean;
+        readonly writeFailures: number;
+        readonly lastWriteError?: string;
+        readonly recovery?: EventRecoveryStatus;
+    };
     /** Current local capabilities advertised to the Hub picker. */
     status(): ConnectorStatus;
     /** Async capabilities include the preset roster when the Host exposes it. */

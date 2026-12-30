@@ -210,9 +210,110 @@ function directAnswer(questionId: string, label: string): MeshQuestionAnswer {
   return { answers: [{ id: questionId, selected: [label] }] }
 }
 
+function supersededDuplicate(
+  state: HubState,
+  duplicate: HubTopic,
+  authoritative?: HubTopic,
+): HubTopic[] {
+  if (duplicate.threadId === undefined) return [...(state.supersededTopics ?? [])]
+  const threadId = duplicate.threadId
+  const existing = (state.supersededTopics ?? []).filter(
+    (topic) =>
+      !(
+        topic.nodeId === duplicate.nodeId &&
+        topic.sessionId === duplicate.sessionId &&
+        topic.threadId === threadId
+      ),
+  )
+  const by = authoritative?.threadId ?? duplicate.supersededByThreadId
+  const record: HubTopic = {
+    ...duplicate,
+    state: 'superseded',
+    ...(by === undefined ? {} : { supersededByThreadId: by }),
+  }
+  return [...existing, record].sort(
+    (left, right) =>
+      left.nodeId.localeCompare(right.nodeId) ||
+      left.sessionId.localeCompare(right.sessionId) ||
+      (left.threadId ?? 0) - (right.threadId ?? 0),
+  )
+}
+
+/**
+ * Existing committed bindings win over emergency bindings. Between emergency
+ * bindings, fixed roster priority then node id and journal sequence decide.
+ */
+function compareTopicOrigin(left: HubTopic, right: HubTopic): number {
+  const leftCommitted = left.originNodeId === undefined
+  const rightCommitted = right.originNodeId === undefined
+  if (leftCommitted !== rightCommitted) return leftCommitted ? -1 : 1
+  if (leftCommitted && rightCommitted) return 0
+  return (
+    (left.originPriority ?? Number.MAX_SAFE_INTEGER) -
+      (right.originPriority ?? Number.MAX_SAFE_INTEGER) ||
+    (left.originNodeId ?? '').localeCompare(right.originNodeId ?? '') ||
+    (left.originSeq ?? 0) - (right.originSeq ?? 0) ||
+    (left.originCommandId ?? '').localeCompare(right.originCommandId ?? '')
+  )
+}
+
+function bindTopic(state: HubState, incoming: HubTopic): HubState {
+  const key = topicKey(incoming.nodeId, incoming.sessionId)
+  const current = state.topics[key]
+  if (current === undefined) {
+    return { ...state, topics: { ...state.topics, [key]: incoming } }
+  }
+  if (current.threadId === undefined) {
+    if (incoming.threadId !== undefined) {
+      return {
+        ...state,
+        topics: { ...state.topics, [key]: incoming },
+        ...(current.state === 'unknown' && incoming.state === undefined
+          ? {
+              supersededTopics: supersededDuplicate(
+                state,
+                { ...current, state: 'superseded' },
+                incoming,
+              ),
+            }
+          : {}),
+      }
+    }
+    if (incoming.threadId === undefined && incoming.state !== undefined) {
+      return { ...state, topics: { ...state.topics, [key]: { ...current, ...incoming } } }
+    }
+    return state
+  }
+  if (incoming.threadId === undefined) {
+    // A creating/unknown marker never displaces a bound topic.
+    return state
+  }
+  if (current.threadId === incoming.threadId) {
+    return { ...state, topics: { ...state.topics, [key]: { ...current, ...incoming } } }
+  }
+  if (compareTopicOrigin(incoming, current) < 0) {
+    return {
+      ...state,
+      topics: {
+        ...state.topics,
+        [key]: {
+          ...incoming,
+          supersededByThreadId: undefined,
+        },
+      },
+      supersededTopics: supersededDuplicate(state, current, incoming),
+    }
+  }
+  return {
+    ...state,
+    supersededTopics: supersededDuplicate(state, incoming, current),
+  }
+}
+
 /** Apply one committed command without side effects or wall-clock reads. */
 export function applyHubCommand(previous: HubState, command: HubCommand): HubState {
-  let state = previous
+  let state: HubState =
+    previous.supersededTopics === undefined ? { ...previous, supersededTopics: [] } : previous
   switch (command.type) {
     case 'tg.receive': {
       const firstId = command.updates[0]?.update_id
@@ -267,13 +368,7 @@ export function applyHubCommand(previous: HubState, command: HubCommand): HubSta
     case 'hub.unbind':
       return { ...state, boundChatId: undefined, boundOwnerId: undefined }
     case 'topic.bind':
-      return {
-        ...state,
-        topics: {
-          ...state.topics,
-          [topicKey(command.topic.nodeId, command.topic.sessionId)]: command.topic,
-        },
-      }
+      return bindTopic(state, command.topic)
     case 'topic.patch': {
       const key = topicKey(command.nodeId, command.sessionId)
       const current = state.topics[key]
@@ -287,6 +382,14 @@ export function applyHubCommand(previous: HubState, command: HubCommand): HubSta
           : { pinnedMessageId: command.pinnedMessageId }),
       }
       return { ...state, topics: { ...state.topics, [key]: updated } }
+    }
+    case 'topic.abandon': {
+      const key = topicKey(command.nodeId, command.sessionId)
+      const current = state.topics[key]
+      if (current === undefined || current.threadId !== undefined) return state
+      const topics = { ...state.topics }
+      delete topics[key]
+      return { ...state, topics }
     }
     case 'actions.register': {
       const merged = { ...state.actions, ...command.actions }
@@ -409,15 +512,35 @@ export function applyHubCommand(previous: HubState, command: HubCommand): HubSta
       const staleIds = new Set(stale.map((item) => item.id))
       let attention = [...state.attention]
       for (const item of stale) {
+        if (attention.some((entry) => entry.id === `delivery:${item.id}`)) continue
         attention.push({
           id: `delivery:${item.id}`,
-          kind: 'unknown',
+          kind: command.retryUnknown ? 'unknown' : 'unknown',
           nodeId: item.claimedBy ?? 'hub',
-          text: 'Delivery outcome unknown after leader change',
+          text: command.retryUnknown
+            ? 'Delivery outcome unknown after leader change; retry scheduled'
+            : 'Delivery outcome unknown after leader change',
           createdAt: item.createdAt,
         })
       }
       attention = attention.slice(-MAX_ATTENTION)
+      if (command.retryUnknown) {
+        return {
+          ...state,
+          attention,
+          outbox: state.outbox.map((item) =>
+            staleIds.has(item.id)
+              ? {
+                  ...item,
+                  status: 'pending' as const,
+                  claimedBy: undefined,
+                  claimedTerm: undefined,
+                  claimedEpoch: undefined,
+                }
+              : item,
+          ),
+        }
+      }
       return {
         ...state,
         attention,

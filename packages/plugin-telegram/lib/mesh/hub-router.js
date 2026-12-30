@@ -76,9 +76,26 @@ export function classifyHubMessage(message, context) {
     if (!bound)
         return { kind: 'ignore' };
     const threadId = message.message_thread_id;
+    if (threadId !== undefined) {
+        const superseded = (context.state.supersededTopics ?? []).find((item) => item.threadId === threadId);
+        if (superseded !== undefined) {
+            const authoritative = context.state.topics[topicKey(superseded.nodeId, superseded.sessionId)];
+            return {
+                kind: 'superseded',
+                nodeId: superseded.nodeId,
+                sessionId: superseded.sessionId,
+                threadId,
+                ...(authoritative?.threadId === undefined
+                    ? {}
+                    : { authoritativeThreadId: authoritative.threadId }),
+            };
+        }
+    }
     const topic = threadId === undefined
         ? undefined
-        : Object.values(context.state.topics).find((item) => item.threadId === threadId);
+        : Object.values(context.state.topics).find((item) => item.threadId === threadId &&
+            item.state !== 'superseded' &&
+            (item.state === undefined || item.state === 'active'));
     if (text === undefined) {
         const media = telegramMediaOf(message);
         if (media === undefined)
@@ -348,7 +365,7 @@ export function renderInteractionOutcome(interaction) {
 export function topicForThread(state, threadId) {
     if (threadId === undefined)
         return undefined;
-    return Object.values(state.topics).find((topic) => topic.threadId === threadId);
+    return Object.values(state.topics).find((topic) => topic.threadId === threadId && topic.state !== 'superseded');
 }
 /** Whether a reply destination belongs to the given session. */
 export function threadMatchesSession(state, nodeId, sessionId, threadId) {

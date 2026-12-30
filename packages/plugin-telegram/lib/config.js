@@ -5,6 +5,7 @@ export const DEFAULT_CONFIG = {
     pollTimeoutSec: 30,
     approvalWaitMs: 120_000,
     questionTtlMs: 900_000,
+    failoverTimeoutMs: 300_000,
 };
 /** Node's maximum timer delay; a longer `setTimeout` fires immediately. */
 export const MAX_TIMER_MS = 2_147_483_647;
@@ -61,6 +62,7 @@ export function resolveConfig(config) {
             pollTimeoutSec: Math.min(60, positiveInteger(value.pollTimeoutSec, DEFAULT_CONFIG.pollTimeoutSec)),
             approvalWaitMs: Math.min(MAX_TIMER_MS, positiveInteger(value.approvalWaitMs, DEFAULT_CONFIG.approvalWaitMs)),
             questionTtlMs: Math.min(MAX_TIMER_MS, positiveInteger(value.questionTtlMs, DEFAULT_CONFIG.questionTtlMs)),
+            failoverTimeoutMs: Math.min(MAX_TIMER_MS, positiveInteger(value.failoverTimeoutMs, DEFAULT_CONFIG.failoverTimeoutMs)),
         },
     };
 }
@@ -124,6 +126,12 @@ const configSchema = z.object({
         .max(MAX_TIMER_MS)
         .step(1)
         .description('How long an actionable question stays answerable'),
+    failoverTimeoutMs: z
+        .number()
+        .min(1)
+        .max(MAX_TIMER_MS)
+        .step(1)
+        .description('Quorum-absence timeout before emergency Hub ownership'),
     mesh: z
         .any()
         .description('Omit for automatic LAN mesh, or set an object for static certificate mesh'),

@@ -20,7 +20,9 @@ native settings page; saving uses the profile configuration editor and restarts 
 The default **automatic LAN mesh** runs every Host as a Connector + Raft voter + standby Hub. One
 configured Hub discovers enabled PCs on the LAN and offers them in Telegram; selected PCs receive the
 bot token, owner/chat ids and cluster roster encrypted and join as full Hub candidates through Raft
-joint consensus. One quorum-elected leader with a renewable lease is the only Telegram consumer.
+joint consensus. While a Raft quorum exists, one elected leader with a renewable lease is the only
+Telegram consumer; at every voter count an emergency Hub takes over after the configured timeout
+without an active quorum leader, as described under **Emergency Hub ownership** below.
 Topics are quiet by default: a completed turn sends one completion with its final assistant reply
 rendered as Telegram HTML, while intermediate assistant text and GUI prompt echoes stay suppressed.
 `/verbose` in a topic restores constant streaming and the quoted `You:` echo of direct GUI prompts
@@ -75,17 +77,18 @@ Hub in Telegram. Old `.dsh-setup-telegram.json` local-bridge state is unused; me
 
 ## Configuration
 
-| Key              | Default       | Meaning                                                                                                      |
-| ---------------- | ------------- | ------------------------------------------------------------------------------------------------------------ |
-| `enabled`        | omitted       | Optional switch; omit it. The setup enables the row, and an explicit `false` keeps the plugin inert          |
-| `token`          | —             | Bot token from @BotFather; machine-local                                                                     |
-| `ownerId`        | —             | Numeric Telegram user id of the only human member                                                            |
-| `chatId`         | —             | Numeric private forum group id (negative)                                                                    |
-| `instanceId`     | computer name | Machine-local node name, 1–64 letters, digits, `.`, `_`, or `-`; derived from the computer name when omitted |
-| `pollTimeoutSec` | `30`          | `getUpdates` long-poll timeout, capped at 60; the mesh hub uses at most 10                                   |
-| `approvalWaitMs` | `120000`      | Bounded approval wait before the fail-closed outcome; clamped to 2147483647 ms                               |
-| `questionTtlMs`  | `900000`      | How long an actionable question message stays answerable; clamped to 2147483647 ms                           |
-| `mesh`           | automatic     | Omit for automatic LAN mesh; an object selects static certificate mesh                                       |
+| Key                 | Default       | Meaning                                                                                                                |
+| ------------------- | ------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `enabled`           | omitted       | Optional switch; omit it. The setup enables the row, and an explicit `false` keeps the plugin inert                    |
+| `token`             | —             | Bot token from @BotFather; machine-local                                                                               |
+| `ownerId`           | —             | Numeric Telegram user id of the only human member                                                                      |
+| `chatId`            | —             | Numeric private forum group id (negative)                                                                              |
+| `instanceId`        | computer name | Machine-local node name, 1–64 letters, digits, `.`, `_`, or `-`; derived from the computer name when omitted           |
+| `pollTimeoutSec`    | `30`          | `getUpdates` long-poll timeout, capped at 60; the mesh hub uses at most 10                                             |
+| `approvalWaitMs`    | `120000`      | Bounded approval wait before the fail-closed outcome; clamped to 2147483647 ms                                         |
+| `questionTtlMs`     | `900000`      | How long an actionable question message stays answerable; clamped to 2147483647 ms                                     |
+| `failoverTimeoutMs` | `300000`      | Quorum-absence timeout before emergency Hub ownership; also accepted as `mesh.failoverTimeoutMs` in static mesh config |
+| `mesh`              | automatic     | Omit for automatic LAN mesh; an object selects static certificate mesh                                                 |
 
 Without a token, owner id, or chat id an enabled plugin makes no Telegram request: it advertises
 itself as joinable on the LAN. `mesh: false` is rejected as a removed mode.
@@ -162,3 +165,92 @@ valid lease polls Telegram and sends messages. Incoming Telegram pages and outgo
 recorded in Raft. A leader change fenced in-flight calls and leaves old `sending` items marked
 unknown in `/inbox` instead of resending them. The security model, profile override, firewall ports,
 shared-token limits, failover, and the unbounded Raft log live in `src/host/`.
+
+## Emergency Hub ownership
+
+The Telegram Hub follows the shared capability-failover policy in `@dsh-studio/mesh-core`
+(`telegram-hub` capability):
+
+- While a Raft quorum exists, the active Raft leader owns the Hub. One voter runs directly without
+  waiting for a peer. Multi-voter voters start a quorum-absence timer at startup or when an active
+  quorum leader disappears; only authenticated contact with an active quorum leader cancels it, and
+  peer contact never resets the timer.
+- After `failoverTimeoutMs` (default five minutes) without an active quorum leader, emergency
+  ownership is enabled at every voter count. Reachable permitted voters select one emergency owner
+  by fixed roster priority with node-id tie-break; lower-priority reachable voters yield before
+  serving, a single available voter selects itself, and a connected minority still activates after
+  the timeout. A leader that loses quorum stops control-plane authority immediately and waits the
+  full timeout before emergency activation.
+- Emergency ownership is capability-scoped: it is the limited `cluster-mesh` exception for the
+  Telegram Hub and grants no membership, trust, owner-proof, orchestration or Raft control-plane
+  authority. Raft election, majority quorum, lease fencing and control-plane mutations remain
+  unchanged and strict. The Hub opens no public inbound Telegram webhook or HTTP listener; polling
+  is outbound only. Connector `hub.*` RPCs route to the current capability owner over the existing
+  authenticated mesh.
+- A node returning after an absence longer than the timeout checks known peers and the current Hub
+  owner before calling `getUpdates` or sending anything. If a newer or current owner exists it
+  becomes a follower, synchronizes durable state and remains unable to poll or send until normal
+  ownership rules select it again. Absence uses persisted wall-clock time, so a reboot does not
+  reset it.
+
+### Durable emergency journal
+
+Emergency Hub work is staged in an atomically written local journal under the mesh state directory
+(`hub-emergency-<nodeId>.json`). The effective Hub state is the locally applied Raft state plus an
+ordered overlay of journal commands reduced deterministically. The journal records received
+Telegram updates and the confirmed offset (updates are persisted before the offset advances),
+accepted Connector events, outbound items and outcomes, topics and superseded topic records,
+interactions, actions, drafts, attention and all Hub commands. A crash restores the same overlay
+and pending work.
+
+Notifications whose external outcome is unknown are retried after reload and may be delivered more
+than once; staged commands are not re-executed blindly because target-session PCs execute commands
+idempotently by stable request id and return the recorded outcome (or keep the command pending when
+the target PC is offline). When quorum returns or another owner appears, the emergency owner stops
+Telegram I/O and replays its staged journal into Raft in deterministic identity/sequence order
+before normal ownership resumes, without overwriting unconfirmed work. Durable journal write
+failures are reported explicitly instead of advancing state.
+
+### Topics across partitions
+
+Saved topic bindings are reused. A missing topic is persisted as `creating` before Telegram topic
+creation and as `active` with its thread id afterwards; an unknown creation outcome is recorded as
+`unknown` and is never retried blindly. There is no General-topic fallback: when no owner exists or
+a topic cannot be bound, notifications and commands wait instead of posting to General.
+
+Concurrent emergency Hubs in isolated partitions may create duplicate topics for one root session.
+Reconciliation selects one deterministic authoritative binding: an existing committed binding wins;
+otherwise journal replay priority (fixed roster priority) with node-id tie-break decides. Superseded
+bindings remain visible as non-authoritative recovery records, receive no future messages, and
+inbound text in them is rejected with a notice directing the owner to the authoritative topic.
+
+### Event and delivery-receipt recovery
+
+Each Connector also persists a bounded durable copy of its events and delivery receipts in
+`event-recovery-<nodeId>.json`. Events, outbound message parts and receipts have stable identifiers
+and are copied asynchronously over the authenticated mesh to trusted peers while reachable; copies
+merge strictly by identifier rather than by whole-state replacement. An event is retained until
+delivery is confirmed or a terminal outcome is recorded. A replacement owner delivers only events
+whose durable copy reached an available trusted peer (including its own durable store), and a
+receipt prevents a later owner from sending the same notification again. Commands never migrate:
+they stay owned by the target-session PC and return pending/unavailable when it is offline.
+
+Queue bounds and write failures are explicit. The local Connector event queue is capped at 2000
+entries with a declared `drop-oldest` policy and logs an overflow warning; the recovery store is
+bounded (default 2000 events) with a declared `reject-newest` policy, reports overflow and durable
+write failures through `emergencyStatus()` / `recoveryStatus()` and logs them instead of claiming
+durable storage.
+
+### Partition limitation and Telegram conflicts
+
+During a network partition each isolated connected component can run its own emergency Hub, so two
+Hubs can poll the same bot token. This can cause `getUpdates` `409 Conflict` responses (the Hub
+backs off and consumes no updates while exposing the conflict state), duplicate notifications, lost
+updates, duplicate topics and divergent interactions. Returning-node yield resolves authority only
+after reconnection and cannot undo concurrent external effects. Strict single-consumer safety under
+every partition requires an external arbiter or a single external Telegram gateway, which this
+capability does not claim.
+
+`telegram_send_file` works under the emergency ownership lease: file bytes still stream in bounded
+chunks and are sent only under the active ownership lease, never stored in Raft or the outbox. An
+ownership change during transfer fails the tool cleanly with no partial file and no retry.

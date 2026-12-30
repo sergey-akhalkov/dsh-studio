@@ -71,6 +71,12 @@ export type HubMessageAction = {
     readonly kind: 'general-text';
     readonly text: string;
 } | {
+    readonly kind: 'superseded';
+    readonly nodeId: string;
+    readonly sessionId: string;
+    readonly threadId: number;
+    readonly authoritativeThreadId?: number;
+} | {
     readonly kind: 'unsupported';
 };
 /** Classify one Telegram message for the mesh Hub. */

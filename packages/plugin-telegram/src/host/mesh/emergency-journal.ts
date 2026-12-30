@@ -1,0 +1,421 @@
+/** Durable emergency Hub journal: staged Hub commands over locally applied Raft state. */
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { applyHubCommand } from './model.js'
+import { emptyHubState, type HubCommand, type HubState } from './protocol.js'
+
+export type EmergencyJournalErrorCode =
+  | 'durable-state-unavailable'
+  | 'durable-write-failed'
+  | 'invalid-journal'
+
+export class EmergencyJournalError extends Error {
+  readonly code: EmergencyJournalErrorCode
+  constructor(code: EmergencyJournalErrorCode, message: string, options?: { cause?: unknown }) {
+    super(message, options)
+    this.name = 'EmergencyJournalError'
+    this.code = code
+  }
+}
+
+export interface EmergencyJournalFs {
+  exists(path: string): boolean
+  readFile(path: string): string
+  writeFile(path: string, data: string): void
+  rename(source: string, target: string): void
+}
+
+const defaultFs: EmergencyJournalFs = {
+  exists: existsSync,
+  readFile: (path) => readFileSync(path, 'utf8'),
+  writeFile: (path, data) => writeFileSync(path, data, 'utf8'),
+  rename: renameSync,
+}
+
+export interface EmergencyJournalCommand {
+  readonly id: string
+  readonly seq: number
+  readonly recordedAt: number
+  readonly status: 'staged' | 'confirmed'
+  readonly command: HubCommand
+}
+
+export interface EmergencyJournalDocument {
+  readonly schema: 1
+  readonly nodeId: string
+  readonly nextSeq: number
+  readonly confirmedOffset: number
+  readonly state: HubState
+  readonly updates: HubState['pendingUpdates']
+  readonly events: HubState['pendingEvents']
+  readonly outbox: HubState['outbox']
+  readonly completedOutboxIds: HubState['completedOutboxIds']
+  readonly topics: HubState['topics']
+  readonly supersededTopics: HubState['supersededTopics']
+  readonly interactions: HubState['interactions']
+  readonly actions: HubState['actions']
+  readonly drafts: HubState['drafts']
+  readonly attention: HubState['attention']
+  readonly commands: readonly EmergencyJournalCommand[]
+}
+
+export interface EmergencyJournalOptions {
+  readonly stateDir: string
+  readonly nodeId: string
+  readonly filename?: string
+  readonly now?: () => number
+  readonly fs?: EmergencyJournalFs
+  readonly topicPriority?: (nodeId: string) => number
+}
+
+export interface EmergencyJournalStatus {
+  readonly nodeId: string
+  readonly path: string
+  readonly healthy: boolean
+  readonly loadError?: string
+  readonly lastWriteError?: string
+  readonly writeFailures: number
+  readonly pendingCommands: number
+  readonly totalCommands: number
+  readonly confirmedOffset: number
+}
+
+export interface EmergencyJournalSnapshot extends EmergencyJournalStatus {
+  readonly state: HubState
+  readonly commands: readonly EmergencyJournalCommand[]
+}
+
+export function compareJournalCommands(
+  left: EmergencyJournalCommand,
+  right: EmergencyJournalCommand,
+): number {
+  return left.id.localeCompare(right.id) || left.seq - right.seq
+}
+
+function documentFrom(
+  nodeId: string,
+  nextSeq: number,
+  commands: readonly EmergencyJournalCommand[],
+  state: HubState,
+): EmergencyJournalDocument {
+  return {
+    schema: 1,
+    nodeId,
+    nextSeq,
+    confirmedOffset: state.telegramFetchOffset ?? 0,
+    state,
+    updates: state.pendingUpdates,
+    events: state.pendingEvents,
+    outbox: state.outbox,
+    completedOutboxIds: state.completedOutboxIds,
+    topics: state.topics,
+    supersededTopics: state.supersededTopics,
+    interactions: state.interactions,
+    actions: state.actions,
+    drafts: state.drafts,
+    attention: state.attention,
+    commands,
+  }
+}
+
+function validCommandRecord(value: unknown): value is EmergencyJournalCommand {
+  if (typeof value !== 'object' || value === null) return false
+  const record = value as Record<string, unknown>
+  if (typeof record.id !== 'string' || record.id === '') return false
+  if (typeof record.seq !== 'number' || !Number.isSafeInteger(record.seq) || record.seq < 1)
+    return false
+  if (typeof record.recordedAt !== 'number') return false
+  if (record.status !== 'staged' && record.status !== 'confirmed') return false
+  const command = record.command
+  if (typeof command !== 'object' || command === null) return false
+  return typeof (command as { type?: unknown }).type === 'string'
+}
+
+export function emergencyJournalPath(stateDir: string, nodeId: string): string {
+  return join(stateDir, `hub-emergency-${nodeId}.json`)
+}
+
+/** Atomic local command journal with a deterministic reducer overlay over Raft state. */
+export class EmergencyJournal {
+  readonly nodeId: string
+  readonly path: string
+  private readonly now: () => number
+  private readonly fs: EmergencyJournalFs
+  private topicPriority: ((nodeId: string) => number) | undefined
+  private records: EmergencyJournalCommand[] = []
+  private nextSeq = 1
+  private revision = 0
+  private cachedBase: HubState | undefined
+  private cachedRevision = -1
+  private cachedState: HubState | undefined
+  private healthy = true
+  private loadError: string | undefined
+  private lastWriteError: string | undefined
+  private writeFailures = 0
+  private tempCounter = 0
+  private materialized: HubState | undefined
+
+  constructor(options: EmergencyJournalOptions) {
+    this.nodeId = options.nodeId
+    this.now = options.now ?? Date.now
+    this.fs = options.fs ?? defaultFs
+    this.topicPriority = options.topicPriority
+    this.path = options.filename ?? emergencyJournalPath(options.stateDir, options.nodeId)
+    this.load()
+  }
+
+  private load(): void {
+    try {
+      if (!this.fs.exists(this.path)) return
+      const parsed: unknown = JSON.parse(this.fs.readFile(this.path))
+      if (typeof parsed !== 'object' || parsed === null)
+        throw new Error('emergency journal must be an object')
+      const doc = parsed as Record<string, unknown>
+      if (doc.schema !== 1) throw new Error('emergency journal schema is unsupported')
+      if (doc.nodeId !== this.nodeId) throw new Error('emergency journal node id does not match')
+      if (typeof doc.nextSeq !== 'number' || !Number.isSafeInteger(doc.nextSeq) || doc.nextSeq < 1)
+        throw new Error('emergency journal nextSeq is invalid')
+      if (!Array.isArray(doc.commands)) throw new Error('emergency journal commands are missing')
+      if (!doc.commands.every(validCommandRecord))
+        throw new Error('emergency journal contains an invalid command record')
+      this.records = [...(doc.commands as EmergencyJournalCommand[])]
+      const highestSeq = this.records.reduce((max, record) => Math.max(max, record.seq), 0)
+      this.nextSeq = Math.max(doc.nextSeq, highestSeq + 1)
+      if (typeof doc.state === 'object' && doc.state !== null)
+        this.materialized = doc.state as HubState
+      this.revision += 1
+    } catch (error) {
+      this.healthy = false
+      this.loadError = error instanceof Error ? error.message : 'invalid emergency journal'
+    }
+  }
+
+  setTopicPriority(priority: (nodeId: string) => number): void {
+    this.topicPriority = priority
+  }
+
+  get isHealthy(): boolean {
+    return this.healthy
+  }
+
+  get pendingCount(): number {
+    return this.records.reduce((count, record) => count + (record.status === 'staged' ? 1 : 0), 0)
+  }
+
+  get totalCount(): number {
+    return this.records.length
+  }
+
+  pendingCommands(): readonly EmergencyJournalCommand[] {
+    return this.records.filter((record) => record.status === 'staged').sort(compareJournalCommands)
+  }
+
+  allCommands(): readonly EmergencyJournalCommand[] {
+    return [...this.records].sort(compareJournalCommands)
+  }
+
+  private enrich(command: HubCommand, id: string, seq: number): HubCommand {
+    if (command.type !== 'topic.bind') return command
+    if (command.topic.originNodeId !== undefined) return command
+    const priority = this.topicPriority?.(this.nodeId)
+    return {
+      ...command,
+      topic: {
+        ...command.topic,
+        originNodeId: this.nodeId,
+        ...(priority === undefined ? {} : { originPriority: priority }),
+        originSeq: command.topic.originSeq ?? seq,
+        originCommandId: command.topic.originCommandId ?? id,
+      },
+    }
+  }
+
+  stateFor(baseState: HubState): HubState {
+    if (this.cachedBase === baseState && this.cachedRevision === this.revision && this.cachedState)
+      return this.cachedState
+    let state: HubState =
+      baseState.supersededTopics === undefined ? { ...baseState, supersededTopics: [] } : baseState
+    for (const record of this.pendingCommands()) state = applyHubCommand(state, record.command)
+    this.cachedBase = baseState
+    this.cachedRevision = this.revision
+    this.cachedState = state
+    return state
+  }
+
+  private atomicPersist(document: EmergencyJournalDocument): void {
+    const directory = dirname(this.path)
+    mkdirSync(directory, { recursive: true })
+    this.tempCounter += 1
+    const temporary = `${this.path}.${process.pid}.${this.tempCounter}.tmp`
+    const data = `${JSON.stringify(document, null, 2)}\n`
+    this.fs.writeFile(temporary, data)
+    this.fs.rename(temporary, this.path)
+  }
+
+  /** Stages one command only after its overlay state is durable. */
+  stage(
+    command: HubCommand,
+    baseState: HubState,
+    options: { readonly id?: string; readonly seq?: number; readonly recordedAt?: number } = {},
+  ): EmergencyJournalCommand {
+    if (!this.healthy)
+      throw new EmergencyJournalError(
+        'durable-state-unavailable',
+        `emergency journal is unavailable: ${this.loadError ?? 'load failed'}`,
+      )
+    const existingIds = new Set(this.records.map((record) => record.id))
+    if (options.id !== undefined && existingIds.has(options.id)) {
+      const existing = this.records.find((record) => record.id === options.id)
+      if (existing !== undefined) return existing
+    }
+    const seq = options.seq ?? this.nextSeq
+    const id = options.id ?? `${this.nodeId}:${String(seq).padStart(12, '0')}`
+    const record: EmergencyJournalCommand = {
+      id,
+      seq,
+      recordedAt: options.recordedAt ?? this.now(),
+      status: 'staged',
+      command: this.enrich(command, id, seq),
+    }
+    const candidateRecords = [...this.records, record]
+    const candidateNextSeq = Math.max(this.nextSeq, seq + 1)
+    const candidateState = this.materialize(candidateRecords, baseState)
+    const document = documentFrom(this.nodeId, candidateNextSeq, candidateRecords, candidateState)
+    try {
+      this.atomicPersist(document)
+    } catch (error) {
+      this.writeFailures += 1
+      this.lastWriteError = error instanceof Error ? error.message : 'unknown write error'
+      throw new EmergencyJournalError(
+        'durable-write-failed',
+        `emergency journal write failed: ${this.lastWriteError}`,
+        { cause: error },
+      )
+    }
+    this.records = candidateRecords
+    this.nextSeq = candidateNextSeq
+    this.revision += 1
+    this.materialized = candidateState
+    return record
+  }
+
+  /** Adds remote journal records without overwriting local staged commands. */
+  merge(incoming: readonly EmergencyJournalCommand[], baseState: HubState): number {
+    if (!this.healthy)
+      throw new EmergencyJournalError(
+        'durable-state-unavailable',
+        `emergency journal is unavailable: ${this.loadError ?? 'load failed'}`,
+      )
+    const known = new Set(this.records.map((record) => record.id))
+    const additions: EmergencyJournalCommand[] = []
+    for (const raw of incoming) {
+      if (!validCommandRecord(raw) || known.has(raw.id)) continue
+      known.add(raw.id)
+      additions.push({ ...raw, command: raw.command })
+    }
+    if (additions.length === 0) return 0
+    const candidateRecords = [...this.records, ...additions]
+    const candidateNextSeq = Math.max(this.nextSeq, ...additions.map((record) => record.seq + 1))
+    const candidateState = this.materialize(candidateRecords, baseState)
+    const document = documentFrom(this.nodeId, candidateNextSeq, candidateRecords, candidateState)
+    try {
+      this.atomicPersist(document)
+    } catch (error) {
+      this.writeFailures += 1
+      this.lastWriteError = error instanceof Error ? error.message : 'unknown write error'
+      throw new EmergencyJournalError(
+        'durable-write-failed',
+        `emergency journal write failed: ${this.lastWriteError}`,
+        { cause: error },
+      )
+    }
+    this.records = candidateRecords
+    this.nextSeq = candidateNextSeq
+    this.revision += 1
+    this.materialized = candidateState
+    return additions.length
+  }
+
+  markConfirmed(ids: readonly string[], baseState: HubState): number {
+    if (!this.healthy)
+      throw new EmergencyJournalError(
+        'durable-state-unavailable',
+        `emergency journal is unavailable: ${this.loadError ?? 'load failed'}`,
+      )
+    const targets = new Set(ids)
+    let changed = false
+    const candidateRecords = this.records.map((record) => {
+      if (record.status !== 'staged' || !targets.has(record.id)) return record
+      changed = true
+      return { ...record, status: 'confirmed' as const }
+    })
+    if (!changed) return 0
+    const candidateState = this.materialize(candidateRecords, baseState)
+    const document = documentFrom(this.nodeId, this.nextSeq, candidateRecords, candidateState)
+    try {
+      this.atomicPersist(document)
+    } catch (error) {
+      this.writeFailures += 1
+      this.lastWriteError = error instanceof Error ? error.message : 'unknown write error'
+      throw new EmergencyJournalError(
+        'durable-write-failed',
+        `emergency journal write failed: ${this.lastWriteError}`,
+        { cause: error },
+      )
+    }
+    this.records = candidateRecords
+    this.revision += 1
+    this.materialized = candidateState
+    return 1
+  }
+
+  private materialize(records: readonly EmergencyJournalCommand[], baseState: HubState): HubState {
+    let state: HubState =
+      baseState.supersededTopics === undefined ? { ...baseState, supersededTopics: [] } : baseState
+    for (const record of [...records]
+      .filter((entry) => entry.status === 'staged')
+      .sort(compareJournalCommands)) {
+      state = applyHubCommand(state, record.command)
+    }
+    return state
+  }
+
+  snapshot(baseState?: HubState): EmergencyJournalSnapshot {
+    const state =
+      baseState === undefined
+        ? (this.materialized ?? this.stateFor(emptyHubState()))
+        : this.stateFor(baseState)
+    return {
+      ...this.status(state),
+      state,
+      commands: this.allCommands(),
+    }
+  }
+
+  status(state?: HubState): EmergencyJournalStatus {
+    const effective = state === undefined ? this.materialized : this.stateFor(state)
+    return {
+      nodeId: this.nodeId,
+      path: this.path,
+      healthy: this.healthy,
+      ...(this.loadError === undefined ? {} : { loadError: this.loadError }),
+      ...(this.lastWriteError === undefined ? {} : { lastWriteError: this.lastWriteError }),
+      writeFailures: this.writeFailures,
+      pendingCommands: this.pendingCount,
+      totalCommands: this.records.length,
+      confirmedOffset: effective?.telegramFetchOffset ?? 0,
+    }
+  }
+}
+
+/** Hub state view combining locally applied Raft state with staged journal commands. */
+export class OverlayHubStateMachine {
+  constructor(
+    private readonly journal: EmergencyJournal,
+    private readonly baseState: () => HubState,
+  ) {}
+
+  get state(): HubState {
+    return this.journal.stateFor(this.baseState())
+  }
+}

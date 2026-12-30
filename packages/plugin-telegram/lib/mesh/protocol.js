@@ -24,6 +24,7 @@ export function emptyHubState() {
         pendingEvents: [],
         seenEventIds: [],
         topics: {},
+        supersededTopics: [],
         interactions: {},
         actions: {},
         outbox: [],
