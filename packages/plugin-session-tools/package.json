@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-session-tools",
-  "version": "11.0.0-rc134",
+  "version": "11.0.0-rc135",
   "description": "Owner-authorized root session spawning, lifecycle tools, and Automation policy binding",
   "license": "MIT",
   "type": "module",
