@@ -70,6 +70,10 @@ import {
 } from './network.js'
 import { resolveOwnerOrigin } from './owner-verification.js'
 import {
+  ClusterPluginService,
+  type ClusterPluginHostStatus,
+} from './plugin-service.js'
+import {
   assertHostAddress,
   ReadModelError,
   type RemoteReadModelOptions,
@@ -481,6 +485,7 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
   readonly onboarding: RemoteJoinCoordinator
   readonly workers: OrchestrationWorkers
   readonly interactions: PendingInteractionBridge
+  readonly plugins: ClusterPluginService
   private readonly sessionUi: RemoteSessionUiReader
   private readonly options: RemoteAgentsHostOptions
   private readonly managedNetworkEnabled: boolean
@@ -492,6 +497,10 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
   private workerFailureKey: string | undefined
   private workerActive = false
   private mesh: MeshTransport | undefined
+  private readonly pluginRpcInbound = new Map<
+    string,
+    (params: unknown, from: string) => Promise<unknown>
+  >()
   private discovery: MeshDiscovery | undefined
   private trustTimer: ReturnType<typeof setInterval> | undefined
   private trustCheckInFlight = false
@@ -617,6 +626,15 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
         stateMachine,
       },
     })
+    this.plugins = new ClusterPluginService({
+      host: {
+        status: () => this.pluginHostStatus(),
+        authorizePeer: (nodeId) => this.cluster.assertPeerAuthorized(nodeId),
+        requestPeer: (nodeId, method, params, timeoutMs) =>
+          this.requestPeer(nodeId, method, params, timeoutMs),
+        registerInbound: (method, handler) => this.registerPluginInbound(method, handler),
+      },
+    })
     this.onboarding = new RemoteJoinCoordinator({
       cluster: this.cluster,
       stateDir: options.stateDir,
@@ -638,10 +656,12 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
       await this.onboarding.reconcileAdmissions().catch(() => undefined)
     }
     this.startTrustWatch()
+    this.plugins.start()
     return status
   }
 
   async stop(): Promise<void> {
+    this.plugins.stop()
     this.disposeTools()
     await this.onboarding.stopScan().catch(() => undefined)
     await this.onboarding.stopServer().catch(() => undefined)
@@ -1009,6 +1029,55 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
     }
   }
 
+  private pluginHostStatus(): ClusterPluginHostStatus {
+    const status = this.cluster.status()
+    const lease = this.cluster.replicationHost?.status().lease ?? null
+    return {
+      configured: status.configured,
+      running: status.running,
+      nodeId: status.nodeId ?? null,
+      clusterId: status.clusterId ?? null,
+      role: status.activeRole ?? status.role ?? null,
+      leaderId: status.leaderId,
+      activeLeader: status.activeLeader,
+      term: status.term,
+      commitIndex: status.commitIndex,
+      quorum: status.quorum,
+      voters: [...status.voters],
+      workers: [...status.workers],
+      lease:
+        lease === null
+          ? null
+          : { term: lease.term, epoch: lease.epoch, leaderId: lease.leaderId },
+    }
+  }
+
+  private registerPluginInbound(
+    method: string,
+    handler: (params: unknown, from: string) => Promise<unknown>,
+  ): () => void {
+    this.pluginRpcInbound.set(method, handler)
+    const mesh = this.mesh
+    if (mesh !== undefined) this.installPluginRpcHandler(mesh, method)
+    return () => {
+      if (this.pluginRpcInbound.get(method) === handler) this.pluginRpcInbound.delete(method)
+    }
+  }
+
+  private installPluginRpcHandler(mesh: MeshTransport, method: string): void {
+    mesh.register(method, async (params, from) => {
+      const handler = this.pluginRpcInbound.get(method)
+      if (handler === undefined) {
+        throw new MeshRpcError('invalid-request', `plugin RPC ${method} is not registered`)
+      }
+      try {
+        return await handler(params, from)
+      } catch (error) {
+        throw meshRpcFailure(error)
+      }
+    })
+  }
+
   private createNetworkListener(context: ClusterRuntimeContext): ClusterServiceHandle {
     return {
       start: async () => {
@@ -1033,6 +1102,9 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
               )
         this.mesh = mesh
         this.registerRpcHandlers(mesh)
+        for (const method of this.pluginRpcInbound.keys()) {
+          this.installPluginRpcHandler(mesh, method)
+        }
         try {
           await mesh.start()
           if (this.managedNetworkEnabled) {

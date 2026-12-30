@@ -291,6 +291,7 @@ export async function apply(rawCtx, rawConfig) {
         await ownerVerification.stop().catch(() => undefined);
         return;
     }
+    ctx.provide?.('remoteAgentsCluster', runtime.plugins);
     try {
         installAutomationPlacement(ctx, {
             stateDir: config.stateDir,

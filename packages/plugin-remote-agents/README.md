@@ -48,3 +48,21 @@ configuration; it is not part of the shipped setup and leaves task cleanup to th
 
 Activation states, pairing, owner-device authority, approvals, backup/restore and first-version
 limits are documented in [`remote-agents.md`](../../remote-agents.md).
+
+## Cluster plugin service
+
+While its row is active, the Host publishes the `remoteAgentsCluster` Cordis service for other
+plugins. Consumers read `status()` or `subscribe(listener)` for cluster identity, configured/running
+state, Raft leader/term/commit index, quorum, voters/workers, active lease and current capability
+owners. `currentWriter(capability?)` resolves an explicit capability owner or the current Raft
+leader; `callCurrentWriter(capability, method, params, { timeoutMs? }?)` calls that owner locally or
+through the authenticated peer mesh.
+
+Peer handlers are allowlisted by explicit registration with `registerPeerRpc(method, handler)`.
+Methods must match `plugin.<pluginId>.<method>` (at least three dot-separated segments, up to 128
+characters), handlers must be functions, and duplicate registrations are rejected. Disposing the
+returned function removes the handler. Inbound calls are accepted only when the mesh already
+authenticated the sender as its own node id, that node is trusted and not revoked, and the receiving
+cluster is configured; otherwise the handler never runs. Errors use `ClusterError` codes such as
+`leader-unavailable`, `invalid-request`, `not-configured`, `unknown-node`, `node-revoked`, and
+`forbidden`.

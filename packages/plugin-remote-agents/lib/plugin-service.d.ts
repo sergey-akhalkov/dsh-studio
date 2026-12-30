@@ -1,0 +1,75 @@
+export type ClusterCapabilityMode = 'normal' | 'emergency' | 'none';
+/** Last known fixed owner for one capability. Null means no permitted owner. */
+export interface ClusterCapabilityOwnership {
+    readonly capability: string;
+    readonly ownerNodeId: string | null;
+    readonly generation: number;
+    readonly mode: ClusterCapabilityMode;
+    readonly term: number | null;
+    readonly epoch: number | null;
+    readonly updatedAt: number;
+}
+export interface ClusterPluginHostStatus {
+    readonly configured: boolean;
+    readonly running: boolean;
+    readonly nodeId: string | null;
+    readonly clusterId: string | null;
+    readonly role: string | null;
+    readonly leaderId: string | null;
+    readonly activeLeader: boolean;
+    readonly term: number;
+    readonly commitIndex: number;
+    readonly quorum: number;
+    readonly voters: readonly string[];
+    readonly workers: readonly string[];
+    readonly lease: {
+        readonly term: number;
+        readonly epoch: number;
+        readonly leaderId: string;
+    } | null;
+}
+export interface ClusterPluginStatus extends ClusterPluginHostStatus {
+    readonly owners: Readonly<Record<string, ClusterCapabilityOwnership>>;
+}
+export type ClusterPluginListener = (status: ClusterPluginStatus) => void;
+export type ClusterPeerRpcHandler = (params: unknown, from: string) => unknown | Promise<unknown>;
+export interface ClusterPluginServiceHost {
+    status(): ClusterPluginHostStatus;
+    authorizePeer(nodeId: string): void;
+    requestPeer<T>(nodeId: string, method: string, params: unknown, timeoutMs?: number): Promise<T>;
+    registerInbound(method: string, handler: (params: unknown, from: string) => Promise<unknown>): () => void;
+}
+export interface ClusterPluginServiceOptions {
+    readonly host: ClusterPluginServiceHost;
+    readonly pollIntervalMs?: number;
+}
+export interface CallCurrentWriterOptions {
+    readonly timeoutMs?: number;
+}
+/**
+ * Public host-plugin seam. It exposes read-only cluster observations, a single
+ * owner-addressed RPC path, and explicitly registered `plugin.<id>.<method>`
+ * handlers. Peer identity always comes from the authenticated mesh transport.
+ */
+export declare class ClusterPluginService {
+    private readonly host;
+    private readonly pollIntervalMs;
+    private readonly listeners;
+    private readonly owners;
+    private readonly rpcs;
+    private timer;
+    private lastPublished;
+    constructor(options: ClusterPluginServiceOptions);
+    status(): ClusterPluginStatus;
+    subscribe(listener: ClusterPluginListener): () => void;
+    refresh(): void;
+    start(): void;
+    stop(): void;
+    dispose(): void;
+    /** Trusted runtime policy updates the current capability owner; plugins only read it. */
+    updateCapabilityOwnership(ownership: ClusterCapabilityOwnership): void;
+    currentWriter(capability?: string): string | null;
+    registerPeerRpc(method: string, handler: ClusterPeerRpcHandler): () => void;
+    callCurrentWriter<T>(capability: string, method: string, params: unknown, options?: CallCurrentWriterOptions): Promise<T>;
+    private notify;
+}

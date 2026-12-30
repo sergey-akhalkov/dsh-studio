@@ -5,6 +5,7 @@ import { PendingInteractionBridge } from './interaction-bridge.js';
 import { RemoteJoinCoordinator } from './join.js';
 import { type LeadSessionHost, RemoteAgentsLeadService } from './lead.js';
 import { type HostNetworkConfig, type HostNetworkDiscoveryConfig } from './network.js';
+import { ClusterPluginService } from './plugin-service.js';
 import { type RemoteReadModelOptions, RemoteSessionReadModel } from './read-model.js';
 import { type RemoteSessionUiKind, type RemoteSessionUiSnapshot, type SessionUiHostSurfaces } from './session-ui.js';
 import { type LeadCaller, type LeaderLeaseStatus, type OrchestrationLeadService, type OrchestrationWorkers, type RemoteAgentToolRegistry } from './tools.js';
@@ -153,6 +154,7 @@ export declare class RemoteAgentsHostRuntime implements OrchestrationLeadService
     readonly onboarding: RemoteJoinCoordinator;
     readonly workers: OrchestrationWorkers;
     readonly interactions: PendingInteractionBridge;
+    readonly plugins: ClusterPluginService;
     private readonly sessionUi;
     private readonly options;
     private readonly managedNetworkEnabled;
@@ -164,6 +166,7 @@ export declare class RemoteAgentsHostRuntime implements OrchestrationLeadService
     private workerFailureKey;
     private workerActive;
     private mesh;
+    private readonly pluginRpcInbound;
     private discovery;
     private trustTimer;
     private trustCheckInFlight;
@@ -206,6 +209,9 @@ export declare class RemoteAgentsHostRuntime implements OrchestrationLeadService
     private startTrustWatch;
     private revokeLocalWorker;
     private checkClusterTrust;
+    private pluginHostStatus;
+    private registerPluginInbound;
+    private installPluginRpcHandler;
     private createNetworkListener;
     private createNetworkDiscovery;
     private localLeaderService;

@@ -15,6 +15,7 @@ import { RemoteJoinCoordinator } from './join.js';
 import { applyLeadReplicatedCommand, initialLeadReplicatedState, RemoteAgentsLeadService, } from './lead.js';
 import { createDeferredMeshRaftTransport, createHostDiscovery, createHostJoinTargetDiscovery, createHostMeshTransport, createManagedMeshTransport, DEFAULT_JOIN_DISCOVERY_PORT, parseDiscovery, parseHostNetworkConfig, REMOTE_AGENTS_RPC_METHODS, } from './network.js';
 import { resolveOwnerOrigin } from './owner-verification.js';
+import { ClusterPluginService, } from './plugin-service.js';
 import { assertHostAddress, ReadModelError, RemoteSessionReadModel, } from './read-model.js';
 import { applyRemoteDecision, RemoteDecisionError } from './remote-decision.js';
 import { RemoteSessionUiReader, } from './session-ui.js';
@@ -217,6 +218,7 @@ export class RemoteAgentsHostRuntime {
     onboarding;
     workers;
     interactions;
+    plugins;
     sessionUi;
     options;
     managedNetworkEnabled;
@@ -228,6 +230,7 @@ export class RemoteAgentsHostRuntime {
     workerFailureKey;
     workerActive = false;
     mesh;
+    pluginRpcInbound = new Map();
     discovery;
     trustTimer;
     trustCheckInFlight = false;
@@ -342,6 +345,14 @@ export class RemoteAgentsHostRuntime {
                 stateMachine,
             },
         });
+        this.plugins = new ClusterPluginService({
+            host: {
+                status: () => this.pluginHostStatus(),
+                authorizePeer: (nodeId) => this.cluster.assertPeerAuthorized(nodeId),
+                requestPeer: (nodeId, method, params, timeoutMs) => this.requestPeer(nodeId, method, params, timeoutMs),
+                registerInbound: (method, handler) => this.registerPluginInbound(method, handler),
+            },
+        });
         this.onboarding = new RemoteJoinCoordinator({
             cluster: this.cluster,
             stateDir: options.stateDir,
@@ -362,9 +373,11 @@ export class RemoteAgentsHostRuntime {
             await this.onboarding.reconcileAdmissions().catch(() => undefined);
         }
         this.startTrustWatch();
+        this.plugins.start();
         return status;
     }
     async stop() {
+        this.plugins.stop();
         this.disposeTools();
         await this.onboarding.stopScan().catch(() => undefined);
         await this.onboarding.stopServer().catch(() => undefined);
@@ -700,6 +713,51 @@ export class RemoteAgentsHostRuntime {
             }
         }
     }
+    pluginHostStatus() {
+        const status = this.cluster.status();
+        const lease = this.cluster.replicationHost?.status().lease ?? null;
+        return {
+            configured: status.configured,
+            running: status.running,
+            nodeId: status.nodeId ?? null,
+            clusterId: status.clusterId ?? null,
+            role: status.activeRole ?? status.role ?? null,
+            leaderId: status.leaderId,
+            activeLeader: status.activeLeader,
+            term: status.term,
+            commitIndex: status.commitIndex,
+            quorum: status.quorum,
+            voters: [...status.voters],
+            workers: [...status.workers],
+            lease: lease === null
+                ? null
+                : { term: lease.term, epoch: lease.epoch, leaderId: lease.leaderId },
+        };
+    }
+    registerPluginInbound(method, handler) {
+        this.pluginRpcInbound.set(method, handler);
+        const mesh = this.mesh;
+        if (mesh !== undefined)
+            this.installPluginRpcHandler(mesh, method);
+        return () => {
+            if (this.pluginRpcInbound.get(method) === handler)
+                this.pluginRpcInbound.delete(method);
+        };
+    }
+    installPluginRpcHandler(mesh, method) {
+        mesh.register(method, async (params, from) => {
+            const handler = this.pluginRpcInbound.get(method);
+            if (handler === undefined) {
+                throw new MeshRpcError('invalid-request', `plugin RPC ${method} is not registered`);
+            }
+            try {
+                return await handler(params, from);
+            }
+            catch (error) {
+                throw meshRpcFailure(error);
+            }
+        });
+    }
     createNetworkListener(context) {
         return {
             start: async () => {
@@ -720,6 +778,9 @@ export class RemoteAgentsHostRuntime {
                     }, context.nodeId);
                 this.mesh = mesh;
                 this.registerRpcHandlers(mesh);
+                for (const method of this.pluginRpcInbound.keys()) {
+                    this.installPluginRpcHandler(mesh, method);
+                }
                 try {
                     await mesh.start();
                     if (this.managedNetworkEnabled) {

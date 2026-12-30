@@ -367,6 +367,7 @@ export async function apply(rawCtx: Context, rawConfig?: unknown): Promise<void>
     await ownerVerification.stop().catch(() => undefined)
     return
   }
+  ctx.provide?.('remoteAgentsCluster' as never, runtime.plugins as never)
   try {
     installAutomationPlacement(ctx as unknown as PlacementHost, {
       stateDir: config.stateDir,
