@@ -44,8 +44,12 @@ Tracked tasks are implementation work only; planning review is recorded separate
   Schedule receipt (`messageId`, `targetSessionId`) with `deliveredAt` strictly later than the
   latest owner approval, accepting the legitimate
   same-reserved-session `new_once` to `session` transition and requiring `SessionHeader.createdAt`
-  strictly later than the latest owner approval for dynamic `new`. Suspension MUST survive target
-  restoration, queued delivery, pre-step, and restart until owner reapproval. Add failing tests in
+  strictly later than the latest owner approval for dynamic `new`. Pre-step MUST wait within one
+  finite shared deadline for the specific matching receipt, woken by `schedule/changed` and reading
+  the task view/history, before returning the decision; timeout, cancellation, unload, or missing
+  receipt leaves that task ungranted and messages/listeners unchanged. Suspension MUST survive
+  target restoration, queued delivery, pre-step, and restart until owner reapproval. Add failing
+  tests in
   `packages/plugin-session-tools/test/host/automation-policy.test.ts` for one-shot and batch
   framing, forged user text, `new` and `new_once`, the standard transition, queued/overlapping
   occurrences, unload/reload, other pre-step listeners, unchanged Schedule receipts/ordinary
@@ -60,10 +64,14 @@ Tracked tasks are implementation work only; planning review is recorded separate
   fresh occurrence is eligible. Add the `new_once` queue variant: old queued delivery through
   unload/reload and owner reapproval in the same pinned session must be refused by the older
   receipt `deliveredAt`, while a fresh delivery in that same session after reapproval is eligible.
-  Include missing/mismatched/older receipt refusals, startup-with-active-policy, guard installation
-  failure, guard/persistence-failure refusal, and the full-lifecycle multi-session load scenario
-  from `proposal.md` (expected RED). Implement, run the Vitest file (expected GREEN), then remove
-  duplicate parser/guard/listener paths within scope and rerun.
+  Add delayed flush/receipt-commit tests proving a fresh delivery waits and receives the grant
+  before the model step after confirmation, and timeout/cancel/unload/missing-receipt tests proving
+  no grant while messages and other pre-step listeners remain unchanged; cover a batch with one
+  confirmed and one unconfirmed task sharing the deadline. Include missing/mismatched/older receipt
+  refusals, startup-with-active-policy, guard installation failure, guard/persistence-failure
+  refusal, and the full-lifecycle multi-session load scenario from `proposal.md` (expected RED).
+  Implement, run the Vitest file (expected GREEN), then remove duplicate parser/guard/listener
+  paths within scope and rerun.
 - [ ] 1.4 Document the new Host services, model tools, grant/error codes, fail-closed restart/unload
   rules, owner-control boundary, and no-UI scope in
   `packages/plugin-session-tools/README.md`; run
@@ -105,8 +113,9 @@ Tracked tasks are implementation work only; planning review is recorded separate
   queued delivery and target restoration before pre-step with persisted suspension and no grant,
   the same attack while the plugin is unloaded followed by reload suspending the policy, old queued
   session still refused after owner reapproval, an old queued `new_once` delivery in the same pinned
-  session refused after reload/reapproval while a fresh delivery there is eligible, returned
-  lineage, board/lead behavior
+  session refused after reload/reapproval while a fresh delivery there is eligible, a delayed
+  receipt commit granting a fresh delivery before the model step and a receipt timeout/cancel/unload
+  granting nothing, returned lineage, board/lead behavior
   unchanged, and the full-lifecycle multi-session load scenario; run the file with
   `DSH_SKIP_UPDATE=1` (expected GREEN) and record the verification result in the lane review.
 - [ ] 2.4 Update `packages/plugin-remote-agents/README.md` with the optional root-session transport,

@@ -29,9 +29,11 @@ Verified mechanisms this design relies on:
   deliveries mutate tasks and emit `schedule/changed`, and there is no pre-edit event. The design
   therefore wraps the public edit/delete entry point synchronously and fails closed if that guard
   cannot be installed. `SessionHeader.createdAt` is an immutable epoch-millisecond field, used for
-  the dynamic `new` recipient freshness check. Schedule task views expose `lastDelivery` receipts
-  with `messageId`, `targetSessionId`, and `deliveredAt`, used to bind the specific delivery to the
-  latest owner approval for both `new` and `new_once`.
+  the dynamic `new` recipient freshness check. Schedule task views/history expose delivery
+  receipts with `messageId`, `targetSessionId`, and `deliveredAt`, used to bind the specific
+  delivery to the latest owner approval for both `new` and `new_once`. The runtime queues the
+  message with `agent.followup`, flushes the session, and commits the receipt after that flush, so
+  a pre-step can race ahead of the receipt commit.
 - DSH subagents start in the caller's workspace and take no directory argument
   (`@deepseek-ai/dsh-tool-subagent` README); they cannot satisfy cross-workspace or paired-PC root
   spawning.
@@ -191,36 +193,44 @@ from before reapproval remain ineligible. Unload removes all in-memory grants an
 if unload cannot persist suspension, the next startup suspends the policy before any grant path is
 active.
 
-The recipient pin also binds the specific delivery, not only the session identity. Before
-granting, the Host reads the current Schedule entry and verifies its delivery receipt for the
-pre-step message: receipt `messageId` matches the claimed Schedule message, `targetSessionId`
-matches the actual session, and `deliveredAt` is strictly later than the policy's latest
-owner-approval time. Missing, mismatched, or older receipts grant nothing. For dynamic `new`, the
-receiving session's immutable `SessionHeader.createdAt` MUST also be strictly later than that
-approval; for `new_once`, a fresh delivery in the same pinned reserved session is eligible after
-reapproval while an older queued delivery in that same session is not. Grant state stays in memory;
-the approval timestamp, pin, and suspension state are durable. Policy edits, suspension resets,
-and removals are owner-control operations, not model tools or Schedule prompt content.
+The recipient pin also binds the specific delivery, not only the session identity. Because the
+Schedule runtime queues a message before flushing the session and committing its receipt, pre-step
+MUST wait within a finite shared deadline (configurable, default 10 seconds) for the matching
+receipt for the claimed message. The
+listener uses the `schedule/changed` notification and bounded re-reads of the task view/history
+(newest-first `history` page) rather than a single read. Once a receipt with matching
+`messageId` and `targetSessionId` appears, it must have `deliveredAt` strictly later than the
+policy's latest owner-approval time; missing, mismatched, or older receipts grant nothing. For
+dynamic `new`, the receiving session's immutable `SessionHeader.createdAt` MUST also be strictly
+later than that approval; for `new_once`, a fresh delivery in the same pinned reserved session is
+eligible after reapproval while an older queued delivery in that same session is not. On deadline,
+cancellation, unload, or absent confirmation the listener returns the decision without a grant,
+leaving messages and other listeners unchanged. Grant state stays in memory; the approval
+timestamp, pin, and suspension state are durable. Policy edits, suspension resets, and removals are
+owner-control operations, not model tools or Schedule prompt content.
 
 `plugin-session-tools` registers one `agent/pre-step` listener. It calls `next()` without changing
 messages. When the returned decision enters the model, the listener inspects only messages whose
 `source.kind === 'schedule'` and parses the pinned Schedule framing (`schedule_id_json`,
 `reminders_json`). For every owner-registered task id whose policy is active, whose current target
 matches the owner-approved pin, whose actual session/workspace matches, and whose freshness/id
-binding passes, it binds a bounded per-occurrence grant to `payload.agent.id` before returning the
-decision. A fresh occurrence key is derived from the Schedule occurrence/message identity; a
-`new_once` session replaces or expires its previous occurrence grant rather than accumulating
-budget. If parsing fails, the task has no valid policy pin, the target was retargeted, the guard or
-policy store is unavailable, or the plugin unloads, no grant is created; messages, other listeners,
-and Schedule delivery stay intact. Plugin tool APIs never create or widen grants.
+binding confirms, it waits for the specific receipt as above, then binds a bounded
+per-occurrence grant to `payload.agent.id` before returning the decision. All candidate tasks in a
+batch share one deadline; a task whose receipt is confirmed can receive its grant while an
+unconfirmed task receives none. A fresh occurrence key is derived from the Schedule
+occurrence/message identity; a `new_once` session replaces or expires its previous occurrence grant
+rather than accumulating budget. If parsing fails, the task has no valid policy pin, the target was
+retargeted, the guard or policy store is unavailable, the receipt is not confirmed in time, or the
+plugin unloads, no grant is created; messages, other listeners, and Schedule delivery stay intact.
+Plugin tool APIs never create or widen grants.
 
 The full-lifecycle multi-session scenario from the proposal is the acceptance test for this hook:
 concurrent triage/test/worker/existing sessions, queued input, pending tool work, repeated
 occurrences, a hidden retarget-restore of an approved task with a queued delivery, a depth-limited
 cross-PC chain, a retarget performed while the plugin is unloaded followed by reload, a cancelled
 turn with the prompt still queued, an old queued `new_once` delivery processed after reload and
-reapproval followed by a fresh delivery in the same session, unknown remote delivery, revocation,
-unload/reload, and restart.
+reapproval followed by a fresh delivery in the same session, a delayed receipt commit before
+pre-step, unknown remote delivery, revocation, unload/reload, and restart.
 
 ### Platform pin and checks
 
@@ -259,6 +269,10 @@ new plugin's fragment/patch and setup vendor output; generated files are never h
   before reload/reapproval must not receive a new grant. The Host checks the specific Schedule
   receipt's `messageId`, `targetSessionId`, and `deliveredAt` against the latest approval; missing,
   mismatched, or older receipts fail closed, while a later fresh delivery in that session passes.
+- **Receipt commit races pre-step** → The runtime queues a message before its receipt commits.
+  Pre-step waits a finite shared deadline for the matching receipt using `schedule/changed` and
+  bounded view/history re-reads; a confirmed fresh receipt grants before the model step, while a
+  timeout/cancel/unload/missing receipt leaves the step ungranted without changing messages.
 - **Infinite or exponential delegation** → Every grant carries finite remaining depth and quotas;
   child depth is parent depth minus one, expiry/target scope cannot widen, and target Hosts reject
   inflated forwarded grants. Depth zero forbids granting children.

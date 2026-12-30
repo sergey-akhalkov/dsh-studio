@@ -220,6 +220,20 @@ Before granting, the Host MUST verify the Schedule delivery receipt for the pre-
 - **WHEN** the Schedule receipt is missing, names another message, or targets another session
 - **THEN** no grant issues for the pre-step message
 
+### Requirement: Bounded receipt confirmation before grant
+
+Because Schedule queues a message before committing its delivery receipt, the pre-step path MUST wait within a finite deadline for the specific matching receipt before issuing any grant. After confirmation it MUST validate the receipt and freshness before the model step. On timeout, cancellation, unload, or an unconfirmed/mismatched receipt it MUST return the step without that grant while leaving messages and other listeners unchanged.
+
+#### Scenario: Receipt commit is delayed
+
+- **WHEN** a fresh occurrence is queued and its Schedule flush/receipt commit is still delayed while the session reaches pre-step
+- **THEN** pre-step waits for the matching receipt, then binds the bounded grant before the model step
+
+#### Scenario: Receipt never confirms
+
+- **WHEN** the receipt deadline expires, the plugin unloads, or the wait is cancelled before a matching receipt commits
+- **THEN** the step continues without a grant, the message and other listeners remain unchanged, and no retry grants later without a fresh confirmed delivery
+
 ### Requirement: Schedule target freshness
 
 For a `new` target, the receiving session's immutable `createdAt` MUST be strictly later than the latest owner approval. A `new_once` target uses its owner-pinned reserved session id without a session-creation-age requirement, so a fresh delivery in that same session after reapproval remains eligible.
