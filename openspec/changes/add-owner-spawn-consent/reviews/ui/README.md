@@ -9,7 +9,7 @@
 
 | Scenario | Frame | Viewport / theme | Observed result |
 | --- | --- | --- | --- |
-| Pending approval card | `pending-desktop-dark.png` | 1440×900 dark | Shared approval card with warning strip, question, target/limits/risk text, `Reject` and `Allow access`; no remember option or countdown; composer remains visible below. |
+| Pending approval card | `pending-desktop-dark.png` | 1440×900 dark | Shared approval card with warning strip, question, target/limits/risk text, `Reject` and `Allow access`; no remember option or countdown; while pending the approval card replaces the composer input surface, and the normal composer returns after the decision. |
 | Rejected | `rejected-desktop-dark.png` | 1440×900 dark | Card settles after `Reject`; normal composer returns; Host outcome is `owner-consent-denied`; no new session or grant. |
 | Fresh prompt after rejection | `pending-again-desktop-dark.png` | 1440×900 dark | A later trigger prompts again instead of reusing the prior decision. |
 | Allowed chip | `allowed-desktop-dark.png` | 1440×900 dark | Chip near composer shows `Spawn access`, countdown from Host remaining time, and `Launches 1/3`; real spawn outcome `accepted` with a spawned session id. |
