@@ -62,7 +62,7 @@ Active workflow guidance wins; fallback, except the decision-question rule below
 
 The delivered bullet itself requires one focused question when an unverifiable choice changes scope or acceptance, and states that the active workflow decides whether a question is allowed while the universal rule governs its presentation. The design does not rely on an unstated exception.
 
-When no verified options exist, the question is asked through the card without options; when no grounded recommendation exists, the recommendation is omitted and why the user must choose is stated. A free-text answer can cover an unlisted option. No option or recommendation is invented.
+When no verified options exist, the question is asked through the card without options; when no grounded recommendation exists, the recommendation is omitted and the guidance may state why the user must choose. A free-text answer can cover an unlisted option. No option or recommendation is invented.
 
 ### D3. Define the rule contents and markers
 

@@ -33,7 +33,7 @@ no runtime code is added.
 | Universal decision-question rule | `contract.md` decision bullet; `prompt.test.ts` universal-rule test; `budget.test.ts`; `skill-provider.test.ts` section assertions | met |
 | Decision uses native card | `contract.md` (`ask_user_question`, self-contained card, focused question/batch, benefit/cost, conditional `(Recommended)` and rationale, `multi_select`, free text); `prompt.test.ts`; existing DSH card accepted as owner-approved UX reference | met (text/delivery; live model compliance not verified) |
 | Known options without a grounded recommendation | `contract.md` (`if a recommendation is grounded... omit ungrounded options or recommendation and invent neither`); `prompt.test.ts` assertions | met |
-| Open-ended question | `contract.md` (ungrounded options/recommendation omitted, no invention); `prompt.test.ts` | met |
+| Open-ended question | `contract.md` (ungrounded options/recommendation omitted, no invention); delta allows stating why only the user can choose; `prompt.test.ts`; permissive explanation is not mandatory and design D2 is aligned | met |
 | Preselection, skip and pending are not answers or consent | `contract.md` (`not an answer or consent`); `prompt.test.ts`; `skill-provider.test.ts` (`not an answer or consent`) | met |
 | Tool is unavailable | `contract.md` (`Text fallback keeps the same structure`); `prompt.test.ts` | met |
 | No extra approvals | `contract.md` (`no new approvals`); `prompt.test.ts` | met |
