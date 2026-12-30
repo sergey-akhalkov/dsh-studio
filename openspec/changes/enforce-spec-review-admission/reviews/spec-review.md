@@ -3,10 +3,10 @@
 - **Change**: `enforce-spec-review-admission`
 - **Reviewers**: fresh read-only `subagent_codex` sessions `spec-reviewer-admission` (round 1),
   `spec-rereviewer-admission` (round 2) and `spec-checker-admission` (round 3); plan author is `lead`
+- **Session**: `spec-checker-admission` (round 3 final; earlier rounds `spec-reviewer-admission`,
+  `spec-rereviewer-admission`)
 - **Preferred reviewer**: Codex; **actual reviewer**: Codex for all rounds; no fallback
-- **Reviewed commits**: `dc5f7b88eba0717022d8cc28e8476ea83231254e` (round 1),
-  `158319e894a4ef87730e3ae18cba7cc43d7d03bf` (round 2),
-  `5ca028c6c6ebd08adb783af8853f7b1afcd331e0` (round 3, final)
+- **Reviewed Commit**: 5ca028c6c6ebd08adb783af8853f7b1afcd331e0
 - **Verdict**: PASS
 - **Scope**: `proposal.md`, `design.md`, `tasks.md`, delta specs for `openspec-review-admission`,
   `openspec-life-line`, `openspec-delivery-flow`, `openspec-explore` and `openspec-panel`, approved E
@@ -14,6 +14,11 @@
   specs, plugin sources and installed DSH 0.4.0-rc.1 contracts (`llm/stream`, `agent/pre-step`,
   `agent/turn-stopping`, `tools/pre-execute`, `tools/result`, `conversation.input.dock`, reviewer
   routing).
+
+Reviewed commit history: `dc5f7b88eba0717022d8cc28e8476ea83231254e` (round 1),
+`158319e894a4ef87730e3ae18cba7cc43d7d03bf` (round 2) and
+`5ca028c6c6ebd08adb783af8853f7b1afcd331e0` (round 3, final). The portable fields above carry the
+single final reviewed commit required by the Host record parser.
 
 ## Round 1 — FINDINGS at `dc5f7b88e`
 

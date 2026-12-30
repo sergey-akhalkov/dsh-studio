@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, readdirSync } from 'node:fs'
-import { join, resolve, sep } from 'node:path'
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve, sep } from 'node:path'
 import {
   type CallableReviewer,
   type CanonicalAdmission,
@@ -94,6 +94,72 @@ export interface ReviewGateOptions {
   readonly evaluateCanonical?: (workspace: string, change: string) => Promise<CanonicalAdmission>
   readonly isReviewerCallable?: (sessionId: string, tool: string) => boolean
   readonly reviewerPreference?: () => ReviewerId
+  readonly overlayStorage?: OverlayStorage
+}
+
+/** Overlays that persist until an explicit retry or a canonical PASS. */
+export type PersistentOverlay = 'unavailable' | 'draft' | 'cancelled'
+
+export interface PersistedOverlay {
+  readonly sessionId: string
+  readonly change: string
+  readonly overlay: SessionReviewOverlay
+}
+
+/** Durable storage for explicit session overlays across Host/plugin reloads. */
+export interface OverlayStorage {
+  load(): readonly PersistedOverlay[]
+  save(entries: readonly PersistedOverlay[]): void
+}
+
+function isPersistentOverlay(overlay: unknown): overlay is PersistentOverlay {
+  return overlay === 'unavailable' || overlay === 'draft' || overlay === 'cancelled'
+}
+
+/** Read and write one plugin-private JSON file of persisted session overlays. */
+export function createFileOverlayStorage(file: string): OverlayStorage {
+  return {
+    load() {
+      try {
+        const parsed = JSON.parse(readFileSync(file, 'utf8')) as {
+          readonly overlays?: unknown
+        }
+        if (!Array.isArray(parsed.overlays)) return []
+        return parsed.overlays.flatMap((entry: unknown): PersistedOverlay[] => {
+          if (typeof entry !== 'object' || entry === null) return []
+          const record = entry as Record<string, unknown>
+          if (
+            typeof record.sessionId !== 'string' ||
+            typeof record.change !== 'string' ||
+            !isPersistentOverlay(record.overlay)
+          ) {
+            return []
+          }
+          return [
+            {
+              sessionId: record.sessionId,
+              change: record.change,
+              overlay: record.overlay,
+            },
+          ]
+        })
+      } catch {
+        return []
+      }
+    },
+    save(entries) {
+      try {
+        mkdirSync(dirname(file), { recursive: true })
+        writeFileSync(
+          file,
+          `${JSON.stringify({ schema: 1, overlays: entries }, null, 2)}\n`,
+          'utf8',
+        )
+      } catch {
+        // Persistence is best-effort; the in-memory admission remains authoritative.
+      }
+    },
+  }
 }
 
 const MANAGED_MUTATIONS = new Set(['write', 'edit', 'apply_patch'])
@@ -295,7 +361,7 @@ function providerMatchesTool(tool: string, provider: string): boolean {
 }
 
 export class ReviewGate {
-  readonly overlays = new SessionOverlayTable()
+  readonly overlays: SessionOverlayTable
   readonly #bindings = new Map<string, Binding>()
   readonly #specFlow = new Set<string>()
   readonly #modes = new Map<string, Mode>()
@@ -313,14 +379,31 @@ export class ReviewGate {
   readonly #evaluateCanonical: (workspace: string, change: string) => Promise<CanonicalAdmission>
   readonly #isReviewerCallable?: (sessionId: string, tool: string) => boolean
   readonly #reviewerPreference: () => ReviewerId
+  readonly #overlayStorage?: OverlayStorage
   #disposed = false
 
   constructor(options: ReviewGateOptions = {}) {
+    this.overlays = new SessionOverlayTable(() => this.#saveOverlays())
+    this.#overlayStorage = options.overlayStorage
     this.#workspaceOf = options.workspaceOf
     this.#changesOf = options.changesOf ?? ((workspace) => listActiveChanges(workspace))
     this.#evaluateCanonical = options.evaluateCanonical ?? readCanonicalAdmission
     this.#isReviewerCallable = options.isReviewerCallable
     this.#reviewerPreference = options.reviewerPreference ?? (() => 'codex')
+    if (this.#overlayStorage !== undefined) {
+      for (const entry of this.#overlayStorage.load()) {
+        if (isPersistentOverlay(entry.overlay)) {
+          this.overlays.restore(entry.sessionId, entry.change, entry.overlay)
+        }
+      }
+    }
+  }
+
+  #saveOverlays(): void {
+    if (this.#overlayStorage === undefined) return
+    this.#overlayStorage.save(
+      this.overlays.entries().filter((entry) => isPersistentOverlay(entry.overlay)),
+    )
   }
 
   get disposed(): boolean {

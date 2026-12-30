@@ -8,8 +8,8 @@ import {
   collectPlanInputs,
   hashPlanInputs,
 } from '../src/host/review-admission.ts'
-import type { GateChunk } from '../src/host/review-gate.ts'
-import { GATE_NOTICES, ReviewGate } from '../src/host/review-gate.ts'
+import type { GateChunk, OverlayStorage, PersistedOverlay } from '../src/host/review-gate.ts'
+import { createFileOverlayStorage, GATE_NOTICES, ReviewGate } from '../src/host/review-gate.ts'
 
 const runtimeMocks = vi.hoisted(() => ({ instances: [] as Array<Record<string, unknown>> }))
 const childProcessMock = vi.hoisted(() => ({
@@ -130,6 +130,7 @@ function makeGate(
     evaluate?: (workspace: string, change: string) => Promise<CanonicalAdmission>
     callable?: (sessionId: string, tool: string) => boolean
     workspace?: string
+    overlayStorage?: OverlayStorage
   } = {},
 ) {
   const workspace = options.workspace ?? makeWorkspace()
@@ -138,6 +139,7 @@ function makeGate(
     changesOf: () => ['change-a', 'change-b'],
     evaluateCanonical: options.evaluate ?? (async (_ws, change) => states[change] ?? pending),
     isReviewerCallable: options.callable ?? (() => true),
+    ...(options.overlayStorage === undefined ? {} : { overlayStorage: options.overlayStorage }),
   })
 }
 
@@ -294,7 +296,7 @@ function hostHarness(workspace: string, agents: Map<string, HostAgent>) {
     provide: () => {},
     logger: { warn: () => {} },
   }
-  apply(ctx as never, { autoInstall: false })
+  apply(ctx as never, { autoInstall: false, cacheDir: join(workspace, '.cache') })
   const emit = async (event: string, ...args: unknown[]): Promise<void> => {
     for (const listener of [...(listeners.get(event) ?? [])]) {
       await listener(...(args as never[]))
@@ -769,6 +771,90 @@ describe('binding and roles', () => {
     gate.archiveChange('change-a', '2026-12-30-change-a')
     expect(gate.binding('reloaded')).toBeUndefined()
     expect(gate.archivedChange('reloaded')).toBe('2026-12-30-change-a')
+  })
+})
+
+describe('persistent session overlays across reload', () => {
+  const sessionEvents = (): unknown[] => [
+    {
+      type: 'user/message',
+      data: { content: [{ type: 'text', text: '/openspec-apply-change change-a' }] },
+    },
+  ]
+  const memoryStorage = (): OverlayStorage => {
+    let entries: PersistedOverlay[] = []
+    return {
+      load: () => entries,
+      save: (next) => {
+        entries = [...next]
+      },
+    }
+  }
+  const reload = (gate: ReviewGate): void => {
+    gate.rebuildFromSession({ id: 's', session: { snapshotEvents: sessionEvents } })
+  }
+
+  it('restores draft and cancelled overlays until an explicit retry', async () => {
+    const storage = memoryStorage()
+    const states: Record<string, CanonicalAdmission> = { 'change-a': pending }
+    const workspace = makeWorkspace()
+    const first = makeGate(states, { workspace, overlayStorage: storage })
+    first.observeText('s', '/openspec-apply-change change-a')
+    expect(first.transition('s', 'review-unavailable', 'change-a')).toBe('unavailable')
+    expect(first.transition('s', 'discuss-draft', 'change-a')).toBe('draft')
+
+    const second = makeGate(states, { workspace, overlayStorage: storage })
+    reload(second)
+    expect((await second.stateFor('s')).overlay).toBe('draft')
+    const steer = vi.fn()
+    await second.onTurnStopping({ id: 's', steer })
+    expect(steer).not.toHaveBeenCalled()
+    expect(second.transition('s', 'retry-review', 'change-a')).toBe('reviewing')
+
+    const third = makeGate(states, { workspace, overlayStorage: storage })
+    reload(third)
+    expect((await third.stateFor('s')).overlay).not.toBe('draft')
+
+    expect(third.transition('s', 'start-review', 'change-a')).toBe('reviewing')
+    expect(third.transition('s', 'cancel-review', 'change-a')).toBe('cancelled')
+    const fourth = makeGate(states, { workspace, overlayStorage: storage })
+    reload(fourth)
+    expect((await fourth.stateFor('s')).overlay).toBe('cancelled')
+    const secondSteer = vi.fn()
+    await fourth.onTurnStopping({ id: 's', steer: secondSteer })
+    expect(secondSteer).not.toHaveBeenCalled()
+    expect(fourth.transition('s', 'retry-review', 'change-a')).toBe('reviewing')
+    const fifth = makeGate(states, { workspace, overlayStorage: storage })
+    reload(fifth)
+    expect((await fifth.stateFor('s')).overlay).not.toBe('cancelled')
+  })
+
+  it('persists overlays in a durable file and clears them on archive', async () => {
+    const workspace = makeWorkspace()
+    const file = join(workspace, 'cache', 'review-overlays.json')
+    const states: Record<string, CanonicalAdmission> = { 'change-a': pending }
+    const first = makeGate(states, {
+      workspace,
+      overlayStorage: createFileOverlayStorage(file),
+    })
+    first.observeText('s', '/openspec-apply-change change-a')
+    first.transition('s', 'review-unavailable', 'change-a')
+    first.transition('s', 'discuss-draft', 'change-a')
+
+    const second = makeGate(states, {
+      workspace,
+      overlayStorage: createFileOverlayStorage(file),
+    })
+    reload(second)
+    expect((await second.stateFor('s')).overlay).toBe('draft')
+    second.archiveChange('change-a', '2026-12-30-change-a')
+
+    const third = makeGate(states, {
+      workspace,
+      overlayStorage: createFileOverlayStorage(file),
+    })
+    reload(third)
+    expect((await third.stateFor('s')).overlay).not.toBe('draft')
   })
 })
 

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { realpathSync, statSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
+import { isAbsolute, join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import {
   assertReportedCapability,
@@ -49,7 +50,7 @@ import {
   readIntegrationAdmission,
   resolveEffectiveReviewState,
 } from './review-admission.js'
-import { ReviewGate } from './review-gate.js'
+import { createFileOverlayStorage, ReviewGate } from './review-gate.js'
 import {
   buildReviewerSettingsView,
   normalizeReviewerPreferences,
@@ -154,6 +155,12 @@ export function apply(ctx: Context, config: OpenSpecPluginConfig = {}): void {
         return 'codex'
       }
     },
+    overlayStorage: createFileOverlayStorage(
+      join(
+        runtime.config?.cacheDir ?? join(tmpdir(), 'dsh-openspec-cache'),
+        'review-overlays.json',
+      ),
+    ),
   })
   registerChangeRoute(
     ctx,
@@ -542,7 +549,33 @@ type ResolvedReadWorkspace = { readonly workspace: string } | { readonly respons
  * local `openspec/` root before any shared read can answer. A session that is
  * not live, and a workspace whose root is missing, never reach shared data.
  */
-function readWorkspaceOf(services: ChangeRouteServices, request: Request): ResolvedReadWorkspace {
+function readWorkspaceOf(
+  services: ChangeRouteServices,
+  request: Request,
+  allowWorkspaceParam = false,
+): ResolvedReadWorkspace {
+  const params = new URL(request.url).searchParams
+  const sessionId = params.get('session')
+  if (allowWorkspaceParam && (sessionId === null || sessionId === '')) {
+    const explicit = params.get('workspace')
+    if (explicit !== null && explicit.trim() !== '') {
+      if (!isAbsolute(explicit)) {
+        return {
+          response: jsonResponse(400, {
+            error: 'The workspace path must be absolute.',
+            code: 'workspace',
+          }),
+        }
+      }
+      const workspace = canonicalWorkspace(explicit)
+      try {
+        if (statSync(join(workspace, 'openspec')).isDirectory()) return { workspace }
+      } catch {
+        // Fall through to the no-root refusal.
+      }
+      return { response: jsonResponse(500, { error: NO_LOCAL_ROOT_MESSAGE, code: 'root' }) }
+    }
+  }
   const resolved = sessionWorkspace(services, request)
   if ('response' in resolved) return resolved
   const workspace = canonicalWorkspace(resolved.workspace)
@@ -777,7 +810,20 @@ function registerRoutes(
   }
   const reviewOf = (workspace: string, request: Request) => {
     const sessionId = requestSession(request)
-    if (reviewGate === undefined || sessionId === null || sessionId === '') return undefined
+    if (reviewGate === undefined) return undefined
+    if (sessionId === null || sessionId === '') {
+      return async (_workspace: string, change: string, archived: boolean) => {
+        if (archived) return undefined
+        const canonical = await reviewGate.admission(workspace, change)
+        return {
+          canonical,
+          effective: canonical.state,
+          callableReviewer: null,
+          sessionAvailable: false,
+          hostAvailable: hostReviewerAvailable(),
+        }
+      }
+    }
     return async (_workspace: string, change: string, archived: boolean) => {
       if (archived) return undefined
       const canonical = await reviewGate.admission(workspace, change)
@@ -836,7 +882,7 @@ function registerRoutes(
       methods: ['GET', 'POST'],
       requestBody: 'buffered',
       async fetch(request) {
-        const resolved = readWorkspaceOf(services, request)
+        const resolved = readWorkspaceOf(services, request, request.method === 'GET')
         if ('response' in resolved) return resolved.response
         const workspace = resolved.workspace
         if (request.method === 'POST') {
@@ -1124,7 +1170,7 @@ function registerRoutes(
       methods: ['GET'],
       requestBody: 'buffered',
       async fetch(request) {
-        const resolved = readWorkspaceOf(services, request)
+        const resolved = readWorkspaceOf(services, request, true)
         if ('response' in resolved) return resolved.response
         const workspace = resolved.workspace
         const params = new URL(request.url).searchParams
@@ -1376,7 +1422,7 @@ function registerRoutes(
       methods: ['GET'],
       requestBody: 'buffered',
       async fetch(request) {
-        const resolved = readWorkspaceOf(services, request)
+        const resolved = readWorkspaceOf(services, request, true)
         if ('response' in resolved) return resolved.response
         const workspace = resolved.workspace
         const params = new URL(request.url).searchParams

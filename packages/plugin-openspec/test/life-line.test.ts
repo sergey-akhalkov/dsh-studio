@@ -1129,6 +1129,16 @@ describe('OpenSpec integration admission', () => {
     await expect(readIntegrationAdmission(root, 'change-a')).resolves.toMatchObject({
       state: 'pass',
     })
+    mkdirSync(join(changeDir, 'delivery-evidence'), { recursive: true })
+    writeFileSync(join(changeDir, 'delivery-evidence', 'capture.txt'), 'evidence\n')
+    await expect(readIntegrationAdmission(root, 'change-a')).resolves.toMatchObject({
+      state: 'pass',
+    })
+    git(root, 'add', '.')
+    git(root, 'commit', '-q', '-m', 'delivery evidence')
+    await expect(readIntegrationAdmission(root, 'change-a')).resolves.toMatchObject({
+      state: 'pass',
+    })
     writeFileSync(join(root, 'new-code.ts'), 'export const added = 1\n')
     await expect(readIntegrationAdmission(root, 'change-a')).resolves.toMatchObject({
       state: 'stale',

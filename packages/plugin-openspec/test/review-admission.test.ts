@@ -1,12 +1,14 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   collectPlanInputs,
   evaluateCanonicalAdmission,
   hashPlanInputs,
   parseSpecReviewRecord,
+  readCanonicalAdmission,
   resolveEffectiveReviewState,
   SessionOverlayTable,
   selectCallableReviewer,
@@ -108,6 +110,26 @@ describe('plan input digest', () => {
     const gitError = await collectPlanInputs(untracked)
     expect(gitError.complete).toBe(false)
     expect(gitError.missing).toContain('design/approved tracked-file list unavailable')
+  })
+
+  it('accepts the repository change record in the portable single-commit format', async () => {
+    const root = fileURLToPath(new URL('../../../../', import.meta.url))
+    const recordPath = join(
+      root,
+      'openspec',
+      'changes',
+      'enforce-spec-review-admission',
+      'reviews',
+      'spec-review.md',
+    )
+    if (!existsSync(recordPath)) return
+    const parsed = parseSpecReviewRecord(readFileSync(recordPath, 'utf8'))
+    expect(parsed).toMatchObject({ ok: true, verdict: 'PASS' })
+    if (!parsed.ok) return
+    expect(parsed.reviewedCommit).toBe('5ca028c6c6ebd08adb783af8853f7b1afcd331e0')
+    await expect(
+      readCanonicalAdmission(root, 'enforce-spec-review-admission'),
+    ).resolves.toMatchObject({ state: 'pass' })
   })
 })
 

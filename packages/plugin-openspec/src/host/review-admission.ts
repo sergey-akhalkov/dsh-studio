@@ -365,6 +365,11 @@ export function transitionOverlay(
 /** Per-session overlay table; a change's overlay in one session never touches another. */
 export class SessionOverlayTable {
   readonly #overlays = new Map<string, SessionReviewOverlay>()
+  readonly #onChange?: () => void
+
+  constructor(onChange?: () => void) {
+    this.#onChange = onChange
+  }
 
   static #key(sessionId: string, change: string): string {
     return `${sessionId}\0${change}`
@@ -383,7 +388,28 @@ export class SessionOverlayTable {
     const next = transitionOverlay(this.#overlays.get(key), action)
     if (next === undefined) this.#overlays.delete(key)
     else this.#overlays.set(key, next)
+    this.#onChange?.()
     return next
+  }
+
+  /** Restore one persisted overlay without notifying the write callback. */
+  restore(sessionId: string, change: string, overlay: SessionReviewOverlay): void {
+    this.#overlays.set(SessionOverlayTable.#key(sessionId, change), overlay)
+  }
+
+  entries(): Array<{
+    readonly sessionId: string
+    readonly change: string
+    readonly overlay: SessionReviewOverlay
+  }> {
+    return [...this.#overlays.entries()].map(([key, overlay]) => {
+      const separator = key.indexOf('\0')
+      return {
+        sessionId: key.slice(0, separator),
+        change: key.slice(separator + 1),
+        overlay,
+      }
+    })
   }
 
   clearChange(change: string): void {
@@ -391,10 +417,12 @@ export class SessionOverlayTable {
     for (const key of [...this.#overlays.keys()]) {
       if (key.endsWith(suffix)) this.#overlays.delete(key)
     }
+    this.#onChange?.()
   }
 
   clear(sessionId: string, change: string): void {
     this.#overlays.delete(SessionOverlayTable.#key(sessionId, change))
+    this.#onChange?.()
   }
 }
 
@@ -489,12 +517,26 @@ export async function readCanonicalAdmission(
   })
 }
 
-/** Review records and delivery evidence never make an integration result stale. */
+/**
+ * Review records and delivery evidence never make an integration result stale.
+ * Everything under a change directory except its plan inputs and approved
+ * reference is delivery/bookkeeping evidence.
+ */
+function isDeliveryEvidencePath(normalized: string): boolean {
+  if (/(^|\/)reviews\//u.test(normalized)) return true
+  const match = /^openspec\/changes\/(?!archive\/)[^/]+\/(.+)$/u.exec(normalized)
+  if (match?.[1] === undefined) return false
+  const rest = match[1]
+  if (rest === '.openspec.yaml') return false
+  if (rest === 'proposal.md' || rest === 'design.md' || rest === 'tasks.md') return false
+  if (rest === 'specs' || rest.startsWith('specs/')) return false
+  if (rest === 'design/approved' || rest.startsWith('design/approved/')) return false
+  return true
+}
+
 export function isImplementationInputPath(path: string): boolean {
   const normalized = normalizePath(path)
-  return (
-    normalized !== '' && !normalized.startsWith('.git/') && !/(^|\/)reviews\//u.test(normalized)
-  )
+  return normalized !== '' && !normalized.startsWith('.git/') && !isDeliveryEvidencePath(normalized)
 }
 
 async function tasksCheckboxOnlyDiffers(
