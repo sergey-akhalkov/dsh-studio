@@ -474,9 +474,13 @@ export function registerHindsightSettingsRoutes(
   workflow: HindsightSettingsWorkflow,
   options: { readonly log?: (line: string) => void } = {},
 ): boolean {
-  const webServer = (ctx.webServer ?? ctx.get?.('webServer')) as HindsightWebServerLike | undefined
+  // Cordis throws on direct service property reads that are not declared in
+  // inject; this optional route registration must work without an inject entry.
+  const webServer = (typeof ctx.get === 'function' ? ctx.get('webServer') : ctx.webServer) as
+    | HindsightWebServerLike
+    | undefined
   if (webServer === undefined || typeof webServer.register !== 'function') return false
-  const connection = (ctx.connection ?? ctx.get?.('connection')) as
+  const connection = (typeof ctx.get === 'function' ? ctx.get('connection') : ctx.connection) as
     | HindsightConnectionLike
     | undefined
   const routes = createHindsightWebRoutes({
