@@ -23,6 +23,20 @@ import { deliverySensitiveValues, normalizeHttpConfig, WebhookDeliverySidecar, }
 const GATEWAY_RPC_METHOD = 'plugin.hindsight.gateway';
 const READINESS_RPC_METHOD = 'plugin.hindsight.readiness';
 const MEMORY_CAPABILITY = 'memory-writer';
+function isMutatingMemoryRequest(request) {
+    const method = request.method.toUpperCase();
+    if (method === 'GET' || method === 'HEAD')
+        return false;
+    try {
+        if (new URL(request.path, 'http://127.0.0.1').pathname.endsWith('/memories/recall')) {
+            return false;
+        }
+    }
+    catch {
+        // Unparseable paths are treated as mutations and fenced during transitions.
+    }
+    return true;
+}
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -71,6 +85,10 @@ export class HindsightHostController {
     activationSettings;
     activationSettingsKey;
     fallbackSettings;
+    deferredSettingsKey;
+    mutationsPaused = false;
+    pendingMutations = 0;
+    mutationDrainResolvers = [];
     lastPublished;
     mirrorLastSyncedAt;
     outageSince;
@@ -259,7 +277,7 @@ export class HindsightHostController {
     gatewayCallbacks() {
         return {
             resolveOwnership: () => this.gatewayOwnership(),
-            forwardLocal: createLoopbackForwarder(`http://127.0.0.1:${this.hindsightPort}`),
+            forwardLocal: (request) => this.forwardLocalRequest(request),
             callCurrentWriter: async (writerNodeId, generation, request) => {
                 const cluster = this.clusterService();
                 if (cluster?.callCurrentWriter === undefined) {
@@ -273,6 +291,65 @@ export class HindsightHostController {
             },
             verifyPeer: () => undefined,
         };
+    }
+    async forwardLocalRequest(request) {
+        const mutating = isMutatingMemoryRequest(request);
+        if (mutating && this.mutationsPaused) {
+            return {
+                status: 503,
+                headers: {
+                    'content-type': 'application/json; charset=utf-8',
+                    'cache-control': 'no-store',
+                },
+                body: new TextEncoder().encode(JSON.stringify({
+                    ok: false,
+                    error: {
+                        code: 'memory-reconfiguring',
+                        message: 'memory is temporarily read-only while settings are applied',
+                    },
+                })),
+            };
+        }
+        if (mutating)
+            this.pendingMutations += 1;
+        try {
+            return await createLoopbackForwarder(`http://127.0.0.1:${this.hindsightPort}`)(request);
+        }
+        finally {
+            if (mutating) {
+                this.pendingMutations = Math.max(0, this.pendingMutations - 1);
+                if (this.pendingMutations === 0) {
+                    for (const resolve of this.mutationDrainResolvers.splice(0))
+                        resolve(true);
+                }
+            }
+        }
+    }
+    async pauseGatewayMutations() {
+        this.mutationsPaused = true;
+        if (this.pendingMutations === 0)
+            return true;
+        return await new Promise((resolve) => {
+            let settled = false;
+            const finish = (drained) => {
+                if (settled)
+                    return;
+                settled = true;
+                clearTimeout(timer);
+                const index = this.mutationDrainResolvers.indexOf(finish);
+                if (index >= 0)
+                    this.mutationDrainResolvers.splice(index, 1);
+                resolve(drained);
+            };
+            const timer = setTimeout(() => finish(false), 120_000);
+            timer.unref?.();
+            this.mutationDrainResolvers.push(finish);
+        });
+    }
+    resumeGatewayMutations() {
+        this.mutationsPaused = false;
+        for (const resolve of this.mutationDrainResolvers.splice(0))
+            resolve(true);
     }
     async credentialValue(kind) {
         if (kind === 'llm') {
@@ -756,7 +833,32 @@ export class HindsightHostController {
                             return { ok: false, message: activated.reason ?? 'Restore is still blocked.' };
                         }
                     }
-                    const pending = await deps.publisher.retryPending();
+                    const currentOwner = this.currentOwner();
+                    const localWriter = currentOwner !== null &&
+                        currentOwner.nodeId === this.localNodeId() &&
+                        this.isOwnerNode();
+                    let pending = [];
+                    if (localWriter) {
+                        let readyOwner;
+                        try {
+                            readyOwner = this.requireReadyWriter();
+                        }
+                        catch {
+                            return {
+                                ok: false,
+                                message: 'Memory writer activation is not ready for the current generation.',
+                            };
+                        }
+                        const publishDeps = expectedOwner !== undefined &&
+                            expectedOwner.nodeId === readyOwner.nodeId &&
+                            expectedOwner.generation === readyOwner.generation
+                            ? deps
+                            : await this.clusterDeps(settings, readyOwner);
+                        if (publishDeps === undefined) {
+                            return { ok: false, message: 'No backup remote is configured.' };
+                        }
+                        pending = await publishDeps.publisher.retryPending();
+                    }
                     const deferred = pending.find((entry) => entry.status === 'deferred');
                     if (deferred !== undefined) {
                         return { ok: false, message: deferred.reason ?? 'Remote is still unavailable.' };
@@ -800,21 +902,16 @@ export class HindsightHostController {
             return { ok: false, message: 'Settings are unavailable.' };
         if (!settings.enabled)
             return { ok: false, message: 'Hindsight memory is disabled.' };
-        const owner = this.currentOwner();
-        const ownerKey = owner === null ? undefined : `${owner.nodeId}:${owner.generation}`;
-        if (owner === null ||
-            owner.nodeId !== this.localNodeId() ||
-            !this.isOwnerNode() ||
-            !this.runtimeReady ||
-            !this.gatewayAdmitted ||
-            ownerKey === undefined ||
-            this.lastActivatedOwnerKey !== ownerKey) {
+        let expectedOwner;
+        try {
+            expectedOwner = this.requireReadyWriter();
+        }
+        catch {
             return {
                 ok: false,
                 message: 'Memory ownership changed; publication was stopped.',
             };
         }
-        const expectedOwner = { nodeId: owner.nodeId, generation: owner.generation };
         const deps = await this.clusterDeps(settings, expectedOwner);
         if (deps === undefined)
             return { ok: false, message: 'No backup remote is configured.' };
@@ -829,7 +926,7 @@ export class HindsightHostController {
             apiUrl: `http://127.0.0.1:${this.hindsightPort}`,
             clusterId: this.clusterId(),
             writerNodeId: this.localNodeId(),
-            writerGeneration: owner.generation,
+            writerGeneration: expectedOwner.generation,
             sidecar: this.sidecar,
             publisher: deps.publisher,
             historyStore: this.historyStore,
@@ -840,8 +937,8 @@ export class HindsightHostController {
             this.outageSince ??= Date.now();
             this.diagnosticsReport = this.diagnostics.update({
                 writer: {
-                    nodeId: owner.nodeId,
-                    generation: owner.generation,
+                    nodeId: expectedOwner.nodeId,
+                    generation: expectedOwner.generation,
                     ownershipMode: 'normal',
                 },
                 health: 'unavailable',
@@ -876,8 +973,8 @@ export class HindsightHostController {
         await this.publishManifestWebhookSidecars(result.manifest);
         this.diagnosticsReport = this.diagnostics.update({
             writer: {
-                nodeId: owner.nodeId,
-                generation: owner.generation,
+                nodeId: expectedOwner.nodeId,
+                generation: expectedOwner.generation,
                 ownershipMode: 'normal',
             },
             health: 'healthy',
@@ -930,6 +1027,19 @@ export class HindsightHostController {
             confirmed.nodeId === owner.nodeId &&
             confirmed.generation === owner.generation &&
             confirmed.ready === true);
+    }
+    requireReadyWriter() {
+        const owner = this.currentOwner();
+        if (owner === null || owner.nodeId !== this.localNodeId() || !this.isOwnerNode()) {
+            throw new Error('this node is not the active memory writer');
+        }
+        if (!this.runtimeReady ||
+            !this.gatewayAdmitted ||
+            this.activationResult?.status !== 'ready' ||
+            this.lastActivatedOwnerKey !== `${owner.nodeId}:${owner.generation}`) {
+            throw new Error('the current writer generation is not activated and admitted');
+        }
+        return { nodeId: owner.nodeId, generation: owner.generation };
     }
     writerReadinessResponse(params) {
         const owner = this.currentOwner();
@@ -1636,13 +1746,21 @@ export class HindsightHostController {
             return false;
         }
     }
+    deferSettingsTransition(key, previousRuntime, settings) {
+        this.lastAppliedSettingsKey = key;
+        this.deferredSettingsKey = key;
+        if (previousRuntime !== undefined)
+            this.fallbackSettings = previousRuntime;
+        this.startBackupTimer(previousRuntime ?? settings);
+        return { changed: true, deferred: true, paused: false };
+    }
     async applyEffectiveSettings(settings) {
         const key = runtimeSettingsKey(settings);
         const previous = this.lastAppliedSettingsKey;
-        const changed = previous !== undefined && previous !== key;
         const previousRuntime = this.activationSettings;
         if (!this.clusterConfigured()) {
             this.lastAppliedSettingsKey = key;
+            this.deferredSettingsKey = undefined;
             if (!settings.enabled && this.supervisor !== undefined) {
                 await this.supervisor.stop();
                 this.supervisor = undefined;
@@ -1650,36 +1768,63 @@ export class HindsightHostController {
                 this.gatewayAdmitted = false;
             }
             this.startBackupTimer(settings);
-            return false;
+            return { changed: false, deferred: false, paused: false };
         }
-        if (changed) {
-            if (previousRuntime !== undefined &&
-                previousRuntime.remote.url !== null &&
-                previousRuntime.remote.branch !== null &&
-                this.runtimeReady &&
-                this.currentOwner()?.nodeId === this.localNodeId() &&
-                this.isOwnerNode()) {
-                const backup = await this.runBackup(previousRuntime);
-                if (!backup.ok) {
-                    this.log(`hindsight reconfiguration deferred; final backup failed: ${backup.message ?? 'unknown error'}`);
-                    this.lastAppliedSettingsKey = key;
-                    this.fallbackSettings = previousRuntime;
-                    this.startBackupTimer(previousRuntime);
-                    return false;
-                }
+        if (this.deferredSettingsKey === key) {
+            this.startBackupTimer(this.activationSettings ?? settings);
+            return { changed: false, deferred: true, paused: false };
+        }
+        const changed = previous !== undefined && previous !== key;
+        if (!changed) {
+            this.deferredSettingsKey = undefined;
+            this.lastAppliedSettingsKey = key;
+            this.startBackupTimer(this.activationSettings ?? settings);
+            return { changed: false, deferred: false, paused: false };
+        }
+        if (previousRuntime !== undefined &&
+            previousRuntime.remote.url !== null &&
+            previousRuntime.remote.branch !== null &&
+            this.runtimeReady &&
+            this.currentOwner()?.nodeId === this.localNodeId() &&
+            this.isOwnerNode()) {
+            const drained = await this.pauseGatewayMutations();
+            if (!drained) {
+                this.resumeGatewayMutations();
+                this.log('hindsight reconfiguration deferred; accepted writes did not drain');
+                return this.deferSettingsTransition(key, previousRuntime, settings);
+            }
+            const backup = await this.runBackup(previousRuntime);
+            if (!backup.ok) {
+                this.resumeGatewayMutations();
+                this.log(`hindsight reconfiguration deferred; final backup failed: ${backup.message ?? 'unknown error'}`);
+                return this.deferSettingsTransition(key, previousRuntime, settings);
             }
             await this.resetClusterRuntime();
             if (previousRuntime !== undefined)
                 this.fallbackSettings = previousRuntime;
+            this.deferredSettingsKey = undefined;
+            this.lastAppliedSettingsKey = key;
+            this.startBackupTimer(settings);
+            return { changed: true, deferred: false, paused: true };
         }
+        await this.resetClusterRuntime();
+        if (previousRuntime !== undefined)
+            this.fallbackSettings = previousRuntime;
+        this.deferredSettingsKey = undefined;
         this.lastAppliedSettingsKey = key;
         this.startBackupTimer(settings);
-        return changed;
+        return { changed: true, deferred: false, paused: false };
     }
     async handleSettingsChanged(settings) {
-        const changed = await this.applyEffectiveSettings(settings);
-        if (this.config.autoStartRuntime !== false && changed)
+        const transition = await this.applyEffectiveSettings(settings);
+        if (this.config.autoStartRuntime !== false && transition.changed && !transition.deferred) {
             await this.syncLifecycle();
+            if (transition.paused)
+                this.resumeGatewayMutations();
+        }
+        else if (transition.paused) {
+            this.resumeGatewayMutations();
+        }
     }
     async syncLifecycle() {
         if (this.lifecycleRunning)
@@ -1726,7 +1871,9 @@ export class HindsightHostController {
             if (view === undefined || !view.initialized)
                 return;
             const settings = view.settings;
-            await this.applyEffectiveSettings(settings);
+            const transition = await this.applyEffectiveSettings(settings);
+            if (transition.deferred)
+                return;
             if (!settings.enabled) {
                 if (this.activationAdapter !== undefined || this.activationResult !== undefined) {
                     await this.resetClusterRuntime();
@@ -1798,6 +1945,7 @@ export class HindsightHostController {
         }
         finally {
             this.lifecycleRunning = false;
+            this.resumeGatewayMutations();
         }
     }
     async runMaintenance() {
@@ -1819,10 +1967,14 @@ export class HindsightHostController {
             if (deps === undefined)
                 return;
             if (localWriter) {
-                const ownerKey = owner === null ? undefined : `${owner.nodeId}:${owner.generation}`;
-                if (this.activationResult?.status === 'ready' &&
-                    ownerKey !== undefined &&
-                    this.lastActivatedOwnerKey === ownerKey) {
+                let ready = true;
+                try {
+                    this.requireReadyWriter();
+                }
+                catch {
+                    ready = false;
+                }
+                if (ready) {
                     try {
                         const retried = await deps.publisher.retryPending();
                         const published = retried.find((entry) => entry.status === 'published');

@@ -49,6 +49,10 @@ export declare class HindsightHostController {
     private activationSettings;
     private activationSettingsKey;
     private fallbackSettings;
+    private deferredSettingsKey;
+    private mutationsPaused;
+    private pendingMutations;
+    private mutationDrainResolvers;
     private lastPublished;
     private mirrorLastSyncedAt;
     private outageSince;
@@ -83,6 +87,9 @@ export declare class HindsightHostController {
     private lastRuntimeBackupId;
     private gatewayOwnership;
     private gatewayCallbacks;
+    private forwardLocalRequest;
+    private pauseGatewayMutations;
+    private resumeGatewayMutations;
     private credentialValue;
     private runtimeEnvironment;
     private activationReadiness;
@@ -96,6 +103,7 @@ export declare class HindsightHostController {
     private confirmedWriterReadiness;
     private currentOwner;
     private clusterMemoryServing;
+    private requireReadyWriter;
     private writerReadinessResponse;
     private refreshWriterReadiness;
     private publishManifestWebhookSidecars;
@@ -116,6 +124,7 @@ export declare class HindsightHostController {
     private startLifecycleTimers;
     private resetClusterRuntime;
     private isOwnerNode;
+    private deferSettingsTransition;
     private applyEffectiveSettings;
     private handleSettingsChanged;
     private syncLifecycle;

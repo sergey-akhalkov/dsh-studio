@@ -1192,6 +1192,34 @@ describe('plugin-hindsight Host entry', () => {
       kind: 'api-key',
       key: 'sentinel-git',
     })
+    const mutationEvents: string[] = []
+    let holdMutation = false
+    let releaseMutation: (() => void) | undefined
+    const historyServer = createServer((request, response) => {
+      request.resume()
+      const url = new URL(request.url ?? '/', 'http://127.0.0.1')
+      if (request.method === 'POST' && url.pathname.endsWith('/memories')) {
+        if (holdMutation) {
+          mutationEvents.push('mutation-start')
+          holdMutation = false
+          releaseMutation = () => {
+            mutationEvents.push('mutation-finish')
+            response.writeHead(200, { 'content-type': 'application/json' })
+            response.end('{"ok":true}')
+          }
+          return
+        }
+        mutationEvents.push('mutation-pass')
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end('{"ok":true}')
+        return
+      }
+      response.writeHead(404, { 'content-type': 'application/json' })
+      response.end('{}')
+    })
+    await new Promise<void>((resolvePromise) =>
+      historyServer.listen(46_122, '127.0.0.1', resolvePromise),
+    )
     const encoder = new TextEncoder()
     const sidecar = new WebhookDeliverySidecar({
       async readRecord() {
@@ -1358,6 +1386,18 @@ describe('plugin-hindsight Host entry', () => {
       raw.runBackup = async (settingsOverride?: typeof VALID_SETTINGS) => {
         finalBackups.push((settingsOverride ?? VALID_SETTINGS).remote.url)
         events.push('final-backup')
+        mutationEvents.push('final-backup')
+        const rejected = await fetch(`${controller.gatewayUrl}/v1/default/banks/bank-1/memories`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: '{}',
+        })
+        mutationEvents.push(`blocked:${rejected.status}`)
+        expect(rejected.status).toBe(503)
+        expect(await rejected.json()).toMatchObject({
+          ok: false,
+          error: { code: 'memory-reconfiguring' },
+        })
         built = await buildFor('retained after last backup')
         return { ok: true, remoteDurable: true }
       }
@@ -1373,9 +1413,28 @@ describe('plugin-hindsight Host entry', () => {
         ...VALID_SETTINGS,
         llm: { provider: 'deepseek', model: 'reconfigured-model' },
       }
+      holdMutation = true
+      const pendingWrite = fetch(`${controller.gatewayUrl}/v1/default/banks/bank-1/memories`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      })
+      await vi.waitFor(() => expect(mutationEvents).toContain('mutation-start'))
       cluster.setSettings(changed)
       remoteCalls.length = 0
-      await raw.syncLifecycle()
+      const lifecycle = raw.syncLifecycle()
+      await vi.waitFor(() => expect(releaseMutation).toBeDefined())
+      expect(mutationEvents).not.toContain('final-backup')
+      releaseMutation?.()
+      const pendingResponse = await pendingWrite
+      expect(pendingResponse.status).toBe(200)
+      await lifecycle
+      expect(mutationEvents).toEqual([
+        'mutation-start',
+        'mutation-finish',
+        'final-backup',
+        'blocked:503',
+      ])
       expect(finalBackups).toEqual([VALID_SETTINGS.remote.url])
       expect(importedDocuments.at(-1)).toBe('retained after last backup')
       expect(events.indexOf('final-backup')).toBeLessThan(events.indexOf('close'))
@@ -1394,9 +1453,32 @@ describe('plugin-hindsight Host entry', () => {
       expect((await raw.runtimeEnvironment()).HINDSIGHT_API_LLM_MODEL).toBe('deepseek-chat')
       expect(raw.runtimeReady).toBe(true)
       expect(raw.gatewayAdmitted).toBe(true)
+      const resumedWrite = await fetch(
+        `${controller.gatewayUrl}/v1/default/banks/bank-1/memories`,
+        { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' },
+      )
+      expect(resumedWrite.status).toBe(200)
+
+      raw.runBackup = async () => ({ ok: false, message: 'final backup failed' })
+      const disabled = { ...VALID_SETTINGS, enabled: false }
+      cluster.setSettings(disabled)
+      await raw.syncLifecycle()
+      await raw.syncLifecycle()
+      expect(raw.activationResult?.status).toBe('ready')
+      expect(raw.activationSettings).toEqual(VALID_SETTINGS)
+      expect(raw.lastActivatedOwnerKey).toBe('pc-1:1')
+      expect(raw.runtimeReady).toBe(true)
+      expect(raw.gatewayAdmitted).toBe(true)
+      expect(raw.gatewayOwnership()).toMatchObject({ writerNodeId: 'pc-1', generation: 1 })
+      const stillServing = await fetch(
+        `${controller.gatewayUrl}/v1/default/banks/bank-1/memories`,
+        { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' },
+      )
+      expect(stillServing.status).toBe(200)
     } finally {
       Object.assign(prototype, original)
       await controller.dispose()
+      await new Promise<void>((resolvePromise) => historyServer.close(() => resolvePromise()))
       for (const dispose of disposers) dispose()
     }
   })
@@ -1423,6 +1505,8 @@ describe('plugin-hindsight Host entry', () => {
         gatewayAdmitted: boolean
         lastActivatedOwnerKey?: string
         activationSettings?: typeof VALID_SETTINGS
+        activationResult?: { status: string }
+        statusSource(): { checkRemote(): Promise<{ ok: boolean; message?: string }> }
         clusterDeps(
           settings: typeof VALID_SETTINGS,
           expectedOwner?: { nodeId: string; generation: number },
@@ -1448,6 +1532,7 @@ describe('plugin-hindsight Host entry', () => {
       raw.gatewayAdmitted = true
       raw.lastActivatedOwnerKey = 'pc-1:5'
       raw.activationSettings = VALID_SETTINGS
+      raw.activationResult = { status: 'ready' }
       let depsCalled = false
       raw.clusterDeps = async () => {
         depsCalled = true
@@ -1458,6 +1543,22 @@ describe('plugin-hindsight Host entry', () => {
       raw.lastActivatedOwnerKey = 'pc-1:6'
       expect(await raw.runBackup()).toMatchObject({ ok: false })
       expect(depsCalled).toBe(true)
+      const retryPending = vi.fn(async () => [])
+      raw.clusterDeps = async (_settings, expectedOwner) => ({
+        mirror: { sync: async () => ({ updated: false, commit: null }) },
+        publisher: {
+          retryPending,
+          options: { assertWriter: () => raw.ownershipCheck(expectedOwner) },
+        },
+        webhookApi: {},
+      })
+      raw.activationResult = { status: 'ready' }
+      raw.lastActivatedOwnerKey = 'pc-1:5'
+      expect(await raw.statusSource().checkRemote()).toMatchObject({ ok: false })
+      expect(retryPending).not.toHaveBeenCalled()
+      raw.lastActivatedOwnerKey = 'pc-1:6'
+      expect(await raw.statusSource().checkRemote()).toMatchObject({ ok: true })
+      expect(retryPending).toHaveBeenCalledTimes(1)
     } finally {
       await controller.dispose()
       for (const dispose of disposers) dispose()
