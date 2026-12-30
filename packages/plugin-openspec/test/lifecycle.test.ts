@@ -94,10 +94,14 @@ function fakeContext(): {
   cleanups: Array<() => void>
   provided: Map<string, unknown>
   events: string[]
+  disposed: string[]
+  listeners: Map<string, number>
 } {
   const cleanups: Array<() => void> = []
   const provided = new Map<string, unknown>()
   const events: string[] = []
+  const disposed: string[] = []
+  const listeners = new Map<string, number>()
   const ctx = {
     effect(callback: () => () => void) {
       const cleanup = callback()
@@ -112,11 +116,15 @@ function fakeContext(): {
     },
     on(event: string) {
       events.push(event)
-      return () => {}
+      listeners.set(event, (listeners.get(event) ?? 0) + 1)
+      return () => {
+        disposed.push(event)
+        listeners.set(event, (listeners.get(event) ?? 0) - 1)
+      }
     },
     logger: { warn() {} },
   }
-  return { ctx, cleanups, provided, events }
+  return { ctx, cleanups, provided, events, disposed, listeners }
 }
 
 describe('Host lifecycle integration', () => {
@@ -135,7 +143,7 @@ describe('Host lifecycle integration', () => {
       return timer as unknown as ReturnType<typeof setInterval>
     }) as unknown as typeof setInterval)
     const clear = vi.spyOn(globalThis, 'clearInterval').mockImplementation(() => {})
-    const { ctx, cleanups, provided, events } = fakeContext()
+    const { ctx, cleanups, provided, events, disposed, listeners } = fakeContext()
 
     const mounted = apply(ctx as never, { autoInstall: false, updateIntervalHours: 3 })
 
@@ -148,7 +156,19 @@ describe('Host lifecycle integration', () => {
     expect(timers[0]?.ms).toBe(3 * 60 * 60 * 1000)
     expect(timers[0]?.timer.unref).toHaveBeenCalledTimes(1)
     expect(interval).toHaveBeenCalledTimes(1)
-    expect(events).not.toContain('agent/pre-step')
+    expect(events).toEqual(
+      expect.arrayContaining([
+        'agent/pre-step',
+        'agent/created',
+        'agent/disposed',
+        'subagent/start',
+        'subagent/end',
+        'tools/pre-execute',
+        'tools/result',
+        'llm/stream',
+        'agent/turn-stopping',
+      ]),
+    )
 
     const service = provided.get('openspecRuntime') as { status(): unknown } | undefined
     expect(service?.status()).toMatchObject({
@@ -158,8 +178,10 @@ describe('Host lifecycle integration', () => {
     timers[0]?.callback()
     expect(runtime?.refreshCalls).toBe(1)
 
-    cleanups.at(-1)?.()
+    for (const cleanup of cleanups) cleanup()
     expect(clear).toHaveBeenCalledWith(timers[0]?.timer)
     expect(runtime?.disposeCalls).toBe(1)
+    expect(new Set(disposed)).toEqual(new Set(events))
+    for (const count of listeners.values()) expect(count).toBe(0)
   })
 })

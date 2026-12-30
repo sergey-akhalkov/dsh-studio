@@ -505,6 +505,8 @@ export function changePhase(change) {
         return 'planning';
     if (change.completedTasks >= change.totalTasks)
         return 'complete';
+    if (change.reviewState !== 'pass')
+        return 'planning';
     if (change.completedTasks === 0)
         return 'ready-to-apply';
     return 'applying';
@@ -826,10 +828,11 @@ export async function listWorkspaceChanges(workspace, options = {}) {
             ? await proposalFactsAt(root, directory)
             : { summary: null, why: null };
         const requirementCount = await deltaRequirementCount(specFiles);
+        const review = archived ? undefined : await options.reviewOf?.(workspace, row.name, false);
         return {
             ...row,
             archived,
-            phase: changePhase({ ...row, archived }),
+            phase: changePhase({ ...row, archived, reviewState: review?.canonical.state }),
             archivedAt: archived ? archivedDate(row.name) : null,
             summary: facts.summary,
             why: facts.why,
@@ -837,6 +840,7 @@ export async function listWorkspaceChanges(workspace, options = {}) {
             deltaCapabilities: specFiles.map((spec) => spec.capability),
             commit: commitFor(git, path),
             presence,
+            ...(review === undefined ? {} : { review }),
         };
     };
     const [changes, archived] = await Promise.all([
@@ -908,7 +912,7 @@ export async function readActiveWorkspaceRows(workspace) {
     return parsed.changes.map(parseCliRow).filter((row) => !row.archived);
 }
 /** One row's file facts, joined from the workspace root and the batched Git log. */
-async function enrichRow(workspace, root, row, archived, git) {
+async function enrichRow(workspace, root, row, archived, git, reviewOf) {
     const path = archived ? `openspec/changes/archive/${row.name}` : `openspec/changes/${row.name}`;
     const directory = resolve(workspace, path);
     // One delta walk feeds the presence count, the requirement count, and the
@@ -919,10 +923,11 @@ async function enrichRow(workspace, root, row, archived, git) {
         ? await proposalFactsAt(root, directory)
         : { summary: null, why: null };
     const requirementCount = await deltaRequirementCount(specFiles);
+    const review = archived ? undefined : await reviewOf?.(workspace, row.name, false);
     return {
         ...row,
         archived,
-        phase: changePhase({ ...row, archived }),
+        phase: changePhase({ ...row, archived, reviewState: review?.canonical.state }),
         archivedAt: archived ? archivedDate(row.name) : null,
         summary: facts.summary,
         why: facts.why,
@@ -930,6 +935,7 @@ async function enrichRow(workspace, root, row, archived, git) {
         deltaCapabilities: specFiles.map((spec) => spec.capability),
         commit: commitFor(git, path),
         presence,
+        ...(review === undefined ? {} : { review }),
     };
 }
 /**
@@ -938,9 +944,9 @@ async function enrichRow(workspace, root, row, archived, git) {
  * @param workspace - absolute session working directory.
  * @param rows - the CLI's active rows.
  */
-export async function enrichActiveChanges(workspace, rows) {
+export async function enrichActiveChanges(workspace, rows, options = {}) {
     const root = canonicalRoot(workspace);
-    return Promise.all(rows.map((row) => enrichRow(workspace, root, row, false, null)));
+    return Promise.all(rows.map((row) => enrichRow(workspace, root, row, false, null, options.reviewOf)));
 }
 /** Newest-first archived rows for a bounded preview. */
 function newestArchived(rows, limit) {

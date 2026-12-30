@@ -3,6 +3,13 @@ import { type Dirent, readdirSync, realpathSync, statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { currentOpenSpecCli } from './cli-context.js'
+import type {
+  CallableReviewer,
+  CanonicalAdmission,
+  CanonicalReviewState,
+  EffectiveReviewState,
+  SessionReviewOverlay,
+} from './review-admission.js'
 import type { WorkspaceChangeRows } from './workspace-reads.js'
 
 /**
@@ -60,7 +67,26 @@ export interface WorkspaceChange extends WorkspaceChangeRow {
   readonly deltaCapabilities: readonly string[]
   readonly commit: CommitFact | null
   readonly presence: ChangePresence
+  /** Canonical admission and the requesting session's overlay; active rows only. */
+  readonly review?: ReviewView
 }
+
+/** Admission facts one active change exposes to panel and life line consumers. */
+export interface ReviewView {
+  readonly canonical: CanonicalAdmission
+  readonly overlay?: SessionReviewOverlay
+  readonly effective: EffectiveReviewState
+  readonly callableReviewer: CallableReviewer | null
+  readonly sessionAvailable: boolean
+  readonly hostAvailable: boolean
+}
+
+/** Per-change admission reader supplied by the route from the requesting session. */
+export type ReviewReader = (
+  workspace: string,
+  change: string,
+  archived: boolean,
+) => Promise<ReviewView | undefined>
 
 /** Totals the root header renders before any segment body loads. */
 export interface ChangeListCounts {
@@ -85,6 +111,7 @@ export interface WorkspaceChangeList {
 export interface WorkspaceReadOptions {
   readonly rows?: WorkspaceChangeRows | Promise<WorkspaceChangeRows>
   readonly capabilities?: readonly CapabilitySummary[] | Promise<readonly CapabilitySummary[]>
+  readonly reviewOf?: ReviewReader
 }
 
 /** One row of the capability inventory. */
@@ -674,10 +701,12 @@ export function changePhase(change: {
   readonly archived: boolean
   readonly completedTasks: number
   readonly totalTasks: number
+  readonly reviewState?: CanonicalReviewState
 }): ChangePhase {
   if (change.archived) return 'archived'
   if (change.totalTasks === 0) return 'planning'
   if (change.completedTasks >= change.totalTasks) return 'complete'
+  if (change.reviewState !== 'pass') return 'planning'
   if (change.completedTasks === 0) return 'ready-to-apply'
   return 'applying'
 }
@@ -1008,10 +1037,11 @@ export async function listWorkspaceChanges(
       ? await proposalFactsAt(root, directory)
       : { summary: null, why: null }
     const requirementCount = await deltaRequirementCount(specFiles)
+    const review = archived ? undefined : await options.reviewOf?.(workspace, row.name, false)
     return {
       ...row,
       archived,
-      phase: changePhase({ ...row, archived }),
+      phase: changePhase({ ...row, archived, reviewState: review?.canonical.state }),
       archivedAt: archived ? archivedDate(row.name) : null,
       summary: facts.summary,
       why: facts.why,
@@ -1019,6 +1049,7 @@ export async function listWorkspaceChanges(
       deltaCapabilities: specFiles.map((spec) => spec.capability),
       commit: commitFor(git, path),
       presence,
+      ...(review === undefined ? {} : { review }),
     }
   }
   const [changes, archived] = await Promise.all([
@@ -1099,6 +1130,7 @@ async function enrichRow(
   row: WorkspaceChangeRow,
   archived: boolean,
   git: readonly GitLogEntry[] | null,
+  reviewOf?: ReviewReader,
 ): Promise<WorkspaceChange> {
   const path = archived ? `openspec/changes/archive/${row.name}` : `openspec/changes/${row.name}`
   const directory = resolve(workspace, path)
@@ -1110,10 +1142,11 @@ async function enrichRow(
     ? await proposalFactsAt(root, directory)
     : { summary: null, why: null }
   const requirementCount = await deltaRequirementCount(specFiles)
+  const review = archived ? undefined : await reviewOf?.(workspace, row.name, false)
   return {
     ...row,
     archived,
-    phase: changePhase({ ...row, archived }),
+    phase: changePhase({ ...row, archived, reviewState: review?.canonical.state }),
     archivedAt: archived ? archivedDate(row.name) : null,
     summary: facts.summary,
     why: facts.why,
@@ -1121,6 +1154,7 @@ async function enrichRow(
     deltaCapabilities: specFiles.map((spec) => spec.capability),
     commit: commitFor(git, path),
     presence,
+    ...(review === undefined ? {} : { review }),
   }
 }
 
@@ -1133,9 +1167,12 @@ async function enrichRow(
 export async function enrichActiveChanges(
   workspace: string,
   rows: readonly WorkspaceChangeRow[],
+  options: Pick<WorkspaceReadOptions, 'reviewOf'> = {},
 ): Promise<WorkspaceChange[]> {
   const root = canonicalRoot(workspace)
-  return Promise.all(rows.map((row) => enrichRow(workspace, root, row, false, null)))
+  return Promise.all(
+    rows.map((row) => enrichRow(workspace, root, row, false, null, options.reviewOf)),
+  )
 }
 
 /** Newest-first archived rows for a bounded preview. */

@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { OpenSpecPluginConfig } from './config.js';
+import { ReviewGate } from './review-gate.js';
 import { OpenSpecRuntimeManager } from './runtime.js';
 /**
  * OpenSpec plugin: manages a verified standalone OpenSpec CLI in a private
@@ -55,4 +56,4 @@ export declare function registerRulebookRoute(ctx: Context, runtime: OpenSpecRun
  * owns the registrations. A host without `inject` (or an older host without
  * `connection.fetch`) keeps the runtime manager and registers no routes.
  */
-export declare function registerChangeRoute(ctx: Context, runtime: OpenSpecRuntimeManager): void;
+export declare function registerChangeRoute(ctx: Context, runtime: OpenSpecRuntimeManager, onArchived?: (name: string, archivedName?: string, workspace?: string) => void, reviewGate?: ReviewGate): void;

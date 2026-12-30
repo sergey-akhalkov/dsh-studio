@@ -366,7 +366,7 @@ describe('active change detail', () => {
     expect(change).toMatchObject({
       name: 'add-auth',
       status: 'in-progress',
-      phase: 'applying',
+      phase: 'planning',
       completedTasks: 1,
       totalTasks: 2,
       archived: false,
@@ -1820,7 +1820,12 @@ describe('openspec read routes', () => {
     ])
     for (const route of harness.routes.values()) {
       expect(route).toMatchObject({
-        methods: [route.path === ARCHIVE_ROUTE ? 'POST' : 'GET'],
+        methods:
+          route.path === ARCHIVE_ROUTE
+            ? ['POST']
+            : route.path === CHANGES_ROUTE
+              ? ['GET', 'POST']
+              : ['GET'],
         requestBody: 'buffered',
       })
     }
@@ -1853,7 +1858,7 @@ describe('openspec read routes', () => {
     expect(body.changes).toHaveLength(1)
     expect(body.changes[0]).toMatchObject({
       name: 'add-auth',
-      phase: 'applying',
+      phase: 'planning',
       presence: { proposal: true, design: false, tasks: false, specs: 0 },
     })
     expect(body.archived.map((row) => row.name)).toEqual(['2026-10-27-old'])
@@ -4088,7 +4093,12 @@ describe('openspec read routes', () => {
     ])
     for (const route of registered) {
       expect(route).toMatchObject({
-        methods: [route.path === ARCHIVE_ROUTE ? 'POST' : 'GET'],
+        methods:
+          route.path === ARCHIVE_ROUTE
+            ? ['POST']
+            : route.path === CHANGES_ROUTE
+              ? ['GET', 'POST']
+              : ['GET'],
         requestBody: 'buffered',
       })
     }

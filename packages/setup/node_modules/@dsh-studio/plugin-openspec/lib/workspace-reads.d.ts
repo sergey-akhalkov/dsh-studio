@@ -19,6 +19,12 @@ export interface VersionedRead<T> {
     readonly version: number;
     readonly value: T;
 }
+/**
+ * Run a derived read at one stable workspace version. A version advance while
+ * the read runs makes the value unpaintable, so rerun against the new version
+ * instead of labelling stale data with a newer version.
+ */
+export declare function readStable<T>(reads: WorkspaceReads, workspace: string, run: (fresh: boolean) => Promise<T>, fresh: boolean, maxAttempts?: number): Promise<VersionedRead<T>>;
 /** Most workspaces whose reads stay retained; the least recently used is dropped. */
 export declare const WORKSPACE_READ_MAX = 32;
 /** Most named reads retained per workspace; every name keeps one current value. */

@@ -20,6 +20,8 @@ import {
 } from '../src/host/change-list.ts'
 import { invalidateOpenSpecCli, withOpenSpecCli } from '../src/host/cli-context.ts'
 import { CHANGES_ROUTE, registerChangeRoute, SPECS_ROUTE } from '../src/host/index.ts'
+import { ReviewGate } from '../src/host/review-gate.ts'
+import { readStable, WorkspaceReads } from '../src/host/workspace-reads.ts'
 import { testRuntime } from './helpers/runtime.ts'
 
 const SELECTION = {
@@ -34,6 +36,20 @@ const listWorkspaceChanges = (...args: Parameters<typeof runListWorkspaceChanges
 
 const archiveWorkspaceChange = (workspace: string, name: string) =>
   withOpenSpecCli(SELECTION, () => runArchiveWorkspaceChange(workspace, name))
+
+const PASS_REVIEW = {
+  canonical: { state: 'pass' as const, reason: 'current independent review PASS' },
+  effective: 'pass' as const,
+  callableReviewer: { reviewer: 'codex' as const, tool: 'subagent_codex', fallback: false },
+  sessionAvailable: true,
+  hostAvailable: true,
+}
+
+const passReviewOf = async (
+  _workspace: string,
+  _change: string,
+  archived: boolean,
+): Promise<typeof PASS_REVIEW | undefined> => (archived ? undefined : PASS_REVIEW)
 
 const { spawnMock, execFileMock, readdirMock, readFileMock, actualFs } = vi.hoisted(() => ({
   spawnMock: vi.fn(),
@@ -291,7 +307,7 @@ describe('openspec change list', () => {
       },
     )
     const children = spawnQueue()
-    const pending = listWorkspaceChanges(cwd)
+    const pending = listWorkspaceChanges(cwd, { reviewOf: passReviewOf })
     answerList(
       children,
       listOutput(cwd, [
@@ -331,6 +347,7 @@ describe('openspec change list', () => {
           subject: 'commit abc1234',
         },
         presence: { proposal: true, design: true, tasks: true, specs: 1 },
+        review: PASS_REVIEW,
       },
     ])
     expect(list.archived[0]).toMatchObject({
@@ -366,7 +383,7 @@ describe('openspec change list', () => {
     writeChange(cwd, 'none', {})
     writeChange(cwd, '2026-10-27-old-work', { specs: { legacy: '# Old\n' } }, true)
     const children = spawnQueue()
-    const pending = listWorkspaceChanges(cwd)
+    const pending = listWorkspaceChanges(cwd, { reviewOf: passReviewOf })
     answerList(
       children,
       listOutput(cwd, [
@@ -415,7 +432,7 @@ describe('openspec change list', () => {
     writeChange(cwd, 'done', { tasks: '- [x] one\n' })
     writeChange(cwd, '2026-01-02-old', { tasks: '- [x] one\n' }, true)
     const children = spawnQueue()
-    const pending = listWorkspaceChanges(cwd)
+    const pending = listWorkspaceChanges(cwd, { reviewOf: passReviewOf })
     answerList(
       children,
       listOutput(cwd, [
@@ -827,7 +844,11 @@ interface RouteHarness {
 }
 
 /** A desktop shell host has `connection.fetch` but no `webServer` service. */
-function routeHarness(workspaces: ReadonlyMap<string, string>): RouteHarness {
+function routeHarness(
+  workspaces: ReadonlyMap<string, string>,
+  reviewGate?: ReviewGate,
+  extraServices: Record<string, unknown> = {},
+): RouteHarness {
   const routes = new Map<string, FetchRoute>()
   const removedServiceReads: string[] = []
   const services: Record<string, unknown> = {
@@ -844,6 +865,9 @@ function routeHarness(workspaces: ReadonlyMap<string, string>): RouteHarness {
         const directory = workspaces.get(id)
         return directory === undefined ? undefined : { session: { directory } }
       },
+      list() {
+        return [...workspaces.values()].map((directory) => ({ session: { directory } }))
+      },
     },
     workingDirectory: {
       get(session: { directory: string }) {
@@ -855,6 +879,7 @@ function routeHarness(workspaces: ReadonlyMap<string, string>): RouteHarness {
         throw new Error('the change list route must not depend on webServer')
       },
     },
+    ...extraServices,
   }
   const ctx = {
     get(name: string) {
@@ -867,7 +892,7 @@ function routeHarness(workspaces: ReadonlyMap<string, string>): RouteHarness {
       return services[name]
     },
   }
-  registerChangeRoute(ctx as never, testRuntime())
+  registerChangeRoute(ctx as never, testRuntime(), undefined, reviewGate)
   const routeOf = (path: string): FetchRoute => {
     const registered = routes.get(path)
     if (registered === undefined) throw new Error(`route ${path} not registered`)
@@ -887,7 +912,7 @@ describe('change list route', () => {
     const harness = routeHarness(new Map())
     expect(harness.route).toMatchObject({
       path: CHANGES_ROUTE,
-      methods: ['GET'],
+      methods: ['GET', 'POST'],
       requestBody: 'buffered',
     })
   })
@@ -961,28 +986,396 @@ describe('change list route', () => {
     })
   })
 
-  it('omits review state and review availability from the change list', async () => {
+  it('reports canonical review facts plus the requesting session overlay across sessions', async () => {
     const cwd = workspace(true)
-    writeChange(cwd, 'add-auth', { proposal: '# Why\n\nActive work.\n' })
-    const harness = routeHarness(new Map([['s1', cwd]]))
+    writeChange(cwd, 'add-auth', {
+      proposal: '# Why\n\nActive work.\n',
+      tasks: '- [ ] one\n- [ ] two\n',
+    })
+    let canonical: 'pending' | 'pass' = 'pending'
+    const gate = new ReviewGate({
+      workspaceOf: () => cwd,
+      changesOf: () => ['add-auth'],
+      evaluateCanonical: async () => ({
+        state: canonical,
+        reason: canonical === 'pass' ? 'current independent review PASS' : 'review pending',
+      }),
+      isReviewerCallable: () => true,
+    })
+    gate.observeText('s1', '/openspec-apply-change add-auth')
+    gate.transition('s1', 'review-unavailable', 'add-auth')
+    const harness = routeHarness(
+      new Map([
+        ['s1', cwd],
+        ['s2', cwd],
+      ]),
+      gate,
+    )
+    const readList = async (session: string): Promise<Record<string, unknown>> => {
+      const children = spawnQueue()
+      const pending = harness.route.fetch(
+        new Request(`http://localhost${CHANGES_ROUTE}?session=${session}`, { method: 'GET' }),
+      )
+      if (children.length > 0) {
+        answerList(
+          children,
+          listOutput(cwd, [
+            { name: 'add-auth', completedTasks: 0, totalTasks: 2, status: 'in-progress' },
+          ]),
+          specsOutput(cwd, []),
+        )
+      }
+      const response = await pending
+      expect(response.status).toBe(200)
+      return (await response.json()) as Record<string, unknown>
+    }
+    const first = await readList('s1')
+    const firstRow = (first.changes as Array<Record<string, unknown>>)[0] as {
+      phase: string
+      review: { canonical: { state: string }; overlay?: string; effective: string }
+    }
+    expect(firstRow.phase).toBe('planning')
+    expect(firstRow.review.canonical.state).toBe('pending')
+    expect(firstRow.review.overlay).toBe('unavailable')
+    expect(firstRow.review.effective).toBe('unavailable')
+    const second = await readList('s2')
+    const secondRow = (second.changes as Array<{ phase: string; review: { overlay?: string } }>)[0]
+    expect(secondRow?.review.overlay).toBeUndefined()
+
+    canonical = 'pass'
+    const visibleFirst = await readList('s1')
+    const visible = (
+      visibleFirst.changes as Array<{
+        phase: string
+        review: { canonical: { state: string }; effective: string }
+      }>
+    )[0]
+    expect(visible?.phase).toBe('ready-to-apply')
+    expect(visible?.review.canonical.state).toBe('pass')
+    expect(visible?.review.effective).toBe('pass')
+    const visibleSecond = await readList('s2')
+    expect(
+      (visibleSecond.changes as Array<{ review: { canonical: { state: string } } }>)[0]?.review
+        .canonical.state,
+    ).toBe('pass')
+    expect(harness.removedServiceReads).toEqual([])
+  })
+
+  it('exposes canonical admission and Host availability to a panel read without a session', async () => {
+    const cwd = workspace(true)
+    writeChange(cwd, 'add-auth', {
+      proposal: '# Why\n\nActive work.\n',
+      tasks: '- [ ] one\n- [ ] two\n',
+    })
+    let canonical: 'pending' | 'pass' = 'pending'
+    const gate = new ReviewGate({
+      workspaceOf: () => cwd,
+      changesOf: () => ['add-auth'],
+      evaluateCanonical: async () => ({
+        state: canonical,
+        reason: canonical === 'pass' ? 'current independent review PASS' : 'review pending',
+      }),
+      isReviewerCallable: () => false,
+    })
+    gate.observeText('s1', '/openspec-apply-change add-auth')
+    gate.transition('s1', 'review-unavailable', 'add-auth')
+    const harness = routeHarness(new Map([['s1', cwd]]), gate, {
+      tools: { get: (name: string) => (name === 'subagent_codex' ? {} : undefined) },
+    })
+    const readActive = async (
+      query: string,
+    ): Promise<{
+      changes: Array<{ review?: Record<string, unknown> }>
+      version: number
+    }> => {
+      const children = spawnQueue()
+      const pending = harness.route.fetch(
+        new Request(`http://localhost${CHANGES_ROUTE}?${query}&active=1`, { method: 'GET' }),
+      )
+      if (children.length > 0) {
+        complete(
+          children[0],
+          0,
+          listOutput(cwd, [
+            { name: 'add-auth', completedTasks: 0, totalTasks: 2, status: 'in-progress' },
+          ]),
+        )
+      }
+      const response = await pending
+      expect(response.status).toBe(200)
+      return (await response.json()) as never
+    }
+    const panel = await readActive(`workspace=${encodeURIComponent(cwd)}`)
+    expect(panel.changes[0]?.review).toMatchObject({
+      canonical: { state: 'pending' },
+      effective: 'pending',
+      callableReviewer: null,
+      sessionAvailable: false,
+      hostAvailable: true,
+    })
+    expect(panel.changes[0]?.review?.overlay).toBeUndefined()
+    const refused = await harness.route.fetch(
+      new Request(
+        `http://localhost${CHANGES_ROUTE}?workspace=${encodeURIComponent(join(cwd, 'unknown-workspace'))}&active=1`,
+        { method: 'GET' },
+      ),
+    )
+    expect(refused.status).toBe(403)
+
+    const session = await readActive('session=s1')
+    expect(session.changes[0]?.review).toMatchObject({
+      canonical: { state: 'pending' },
+      overlay: 'unavailable',
+      effective: 'unavailable',
+    })
+    canonical = 'pass'
+    const passed = await readActive(`workspace=${encodeURIComponent(cwd)}`)
+    expect(passed.changes[0]?.review).toMatchObject({
+      canonical: { state: 'pass' },
+      effective: 'pass',
+      hostAvailable: true,
+    })
+    expect(passed.changes[0]?.review?.overlay).toBeUndefined()
+  })
+
+  it('serves the session life line flow, bound change review and integration facts', async () => {
+    const cwd = workspace(true)
+    writeChange(cwd, 'add-auth', {
+      proposal: '# Why\n\nActive work.\n',
+      tasks: '- [ ] one\n- [ ] two\n',
+    })
+    let canonical: 'pending' | 'pass' = 'pending'
+    const gate = new ReviewGate({
+      workspaceOf: () => cwd,
+      changesOf: () => ['add-auth'],
+      evaluateCanonical: async () => ({
+        state: canonical,
+        reason: canonical === 'pass' ? 'current independent review PASS' : 'review pending',
+      }),
+      isReviewerCallable: () => true,
+    })
+    gate.observeText('explore', '/openspec-explore разбираем задачу')
+    gate.observeText('apply', '/openspec-apply-change add-auth')
+    const harness = routeHarness(
+      new Map([
+        ['explore', cwd],
+        ['apply', cwd],
+      ]),
+      gate,
+    )
+    const exploreResponse = await harness.route.fetch(
+      new Request(`http://localhost${CHANGES_ROUTE}?session=explore&life=1`, { method: 'GET' }),
+    )
+    expect(exploreResponse.status).toBe(200)
+    const exploreBody = (await exploreResponse.json()) as {
+      session: { specFlow: boolean; mode?: string; binding?: unknown }
+    }
+    expect(exploreBody.session).toMatchObject({ specFlow: true, mode: 'explore' })
+    expect(exploreBody.session.binding).toBeUndefined()
+
+    const readLife = async (): Promise<{
+      session: {
+        binding?: { change?: string }
+        change?: { name: string; phase: string; review?: { canonical: { state: string } } }
+        integration?: { state: string }
+        archived: boolean
+      }
+    }> => {
+      const children = spawnQueue()
+      const pending = harness.route.fetch(
+        new Request(`http://localhost${CHANGES_ROUTE}?session=apply&life=1&fresh=1`, {
+          method: 'GET',
+        }),
+      )
+      complete(
+        children[0],
+        0,
+        listOutput(cwd, [
+          { name: 'add-auth', completedTasks: 0, totalTasks: 2, status: 'in-progress' },
+        ]),
+      )
+      const response = await pending
+      expect(response.status).toBe(200)
+      return (await response.json()) as never
+    }
+    const pendingBody = await readLife()
+    expect(pendingBody.session.binding?.change).toBe('add-auth')
+    expect(pendingBody.session.change?.name).toBe('add-auth')
+    expect(pendingBody.session.change?.phase).toBe('planning')
+    expect(pendingBody.session.change?.review?.canonical.state).toBe('pending')
+    expect(pendingBody.session.integration?.state).toBe('pending')
+    expect(pendingBody.session.archived).toBe(false)
+
+    canonical = 'pass'
+    const passedBody = await readLife()
+    expect(passedBody.session.change?.review?.canonical.state).toBe('pass')
+    expect(passedBody.session.integration?.state).toBe('pending')
+  })
+
+  it('applies session-scoped review overlay actions through the existing change route', async () => {
+    const cwd = workspace(true)
+    writeChange(cwd, 'add-auth', { tasks: '- [ ] one\n' })
+    const gate = new ReviewGate({
+      workspaceOf: () => cwd,
+      changesOf: () => ['add-auth'],
+      evaluateCanonical: async () => ({ state: 'pending', reason: 'review pending' }),
+      isReviewerCallable: () => true,
+    })
+    gate.observeText('s1', '/openspec-apply-change add-auth')
+    gate.transition('s1', 'review-unavailable', 'add-auth')
+    const harness = routeHarness(new Map([['s1', cwd]]), gate)
+    const post = (session: string, body: unknown): Promise<Response> =>
+      harness.route.fetch(
+        new Request(`http://localhost${CHANGES_ROUTE}?session=${session}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        }),
+      )
+    const draft = await post('s1', { name: 'add-auth', action: 'discuss-draft' })
+    expect(draft.status).toBe(200)
+    await expect(draft.json()).resolves.toMatchObject({ ok: true, overlay: 'draft' })
+    const retry = await post('s1', { name: 'add-auth', action: 'retry-review' })
+    expect(retry.status).toBe(200)
+    await expect(retry.json()).resolves.toMatchObject({ ok: true, overlay: 'reviewing' })
+    const invalid = await post('s1', { name: 'add-auth', action: 'unknown' })
+    expect(invalid.status).toBe(400)
+  })
+
+  it('keeps forced refresh and invalidation working with the review gate attached', async () => {
+    const cwd = workspace(true)
+    writeChange(cwd, 'add-auth', { tasks: '- [ ] one\n- [ ] two\n' })
+    const gate = new ReviewGate({
+      workspaceOf: () => cwd,
+      changesOf: () => ['add-auth'],
+      evaluateCanonical: async () => ({ state: 'pending', reason: 'review pending' }),
+      isReviewerCallable: () => true,
+    })
+    gate.observeText('s1', '/openspec-apply-change add-auth')
+    const harness = routeHarness(new Map([['s1', cwd]]), gate)
+    const read = async (
+      query: string,
+      completed: number,
+    ): Promise<{ changes: Array<{ completedTasks: number; phase: string }>; version: number }> => {
+      const children = spawnQueue()
+      const pending = harness.route.fetch(
+        new Request(`http://localhost${CHANGES_ROUTE}?session=s1&active=1${query}`, {
+          method: 'GET',
+        }),
+      )
+      complete(
+        children[0],
+        0,
+        listOutput(cwd, [
+          { name: 'add-auth', completedTasks: completed, totalTasks: 2, status: 'in-progress' },
+        ]),
+      )
+      const response = await pending
+      expect(response.status).toBe(200)
+      return (await response.json()) as never
+    }
+    const first = await read('', 0)
+    expect(first.version).toBe(0)
+    expect(first.changes[0]).toMatchObject({ completedTasks: 0, phase: 'planning' })
+    const second = await read('&fresh=1', 1)
+    expect(second.version).toBe(1)
+    expect(second.changes[0]).toMatchObject({ completedTasks: 1, phase: 'planning' })
+  })
+
+  it('never labels a value from a changed workspace version as current after repeated invalidations', async () => {
+    const reads = new WorkspaceReads()
+    let runs = 0
+    const seen: number[] = []
+    const result = await readStable(
+      reads,
+      'w',
+      async (fresh) => {
+        runs += 1
+        expect(fresh).toBe(runs === 1)
+        const version = reads.versionOf('w')
+        seen.push(version)
+        if (runs <= 2) reads.invalidate('w')
+        return { completed: runs, version }
+      },
+      true,
+    )
+    expect(runs).toBe(3)
+    expect(seen).toEqual([0, 1, 2])
+    expect(result).toEqual({ version: 2, value: { completed: 3, version: 2 } })
+  })
+
+  it('rebuilds the life snapshot at a stable version after repeated invalidations', async () => {
+    const cwd = workspace(true)
+    writeChange(cwd, 'add-auth', {
+      proposal: '# Why\n\nActive work.\n',
+      tasks: '- [ ] one\n- [ ] two\n',
+    })
     const children = spawnQueue()
-    const pending = harness.route.fetch(
-      new Request(`http://localhost${CHANGES_ROUTE}?session=s1`, { method: 'GET' }),
+    let harness: RouteHarness
+    let evaluations = 0
+    const gate = new ReviewGate({
+      workspaceOf: () => cwd,
+      changesOf: () => ['add-auth'],
+      evaluateCanonical: async () => {
+        evaluations += 1
+        if (evaluations <= 2) {
+          const before = children.length
+          const pending = harness.route.fetch(
+            new Request(
+              `http://localhost${CHANGES_ROUTE}?session=s2&totals=1&segment=specs&fresh=1&observe=save-${String(evaluations)}`,
+              { method: 'GET' },
+            ),
+          )
+          for (let index = 0; index < 200 && children.length <= before; index += 1) {
+            await Promise.resolve()
+          }
+          expect(children.length).toBeGreaterThan(before)
+          complete(children[before], 0, specsOutput(cwd, []))
+          expect((await pending).status).toBe(200)
+          return { state: 'pass', reason: 'pass before the plan changed' }
+        }
+        return { state: 'pending', reason: 'plan changed after review' }
+      },
+      isReviewerCallable: () => true,
+    })
+    gate.observeText('s1', '/openspec-apply-change add-auth')
+    harness = routeHarness(
+      new Map([
+        ['s1', cwd],
+        ['s2', cwd],
+      ]),
+      gate,
     )
-    answerList(
-      children,
-      listOutput(cwd, [{ name: 'add-auth', completedTasks: 0, totalTasks: 0, status: 'no-tasks' }]),
-      specsOutput(cwd, []),
+    const waitForChildren = async (count: number): Promise<void> => {
+      for (let index = 0; index < 200 && children.length < count; index += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 0))
+      }
+      expect(children.length).toBeGreaterThanOrEqual(count)
+    }
+    const list = listOutput(cwd, [
+      { name: 'add-auth', completedTasks: 0, totalTasks: 2, status: 'in-progress' },
+    ])
+    const life = harness.route.fetch(
+      new Request(`http://localhost${CHANGES_ROUTE}?session=s1&life=1&fresh=1`, {
+        method: 'GET',
+      }),
     )
-    const response = await pending
+    await waitForChildren(1)
+    complete(children[0], 0, list)
+    await waitForChildren(3)
+    complete(children[2], 0, list)
+    await waitForChildren(5)
+    complete(children[4], 0, list)
+    const response = await life
     expect(response.status).toBe(200)
     const body = (await response.json()) as {
-      changes: Array<Record<string, unknown>>
-      reviewAvailable?: boolean
+      version: number
+      session: { change?: { review?: { canonical: { state: string }; effective: string } } }
     }
-    expect(body.changes[0]).not.toHaveProperty('review')
-    expect(body).not.toHaveProperty('reviewAvailable')
-    expect(harness.removedServiceReads).toEqual([])
+    expect(evaluations).toBe(3)
+    expect(body.version).toBe(2)
+    expect(body.session.change?.review?.canonical.state).toBe('pending')
+    expect(body.session.change?.review?.effective).toBe('pending')
   })
 
   it('scopes each session to its own workspace', async () => {
@@ -1098,7 +1491,7 @@ describe('change list route', () => {
     expect(body.changes).toHaveLength(1)
     expect(body.changes[0]).toMatchObject({
       name: 'add-auth',
-      phase: 'ready-to-apply',
+      phase: 'planning',
       summary: 'Adds authentication.',
       commit: null,
       presence: { proposal: true, design: false, tasks: false, specs: 1 },

@@ -44,6 +44,7 @@ window.__ModuleLoader__.load({
       DirectoryObservation: () => DirectoryObservation,
       FileWatch: () => FileWatch,
       InlineText: () => InlineText,
+      OpenSpecLifeLine: () => OpenSpecLifeLine,
       OpenSpecTab: () => OpenSpecTab,
       PANEL_CSS: () => PANEL_CSS,
       ProgressBar: () => ProgressBar,
@@ -107,6 +108,8 @@ window.__ModuleLoader__.load({
       switch (action) {
         case "finish-planning":
           return `Finish the plan for the OpenSpec change ${name}: complete its design, delta specs and tasks so it is ready to apply.`;
+        case "repair-findings":
+          return `Repair the blocking spec-review findings for ${name} and re-run the independent spec review with the same reviewer.`;
       }
     }
     var CHANGE_SEGMENT = "dsh-resource://openspec/change/";
@@ -217,6 +220,10 @@ window.__ModuleLoader__.load({
           changeArtifactPath(name, "proposal"),
           changeArtifactPath(name, "design"),
           changeArtifactPath(name, "tasks"),
+          `openspec/changes/${name}/reviews/spec-review.md`,
+          `openspec/changes/${name}/reviews/integration-review.md`,
+          `openspec/changes/${name}/reviews`,
+          `openspec/changes/${name}/design/approved`,
           ...capabilities.map((capability) => deltaSpecPath(name, capability)),
           ...taskPaths
         ])
@@ -437,6 +444,7 @@ window.__ModuleLoader__.load({
       const totalTasks = integer(value.totalTasks) ?? 0;
       const phase = decodePhase(value.phase);
       const deltaCapabilities2 = decodeDeltaCapabilities(value.deltaCapabilities);
+      const review = decodeReview(value.review);
       return {
         name: value.name,
         completedTasks,
@@ -451,7 +459,25 @@ window.__ModuleLoader__.load({
         ...value.requirementCount === void 0 ? {} : { requirementCount: integer(value.requirementCount) ?? 0 },
         ...deltaCapabilities2 === void 0 ? {} : { deltaCapabilities: deltaCapabilities2 },
         ...value.modified === void 0 ? {} : { modified: stringOrNull(value.modified) },
-        ...value.commit === void 0 ? {} : { commit: decodeCommit(value.commit) }
+        ...value.commit === void 0 ? {} : { commit: decodeCommit(value.commit) },
+        ...review === void 0 ? {} : { review }
+      };
+    }
+    function decodeReview(value) {
+      if (!isRecord(value) || !isRecord(value.canonical)) return void 0;
+      const canonicalState = value.canonical.state;
+      if (canonicalState !== "incomplete" && canonicalState !== "pending" && canonicalState !== "findings" && canonicalState !== "stale" && canonicalState !== "pass")
+        return void 0;
+      const overlay = value.overlay === "reviewing" || value.overlay === "unavailable" || value.overlay === "draft" || value.overlay === "cancelled" ? value.overlay : void 0;
+      const effective = value.effective === "incomplete" || value.effective === "pending" || value.effective === "findings" || value.effective === "stale" || value.effective === "pass" || value.effective === "reviewing" || value.effective === "unavailable" || value.effective === "draft" || value.effective === "cancelled" ? value.effective : canonicalState;
+      const callable = isRecord(value.callableReviewer) ? value.callableReviewer : null;
+      return {
+        canonical: value.canonical,
+        ...overlay === void 0 ? {} : { overlay },
+        effective,
+        callableReviewer: callable,
+        sessionAvailable: value.sessionAvailable === true,
+        hostAvailable: value.hostAvailable === true
       };
     }
     function decodeChangeRows(value) {
@@ -630,6 +656,7 @@ window.__ModuleLoader__.load({
       const phase = decodePhase(value.phase);
       const initial = decodeArtifactKind(value.initial);
       const taskFilePaths = decodeTaskFilePaths(value.taskFilePaths);
+      const review = decodeReview(value.review);
       return {
         name: value.name,
         status: typeof value.status === "string" ? value.status : "no-tasks",
@@ -647,7 +674,8 @@ window.__ModuleLoader__.load({
         ...typeof value.archived === "boolean" ? { archived: value.archived } : {},
         ...value.archivedAt === void 0 ? {} : { archivedAt: stringOrNull(value.archivedAt) },
         ...value.summary === void 0 ? {} : { summary: summaryText(value.summary) },
-        ...value.commit === void 0 ? {} : { commit: decodeCommit(value.commit) }
+        ...value.commit === void 0 ? {} : { commit: decodeCommit(value.commit) },
+        ...review === void 0 ? {} : { review }
       };
     }
     function decodeHistoryEntry(value) {
@@ -835,6 +863,13 @@ window.__ModuleLoader__.load({
         sessionId,
         ...workspace === void 0 ? {} : { workspace },
         name
+      });
+    }
+    function notifyAdmissionChanged(sessionId, workspace) {
+      notifyBinding({
+        kind: "invalidated",
+        sessionId,
+        ...workspace === void 0 ? {} : { workspace }
       });
     }
     var sessionHolds = /* @__PURE__ */ new Map();
@@ -1032,6 +1067,43 @@ window.__ModuleLoader__.load({
         "The OpenSpec change list response was not understood.",
         decodeChangeList
       );
+    }
+    async function requestLifeLine(sessionId, fresh = false) {
+      return request(
+        sessionId,
+        "changes",
+        "",
+        false,
+        `${CHANGES_PATH}?session=${encodeURIComponent(sessionId)}&life=1${freshness(sessionId, fresh)}`,
+        "The OpenSpec life line request failed",
+        "The OpenSpec life line response was not understood.",
+        (body) => {
+          if (!isRecord(body.session)) return void 0;
+          const session = body.session;
+          if (typeof session.specFlow !== "boolean") return void 0;
+          return {
+            session,
+            ...typeof body.workspace === "string" ? { workspace: body.workspace } : {},
+            ...typeof body.version === "number" ? { version: body.version } : {}
+          };
+        },
+        false
+      );
+    }
+    async function requestReviewAction(sessionId, name, action) {
+      const response = await fetch(`${CHANGES_PATH}?session=${encodeURIComponent(sessionId)}`, {
+        method: "POST",
+        headers: { accept: "application/json", "content-type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ name, action })
+      });
+      const body = await response.json().catch(() => void 0);
+      if (!response.ok) {
+        throw new Error(
+          typeof body?.error === "string" ? body.error : `The OpenSpec review action failed (${String(response.status)}).`
+        );
+      }
+      return typeof body?.overlay === "string" ? body.overlay : void 0;
     }
     async function requestTotalSegment(sessionId, segment, fresh = false) {
       return request(
@@ -1553,6 +1625,7 @@ window.__ModuleLoader__.load({
       "change.archiving": "Archiving\u2026",
       "change.archiveRefused": "Archive refused",
       "change.applyComplete": "the change is complete",
+      "change.applyNeedsReview": "spec review has not passed",
       "change.archiveIncomplete": "every task must be complete before archiving",
       "change.tasks": "tasks",
       "change.finishPlan": "Finish plan",
@@ -1588,7 +1661,53 @@ window.__ModuleLoader__.load({
       "scenario.but": "BUT",
       "markdown.copy": "Copy",
       "markdown.copied": "Copied",
-      "markdown.footnotes": "Footnotes"
+      "markdown.footnotes": "Footnotes",
+      "review.title": "Spec-review gate",
+      "review.plan": "Full plan",
+      "review.independent": "Independent review",
+      "review.access": "Plan and Apply",
+      "review.locked": "Independent spec review is required before plan artifacts and Apply become available.",
+      "review.findings": "Blocking findings",
+      "review.repair": "Repair and re-review",
+      "review.draft": "Discuss draft",
+      "review.retry": "Retry review",
+      "review.cancel": "Cancel review",
+      "review.pending": "Review pending",
+      "review.reviewing": "Review running",
+      "review.pass": "PASS",
+      "review.passCopy": "Current independent spec review PASS; the plan is open and Apply is enabled.",
+      "review.completeCopy": "Current independent spec review PASS; all tasks are complete, so Archive is available.",
+      "review.stale": "Review stale",
+      "review.findingsState": "FINDINGS",
+      "review.unavailable": "Review not completed",
+      "review.draftState": "Draft discussion",
+      "review.cancelled": "Review cancelled",
+      "life.label": "OpenSpec life line",
+      "life.phase.explore": "Explore",
+      "life.phase.propose": "Propose",
+      "life.phase.review": "Review",
+      "life.phase.apply": "Apply",
+      "life.phase.verify": "Verify",
+      "life.phase.complete": "Complete",
+      "life.phase.archive": "Archive",
+      "life.exploreStatus": "Clarifying the task and boundaries; no change is created yet.",
+      "life.proposeStatus": "Assembling the complete plan; Review starts after it is complete.",
+      "life.pendingStatus": "Review is pending; the plan stays closed.",
+      "life.staleStatus": "The plan changed after review; a fresh review is required.",
+      "life.reviewingStatus": "Review is running; the independent reviewer is checking the plan.",
+      "life.findingsStatus": "The reviewer returned findings; the plan stays closed.",
+      "life.unavailableStatus": "Review is not completed; discuss the draft or retry.",
+      "life.draftStatus": "Draft discussion is active; this is not an approval or handoff.",
+      "life.cancelledStatus": "Review was cancelled; restart it when ready.",
+      "life.readyStatus": "Review PASS received; Apply can start.",
+      "life.applyingStatus": "Apply in progress.",
+      "life.verifyingStatus": "All tasks are checked; Verify needs a current integration PASS.",
+      "life.completeStatus": "Complete; all tasks and checks are complete. Archive is available.",
+      "life.archivedStatus": "Archive complete; the change is read-only.",
+      "life.openPlan": "Open plan",
+      "life.openTasks": "Open tasks",
+      "life.viewFindings": "View findings",
+      "life.restart": "Restart review"
     };
     var fallbackTranslate = (key) => EN[key] ?? key;
     var alwaysOpenSession = (select) => select({ openState: "open" });
@@ -1629,6 +1748,15 @@ window.__ModuleLoader__.load({
         () => slots.inject(
           "sidebar.right.pane.tab",
           () => slots.register({ name: "sidebar.right.pane.tab", key: OPENSPEC_ID, locale: NS }, (props) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(OpenSpecTab, { ...props, handoff }))
+        )
+      );
+      ctx.effect(
+        () => slots.inject(
+          "conversation.input.dock",
+          () => slots.register(
+            { name: "conversation.input.dock", id: OPENSPEC_ID, order: 30, locale: NS },
+            (props) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(OpenSpecLifeLine, { sessionId: props.sessionId, t: props.t ?? t, handoff })
+          )
         )
       );
       ctx.effect(
@@ -1956,8 +2084,51 @@ window.__ModuleLoader__.load({
         },
         open(address) {
           sidebarRight.openResource(address);
+        },
+        startReview(sessionId, text) {
+          const actx = sessions?.scope(sessionId);
+          if (actx === void 0 || conversation === void 0) return;
+          const input = conversation.input.for(actx);
+          const snapshot = input.state?.getSnapshot();
+          const actions = input.actions;
+          if (snapshot === void 0 || actions === void 0) {
+            input.setDraft(text);
+            return;
+          }
+          const free = snapshot.draft.trim() === "" && snapshot.attachmentIds.length === 0 && snapshot.occurrences.length === 0 && snapshot.phase === "plain";
+          if (free) {
+            if (actions.captureInsertion().draftRev !== snapshot.draftRev) return;
+            actions.setDraft(text);
+            queueMicrotask(() => {
+              const current = input.state?.getSnapshot();
+              if (current?.phase === "plain" && current.draft === text) actions.submit();
+            });
+            return;
+          }
+          const binding = sessions?.binding?.(sessionId);
+          const append = conversation.input.requestDraftInitialization;
+          if (append !== void 0 && binding !== void 0) {
+            try {
+              const outcome = append.call(conversation.input, binding, {
+                prompt: snapshot.draft !== "" && !snapshot.draft.endsWith("\n") ? `
+    ${text}` : text,
+                whenDraftExists: "append"
+              });
+              if (outcome !== "blocked") return;
+            } catch {
+            }
+          }
+          if (snapshot.attachmentIds.length === 0 && snapshot.occurrences.length === 0 && snapshot.phase === "plain") {
+            input.setDraft(
+              snapshot.draft !== "" && !snapshot.draft.endsWith("\n") ? `${snapshot.draft}
+    ${text}` : `${snapshot.draft}${text}`
+            );
+          }
         }
       };
+    }
+    function reviewPrompt(change) {
+      return `Continue the OpenSpec change ${change}: run the configured independent spec review for the current plan and return the verdict.`;
     }
     async function archiveChange(sessionId, name, open, workspace) {
       const archived = await requestArchive(sessionId, name, workspace);
@@ -2012,6 +2183,7 @@ window.__ModuleLoader__.load({
             t,
             draft,
             open,
+            handoff: props.handoff,
             useResource: props.useResource
           }
         );
@@ -2284,7 +2456,7 @@ window.__ModuleLoader__.load({
     function isDirectoryWatch(address) {
       const match = /^dsh-resource:\/\/file\/session\/[^/]+\/(.*)$/u.exec(address);
       const path = match?.[1] ?? address;
-      return path === "openspec/changes" || path.endsWith("/specs") || /^openspec\/changes\/[^/]+$/u.test(path);
+      return path === "openspec/changes" || path.endsWith("/specs") || path.endsWith("/reviews") || path.endsWith("/design/approved") || /^openspec\/changes\/[^/]+$/u.test(path);
     }
     function FileWatch(props) {
       const file = props.useResource(props.address);
@@ -3373,6 +3545,15 @@ window.__ModuleLoader__.load({
       const [artifact, setArtifact] = (0, import_react.useState)(props.initialArtifact);
       const selected = (0, import_react.useRef)(props.initialArtifact);
       selected.current = artifact ?? props.initialArtifact;
+      const sessionRef = (0, import_react.useRef)(sessionId);
+      sessionRef.current = sessionId;
+      const lifecycle = (0, import_react.useRef)(0);
+      (0, import_react.useEffect)(() => {
+        const generation = ++lifecycle.current;
+        return () => {
+          if (lifecycle.current === generation) lifecycle.current += 1;
+        };
+      }, [sessionId]);
       const read = useChangeRead({
         sessionId,
         fast: (fresh, requested) => requestChangeFast(sessionId, name, archived, fresh, requested ?? selected.current ?? "auto"),
@@ -3500,6 +3681,27 @@ window.__ModuleLoader__.load({
               onDelta: setDelta,
               onRequirementQuery: setRequirementQuery,
               onApply: () => draft(applyDraft(change.name)),
+              onRepairFindings: () => draft(repairDraft("repair-findings", change.name)),
+              onReviewAction: (action) => {
+                const origin = sessionId;
+                const originGeneration = lifecycle.current;
+                const stillCurrent = () => sessionRef.current === origin && lifecycle.current === originGeneration;
+                void requestReviewAction(sessionId, change.name, action).then(
+                  () => {
+                    if (!stillCurrent()) return;
+                    if (action === "retry-review") {
+                      if (props.handoff?.startReview !== void 0) {
+                        props.handoff.startReview(origin, reviewPrompt(change.name));
+                      } else {
+                        draft(reviewPrompt(change.name));
+                      }
+                    }
+                    read.reload("verify");
+                  },
+                  () => {
+                  }
+                );
+              },
               onArchive: archive,
               archiving: archiveState.busy,
               ...archiveState.reason === void 0 ? {} : { archiveReason: archiveState.reason },
@@ -4058,6 +4260,7 @@ window.__ModuleLoader__.load({
     function activeChangeCard(props) {
       const { row, t } = props;
       const complete = isComplete(row);
+      const reviewPass = row.review?.canonical?.state === "pass";
       const updated = relativeLabel(row.modified, props.now);
       const purpose = summaryText(row.why ?? row.summary) === null ? null : row.why ?? row.summary;
       const head = /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-card-head", children: [
@@ -4097,8 +4300,8 @@ window.__ModuleLoader__.load({
               type: "button",
               variant: complete ? "ghost" : "outline",
               size: "sm",
-              disabled: complete || props.onApply === void 0,
-              ...complete ? { title: t("change.applyComplete") } : {},
+              disabled: complete || !reviewPass || props.onApply === void 0,
+              ...complete ? { title: t("change.applyComplete") } : !reviewPass ? { title: t("change.applyNeedsReview") } : {},
               onClick: (event) => {
                 event.stopPropagation();
                 props.onApply?.();
@@ -4297,19 +4500,36 @@ window.__ModuleLoader__.load({
         props.commit.at === "" ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-meta", children: props.commit.at.slice(0, 10) })
       ] });
     }
+    function reviewStateKey(state) {
+      if (state === "reviewing") return "review.reviewing";
+      if (state === "findings") return "review.findingsState";
+      if (state === "pass") return "review.pass";
+      if (state === "stale") return "review.stale";
+      if (state === "unavailable") return "review.unavailable";
+      if (state === "draft") return "review.draftState";
+      if (state === "cancelled") return "review.cancelled";
+      return "review.pending";
+    }
     function ChangeView(props) {
       const { change, artifact, delta, t, labels } = props;
       const archived = change.archived === true;
       const complete = !archived && isComplete(change);
+      const reviewPass = change.review?.canonical?.state === "pass";
+      const locked = !archived && !reviewPass;
+      const reviewState = change.review?.effective ?? change.review?.canonical.state ?? "pending";
+      const findings = change.review?.canonical?.findings ?? null;
       const deltas = change.deltas ?? [];
       const baseId = `dsh-openspec-artifacts-${archived ? "archived" : "active"}-${encodeURIComponent(change.name)}`;
+      const missingArtifacts = ARTIFACT_KINDS.filter((kind) => !hasArtifact(change, kind)).map(
+        (kind) => artifactLabel(kind, change, t)
+      );
       const options = ARTIFACT_KINDS.map((kind) => {
         const available = hasArtifact(change, kind);
         const label = artifactLabel(kind, change, t);
         return {
           value: kind,
-          label: available ? label : `${label} (${t("artifact.notWritten")})`,
-          disabled: !available,
+          label,
+          disabled: !available || locked,
           ...available ? {} : { title: t("artifact.notWritten") }
         };
       });
@@ -4336,13 +4556,102 @@ window.__ModuleLoader__.load({
                 onClick: props.onArchive,
                 children: props.archiving === true ? t("change.archiving") : t("change.archive")
               }
-            ) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_dsh_client_ui_primitives.Button, { type: "button", variant: "outline", size: "sm", onClick: props.onApply, children: t("change.apply") })
+            ) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              import_dsh_client_ui_primitives.Button,
+              {
+                type: "button",
+                variant: "outline",
+                size: "sm",
+                disabled: !reviewPass,
+                ...reviewPass ? {} : { title: t("change.applyNeedsReview") },
+                onClick: reviewPass ? props.onApply : void 0,
+                children: t("change.apply")
+              }
+            )
           ] }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-openspec-meta", children: [
             updated === null ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: `${t("change.updated")} ${updated}` }),
             change.commit === void 0 || change.commit === null ? null : CommitFactView({ commit: change.commit })
           ] }),
           props.archiveReason === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-openspec-action-refusal", role: "alert", children: `${t("change.archiveRefused")}: ${props.archiveReason}` })
+        ] }),
+        archived ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "dsh-openspec-gate", "aria-label": t("review.title"), children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-openspec-gate-head", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", { children: t("review.title") }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              import_dsh_client_ui_primitives.Tag,
+              {
+                tone: reviewState === "pass" ? "info" : reviewState === "findings" ? "danger" : "warning",
+                children: t(reviewStateKey(reviewState))
+              }
+            )
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("ol", { className: "dsh-openspec-gate-steps", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("li", { children: t("review.plan") }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("li", { children: t("review.independent") }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("li", { children: t("review.access") })
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-openspec-gate-copy", children: t(
+            reviewPass ? complete ? "review.completeCopy" : "review.passCopy" : "review.locked"
+          ) }),
+          findings === null ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-openspec-gate-findings", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: t("review.findings") }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { children: findings })
+          ] }),
+          locked ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-openspec-gate-actions", children: [
+            reviewState === "reviewing" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              import_dsh_client_ui_primitives.Button,
+              {
+                type: "button",
+                variant: "ghost",
+                size: "sm",
+                onClick: () => props.onReviewAction?.("cancel-review"),
+                children: t("review.cancel")
+              }
+            ) : null,
+            reviewState === "findings" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              import_dsh_client_ui_primitives.Button,
+              {
+                type: "button",
+                variant: "primary",
+                size: "sm",
+                disabled: props.onRepairFindings === void 0,
+                onClick: props.onRepairFindings,
+                children: t("review.repair")
+              }
+            ) : null,
+            reviewState === "unavailable" || reviewState === "draft" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              import_dsh_client_ui_primitives.Button,
+              {
+                type: "button",
+                variant: "primary",
+                size: "sm",
+                onClick: () => props.onReviewAction?.("discuss-draft"),
+                children: t("review.draft")
+              }
+            ) : null,
+            reviewState === "pending" || reviewState === "stale" || reviewState === "unavailable" || reviewState === "draft" || reviewState === "cancelled" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              import_dsh_client_ui_primitives.Button,
+              {
+                type: "button",
+                variant: "outline",
+                size: "sm",
+                onClick: () => props.onReviewAction?.("retry-review"),
+                children: t("review.retry")
+              }
+            ) : null,
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              import_dsh_client_ui_primitives.Button,
+              {
+                type: "button",
+                variant: "outline",
+                size: "sm",
+                disabled: true,
+                title: t("change.applyNeedsReview"),
+                children: t("change.apply")
+              }
+            )
+          ] }) : null
         ] }),
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
           import_dsh_client_ui_primitives.SegmentedControl,
@@ -4357,6 +4666,7 @@ window.__ModuleLoader__.load({
             label: t("change.artifactLabel")
           }
         ),
+        missingArtifacts.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-openspec-missing-artifacts", children: `${missingArtifacts.join(", ")}: ${t("artifact.notWritten")}` }),
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
           "div",
           {
@@ -4364,7 +4674,7 @@ window.__ModuleLoader__.load({
             id: `${baseId}-${artifact}-panel`,
             role: "tabpanel",
             "aria-labelledby": `${baseId}-${artifact}`,
-            children: artifactBody(change, artifact, delta, deltas, t, labels, props)
+            children: locked ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "dsh-openspec-locked", children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-openspec-gate-copy", children: t("review.locked") }) }) : artifactBody(change, artifact, delta, deltas, t, labels, props)
           }
         )
       ] });
@@ -4740,6 +5050,285 @@ window.__ModuleLoader__.load({
         entry.name
       )) });
     }
+    var LIFE_PHASES = [
+      "explore",
+      "propose",
+      "review",
+      "apply",
+      "verify",
+      "complete",
+      "archive"
+    ];
+    function lifeMarks(state) {
+      const marks = {
+        explore: "future",
+        propose: "future",
+        review: "future",
+        apply: "future",
+        verify: "future",
+        complete: "future",
+        archive: "future"
+      };
+      if (state === "explore") return { ...marks, explore: "active" };
+      if (state === "planning") return { ...marks, explore: "done", propose: "active" };
+      if (state === "pending") {
+        return { ...marks, explore: "done", propose: "done", review: "active" };
+      }
+      if (state === "stale") return { ...marks, explore: "done", propose: "done", review: "warn" };
+      if (state === "reviewing") {
+        return { ...marks, explore: "done", propose: "done", review: "active" };
+      }
+      if (state === "findings") return { ...marks, explore: "done", propose: "done", review: "bad" };
+      if (state === "unavailable" || state === "draft" || state === "cancelled") {
+        return { ...marks, explore: "done", propose: "done", review: "warn" };
+      }
+      if (state === "implementation" || state === "ready") {
+        return {
+          ...marks,
+          explore: "done",
+          propose: "done",
+          review: "done",
+          apply: "active"
+        };
+      }
+      if (state === "verification") {
+        return {
+          ...marks,
+          explore: "done",
+          propose: "done",
+          review: "done",
+          apply: "done",
+          verify: "active"
+        };
+      }
+      if (state === "complete") {
+        return {
+          ...marks,
+          explore: "done",
+          propose: "done",
+          review: "done",
+          apply: "done",
+          verify: "done",
+          complete: "active"
+        };
+      }
+      return {
+        explore: "done",
+        propose: "done",
+        review: "done",
+        apply: "done",
+        verify: "done",
+        complete: "done",
+        archive: "done"
+      };
+    }
+    function lifeState(session) {
+      if (session.archived) return "archived";
+      if (session.change === void 0) {
+        return session.mode === "explore" ? "explore" : "planning";
+      }
+      const review = session.change.review;
+      const canonical = review?.canonical.state ?? "incomplete";
+      const overlay = review?.overlay;
+      if (canonical === "pass") {
+        const complete = session.change.totalTasks > 0 && session.change.completedTasks >= session.change.totalTasks;
+        if (!complete) {
+          return session.change.completedTasks > 0 ? "implementation" : "ready";
+        }
+        return session.integration?.state === "pass" ? "complete" : "verification";
+      }
+      if (overlay === "reviewing") return "reviewing";
+      if (overlay === "unavailable") return "unavailable";
+      if (overlay === "draft") return "draft";
+      if (overlay === "cancelled") return "cancelled";
+      if (canonical === "incomplete") return "planning";
+      if (canonical === "findings") return "findings";
+      if (canonical === "stale") return "stale";
+      return "pending";
+    }
+    function lifeStatusKey(state) {
+      if (state === "explore") return "life.exploreStatus";
+      if (state === "planning") return "life.proposeStatus";
+      if (state === "pending") return "life.pendingStatus";
+      if (state === "stale") return "life.staleStatus";
+      if (state === "reviewing") return "life.reviewingStatus";
+      if (state === "findings") return "life.findingsStatus";
+      if (state === "unavailable") return "life.unavailableStatus";
+      if (state === "draft") return "life.draftStatus";
+      if (state === "cancelled") return "life.cancelledStatus";
+      if (state === "ready") return "life.readyStatus";
+      if (state === "implementation") return "life.applyingStatus";
+      if (state === "verification") return "life.verifyingStatus";
+      if (state === "complete") return "life.completeStatus";
+      if (state === "archived") return "life.archivedStatus";
+      return "life.proposeStatus";
+    }
+    function lifeAdmissionSignature(snapshot) {
+      const session = snapshot.session;
+      const review = session.change?.review;
+      return [
+        review?.canonical.state ?? "",
+        review?.overlay ?? "",
+        review?.effective ?? "",
+        session.integration?.state ?? "",
+        String(session.change?.completedTasks ?? ""),
+        String(session.change?.totalTasks ?? ""),
+        session.archived ? "1" : "0",
+        session.archivedChange ?? ""
+      ].join("|");
+    }
+    function OpenSpecLifeLine(props) {
+      const { sessionId, t, handoff } = props;
+      useSessionHold(sessionId);
+      const sessionRef = (0, import_react.useRef)(sessionId);
+      sessionRef.current = sessionId;
+      const [snapshotState, setSnapshotState] = (0, import_react.useState)(void 0);
+      const [error, setError] = (0, import_react.useState)(false);
+      const lastAdmission = (0, import_react.useRef)(void 0);
+      const loadSequence = (0, import_react.useRef)(0);
+      const lifecycle = (0, import_react.useRef)(0);
+      const publish = (originSession, next) => {
+        if (sessionRef.current !== originSession) return;
+        const signature = lifeAdmissionSignature(next);
+        const previous = lastAdmission.current;
+        lastAdmission.current = signature;
+        if (previous !== void 0 && previous !== signature) {
+          notifyAdmissionChanged(originSession, next.workspace);
+        }
+        setSnapshotState({ sessionId: originSession, value: next });
+        setError(false);
+      };
+      (0, import_react.useEffect)(() => {
+        let disposed = false;
+        const generation = ++lifecycle.current;
+        lastAdmission.current = void 0;
+        loadSequence.current += 1;
+        setSnapshotState(void 0);
+        setError(false);
+        const load = async () => {
+          const seq = ++loadSequence.current;
+          try {
+            const next = await requestLifeLine(sessionId, true);
+            if (disposed || lifecycle.current !== generation || seq !== loadSequence.current) return;
+            publish(sessionId, next);
+          } catch {
+            if (!disposed && lifecycle.current === generation && seq === loadSequence.current) {
+              setError(true);
+            }
+          }
+        };
+        void load();
+        const timer = setInterval(() => {
+          void load();
+        }, 2500);
+        return () => {
+          disposed = true;
+          lifecycle.current += 1;
+          loadSequence.current += 1;
+          clearInterval(timer);
+        };
+      }, [sessionId]);
+      const snapshot = snapshotState?.sessionId === sessionId ? snapshotState.value : void 0;
+      if (snapshot === void 0) return null;
+      const session = snapshot.session;
+      if (!session.specFlow) return null;
+      const state = lifeState(session);
+      const marks = lifeMarks(state);
+      const change = session.change;
+      const name = change?.name ?? session.archivedChange ?? session.binding?.change;
+      const status = lifeStatusKey(state);
+      const startReview = (originSession, originName) => {
+        const prompt = reviewPrompt(originName);
+        if (handoff?.startReview !== void 0) handoff.startReview(originSession, prompt);
+        else handoff?.draft(originSession, prompt);
+      };
+      const act = (action) => {
+        if (name === void 0) return;
+        const originSession = sessionId;
+        const originName = name;
+        const originGeneration = lifecycle.current;
+        const current = () => sessionRef.current === originSession && lifecycle.current === originGeneration;
+        void requestReviewAction(sessionId, name, action).then(
+          () => {
+            if (!current()) return;
+            if (action === "retry-review") startReview(originSession, originName);
+            const seq = ++loadSequence.current;
+            requestLifeLine(sessionId, true).then(
+              (next) => {
+                if (!current() || seq !== loadSequence.current) return;
+                publish(originSession, next);
+              },
+              () => {
+              }
+            );
+          },
+          () => {
+            if (current()) setError(true);
+          }
+        );
+      };
+      const open = (artifact) => {
+        if (name === void 0) return;
+        handoff?.open(
+          session.archived || session.archivedChange !== void 0 ? archivedChangeAddress(name, artifact) : changeAddress(name, artifact)
+        );
+      };
+      const repair = () => {
+        if (name === void 0) return;
+        handoff?.draft(sessionId, repairDraft("repair-findings", name));
+      };
+      const badgeKey = state === "reviewing" ? "review.reviewing" : state === "findings" ? "review.findingsState" : state === "stale" ? "review.stale" : state === "unavailable" || state === "draft" ? "review.unavailable" : state === "cancelled" ? "review.cancelled" : state === "ready" || state === "implementation" || state === "verification" ? "review.pass" : state === "complete" ? "life.phase.complete" : state === "archived" ? "life.phase.archive" : state === "pending" ? "review.pending" : "";
+      const actionButton = (label, handler, variant = "ghost") => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+        "button",
+        {
+          type: "button",
+          className: `dsh-openspec-lifeline-action dsh-openspec-lifeline-${variant}`,
+          onClick: handler,
+          children: label
+        }
+      );
+      return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: `dsh-openspec-lifeline dsh-openspec-lifeline-${state}`, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("style", { children: PANEL_CSS }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-openspec-lifeline-head", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-lifeline-brand", children: "\u25C7 OpenSpec" }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-lifeline-context", children: name ?? t(`life.phase.${session.mode === "explore" ? "explore" : "propose"}`) }),
+          badgeKey === "" ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-lifeline-badge", children: t(badgeKey) })
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "dsh-openspec-lifeline-steps", children: LIFE_PHASES.map((phase) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+          "span",
+          {
+            className: `dsh-openspec-lifeline-step dsh-openspec-life-${marks[phase]}`,
+            "data-state": marks[phase],
+            children: [
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-lifeline-mark", "aria-hidden": "true", children: marks[phase] === "done" ? "\u2713" : marks[phase] === "active" ? "\u25CF" : marks[phase] === "warn" || marks[phase] === "bad" ? "!" : "" }),
+              t(`life.phase.${phase}`)
+            ]
+          },
+          phase
+        )) }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-openspec-lifeline-status", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", { children: [
+            t(status),
+            state === "implementation" && change !== void 0 ? ` ${String(change.completedTasks)} / ${String(change.totalTasks)}` : "",
+            error ? " \xB7 connection unavailable" : ""
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-openspec-lifeline-actions", children: [
+            state === "reviewing" ? actionButton(t("review.cancel"), () => act("cancel-review")) : null,
+            state === "findings" ? [
+              actionButton(t("life.viewFindings"), () => open()),
+              actionButton(t("review.repair"), repair, "primary")
+            ] : null,
+            state === "unavailable" || state === "draft" ? actionButton(t("review.draft"), () => act("discuss-draft"), "primary") : null,
+            state === "pending" || state === "stale" || state === "unavailable" || state === "draft" || state === "cancelled" ? actionButton(
+              state === "cancelled" ? t("life.restart") : t("review.retry"),
+              () => act("retry-review")
+            ) : null,
+            state === "ready" || state === "implementation" || state === "verification" || state === "complete" || state === "archived" ? actionButton(t("life.openPlan"), () => open()) : null,
+            state === "implementation" || state === "verification" ? actionButton(t("life.openTasks"), () => open("tasks")) : null
+          ] })
+        ] })
+      ] });
+    }
     var PANEL_CSS = `
     .dsh-openspec-panel {
       display: flex;
@@ -4773,6 +5362,11 @@ window.__ModuleLoader__.load({
     }
     .dsh-openspec-segments {
       min-width: 0;
+    }
+    .dsh-openspec-missing-artifacts {
+      margin: 0;
+      font: var(--dsw-font-xxs-12);
+      color: var(--dsw-alias-label-tertiary);
     }
     .dsh-openspec-scroll {
       display: flex;
@@ -5544,6 +6138,160 @@ window.__ModuleLoader__.load({
       }
       .dsh-openspec-spinner {
         animation: none;
+      }
+    }
+    .dsh-openspec-gate {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 12px;
+      border: 1px solid var(--dsw-alias-border-l2);
+      border-radius: var(--dsw-radius-md);
+      background: var(--dsw-alias-bg-layer-1);
+    }
+    .dsh-openspec-gate-head,
+    .dsh-openspec-lifeline-head,
+    .dsh-openspec-lifeline-status {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+    .dsh-openspec-gate-head h3 {
+      margin: 0;
+      font: var(--dsw-font-m-14);
+    }
+    .dsh-openspec-gate-steps {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      margin: 0;
+      padding-left: 18px;
+      color: var(--dsw-alias-label-secondary);
+    }
+    .dsh-openspec-gate-copy {
+      margin: 0;
+      color: var(--dsw-alias-label-secondary);
+    }
+    .dsh-openspec-gate-findings p {
+      margin: 4px 0 0;
+    }
+    .dsh-openspec-gate-actions,
+    .dsh-openspec-lifeline-actions {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .dsh-openspec-locked {
+      padding: 16px 12px;
+      border: 1px dashed var(--dsw-alias-border-l2);
+      border-radius: var(--dsw-radius-md);
+    }
+    .dsh-openspec-lifeline {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      box-sizing: border-box;
+      width: calc(
+        100% - var(--dsh-composer-side-clearance, 16px) - var(--dsh-composer-side-clearance, 16px)
+      );
+      max-width: var(--dsh-composer-card-max-width, 912px);
+      margin: 0 auto 6px;
+      padding: 8px 12px;
+      border: 1px solid var(--dsw-alias-border-l2);
+      border-radius: var(--dsw-radius-md);
+      background: var(--dsw-alias-bg-layer-1);
+      color: var(--dsw-alias-label-primary);
+      font-size: 12px;
+    }
+    .dsh-openspec-lifeline-brand {
+      font-weight: 600;
+    }
+    .dsh-openspec-lifeline-context {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--dsw-alias-label-secondary);
+    }
+    .dsh-openspec-lifeline-badge {
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--dsw-alias-bg-module-platform);
+      color: var(--dsw-alias-label-secondary);
+    }
+    .dsh-openspec-lifeline-ready .dsh-openspec-lifeline-badge,
+    .dsh-openspec-lifeline-implementation .dsh-openspec-lifeline-badge,
+    .dsh-openspec-lifeline-verification .dsh-openspec-lifeline-badge,
+    .dsh-openspec-lifeline-done .dsh-openspec-lifeline-badge {
+      color: var(--dsw-alias-state-success-primary);
+    }
+    .dsh-openspec-lifeline-findings .dsh-openspec-lifeline-badge {
+      color: var(--dsw-alias-state-error-primary);
+    }
+    .dsh-openspec-lifeline-pending .dsh-openspec-lifeline-badge,
+    .dsh-openspec-lifeline-stale .dsh-openspec-lifeline-badge,
+    .dsh-openspec-lifeline-unavailable .dsh-openspec-lifeline-badge,
+    .dsh-openspec-lifeline-draft .dsh-openspec-lifeline-badge,
+    .dsh-openspec-lifeline-cancelled .dsh-openspec-lifeline-badge {
+      color: var(--dsw-alias-state-warn-primary);
+    }
+    .dsh-openspec-lifeline-reviewing .dsh-openspec-lifeline-badge {
+      color: var(--dsw-alias-state-business-primary);
+    }
+    .dsh-openspec-lifeline-steps {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 10px;
+      align-items: center;
+    }
+    .dsh-openspec-lifeline-step {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      color: var(--dsw-alias-label-tertiary);
+    }
+    .dsh-openspec-life-done {
+      color: var(--dsw-alias-state-success-primary);
+    }
+    .dsh-openspec-life-active {
+      color: var(--dsw-alias-label-primary);
+      font-weight: 600;
+    }
+    .dsh-openspec-life-warn {
+      color: var(--dsw-alias-state-warn-primary);
+      font-weight: 600;
+    }
+    .dsh-openspec-life-bad {
+      color: var(--dsw-alias-state-error-primary);
+      font-weight: 600;
+    }
+    .dsh-openspec-lifeline-status p {
+      margin: 0;
+      flex: 1;
+      min-width: 160px;
+      color: var(--dsw-alias-label-secondary);
+    }
+    .dsh-openspec-lifeline-action {
+      padding: 2px 8px;
+      border: 1px solid var(--dsw-alias-border-l2);
+      border-radius: var(--dsw-radius-sm);
+      background: transparent;
+      color: var(--dsw-alias-label-primary);
+      cursor: pointer;
+      font: inherit;
+    }
+    .dsh-openspec-lifeline-primary {
+      background: var(--dsw-alias-button-primary-fill);
+      color: var(--dsw-alias-label-primary-foreground);
+    }
+    @media (hover: hover) {
+      .dsh-openspec-lifeline-primary:hover {
+        background: var(--dsw-alias-button-primary-hover);
       }
     }
     `;
