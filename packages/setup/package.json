@@ -11,7 +11,7 @@
     "locale/*.json"
   ],
   "engines": {
-    "dsh": ">=0.4.0-rc.1"
+    "dsh": ">=0.4.0-rc.2"
   },
   "dependencies": {
     "@dsh-studio/mesh-core": "11.0.0-rc123",
