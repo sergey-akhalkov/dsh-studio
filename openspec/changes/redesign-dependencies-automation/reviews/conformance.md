@@ -1,6 +1,6 @@
 # Conformance matrix
 
-Change: `redesign-dependencies-automation` — final code tree at `a244c1033`; later commits are review, gate, task records, and the sanitized approved prototype (`ff7308ad5`).
+Change: `redesign-dependencies-automation` — initial code tree at `a244c1033` (sanitized approved prototype `ff7308ad5`); follow-up manual Run now at `5b74217f6`. Later commits are review/gate/task records.
 
 Legend for evidence:
 
