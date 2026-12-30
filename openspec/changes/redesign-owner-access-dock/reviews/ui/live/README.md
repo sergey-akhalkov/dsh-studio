@@ -21,16 +21,20 @@
 - **Harness**: DeepSeek Harness Desktop window `71109632` observed/operated through DSH CUA
   (`getApp`/`getWindows`/`getWindow`/`getScreenshot`/`click`) with background window-directed
   clicks. Screenshots were cropped to the composer dock region (600×520, or 640×320 for the child
-  session placeholder) to exclude the transcript and sidebar; raw frames were removed. No
-  credentials, tokens, or unrelated session content are tracked.
+  session placeholder) to exclude the sidebar and most of the transcript; the enlargement still
+  contains a small adjacent conversation/progress fragment above the dock rows and the
+  Goal/OpenSpec dock cards, and the child-session transition frame shows only the new-session
+  placeholder (the child id is verified by the Host tool response, not visible in that cropped
+  frame). Raw frames were removed. No credentials, tokens, or unrelated session content are
+  tracked.
 
 ## Live frames
 
 | Frame | Action / observation |
 | --- | --- |
-| `live-collapsed.png` | Real DSH Desktop composer with the new full-width dock aligned with the Goal/OpenSpec dock rows: green dot, `Spawn access`, `09:51 · Launches 1/3`, `Details` toggle; one compact row above the composer, no popover. |
+| `live-collapsed.png` | Real DSH Desktop composer with the new full-width dock aligned with the Goal/OpenSpec dock rows: green dot, `Spawn access`, `09:42 · Launches 1/3`, `Details` toggle; one compact row above the composer, no popover. |
 | `live-expanded.png` | Real click on `Details`: toggle becomes `Collapse`; inline elevated card shows `Target dsh-setup · This PC`, `Expires in`, `Used 1 / 3`, `Limits Up to 3 launches · Up to 2 active sessions · 10 minutes`, `Spawned sessions` with local link `New session · 6ccb`, descendant note, and in-panel `Revoke access`. |
-| `live-session-link-opened.png` | Real click on the spawned-session link `New session · 6ccb`: DSH navigated to the spawned child session (window title `DeepSeek Harness`, sidebar selection moved to New Session, blank new-session hero shown). Confirms real `uiWorkspace.openSession` navigation; returning to the original session restored the collapsed dock with the same active grant. |
+| `live-session-link-opened.png` | Real click on the spawned-session link `New session · 6ccb`: DSH navigated to the spawned child session (window title became `DeepSeek Harness`, sidebar selection moved to New Session as observed in the full window before cropping, and the new-session hero is shown in the cropped main area). Confirms real `uiWorkspace.openSession` navigation; returning to the original session restored the collapsed dock with the same active grant. |
 | `live-revoking.png` | Real click on `Revoke access`: footer shows `Revoking…`, toggle and revoke buttons disabled, panel kept expanded while the Host revoke request is in flight. |
 | `live-revoked.png` | After confirmed revoke: dock absent, normal composer and Goal/OpenSpec rows remain; no floating layer. |
 

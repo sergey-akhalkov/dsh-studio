@@ -65,7 +65,7 @@
   `DSH_SKIP_UPDATE=1 pnpm validate:repo`, `DSH_SKIP_UPDATE=1 pnpm verify:changed`,
   `git diff --exit-code`, and `openspec validate --specs` on the pinned tree; record exact results
   in `openspec/changes/redesign-owner-access-dock/reviews/integration-review.md`.
-- [ ] 2.5 Integration review — a fresh independent read-only reviewer (Codex preferred) checks the
+- [x] 2.5 Integration review — a fresh independent read-only reviewer (Codex preferred) checks the
   combined tree after the lane review and full gate, the CSS/tokens against the house dock family
   and approved variant C, the rendered evidence, and the conformance matrix; records PASS or
   blockers in `openspec/changes/redesign-owner-access-dock/reviews/integration-review.md`.
