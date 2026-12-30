@@ -1,0 +1,72 @@
+# Lane 3 Review
+
+- **Change**: `enforce-spec-review-admission`
+- **Lane**: 3 — review surfaces (Host read model/routes, panel gate, life line, guidance)
+- **Reviewers**: fresh read-only `subagent_codex` sessions `lane3-reviewer-admission` (initial),
+  `lane3-reviewer-admission-2` (round 2), `lane3-reviewer-admission-3` (round 3),
+  `lane3-reviewer-admission-4` (round 4), `lane3-reviewer-admission-5` (round 5),
+  `lane3-reviewer-admission-6` (round 6) and `lane3-reviewer-admission-7` (final);
+  plan/implementation author `lead`
+- **Preferred reviewer**: Codex; **actual reviewer**: Codex; no fallback
+- **Verdict**: PASS
+- **Reviewed commits**: `0515920ef` (initial), `061e7cdcd`, `fdd590b5b`, `68bbeec1a`,
+  `b610cacc4`, `52d53661a`, `ee8bfda4c` (final; generated outputs refreshed alongside each source fix)
+- **Scope**: `packages/plugin-openspec/src/host/change-list.ts`, `change-detail.ts`,
+  `review-admission.ts`, `review-gate.ts`, `index.ts`, `workspace-reads.ts`, `rulebook.ts`,
+  `src/client/panel.ts`, `src/client/index.tsx`, `assets/guidance/explore-context.md`,
+  `assets/guidance/delivery-guidance.md`, `packages/plugin-openspec/package.json`, and the lane-3
+  test files `change-list.test.ts`, `change-detail.test.ts`, `panel.test.ts`, `life-line.test.ts`,
+  `skill-provider.test.ts`, `rulebook.test.ts`, `budget.test.ts`, `explore-guidance.test.ts`,
+  `review-gate.test.ts`; delta specs for panel, life line, delivery flow and Explore; design
+  D7–D8; approved reference `design/approved/`.
+
+## Findings and closure
+
+Initial review on `0515920ef` found seven issues:
+
+1. Retry in the life line did not start the workflow through the conversation input; fixed by
+   moving prompt submission into the handoff and verifying `retry-review` POST + input handoff.
+2. `routeRead(..., bypassCache=true)` lost fresh/observe/invalidation semantics with the review gate
+   attached; fixed with the shared stable-read path and route coverage.
+3. Integration admission ignored untracked implementation inputs; fixed to reject tracked-diff
+   misses via `git ls-files --others --exclude-standard` and cover stale/recovered cases.
+4. An open panel did not react to canonical/overlay/commit-only admission changes; fixed with review
+   watch paths, admission invalidation and mounted refresh coverage.
+5. A life-line snapshot could leak across sessions; fixed with session-keyed state and lifecycle
+   guards, covered by session-switch tests.
+6. Archived life-line opens used the active change address; fixed by deriving the actual
+   `archive/*-<change>` name and testing the archived address.
+7. A current PASS detail did not show the gate PASS state; fixed to always render the active-change
+   gate with PASS copy/tone and updated coverage.
+
+Round 2 found four follow-ups: a React hook-order violation from conditional `useInput`; retry could
+overwrite a draft typed while the POST was pending; panel retry did not start the workflow; and a
+repeated invalidation could label an old read with a newer workspace version. Fixed by making the
+life line hook-free of composer hooks, reading live composer state at write time with append
+protection, wiring panel retry to the same handoff, and introducing bounded `readStable`.
+
+Round 3 found two follow-ups: the `life=1` route bypassed stable reading and could publish a stale
+PASS; and out-of-order GET replies (poll vs post-action refresh) could overwrite the current
+overlay. Fixed by wrapping the whole life snapshot in `readStable` and adding a per-component
+request sequence with lifecycle cleanup; regression tests cover repeated invalidations and delayed
+old replies.
+
+Round 4 found one lifecycle follow-up: a late retry POST after unmount or session A → B → A could
+still start a request/publication in the life line. Fixed with a captured lifecycle generation and
+unmount/session-switch regression tests.
+
+Round 5 found two follow-ups: the same late-POST lifecycle gap in panel `ChangeBody`, and `lifeState`
+returning `planning` before honoring a live session overlay when canonical admission became
+`incomplete`. Fixed with a `ChangeBody` lifecycle guard and reordered precedence (canonical PASS →
+session overlay → canonical non-PASS), with delayed-POST and overlay-under-incomplete tests.
+
+Round 6 found one approved-E follow-up: PASS with 0/N tasks was shown as applying progress instead
+of the approved `ready` state. Fixed by splitting `ready` (open plan, readiness copy) from
+`implementation` (progress counts), keeping Implementation active and adding the regression test.
+
+Final review on `ee8bfda4c`: PASS. Delivery guidance measured 11254 ≤ 11264 bytes; typecheck
+`tsconfig.check.json` and `git diff --check` passed in the reviewer's read-only environment; no
+blocking regressions or weakened tests were found.
+
+The reviewer did not run Vitest, installation, build or servers, and did not verify live UI/GIF or
+the final rendered visuals; those remain in tasks 4.4–4.6 and the integration review.
