@@ -354,12 +354,13 @@ export class HubCapabilityManager {
             this.options.logger?.warn(`telegram mesh capability: ${this.lastError}`);
         }
     }
-    commandForRaft(record, reconciliationId) {
+    commandForRaft(record, batchId) {
         const command = record.command;
         if (command.type !== 'topic.bind')
             return command;
         if (command.topic.originNodeId === undefined)
             return command;
+        const reconciliationId = record.reconciliationId ?? batchId;
         return {
             ...command,
             topic: { ...command.topic, reconciliationId },
@@ -489,12 +490,17 @@ export class HubCapabilityManager {
             this.options.logger?.warn(`telegram mesh capability: ${this.lastError}`);
         }
     }
-    mergeForeignBatch(records) {
+    mergeForeignBatch(records, reconciliationId) {
         const merged = new Map();
         for (const record of this.pendingForeignBatch ?? [])
             merged.set(record.id, record);
-        for (const record of records)
-            merged.set(record.id, record);
+        for (const record of records) {
+            const recordId = typeof record.reconciliationId === 'string' && record.reconciliationId !== ''
+                ? record.reconciliationId
+                : undefined;
+            const originId = recordId ?? reconciliationId;
+            merged.set(record.id, originId === undefined ? record : { ...record, reconciliationId: originId });
+        }
         this.pendingForeignBatch = [...merged.values()].sort(compareJournalCommands);
         this.foreignBatchVersion += 1;
         return this.pendingForeignBatch;
@@ -541,6 +547,9 @@ export class HubCapabilityManager {
                 id: record.id,
                 seq: record.seq,
                 recordedAt: record.recordedAt,
+                ...(record.reconciliationId === undefined
+                    ? {}
+                    : { reconciliationId: record.reconciliationId }),
             });
         }
         this.pendingForeignBatch = undefined;
@@ -570,6 +579,9 @@ export class HubCapabilityManager {
                 id: record.id,
                 seq: record.seq,
                 recordedAt: record.recordedAt,
+                ...(record.reconciliationId === undefined
+                    ? {}
+                    : { reconciliationId: record.reconciliationId }),
             });
         }
         if (raw.mode === 'raft-leader') {
@@ -738,9 +750,12 @@ export class HubCapabilityManager {
                     remoteOwner !== undefined &&
                     (this.journal.pendingCount > 0 || this.pendingForeignBatch !== undefined)) {
                     let canTransfer = true;
+                    let absorbed = false;
+                    const versionBeforeAbsorb = this.foreignBatchVersion;
                     if (this.reconciliationBarrier && this.pendingForeignBatch !== undefined) {
                         try {
                             this.absorbForeignBatchToJournal();
+                            absorbed = true;
                         }
                         catch (error) {
                             this.lastError = `could not stage accumulated journal for transfer: ${error instanceof Error ? error.message : 'unknown error'}`;
@@ -758,6 +773,18 @@ export class HubCapabilityManager {
                             snapshot = this.controller.evaluate();
                             ownership = this.effectiveFrom(hubOwnership(snapshot));
                         }
+                    }
+                    else if (absorbed &&
+                        canTransfer &&
+                        this.reconciliationBarrier &&
+                        this.reconciliationPending === 0 &&
+                        this.pendingForeignBatch === undefined &&
+                        this.journal.pendingCount === 0 &&
+                        this.foreignBatchVersion === versionBeforeAbsorb + 1) {
+                        this.reconciliationBarrier = false;
+                        this.maybeCompleteReconciliation();
+                        snapshot = this.controller.evaluate();
+                        ownership = this.effectiveFrom(hubOwnership(snapshot));
                     }
                 }
                 else if (!this.reconciliationBarrier) {
@@ -886,10 +913,11 @@ export class HubCapabilityManager {
         if (!pre.localIsOwner) {
             throw Object.assign(new Error('not the active Hub owner'), { code: 'not-leader' });
         }
-        if (reconciliationId !== undefined) {
-            this.journal.adoptReconciliationId(reconciliationId, this.options.baseState());
+        const batchId = reconciliationId === undefined || reconciliationId === '' ? undefined : reconciliationId;
+        if (batchId !== undefined) {
+            this.journal.adoptReconciliationId(batchId, this.options.baseState());
         }
-        this.mergeForeignBatch(sorted);
+        this.mergeForeignBatch(sorted, batchId);
         this.reconciliationBarrier = true;
         return await this.serializeReconciliation(async () => {
             try {
