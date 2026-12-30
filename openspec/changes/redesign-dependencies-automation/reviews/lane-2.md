@@ -9,6 +9,7 @@
   - round 2 `codex-lane-2-rereview` at `ef62eb545` — BLOCKED
   - round 3 `codex-lane-2-rereview-2` at `9da623a1` — BLOCKED
   - round 4 `codex-lane-2-rereview-3` at `775eb8961` — PASS
+  - post-PASS confirmation `codex-lane-2-rereview-4` at integration `fc959988c` — PASS (Host code identical; only portable test path helper and main merge after PASS)
 - Preferred reviewer routing: Codex. Redaction: requests contained only repository paths, commits, and planning text; no secrets, tokens, keys, or credentials.
 
 ## Verdict
@@ -34,3 +35,4 @@ PASS at `775eb8961` — no blocking findings.
 - Reviewer confirmed owned-path boundaries, no `lib/**` in lane commits, no secrets/machine paths/forbidden external GitHub setup.
 - Author evidence: `evidence/lane-2/checks.md` and `evidence/lane-2/notes.md` (RED/GREEN, runtime evidence seam, availability intervals, intent recovery, timer/event lifecycle).
 - Real DSH Web Host integration was subsequently verified by the lead in a throwaway `DSH_HOME`: save/reload, selection persistence, status error/retry, placement states, confirmation, escalations, and timer-driven host startup (UI evidence under `evidence/lane-3/ui/`).
+- Final portability edits (`winPath` test helper replacing drive-path literals in seven Lane 2 test files) were verified as mechanical with unchanged assertions/coverage; 154 tests across 14 files passed on `fc959988c`; `tsc` and biome checks passed; `git diff --check` clean.
