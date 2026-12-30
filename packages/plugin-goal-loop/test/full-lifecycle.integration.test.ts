@@ -36,6 +36,18 @@ import { readJournal } from '../../plugin-dependencies/src/host/state.js'
 import { FakeSchedule, fakeGit, registryOf } from '../../plugin-dependencies/test/host/fakes.js'
 import * as GoalLoop from '../src/host/index.js'
 
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    schedule: { kind: 'schedule' }
+  }
+}
+
+type LifecycleScript = (
+  options: GenerateOptions,
+  index: number,
+  ctx: Context,
+) => readonly StreamChunk[] | Promise<readonly StreamChunk[]>
+
 const ROOT_A = 'root-a' as SessionId
 const ROOT_B = 'root-b' as SessionId
 const SIDE = 'side-child' as SessionId
@@ -232,11 +244,7 @@ class LifecycleAdapter extends LlmAdapter {
     private readonly shared: SharedState,
     private readonly generation: number,
     private readonly ctxRef: { ctx: Context },
-    private readonly script: (
-      options: GenerateOptions,
-      index: number,
-      ctx: Context,
-    ) => readonly StreamChunk[] | Promise<readonly StreamChunk[]>,
+    private readonly script: LifecycleScript,
   ) {
     super()
   }
@@ -342,7 +350,7 @@ function makeScript(state: { readonly gateA5: Promise<void>; readonly gateA6: Pr
 async function mountHost(
   shared: SharedState,
   ctxRef: { ctx: Context },
-  script: ReturnType<typeof makeScript>,
+  script: LifecycleScript,
   schedule?: unknown,
 ): Promise<{ ctx: Context; generation: number }> {
   const ctx = new Context()
@@ -365,8 +373,9 @@ async function mountHost(
   await ctx.plugin(CommandGoal)
   await ctx.plugin(GoalRoundDriver)
   await ctx.plugin(GoalLoop)
-  if (schedule !== undefined);
-  ;(ctx.provide as unknown as (name: string, value: unknown) => unknown)('schedule', schedule)
+  if (schedule !== undefined) {
+    ;(ctx.provide as unknown as (name: string, value: unknown) => unknown)('schedule', schedule)
+  }
   installValidator(ctx, shared.validatorCalls, generation)
   ;(ctx.provide as unknown as (name: string, value: unknown) => unknown)('sessionPersistence', {
     flush: async () => undefined,
@@ -406,15 +415,11 @@ async function mountDependenciesScenario(
   ctxRef: { ctx: Context },
   workspace: string,
   scheduleRoot: SessionId,
-  script: (
-    options: GenerateOptions,
-    index: number,
-    ctx: Context,
-  ) => readonly StreamChunk[] | Promise<readonly StreamChunk[]>,
+  script: LifecycleScript,
 ) {
   const stateDir = join(workspace, 'dependencies-state')
   const fakeSchedule = new FakeSchedule()
-  const host = await mountHost(shared, ctxRef, script as never, fakeSchedule)
+  const host = await mountHost(shared, ctxRef, script, fakeSchedule)
   const { ctx } = host
   const options = {
     stateDir,

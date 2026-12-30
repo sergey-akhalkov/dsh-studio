@@ -67,6 +67,7 @@ function makeWorld(
     readonly repos?: readonly TestWorkspace[]
     readonly sharedRemoteDir?: string
     readonly hostProcessId?: string
+    readonly log?: (message: string) => void
   } = {},
 ): World {
   const root = input.root ?? tempDir()
@@ -103,7 +104,7 @@ function makeWorld(
     now: () => world.now,
     timeZone: 'UTC',
     git: git(),
-    log: () => undefined,
+    log: input.log ?? (() => undefined),
     ...(input.hostProcessId === undefined ? {} : { hostProcessId: input.hostProcessId }),
   }
   ;(world as { options: HostOptions }).options = options
@@ -896,11 +897,10 @@ describe('automation task goals', () => {
     expect(refusal.admitted).toBe(false)
     expect(refusedServices.created).toEqual([])
 
-    const failed = makeWorld()
+    const failedLogs: string[] = []
+    const failed = makeWorld({ log: (line) => failedLogs.push(line) })
     const failedServices = installGoalServices(failed, { failCreate: true })
     failedServices.ensureAgent('sess-1')
-    const failedLogs: string[] = []
-    ;(failed as { options: HostOptions }).options.log = (line) => failedLogs.push(line)
     await failed.host.start()
     const binding = readBindings(failed.stateDir)[0]
     if (binding === undefined) throw new Error('binding missing')
@@ -919,10 +919,9 @@ describe('automation task goals', () => {
 
   it('logs goal lookup failures and never reports admission skips as finish evidence', async () => {
     for (const failure of ['missing-goals', 'missing-agent', 'throwing-agent'] as const) {
-      const world = makeWorld()
-      const services = installGoalServices(world)
       const logs: string[] = []
-      ;(world as { options: HostOptions }).options.log = (line) => logs.push(line)
+      const world = makeWorld({ log: (line) => logs.push(line) })
+      const services = installGoalServices(world)
       if (failure === 'missing-goals') {
         world.fake.setService('goals', undefined)
       } else if (failure === 'missing-agent') {

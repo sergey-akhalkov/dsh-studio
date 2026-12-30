@@ -32,6 +32,12 @@ import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it } from 'vitest'
 import * as GoalLoop from '../src/host/index.js'
 
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    schedule: { kind: 'schedule' }
+  }
+}
+
 const tempDirs: string[] = []
 const contexts: Context[] = []
 
@@ -585,21 +591,24 @@ describe('scheduled-message goal hook integration', () => {
 
   it('does not mutate a goal when the turn aborts during the async Schedule lookup', async () => {
     let releaseView!: () => void
-    const viewStarted = Promise.withResolvers<void>()
+    let markViewStarted!: () => void
+    const viewStarted = new Promise<void>((resolve) => {
+      markViewStarted = resolve
+    })
     const viewGate = new Promise<void>((resolve) => {
       releaseView = resolve
     })
     const { ctx, adapter, dir } = await mountHost({
       driver: false,
       scheduleView: async ({ id }) => {
-        viewStarted.resolve()
+        markViewStarted()
         await viewGate
         return { id, target: { kind: 'new' } }
       },
     })
     const agent = await addRoot(ctx, dir)
     agent.followup(scheduleMessage('task-1', '2026-12-30T13:14:57.106Z', 'Do not create'))
-    await viewStarted.promise
+    await viewStarted
     agent.cancel({ kind: 'user' }, { keepInbox: false })
     releaseView()
     await agent.whenIdle().catch(() => undefined)
