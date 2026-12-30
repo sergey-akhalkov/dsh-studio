@@ -227,11 +227,11 @@ export function apply(ctx: Context, config: OpenSpecPluginConfig = {}): void {
         ...(name === undefined ? {} : { name }),
       })
     })
-    listen('subagent/end', (...args: never[]) => {
+    listen('subagent/end', async (...args: never[]) => {
       const [info] = args as unknown as [
         { id: string; parentSessionId: string; provider: string; stopReason?: string },
       ]
-      void reviewGate.observeSubagentEnd(info)
+      await reviewGate.observeSubagentEnd(info)
     })
     listen('tools/pre-execute', async (...args: never[]) => {
       const [exec, next] = args as unknown as [
@@ -240,12 +240,12 @@ export function apply(ctx: Context, config: OpenSpecPluginConfig = {}): void {
       ]
       return reviewGate.preTool(exec, next) as never
     })
-    listen('tools/result', (...args: never[]) => {
+    listen('tools/result', async (...args: never[]) => {
       const [exec, result] = args as unknown as [
         { agent?: { id?: string }; name?: string; arguments?: unknown },
         { isError?: boolean },
       ]
-      void reviewGate.observeToolResult(exec, result)
+      await reviewGate.observeToolResult(exec, result)
     })
     listen('llm/stream', (...args: never[]) => {
       const [options, next] = args as unknown as [

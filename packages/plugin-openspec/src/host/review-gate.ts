@@ -49,6 +49,7 @@ interface PendingReview {
   readonly tool: string
   readonly label?: string
   readonly name?: string
+  readonly childId?: string
 }
 
 interface CatalogEntry {
@@ -109,9 +110,11 @@ const NAMED_COMMAND_RE = /^\s*\/openspec-(?:update-change|apply-change)\s+([a-z0
 const NEW_CHANGE_RE = /\bopenspec\s+new\s+change(?:\s+([a-z0-9][a-z0-9-]*))?/iu
 const CHANGE_PATH_RE = /openspec[\\/]+changes[\\/]+([a-z0-9][a-z0-9-]*)(?:[\\/]|$)/iu
 const WORKTREE_RE = /[\\/]\.agents[\\/]+worktrees[\\/]+([^\\/]+)/iu
-const SPEC_REVIEW_INTENT_RE =
-  /\b(?:spec|lane|integration)[-\s]?review(?:er)?\b|\bindependent\s+(?:spec\s+)?review(?:er)?\b|\breviewer\b|ревью|вердикт|\bverdict\b/iu
-const FINDINGS_RE = /\bFINDINGS\b/u
+const SPEC_REVIEW_PHRASE_RE = /\b(?:spec|lane|integration)[-\s]?review(?:er)?\b/iu
+const INDEPENDENT_RE =
+  /\b(?:independent|fresh|read-only)\b|независим|свеж|только чтение|только для чтения/iu
+const REVIEW_WORD_RE = /\breview(?:er|ing)?\b|ревью|вердикт|\bverdict\b/iu
+const VERDICT_PAIR_RE = /\bPASS\b[\s\S]{0,60}\bFINDINGS\b|\bFINDINGS\b[\s\S]{0,60}\bPASS\b/u
 const SHELL_TOOL_RE = /^(?:bash|shell|exec|run_command|powershell|pwsh)$/iu
 const WORKFLOW_SKILLS = new Set([
   'openspec-explore',
@@ -235,7 +238,12 @@ function reviewAttemptInfo(
   const label = typeof labelValue === 'string' ? labelValue.trim() : undefined
   const name = typeof nameValue === 'string' ? nameValue.trim() : undefined
   const text = argumentText(args)
-  if (!SPEC_REVIEW_INTENT_RE.test(text) && !FINDINGS_RE.test(text)) return null
+  const combined = `${label ?? ''}\n${text}`
+  const intent =
+    SPEC_REVIEW_PHRASE_RE.test(combined) ||
+    VERDICT_PAIR_RE.test(combined) ||
+    (INDEPENDENT_RE.test(combined) && REVIEW_WORD_RE.test(combined))
+  if (!intent) return null
   return {
     ...(label === undefined || label === '' ? {} : { label }),
     ...(name === undefined || name === '' ? {} : { name }),
@@ -351,6 +359,13 @@ export class ReviewGate {
 
   private bind(sessionId: string, workspace: string, patch: Partial<Binding>): Binding {
     const existing = this.#bindings.get(sessionId)
+    if (
+      existing?.change !== undefined &&
+      patch.change !== undefined &&
+      patch.change !== existing.change
+    ) {
+      this.resetChangeState(sessionId, existing.change)
+    }
     const next: Binding = {
       workspace,
       ...(existing?.change === undefined ? {} : { change: existing.change }),
@@ -361,6 +376,24 @@ export class ReviewGate {
     }
     this.#bindings.set(sessionId, next)
     return next
+  }
+
+  private resetChangeState(sessionId: string, change: string): void {
+    this.overlays.clear(sessionId, change)
+    this.#pendingReviewer.delete(sessionId)
+    this.#reviewDone.delete(sessionId)
+    this.#failedTools.delete(sessionId)
+    this.#seenChanges.delete(`${sessionId}\0${change}`)
+    const childId = this.#activeReviewer.get(sessionId)
+    if (childId !== undefined) this.#reviewerParent.delete(childId)
+    this.#activeReviewer.delete(sessionId)
+  }
+
+  private startPendingNewChange(sessionId: string, workspace: string): void {
+    const existing = this.#bindings.get(sessionId)
+    if (existing?.change !== undefined) this.clearSession(sessionId)
+    this.#archivedBySession.delete(sessionId)
+    this.bind(sessionId, workspace, { pendingNewChange: true, ...this.authorPatch(sessionId) })
   }
 
   private markSeen(sessionId: string, change: string): void {
@@ -472,8 +505,7 @@ export class ReviewGate {
     if (propose) {
       this.#specFlow.add(sessionId)
       this.#modes.set(sessionId, 'plan')
-      this.#archivedBySession.delete(sessionId)
-      this.bind(sessionId, resolved, { pendingNewChange: true, ...this.authorPatch(sessionId) })
+      this.startPendingNewChange(sessionId, resolved)
       return
     }
     if (named !== undefined) {
@@ -508,8 +540,7 @@ export class ReviewGate {
       if (skill === 'openspec-propose') {
         this.#specFlow.add(sessionId)
         this.#modes.set(sessionId, 'plan')
-        this.#archivedBySession.delete(sessionId)
-        this.bind(sessionId, resolved, { pendingNewChange: true, ...this.authorPatch(sessionId) })
+        this.startPendingNewChange(sessionId, resolved)
         return
       }
       if (skill === 'openspec-update-change' || skill === 'openspec-apply-change') {
@@ -551,7 +582,7 @@ export class ReviewGate {
     this.#modes.set(sessionId, 'plan')
     this.#archivedBySession.delete(sessionId)
     if (change === undefined) {
-      this.bind(sessionId, workspace, { pendingNewChange: true, ...this.authorPatch(sessionId) })
+      this.startPendingNewChange(sessionId, workspace)
       return
     }
     const seen = this.changeExists(workspace, change)
@@ -583,6 +614,7 @@ export class ReviewGate {
         this.recordFailedTool(sessionId, exec.name)
         this.failReviewAttempt(sessionId)
       } else {
+        this.#pendingReviewer.delete(sessionId)
         await this.settleReviewAttempt(sessionId)
       }
       return
@@ -661,7 +693,10 @@ export class ReviewGate {
   }
 
   private replaySession(agent: BridgeAgent): void {
-    const open = new Map<string, { readonly name: string; readonly args: unknown }>()
+    const open = new Map<
+      string,
+      { readonly name: string; readonly args: unknown; childId?: string }
+    >()
     for (const raw of agent.session?.snapshotEvents?.() ?? []) {
       const event = raw as { type?: string; data?: Record<string, unknown> }
       if (event.type === 'user/message') {
@@ -679,6 +714,20 @@ export class ReviewGate {
         const data = event.data ?? {}
         const message = data.message as { toolCallId?: unknown } | undefined
         if (typeof message?.toolCallId === 'string') open.delete(message.toolCallId)
+      } else if (event.type === 'subagent/catalog') {
+        const data = event.data ?? {}
+        if (typeof data.childId !== 'string') continue
+        const label = typeof data.label === 'string' ? data.label : undefined
+        const name = typeof data.name === 'string' ? data.name : undefined
+        for (const call of [...open.values()].reverse()) {
+          if (call.childId !== undefined) continue
+          const info = reviewAttemptInfo(call.name, call.args)
+          if (info === null) continue
+          if (info.label !== undefined && label !== undefined && info.label !== label) continue
+          if (info.name !== undefined && name !== undefined && info.name !== name) continue
+          call.childId = data.childId
+          break
+        }
       }
     }
     const binding = this.#bindings.get(agent.id)
@@ -690,6 +739,7 @@ export class ReviewGate {
         change: binding.change,
         tool: call.name,
         ...info,
+        ...(call.childId === undefined ? {} : { childId: call.childId }),
       })
       this.overlays.transition(agent.id, binding.change, 'start-review')
       break
@@ -712,8 +762,9 @@ export class ReviewGate {
       const reviewer =
         pending !== undefined &&
         parent.change !== undefined &&
-        providerMatchesTool(pending.tool, descriptor.provider ?? '') &&
-        labelMatches
+        (pending.childId === undefined
+          ? providerMatchesTool(pending.tool, descriptor.provider ?? '') && labelMatches
+          : pending.childId === agent.id)
       if (reviewer) this.#pendingReviewer.delete(parentId)
       this.#bindings.set(agent.id, {
         workspace: parent.workspace,
@@ -758,24 +809,35 @@ export class ReviewGate {
       const pending = this.#pendingReviewer.get(parent.id)
       const parentBinding = this.#bindings.get(parent.id)
       if (pending === undefined || parentBinding?.change === undefined) continue
-      const entries = catalogEntries(parent)
-      const matches = entries.filter(
-        (entry) =>
-          (pending.name === undefined || entry.name === pending.name) &&
-          (pending.label === undefined || entry.label === pending.label) &&
-          (pending.name !== undefined || pending.label !== undefined),
-      )
-      const target = matches.length === 1 ? matches[0] : undefined
+      let childId = pending.childId
+      if (childId === undefined) {
+        const entries = catalogEntries(parent)
+        const matches = entries.filter(
+          (entry) =>
+            (pending.name === undefined || entry.name === pending.name) &&
+            (pending.label === undefined || entry.label === pending.label) &&
+            (pending.name !== undefined || pending.label !== undefined),
+        )
+        if (matches.length === 1) childId = matches[0]?.childId
+        else if (matches.length > 1) {
+          this.#pendingReviewer.delete(parent.id)
+          this.overlays.transition(parent.id, parentBinding.change, 'review-unavailable')
+          continue
+        }
+      }
+      if (childId === undefined) {
+        continue
+      }
       this.#pendingReviewer.delete(parent.id)
-      if (target === undefined) continue
-      const child = this.#bindings.get(target.childId)
-      if (child === undefined) continue
-      this.#bindings.set(target.childId, { ...child, role: 'reviewer' })
-      this.#activeReviewer.set(parent.id, target.childId)
-      this.#reviewerParent.set(target.childId, parent.id)
-      this.#reviewerTool.set(target.childId, pending.tool)
-      this.#specFlow.add(target.childId)
-      this.#modes.set(target.childId, 'plan')
+      const child = this.#bindings.get(childId)
+      if (child !== undefined) {
+        this.#bindings.set(childId, { ...child, role: 'reviewer' })
+        this.#specFlow.add(childId)
+        this.#modes.set(childId, 'plan')
+      }
+      this.#activeReviewer.set(parent.id, childId)
+      this.#reviewerParent.set(childId, parent.id)
+      this.#reviewerTool.set(childId, pending.tool)
     }
   }
 
@@ -907,6 +969,7 @@ export class ReviewGate {
   }
 
   private failReviewAttempt(sessionId: string): void {
+    this.#pendingReviewer.delete(sessionId)
     const binding = this.#bindings.get(sessionId)
     if (binding?.change === undefined) return
     const key = binding.change
@@ -1065,6 +1128,7 @@ export class ReviewGate {
       return
     }
     if (options.signal?.aborted) return
+    const cancelled = (): boolean => this.#disposed || options.signal?.aborted === true
     const chunks: T[] = []
     for await (const chunk of next()) {
       if (this.#disposed || options.signal?.aborted) return
@@ -1074,29 +1138,32 @@ export class ReviewGate {
     const finish = finishKind(chunks)
     if (finish === 'aborted' || finish === 'error') {
       if (options.signal?.aborted) return
-      yield* chunks.filter((chunk) => chunk.type === 'usage' || chunk.type === 'finish')
+      yield* releaseChunks(
+        chunks.filter((chunk) => chunk.type === 'usage' || chunk.type === 'finish'),
+        cancelled,
+      )
       return
     }
     const state = await this.stateFor(sessionId)
-    if (this.#disposed || options.signal?.aborted) return
+    if (cancelled()) return
     if (state.binding === undefined) {
-      yield* chunks
+      yield* releaseChunks(chunks, cancelled)
       return
     }
     if (state.canonical?.state === 'pass') {
-      yield* chunks
+      yield* releaseChunks(chunks, cancelled)
       return
     }
     if (chunks.some(hasToolCall)) {
-      yield* filterToolChunks(chunks)
+      yield* releaseChunks(filterToolChunks(chunks), cancelled)
       return
     }
     if (state.overlay === 'draft') {
       const text = chunksText(chunks)
-      yield* syntheticTextChunks(GATE_NOTICES.draft + text) as T[]
+      yield* releaseChunks(syntheticTextChunks(GATE_NOTICES.draft + text) as T[], cancelled)
       return
     }
-    yield* syntheticTextChunks(this.noticeFor(sessionId, state)) as T[]
+    yield* releaseChunks(syntheticTextChunks(this.noticeFor(sessionId, state)) as T[], cancelled)
   }
 
   async onTurnStopping(agent: BridgeAgent): Promise<void> {
@@ -1231,4 +1298,14 @@ function filterToolChunks<T extends GateChunk>(chunks: readonly T[]): T[] {
     out.push({ ...chunk, index: remap.get(chunk.index) })
   }
   return out
+}
+
+async function* releaseChunks<T>(
+  chunks: readonly T[],
+  cancelled: () => boolean,
+): AsyncGenerator<T> {
+  for (const chunk of chunks) {
+    if (cancelled()) return
+    yield chunk
+  }
 }

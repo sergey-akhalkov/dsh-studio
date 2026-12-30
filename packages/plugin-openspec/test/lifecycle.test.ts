@@ -95,11 +95,13 @@ function fakeContext(): {
   provided: Map<string, unknown>
   events: string[]
   disposed: string[]
+  listeners: Map<string, number>
 } {
   const cleanups: Array<() => void> = []
   const provided = new Map<string, unknown>()
   const events: string[] = []
   const disposed: string[] = []
+  const listeners = new Map<string, number>()
   const ctx = {
     effect(callback: () => () => void) {
       const cleanup = callback()
@@ -114,13 +116,15 @@ function fakeContext(): {
     },
     on(event: string) {
       events.push(event)
+      listeners.set(event, (listeners.get(event) ?? 0) + 1)
       return () => {
         disposed.push(event)
+        listeners.set(event, (listeners.get(event) ?? 0) - 1)
       }
     },
     logger: { warn() {} },
   }
-  return { ctx, cleanups, provided, events, disposed }
+  return { ctx, cleanups, provided, events, disposed, listeners }
 }
 
 describe('Host lifecycle integration', () => {
@@ -139,7 +143,7 @@ describe('Host lifecycle integration', () => {
       return timer as unknown as ReturnType<typeof setInterval>
     }) as unknown as typeof setInterval)
     const clear = vi.spyOn(globalThis, 'clearInterval').mockImplementation(() => {})
-    const { ctx, cleanups, provided, events, disposed } = fakeContext()
+    const { ctx, cleanups, provided, events, disposed, listeners } = fakeContext()
 
     const mounted = apply(ctx as never, { autoInstall: false, updateIntervalHours: 3 })
 
@@ -178,5 +182,6 @@ describe('Host lifecycle integration', () => {
     expect(clear).toHaveBeenCalledWith(timers[0]?.timer)
     expect(runtime?.disposeCalls).toBe(1)
     expect(new Set(disposed)).toEqual(new Set(events))
+    for (const count of listeners.values()) expect(count).toBe(0)
   })
 })
