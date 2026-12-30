@@ -11,6 +11,7 @@ import {
   installAutomationPlacement,
   type MessageLike,
   type PlacementHost,
+  type PlacementLeadershipSnapshot,
   type PreStepDecisionLike,
   parseScheduleMessage,
   type ScheduleApiLike,
@@ -247,6 +248,7 @@ describe('Schedule reminder parsing and filtering', () => {
     expect(parseScheduleMessage(oneShot('m1', 'leader-task', 'source_input_json: "x"'))).toEqual({
       kind: 'one-shot',
       taskId: 'leader-task',
+      occurrenceAt: '2026-12-29T10:00:00.000Z',
     })
     expect(parseScheduleMessage(batch('m2', [ordinaryReminder]))).toEqual({
       kind: 'batch',
@@ -258,6 +260,66 @@ describe('Schedule reminder parsing and filtering', () => {
       content: [{ type: 'text', text: 'hello' }],
     }
     expect(parseScheduleMessage(userMessage)).toBeUndefined()
+  })
+
+  it('omits occurrenceAt when a one-shot message has no occurrence line', () => {
+    const message = scheduleMessage(
+      'm-no-occurrence',
+      [
+        '[SCHEDULE REMINDER]',
+        'This is a scheduled message from the user',
+        `schedule_id_json: ${JSON.stringify('leader-task')}`,
+        `reminder_prompt_json: ${JSON.stringify('Do the thing')}`,
+      ].join('\n'),
+    )
+    const parsed = parseScheduleMessage(message)
+    expect(parsed).toEqual({ kind: 'one-shot', taskId: 'leader-task' })
+    if (parsed?.kind !== 'one-shot') return
+    expect('occurrenceAt' in parsed).toBe(false)
+  })
+
+  it('reports suppressed reminders with message and occurrence metadata', () => {
+    const withoutOccurrence = scheduleMessage(
+      'm-batch-extra',
+      [
+        '[SCHEDULE REMINDER BATCH]',
+        'This is a scheduled message from the user',
+        `reminders_json: ${JSON.stringify([
+          { schedule_id: 'leader-task', reminder_prompt: 'No occurrence' },
+          leaderReminder,
+          ordinaryReminder,
+        ])}`,
+      ].join('\n'),
+    )
+    const oneShotFiltered = filterScheduleMessages(
+      [oneShot('m-one', 'leader-task'), oneShot('m-ordinary', 'ordinary')],
+      (id) => id === 'leader-task',
+      () => undefined,
+    )
+    expect(oneShotFiltered.suppressedReminders).toEqual([
+      {
+        messageId: 'm-one',
+        taskId: 'leader-task',
+        occurrenceAt: '2026-12-29T10:00:00.000Z',
+      },
+    ])
+    const batchFiltered = filterScheduleMessages(
+      [withoutOccurrence],
+      (id) => id === 'leader-task',
+      () => undefined,
+    )
+    expect(batchFiltered.suppressedReminders).toEqual([
+      { messageId: 'm-batch-extra', taskId: 'leader-task' },
+      {
+        messageId: 'm-batch-extra',
+        taskId: 'leader-task',
+        occurrenceAt: '2026-12-29T10:00:00.000Z',
+      },
+    ])
+    expect(parseScheduleMessage(batchFiltered.messages[0] as MessageLike)).toEqual({
+      kind: 'batch',
+      reminders: [ordinaryReminder],
+    })
   })
 
   it('drops a fully leader-only one-shot and leaves an ordinary one-shot unchanged', () => {
@@ -496,6 +558,7 @@ function installOnContext(
   isActiveLeader: () => boolean,
   warnings: string[] = [],
   beforeInstall?: (ctx: Context) => void,
+  getLeadershipSnapshot?: () => PlacementLeadershipSnapshot,
 ) {
   const ctx = new Context()
   contexts.push(ctx)
@@ -505,6 +568,7 @@ function installOnContext(
     stateDir,
     isActiveLeader,
     warn: (message) => warnings.push(message),
+    ...(getLeadershipSnapshot === undefined ? {} : { getLeadershipSnapshot }),
   })
   return { ctx, runtime }
 }
@@ -1152,6 +1216,240 @@ describe('automationPlacement pre-step gate', () => {
     expect(loopB.modelCalls.at(-1)).toEqual([pendingReload])
 
     expect(JSON.stringify([...tasks.values()])).toBe(before)
+  })
+})
+
+describe('automationPlacement suppression observations', () => {
+  it('reports injected or fallback leadership snapshots', () => {
+    const dir = tempDir()
+    const { schedule } = harness()
+    const fallback = createAutomationPlacement({
+      stateDir: dir,
+      getSchedule: () => schedule,
+      isActiveLeader: () => true,
+      warn: () => undefined,
+    })
+    expect(fallback.service.leadershipSnapshot()).toEqual({ activeLeader: true })
+    expect(fallback.service.suppressionObservations()).toEqual([])
+
+    let current: PlacementLeadershipSnapshot | undefined = {
+      activeLeader: false,
+      quorum: true,
+      leaderNodeId: 'leader-node',
+      term: 3,
+      epoch: 1,
+    }
+    const withGetter = createAutomationPlacement({
+      stateDir: dir,
+      getSchedule: () => schedule,
+      isActiveLeader: () => true,
+      getLeadershipSnapshot: () => {
+        if (current === undefined) throw new Error('lease unavailable')
+        return current
+      },
+      warn: () => undefined,
+    })
+    expect(withGetter.service.leadershipSnapshot()).toEqual(current)
+    current = undefined
+    expect(withGetter.service.leadershipSnapshot()).toEqual({ activeLeader: true })
+  })
+
+  it('records causes and leadership snapshots per suppressed reminder, replays after restart, and acknowledges', async () => {
+    const dir = tempDir()
+    const { schedule, tasks } = harness([{ id: 'leader-task' }, { id: 'ordinary-task' }])
+    const before = JSON.stringify([...tasks.values()])
+    let leadership: PlacementLeadershipSnapshot = {
+      activeLeader: false,
+      quorum: true,
+      leaderNodeId: 'leader-node',
+      term: 4,
+      epoch: 2,
+    }
+    let failSnapshot = false
+    const getter = (): PlacementLeadershipSnapshot => {
+      if (failSnapshot) throw new Error('lease unavailable')
+      return leadership
+    }
+    const { ctx, runtime } = installOnContext(schedule, dir, () => false, [], undefined, getter)
+    await runtime.service.setLeaderOnly('leader-task')
+    expect(runtime.service.leadershipSnapshot()).toEqual(leadership)
+    expect(runtime.service.suppressionObservations()).toEqual([])
+
+    expect(await runPreStep(ctx, testAgent('follower'), [oneShot('m-one', 'leader-task')])).toEqual(
+      {
+        kind: 'enter',
+        messages: [],
+      },
+    )
+    const mixed = batch('m-mixed', [leaderReminder, ordinaryReminder])
+    const decision = await runPreStep(ctx, testAgent('follower'), [mixed])
+    expect(decision.kind).toBe('enter')
+    if (decision.kind !== 'enter') return
+    expect(decision.messages).toHaveLength(1)
+    expect(parseScheduleMessage(decision.messages[0] as MessageLike)).toEqual({
+      kind: 'batch',
+      reminders: [ordinaryReminder],
+    })
+
+    let observations = runtime.service.suppressionObservations()
+    expect(observations).toHaveLength(2)
+    expect(observations[0]).toMatchObject({
+      taskId: 'leader-task',
+      messageId: 'm-one',
+      occurrenceAt: '2026-12-29T10:00:00.000Z',
+      cause: 'non-leader-active-leader',
+      leadership: {
+        activeLeader: false,
+        quorum: true,
+        leaderNodeId: 'leader-node',
+        term: 4,
+        epoch: 2,
+      },
+    })
+    expect(observations[1]).toMatchObject({
+      taskId: 'leader-task',
+      messageId: 'm-mixed',
+      occurrenceAt: '2026-12-29T10:00:00.000Z',
+      cause: 'non-leader-active-leader',
+      leadership: leadership,
+    })
+    for (const observation of observations) {
+      expect(observation.id).toBeTruthy()
+      expect(Number.isNaN(Date.parse(observation.recordedAt))).toBe(false)
+    }
+    expect(observations[0]?.id).not.toBe(observations[1]?.id)
+    expect(
+      JSON.parse(readFileSync(join(dir, 'placement-observations.json'), 'utf8')),
+    ).toMatchObject({
+      version: 1,
+      observations: expect.arrayContaining([expect.objectContaining({ messageId: 'm-one' })]),
+    })
+
+    leadership = { activeLeader: false, quorum: false, leaderNodeId: null, term: 5, epoch: null }
+    expect(
+      await runPreStep(ctx, testAgent('follower'), [oneShot('m-no-quorum', 'leader-task')]),
+    ).toEqual({ kind: 'enter', messages: [] })
+    leadership = { activeLeader: false, quorum: true, leaderNodeId: null, term: 6, epoch: null }
+    expect(
+      await runPreStep(ctx, testAgent('follower'), [oneShot('m-no-leader', 'leader-task')]),
+    ).toEqual({ kind: 'enter', messages: [] })
+    leadership = { activeLeader: false, quorum: true, leaderNodeId: '', term: 6, epoch: null }
+    expect(
+      await runPreStep(ctx, testAgent('follower'), [oneShot('m-empty-leader', 'leader-task')]),
+    ).toEqual({ kind: 'enter', messages: [] })
+    leadership = { activeLeader: false }
+    expect(
+      await runPreStep(ctx, testAgent('follower'), [oneShot('m-unknown', 'leader-task')]),
+    ).toEqual({ kind: 'enter', messages: [] })
+    failSnapshot = true
+    expect(runtime.service.leadershipSnapshot()).toEqual({ activeLeader: false })
+    expect(
+      await runPreStep(ctx, testAgent('follower'), [oneShot('m-throwing', 'leader-task')]),
+    ).toEqual({ kind: 'enter', messages: [] })
+    observations = runtime.service.suppressionObservations()
+    expect(observations.map((observation) => observation.cause)).toEqual([
+      'non-leader-active-leader',
+      'non-leader-active-leader',
+      'no-quorum',
+      'no-active-leader',
+      'no-active-leader',
+      'unknown',
+      'unknown',
+    ])
+    expect(observations.at(-1)?.leadership).toEqual({ activeLeader: false })
+    expect(JSON.stringify([...tasks.values()])).toBe(before)
+
+    failSnapshot = false
+    leadership = {
+      activeLeader: false,
+      quorum: true,
+      leaderNodeId: 'leader-node',
+      term: 7,
+      epoch: 3,
+    }
+    const replayed = createAutomationPlacement({
+      stateDir: dir,
+      getSchedule: () => schedule,
+      isActiveLeader: () => false,
+      getLeadershipSnapshot: () => leadership,
+      warn: () => undefined,
+    })
+    expect(replayed.service.suppressionObservations()).toEqual(observations)
+    await replayed.service.acknowledgeSuppressions([
+      observations[0]?.id ?? '',
+      observations[1]?.id ?? '',
+    ])
+    expect(replayed.service.suppressionObservations()).toHaveLength(5)
+    expect(replayed.service.suppressionObservations().map((item) => item.messageId)).toEqual([
+      'm-no-quorum',
+      'm-no-leader',
+      'm-empty-leader',
+      'm-unknown',
+      'm-throwing',
+    ])
+    const reloaded = createAutomationPlacement({
+      stateDir: dir,
+      getSchedule: () => schedule,
+      isActiveLeader: () => false,
+      warn: () => undefined,
+    })
+    expect(reloaded.service.suppressionObservations()).toEqual(
+      replayed.service.suppressionObservations(),
+    )
+    await replayed.service.acknowledgeSuppressions(
+      replayed.service.suppressionObservations().map((item) => item.id),
+    )
+    expect(replayed.service.suppressionObservations()).toEqual([])
+    expect(JSON.parse(readFileSync(join(dir, 'placement-observations.json'), 'utf8'))).toEqual({
+      version: 1,
+      observations: [],
+    })
+  })
+
+  it('keeps the step and Schedule state unchanged when observation storage fails', async () => {
+    const dir = tempDir()
+    mkdirSync(join(dir, 'placement-observations.json'))
+    const { schedule, tasks } = harness([{ id: 'leader-task' }])
+    const before = JSON.stringify([...tasks.values()])
+    const warnings: string[] = []
+    const { ctx, runtime } = installOnContext(
+      schedule,
+      dir,
+      () => false,
+      warnings,
+      undefined,
+      () => ({ activeLeader: false, quorum: true, leaderNodeId: 'leader-node' }),
+    )
+    await runtime.service.setLeaderOnly('leader-task')
+    const decision = await runPreStep(ctx, testAgent('follower'), [oneShot('m-one', 'leader-task')])
+    expect(decision).toEqual({ kind: 'enter', messages: [] })
+    expect(runtime.service.suppressionObservations()).toEqual([])
+    expect(warnings.some((message) => message.includes('suppression observation'))).toBe(true)
+    expect(JSON.stringify([...tasks.values()])).toBe(before)
+  })
+
+  it('retains unacknowledged observations when acknowledgement persistence fails', async () => {
+    const dir = tempDir()
+    const { schedule } = harness([{ id: 'leader-task' }])
+    const warnings: string[] = []
+    const { ctx, runtime } = installOnContext(
+      schedule,
+      dir,
+      () => false,
+      warnings,
+      undefined,
+      () => ({ activeLeader: false, quorum: true, leaderNodeId: 'leader-node' }),
+    )
+    await runtime.service.setLeaderOnly('leader-task')
+    await runPreStep(ctx, testAgent('follower'), [oneShot('m-one', 'leader-task')])
+    const [observation] = runtime.service.suppressionObservations()
+    expect(observation).toBeDefined()
+    if (observation === undefined) return
+    rmSync(join(dir, 'placement-observations.json'))
+    mkdirSync(join(dir, 'placement-observations.json'))
+    await expect(runtime.service.acknowledgeSuppressions([observation.id])).resolves.toBeUndefined()
+    expect(runtime.service.suppressionObservations()).toEqual([observation])
+    expect(warnings.some((message) => message.includes('suppression observation'))).toBe(true)
   })
 })
 

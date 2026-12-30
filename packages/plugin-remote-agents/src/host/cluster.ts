@@ -15,7 +15,7 @@
  * registration fields, `userVerified`, rpId/origin and can additionally call an
  * injected `OwnerRegistrationVerifier`.
  */
-import { createPrivateKey, createPublicKey, randomBytes, sign } from 'node:crypto'
+import { createPrivateKey, createPublicKey, randomBytes, randomUUID, sign } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
@@ -85,12 +85,14 @@ import {
   type RequestVoteRequest,
   type RequestVoteResponse,
   type RevokedNode,
+  readClusterSetupStatus,
   type TrustConfirmation,
   type TrustedNode,
   TrustRegistry,
   verifyNodeCredential,
   verifyOwnerProofAtApply,
   verifyOwnerProofAtIngress,
+  writeClusterSetupStatus,
 } from '@dsh-studio/mesh-core'
 
 const SCHEMA = 1
@@ -1702,9 +1704,16 @@ export class RemoteAgentsCluster {
   async disable(): Promise<void> {
     await this.stopServices()
     if (this.phase === 'disabled') return
-    if (this.clusterConfig?.setupEnabled === true) {
-      this.clusterConfig = { ...this.clusterConfig, setupEnabled: false }
+    const activeConfig = this.clusterConfig
+    if (activeConfig?.setupEnabled === true) {
+      this.clusterConfig = { ...activeConfig, setupEnabled: false }
       this.writePrivateJson(this.configPath, this.clusterConfig)
+      writeClusterSetupStatus(this.stateDir, {
+        status: 'unconfigured',
+        previouslyConfigured: true,
+        clusterId: activeConfig.clusterId,
+        removalId: randomUUID(),
+      })
     }
     this.invitations.clear()
     this.pendingJoins.clear()
@@ -1716,6 +1725,23 @@ export class RemoteAgentsCluster {
   /** Local-only trust reset used to re-bootstrap after all owner devices are lost. */
   async resetLocalCluster(caller: AdminCaller): Promise<void> {
     this.assertAdminCaller(caller, { localOnly: true })
+    const priorStatus = readClusterSetupStatus(this.stateDir)
+    let priorClusterId = this.clusterConfig?.clusterId ?? priorStatus.clusterId
+    if (priorClusterId === undefined) {
+      try {
+        priorClusterId = this.readClusterConfig()?.clusterId
+      } catch {
+        // A corrupt cluster configuration must not block the local reset.
+      }
+    }
+    const previouslyConfigured =
+      this.phase === 'configured' ||
+      this.clusterConfig !== undefined ||
+      priorStatus.previouslyConfigured ||
+      priorStatus.status === 'configured' ||
+      existsSync(this.configPath)
+    if (priorClusterId === undefined && previouslyConfigured)
+      priorClusterId = this.options.clusterId
     await this.stopServices()
     const stamp = `${this.now()}-${randomBytes(4).toString('hex')}`
     for (const file of [
@@ -1746,6 +1772,12 @@ export class RemoteAgentsCluster {
     this.completedPairings.clear()
     this.candidates.clear()
     this.phase = 'enabled-unconfigured'
+    writeClusterSetupStatus(this.stateDir, {
+      status: 'unconfigured',
+      previouslyConfigured,
+      ...(priorClusterId === undefined ? {} : { clusterId: priorClusterId }),
+      removalId: randomUUID(),
+    })
   }
 
   async configureCluster(
@@ -1925,6 +1957,11 @@ export class RemoteAgentsCluster {
     }
     this.phase = 'configured'
     this.syncLocalTrustFromReplicated()
+    writeClusterSetupStatus(this.stateDir, {
+      status: 'configured',
+      previouslyConfigured: true,
+      clusterId: configFile.clusterId,
+    })
     return this.buildAdminStatus()
   }
 
@@ -2424,6 +2461,11 @@ export class RemoteAgentsCluster {
     }
     this.phase = 'configured'
     this.syncLocalTrustFromReplicated()
+    writeClusterSetupStatus(this.stateDir, {
+      status: 'configured',
+      previouslyConfigured: true,
+      clusterId: configFile.clusterId,
+    })
     return this.buildAdminStatus()
   }
 

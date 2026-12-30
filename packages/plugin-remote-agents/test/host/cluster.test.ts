@@ -7,6 +7,7 @@ import {
   assertSnapshotSafe,
   bootstrapOwnerTrust,
   canonicalOwnerProofMessage,
+  clusterSetupStatusPath,
   deriveNodeFingerprint,
   derivePairingCode,
   emptyOwnerTrustState,
@@ -27,6 +28,7 @@ import {
   type RaftStorage,
   type RaftTransport,
   type RequestVoteRequest,
+  readClusterSetupStatus,
   type TrustedNode,
 } from '@dsh-studio/mesh-core'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -574,6 +576,75 @@ describe('cluster activation states and lifecycle', () => {
     expect(started).toEqual(['discovery'])
     await service.disable()
     expect(stopped).toEqual(['discovery'])
+  })
+
+  it('maintains durable cluster setup status across configure, disable, reset, and restart', async () => {
+    const clock = new ManualClock()
+    const { service, dir } = makeService({ raft: singleRaft(clock, () => 1000) })
+    expect(readClusterSetupStatus(dir)).toEqual({
+      status: 'unconfigured',
+      previouslyConfigured: false,
+    })
+    await service.start()
+    await service.configureCluster(LOCAL_OWNER_UI, {})
+    expect(readClusterSetupStatus(dir)).toEqual({
+      status: 'configured',
+      previouslyConfigured: true,
+      clusterId: CLUSTER_ID,
+    })
+    expect(existsSync(clusterSetupStatusPath(dir))).toBe(true)
+
+    await service.disable()
+    const firstRemoval = readClusterSetupStatus(dir)
+    expect(firstRemoval).toMatchObject({
+      status: 'unconfigured',
+      previouslyConfigured: true,
+      clusterId: CLUSTER_ID,
+    })
+    expect(firstRemoval.removalId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+    )
+    expect(existsSync(clusterSetupStatusPath(dir))).toBe(true)
+
+    await service.configureCluster(LOCAL_OWNER_UI, {})
+    expect(readClusterSetupStatus(dir)).toEqual({
+      status: 'configured',
+      previouslyConfigured: true,
+      clusterId: CLUSTER_ID,
+    })
+    await service.disable()
+    const secondRemoval = readClusterSetupStatus(dir)
+    expect(secondRemoval.removalId).toBeDefined()
+    expect(secondRemoval.removalId).not.toBe(firstRemoval.removalId)
+
+    await service.configureCluster(LOCAL_OWNER_UI, {})
+    const configuredRecord = readFileSync(clusterSetupStatusPath(dir), 'utf8')
+    await service.stop()
+    expect(readClusterSetupStatus(dir)).toMatchObject({
+      status: 'configured',
+      previouslyConfigured: true,
+      clusterId: CLUSTER_ID,
+    })
+    await service.start()
+    expect(readFileSync(clusterSetupStatusPath(dir), 'utf8')).toBe(configuredRecord)
+    expect(readClusterSetupStatus(dir)).toMatchObject({
+      status: 'configured',
+      previouslyConfigured: true,
+      clusterId: CLUSTER_ID,
+    })
+
+    await service.resetLocalCluster(LOCAL_OWNER_UI)
+    const reset = readClusterSetupStatus(dir)
+    expect(reset).toMatchObject({
+      status: 'unconfigured',
+      previouslyConfigured: true,
+      clusterId: CLUSTER_ID,
+    })
+    expect(reset.removalId).toBeDefined()
+    expect(reset.removalId).not.toBe(secondRemoval.removalId)
+    expect(existsSync(clusterSetupStatusPath(dir))).toBe(true)
+    expect(existsSync(join(dir, 'cluster.json'))).toBe(false)
+    await service.stop()
   })
 
   it('treats discovery announcements only as admin candidates and never enrolls or changes membership', async () => {

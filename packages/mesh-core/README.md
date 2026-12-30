@@ -12,4 +12,19 @@ The package is imported directly by `@dsh-studio/plugin-telegram` and
 service, and it has no Telegram dependency. The compiled `dsh-mesh-restore` entry point verifies and
 atomically restores a pre-compaction legacy Raft backup without a source checkout.
 
+## Cluster setup status
+
+`clusterSetupStatusPath(stateDir)` points at `<stateDir>/placement-setup.json`. Remote agents writes
+the schema-1 record `{schema, status, previouslyConfigured, clusterId?, removalId?, updatedAt}`
+atomically through `writeClusterSetupStatus(stateDir, value)`. `readClusterSetupStatus(stateDir)`
+does not activate Remote agents and returns `configured`, `unconfigured` (with
+`previouslyConfigured`, `clusterId?`, `removalId?`), or `unknown` with `reason`.
+
+A `configured` record requires matching valid `cluster.json` (`schema: 1`, `setupEnabled: true`,
+same `clusterId`) and `identity.json` (`schema: 1`, non-empty `nodeId`/`publicKey`/`privateKey`).
+Without a record, valid matching cluster configuration and identity derive `configured`, missing
+cluster state derives fresh `unconfigured`, valid `setupEnabled: false` derives `unconfigured` with
+`previouslyConfigured: true` and `removalId: "legacy:<clusterId>"`, and corrupt or inconsistent
+state derives `unknown`.
+
 See [`remote-agents.md`](../../remote-agents.md) for cluster and restore documentation.
