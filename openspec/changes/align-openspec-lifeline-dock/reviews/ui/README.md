@@ -32,3 +32,10 @@ Assertions in the capture run verified for every scenario:
 The OpenSpec card now uses the same outer width and max-width math as Timeline (including the four composer dock insets), the same `margin: 0 auto`, the same elevated menu surface and border treatment, and the same 13px/20px dock typography. The visual review found no alignment, spacing, typography, copy, contrast, or overflow defects in dark or light themes at desktop or narrow viewports. The OpenSpec card remains intentionally multi-row/taller than the single-line Timeline bar because it retains all seven phases, status, badge and contextual actions; no content or behavior changed.
 
 The fixture and screenshots were produced by `.tmp/make-fixture.mjs` and `.tmp/capture-fixture.mjs` (scratch only) from commit `f0b1baa05`; the tracked HTML and PNGs are the reproducible evidence.
+
+## GIF pass (task 2.6)
+
+- **Artifact**: `lifeline-dock-states.gif` (720×280, focused crop around the Timeline bar + OpenSpec life line + composer edge; composer placeholder remains neutral context).
+- **Properties**: 4 frames, loop forever, frame durations 1800 / 1800 / 2200 / 2600 ms (8.4 s total), 50,827 bytes, SHA-256 `598110700EAE53365B77D30359B91BE5A2B3E0D9EBDB4366B77D4F22BCDE5370`.
+- **Frame sequence**: `lifeline-dock-complete-dark.png` → `lifeline-dock-apply-dark.png` → `lifeline-dock-1440-dark.png` (archived) → `lifeline-dock-1440-light.png` (archived light).
+- **Inspection**: at the cropped desktop size the two docks align to the same left/right edges; complete/apply/archive phases, badges, status copy and actions are readable and distinct; dark and light menu surfaces preserve contrast; waits allow each state to be read; no clipping, overlap, secrets, tokens, or unrelated data. No defects found; no code changed after capture.

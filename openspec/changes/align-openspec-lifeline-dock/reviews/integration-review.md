@@ -51,11 +51,16 @@ Run on tree `263a556417134734cec672dd4e9928aca85959d8` with `DSH_SKIP_UPDATE=1`;
 
 ## Independent integration review (task 2.5)
 
-Pending fresh read-only Codex integration review of the final tree after gate, rendered evidence and conformance matrix.
+- **Round 1** (`620e46726e977854f60c13aa8c59b87bbdd15c09`): fresh read-only Codex CLI session `01a2c7bc-09a4-7432-bc7d-34fe216daa71` returned FINDINGS: `conformance.md` and `reviews/ui/README.md` named two nonexistent captures (`lifeline-dock-1440-apply-dark.png` / `lifeline-dock-1440-complete-dark.png`; actual files `lifeline-dock-apply-dark.png` / `lifeline-dock-complete-dark.png`), and task 2.4 remained unchecked despite the recorded gate. No code or design defects were found.
+- **Round 2** (`7d432ca6505c26cb1463498af447d1feb8424a18`): same reviewer confirmed both filenames corrected in both records, task 2.4 checked, only the two records and checkbox changed, and returned **PASS** with no remaining must-fix findings.
+- Reviewer inspected all six attached PNG captures. Assessment: CSS and contract test cover D1–D3 parity (Timeline width/max-width formulas, elevated surface/`::before`, 13px/20px typography, brand weight 500, no invented tokens); only the outer life-line block, its pseudo-element and brand weight changed; generated client and setup-vendored copy match; no Host/API/locale/manifest change; the fixture with neutral composer placeholder is adequate evidence for task 2.2 with its documented limitation that it is not a live-app capture; computed metrics are recorded (not rerun by reviewer); gate/records are honest. Reviewer did not run tests/build/install and edited no files.
 
 ## GIF pass (task 2.6)
 
-Pending final GIF inspection and record after integration review.
+- **Artifact**: `reviews/ui/lifeline-dock-states.gif` (720×280 crop of the rendered dock fixture).
+- **Properties**: 4 frames, loop forever, durations 1800 / 1800 / 2200 / 2600 ms (8.4 s total), 50,827 bytes, SHA-256 `598110700EAE53365B77D30359B91BE5A2B3E0D9EBDB4366B77D4F22BCDE5370`.
+- **Sequence**: `Complete` (desktop dark) → `Apply` (desktop dark) → `Archived` (desktop dark) → `Archived` (desktop light).
+- **Inspection**: alignment and width match Timeline in every frame; type/copy readable; Complete/Apply phase marks and actions are distinct; dark and light surfaces legible; no clipping, overlap, secrets, tokens, or unrelated data. No code changed after the rendered pass, so no repeat gate/review was triggered by the GIF.
 
 ## PR handoff (task 2.7)
 
