@@ -51,9 +51,14 @@ Tracked tasks are implementation work only; planning review is recorded separate
   `this_session`, queue delivery there, restore original `new` target before processing; verify no
   grant, persisted suspension, refusal after restoring target, old queued session still refused
   after owner reapproval because it predates approval, and next fresh session after reapproval
-  eligible. Include guard/persistence-failure refusal and the full-lifecycle multi-session load
-  scenario from `proposal.md` (expected RED). Implement, run the Vitest file (expected GREEN), then
-  remove duplicate parser/guard/listener paths within scope and rerun.
+  eligible. Add the unload/reload variant through real `schedule_edit`: unload the plugin, retarget
+  the approved `new` task to an existing session created after initial approval, queue delivery,
+  restore target, reload; verify startup durably suspends the policy before any grant path, the
+  queued session gets no grant, owner reapproval does not rescue that old delivery, and a later
+  fresh occurrence is eligible. Include startup-with-active-policy, guard installation failure,
+  guard/persistence-failure refusal, and the full-lifecycle multi-session load scenario from
+  `proposal.md` (expected RED). Implement, run the Vitest file (expected GREEN), then remove
+  duplicate parser/guard/listener paths within scope and rerun.
 - [ ] 1.4 Document the new Host services, model tools, grant/error codes, fail-closed restart/unload
   rules, owner-control boundary, and no-UI scope in
   `packages/plugin-session-tools/README.md`; run
@@ -93,7 +98,8 @@ Tracked tasks are implementation work only; planning review is recorded separate
   across two Hosts, ungranted child refusal, a depth-limited cross-PC chain whose forwarded child
   grant cannot exceed parent depth/expiry/scope, real Schedule `schedule_edit` retarget followed by
   queued delivery and target restoration before pre-step with persisted suspension and no grant,
-  old queued session still refused after owner reapproval, returned lineage, board/lead behavior
+  the same attack while the plugin is unloaded followed by reload suspending the policy, old queued
+  session still refused after owner reapproval, returned lineage, board/lead behavior
   unchanged, and the full-lifecycle multi-session load scenario; run the file with
   `DSH_SKIP_UPDATE=1` (expected GREEN) and record the verification result in the lane review.
 - [ ] 2.4 Update `packages/plugin-remote-agents/README.md` with the optional root-session transport,

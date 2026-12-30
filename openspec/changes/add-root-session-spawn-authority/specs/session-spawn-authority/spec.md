@@ -224,3 +224,22 @@ The Host MUST guard the local Schedule edit and delete entry point synchronously
 
 - **WHEN** the Schedule guard or durable suspension write is unavailable
 - **THEN** the edit is refused, no grant issues, and the policy remains inactive
+
+### Requirement: Automation guard coverage fail-closed
+
+Every persisted Automation policy MUST be durably suspended when the plugin starts or reloads, when Schedule guard installation fails, or when guard coverage is otherwise lost. It MUST remain unable to grant until the owner reapproves it while the guard is continuously installed; reapproval records a new approval time and queued deliveries from before it remain ineligible. Plugin unload MUST leave no active grant path.
+
+#### Scenario: Retarget while guard is unloaded
+
+- **WHEN** the plugin unloads, a model uses the real `schedule_edit` path to retarget an approved `new` task to an existing session created after the original approval, queues its occurrence, restores the target, and reloads the plugin
+- **THEN** the persisted policy is suspended on reload, the queued session receives no grant, and after owner reapproval that old delivery remains refused while the next fresh occurrence is eligible
+
+#### Scenario: Startup with active persisted policy
+
+- **WHEN** the Host starts with a policy stored as active
+- **THEN** startup first marks it suspended and no grant can issue until owner reapproval in the current guard interval
+
+#### Scenario: Guard installation fails
+
+- **WHEN** the Schedule service is unavailable or the edit/delete guard cannot be installed
+- **THEN** policy activation and reapproval are refused and no Automation grant issues

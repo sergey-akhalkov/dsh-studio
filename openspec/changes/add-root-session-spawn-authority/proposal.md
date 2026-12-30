@@ -28,8 +28,9 @@ delegation authority must be explicit, owner-issued, non-inherited by default, a
   synchronous Schedule edit guard durably suspends a policy before any target replacement or
   deletion, even if the target is restored before pre-step; dynamic `new` grants require the
   receiving session to be created after the latest owner approval, and the legitimate `new_once` to
-  `session` transition keeps the same reserved session id. Task text, Issue, and PR content cannot
-  create or widen grants.
+  `session` transition keeps the same reserved session id. Every persisted policy starts suspended
+  after plugin start/reload or any guard coverage loss until owner reapproval; task text, Issue, and
+  PR content cannot create or widen grants.
 - Add optional Remote agents Host transport for granted sessions: authenticated peer catalog,
   remote spawn/prompt/wait/stop, trust and revocation checks, address checks, workspace checks, and
   owner-proof forwarding for remote grant management. Existing board tools and bound-lead
@@ -48,7 +49,8 @@ input, and a pending tool call. Reproduce the complete lifecycle: the schedule l
 per-occurrence grant before the first model step, the triage session spawns local and remote workers
 within quota, the worker's spawn attempt is refused, a depth-limited cross-PC delegation chain
 reaches its limit, `new` and `new_once` occurrences, a retargeted approved task through
-`schedule_edit` with a queued delivery and hidden target restoration before pre-step, a cancelled
+`schedule_edit` with a queued delivery and hidden target restoration before pre-step (and another
+retarget while the plugin is unloaded before reload), a cancelled
 turn with its prompt still queued, unknown remote delivery
 reservation, retry with the same request id, grant revocation, plugin unload and reload, Host
 restart, and queued reminders behind an active turn. Verify that only granted sessions spawn, no

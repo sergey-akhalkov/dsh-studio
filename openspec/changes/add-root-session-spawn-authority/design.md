@@ -179,6 +179,16 @@ pre-step, and Host restart until the owner explicitly reapproves the policy. The
 internal `new_once` transition to `{ kind: 'session', sessionId: reservedId }` is not an edit call
 and remains allowed only for that pinned reserved id.
 
+Guard coverage is also a required part of the trust boundary. The guard exists only while the
+plugin is loaded, so a model could retarget a task while the plugin is unloaded and restore it
+before reload. Therefore the plugin durably suspends every persisted Automation policy during
+startup and after any reload before registering tools or the pre-step path, and also suspends all
+policies when guard installation fails or coverage is lost. Owner reapproval requires an installed
+continuous guard in the current loaded interval and records a new approval time; queued deliveries
+from before reapproval remain ineligible. Unload removes all in-memory grants and the listener; even
+if unload cannot persist suspension, the next startup suspends the policy before any grant path is
+active.
+
 The recipient pin also binds a specific delivery to the approved recipient for dynamic `new`
 targets. Before granting, the Host verifies the current Schedule target still matches the pin, the
 actual session workspace/preset matches, and the receiving session's immutable
@@ -204,8 +214,8 @@ and Schedule delivery stay intact. Plugin tool APIs never create or widen grants
 The full-lifecycle multi-session scenario from the proposal is the acceptance test for this hook:
 concurrent triage/test/worker/existing sessions, queued input, pending tool work, repeated
 occurrences, a hidden retarget-restore of an approved task with a queued delivery, a depth-limited
-cross-PC chain, a cancelled turn with the prompt still queued, unknown remote delivery, revocation,
-unload/reload, and restart.
+cross-PC chain, a retarget performed while the plugin is unloaded followed by reload, a cancelled
+turn with the prompt still queued, unknown remote delivery, revocation, unload/reload, and restart.
 
 ### Platform pin and checks
 
@@ -238,7 +248,8 @@ new plugin's fragment/patch and setup vendor output; generated files are never h
   target without owner authority. A synchronous edit guard durably suspends the policy before the
   write, and dynamic `new` grants require a session created after the latest owner approval. A real
   `schedule_edit` integration test covers retarget, queued delivery, restore, and old-delivery
-  refusal after reapproval.
+  refusal after reapproval. Coverage lost while unloaded is closed by suspending every persisted
+  policy on startup/reload before any grant path activates.
 - **Infinite or exponential delegation** → Every grant carries finite remaining depth and quotas;
   child depth is parent depth minus one, expiry/target scope cannot widen, and target Hosts reject
   inflated forwarded grants. Depth zero forbids granting children.
