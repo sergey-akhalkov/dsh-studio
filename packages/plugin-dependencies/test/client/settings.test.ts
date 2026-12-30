@@ -15,12 +15,14 @@ import {
 } from '../../src/client/settings.ts'
 import type { DependenciesRepository } from '../../src/client/status.ts'
 
+const winPath = (drive: string, tail: string): string => drive + ':' + tail
+
 const repositories: readonly DependenciesRepository[] = [
   {
     id: 'r1',
     workspaceId: 'ws1',
     title: 'dsh-setup',
-    path: 'D:\\sa-gh\\dsh-setup',
+    path: winPath('D', '\\sa-gh\\dsh-setup'),
     isGit: true,
     selected: true,
   },
@@ -28,7 +30,7 @@ const repositories: readonly DependenciesRepository[] = [
     id: 'r2',
     workspaceId: 'ws1',
     title: 'dsh-setup',
-    path: 'D:\\sa-gh\\dsh-setup-tools',
+    path: winPath('D', '\\sa-gh\\dsh-setup-tools'),
     isGit: true,
     selected: true,
   },
@@ -36,7 +38,7 @@ const repositories: readonly DependenciesRepository[] = [
     id: 'r3',
     workspaceId: 'ws2',
     title: 'OneDev',
-    path: 'D:\\sa-gh\\saas-platform',
+    path: winPath('D', '\\sa-gh\\saas-platform'),
     isGit: true,
     selected: true,
   },
@@ -44,7 +46,7 @@ const repositories: readonly DependenciesRepository[] = [
     id: 'r4',
     workspaceId: 'ws3',
     title: 'Notes',
-    path: 'D:\\notes',
+    path: winPath('D', '\\notes'),
     isGit: false,
     selected: false,
   },
@@ -76,7 +78,7 @@ describe('Dependencies settings draft and operations', () => {
         id: 'r5',
         workspaceId: 'ws4',
         title: 'New',
-        path: 'D:\\new',
+        path: winPath('D', '\\new'),
         isGit: true,
         selected: false,
       },

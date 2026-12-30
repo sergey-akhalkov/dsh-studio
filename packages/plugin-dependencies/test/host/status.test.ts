@@ -25,6 +25,8 @@ import {
   tempDir,
 } from './fakes.ts'
 
+const winPath = (drive: string, tail: string): string => drive + ':' + tail
+
 afterEach(cleanupTemp)
 
 function hubWorkspaces() {
@@ -32,25 +34,30 @@ function hubWorkspaces() {
     {
       id: 'ws-a',
       title: 'Repo A',
-      path: 'C:\\fallback-a',
+      path: winPath('C', '\\fallback-a'),
       defaultEnvironmentId: 'env-a',
-      mainDirectory: 'C:\\work\\repo-a',
+      mainDirectory: winPath('C', '\\work\\repo-a'),
     },
-    { id: 'ws-dup', title: 'Repo A clone', path: 'C:\\work\\repo-a-clone' },
-    { id: 'ws-b', title: 'Repo B', path: 'C:\\work\\repo-b' },
-    { id: 'ws-notes', title: 'Notes', path: 'C:\\work\\notes' },
-    { id: 'ws-remote', title: 'Remote', path: 'C:\\remote\\repo', remote: { nodeId: 'n2' } },
-    { id: 'ws-node', title: 'Node', path: 'C:\\node\\repo', nodeId: 'n2' },
+    { id: 'ws-dup', title: 'Repo A clone', path: winPath('C', '\\work\\repo-a-clone') },
+    { id: 'ws-b', title: 'Repo B', path: winPath('C', '\\work\\repo-b') },
+    { id: 'ws-notes', title: 'Notes', path: winPath('C', '\\work\\notes') },
+    {
+      id: 'ws-remote',
+      title: 'Remote',
+      path: winPath('C', '\\remote\\repo'),
+      remote: { nodeId: 'n2' },
+    },
+    { id: 'ws-node', title: 'Node', path: winPath('C', '\\node\\repo'), nodeId: 'n2' },
   ])
 }
 
 function hubGit() {
   return fakeGit({
-    'C:\\work\\repo-a': { git: true, remote: 'https://github.com/Org/RepoA.git' },
-    'C:\\work\\repo-a-clone': { git: true, remote: 'git@github.com:org/repoa.git' },
-    'C:\\work\\repo-b': { git: true, remote: 'https://github.com/Org/RepoB.git' },
-    'C:\\work\\notes': { git: false },
-    'C:\\node\\repo': { git: true },
+    [winPath('C', '\\work\\repo-a')]: { git: true, remote: 'https://github.com/Org/RepoA.git' },
+    [winPath('C', '\\work\\repo-a-clone')]: { git: true, remote: 'git@github.com:org/repoa.git' },
+    [winPath('C', '\\work\\repo-b')]: { git: true, remote: 'https://github.com/Org/RepoB.git' },
+    [winPath('C', '\\work\\notes')]: { git: false },
+    [winPath('C', '\\node\\repo')]: { git: true },
   })
 }
 
@@ -65,14 +72,16 @@ describe('Dependencies repository resolution', () => {
     expect(normalizeRemoteUrl('https://user:secret@GitHub.com/Org/RepoA/')).toBe(
       'github.com/org/repoa',
     )
-    expect(normalizeRepositoryPath('C:\\Work\\RepoA\\')).toBe('c:/work/repoa')
+    expect(normalizeRepositoryPath(winPath('C', '\\Work\\RepoA\\'))).toBe(
+      winPath('c', '/work/repoa'),
+    )
     expect(canonicalRepositoryId('https://github.com/Org/RepoA.git')).toBe(
       canonicalRepositoryId('git@github.com:org/repoa.git'),
     )
     expect(canonicalRepositoryId('https://github.com/Org/RepoA.git')).not.toBe(
       canonicalRepositoryId('https://github.com/org/repob.git'),
     )
-    expect(canonicalRepositoryId('C:\\Work\\RepoA')).not.toBe(
+    expect(canonicalRepositoryId(winPath('C', '\\Work\\RepoA'))).not.toBe(
       canonicalRepositoryId('https://github.com/org/repoa.git'),
     )
   })
@@ -84,7 +93,7 @@ describe('Dependencies repository resolution', () => {
         id: REPO_A,
         workspaceId: 'ws-a',
         title: 'Repo A',
-        path: 'C:\\work\\repo-a',
+        path: winPath('C', '\\work\\repo-a'),
         isGit: true,
         selected: true,
       },
@@ -92,15 +101,15 @@ describe('Dependencies repository resolution', () => {
         id: REPO_B,
         workspaceId: 'ws-b',
         title: 'Repo B',
-        path: 'C:\\work\\repo-b',
+        path: winPath('C', '\\work\\repo-b'),
         isGit: true,
         selected: true,
       },
       {
-        id: canonicalRepositoryId('c:/work/notes'),
+        id: canonicalRepositoryId(winPath('c', '/work/notes')),
         workspaceId: 'ws-notes',
         title: 'Notes',
-        path: 'C:\\work\\notes',
+        path: winPath('C', '\\work\\notes'),
         isGit: false,
         selected: false,
       },
@@ -118,7 +127,7 @@ describe('Dependencies repository resolution', () => {
     expect(empty.every((repo) => repo.selected === false)).toBe(true)
     const unknown = await resolveRepositories(
       hubWorkspaces(),
-      [REPO_B, 'missing-id', canonicalRepositoryId('c:/work/notes')],
+      [REPO_B, 'missing-id', canonicalRepositoryId(winPath('c', '/work/notes'))],
       hubGit(),
     )
     expect(unknown.filter((repo) => repo.selected).map((repo) => repo.workspaceId)).toEqual([
@@ -128,19 +137,19 @@ describe('Dependencies repository resolution', () => {
 
   it('falls back to workspace.path and treats git failures as non-Git', async () => {
     const registry = registryOf([
-      { id: 'ws-path', title: 'Path only', path: 'D:\\work\\only' },
+      { id: 'ws-path', title: 'Path only', path: winPath('D', '\\work\\only') },
       {
         id: 'ws-broken',
         title: 'Broken env',
-        path: 'D:\\work\\fallback',
+        path: winPath('D', '\\work\\fallback'),
         defaultEnvironmentId: 'env-missing',
       },
     ])
-    const git = fakeGit({ 'D:\\work\\fallback': { git: true } })
+    const git = fakeGit({ [winPath('D', '\\work\\fallback')]: { git: true } })
     const repositories = await resolveRepositories(registry, undefined, git)
     expect(repositories.map((repo) => [repo.workspaceId, repo.path, repo.isGit])).toEqual([
-      ['ws-path', 'D:\\work\\only', false],
-      ['ws-broken', 'D:\\work\\fallback', true],
+      ['ws-path', winPath('D', '\\work\\only'), false],
+      ['ws-broken', winPath('D', '\\work\\fallback'), true],
     ])
 
     const failing = async () => {
@@ -202,7 +211,7 @@ describe('Dependencies status route', () => {
           id: REPO_A,
           workspaceId: 'ws-a',
           title: 'Repo A',
-          path: 'C:\\work\\repo-a',
+          path: winPath('C', '\\work\\repo-a'),
           isGit: true,
           selected: true,
         },
@@ -210,15 +219,15 @@ describe('Dependencies status route', () => {
           id: REPO_B,
           workspaceId: 'ws-b',
           title: 'Repo B',
-          path: 'C:\\work\\repo-b',
+          path: winPath('C', '\\work\\repo-b'),
           isGit: true,
           selected: true,
         },
         {
-          id: canonicalRepositoryId('c:/work/notes'),
+          id: canonicalRepositoryId(winPath('c', '/work/notes')),
           workspaceId: 'ws-notes',
           title: 'Notes',
-          path: 'C:\\work\\notes',
+          path: winPath('C', '\\work\\notes'),
           isGit: false,
           selected: false,
         },

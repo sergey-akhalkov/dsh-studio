@@ -513,18 +513,15 @@ window.__ModuleLoader__.load({
       const [saved, setSaved] = (0, import_react.useState)(false);
       const [failed, setFailed] = (0, import_react.useState)(false);
       const [confirmFailed, setConfirmFailed] = (0, import_react.useState)(false);
-      const lastRevision = (0, import_react.useRef)(/* @__PURE__ */ Symbol("initial"));
+      const lastSyncKey = (0, import_react.useRef)(/* @__PURE__ */ Symbol("initial"));
+      const edited = (0, import_react.useRef)(false);
       const id = (0, import_react.useId)();
       (0, import_react.useEffect)(() => {
-        if (lastRevision.current === stableRevision) return;
-        lastRevision.current = stableRevision;
-        setDraft((current) => {
-          if (statusState.phase === "ready") {
-            const repositories2 = statusState.data.repositories;
-            if (!sameSettings(current, state?.value, repositories2)) return current;
-          }
-          return draftFromValues(state?.value);
-        });
+        if (stableStatus !== "ready") return;
+        const key = `${stableStatus}:${String(stableRevision)}`;
+        if (lastSyncKey.current === key) return;
+        lastSyncKey.current = key;
+        if (!edited.current) setDraft(draftFromValues(state?.value));
         setFailed(false);
         setConfirmFailed(false);
       }, [stableRevision, stableStatus]);
@@ -635,6 +632,7 @@ window.__ModuleLoader__.load({
         try {
           const accepted = await mutate(ops, state.revision);
           if (accepted === true) {
+            edited.current = false;
             setSaved(true);
             setReloadToken((token) => token + 1);
           } else {
@@ -667,12 +665,14 @@ window.__ModuleLoader__.load({
         }
       };
       const cancel = () => {
+        edited.current = false;
         setDraft(draftFromValues(state.value));
         setSaved(false);
         setFailed(false);
         setConfirmFailed(false);
       };
       const onDraftChange = () => {
+        edited.current = true;
         setSaved(false);
         setFailed(false);
         setConfirmFailed(false);

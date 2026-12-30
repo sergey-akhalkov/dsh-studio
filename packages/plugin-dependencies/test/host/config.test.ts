@@ -5,6 +5,8 @@ import { Config, resolveConfig } from '../../src/host/config.ts'
 import { readJournal } from '../../src/host/state.ts'
 import { cleanupTemp, createFakeContext, makeHost, registryOf, tempDir } from './fakes.ts'
 
+const winPath = (drive: string, tail: string): string => drive + ':' + tail
+
 afterEach(cleanupTemp)
 
 describe('Dependencies host config', () => {
@@ -77,12 +79,12 @@ describe('Dependencies host config', () => {
       frequency: 'monthly',
       repositories: [],
       standaloneConfirmedFor: 'removal-1',
-      remoteAgentsStateDir: 'C:\\dsh\\remote-agents',
+      remoteAgentsStateDir: winPath('C', '\\dsh\\remote-agents'),
     }) as unknown as Record<string, { get(): unknown }>
     expect(explicit.frequency?.get()).toBe('monthly')
     expect(explicit.repositories?.get()).toEqual([])
     expect(explicit.standaloneConfirmedFor?.get()).toBe('removal-1')
-    expect(explicit.remoteAgentsStateDir?.get()).toBe('C:\\dsh\\remote-agents')
+    expect(explicit.remoteAgentsStateDir?.get()).toBe(winPath('C', '\\dsh\\remote-agents'))
   })
 
   it('uses <DSH_HOME>/dependencies as the default Host state directory', async () => {

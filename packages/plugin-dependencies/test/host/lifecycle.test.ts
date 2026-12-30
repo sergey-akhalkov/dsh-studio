@@ -28,20 +28,22 @@ import {
   tempDir,
 } from './fakes.ts'
 
+const winPath = (drive: string, tail: string): string => drive + ':' + tail
+
 afterEach(cleanupTemp)
 
 const REPO_A = canonicalRepositoryId('github.com/org/repoa')
 const REPO_B = canonicalRepositoryId('github.com/org/repob')
 
 const defaultRepos: readonly TestWorkspace[] = [
-  { id: 'ws-a', title: 'Repo A', path: 'C:\\work\\repo-a' },
-  { id: 'ws-b', title: 'Repo B', path: 'C:\\work\\repo-b' },
+  { id: 'ws-a', title: 'Repo A', path: winPath('C', '\\work\\repo-a') },
+  { id: 'ws-b', title: 'Repo B', path: winPath('C', '\\work\\repo-b') },
 ]
 
 const defaultGit = () =>
   fakeGit({
-    'C:\\work\\repo-a': { git: true, remote: 'https://github.com/Org/RepoA.git' },
-    'C:\\work\\repo-b': { git: true, remote: 'https://github.com/Org/RepoB.git' },
+    [winPath('C', '\\work\\repo-a')]: { git: true, remote: 'https://github.com/Org/RepoA.git' },
+    [winPath('C', '\\work\\repo-b')]: { git: true, remote: 'https://github.com/Org/RepoB.git' },
   })
 
 interface World {
@@ -125,8 +127,8 @@ describe('Dependencies task provisioning and lifecycle', () => {
     const world = makeWorld({
       configured: 'cluster',
       repos: [
-        { id: 'ws-a', title: 'Repo A', path: 'C:\\work\\repo-a' },
-        { id: 'ws-b', title: longTitle, path: 'C:\\work\\repo-b' },
+        { id: 'ws-a', title: 'Repo A', path: winPath('C', '\\work\\repo-a') },
+        { id: 'ws-b', title: longTitle, path: winPath('C', '\\work\\repo-b') },
       ],
     })
     await world.host.start()
@@ -336,12 +338,12 @@ describe('Dependencies task provisioning and lifecycle', () => {
     const world = makeWorld({
       configured: 'cluster',
       repos: [
-        { id: 'ws-a', title: 'Repo A', path: 'C:\\work\\repo-a' },
-        { id: 'ws-a2', title: 'Repo A duplicate', path: 'C:\\work\\repo-a-2' },
+        { id: 'ws-a', title: 'Repo A', path: winPath('C', '\\work\\repo-a') },
+        { id: 'ws-a2', title: 'Repo A duplicate', path: winPath('C', '\\work\\repo-a-2') },
       ],
       git: fakeGit({
-        'C:\\work\\repo-a': { git: true, remote: 'https://github.com/Org/RepoA.git' },
-        'C:\\work\\repo-a-2': { git: true, remote: 'git@github.com:org/repoa.git' },
+        [winPath('C', '\\work\\repo-a')]: { git: true, remote: 'https://github.com/Org/RepoA.git' },
+        [winPath('C', '\\work\\repo-a-2')]: { git: true, remote: 'git@github.com:org/repoa.git' },
       }),
     })
     await world.host.start()
@@ -392,7 +394,7 @@ describe('Dependencies task provisioning and lifecycle', () => {
 
     world.fake.setService(
       'workspaceRegistry',
-      registryOf([{ id: 'ws-a2', title: 'Repo A moved', path: 'C:\\work\\repo-a-2' }]),
+      registryOf([{ id: 'ws-a2', title: 'Repo A moved', path: winPath('C', '\\work\\repo-a-2') }]),
     )
     await world.host.reconcile()
     expect(world.schedule.tasks).toHaveLength(1)

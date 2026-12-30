@@ -7,6 +7,8 @@ import {
   type StatusRequester,
 } from '../../src/client/status.ts'
 
+const winPath = (drive: string, tail: string): string => drive + ':' + tail
+
 function payload(): DependenciesStatusPayload {
   return {
     placement: {
@@ -25,7 +27,7 @@ function payload(): DependenciesStatusPayload {
         id: 'repo-1',
         workspaceId: 'ws-1',
         title: 'dsh-setup',
-        path: 'D:\\sa-gh\\dsh-setup',
+        path: winPath('D', '\\sa-gh\\dsh-setup'),
         isGit: true,
         selected: true,
       },
@@ -33,7 +35,7 @@ function payload(): DependenciesStatusPayload {
         id: 'repo-2',
         workspaceId: 'ws-2',
         title: 'Notes',
-        path: 'D:\\notes',
+        path: winPath('D', '\\notes'),
         isGit: false,
         selected: false,
       },

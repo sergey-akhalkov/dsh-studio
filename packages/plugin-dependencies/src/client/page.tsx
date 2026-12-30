@@ -401,19 +401,16 @@ export function DependenciesSettingsPage(props: DependenciesSettingsProps): Reac
   const [saved, setSaved] = useState(false)
   const [failed, setFailed] = useState(false)
   const [confirmFailed, setConfirmFailed] = useState(false)
-  const lastRevision = useRef<number | undefined | symbol>(Symbol('initial'))
+  const lastSyncKey = useRef<symbol | string>(Symbol('initial'))
+  const edited = useRef(false)
   const id = useId()
 
   useEffect(() => {
-    if (lastRevision.current === stableRevision) return
-    lastRevision.current = stableRevision
-    setDraft((current) => {
-      if (statusState.phase === 'ready') {
-        const repositories = statusState.data.repositories
-        if (!sameSettings(current, state?.value, repositories)) return current
-      }
-      return draftFromValues(state?.value)
-    })
+    if (stableStatus !== 'ready') return
+    const key = `${stableStatus}:${String(stableRevision)}`
+    if (lastSyncKey.current === key) return
+    lastSyncKey.current = key
+    if (!edited.current) setDraft(draftFromValues(state?.value))
     setFailed(false)
     setConfirmFailed(false)
   }, [stableRevision, stableStatus])
@@ -551,6 +548,7 @@ export function DependenciesSettingsPage(props: DependenciesSettingsProps): Reac
     try {
       const accepted = await mutate(ops, state.revision)
       if (accepted === true) {
+        edited.current = false
         setSaved(true)
         setReloadToken((token) => token + 1)
       } else {
@@ -585,6 +583,7 @@ export function DependenciesSettingsPage(props: DependenciesSettingsProps): Reac
   }
 
   const cancel = (): void => {
+    edited.current = false
     setDraft(draftFromValues(state.value))
     setSaved(false)
     setFailed(false)
@@ -592,6 +591,7 @@ export function DependenciesSettingsPage(props: DependenciesSettingsProps): Reac
   }
 
   const onDraftChange = (): void => {
+    edited.current = true
     setSaved(false)
     setFailed(false)
     setConfirmFailed(false)

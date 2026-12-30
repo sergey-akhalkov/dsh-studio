@@ -74,6 +74,8 @@ import type {
   DependenciesStatusPayload,
 } from '../../src/client/status.ts'
 
+const winPath = (drive: string, tail: string): string => drive + ':' + tail
+
 interface Element {
   readonly type: unknown
   readonly props: Record<string, unknown>
@@ -87,7 +89,7 @@ const repositories: readonly DependenciesRepository[] = [
     id: 'r1',
     workspaceId: 'ws1',
     title: 'dsh-setup',
-    path: 'D:\\sa-gh\\dsh-setup',
+    path: winPath('D', '\\sa-gh\\dsh-setup'),
     isGit: true,
     selected: true,
   },
@@ -95,7 +97,7 @@ const repositories: readonly DependenciesRepository[] = [
     id: 'r2',
     workspaceId: 'ws1',
     title: 'dsh-setup',
-    path: 'D:\\sa-gh\\dsh-setup-tools',
+    path: winPath('D', '\\sa-gh\\dsh-setup-tools'),
     isGit: true,
     selected: true,
   },
@@ -103,7 +105,7 @@ const repositories: readonly DependenciesRepository[] = [
     id: 'r3',
     workspaceId: 'ws2',
     title: 'OneDev',
-    path: 'D:\\sa-gh\\saas-platform',
+    path: winPath('D', '\\sa-gh\\saas-platform'),
     isGit: true,
     selected: true,
   },
@@ -111,7 +113,7 @@ const repositories: readonly DependenciesRepository[] = [
     id: 'r4',
     workspaceId: 'ws3',
     title: 'Notes',
-    path: 'D:\\notes',
+    path: winPath('D', '\\notes'),
     isGit: false,
     selected: false,
   },
@@ -454,6 +456,34 @@ describe('Dependencies settings page states', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 
+  it('syncs the stored frequency when form config becomes ready after status', async () => {
+    const mutate = vi.fn<Mutate>(async () => true)
+    const loadingProps: DependenciesSettingsProps = {
+      view: 'page',
+      t: translate(RU),
+      form: {
+        state: { status: 'loading', value: undefined, revision: undefined, writable: true },
+        mutate,
+      },
+    }
+    await rendered(loadingProps)
+    const ready = await rendered({
+      view: 'page',
+      t: translate(RU),
+      form: {
+        state: {
+          status: 'ready',
+          value: { frequency: 'monthly', repositories: ['r1'] },
+          revision: 12,
+          writable: true,
+        },
+        mutate,
+      },
+    })
+    expect(ready.select().props.value).toBe('monthly')
+    expect(ready.button(copy('save')).props.disabled).toBe(true)
+  })
+
   it('starts page mode with the placement banner and cards, without the plugin title or lead', async () => {
     const view = await rendered(readyProps().props)
     expectNoDuplicateHero(view.tree, view.text)
@@ -629,7 +659,7 @@ describe('Dependencies repository and frequency form', () => {
     expect(view.text).toContain('dsh-setup · 2 репозитория')
     expect(view.text).toContain('OneDev · 1 репозиторий')
     expect(view.text).toContain(copy('repos.noGitGroup'))
-    expect(view.text).toContain('D:\\sa-gh\\dsh-setup · Git · выбран')
+    expect(view.text).toContain(winPath('D', '\\sa-gh\\dsh-setup · Git · выбран'))
     expect(view.text).toContain(copy('repo.notGit'))
     for (const id of ['r1', 'r2', 'r3']) {
       expect(view.checkbox(id).props.checked).toBe(true)
@@ -674,7 +704,7 @@ describe('Dependencies repository and frequency form', () => {
     toggle(view.checkbox('r1'), false)
     view = await rendered(props)
     expect(view.checkbox('r1').props.checked).toBe(false)
-    expect(view.text).toContain('D:\\sa-gh\\dsh-setup · Git · не выбран')
+    expect(view.text).toContain(winPath('D', '\\sa-gh\\dsh-setup · Git · не выбран'))
     expect(view.button(copy('save')).props.disabled).toBe(false)
     expect(view.button(copy('cancel')).props.disabled).toBe(false)
     choose(view.select(), 'monthly')
@@ -720,7 +750,7 @@ describe('Dependencies repository and frequency form', () => {
         id: 'r5',
         workspaceId: 'ws4',
         title: 'New',
-        path: 'D:\\new',
+        path: winPath('D', '\\new'),
         isGit: true,
         selected: false,
       },

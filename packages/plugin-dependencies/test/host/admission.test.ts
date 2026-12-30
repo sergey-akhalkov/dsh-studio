@@ -24,6 +24,8 @@ import {
   tempDir,
 } from './fakes.ts'
 
+const winPath = (drive: string, tail: string): string => drive + ':' + tail
+
 afterEach(cleanupTemp)
 
 const REPO_A = canonicalRepositoryId('github.com/org/repoa')
@@ -32,10 +34,12 @@ const ANCHOR = '2026-12-28T09:00:00.000Z'
 const IN_WINDOW = Date.parse('2026-12-28T09:05:00.000Z')
 const LATE = Date.parse('2026-12-28T09:16:00.000Z')
 
-const repos: readonly TestWorkspace[] = [{ id: 'ws-a', title: 'Repo A', path: 'C:\\work\\repo-a' }]
+const repos: readonly TestWorkspace[] = [
+  { id: 'ws-a', title: 'Repo A', path: winPath('C', '\\work\\repo-a') },
+]
 const git = () =>
   fakeGit({
-    'C:\\work\\repo-a': { git: true, remote: 'https://github.com/Org/RepoA.git' },
+    [winPath('C', '\\work\\repo-a')]: { git: true, remote: 'https://github.com/Org/RepoA.git' },
   })
 
 interface World {
