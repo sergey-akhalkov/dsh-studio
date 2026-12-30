@@ -429,4 +429,60 @@ describe('ClusterSecretProvisioner', () => {
     expect((await first.secretReadiness(READINESS)).coreReady).toBe(true)
     expect((await second.secretReadiness(READINESS)).coreReady).toBe(true)
   })
+
+  it('does not overwrite a newer local rotation when a delayed fetch resolves', async () => {
+    const mesh = new FakeMesh()
+    const source = new ClusterSecretProvisioner({
+      cluster: mesh.add('pc-1', ['pc-1', 'pc-2']),
+      store: memoryStore().store,
+      pollIntervalMs: 0,
+    })
+    const recipientStore = memoryStore()
+    const recipient = new ClusterSecretProvisioner({
+      cluster: mesh.add('pc-2', ['pc-1', 'pc-2']),
+      store: recipientStore.store,
+      pollIntervalMs: 0,
+    })
+    await source.publishSecret({
+      secretId: 'hindsight/llm-api-key',
+      value: 'old-remote-value',
+      required: true,
+    })
+    const oldDescriptor = source.getSecretDescriptor('hindsight/llm-api-key')!
+    let releaseFetch!: () => void
+    const fetchGate = new Promise<void>((resolve) => {
+      releaseFetch = resolve
+    })
+    let markFetchStarted!: () => void
+    const fetchStarted = new Promise<void>((resolve) => {
+      markFetchStarted = resolve
+    })
+    mesh.replaceHandler('pc-1', PLUGIN_SECRET_RPC_METHODS.fetch, async () => {
+      markFetchStarted()
+      await fetchGate
+      return {
+        secretId: oldDescriptor.secretId,
+        revision: oldDescriptor.revision,
+        digest: oldDescriptor.digest,
+        value: 'old-remote-value',
+      }
+    })
+    const syncing = recipient.syncSecrets(['pc-1'])
+    await fetchStarted
+    const rotated = await recipient.publishSecret({
+      secretId: 'hindsight/llm-api-key',
+      value: 'new-local-rotation',
+      required: true,
+    })
+    expect(rotated.revision).toBe(2)
+    releaseFetch()
+    await syncing
+    expect(recipient.getSecretDescriptor('hindsight/llm-api-key')).toMatchObject({
+      revision: 2,
+      digest: rotated.digest,
+    })
+    expect(recipientStore.values.get('hindsight/llm-api-key')).toBe('new-local-rotation')
+    expect((await recipient.secretReadiness(READINESS)).coreReady).toBe(true)
+    expect(source.receivedAcknowledgements()).toHaveLength(0)
+  })
 })

@@ -306,6 +306,7 @@ export async function apply(rawCtx, rawConfig) {
         },
         statePath: join(config.stateDir, 'owner-approvals.json'),
     });
+    runtime.plugins.setOwnerProofRevocationChecker((proofId) => ownerApprovals.isProofRevoked(proofId));
     ctx.provide?.('remoteAgentsCluster', runtime.plugins);
     if (runtime.secrets !== undefined) {
         ctx.provide?.('remoteAgentsSecrets', runtime.secrets);

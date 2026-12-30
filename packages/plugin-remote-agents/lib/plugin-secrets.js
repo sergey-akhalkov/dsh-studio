@@ -117,6 +117,7 @@ export class ClusterSecretProvisioner {
     pollIntervalMs;
     descriptors = new Map();
     acknowledgements = new Map();
+    secretLocks = new Map();
     disposers = [];
     timer;
     syncing;
@@ -150,35 +151,37 @@ export class ClusterSecretProvisioner {
         if (typeof input.value !== 'string' || input.value.length === 0) {
             throw new ClusterError('invalid-request', 'secret value must be a non-empty string');
         }
-        const existing = this.descriptors.get(input.secretId);
-        const previous = await this.store.read(input.secretId);
-        const revision = (existing?.revision ?? 0) + 1;
-        const descriptor = {
-            secretId: input.secretId,
-            revision,
-            digest: digestOf(input.value),
-            required: input.required === true,
-            exportable: input.exportable !== false,
-            updatedAt: this.now(),
-            updatedBy: this.cluster.status().nodeId ?? 'local',
-        };
-        await this.store.write(input.secretId, input.value);
-        try {
-            this.descriptors.set(input.secretId, descriptor);
-            this.saveDescriptors();
-        }
-        catch (error) {
-            if (previous === undefined)
-                await this.store.remove?.(input.secretId);
-            else
-                await this.store.write(input.secretId, previous);
-            if (existing === undefined)
-                this.descriptors.delete(input.secretId);
-            else
-                this.descriptors.set(input.secretId, existing);
-            throw error;
-        }
-        return cloneDescriptor(descriptor);
+        return await this.runExclusive(input.secretId, async () => {
+            const existing = this.descriptors.get(input.secretId);
+            const previous = await this.store.read(input.secretId);
+            const revision = (existing?.revision ?? 0) + 1;
+            const descriptor = {
+                secretId: input.secretId,
+                revision,
+                digest: digestOf(input.value),
+                required: input.required === true,
+                exportable: input.exportable !== false,
+                updatedAt: this.now(),
+                updatedBy: this.cluster.status().nodeId ?? 'local',
+            };
+            await this.store.write(input.secretId, input.value);
+            try {
+                this.descriptors.set(input.secretId, descriptor);
+                this.saveDescriptors();
+            }
+            catch (error) {
+                if (previous === undefined)
+                    await this.store.remove?.(input.secretId);
+                else
+                    await this.store.write(input.secretId, previous);
+                if (existing === undefined)
+                    this.descriptors.delete(input.secretId);
+                else
+                    this.descriptors.set(input.secretId, existing);
+                throw error;
+            }
+            return cloneDescriptor(descriptor);
+        });
     }
     async secretReadiness(requests) {
         const entries = [];
@@ -284,7 +287,18 @@ export class ClusterSecretProvisioner {
                         digestOf(response.value) !== descriptor.digest) {
                         continue;
                     }
-                    await this.store.write(descriptor.secretId, response.value);
+                    const fetchedValue = response.value;
+                    const installed = await this.runExclusive(descriptor.secretId, async () => {
+                        const current = this.descriptors.get(descriptor.secretId);
+                        if (current?.revision !== descriptor.revision ||
+                            current.digest !== descriptor.digest) {
+                            return false;
+                        }
+                        await this.store.write(descriptor.secretId, fetchedValue);
+                        return true;
+                    });
+                    if (!installed)
+                        continue;
                     const ack = {
                         secretId: descriptor.secretId,
                         revision: descriptor.revision,
@@ -311,6 +325,17 @@ export class ClusterSecretProvisioner {
                 continue;
             this.descriptors.set(descriptor.secretId, cloneDescriptor(descriptor));
         }
+    }
+    async runExclusive(secretId, task) {
+        const previous = this.secretLocks.get(secretId) ?? Promise.resolve();
+        const result = previous.then(task);
+        const settled = result.then(() => undefined, () => undefined);
+        this.secretLocks.set(secretId, settled);
+        void settled.then(() => {
+            if (this.secretLocks.get(secretId) === settled)
+                this.secretLocks.delete(secretId);
+        });
+        return await result;
     }
     async readVerified(descriptor) {
         try {

@@ -80,6 +80,7 @@ export declare class OwnerApprovalBroker {
     private requireRecord;
     private statusOf;
     private loadConsumed;
+    isProofRevoked(proofId: string): boolean;
     private saveConsumed;
 }
 export declare function ownerApprovalBinding(clusterId: string, input: OwnerApprovalRequestInput): OwnerProofBinding;

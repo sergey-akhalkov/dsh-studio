@@ -599,4 +599,16 @@ describe('ClusterPluginService settings API', () => {
     })
     expect(replay).not.toHaveBeenCalled()
   })
+
+  it('refuses a settings proof revoked by the shared approval revocation checker', async () => {
+    const h = settingsHarness()
+    const revoked = new Set<string>()
+    h.service.setOwnerProofRevocationChecker((proofId) => revoked.has(proofId))
+    const proof = makeProof(VALID_SUBJECT, 'revoked-settings-proof')
+    revoked.add(proof.proofId)
+    await expect(
+      h.service.setPluginSettings({ ...VALID_SUBJECT, proof }),
+    ).rejects.toMatchObject({ code: 'proof-replayed' })
+    expect(h.propose).not.toHaveBeenCalled()
+  })
 })

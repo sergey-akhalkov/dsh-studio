@@ -90,6 +90,7 @@ export declare class ClusterPluginService {
     private liveCapabilityTimeoutMs;
     private readonly pendingDurableReady;
     private capabilitySnapshot;
+    private ownerProofRevoked;
     constructor(options: ClusterPluginServiceOptions);
     status(): ClusterPluginStatus;
     subscribe(listener: ClusterPluginListener): () => void;
@@ -103,6 +104,7 @@ export declare class ClusterPluginService {
     createCapabilityFailover(options?: ClusterCapabilityFailoverOptions): CapabilityFailoverController;
     applyCapabilityFailover(snapshot: CapabilityFailoverSnapshot): void;
     setCapabilityDurableReady(capability: string, ready: boolean): void;
+    setOwnerProofRevocationChecker(checker: (proofId: string) => boolean): void;
     capabilityFailoverSnapshot(): CapabilityFailoverSnapshot | undefined;
     startLiveCapabilityFailover(options?: {
         readonly timeoutMs?: number;
@@ -110,6 +112,7 @@ export declare class ClusterPluginService {
     }): void;
     stopLiveCapabilityFailover(): void;
     refreshCapabilityFailover(): Promise<CapabilityFailoverSnapshot | undefined>;
+    completeCapabilityReconciliation(capability?: string): Promise<CapabilityFailoverSnapshot | undefined>;
     getPluginSettings<T = unknown>(namespace: string): PluginSettingsEntry<T> | undefined;
     setPluginSettings(input: PluginSettingsWriteInput): Promise<PluginSettingsEntry>;
     registerPeerRpc(method: string, handler: ClusterPeerRpcHandler): () => void;

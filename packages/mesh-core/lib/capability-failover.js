@@ -42,6 +42,7 @@ export class CapabilityFailoverController {
     absenceSinceMono;
     reachable;
     durableReady = new Set();
+    emergencyIneligible = new Map();
     generations = new Map();
     lastOwnershipKeys = new Map();
     lastSeenWall;
@@ -87,6 +88,13 @@ export class CapabilityFailoverController {
         if (this.isVoter(this.localNodeId))
             connected.add(this.localNodeId);
         this.reachable = [...connected];
+    }
+    /** Peer-reported voters that are returning/yielding for a capability cannot be selected. */
+    observeEmergencyIneligible(votersByCapability) {
+        this.emergencyIneligible = new Map(Object.entries(votersByCapability).map(([capability, voters]) => [
+            capability,
+            new Set(voters),
+        ]));
     }
     updateMembership(input) {
         this.roster = uniqueNodeIds(input.voters);
@@ -288,7 +296,7 @@ export class CapabilityFailoverController {
                 reason: 'emergency-disabled',
             });
         }
-        const candidates = this.selectCandidates(reachableVoters);
+        const candidates = this.selectCandidates(definition.capability, reachableVoters);
         const selected = candidates[0];
         if (selected === undefined) {
             return this.record(definition.capability, {
@@ -332,10 +340,11 @@ export class CapabilityFailoverController {
             candidates,
         });
     }
-    selectCandidates(reachableVoters) {
+    selectCandidates(capability, reachableVoters) {
         const reachable = new Set(reachableVoters);
+        const ineligible = this.emergencyIneligible.get(capability);
         return [...this.roster]
-            .filter((nodeId) => reachable.has(nodeId))
+            .filter((nodeId) => reachable.has(nodeId) && !(ineligible?.has(nodeId) ?? false))
             .map((nodeId, index) => ({ nodeId, index }))
             .sort((left, right) => left.index - right.index || left.nodeId.localeCompare(right.nodeId))
             .map((entry) => entry.nodeId);
@@ -348,7 +357,15 @@ export class CapabilityFailoverController {
             this.lastOwnershipKeys.set(capability, key);
             this.generations.set(capability, generation);
         }
-        return { ...ownership, generation };
+        return { ...ownership, generation, emergencyEligible: this.canOwnEmergency(capability) };
+    }
+    canOwnEmergency(capability) {
+        if (!this.isVoter(this.localNodeId))
+            return false;
+        if (this.returningRequired && !this.returningChecked)
+            return false;
+        const yielded = this.returningOwners.get(capability);
+        return yielded === undefined || yielded.ownerNodeId === this.localNodeId;
     }
 }
 export function evaluateCapabilityFailover(options) {

@@ -55,6 +55,7 @@ export interface CapabilityOwnership {
   readonly term: number | null
   readonly epoch: number | null
   readonly emergency: boolean
+  readonly emergencyEligible: boolean
   readonly reason?:
     | 'quorum-absent'
     | 'emergency-disabled'
@@ -134,6 +135,7 @@ export class CapabilityFailoverController {
   private absenceSinceMono: number
   private reachable: string[]
   private durableReady = new Set<string>()
+  private emergencyIneligible = new Map<string, Set<string>>()
   private readonly generations = new Map<string, number>()
   private readonly lastOwnershipKeys = new Map<string, string>()
   private readonly lastSeenWall: number | undefined
@@ -185,6 +187,16 @@ export class CapabilityFailoverController {
     )
     if (this.isVoter(this.localNodeId)) connected.add(this.localNodeId)
     this.reachable = [...connected]
+  }
+
+  /** Peer-reported voters that are returning/yielding for a capability cannot be selected. */
+  observeEmergencyIneligible(votersByCapability: Readonly<Record<string, readonly string[]>>): void {
+    this.emergencyIneligible = new Map(
+      Object.entries(votersByCapability).map(([capability, voters]) => [
+        capability,
+        new Set(voters),
+      ]),
+    )
   }
 
   updateMembership(input: {
@@ -416,7 +428,7 @@ export class CapabilityFailoverController {
       })
     }
 
-    const candidates = this.selectCandidates(reachableVoters)
+    const candidates = this.selectCandidates(definition.capability, reachableVoters)
     const selected = candidates[0]
     if (selected === undefined) {
       return this.record(definition.capability, {
@@ -461,16 +473,20 @@ export class CapabilityFailoverController {
     })
   }
 
-  private selectCandidates(reachableVoters: readonly string[]): string[] {
+  private selectCandidates(capability: string, reachableVoters: readonly string[]): string[] {
     const reachable = new Set(reachableVoters)
+    const ineligible = this.emergencyIneligible.get(capability)
     return [...this.roster]
-      .filter((nodeId) => reachable.has(nodeId))
+      .filter((nodeId) => reachable.has(nodeId) && !(ineligible?.has(nodeId) ?? false))
       .map((nodeId, index) => ({ nodeId, index }))
       .sort((left, right) => left.index - right.index || left.nodeId.localeCompare(right.nodeId))
       .map((entry) => entry.nodeId)
   }
 
-  private record(capability: string, ownership: CapabilityOwnership): CapabilityOwnership {
+  private record(
+    capability: string,
+    ownership: Omit<CapabilityOwnership, 'emergencyEligible'>,
+  ): CapabilityOwnership {
     const key = `${ownership.mode}:${ownership.ownerNodeId ?? ''}:${ownership.term ?? ''}:${ownership.epoch ?? ''}`
     let generation = this.generations.get(capability) ?? 0
     if (this.lastOwnershipKeys.get(capability) !== key) {
@@ -478,7 +494,14 @@ export class CapabilityFailoverController {
       this.lastOwnershipKeys.set(capability, key)
       this.generations.set(capability, generation)
     }
-    return { ...ownership, generation }
+    return { ...ownership, generation, emergencyEligible: this.canOwnEmergency(capability) }
+  }
+
+  private canOwnEmergency(capability: string): boolean {
+    if (!this.isVoter(this.localNodeId)) return false
+    if (this.returningRequired && !this.returningChecked) return false
+    const yielded = this.returningOwners.get(capability)
+    return yielded === undefined || yielded.ownerNodeId === this.localNodeId
   }
 }
 

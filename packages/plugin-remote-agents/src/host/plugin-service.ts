@@ -164,6 +164,7 @@ export class ClusterPluginService {
   private liveCapabilityTimeoutMs = 5 * 60_000
   private readonly pendingDurableReady = new Set<string>()
   private capabilitySnapshot: CapabilityFailoverSnapshot | undefined
+  private ownerProofRevoked: ((proofId: string) => boolean) | undefined
 
   constructor(options: ClusterPluginServiceOptions) {
     this.host = options.host
@@ -282,6 +283,10 @@ export class ClusterPluginService {
     this.refresh()
   }
 
+  setOwnerProofRevocationChecker(checker: (proofId: string) => boolean): void {
+    this.ownerProofRevoked = checker
+  }
+
   capabilityFailoverSnapshot(): CapabilityFailoverSnapshot | undefined {
     return this.capabilitySnapshot
   }
@@ -356,6 +361,7 @@ export class ClusterPluginService {
 
     const reachable = [base.nodeId]
     const observedOwners: Record<string, ObservedCapabilityOwner> = {}
+    const ineligible: Record<string, string[]> = {}
     const peers = roster.filter((nodeId) => nodeId !== base.nodeId)
     await Promise.all(
       peers.map(async (peer) => {
@@ -377,6 +383,9 @@ export class ClusterPluginService {
             ) {
               observedOwners[capability] = { ownerNodeId: ownership.ownerNodeId }
             }
+            if (isRecord(ownership) && ownership.emergencyEligible === false) {
+              ineligible[capability] = [...(ineligible[capability] ?? []), peer]
+            }
           }
         } catch {
           // An offline or revoked peer is outside the reachable component.
@@ -384,6 +393,7 @@ export class ClusterPluginService {
       }),
     )
     controller.observeReachableVoters(reachable)
+    controller.observeEmergencyIneligible(ineligible)
     let snapshot = controller.evaluate()
     if (snapshot.returning.required && !snapshot.returning.checked) {
       if (activeLeader !== null && activeLeader.nodeId !== base.nodeId) {
@@ -398,6 +408,13 @@ export class ClusterPluginService {
     this.applyCapabilityFailover(snapshot)
     this.host.saveCapabilityLastSeen?.(this.host.now?.() ?? Date.now())
     return snapshot
+  }
+
+  async completeCapabilityReconciliation(
+    capability?: string,
+  ): Promise<CapabilityFailoverSnapshot | undefined> {
+    this.liveCapabilityController?.completeReconciliation(capability)
+    return await this.refreshCapabilityFailover()
   }
 
   getPluginSettings<T = unknown>(namespace: string): PluginSettingsEntry<T> | undefined {
@@ -474,6 +491,9 @@ export class ClusterPluginService {
           error instanceof Error ? error.message : 'owner proof verification failed',
         )
       }
+    }
+    if (this.ownerProofRevoked?.(proof.proofId) === true) {
+      throw new ClusterError('proof-replayed', 'owner proof was revoked')
     }
     await this.host.propose({
       type: 'plugin.settings.update',

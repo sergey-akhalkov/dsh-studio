@@ -93,6 +93,7 @@ export interface OwnerApprovalBrokerOptions {
 
 interface StoredApproval {
   readonly requestId: string
+  readonly clusterId: string
   readonly input: OwnerApprovalRequestInput
   readonly binding: OwnerProofBinding
   readonly device: OwnerDeviceRecord
@@ -219,6 +220,7 @@ export class OwnerApprovalBroker {
     const label = device.label ?? device.credentialId.slice(0, 8)
     const record: StoredApproval = {
       requestId: handle.requestId,
+      clusterId: ownerState.clusterId,
       input: normalized,
       binding,
       device,
@@ -252,9 +254,15 @@ export class OwnerApprovalBroker {
   }
 
   cancelApproval(requestId: string): OwnerApprovalStatus {
-    const record = this.requireRecord(requestId)
+    const record = this.refresh(requestId)
     if (record.consumed) {
       throw new ClusterError('proof-replayed', 'owner approval was already consumed')
+    }
+    if (
+      this.inFlight.has(requestId) ||
+      (record.proof !== undefined && this.inFlight.has(record.proof.proofId))
+    ) {
+      throw new ClusterError('owner-approval-pending', 'owner approval is being applied')
     }
     if (record.proof !== undefined) {
       this.consumeProof(record.proof, requestId, this.now())
@@ -293,6 +301,9 @@ export class OwnerApprovalBroker {
     const ownerState = this.owners()
     if (ownerState.clusterId === undefined || ownerState.clusterId === '') {
       throw new ClusterError('not-configured', 'cluster is not configured')
+    }
+    if (ownerState.clusterId !== record.clusterId) {
+      throw new ClusterError('binding-mismatch', 'owner approval belongs to another cluster')
     }
     const currentBinding = ownerApprovalBinding(ownerState.clusterId, expected)
     if (
@@ -669,6 +680,10 @@ export class OwnerApprovalBroker {
     } catch {
       throw new ClusterError('invalid-state', 'owner approval durable state is unreadable')
     }
+  }
+
+  isProofRevoked(proofId: string): boolean {
+    return this.consumed.has(proofId)
   }
 
   private saveConsumed(): void {

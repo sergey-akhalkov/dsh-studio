@@ -166,6 +166,115 @@ describe('capability failover policy', () => {
     }
   })
 
+  it('does not deadlock in mutual yield when a higher-priority voter returns without quorum', async () => {
+    const voters = ['n1', 'n2', 'n3', 'n4', 'n5']
+    const nodes = new Map<
+      string,
+      {
+        status: ClusterPluginStatus
+        handlers: Map<string, (params: unknown, from: string) => unknown | Promise<unknown>>
+      }
+    >()
+    for (const nodeId of voters) {
+      nodes.set(nodeId, {
+        status: {
+          configured: true,
+          running: true,
+          nodeId,
+          clusterId: 'home',
+          role: 'voter',
+          leaderId: null,
+          activeLeader: false,
+          term: 1,
+          commitIndex: 1,
+          quorum: 3,
+          voters,
+          workers: [],
+          lease: null,
+          owners: {},
+        },
+        handlers: new Map(),
+      })
+    }
+    const makeHost = (nodeId: string, lastSeen: number | undefined): ClusterPluginServiceHost => {
+      const node = nodes.get(nodeId)!
+      return {
+        status: () => node.status,
+        authorizePeer: () => undefined,
+        requestPeer: async <T>(target: string, method: string, params: unknown): Promise<T> => {
+          const peer = nodes.get(target)
+          const handler = peer?.handlers.get(method)
+          if (handler === undefined) throw new Error('peer method unavailable')
+          return (await handler(params, nodeId)) as T
+        },
+        registerInbound: (method, handler) => {
+          node.handlers.set(method, handler)
+          return () => {
+            if (node.handlers.get(method) === handler) node.handlers.delete(method)
+          }
+        },
+        activeLeaderObservation: () => null,
+        capabilityLastSeen: () => lastSeen,
+        saveCapabilityLastSeen: () => undefined,
+        now: () => 100_000,
+      }
+    }
+    const n1 = new ClusterPluginService({ host: makeHost('n1', 0), pollIntervalMs: 0 })
+    const n2 = new ClusterPluginService({ host: makeHost('n2', undefined), pollIntervalMs: 0 })
+    try {
+      n2.startLiveCapabilityFailover({ intervalMs: 0, timeoutMs: 20 })
+      n2.setCapabilityDurableReady(TELEGRAM_HUB_CAPABILITY, true)
+      await n2.refreshCapabilityFailover()
+      await new Promise((resolve) => setTimeout(resolve, 35))
+      let snapshot = await n2.refreshCapabilityFailover()
+      expect(snapshot?.capabilities[TELEGRAM_HUB_CAPABILITY]).toMatchObject({
+        mode: 'emergency',
+        ownerNodeId: 'n2',
+        localIsOwner: true,
+        servingAllowed: true,
+      })
+
+      n1.startLiveCapabilityFailover({ intervalMs: 0, timeoutMs: 20 })
+      n1.setCapabilityDurableReady(TELEGRAM_HUB_CAPABILITY, true)
+      snapshot = await n1.refreshCapabilityFailover()
+      expect(snapshot?.capabilities[TELEGRAM_HUB_CAPABILITY]).toMatchObject({
+        mode: 'none',
+        ownerNodeId: 'n2',
+        servingAllowed: false,
+        reason: 'yielded-to-current-owner',
+        emergencyEligible: false,
+      })
+
+      snapshot = await n2.refreshCapabilityFailover()
+      expect(snapshot?.capabilities[TELEGRAM_HUB_CAPABILITY]).toMatchObject({
+        mode: 'emergency',
+        ownerNodeId: 'n2',
+        localIsOwner: true,
+        servingAllowed: true,
+      })
+
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      snapshot = await n1.completeCapabilityReconciliation(TELEGRAM_HUB_CAPABILITY)
+      expect(snapshot?.capabilities[TELEGRAM_HUB_CAPABILITY]).toMatchObject({
+        mode: 'emergency',
+        ownerNodeId: 'n1',
+        localIsOwner: true,
+        servingAllowed: true,
+        emergencyEligible: true,
+      })
+      snapshot = await n2.refreshCapabilityFailover()
+      expect(snapshot?.capabilities[TELEGRAM_HUB_CAPABILITY]).toMatchObject({
+        mode: 'emergency',
+        ownerNodeId: 'n1',
+        localIsOwner: false,
+        servingAllowed: false,
+      })
+    } finally {
+      n1.stopLiveCapabilityFailover()
+      n2.stopLiveCapabilityFailover()
+    }
+  })
+
   it('operates directly on a single voter and follows an active quorum leader', () => {
     const single = makeController({ voters: ['n1'] })
     const direct = single.controller.evaluate()

@@ -78,6 +78,7 @@ export declare class ClusterSecretProvisioner {
     private readonly pollIntervalMs;
     private readonly descriptors;
     private readonly acknowledgements;
+    private readonly secretLocks;
     private readonly disposers;
     private timer;
     private syncing;
@@ -96,6 +97,7 @@ export declare class ClusterSecretProvisioner {
     dispose(): void;
     private syncOnce;
     private mergeDescriptors;
+    private runExclusive;
     private readVerified;
     private handleFetch;
     private handleAck;

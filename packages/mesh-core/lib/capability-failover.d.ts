@@ -35,6 +35,7 @@ export interface CapabilityOwnership {
     readonly term: number | null;
     readonly epoch: number | null;
     readonly emergency: boolean;
+    readonly emergencyEligible: boolean;
     readonly reason?: 'quorum-absent' | 'emergency-disabled' | 'durable-state-required' | 'worker-only' | 'returning-check-required' | 'yielded-to-current-owner';
     readonly candidates?: readonly string[];
 }
@@ -93,6 +94,7 @@ export declare class CapabilityFailoverController {
     private absenceSinceMono;
     private reachable;
     private durableReady;
+    private emergencyIneligible;
     private readonly generations;
     private readonly lastOwnershipKeys;
     private readonly lastSeenWall;
@@ -103,6 +105,8 @@ export declare class CapabilityFailoverController {
     observeActiveLeader(leader: ActiveQuorumLeader | null): void;
     /** Peer contact only informs selection; it never moves absenceSinceMono. */
     observeReachableVoters(voters: readonly string[]): void;
+    /** Peer-reported voters that are returning/yielding for a capability cannot be selected. */
+    observeEmergencyIneligible(votersByCapability: Readonly<Record<string, readonly string[]>>): void;
     updateMembership(input: {
         readonly voters: readonly string[];
         readonly role?: CapabilityNodeRole;
@@ -118,5 +122,6 @@ export declare class CapabilityFailoverController {
     private ownershipFor;
     private selectCandidates;
     private record;
+    private canOwnEmergency;
 }
 export declare function evaluateCapabilityFailover(options: CapabilityFailoverControllerOptions): CapabilityFailoverSnapshot;

@@ -15,6 +15,7 @@ import {
   type OwnerApprovalRequestInput,
   ownerApprovalBinding,
 } from '../src/host/owner-approval-broker.js'
+import { pluginSettingsProofBinding } from '../src/host/plugin-settings.js'
 import type {
   OwnerAssertionRequest,
   OwnerVerificationContext,
@@ -422,6 +423,33 @@ describe('OwnerApprovalBroker', () => {
     expect(operation).not.toHaveBeenCalled()
   })
 
+  it('invalidates a settings approval when the cluster identity changes', async () => {
+    const cluster = { id: 'home' }
+    const h = makeBroker({ cluster })
+    const subject = {
+      namespace: 'hindsight-memory',
+      schemaVersion: 1,
+      value: { enabled: true },
+      expectedRevision: 0,
+    }
+    const settingsInput: OwnerApprovalRequestInput = {
+      action: 'hindsight.settings.update',
+      targetNode: 'pc-1',
+      payloadHash: pluginSettingsProofBinding('home', subject, 'pc-1').payloadHash,
+      revision: 0,
+      nonce: 'settings-cluster-change',
+      context: { title: 'Save Hindsight memory settings' },
+    }
+    const handle = h.broker.beginApproval(settingsInput)
+    h.verification.approve(handle.requestId)
+    cluster.id = 'other-cluster'
+    const operation = vi.fn()
+    await expect(h.broker.authorize(handle.requestId, settingsInput, operation)).rejects.toMatchObject({
+      code: 'binding-mismatch',
+    })
+    expect(operation).not.toHaveBeenCalled()
+  })
+
   it('durably revokes an approved proof when the approval is cancelled', async () => {
     const dir = tempDir()
     const statePath = join(dir, 'consumed.json')
@@ -443,6 +471,28 @@ describe('OwnerApprovalBroker', () => {
     })
     expect(direct).not.toHaveBeenCalled()
 
+    const restarted = h.makeBrokerForState(statePath)
+    await expect(restarted.authorizeProof(proof!, INITIALIZE, direct)).rejects.toMatchObject({
+      code: 'proof-replayed',
+    })
+    expect(direct).not.toHaveBeenCalled()
+  })
+
+  it('revokes an already completed ceremony even when status was never polled', async () => {
+    const dir = tempDir()
+    const statePath = join(dir, 'consumed.json')
+    const h = makeBroker({ statePath })
+    const handle = h.broker.beginApproval(INITIALIZE)
+    h.verification.approve(handle.requestId)
+    const proof = h.verification.requests.get(handle.requestId)?.proof
+    expect(proof).toBeDefined()
+    expect(h.broker.isProofRevoked(proof!.proofId)).toBe(false)
+    expect(h.broker.cancelApproval(handle.requestId)).toMatchObject({ state: 'cancelled' })
+    expect(h.broker.isProofRevoked(proof!.proofId)).toBe(true)
+    const direct = vi.fn()
+    await expect(h.broker.authorizeProof(proof!, INITIALIZE, direct)).rejects.toMatchObject({
+      code: 'proof-replayed',
+    })
     const restarted = h.makeBrokerForState(statePath)
     await expect(restarted.authorizeProof(proof!, INITIALIZE, direct)).rejects.toMatchObject({
       code: 'proof-replayed',

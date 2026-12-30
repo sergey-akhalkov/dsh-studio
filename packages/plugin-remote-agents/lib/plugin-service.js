@@ -44,6 +44,7 @@ export class ClusterPluginService {
     liveCapabilityTimeoutMs = 5 * 60_000;
     pendingDurableReady = new Set();
     capabilitySnapshot;
+    ownerProofRevoked;
     constructor(options) {
         this.host = options.host;
         this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
@@ -153,6 +154,9 @@ export class ClusterPluginService {
         this.liveCapabilityController?.setDurableReady(capability, ready);
         this.refresh();
     }
+    setOwnerProofRevocationChecker(checker) {
+        this.ownerProofRevoked = checker;
+    }
     capabilityFailoverSnapshot() {
         return this.capabilitySnapshot;
     }
@@ -221,6 +225,7 @@ export class ClusterPluginService {
         controller.observeActiveLeader(activeLeader);
         const reachable = [base.nodeId];
         const observedOwners = {};
+        const ineligible = {};
         const peers = roster.filter((nodeId) => nodeId !== base.nodeId);
         await Promise.all(peers.map(async (peer) => {
             try {
@@ -236,6 +241,9 @@ export class ClusterPluginService {
                         ownership.ownerNodeId.length > 0) {
                         observedOwners[capability] = { ownerNodeId: ownership.ownerNodeId };
                     }
+                    if (isRecord(ownership) && ownership.emergencyEligible === false) {
+                        ineligible[capability] = [...(ineligible[capability] ?? []), peer];
+                    }
                 }
             }
             catch {
@@ -243,6 +251,7 @@ export class ClusterPluginService {
             }
         }));
         controller.observeReachableVoters(reachable);
+        controller.observeEmergencyIneligible(ineligible);
         let snapshot = controller.evaluate();
         if (snapshot.returning.required && !snapshot.returning.checked) {
             if (activeLeader !== null && activeLeader.nodeId !== base.nodeId) {
@@ -257,6 +266,10 @@ export class ClusterPluginService {
         this.applyCapabilityFailover(snapshot);
         this.host.saveCapabilityLastSeen?.(this.host.now?.() ?? Date.now());
         return snapshot;
+    }
+    async completeCapabilityReconciliation(capability) {
+        this.liveCapabilityController?.completeReconciliation(capability);
+        return await this.refreshCapabilityFailover();
     }
     getPluginSettings(namespace) {
         if (!isPluginSettingsNamespace(namespace)) {
@@ -316,6 +329,9 @@ export class ClusterPluginService {
                     : 'invalid-proof';
                 throw new ClusterError(code, error instanceof Error ? error.message : 'owner proof verification failed');
             }
+        }
+        if (this.ownerProofRevoked?.(proof.proofId) === true) {
+            throw new ClusterError('proof-replayed', 'owner proof was revoked');
         }
         await this.host.propose({
             type: 'plugin.settings.update',
