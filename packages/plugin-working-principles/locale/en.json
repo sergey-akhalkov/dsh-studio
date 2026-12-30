@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Working principles",
-    "description": "Minimal default-on fallback contract for work without an active workflow, plus the on-demand verify-change skill; turn the always-on part off with alwaysOn: false"
+    "description": "Universal decision-question rule and minimal default-on fallback contract, plus the on-demand verify-change skill; turn the always-on part off with alwaysOn: false"
   }
 }
