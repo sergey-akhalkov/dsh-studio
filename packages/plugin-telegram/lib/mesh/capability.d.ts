@@ -38,7 +38,7 @@ export interface HubCapabilityManagerOptions {
         readonly role?: CapabilityNodeRole;
     };
     readonly syncFromOwner?: (ownerNodeId: string) => Promise<void>;
-    readonly replayToOwner?: (ownerNodeId: string, commands: readonly EmergencyJournalCommand[]) => Promise<readonly string[] | HubReplayAcknowledgement>;
+    readonly replayToOwner?: (ownerNodeId: string, commands: readonly EmergencyJournalCommand[], reconciliationId?: string) => Promise<readonly string[] | HubReplayAcknowledgement>;
     readonly refreshIntervalMs?: number;
     readonly nowMono?: () => number;
     readonly nowWall?: () => number;
@@ -132,9 +132,11 @@ export declare class HubCapabilityManager {
     private replayPendingToRaft;
     private replayPendingToOwner;
     private syncForwardedBranch;
+    private maybeCompleteReconciliation;
     private mergeForeignBatch;
     private serializeReconciliation;
     private drainForeignBatch;
+    private absorbForeignBatchToJournal;
     private applyForeignBatch;
     /** Refresh leadership observation, reachable voters, return check and journal replay. */
     refresh(): Promise<CapabilityFailoverSnapshot | undefined>;
@@ -143,7 +145,7 @@ export declare class HubCapabilityManager {
     exchangePayload(): HubCapabilityExchangePayload;
     handleExchange(from: string, params: unknown): HubCapabilityExchangePayload;
     /** Called by the authenticated mesh RPC handler of the current Hub owner. */
-    acceptReplay(records: readonly EmergencyJournalCommand[]): Promise<HubReplayAcknowledgement>;
+    acceptReplay(records: readonly EmergencyJournalCommand[], reconciliationId?: string): Promise<HubReplayAcknowledgement>;
     leadership(): HubLeadership;
     proposer(): HubProposer;
     snapshot(): CapabilityFailoverSnapshot;

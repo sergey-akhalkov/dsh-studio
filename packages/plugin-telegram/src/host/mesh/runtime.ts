@@ -238,8 +238,8 @@ export class MeshRuntime {
         role: (this.raft.isLearner ? 'worker' : 'voter') as CapabilityNodeRole,
       }),
       syncFromOwner: async (ownerNodeId) => await this.syncStateFromOwner(ownerNodeId),
-      replayToOwner: async (ownerNodeId, commands) =>
-        await this.replayJournalToOwner(ownerNodeId, commands),
+      replayToOwner: async (ownerNodeId, commands, reconciliationId) =>
+        await this.replayJournalToOwner(ownerNodeId, commands, reconciliationId),
       refreshIntervalMs: options.capabilityRefreshIntervalMs ?? 200,
       ...(options.logger === undefined ? {} : { logger: options.logger }),
     })
@@ -424,8 +424,12 @@ export class MeshRuntime {
     if (typeof response !== 'object' || response === null) return
     const value = response as Record<string, unknown>
     if (value.nodeId !== ownerNodeId) return
-    if (Array.isArray(value.journal)) {
-      const records = value.journal.filter(
+    const reconciliationId =
+      typeof value.reconciliationId === 'string' && value.reconciliationId.length > 0
+        ? value.reconciliationId
+        : undefined
+    if (Array.isArray(value.journal) || reconciliationId !== undefined) {
+      const records = (Array.isArray(value.journal) ? value.journal : []).filter(
         (entry): entry is EmergencyJournalCommand =>
           typeof entry === 'object' &&
           entry !== null &&
@@ -435,7 +439,7 @@ export class MeshRuntime {
           typeof (entry as { command?: unknown }).command === 'object' &&
           (entry as { command?: unknown }).command !== null,
       )
-      this.journal.merge(records, this.raft.state)
+      this.journal.merge(records, this.raft.state, reconciliationId)
     }
     if (typeof value.recovery === 'object' && value.recovery !== null) {
       this.recovery.merge(value.recovery as EventRecoverySnapshot)
@@ -445,11 +449,17 @@ export class MeshRuntime {
   private async replayJournalToOwner(
     ownerNodeId: string,
     commands: readonly EmergencyJournalCommand[],
+    reconciliationId?: string,
   ): Promise<{ readonly accepted: readonly string[]; readonly raftApplied: readonly string[] }> {
+    const recoveryId = reconciliationId ?? this.journal.reconciliationId
     const response = await this.transport.request<unknown>(
       ownerNodeId,
       'hub.replayJournal',
-      { nodeId: this.nodeId, commands },
+      {
+        nodeId: this.nodeId,
+        commands,
+        ...(recoveryId === undefined ? {} : { reconciliationId: recoveryId }),
+      },
       { timeoutMs: 3000 },
     )
     if (typeof response !== 'object' || response === null) {
@@ -483,9 +493,17 @@ export class MeshRuntime {
         typeof (entry as { command?: unknown }).command === 'object' &&
         (entry as { command?: unknown }).command !== null,
     )
+    if (
+      value.reconciliationId !== undefined &&
+      (typeof value.reconciliationId !== 'string' || value.reconciliationId === '')
+    ) {
+      throw new MeshRpcError('bad-request', 'journal replay reconciliation id is invalid')
+    }
+    const reconciliationId =
+      typeof value.reconciliationId === 'string' ? value.reconciliationId : undefined
     records.sort(compareJournalCommands)
     try {
-      return await this.capability.acceptReplay(records)
+      return await this.capability.acceptReplay(records, reconciliationId)
     } catch (error) {
       const code =
         typeof error === 'object' &&
@@ -505,6 +523,9 @@ export class MeshRuntime {
     return {
       nodeId: this.nodeId,
       ownership: this.capability.ownership(),
+      ...(this.journal.reconciliationId === undefined
+        ? {}
+        : { reconciliationId: this.journal.reconciliationId }),
       journal: this.journal.allCommands(),
       recovery: this.recovery.snapshot(),
     }

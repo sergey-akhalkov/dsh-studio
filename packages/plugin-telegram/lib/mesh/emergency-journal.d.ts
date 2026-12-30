@@ -95,6 +95,10 @@ export declare class EmergencyJournal {
     get reconciliationId(): string | undefined;
     /** Persists one recovery identity before any candidate is committed to Raft. */
     ensureReconciliationId(baseState: HubState): string;
+    /** Adopts an unfinished recovery identity received with a transferred journal. */
+    adoptReconciliationId(reconciliationId: string | undefined, baseState: HubState): boolean;
+    /** Clears the recovery identity only after the whole accumulated reconciliation is done. */
+    completeReconciliation(baseState: HubState): boolean;
     pendingCommands(): readonly EmergencyJournalCommand[];
     allCommands(): readonly EmergencyJournalCommand[];
     private enrich;
@@ -107,7 +111,7 @@ export declare class EmergencyJournal {
         readonly recordedAt?: number;
     }): EmergencyJournalCommand;
     /** Adds remote journal records without overwriting local staged commands. */
-    merge(incoming: readonly EmergencyJournalCommand[], baseState: HubState): number;
+    merge(incoming: readonly EmergencyJournalCommand[], baseState: HubState, reconciliationId?: string): number;
     markConfirmed(ids: readonly string[], baseState: HubState): number;
     /** Records that another owner durably accepted this branch without re-confirming it in Raft. */
     markForwarded(ids: readonly string[], ownerNodeId: string, baseState: HubState): number;

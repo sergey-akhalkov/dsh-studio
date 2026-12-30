@@ -257,6 +257,60 @@ export class EmergencyJournal {
     return id
   }
 
+  /** Adopts an unfinished recovery identity received with a transferred journal. */
+  adoptReconciliationId(reconciliationId: string | undefined, baseState: HubState): boolean {
+    if (reconciliationId === undefined || reconciliationId === '') return false
+    if (!this.healthy)
+      throw new EmergencyJournalError(
+        'durable-state-unavailable',
+        `emergency journal is unavailable: ${this.loadError ?? 'load failed'}`,
+      )
+    if (this.activeReconciliationId === reconciliationId) return false
+    if (this.activeReconciliationId !== undefined) return false
+    const state = this.materialize(this.records, baseState)
+    const document = documentFrom(this.nodeId, this.nextSeq, this.records, state, reconciliationId)
+    try {
+      this.atomicPersist(document)
+    } catch (error) {
+      this.writeFailures += 1
+      this.lastWriteError = error instanceof Error ? error.message : 'unknown write error'
+      throw new EmergencyJournalError(
+        'durable-write-failed',
+        `emergency journal write failed: ${this.lastWriteError}`,
+        { cause: error },
+      )
+    }
+    this.activeReconciliationId = reconciliationId
+    this.materialized = state
+    return true
+  }
+
+  /** Clears the recovery identity only after the whole accumulated reconciliation is done. */
+  completeReconciliation(baseState: HubState): boolean {
+    if (!this.healthy)
+      throw new EmergencyJournalError(
+        'durable-state-unavailable',
+        `emergency journal is unavailable: ${this.loadError ?? 'load failed'}`,
+      )
+    if (this.activeReconciliationId === undefined) return false
+    const state = this.materialize(this.records, baseState)
+    const document = documentFrom(this.nodeId, this.nextSeq, this.records, state)
+    try {
+      this.atomicPersist(document)
+    } catch (error) {
+      this.writeFailures += 1
+      this.lastWriteError = error instanceof Error ? error.message : 'unknown write error'
+      throw new EmergencyJournalError(
+        'durable-write-failed',
+        `emergency journal write failed: ${this.lastWriteError}`,
+        { cause: error },
+      )
+    }
+    this.activeReconciliationId = undefined
+    this.materialized = state
+    return true
+  }
+
   pendingCommands(): readonly EmergencyJournalCommand[] {
     return this.records
       .filter((record) => record.status !== 'confirmed')
@@ -361,7 +415,11 @@ export class EmergencyJournal {
   }
 
   /** Adds remote journal records without overwriting local staged commands. */
-  merge(incoming: readonly EmergencyJournalCommand[], baseState: HubState): number {
+  merge(
+    incoming: readonly EmergencyJournalCommand[],
+    baseState: HubState,
+    reconciliationId?: string,
+  ): number {
     if (!this.healthy)
       throw new EmergencyJournalError(
         'durable-state-unavailable',
@@ -393,12 +451,20 @@ export class EmergencyJournal {
       }
       return record
     })
+    if (
+      reconciliationId !== undefined &&
+      reconciliationId !== '' &&
+      this.activeReconciliationId === undefined
+    ) {
+      changed = true
+    }
     if (!changed) return 0
+    const nextReconciliationId =
+      this.activeReconciliationId ??
+      (reconciliationId === undefined || reconciliationId === '' ? undefined : reconciliationId)
     const candidateRecords = [...existingRecords, ...additions]
     const candidateNextSeq = Math.max(this.nextSeq, ...additions.map((record) => record.seq + 1))
     const candidateState = this.materialize(candidateRecords, baseState)
-    const remainingPending = candidateRecords.some((record) => record.status !== 'confirmed')
-    const nextReconciliationId = remainingPending ? this.activeReconciliationId : undefined
     const document = documentFrom(
       this.nodeId,
       candidateNextSeq,
@@ -440,14 +506,12 @@ export class EmergencyJournal {
     })
     if (!changed) return 0
     const candidateState = this.materialize(candidateRecords, baseState)
-    const remainingPending = candidateRecords.some((record) => record.status !== 'confirmed')
-    const nextReconciliationId = remainingPending ? this.activeReconciliationId : undefined
     const document = documentFrom(
       this.nodeId,
       this.nextSeq,
       candidateRecords,
       candidateState,
-      nextReconciliationId,
+      this.activeReconciliationId,
     )
     try {
       this.atomicPersist(document)
@@ -461,7 +525,6 @@ export class EmergencyJournal {
       )
     }
     this.records = candidateRecords
-    this.activeReconciliationId = nextReconciliationId
     this.revision += 1
     this.materialized = candidateState
     return 1
@@ -484,14 +547,12 @@ export class EmergencyJournal {
     })
     if (!changed) return 0
     const candidateState = this.materialize(candidateRecords, baseState)
-    const remainingPending = candidateRecords.some((record) => record.status !== 'confirmed')
-    const nextReconciliationId = remainingPending ? this.activeReconciliationId : undefined
     const document = documentFrom(
       this.nodeId,
       this.nextSeq,
       candidateRecords,
       candidateState,
-      nextReconciliationId,
+      this.activeReconciliationId,
     )
     try {
       this.atomicPersist(document)
@@ -505,7 +566,6 @@ export class EmergencyJournal {
       )
     }
     this.records = candidateRecords
-    this.activeReconciliationId = nextReconciliationId
     this.revision += 1
     this.materialized = candidateState
     return 1
