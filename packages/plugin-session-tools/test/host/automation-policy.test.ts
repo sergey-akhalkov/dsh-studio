@@ -75,7 +75,12 @@ interface TaskState {
 }
 
 function makeHarness(
-  options: { statePath?: string; receiptTimeoutMs?: number; noSchedule?: boolean } = {},
+  options: {
+    statePath?: string
+    receiptTimeoutMs?: number
+    noSchedule?: boolean
+    lockedDelete?: boolean
+  } = {},
 ) {
   let now = 1_000
   const authority = new SessionSpawnAuthority({
@@ -127,6 +132,14 @@ function makeHarness(
       return { id, action: record.action }
     }),
   }
+  const originalEdit = schedule.edit
+  if (options.lockedDelete === true) {
+    Object.defineProperty(schedule, 'delete', {
+      value: vi.fn(async () => ({ deleted: true })),
+      writable: false,
+      configurable: false,
+    })
+  }
   const ctx = {
     on: (event: string, listener: (...args: never[]) => unknown) => {
       const set = listeners.get(event) ?? new Set()
@@ -165,6 +178,7 @@ function makeHarness(
     authority,
     host: liveHost,
     schedule,
+    originalEdit,
     tasks,
     sessions,
     workspaceBySession,
@@ -307,6 +321,45 @@ describe('Automation policy guard and pre-step binding', () => {
     ).rejects.toMatchObject({ code: 'policy-state-persist-failed' })
     expect(suspended.tasks.get('task-1')?.target.kind).toBe('new')
     expect(suspended.authority.getPolicy('task-1')?.suspended).toBe(true)
+  })
+
+  it('fails closed on partial guard installation and detects lost guard coverage', async () => {
+    const partial = makeHarness({ lockedDelete: true })
+    expect(partial.runtime.guardInstalled).toBe(false)
+    expect(partial.schedule.edit).toBe(partial.originalEdit)
+    expect(() =>
+      partial.authority.setPolicy(policy('task-1', { kind: 'new', workspaceId: 'ws1' })),
+    ).toThrowError(expect.objectContaining({ code: 'schedule-guard-unavailable' }))
+
+    const h = makeHarness({ statePath: tempState() })
+    h.session('session-a', 1_500)
+    h.task('task-1', { kind: 'new', create: { workspaceId: 'ws1' } })
+    h.authority.setPolicy(policy('task-1', { kind: 'new', workspaceId: 'ws1' }))
+    const scheduleMessage = message('msg-1', ['task-1'])
+    h.deliver('task-1', 'session-a', 'msg-1', '1970-01-01T00:00:01.100Z')
+    await h.runtime.onPreStep(
+      { agent: { id: 'session-a' }, messages: [scheduleMessage] },
+      async () => ({ kind: 'enter', messages: [scheduleMessage] }),
+    )
+    expect(h.authority.getGrant('session-a')).toMatchObject({ source: 'automation' })
+    const wrappedEdit = h.schedule.edit
+    const replacement = vi.fn(async () => ({ id: 'task-1', action: 'update' }))
+    ;(h.schedule as unknown as Record<string, unknown>).edit = replacement
+    expect(h.runtime.guardInstalled).toBe(false)
+    expect(h.authority.isGuardActive()).toBe(false)
+    expect(h.authority.getPolicy('task-1')?.suspended).toBe(true)
+    expect(h.authority.getGrant('session-a')).toMatchObject({ revoked: true })
+    expect(() =>
+      h.authority.authorizeSessionOperation('session-a', 'prompt', 'target'),
+    ).toThrowError(expect.objectContaining({ code: 'grant-revoked' }))
+    expect(() => h.authority.approvePolicy('task-1')).toThrowError(
+      expect.objectContaining({ code: 'schedule-guard-unavailable' }),
+    )
+    expect(() =>
+      h.authority.setPolicy(policy('task-1', { kind: 'new', workspaceId: 'ws1' })),
+    ).toThrowError(expect.objectContaining({ code: 'schedule-guard-unavailable' }))
+    ;(h.schedule as unknown as Record<string, unknown>).edit = wrappedEdit
+    expect(h.runtime.guardInstalled).toBe(false)
   })
 
   it('keeps decisions and messages unchanged and refuses missing, mismatched, older, or cancelled receipts', async () => {

@@ -558,11 +558,22 @@ export class SessionToolsHost implements RootSessionToolsService {
         local: undefined,
         remote: {
           available: true,
-          targets: targets.filter(
-            (target) =>
-              target.nodeId === nodeId &&
-              (grant?.allowedNodeIds === undefined || grant.allowedNodeIds.includes(target.nodeId)),
-          ),
+          targets: targets
+            .filter(
+              (target) =>
+                target.nodeId === nodeId &&
+                (grant?.allowedNodeIds === undefined ||
+                  grant.allowedNodeIds.includes(target.nodeId)),
+            )
+            .map((target) => ({
+              ...target,
+              workspaces:
+                grant?.allowedWorkspaceIds === undefined
+                  ? target.workspaces
+                  : target.workspaces.filter((workspace) =>
+                      grant.allowedWorkspaceIds.includes(workspace.id),
+                    ),
+            })),
         },
       }
     }
@@ -589,11 +600,21 @@ export class SessionToolsHost implements RootSessionToolsService {
       }
     }
     try {
-      const targets: readonly RemoteSessionTarget[] = (await transport.listTargets()).filter(
-        (target) =>
-          (target.nodeId === 'local' ? localAllowed : true) &&
-          (grant?.allowedNodeIds === undefined || grant.allowedNodeIds.includes(target.nodeId)),
-      )
+      const targets: readonly RemoteSessionTarget[] = (await transport.listTargets())
+        .filter(
+          (target) =>
+            (target.nodeId === 'local' ? localAllowed : true) &&
+            (grant?.allowedNodeIds === undefined || grant.allowedNodeIds.includes(target.nodeId)),
+        )
+        .map((target) => ({
+          ...target,
+          workspaces:
+            grant?.allowedWorkspaceIds === undefined
+              ? target.workspaces
+              : target.workspaces.filter((workspace) =>
+                  grant.allowedWorkspaceIds.includes(workspace.id),
+                ),
+        }))
       return {
         local,
         remote: { available: true, targets },

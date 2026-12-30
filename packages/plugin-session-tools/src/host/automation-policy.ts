@@ -222,6 +222,15 @@ function replaceMethod(
   }
 }
 
+const GUARD_WRAPPER = Symbol('automation-policy-guard-wrapper')
+
+function isGuardWrapper(value: unknown): boolean {
+  return (
+    typeof value === 'function' &&
+    (value as unknown as Record<PropertyKey, unknown>)[GUARD_WRAPPER] === true
+  )
+}
+
 export function installAutomationPolicy(
   ctx: AutomationHostContextLike,
   options: AutomationPolicyOptions,
@@ -236,36 +245,93 @@ export function installAutomationPolicy(
 
   const schedule = options.getSchedule()
   let guardInstalled = false
+  let deleteGuarded = false
   if (schedule !== undefined && typeof schedule.edit === 'function') {
-    const restoreEdit = replaceMethod(schedule, 'edit', (original) => async (request, ...args) => {
-      if (
-        isRecord(request) &&
-        nonEmptyString(request.id) &&
-        authority.getPolicy(request.id) !== undefined
-      ) {
-        const patch = isRecord(request.patch) ? request.patch : undefined
-        const targetChange =
-          patch !== undefined && Object.hasOwn(patch, 'target') && patch.target !== undefined
-        if (request.action === 'delete' || targetChange) {
-          authority.suspendPolicy(request.id, 'schedule-retarget')
+    const restoreEdit = replaceMethod(schedule, 'edit', (original) => {
+      const wrapped = async (request: unknown, ...args: unknown[]) => {
+        if (disposed) {
+          throw new SessionToolsError(
+            'schedule-guard-unavailable',
+            'the Schedule edit guard is no longer active',
+          )
         }
+        if (
+          isRecord(request) &&
+          nonEmptyString(request.id) &&
+          authority.getPolicy(request.id) !== undefined
+        ) {
+          const patch = isRecord(request.patch) ? request.patch : undefined
+          const targetChange =
+            patch !== undefined && Object.hasOwn(patch, 'target') && patch.target !== undefined
+          if (request.action === 'delete' || targetChange) {
+            authority.suspendPolicy(request.id, 'schedule-retarget')
+          }
+        }
+        return await original(request, ...args)
       }
-      return await original(request, ...args)
+      Object.defineProperty(wrapped, GUARD_WRAPPER, { value: true })
+      return wrapped
     })
     if (restoreEdit !== undefined) restores.push(restoreEdit)
+    let deleteCovered = true
     const restoreDelete =
       typeof schedule.delete === 'function'
-        ? replaceMethod(schedule, 'delete', (original) => async (id, ...args) => {
-            if (nonEmptyString(id) && authority.getPolicy(id) !== undefined) {
-              authority.suspendPolicy(id, 'schedule-delete')
+        ? replaceMethod(schedule, 'delete', (original) => {
+            const wrapped = async (id: unknown, ...args: unknown[]) => {
+              if (disposed) {
+                throw new SessionToolsError(
+                  'schedule-guard-unavailable',
+                  'the Schedule delete guard is no longer active',
+                )
+              }
+              if (nonEmptyString(id) && authority.getPolicy(id) !== undefined) {
+                authority.suspendPolicy(id, 'schedule-delete')
+              }
+              return await original(id, ...args)
             }
-            return await original(id, ...args)
+            Object.defineProperty(wrapped, GUARD_WRAPPER, { value: true })
+            return wrapped
           })
         : undefined
-    if (restoreDelete !== undefined) restores.push(restoreDelete)
-    guardInstalled = restores.length > 0
+    if (typeof schedule.delete === 'function') {
+      if (restoreDelete === undefined) deleteCovered = false
+      else {
+        restores.push(restoreDelete)
+        deleteGuarded = true
+      }
+    }
+    if (restoreEdit === undefined || !deleteCovered) {
+      for (const restore of restores.splice(0).reverse()) restore()
+      deleteGuarded = false
+    } else {
+      guardInstalled = true
+    }
   }
-  authority.setGuardActive(guardInstalled)
+  const coverageIntact = (): boolean => {
+    if (!guardInstalled || disposed || schedule === undefined) return false
+    const record = schedule as unknown as Record<string, unknown>
+    if (!isGuardWrapper(record.edit)) return false
+    if (!deleteGuarded) {
+      if (typeof record.delete === 'function') return false
+    } else if (!isGuardWrapper(record.delete)) {
+      return false
+    }
+    return true
+  }
+  const enforceGuardCoverage = (): boolean => {
+    if (!guardInstalled || disposed) return false
+    if (coverageIntact()) return true
+    guardInstalled = false
+    authority.setGuardActive(false)
+    return false
+  }
+  if (guardInstalled) {
+    authority.setGuardVerifier(enforceGuardCoverage)
+    authority.setGuardActive(true)
+  } else {
+    authority.setGuardVerifier(undefined)
+    authority.setGuardActive(false)
+  }
 
   const notifyScheduleChanged = (): void => {
     for (const wake of [...waiters]) wake()
@@ -493,7 +559,9 @@ export function installAutomationPolicy(
   ) => unknown)
 
   return {
-    guardInstalled,
+    get guardInstalled() {
+      return enforceGuardCoverage()
+    },
     onPreStep,
     notifyScheduleChanged,
     dispose: () => {
@@ -503,6 +571,7 @@ export function installAutomationPolicy(
       notifyScheduleChanged()
       offPreStep?.()
       offChanged?.()
+      authority.setGuardVerifier(undefined)
       authority.setGuardActive(false)
       for (const restore of restores.splice(0).reverse()) restore()
     },

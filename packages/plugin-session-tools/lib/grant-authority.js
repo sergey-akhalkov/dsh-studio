@@ -255,6 +255,7 @@ export class SessionSpawnAuthority {
     policies = new Map();
     policyStoreError;
     guardActive = false;
+    guardVerifier;
     constructor(options = {}) {
         this.now = options.now ?? Date.now;
         this.statePath = options.statePath === undefined ? undefined : resolve(options.statePath);
@@ -370,7 +371,7 @@ export class SessionSpawnAuthority {
             throw new SessionToolsError('grant-expired', 'the calling session grant expired');
         }
         if (grant.taskId !== undefined && (grant.source === 'automation' || grant.source === 'child')) {
-            if (!this.guardActive) {
+            if (!this.isGuardActive()) {
                 throw new SessionToolsError('schedule-guard-unavailable', 'the Schedule guard is inactive; Automation grants are unavailable');
             }
             if (this.policyStoreError !== undefined) {
@@ -769,12 +770,21 @@ export class SessionSpawnAuthority {
             this.policyStoreError = 'policy-state-persist-failed';
         }
     }
+    setGuardVerifier(verifier) {
+        this.guardVerifier = verifier;
+    }
     isGuardActive() {
-        return this.guardActive;
+        if (!this.guardActive)
+            return false;
+        if (this.guardVerifier !== undefined && !this.guardVerifier()) {
+            this.setGuardActive(false);
+            return false;
+        }
+        return true;
     }
     setPolicy(input) {
         this.assertPolicyStore();
-        if (!this.guardActive) {
+        if (!this.isGuardActive()) {
             throw new SessionToolsError('schedule-guard-unavailable', 'the Schedule edit guard is not installed; Automation policies are inactive');
         }
         const now = this.now();
@@ -802,7 +812,7 @@ export class SessionSpawnAuthority {
     }
     approvePolicy(taskId) {
         this.assertPolicyStore();
-        if (!this.guardActive) {
+        if (!this.isGuardActive()) {
             throw new SessionToolsError('schedule-guard-unavailable', 'the Schedule edit guard is not installed; Automation policies are inactive');
         }
         if (!nonEmptyString(taskId))
@@ -882,7 +892,7 @@ export class SessionSpawnAuthority {
         if (this.policyStoreError !== undefined) {
             throw new SessionToolsError(this.policyStoreError, 'owner Automation policy state is unavailable');
         }
-        if (!this.guardActive)
+        if (!this.isGuardActive())
             return undefined;
         if (!nonEmptyString(request.taskId) ||
             !nonEmptyString(request.sessionId) ||

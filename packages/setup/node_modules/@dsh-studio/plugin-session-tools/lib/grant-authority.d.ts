@@ -19,6 +19,7 @@ export declare class SessionSpawnAuthority {
     private readonly policies;
     private policyStoreError?;
     private guardActive;
+    private guardVerifier;
     constructor(options?: SessionSpawnAuthorityOptions);
     private assertPolicyStore;
     private persistPolicies;
@@ -42,6 +43,7 @@ export declare class SessionSpawnAuthority {
     reserveSpawn(input: ReserveSpawnRequest): SpawnReservationResult;
     completeSpawn(requestId: string, completion: CompleteSpawnRequest): SpawnOutcome;
     setGuardActive(active: boolean): void;
+    setGuardVerifier(verifier?: () => boolean): void;
     isGuardActive(): boolean;
     setPolicy(input: OwnerAutomationPolicyRequest): AutomationPolicyView;
     approvePolicy(taskId: string): AutomationPolicyView;

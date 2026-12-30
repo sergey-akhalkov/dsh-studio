@@ -277,6 +277,63 @@ describe('SessionToolsHost', () => {
     expect(h.controller.cancel).toHaveBeenCalledWith({ sessionId })
   })
 
+  it('filters remote catalog workspaces by the caller grant on both list paths', async () => {
+    const transport: RemoteRootSessionTransport = {
+      listTargets: vi.fn(async () => [
+        {
+          nodeId: 'n2',
+          label: 'Target PC',
+          reachable: true,
+          workspaces: [
+            { id: 'ws1', title: 'Work', path: '/work' },
+            { id: 'ws2', title: 'Other', path: '/other' },
+          ],
+        },
+        {
+          nodeId: 'n3',
+          label: 'Out-of-scope PC',
+          reachable: true,
+          workspaces: [{ id: 'ws1', title: 'Work', path: '/work' }],
+        },
+      ]),
+      spawn: vi.fn(async () => ({})),
+      prompt: vi.fn(async () => ({})),
+      wait: vi.fn(async () => ({})),
+      stop: vi.fn(async () => ({})),
+    }
+    const h = makeHarness({
+      overrides: {
+        allowedNodeIds: ['local', 'n2'],
+        allowedWorkspaceIds: ['ws1'],
+      },
+      remoteTransport: transport,
+    })
+    const listed = await h.host.list('caller')
+    expect(listed).toMatchObject({
+      remote: {
+        available: true,
+        targets: [
+          {
+            nodeId: 'n2',
+            workspaces: [{ id: 'ws1', title: 'Work', path: '/work' }],
+          },
+        ],
+      },
+    })
+    const nodeListed = await h.host.list('caller', { nodeId: 'n2' })
+    expect(nodeListed).toMatchObject({
+      remote: {
+        available: true,
+        targets: [
+          {
+            nodeId: 'n2',
+            workspaces: [{ id: 'ws1', title: 'Work', path: '/work' }],
+          },
+        ],
+      },
+    })
+  })
+
   it('keeps an unknown spawn reservation idempotent and keeps stop separate from revoke', async () => {
     const h = makeHarness()
     h.controller.create.mockRejectedValueOnce(

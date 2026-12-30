@@ -153,6 +153,11 @@ function replaceMethod(service, name, wrapper) {
         }
     };
 }
+const GUARD_WRAPPER = Symbol('automation-policy-guard-wrapper');
+function isGuardWrapper(value) {
+    return (typeof value === 'function' &&
+        value[GUARD_WRAPPER] === true);
+}
 export function installAutomationPolicy(ctx, options) {
     const authority = options.authority;
     const timeoutMs = options.receiptTimeoutMs ?? DEFAULT_RECEIPT_TIMEOUT_MS;
@@ -163,34 +168,94 @@ export function installAutomationPolicy(ctx, options) {
     const restores = [];
     const schedule = options.getSchedule();
     let guardInstalled = false;
+    let deleteGuarded = false;
     if (schedule !== undefined && typeof schedule.edit === 'function') {
-        const restoreEdit = replaceMethod(schedule, 'edit', (original) => async (request, ...args) => {
-            if (isRecord(request) &&
-                nonEmptyString(request.id) &&
-                authority.getPolicy(request.id) !== undefined) {
-                const patch = isRecord(request.patch) ? request.patch : undefined;
-                const targetChange = patch !== undefined && Object.hasOwn(patch, 'target') && patch.target !== undefined;
-                if (request.action === 'delete' || targetChange) {
-                    authority.suspendPolicy(request.id, 'schedule-retarget');
+        const restoreEdit = replaceMethod(schedule, 'edit', (original) => {
+            const wrapped = async (request, ...args) => {
+                if (disposed) {
+                    throw new SessionToolsError('schedule-guard-unavailable', 'the Schedule edit guard is no longer active');
                 }
-            }
-            return await original(request, ...args);
+                if (isRecord(request) &&
+                    nonEmptyString(request.id) &&
+                    authority.getPolicy(request.id) !== undefined) {
+                    const patch = isRecord(request.patch) ? request.patch : undefined;
+                    const targetChange = patch !== undefined && Object.hasOwn(patch, 'target') && patch.target !== undefined;
+                    if (request.action === 'delete' || targetChange) {
+                        authority.suspendPolicy(request.id, 'schedule-retarget');
+                    }
+                }
+                return await original(request, ...args);
+            };
+            Object.defineProperty(wrapped, GUARD_WRAPPER, { value: true });
+            return wrapped;
         });
         if (restoreEdit !== undefined)
             restores.push(restoreEdit);
+        let deleteCovered = true;
         const restoreDelete = typeof schedule.delete === 'function'
-            ? replaceMethod(schedule, 'delete', (original) => async (id, ...args) => {
-                if (nonEmptyString(id) && authority.getPolicy(id) !== undefined) {
-                    authority.suspendPolicy(id, 'schedule-delete');
-                }
-                return await original(id, ...args);
+            ? replaceMethod(schedule, 'delete', (original) => {
+                const wrapped = async (id, ...args) => {
+                    if (disposed) {
+                        throw new SessionToolsError('schedule-guard-unavailable', 'the Schedule delete guard is no longer active');
+                    }
+                    if (nonEmptyString(id) && authority.getPolicy(id) !== undefined) {
+                        authority.suspendPolicy(id, 'schedule-delete');
+                    }
+                    return await original(id, ...args);
+                };
+                Object.defineProperty(wrapped, GUARD_WRAPPER, { value: true });
+                return wrapped;
             })
             : undefined;
-        if (restoreDelete !== undefined)
-            restores.push(restoreDelete);
-        guardInstalled = restores.length > 0;
+        if (typeof schedule.delete === 'function') {
+            if (restoreDelete === undefined)
+                deleteCovered = false;
+            else {
+                restores.push(restoreDelete);
+                deleteGuarded = true;
+            }
+        }
+        if (restoreEdit === undefined || !deleteCovered) {
+            for (const restore of restores.splice(0).reverse())
+                restore();
+            deleteGuarded = false;
+        }
+        else {
+            guardInstalled = true;
+        }
     }
-    authority.setGuardActive(guardInstalled);
+    const coverageIntact = () => {
+        if (!guardInstalled || disposed || schedule === undefined)
+            return false;
+        const record = schedule;
+        if (!isGuardWrapper(record.edit))
+            return false;
+        if (!deleteGuarded) {
+            if (typeof record.delete === 'function')
+                return false;
+        }
+        else if (!isGuardWrapper(record.delete)) {
+            return false;
+        }
+        return true;
+    };
+    const enforceGuardCoverage = () => {
+        if (!guardInstalled || disposed)
+            return false;
+        if (coverageIntact())
+            return true;
+        guardInstalled = false;
+        authority.setGuardActive(false);
+        return false;
+    };
+    if (guardInstalled) {
+        authority.setGuardVerifier(enforceGuardCoverage);
+        authority.setGuardActive(true);
+    }
+    else {
+        authority.setGuardVerifier(undefined);
+        authority.setGuardActive(false);
+    }
     const notifyScheduleChanged = () => {
         for (const wake of [...waiters])
             wake();
@@ -384,7 +449,9 @@ export function installAutomationPolicy(ctx, options) {
     const offPreStep = ctx.on?.('agent/pre-step', ((payload, next) => onPreStep(payload, next)), { prepend: true });
     const offChanged = ctx.on?.('schedule/changed', (() => notifyScheduleChanged()));
     return {
-        guardInstalled,
+        get guardInstalled() {
+            return enforceGuardCoverage();
+        },
         onPreStep,
         notifyScheduleChanged,
         dispose: () => {
@@ -395,6 +462,7 @@ export function installAutomationPolicy(ctx, options) {
             notifyScheduleChanged();
             offPreStep?.();
             offChanged?.();
+            authority.setGuardVerifier(undefined);
             authority.setGuardActive(false);
             for (const restore of restores.splice(0).reverse())
                 restore();

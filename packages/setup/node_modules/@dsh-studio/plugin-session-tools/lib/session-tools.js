@@ -386,8 +386,16 @@ export class SessionToolsHost {
                 local: undefined,
                 remote: {
                     available: true,
-                    targets: targets.filter((target) => target.nodeId === nodeId &&
-                        (grant?.allowedNodeIds === undefined || grant.allowedNodeIds.includes(target.nodeId))),
+                    targets: targets
+                        .filter((target) => target.nodeId === nodeId &&
+                        (grant?.allowedNodeIds === undefined ||
+                            grant.allowedNodeIds.includes(target.nodeId)))
+                        .map((target) => ({
+                        ...target,
+                        workspaces: grant?.allowedWorkspaceIds === undefined
+                            ? target.workspaces
+                            : target.workspaces.filter((workspace) => grant.allowedWorkspaceIds.includes(workspace.id)),
+                    })),
                 },
             };
         }
@@ -410,8 +418,15 @@ export class SessionToolsHost {
             };
         }
         try {
-            const targets = (await transport.listTargets()).filter((target) => (target.nodeId === 'local' ? localAllowed : true) &&
-                (grant?.allowedNodeIds === undefined || grant.allowedNodeIds.includes(target.nodeId)));
+            const targets = (await transport.listTargets())
+                .filter((target) => (target.nodeId === 'local' ? localAllowed : true) &&
+                (grant?.allowedNodeIds === undefined || grant.allowedNodeIds.includes(target.nodeId)))
+                .map((target) => ({
+                ...target,
+                workspaces: grant?.allowedWorkspaceIds === undefined
+                    ? target.workspaces
+                    : target.workspaces.filter((workspace) => grant.allowedWorkspaceIds.includes(workspace.id)),
+            }));
             return {
                 local,
                 remote: { available: true, targets },

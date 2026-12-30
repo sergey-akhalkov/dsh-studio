@@ -347,6 +347,7 @@ export class SessionSpawnAuthority {
   private readonly policies = new Map<string, PolicyRecord>()
   private policyStoreError?: string
   private guardActive = false
+  private guardVerifier: (() => boolean) | undefined
 
   constructor(options: SessionSpawnAuthorityOptions = {}) {
     this.now = options.now ?? Date.now
@@ -473,7 +474,7 @@ export class SessionSpawnAuthority {
       throw new SessionToolsError('grant-expired', 'the calling session grant expired')
     }
     if (grant.taskId !== undefined && (grant.source === 'automation' || grant.source === 'child')) {
-      if (!this.guardActive) {
+      if (!this.isGuardActive()) {
         throw new SessionToolsError(
           'schedule-guard-unavailable',
           'the Schedule guard is inactive; Automation grants are unavailable',
@@ -921,13 +922,22 @@ export class SessionSpawnAuthority {
     }
   }
 
+  setGuardVerifier(verifier?: () => boolean): void {
+    this.guardVerifier = verifier
+  }
+
   isGuardActive(): boolean {
-    return this.guardActive
+    if (!this.guardActive) return false
+    if (this.guardVerifier !== undefined && !this.guardVerifier()) {
+      this.setGuardActive(false)
+      return false
+    }
+    return true
   }
 
   setPolicy(input: OwnerAutomationPolicyRequest): AutomationPolicyView {
     this.assertPolicyStore()
-    if (!this.guardActive) {
+    if (!this.isGuardActive()) {
       throw new SessionToolsError(
         'schedule-guard-unavailable',
         'the Schedule edit guard is not installed; Automation policies are inactive',
@@ -956,7 +966,7 @@ export class SessionSpawnAuthority {
 
   approvePolicy(taskId: string): AutomationPolicyView {
     this.assertPolicyStore()
-    if (!this.guardActive) {
+    if (!this.isGuardActive()) {
       throw new SessionToolsError(
         'schedule-guard-unavailable',
         'the Schedule edit guard is not installed; Automation policies are inactive',
@@ -1040,7 +1050,7 @@ export class SessionSpawnAuthority {
         'owner Automation policy state is unavailable',
       )
     }
-    if (!this.guardActive) return undefined
+    if (!this.isGuardActive()) return undefined
     if (
       !nonEmptyString(request.taskId) ||
       !nonEmptyString(request.sessionId) ||
