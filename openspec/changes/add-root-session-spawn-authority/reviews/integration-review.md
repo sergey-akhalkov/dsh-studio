@@ -1,8 +1,8 @@
 # Integration review
 
-Status: **PASS on `11bea0ff5bb236d365f2ca31d20a707f24cbd57f`; branch merged with `origin/main`
-`1044b4e38` and final integration re-review pending on merge HEAD**. No merge into main, release,
-or deployment was performed; PR status is recorded below.
+Status: **PASS on `d250efda272448fd35ed936dac4e1ba75d461ee7`** (merged with `origin/main`
+`1044b4e38`). No merge into main, release, or deployment was performed; PR status is recorded
+below.
 
 ## Seam pass (task 3.2)
 
@@ -75,6 +75,11 @@ B7, guard coverage, and remote catalog scope closed) and lane 2 (fresh read-only
 gap rows, targeted 8 files / 87 tests PASS, lane PASS records and full gate verified, setup/vendor
 and DSH pin intact. GIF pass is not applicable: the change is Host-only with no visible Client UI
 behavior; no visual artifact is presented as current. Task 3.6 is recorded here.
+
+After merging `origin/main` and refreshing versions/generated outputs, fresh read-only Codex
+`integration-review-merge` on `d250efda2`: **PASS**, 20 requirements / 55 scenarios preserved,
+targeted 9 files / 90 tests PASS, all 58 manifests at `11.0.0-rc120`, no rc119 leftovers, 597
+vendored files byte-identical, origin/main ancestor verified, clean tree.
 
 ## PR (task 3.7)
 
