@@ -33,7 +33,7 @@
     "assets/weekly-cleanup.md"
   ],
   "engines": {
-    "dsh": ">=0.4.0-rc.1"
+    "dsh": ">=0.4.0-rc.2"
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "~3.18.5"
