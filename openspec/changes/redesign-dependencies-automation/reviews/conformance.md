@@ -1,6 +1,6 @@
 # Conformance matrix
 
-Change: `redesign-dependencies-automation` — final tree at the PR head.
+Change: `redesign-dependencies-automation` — final code tree at `ee805caf7`; the integration review record is the only commit added after that tree.
 
 Legend for evidence:
 
