@@ -26,11 +26,11 @@ No code was removed in the seam pass. Affected tests and generated outputs were 
 |---|---|---|---|
 | Owner-issued grants, scope, quotas, expiry, revoke, restart fail-closed | `grant-authority.ts` | grant-authority.test (13), session-tools.test | met |
 | Non-inheritance, finite depth/child-policy reduction, no depth-zero child | `grant-authority.ts`, `root-session-transport.ts` | grant-authority.test, root-session-transport.test | met |
-| Unknown/idempotent reservation, post-create unknown, active quota live sync | `grant-authority.ts`, `session-tools.ts` | grant-authority.test, session-tools.test | met; final quota fix not yet re-reviewed |
+| Unknown/idempotent reservation, post-create unknown, active quota live sync | `grant-authority.ts`, `session-tools.ts` | grant-authority.test, session-tools.test | met |
 | Local root lifecycle tools, strict wait evidence, bounded output/events, cursor continuation | `session-tools.ts` | session-tools.test (10) | met |
 | Local-only operation without Remote agents / no local fallback | `index.ts`, `session-tools.ts` | plugin.test, integration local-only test | met |
-| Remote trust/revocation/address/workspace and forwarded delegation validation | `root-session-transport.ts`, `runtime.ts` | root-session-transport.test (11), integration pair tests | met |
-| Remote spawn/prompt/wait/stop, childPolicy lifecycle, lineage, active depth chain | transport + integration tests | integration tests 9 | met |
+| Remote trust/revocation/address/workspace and forwarded delegation validation | `root-session-transport.ts`, `runtime.ts` | root-session-transport.test (13), integration pair tests | met |
+| Remote spawn/prompt/wait/stop, childPolicy lifecycle, lineage, active depth chain | transport + integration tests | integration tests 13 | met |
 | Owner-proof remote grant/policy changes, freshness, replay/restart/overflow, binding, unavailable authority | `root-session-transport.ts`, `api.ts`, `runtime.ts` | transport owner tests, api.test (19) | met |
 | Schedule parser/guard/pre-step, retarget/restore, unload/reload, old new_once, delayed receipt/timeout | `automation-policy.ts` | automation-policy.test (11), real Schedule tests (lane-1 4 + integration 4) | met per-scenario |
 | Full-lifecycle multi-session load (real Schedule grant before first model step, local/remote spawn, pending tool, new/new_once queued deliveries, retarget/restore, full Host Context restart, active grant loss, persisted suspension, fresh occurrences) | proposal/design | `root-session-tools-integration.test.ts` combined real-entry lifecycle test (both fresh Host Contexts, persisted Schedule/session/policy snapshots, new authority objects, cold pinned-session resume) | met |
@@ -46,9 +46,11 @@ Base gate run on `87828acb3` (full repository): `pnpm check` passed
 (917 files), `pnpm validate:repo` passed (2201 files), `pnpm verify:changed` passed,
 `git diff --exit-code` passed. DSH pin stayed `0.4.0-rc.1`.
 
-Final tree `c88b65807`: targeted lane-1 and lane-2 suites passed (39 lane-1 host tests; 13 transport
-+ 13 integration + 19 API = 45 lane-2 tests; 84 combined targeted tests with lane-1 suite). The
-full repository gate result on this final tree is recorded below after the final run.
+Final tree `005ff297a` (code identical to `c88b65807`, plus review/task records): `pnpm check`
+passed with 293 test files passed / 1 skipped (3812 tests passed / 5 skipped); `pnpm gen:check`
+passed (917 generated files); `pnpm validate:repo` passed (2201 files); `pnpm verify:changed`
+passed; `git diff --exit-code` passed; `FULL_GATE_PASS` printed. `dsh.json` stayed pinned to DSH
+`0.4.0-rc.1`.
 
 No live profile, `~/.dsh`, `~/.pg0`, or `~/.hindsight` data was touched.
 
@@ -62,4 +64,5 @@ no visual artifact is presented as current. Task 3.6 is recorded here.
 
 ## PR (task 3.7)
 
-Not opened: required lane/integration review gate has not passed. No merge or release action taken.
+Not opened: final independent integration review has not yet passed. No merge or release action
+taken.
