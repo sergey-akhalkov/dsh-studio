@@ -1229,4 +1229,254 @@ describe('full goal lifecycle over real DSH services', () => {
     expect(payload.outcome).toBeUndefined()
     expect(ctx.goals.get(root)?.phase).toBe('active')
   }, 30_000)
+
+  it('interrupts a restarted occurrence from a persisted initial-turn owner Stop without reviving it', async () => {
+    const workspace = mkdtempSync(join(tmpdir(), 'dsh-goal-loop-dependencies-restart-stop-'))
+    tempDirs.push(workspace)
+    const scheduleRoot = 'root-dependencies-restart-stop' as SessionId
+    const shared: SharedState = {
+      generation: 0,
+      counts: new Map(),
+      requests: [],
+      validatorCalls: [],
+    }
+    const ctxRef = { ctx: undefined as unknown as Context }
+    const stateDir = join(workspace, 'dependencies-state')
+    const script = (_options: GenerateOptions, index: number, ctx: Context) => {
+      if (index === 0) return toolCallChunks('call-restart-admit', 'dependencies_admit', '{}')
+      if (index === 1) {
+        ctx.agents.get(scheduleRoot)?.cancel({ kind: 'user' }, { keepInbox: false })
+        return textChunks('Stopping.')
+      }
+      return textChunks('No work resumed.')
+    }
+    const setup = async (dependenciesEvents: boolean) => {
+      const fakeSchedule = new FakeSchedule()
+      const host = await mountHost(shared, ctxRef, script as LifecycleScript, fakeSchedule)
+      const { ctx } = host
+      ;(ctx.provide as unknown as (name: string, value: unknown) => unknown)('sessionQuery', {
+        observeSession: async (id: SessionId) => ({
+          events: persistedSessions.get(id)?.snapshotEvents() ?? [],
+          [Symbol.dispose]: () => undefined,
+        }),
+      })
+      ;(ctx.provide as unknown as (name: string, value: unknown) => unknown)(
+        'workspaceRegistry',
+        registryOf([{ id: 'ws-a', title: 'Repo A', path: workspace }]),
+      )
+      const scope = ctx as unknown as Record<string, unknown>
+      const wrap = (target: Record<string, unknown>): Record<string, unknown> => ({
+        get: (name: string) => (target.get as (key: string) => unknown)(name),
+        on: (event: string, listener: (...args: unknown[]) => unknown) => {
+          const on = target.on as
+            | ((name: string, fn: (...args: unknown[]) => unknown) => (() => void) | undefined)
+            | undefined
+          if (dependenciesEvents === false && event === 'session/event') return () => undefined
+          return on?.(event, listener)
+        },
+        effect: (callback: () => unknown) =>
+          (target.effect as (fn: () => unknown) => unknown)(callback),
+        inject: (names: readonly string[], callback: (inner: Record<string, unknown>) => void) =>
+          (
+            target.inject as (
+              list: readonly string[],
+              fn: (s: Record<string, unknown>) => void,
+            ) => unknown
+          )(names, (inner) => callback(wrap(inner))),
+        setInterval: (callback: () => void, delay: number) =>
+          (target.setInterval as (fn: () => void, ms: number) => unknown)(callback, delay),
+        ...(target.fiber === undefined ? {} : { fiber: target.fiber }),
+        ...(target.logger === undefined ? {} : { logger: target.logger }),
+      })
+      const options = {
+        stateDir,
+        now: () => Date.parse('2026-12-28T09:05:00.000Z'),
+        timeZone: 'UTC',
+        git: fakeGit({
+          [workspace]: { git: true, remote: 'https://github.com/Org/RepoA.git' },
+        }),
+        log: () => undefined,
+        reconcileIntervalMs: 0,
+      }
+      applyDependencies(
+        wrap(scope) as never,
+        { remoteAgentsStateDir: join(workspace, 'remote-agents') },
+        options as never,
+      )
+      await waitFor(() => fakeSchedule.tasks.length === 1)
+      return {
+        ctx,
+        fakeSchedule,
+        task: fakeSchedule.tasks[0] as NonNullable<FakeSchedule['tasks'][number]>,
+      }
+    }
+    const first = await setup(false)
+    const root = await addRoot(first.ctx, workspace, scheduleRoot)
+    const anchor = '2026-12-28T09:00:00.000Z'
+    first.fakeSchedule.deliver(first.task.id, {
+      scheduledAt: anchor,
+      targetSessionId: scheduleRoot,
+      messageId: 'msg-restart-stop',
+    })
+    root.followup(scheduleMessage(first.task.id, anchor, first.task.prompt))
+    await waitFor(() => (shared.counts.get(scheduleRoot) ?? 0) >= 2)
+    await root.whenIdle().catch(() => undefined)
+    expect(Object.values(readJournal(stateDir).occurrences)[0]?.state).toBe('started')
+    const sessions = first.ctx.sessions as unknown as {
+      flush(session: Agent['session']): Promise<boolean>
+    }
+    await sessions.flush(root.session).catch(() => false)
+    await disposeContext(first.ctx)
+
+    const second = await setup(true)
+    await waitFor(() => Object.values(readJournal(stateDir).occurrences)[0]?.state === 'unknown')
+    const resumed = await second.ctx.agents.resume({
+      resumeSessionId: scheduleRoot,
+      agentOptions: { provider: 'scripted', model: 'test' },
+    })
+    const restored = resumed.agent
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const stoppedGoal = snapshotGoal(second.ctx.goals.get(restored))
+    expect(stoppedGoal).toMatchObject({ phase: 'active', activation: 'disarmed' })
+    expect(shared.counts.get(scheduleRoot)).toBe(2)
+    const nextOccurrence = '2026-12-28T10:00:00.000Z'
+    second.fakeSchedule.deliver(second.task.id, {
+      scheduledAt: nextOccurrence,
+      targetSessionId: scheduleRoot,
+      messageId: 'msg-restart-stop-2',
+    })
+    restored.followup(scheduleMessage(second.task.id, nextOccurrence, second.task.prompt))
+    await waitFor(() => (shared.counts.get(scheduleRoot) ?? 0) >= 3)
+    await restored.whenIdle().catch(() => undefined)
+    expect(snapshotGoal(second.ctx.goals.get(restored))).toEqual(stoppedGoal)
+  }, 30_000)
+
+  it('replays persisted finish evidence after a crash before result delivery and completes the standard round', async () => {
+    const workspace = mkdtempSync(join(tmpdir(), 'dsh-goal-loop-dependencies-replay-'))
+    tempDirs.push(workspace)
+    const scheduleRoot = 'root-dependencies-replay' as SessionId
+    const shared: SharedState = {
+      generation: 0,
+      counts: new Map(),
+      requests: [],
+      validatorCalls: [],
+    }
+    const ctxRef = { ctx: undefined as unknown as Context }
+    const stateDir = join(workspace, 'dependencies-state')
+    const script = (_options: GenerateOptions, index: number, ctx: Context) => {
+      if (index === 0) return toolCallChunks('call-replay-admit', 'dependencies_admit', '{}')
+      if (index === 1) return textChunks('Work remains.')
+      if (index === 2)
+        return toolCallChunks(
+          'call-replay-finish',
+          'dependencies_finish',
+          JSON.stringify({ outcome: 'failed', summary: 'recorded before crash' }),
+        )
+      if (index === 3)
+        return toolCallChunks(
+          'call-replay-finish-again',
+          'dependencies_finish',
+          JSON.stringify({ outcome: 'completed', summary: 'replay should not overwrite' }),
+        )
+      if (index === 4) {
+        const goal = ctx.goals.get(ctx.agents.get(scheduleRoot) as Agent)
+        if (goal === undefined) throw new Error('replay goal missing')
+        return toolCallChunks(
+          'call-replay-complete',
+          'update_goal',
+          JSON.stringify({ goal_id: goal.id, revision: goal.revision, action: 'complete' }),
+        )
+      }
+      if (index === 5) return textChunks('Goal completed.')
+      throw new Error(`unexpected replay request ${String(index)}`)
+    }
+    const setup = async () => {
+      const fakeSchedule = new FakeSchedule()
+      const host = await mountHost(shared, ctxRef, script as LifecycleScript, fakeSchedule)
+      const { ctx } = host
+      const options = {
+        stateDir,
+        now: () => Date.parse('2026-12-28T09:05:00.000Z'),
+        timeZone: 'UTC',
+        git: fakeGit({
+          [workspace]: { git: true, remote: 'https://github.com/Org/RepoA.git' },
+        }),
+        log: () => undefined,
+        reconcileIntervalMs: 0,
+      }
+      ;(ctx.provide as unknown as (name: string, value: unknown) => unknown)(
+        'workspaceRegistry',
+        registryOf([{ id: 'ws-a', title: 'Repo A', path: workspace }]),
+      )
+      applyDependencies(
+        ctx as never,
+        { remoteAgentsStateDir: join(workspace, 'remote-agents') },
+        options as never,
+      )
+      await waitFor(() => fakeSchedule.tasks.length === 1)
+      const task = fakeSchedule.tasks[0]
+      if (task === undefined) throw new Error('replay task missing')
+      return { ctx, fakeSchedule, task }
+    }
+    const first = await setup()
+    let crashArmed = true
+    first.ctx.on('tools/post-execute', async (exec, _result, next) => {
+      if (exec.name === 'dependencies_finish' && crashArmed) {
+        crashArmed = false
+        first.ctx.agents
+          .get(scheduleRoot)
+          ?.cancel({ kind: 'hook', reason: 'result delivery crash' }, { keepInbox: false })
+        return {
+          kind: 'block',
+          feedback: [{ type: 'text', text: 'result delivery crashed' }],
+        }
+      }
+      return next()
+    })
+    const root = await addRoot(first.ctx, workspace, scheduleRoot)
+    const anchor = '2026-12-28T09:00:00.000Z'
+    first.fakeSchedule.deliver(first.task.id, {
+      scheduledAt: anchor,
+      targetSessionId: scheduleRoot,
+      messageId: 'msg-dependencies-replay',
+    })
+    root.followup(scheduleMessage(first.task.id, anchor, first.task.prompt))
+    await waitFor(() => {
+      const occurrence = Object.values(readJournal(stateDir).occurrences)[0]
+      return occurrence?.state === 'failed'
+    })
+    await root.whenIdle().catch(() => undefined)
+    const crashOccurrence = Object.values(readJournal(stateDir).occurrences)[0]
+    expect(crashOccurrence).toMatchObject({ state: 'failed', summary: 'recorded before crash' })
+    const firstSessions = first.ctx.sessions as unknown as {
+      flush(session: Agent['session']): Promise<boolean>
+    }
+    await firstSessions.flush(root.session).catch(() => false)
+    await disposeContext(first.ctx)
+
+    const second = await setup()
+    const resumed = await second.ctx.agents.resume({
+      resumeSessionId: scheduleRoot,
+      agentOptions: { provider: 'scripted', model: 'test' },
+    })
+    const restored = resumed.agent
+    await waitFor(() => second.ctx.goals.get(restored)?.phase === 'complete', 15_000)
+    await restored.whenIdle().catch(() => undefined)
+    const occurrence = Object.values(readJournal(stateDir).occurrences)[0]
+    expect(occurrence).toMatchObject({ state: 'failed', summary: 'recorded before crash' })
+    const results = toolResults(restored)
+    const replay = results.find((result) => result.callId === 'call-replay-finish-again')
+    expect(replay?.isError).toBe(false)
+    expect(JSON.parse(replay?.text ?? '{}')).toMatchObject({
+      recorded: false,
+      reason: 'already-finished',
+      occurrenceKey: occurrence?.occurrenceKey,
+      outcome: 'failed',
+      summary: 'recorded before crash',
+    })
+    expect(results.find((result) => result.callId === 'call-replay-complete')).toMatchObject({
+      name: 'update_goal',
+      isError: false,
+    })
+  }, 30_000)
 })
