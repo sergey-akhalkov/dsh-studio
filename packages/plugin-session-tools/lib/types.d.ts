@@ -11,6 +11,12 @@ export declare const OWNER_CONSENT_TTL_MS: number;
 export declare const OWNER_CONSENT_MAX_ACTIVE_CHILDREN = 2;
 export declare const OWNER_CONSENT_MAX_TOTAL_SPAWNS = 3;
 export declare const OWNER_CONSENT_MAX_SPAWNS_PER_MINUTE = 3;
+export interface OwnerAccessSpawnedSession {
+    readonly sessionId: string;
+    readonly nodeId: string;
+    readonly workspaceId: string;
+    readonly createdAt: number;
+}
 export interface OwnerAccessView {
     readonly sessionId: string;
     readonly expiresAt: number;
@@ -24,6 +30,7 @@ export interface OwnerAccessView {
     readonly remainingDepth: number;
     readonly nodeLabel?: string;
     readonly workspaceTitle?: string;
+    readonly spawnedSessions: readonly OwnerAccessSpawnedSession[];
 }
 export interface OwnerAccessResponse {
     readonly ok: true;

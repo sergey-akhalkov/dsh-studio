@@ -173,8 +173,64 @@ describe('owner-access routes', () => {
         allowedWorkspaceIds: ['ws1'],
         remainingDepth: 0,
         workspaceTitle: 'Work',
+        spawnedSessions: [],
       },
     })
+  })
+
+  it('lists only direct owner-consent children of the selected session with sanitized fields', async () => {
+    const h = makeDirectHarness()
+    const spawnUnder = (
+      callerSessionId: string,
+      requestId: string,
+      sessionId: string,
+      nodeId: 'local' | 'n2' = 'local',
+    ) => {
+      const reserved = h.authority.reserveSpawn({
+        callerSessionId,
+        requestId,
+        nodeId,
+        workspaceId: 'ws1',
+        activeChildren: 0,
+      })
+      if (reserved.kind !== 'reserved') throw new Error('expected reservation')
+      h.authority.completeSpawn(requestId, { outcome: 'accepted', sessionId })
+    }
+    h.authority.grant(limits({ sessionId: 'session-a', campaign: 'owner-consent' }))
+    spawnUnder('session-a', 'req-local', 'child-local')
+    h.authority.grant(limits({ sessionId: 'child-local', campaign: 'owner-consent' }))
+    spawnUnder('child-local', 'req-grandchild', 'grandchild')
+    h.authority.grant(
+      limits({
+        sessionId: 'session-b',
+        allowedNodeIds: ['local', 'n2'],
+        campaign: 'owner-consent',
+      }),
+    )
+    spawnUnder('session-b', 'req-remote', 'child-remote', 'n2')
+    h.authority.grant(limits({ sessionId: 'session-c', campaign: 'automation' }))
+    spawnUnder('session-c', 'req-legacy', 'child-legacy')
+    h.authority.revoke('session-c')
+    h.authority.grant(limits({ sessionId: 'session-c', campaign: 'owner-consent' }))
+    spawnUnder('session-c', 'req-owner', 'child-owner')
+
+    const fake = makeFakeConnection()
+    registerOwnerAccessRoutes(fake.connection, h.consent)
+    const route = routeFor(fake.routes, OWNER_ACCESS_PATH)
+    const viewOf = async (sessionId: string) => {
+      const response = await route.fetch(jsonRequest(`${OWNER_ACCESS_PATH}?sessionId=${sessionId}`))
+      expect(response.status).toBe(200)
+      return ((await response.json()) as OwnerAccessResponse).grant?.spawnedSessions
+    }
+    expect(await viewOf('session-a')).toEqual([
+      { sessionId: 'child-local', nodeId: 'local', workspaceId: 'ws1', createdAt: 1_000_000 },
+    ])
+    expect(await viewOf('session-b')).toEqual([
+      { sessionId: 'child-remote', nodeId: 'n2', workspaceId: 'ws1', createdAt: 1_000_000 },
+    ])
+    expect(await viewOf('session-c')).toEqual([
+      { sessionId: 'child-owner', nodeId: 'local', workspaceId: 'ws1', createdAt: 1_000_000 },
+    ])
   })
 
   it('supports owner-wide selection of another session and excludes automation and child grants', async () => {

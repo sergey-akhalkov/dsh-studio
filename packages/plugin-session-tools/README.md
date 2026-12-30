@@ -99,7 +99,9 @@ When the `connection` service with `fetch.register` is available, the Host regis
 Fetch routes on DSH's owner-only shared API channel:
 
 - `GET /api/plugins/dsh-studio-session-tools/owner-access?sessionId=<id>` returns
-  `{ ok: true, grant: OwnerAccessView | null }`.
+  `{ ok: true, grant: OwnerAccessView | null }`. The view includes `spawnedSessions`, the direct
+  child sessions created by that session under the owner-consent campaign, with only their session
+  id, target node id, workspace id, and creation time.
 - `POST /api/plugins/dsh-studio-session-tools/owner-access/revoke` with JSON `{ sessionId }` returns
   `{ ok: true, revoked: boolean }`.
 
@@ -127,15 +129,19 @@ The Client mounts:
   detail, localized allow label, and reject/allow actions. Answers use the canonical option labels;
   no remember toggle or countdown is added. Without the bundle, DSH's generic user-questions UI
   still presents the same question.
-- A `conversation.input.dock` entry showing a chip with remaining time (from Host `remainingMs`)
-  and usage while access is active, a details popover with target, expiry, limits, and the
-  descendant note, and a revoke button. Polling uses same-origin credentials every 2 seconds, pauses
-  while hidden, stops timers and ignores late responses on unmount or session change, and ignores
-  stale responses from a previous session. Poll or revoke failures keep the last known active state
-  with a visible localized error
-  and Retry action; polling requests are coalesced while one is in flight, and unmount or session
+- A full-width `conversation.input.dock` card matching the Goal/Timeline dock geometry: a compact
+  header row with status, remaining time (from Host `remainingMs`), usage, and a
+  Details/Collapse toggle, plus an inline expanded body with target, expiry, used launches, limits,
+  spawned-session links (local sessions open through `uiWorkspace.openSession`, paired-PC children
+  are shown with their node label), the descendant note, and a revoke button; there is no floating
+  popover. Polling uses same-origin credentials every 2 seconds, pauses while hidden, stops timers
+  and ignores late responses on unmount or session change, and ignores stale responses from a
+  previous session. Poll or revoke failures keep the last known active state with a visible
+  localized error and Retry action outside the collapsible body; the panel auto-expands on a new
+  failure or revoke start, stays open with the toggle disabled while revoking, and Escape closes it
+  unless revoking. Polling requests are coalesced while one is in flight, and unmount or session
   change stops timers and ignores late responses (in-flight fetches themselves are not aborted). The
-  chip hides only when the Host confirms revocation/absence or local expiry elapses.
+  card hides only when the Host confirms revocation/absence or local expiry elapses.
 
 English and Russian copy are registered under `dsh-studio-session-tools`.
 

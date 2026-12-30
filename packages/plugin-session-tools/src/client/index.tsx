@@ -1,5 +1,5 @@
 /** Owner consent approval card and active spawn-access chip for root-session tools. */
-import type { KeyboardEvent, ReactNode } from 'react'
+import type { ReactNode } from 'react'
 import { useEffect, useId, useRef, useState } from 'react'
 
 const NS = 'dsh-studio-session-tools'
@@ -28,6 +28,12 @@ const EN: Record<string, string> = {
   'details.revoke': 'Revoke access',
   'details.revoking': 'Revoking…',
   'details.close': 'Close',
+  'details.expand': 'Details',
+  'details.collapse': 'Collapse',
+  'details.used': 'Used',
+  'details.sessions': 'Spawned sessions',
+  'details.sessionUntitled': 'New session',
+  'details.openSession': 'Open session',
   'details.nodeLocal': 'This PC',
   'status.pollError': 'Access status is unavailable.',
   'status.revokeError': 'Could not revoke access.',
@@ -53,6 +59,12 @@ const RU: Record<string, string> = {
   'details.revoke': 'Отозвать доступ',
   'details.revoking': 'Отзыв…',
   'details.close': 'Закрыть',
+  'details.expand': 'Подробнее',
+  'details.collapse': 'Свернуть',
+  'details.used': 'Использовано',
+  'details.sessions': 'Заспавненные сессии',
+  'details.sessionUntitled': 'Новая сессия',
+  'details.openSession': 'Открыть сессию',
   'details.nodeLocal': 'Этот компьютер',
   'status.pollError': 'Не удалось проверить статус доступа.',
   'status.revokeError': 'Не удалось отозвать доступ.',
@@ -76,6 +88,7 @@ interface ClientSlotOptions {
 
 interface ClientContext {
   readonly effect?: (callback: () => () => void, label?: string) => unknown
+  readonly get?: (name: string) => unknown
   readonly locale: {
     register(
       namespace: string,
@@ -241,6 +254,74 @@ export interface OwnerAccessGrantView {
   readonly remainingDepth: number
   readonly nodeLabel?: string
   readonly workspaceTitle?: string
+  readonly spawnedSessions: readonly OwnerAccessSpawnedSession[]
+}
+
+export interface OwnerAccessSpawnedSession {
+  readonly sessionId: string
+  readonly nodeId: string
+  readonly workspaceId: string
+  readonly createdAt: number
+}
+
+export interface OwnerAccessSessionEntry {
+  readonly sessionId: string
+  readonly label: string
+  readonly local: boolean
+  readonly nodeLabel?: string
+  readonly open?: () => void
+}
+
+export function ownerAccessSessionEntries(
+  sessions: readonly OwnerAccessSpawnedSession[],
+  options: {
+    readonly openSession?: (sessionId: string) => void
+    readonly resolveTitle?: (sessionId: string) => string | undefined
+    readonly nodeLabel?: (nodeId: string) => string
+    readonly t?: Translate
+  } = {},
+): readonly OwnerAccessSessionEntry[] {
+  const translate = options.t ?? fallbackTranslate
+  return sessions.map((session) => {
+    const title = options.resolveTitle?.(session.sessionId)?.trim()
+    const label =
+      title !== undefined && title !== ''
+        ? title
+        : `${translate('details.sessionUntitled')} · ${session.sessionId.slice(-4)}`
+    if (session.nodeId !== 'local') {
+      return {
+        sessionId: session.sessionId,
+        label,
+        local: false,
+        nodeLabel: options.nodeLabel?.(session.nodeId) ?? session.nodeId,
+      }
+    }
+    return {
+      sessionId: session.sessionId,
+      label,
+      local: true,
+      ...(options.openSession === undefined
+        ? {}
+        : { open: () => options.openSession?.(session.sessionId) }),
+    }
+  })
+}
+
+export function shouldAutoExpandOwnerAccess(
+  previousError: 'poll' | 'revoke' | null,
+  previousRevoking: boolean,
+  error: 'poll' | 'revoke' | null,
+  revoking: boolean,
+): boolean {
+  return (revoking && !previousRevoking) || (error !== null && error !== previousError)
+}
+
+export function shouldCloseOwnerAccessOnEscape(
+  key: string,
+  open: boolean,
+  revoking: boolean,
+): boolean {
+  return key === 'Escape' && open && !revoking
 }
 
 export interface OwnerAccessUiState {
@@ -308,6 +389,26 @@ function parseOwnerAccessGrant(value: unknown): OwnerAccessGrantView | null {
   ) {
     return null
   }
+  const rawSessions = value.spawnedSessions === undefined ? [] : value.spawnedSessions
+  if (!Array.isArray(rawSessions)) return null
+  const spawnedSessions: OwnerAccessSpawnedSession[] = []
+  for (const raw of rawSessions) {
+    if (
+      !isRecord(raw) ||
+      typeof raw.sessionId !== 'string' ||
+      typeof raw.nodeId !== 'string' ||
+      typeof raw.workspaceId !== 'string' ||
+      typeof raw.createdAt !== 'number'
+    ) {
+      return null
+    }
+    spawnedSessions.push({
+      sessionId: raw.sessionId,
+      nodeId: raw.nodeId,
+      workspaceId: raw.workspaceId,
+      createdAt: raw.createdAt,
+    })
+  }
   return {
     sessionId: value.sessionId,
     expiresAt: value.expiresAt,
@@ -321,6 +422,7 @@ function parseOwnerAccessGrant(value: unknown): OwnerAccessGrantView | null {
     remainingDepth: value.remainingDepth,
     ...(typeof value.nodeLabel === 'string' ? { nodeLabel: value.nodeLabel } : {}),
     ...(typeof value.workspaceTitle === 'string' ? { workspaceTitle: value.workspaceTitle } : {}),
+    spawnedSessions,
   }
 }
 
@@ -534,123 +636,237 @@ export function createOwnerAccessPoller(options: OwnerAccessPollerOptions): Owne
 const CSS = `
 .dsh-owner-access-dock {
   position: relative;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  line-height: 18px;
-  color: var(--dsw-alias-label-secondary);
-}
-.dsh-owner-access-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 28px;
-  padding: 0 10px;
-  border: 1px solid var(--dsw-alias-border-l2);
-  border-radius: 999px;
-  background: var(--dsw-alias-bg-layer-1);
+  isolation: isolate;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  width: calc(
+    100% -
+    var(--dsh-composer-side-clearance) -
+    var(--dsh-composer-side-clearance) -
+    var(--dsh-composer-dock-inset) -
+    var(--dsh-composer-dock-inset) -
+    var(--dsh-composer-dock-inset) -
+    var(--dsh-composer-dock-inset)
+  );
+  max-width: calc(var(--dsh-composer-card-max-width) - 4 * var(--dsh-composer-dock-inset));
+  margin: 0 auto;
+  border: 0;
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-md, 10px);
+  box-shadow: var(--dsw-elevation-panel);
   color: var(--dsw-alias-label-primary);
-  cursor: pointer;
-  font: inherit;
+  font-size: 13px;
+  line-height: 20px;
 }
-.dsh-owner-access-chip:hover {
-  background: var(--dsw-alias-interactive-bg-hover);
+.dsh-owner-access-dock::before {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--dsw-specific-menu);
+  backdrop-filter: var(--dsw-menu-backdrop-filter);
+  content: '';
+  pointer-events: none;
 }
-.dsh-owner-access-chip:focus-visible,
-.dsh-owner-access-popover button:focus-visible {
-  outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-  outline-offset: 2px;
+.dsh-owner-access-head {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  min-width: 0;
+  padding: 4px 5px 4px 12px;
 }
 .dsh-owner-access-dot {
   width: 7px;
   height: 7px;
+  flex: none;
   border-radius: 50%;
   background: var(--dsw-alias-state-success-primary, #3fb950);
-  flex: none;
+  box-shadow: 0 0 0 2px rgba(63, 185, 80, 0.14);
 }
-.dsh-owner-access-chip[data-stale="true"] .dsh-owner-access-dot {
+.dsh-owner-access-dock[data-stale="true"] .dsh-owner-access-dot {
   background: var(--dsw-alias-state-warn-label, #d29922);
+  box-shadow: 0 0 0 2px rgba(210, 153, 34, 0.14);
+}
+.dsh-owner-access-title {
+  flex: none;
+  font-size: 13px;
+  line-height: 24px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary);
+}
+.dsh-owner-access-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12.5px;
+  line-height: 20px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .dsh-owner-access-sep {
   color: var(--dsw-alias-label-tertiary);
 }
-.dsh-owner-access-popover {
-  position: absolute;
-  right: 0;
-  bottom: calc(100% + 8px);
-  z-index: 30;
-  width: 280px;
-  padding: 12px;
-  border: 1px solid var(--dsw-alias-border-l2);
-  border-radius: var(--dsw-radius-md, 10px);
-  background: var(--dsw-alias-bg-layer-1);
-  color: var(--dsw-alias-label-primary);
-  box-shadow: var(--dsw-shadow-popover, 0 8px 24px rgba(0, 0, 0, 0.28));
-  font-size: 12px;
-  line-height: 18px;
+.dsh-owner-access-spacer {
+  flex: 1;
+  min-width: 0;
 }
-.dsh-owner-access-popover-title {
-  font-weight: 600;
-  font-size: 13px;
-  margin: 0;
-}
-.dsh-owner-access-popover-header {
-  display: flex;
+.dsh-owner-access-toggle {
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 8px;
-}
-.dsh-owner-access-close {
+  gap: 4px;
+  flex: none;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 8px;
   border: 0;
-  padding: 0;
-  background: none;
+  border-radius: 8px;
+  background: transparent;
   color: var(--dsw-alias-label-secondary);
   cursor: pointer;
   font: inherit;
-}
-.dsh-owner-access-chip-label {
+  font-size: 12px;
   font-weight: 500;
+  white-space: nowrap;
 }
-.dsh-owner-access-row {
+.dsh-owner-access-toggle:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+.dsh-owner-access-toggle:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.dsh-owner-access-chevron {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  transition: transform 140ms ease;
+}
+.dsh-owner-access-toggle[aria-expanded="true"] .dsh-owner-access-chevron {
+  transform: rotate(180deg);
+}
+.dsh-owner-access-alert {
   display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  margin: 4px 0;
-}
-.dsh-owner-access-label {
-  color: var(--dsw-alias-label-secondary);
-}
-.dsh-owner-access-note {
-  margin: 8px 0;
-  color: var(--dsw-alias-label-secondary);
-}
-.dsh-owner-access-error {
-  display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
+  padding: 0 12px 8px;
   color: var(--dsw-alias-state-warn-label, #d29922);
+  font-size: 12px;
+  line-height: 18px;
+}
+.dsh-owner-access-alert.is-danger {
+  color: var(--dsw-alias-state-error-primary, #f08f8f);
 }
 .dsh-owner-access-link {
   border: 0;
   padding: 0;
   background: none;
-  color: var(--dsw-alias-state-business-primary);
+  color: var(--dsw-alias-state-business-primary, var(--dsw-alias-link));
   cursor: pointer;
   font: inherit;
   text-decoration: underline;
+  text-underline-offset: 2px;
 }
-.dsh-owner-access-revoke {
-  width: 100%;
-  margin-top: 8px;
-  height: 30px;
-  border: 1px solid var(--dsw-alias-border-l2);
-  border-radius: var(--dsw-radius-sm, 6px);
-  background: var(--dsw-alias-bg-module-platform, transparent);
-  color: var(--dsw-alias-state-warn-label, #d29922);
+.dsh-owner-access-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 12px 10px;
+  border-top: 1px solid var(--dsw-alias-border-l2);
+}
+.dsh-owner-access-details {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 18px;
+  margin: 0;
+}
+.dsh-owner-access-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+}
+.dsh-owner-access-label {
+  flex: none;
+  width: 96px;
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-owner-access-value {
+  min-width: 0;
+  color: var(--dsw-alias-label-secondary);
+  overflow-wrap: anywhere;
+}
+.dsh-owner-access-sessions {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 8px;
+  border-top: 1px solid var(--dsw-alias-border-l2);
+}
+.dsh-owner-access-sessions-label {
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+  line-height: 18px;
+}
+.dsh-owner-access-session-link {
+  align-self: flex-start;
+  border: 0;
+  border-radius: 6px;
+  margin-left: -6px;
+  padding: 2px 6px;
+  background: none;
+  color: var(--dsw-alias-state-business-primary, var(--dsw-alias-link));
   cursor: pointer;
   font: inherit;
+  font-size: 12px;
+  line-height: 20px;
+  text-align: left;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.dsh-owner-access-session-link:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+.dsh-owner-access-session-remote {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 20px;
+}
+.dsh-owner-access-note {
+  margin: 0;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+  line-height: 18px;
+}
+.dsh-owner-access-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 0;
+}
+.dsh-owner-access-revoke {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--dsw-alias-state-error-primary, #f08f8f);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
 }
 .dsh-owner-access-revoke:hover:not(:disabled) {
   background: var(--dsw-alias-interactive-bg-hover);
@@ -659,14 +875,42 @@ const CSS = `
   opacity: 0.6;
   cursor: default;
 }
+.dsh-owner-access-toggle:focus-visible,
+.dsh-owner-access-revoke:focus-visible,
+.dsh-owner-access-session-link:focus-visible,
+.dsh-owner-access-link:focus-visible {
+  outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+@media (max-width: 720px) {
+  .dsh-owner-access-details {
+    grid-template-columns: 1fr;
+  }
+}
+@media (max-width: 560px) {
+  .dsh-owner-access-head {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+  .dsh-owner-access-head .dsh-owner-access-spacer {
+    display: none;
+  }
+  .dsh-owner-access-head .dsh-owner-access-toggle {
+    margin-left: auto;
+  }
+}
 `
 
 export function OwnerAccessDock({
   sessionId,
   t,
+  openSession,
+  resolveSessionTitle,
 }: {
   readonly sessionId?: string
   readonly t?: Translate
+  readonly openSession?: (sessionId: string) => void
+  readonly resolveSessionTitle?: (sessionId: string) => string | undefined
 }): ReactNode {
   const translate = t ?? fallbackTranslate
   const [view, setView] = useState<{
@@ -678,16 +922,28 @@ export function OwnerAccessDock({
   })
   const [open, setOpen] = useState(false)
   const pollerRef = useRef<OwnerAccessPoller | null>(null)
-  const popoverId = useId()
+  const toggleRef = useRef<HTMLButtonElement | null>(null)
+  const previousRef = useRef<
+    | {
+        readonly sessionId: string
+        readonly error: 'poll' | 'revoke' | null
+        readonly revoking: boolean
+      }
+    | undefined
+  >(undefined)
+  const bodyId = useId()
+  const state = sessionId !== undefined && view.sessionId === sessionId ? view.state : EMPTY_STATE
+  const hasGrant = state.grant !== null
   useEffect(() => {
     if (sessionId === undefined) return
     setOpen(false)
+    previousRef.current = undefined
     setView({ sessionId, state: EMPTY_STATE })
     const poller = createOwnerAccessPoller({
       sessionId,
-      onChange: (state) => {
-        if (state.grant === null) setOpen(false)
-        setView({ sessionId, state })
+      onChange: (next) => {
+        if (next.grant === null) setOpen(false)
+        setView({ sessionId, state: next })
       },
     })
     pollerRef.current = poller
@@ -697,108 +953,182 @@ export function OwnerAccessDock({
       if (pollerRef.current === poller) pollerRef.current = null
     }
   }, [sessionId])
+  useEffect(() => {
+    if (sessionId === undefined) {
+      previousRef.current = undefined
+      return
+    }
+    const previous = previousRef.current
+    if (previous === undefined || previous.sessionId !== sessionId) {
+      previousRef.current = { sessionId, error: state.error, revoking: state.revoking }
+      return
+    }
+    if (
+      hasGrant &&
+      shouldAutoExpandOwnerAccess(previous.error, previous.revoking, state.error, state.revoking)
+    ) {
+      setOpen(true)
+    }
+    previousRef.current = { sessionId, error: state.error, revoking: state.revoking }
+  }, [sessionId, state.error, state.revoking, hasGrant])
+  useEffect(() => {
+    if (!open || state.revoking || !hasGrant || typeof document === 'undefined') return
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (!shouldCloseOwnerAccessOnEscape(event.key, open, state.revoking)) return
+      event.stopPropagation()
+      setOpen(false)
+      toggleRef.current?.focus()
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  }, [open, state.revoking, hasGrant])
   if (sessionId === undefined) return null
-  const state = view.sessionId === sessionId ? view.state : EMPTY_STATE
   const { grant, remainingMs, error, revoking } = state
   if (grant === null) return null
-  const nodeLabel =
+  const nodeLabel = (nodeId: string): string =>
+    nodeId === 'local'
+      ? translate('details.nodeLocal')
+      : grant.allowedNodeIds.length === 1 &&
+          grant.allowedNodeIds[0] === nodeId &&
+          grant.nodeLabel !== undefined
+        ? grant.nodeLabel
+        : nodeId
+  const targetNodeLabel =
     grant.allowedNodeIds.length === 1 && grant.allowedNodeIds[0] === 'local'
       ? translate('details.nodeLocal')
       : (grant.nodeLabel ?? grant.allowedNodeIds.join(', '))
   const workspaceLabel = grant.workspaceTitle ?? grant.allowedWorkspaceIds.join(', ')
   const remainingText = formatRemaining(remainingMs)
   const stale = error !== null
+  const expanded = open || revoking
+  const sessionEntries = expanded
+    ? ownerAccessSessionEntries(grant.spawnedSessions, {
+        ...(openSession === undefined ? {} : { openSession }),
+        ...(resolveSessionTitle === undefined ? {} : { resolveTitle: resolveSessionTitle }),
+        nodeLabel,
+        t: translate,
+      })
+    : []
   const retry = (): void => {
     void pollerRef.current?.retry()
   }
-  const dismissOnEscape = (event: KeyboardEvent): void => {
-    if (event.key === 'Escape' && open) {
-      event.stopPropagation()
-      setOpen(false)
-    }
-  }
   return (
-    <div className="dsh-owner-access-dock">
+    <div className="dsh-owner-access-dock" data-stale={stale ? 'true' : 'false'}>
       <style>{CSS}</style>
-      <button
-        type="button"
-        className="dsh-owner-access-chip"
-        data-stale={stale ? 'true' : 'false'}
-        aria-label={`${translate('chip.title')}: ${remainingText}`}
-        aria-expanded={open}
-        aria-haspopup="dialog"
-        aria-controls={open ? popoverId : undefined}
-        onClick={() => setOpen((value) => !value)}
-        onKeyDown={dismissOnEscape}
-      >
+      <div className="dsh-owner-access-head">
         <span className="dsh-owner-access-dot" aria-hidden="true" />
-        <span className="dsh-owner-access-chip-label">{translate('chip.title')}</span>
-        <span className="dsh-owner-access-sep" aria-hidden="true">
-          ·
+        <span className="dsh-owner-access-title">{translate('chip.title')}</span>
+        <span className="dsh-owner-access-meta">
+          <span>{remainingText}</span>
+          <span className="dsh-owner-access-sep" aria-hidden="true">
+            ·
+          </span>
+          <span>
+            {translate('chip.usage')} {grant.totalSpawns}/{grant.maxTotalSpawns}
+          </span>
         </span>
-        <span>{remainingText}</span>
-        <span className="dsh-owner-access-sep" aria-hidden="true">
-          ·
-        </span>
-        <span>
-          {translate('chip.usage')} {grant.totalSpawns}/{grant.maxTotalSpawns}
-        </span>
-      </button>
+        <span className="dsh-owner-access-spacer" />
+        <button
+          ref={toggleRef}
+          type="button"
+          className="dsh-owner-access-toggle"
+          aria-expanded={expanded}
+          aria-controls={bodyId}
+          disabled={revoking}
+          onClick={() => setOpen((value) => !value)}
+        >
+          {translate(expanded ? 'details.collapse' : 'details.expand')}
+          <svg
+            className="dsh-owner-access-chevron"
+            viewBox="0 0 20 20"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.4"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="m6.4 8.2 3.6 3.6 3.6-3.6" />
+          </svg>
+        </button>
+      </div>
       {error !== null && (
-        <span className="dsh-owner-access-error" role="alert">
+        <div
+          className={`dsh-owner-access-alert${error === 'revoke' ? ' is-danger' : ''}`}
+          role="alert"
+        >
           <span>{translate(error === 'revoke' ? 'status.revokeError' : 'status.pollError')}</span>
           <button type="button" className="dsh-owner-access-link" onClick={retry}>
             {translate('status.retry')}
           </button>
-        </span>
+        </div>
       )}
-      {open && (
-        <div
-          id={popoverId}
-          className="dsh-owner-access-popover"
-          role="dialog"
-          aria-label={translate('chip.title')}
-        >
-          <div className="dsh-owner-access-popover-header">
-            <div className="dsh-owner-access-popover-title">{translate('chip.title')}</div>
+      {expanded && (
+        <div id={bodyId} className="dsh-owner-access-body">
+          <dl className="dsh-owner-access-details">
+            <div className="dsh-owner-access-row">
+              <dt className="dsh-owner-access-label">{translate('details.target')}</dt>
+              <dd className="dsh-owner-access-value">
+                {workspaceLabel} · {targetNodeLabel}
+              </dd>
+            </div>
+            <div className="dsh-owner-access-row">
+              <dt className="dsh-owner-access-label">{translate('details.expires')}</dt>
+              <dd className="dsh-owner-access-value">{remainingText}</dd>
+            </div>
+            <div className="dsh-owner-access-row">
+              <dt className="dsh-owner-access-label">{translate('details.used')}</dt>
+              <dd className="dsh-owner-access-value">
+                {grant.totalSpawns} / {grant.maxTotalSpawns}
+              </dd>
+            </div>
+            <div className="dsh-owner-access-row">
+              <dt className="dsh-owner-access-label">{translate('details.limits')}</dt>
+              <dd className="dsh-owner-access-value">
+                {translate('details.limitTotal')} · {translate('details.limitActive')} ·{' '}
+                {translate('details.limitDuration')}
+              </dd>
+            </div>
+          </dl>
+          {sessionEntries.length > 0 && (
+            <div className="dsh-owner-access-sessions">
+              <span className="dsh-owner-access-sessions-label">
+                {translate('details.sessions')}
+              </span>
+              {sessionEntries.map((entry) =>
+                entry.open === undefined ? (
+                  <span key={entry.sessionId} className="dsh-owner-access-session-remote">
+                    {entry.nodeLabel === undefined
+                      ? entry.label
+                      : `${entry.label} · ${entry.nodeLabel}`}
+                  </span>
+                ) : (
+                  <button
+                    key={entry.sessionId}
+                    type="button"
+                    className="dsh-owner-access-session-link"
+                    title={translate('details.openSession')}
+                    onClick={entry.open}
+                  >
+                    {entry.label}
+                  </button>
+                ),
+              )}
+            </div>
+          )}
+          <p className="dsh-owner-access-note">{translate('details.descendants')}</p>
+          <div className="dsh-owner-access-foot">
             <button
               type="button"
-              className="dsh-owner-access-close"
-              onClick={() => setOpen(false)}
-              onKeyDown={dismissOnEscape}
+              className="dsh-owner-access-revoke"
+              disabled={revoking}
+              onClick={() => {
+                void pollerRef.current?.revoke()
+              }}
             >
-              {translate('details.close')}
+              {revoking ? translate('details.revoking') : translate('details.revoke')}
             </button>
           </div>
-          <div className="dsh-owner-access-row">
-            <span className="dsh-owner-access-label">{translate('details.target')}</span>
-            <span>
-              {workspaceLabel} · {nodeLabel}
-            </span>
-          </div>
-          <div className="dsh-owner-access-row">
-            <span className="dsh-owner-access-label">{translate('details.expires')}</span>
-            <span>{remainingText}</span>
-          </div>
-          <div className="dsh-owner-access-row">
-            <span className="dsh-owner-access-label">{translate('details.limits')}</span>
-            <span>
-              {translate('details.limitTotal')} · {translate('details.limitActive')} ·{' '}
-              {translate('details.limitDuration')}
-            </span>
-          </div>
-          <p className="dsh-owner-access-note">{translate('details.descendants')}</p>
-          <button
-            type="button"
-            className="dsh-owner-access-revoke"
-            disabled={revoking}
-            onClick={() => {
-              void pollerRef.current?.revoke()
-            }}
-            onKeyDown={dismissOnEscape}
-          >
-            {revoking ? translate('details.revoking') : translate('details.revoke')}
-          </button>
         </div>
       )}
     </div>
@@ -807,6 +1137,34 @@ export function OwnerAccessDock({
 
 export function apply(ctx: ClientContext): void {
   ctx.effect?.(() => ctx.locale.register(NS, { en: EN, ru: RU }), 'session tools: dictionaries')
+  const resolveWorkspaceNavigation = ():
+    | { openSession: (sessionId: string) => void }
+    | undefined => {
+    const workspace = typeof ctx.get === 'function' ? ctx.get('uiWorkspace') : undefined
+    if (typeof workspace !== 'object' || workspace === null) return undefined
+    const open = (workspace as { openSession?: unknown }).openSession
+    if (typeof open !== 'function') return undefined
+    const callOpen = open as (this: unknown, sessionId: string) => void
+    return {
+      openSession: (targetSessionId: string) => {
+        callOpen.call(workspace, targetSessionId)
+      },
+    }
+  }
+  const resolveSessionTitle = (targetSessionId: string): string | undefined => {
+    const sessions = typeof ctx.get === 'function' ? ctx.get('sessions') : undefined
+    const list = (
+      sessions as
+        | {
+            readonly list?: {
+              getSnapshot?: () => { readonly byId?: Record<string, { readonly title?: unknown }> }
+            }
+          }
+        | undefined
+    )?.list
+    const title = list?.getSnapshot?.()?.byId?.[targetSessionId]?.title
+    return typeof title === 'string' && title.trim() !== '' ? title : undefined
+  }
   const registerComposer = (): (() => void) =>
     ctx.slots.register(
       {
@@ -828,7 +1186,14 @@ export function apply(ctx: ClientContext): void {
         id: 'dsh-studio-session-tools-owner-access',
         order: 40,
         locale: NS,
-        inject: (sessionId: string) => ({ sessionId }),
+        inject: (sessionId: string) => {
+          const navigation = resolveWorkspaceNavigation()
+          return {
+            sessionId,
+            ...(navigation === undefined ? {} : { openSession: navigation.openSession }),
+            resolveSessionTitle,
+          }
+        },
       } as never,
       OwnerAccessDock as never,
     )
