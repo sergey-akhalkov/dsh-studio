@@ -37,26 +37,36 @@ While a Raft majority exists, a capability owner SHALL follow the active Raft le
 
 ### Requirement: Timeout-based emergency activation
 
-Each multi-voter voter SHALL measure authenticated contact with the capability owner and peer voters, starting the timer at startup without contact. After the configurable timeout (default five minutes) a permitted voter MAY activate emergency ownership; the current Raft owner losing quorum stops control-plane authority immediately and waits the timeout. The timeout MUST NOT weaken Raft quorum or grant unrelated capabilities.
+Each multi-voter voter SHALL start a quorum-absence timer when no active quorum leader is observed, or at startup before one exists. Only authenticated contact with an active quorum leader cancels it; peer contact only informs candidate selection and MUST NOT reset it. After the timeout (default five minutes) a permitted voter MAY activate emergency ownership; a Raft owner losing quorum stops control-plane authority immediately and waits the timeout. The timeout MUST NOT weaken Raft quorum.
 
 #### Scenario: Absence timeout starts emergency activation
 
-- **WHEN** a permitted multi-voter cluster has no successful authenticated contact between its voters or owner for longer than the timeout
+- **WHEN** a permitted multi-voter cluster has no active quorum leader for longer than the timeout
 - **THEN** the available voter starts emergency capability preparation
+
+#### Scenario: Connected minority keeps the timer running
+
+- **WHEN** two voters of a five-voter cluster reach each other but cannot form a majority and no active quorum leader appears for longer than the timeout
+- **THEN** both keep the quorum-absence timer and select one emergency owner by priority, and the lower-priority voter yields
+
+#### Scenario: Peer contact does not reset the timer
+
+- **WHEN** permitted voters exchange authenticated emergency candidates while no active quorum leader exists
+- **THEN** the quorum-absence timer continues and emergency activation is not postponed indefinitely by peer contact
 
 #### Scenario: Follower goes offline while the owner stays up
 
-- **WHEN** a follower is unavailable and the current owner loses its Raft lease for longer than the timeout
+- **WHEN** a follower is unavailable and the current owner has no active quorum leader for longer than the timeout
 - **THEN** control-plane authority stops immediately and the owner may activate emergency capability ownership only after the timeout
 
 #### Scenario: Cold start with one voter
 
-- **WHEN** one voter of a permitted multi-voter cluster starts with no authenticated peer contact
+- **WHEN** one voter of a permitted multi-voter cluster starts with no authenticated active quorum leader
 - **THEN** it waits the full timeout from startup before activating emergency capability ownership
 
 #### Scenario: Short outage stays normal
 
-- **WHEN** the owner or peers respond again before the timeout expires
+- **WHEN** an active quorum leader responds again before the timeout expires
 - **THEN** no emergency ownership is activated
 
 #### Scenario: Emergency owner still restores before serving
