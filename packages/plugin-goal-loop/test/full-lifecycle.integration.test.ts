@@ -31,6 +31,12 @@ import * as ToolGoal from '@deepseek-ai/dsh-tool-goal'
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it } from 'vitest'
+import { apply as applyDependencies } from '../../plugin-dependencies/src/host/index.js'
+import {
+  FakeSchedule,
+  fakeGit,
+  registryOf,
+} from '../../plugin-dependencies/test/host/fakes.js'
 import * as GoalLoop from '../src/host/index.js'
 
 const ROOT_A = 'root-a' as SessionId
@@ -340,6 +346,7 @@ async function mountHost(
   shared: SharedState,
   ctxRef: { ctx: Context },
   script: ReturnType<typeof makeScript>,
+  schedule?: unknown,
 ): Promise<{ ctx: Context; generation: number }> {
   const ctx = new Context()
   contexts.push(ctx)
@@ -361,9 +368,8 @@ async function mountHost(
   await ctx.plugin(CommandGoal)
   await ctx.plugin(GoalRoundDriver)
   await ctx.plugin(GoalLoop)
-  ;(ctx.provide as unknown as (name: string, value: unknown) => unknown)('schedule', {
-    view: async ({ id }: { readonly id: string }) => ({ id, target: { kind: 'new' } }),
-  })
+  if (schedule !== undefined)
+    ;(ctx.provide as unknown as (name: string, value: unknown) => unknown)('schedule', schedule)
   installValidator(ctx, shared.validatorCalls, generation)
   ;(ctx.provide as unknown as (name: string, value: unknown) => unknown)('sessionPersistence', {
     flush: async () => undefined,
@@ -897,7 +903,9 @@ describe('full goal lifecycle over real DSH services', () => {
       if (index === 3) return textChunks('Goal completed.')
       throw new Error(`unexpected request ${String(index)}`)
     }
-    const first = await mountHost(shared, ctxRef, scheduleScript)
+    const first = await mountHost(shared, ctxRef, scheduleScript, {
+      view: async ({ id }: { readonly id: string }) => ({ id, target: { kind: 'new' } }),
+    })
     const root = await addRoot(first.ctx, workspace, scheduleRoot)
     const occurrence = '2026-12-30T13:14:57.106Z'
     const effectCount = (agent: Agent): number =>
@@ -919,7 +927,9 @@ describe('full goal lifecycle over real DSH services', () => {
     await sessions.flush(root.session).catch(() => false)
     await disposeContext(first.ctx)
 
-    const second = await mountHost(shared, ctxRef, scheduleScript)
+    const second = await mountHost(shared, ctxRef, scheduleScript, {
+      view: async ({ id }: { readonly id: string }) => ({ id, target: { kind: 'new' } }),
+    })
     const resumed = await second.ctx.agents.resume({
       resumeSessionId: scheduleRoot,
       agentOptions: { provider: 'scripted', model: 'test' },
@@ -936,4 +946,91 @@ describe('full goal lifecycle over real DSH services', () => {
     expect(effectCount(restored)).toBe(1)
     expect(snapshotGoal(second.ctx.goals.get(restored))).toEqual(goalBefore)
   })
+
+  it('runs an admitted Dependencies occurrence through the real goal driver and standard round', async () => {
+    const workspace = mkdtempSync(join(tmpdir(), 'dsh-goal-loop-dependencies-'))
+    tempDirs.push(workspace)
+    const scheduleRoot = 'root-dependencies' as SessionId
+    const shared: SharedState = {
+      generation: 0,
+      counts: new Map(),
+      requests: [],
+      validatorCalls: [],
+    }
+    const ctxRef = { ctx: undefined as unknown as Context }
+    const script = (
+      _options: GenerateOptions,
+      index: number,
+      ctx: Context,
+    ): readonly StreamChunk[] => {
+      if (index === 0) return toolCallChunks('call-admit', 'dependencies_admit', '{}')
+      if (index === 1)
+        return toolCallChunks(
+          'call-finish',
+          'dependencies_finish',
+          JSON.stringify({ outcome: 'completed', summary: 'done' }),
+        )
+      if (index === 2) return textChunks('Maintenance finished.')
+      if (index === 3) {
+        const goal = ctx.goals.get(ctx.agents.get(scheduleRoot) as Agent)
+        if (goal === undefined) throw new Error('dependencies goal missing')
+        return toolCallChunks(
+          'call-dependencies-complete',
+          'update_goal',
+          JSON.stringify({ goal_id: goal.id, revision: goal.revision, action: 'complete' }),
+        )
+      }
+      if (index === 4) return textChunks('Goal completed.')
+      throw new Error(`unexpected dependencies request ${String(index)}`)
+    }
+    const fakeSchedule = new FakeSchedule()
+    const host = await mountHost(shared, ctxRef, script, fakeSchedule)
+    const { ctx } = host
+    const stateDir = join(workspace, 'dependencies-state')
+    const options = {
+      stateDir,
+      now: () => Date.parse('2026-12-28T09:05:00.000Z'),
+      timeZone: 'UTC',
+      git: fakeGit({
+        [workspace]: { git: true, remote: 'https://github.com/Org/RepoA.git' },
+      }),
+      log: () => undefined,
+      reconcileIntervalMs: 0,
+    }
+    ;(ctx.provide as unknown as (name: string, value: unknown) => unknown)(
+      'workspaceRegistry',
+      registryOf([{ id: 'ws-a', title: 'Repo A', path: workspace }]),
+    )
+    applyDependencies(
+      ctx as never,
+      { remoteAgentsStateDir: join(workspace, 'remote-agents') },
+      options as never,
+    )
+    await waitFor(() => fakeSchedule.tasks.length === 1)
+    const task = fakeSchedule.tasks[0]
+    if (task === undefined) throw new Error('dependencies task missing')
+    const root = await addRoot(ctx, workspace, scheduleRoot)
+    const anchor = '2026-12-28T09:00:00.000Z'
+    fakeSchedule.deliver(task.id, {
+      scheduledAt: anchor,
+      targetSessionId: scheduleRoot,
+      messageId: 'msg-dependencies',
+    })
+    root.followup(scheduleMessage(task.id, anchor, task.prompt))
+    await waitFor(() => ctx.goals.get(root)?.phase === 'complete', 10_000)
+    await root.whenIdle().catch(() => undefined)
+    expect(shared.counts.get(scheduleRoot)).toBeGreaterThanOrEqual(5)
+    expect(ctx.goals.get(root)?.phase).toBe('complete')
+    if (ctx.goals.get(root) === undefined) throw new Error('expected dependencies goal')
+    expect(goalCreations(root)).toHaveLength(1)
+    const results = toolResults(root)
+    expect(results.find((result) => result.callId === 'call-finish')).toMatchObject({
+      name: 'dependencies_finish',
+      isError: false,
+    })
+    expect(results.find((result) => result.callId === 'call-dependencies-complete')).toMatchObject({
+      name: 'update_goal',
+      isError: false,
+    })
+  }, 30_000)
 })
