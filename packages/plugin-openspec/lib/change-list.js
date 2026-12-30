@@ -510,8 +510,8 @@ export function changePhase(change) {
     if (delivery?.mode === 'record') {
         const { record, planMerge } = delivery;
         const allTasks = change.completedTasks >= change.totalTasks;
-        if (record.implementationPr?.state === 'merged' && allTasks)
-            return 'complete';
+        if (record.implementationPr?.state === 'merged')
+            return allTasks ? 'complete' : 'planning';
         if (record.planPr?.state !== 'merged' ||
             planMerge !== 'current' ||
             change.reviewState !== 'pass') {

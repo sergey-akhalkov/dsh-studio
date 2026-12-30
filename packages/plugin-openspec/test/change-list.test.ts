@@ -5,6 +5,7 @@ import { basename, dirname, join, sep } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { readWorkspaceChangeHeader } from '../src/host/change-detail.ts'
 import {
+  changePhase,
   commitFor,
   commitWebBase,
   GIT_MAX_OUTPUT_BYTES,
@@ -20,6 +21,7 @@ import {
   TIMEOUT_MESSAGE,
 } from '../src/host/change-list.ts'
 import { invalidateOpenSpecCli, withOpenSpecCli } from '../src/host/cli-context.ts'
+import type { DeliveryFact } from '../src/host/delivery-record.ts'
 import { CHANGES_ROUTE, registerChangeRoute, SPECS_ROUTE } from '../src/host/index.ts'
 import { ReviewGate } from '../src/host/review-gate.ts'
 import { readStable, WorkspaceReads } from '../src/host/workspace-reads.ts'
@@ -526,6 +528,35 @@ describe('openspec change list', () => {
     ])
     expect(list.archived[0]?.phase).toBe('archived')
     expect(list.counts).toEqual({ active: 4, archived: 1, capabilities: 0 })
+  })
+
+  it('keeps delivery phases ready or applying only before the implementation PR merges', () => {
+    const record = (implementationPr?: {
+      url: string
+      state: 'open' | 'merged'
+      mergeCommit?: string
+    }): DeliveryFact => ({
+      mode: 'record',
+      planMerge: 'current',
+      record: {
+        schema: 1,
+        planPr: { url: 'https://github.com/o/r/pull/1', state: 'merged', mergeCommit: 'abcdef0' },
+        ...(implementationPr === undefined ? {} : { implementationPr }),
+      },
+    })
+    const base = { archived: false, totalTasks: 2, reviewState: 'pass' as const }
+    const open = record({ url: 'https://github.com/o/r/pull/2', state: 'open' })
+    const merged = record({
+      url: 'https://github.com/o/r/pull/2',
+      state: 'merged',
+      mergeCommit: 'abcdef1',
+    })
+    expect(changePhase({ ...base, completedTasks: 0, delivery: record() })).toBe('ready-to-apply')
+    expect(changePhase({ ...base, completedTasks: 1, delivery: open })).toBe('applying')
+    expect(changePhase({ ...base, completedTasks: 2, delivery: open })).toBe('applying')
+    expect(changePhase({ ...base, completedTasks: 0, delivery: merged })).toBe('planning')
+    expect(changePhase({ ...base, completedTasks: 1, delivery: merged })).toBe('planning')
+    expect(changePhase({ ...base, completedTasks: 2, delivery: merged })).toBe('complete')
   })
 
   it('keeps the active changes array free of archived rows', async () => {
