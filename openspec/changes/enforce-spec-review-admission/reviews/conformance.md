@@ -425,6 +425,11 @@ behavior remains in force and is covered by the earlier matrix and the final gat
   output stays serial), with `vitest` life-line/panel 265 passed and rulebook/budget/skill 33 passed;
   guidance is **11263 ≤ 11264 bytes**. Generated outputs refresh in `aaa73df06` (932 files, 27
   plugins).
+- **Final base refresh**: fresh `origin/main` rc124 (`4cabd98a2`) was merged at
+  `87e19df5e6c3d0120f4e3f212faf0f82ad26fb40` after captures; main-only OpenSpec changes are a
+  formatting change in `src/host/index.ts` and package version/dependency updates, so the client,
+  guidance, tests and live evidence remain applicable. The final gate and integration review cover
+  `87e19df5e` plus evidence docs.
 - **Lane review**: fresh read-only `lane4-reviewer-stages-3` returned **PASS** at `2a0d2ccd8`
   (`reviews/lane-4.md`); generated outputs, live evidence and integration review were outside that
   code-delta lane review.

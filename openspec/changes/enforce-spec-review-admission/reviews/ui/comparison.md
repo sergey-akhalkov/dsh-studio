@@ -15,8 +15,12 @@
 - **Final audited tree**: source `81e0f36cca81adb36b0dd9b0c46bee974e02b4bf` plus guidance fixes
   `4e95f6195ca92968f5e511f42505ca1ecffef86c` and
   `2a0d2ccd8eb248993243b039f390349f9d153b13`; generated outputs
-  `aaa73df06ec148ba74f588270674e5b6cd463cef` on merged fresh `origin/main`
-  (`dd975d50df4dfbdab2205de3830a10cc0299bcba`, merging `eb78eab4d`).
+  `aaa73df06ec148ba74f588270674e5b6cd463cef`. Fresh `origin/main` rc123 (`eb78eab4d`) was
+  merged at `dd975d50d` before the captures; fresh `origin/main` rc124 (`4cabd98a2`) was merged at
+  `87e19df5e6c3d0120f4e3f212faf0f82ad26fb40` after the captures. Main's only OpenSpec source
+  change is formatting in `src/host/index.ts` plus package version/dependency updates, with no
+  client/guidance change, so the captures remain final-tree visual evidence and the final gate and
+  integration review cover `87e19df5e` plus evidence docs.
 - **Evidence**: sanitized live captures in `reviews/ui/captures/` (17 PNGs) and the 14-frame GIF
   `reviews/ui/final-life-line.gif` (1200×910, 22.4 s, 1.2 MB). Browser chrome and tokens are not in
   the captures.
