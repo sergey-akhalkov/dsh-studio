@@ -470,6 +470,7 @@ describe('SessionSpawnAuthority', () => {
         expiresAt: 100_000,
       }),
     )
+    const activeIds: string[] = []
     for (const requestId of ['child-a', 'child-b']) {
       const reserved = authority.reserveSpawn({
         callerSessionId: 's1',
@@ -480,7 +481,9 @@ describe('SessionSpawnAuthority', () => {
       })
       if (reserved.kind !== 'reserved') throw new Error('expected reservation')
       authority.completeSpawn(requestId, { outcome: 'accepted' })
+      activeIds.push(reserved.reservation.sessionId)
     }
+    authority.syncActiveChildren('s1', activeIds)
     expect(() =>
       authority.reserveSpawn({
         callerSessionId: 's1',

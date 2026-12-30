@@ -443,6 +443,7 @@ export class SessionToolsHost implements RootSessionToolsService {
   }
 
   private async activeChildren(callerSessionId: string): Promise<number> {
+    const baseVersion = this.authority.childrenVersion()
     const childIds = new Set(
       this.authority.lineageChildren(callerSessionId).map((record) => record.sessionId),
     )
@@ -471,17 +472,17 @@ export class SessionToolsHost implements RootSessionToolsService {
       }
     }
     if (!observed) return childIds.size
-    let active = 0
     const remoteChildren = new Set(
       this.authority
         .lineageChildren(callerSessionId)
         .filter((record) => record.nodeId !== 'local')
         .map((record) => record.sessionId),
     )
-    for (const sessionId of childIds) {
-      if (remoteChildren.has(sessionId) || live.has(sessionId)) active += 1
-    }
-    return active
+    const activeIds = [...childIds].filter(
+      (sessionId) => remoteChildren.has(sessionId) || live.has(sessionId),
+    )
+    this.authority.syncActiveChildren(callerSessionId, activeIds, baseVersion)
+    return activeIds.length
   }
 
   async sessionBinding(sessionId: string): Promise<

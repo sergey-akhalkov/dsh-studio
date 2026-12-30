@@ -367,17 +367,24 @@ describe('SessionToolsHost', () => {
 
   it('counts existing managed idle children against the active quota', async () => {
     const h = makeHarness({ overrides: { maxActiveChildren: 1, maxTotalSpawns: 3 } })
+    const firstChild = await h.host.spawn('caller', {
+      workspaceId: 'ws1',
+      requestId: 'idle-child-1',
+    })
+    expect(firstChild.outcome).toBe('accepted')
+    await expect(
+      h.host.spawn('caller', { workspaceId: 'ws1', requestId: 'idle-child-2' }),
+    ).rejects.toMatchObject({ code: 'quota-exhausted' })
+    h.sessionRecords.delete(firstChild.sessionId)
+    h.workspaceBySession.delete(firstChild.sessionId)
     expect(
       (
         await h.host.spawn('caller', {
           workspaceId: 'ws1',
-          requestId: 'idle-child-1',
+          requestId: 'idle-child-3',
         })
       ).outcome,
     ).toBe('accepted')
-    await expect(
-      h.host.spawn('caller', { workspaceId: 'ws1', requestId: 'idle-child-2' }),
-    ).rejects.toMatchObject({ code: 'quota-exhausted' })
   })
 
   it('serializes concurrent active-quota reservations and treats generic remote errors as unknown', async () => {

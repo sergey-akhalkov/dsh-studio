@@ -249,6 +249,9 @@ export class SessionSpawnAuthority {
     grants = new Map();
     requests = new Map();
     lineages = new Map();
+    activeChildrenByCaller = new Map();
+    childVersions = new Map();
+    childVersion = 0;
     policies = new Map();
     policyStoreError;
     guardActive = false;
@@ -433,6 +436,20 @@ export class SessionSpawnAuthority {
     viewOf(grant) {
         return grantView(grant, this.reservedCount(grant.sessionId));
     }
+    childrenVersion() {
+        return this.childVersion;
+    }
+    syncActiveChildren(callerSessionId, activeSessionIds, baseVersion) {
+        const active = new Set(activeSessionIds);
+        const current = this.activeChildrenByCaller.get(callerSessionId);
+        if (baseVersion !== undefined && current !== undefined) {
+            for (const sessionId of current) {
+                if ((this.childVersions.get(sessionId) ?? 0) > baseVersion)
+                    active.add(sessionId);
+            }
+        }
+        this.activeChildrenByCaller.set(callerSessionId, active);
+    }
     grant(input) {
         const normalized = this.normalizedGrant(input);
         const grant = {
@@ -544,7 +561,8 @@ export class SessionSpawnAuthority {
         grant.spawnTimes.splice(0, grant.spawnTimes.findIndex((time) => time > now - 60_000) === -1
             ? grant.spawnTimes.length
             : grant.spawnTimes.findIndex((time) => time > now - 60_000));
-        const activeChildren = Math.max(input.activeChildren, this.lineageChildren(callerSessionId).length);
+        const tracked = this.activeChildrenByCaller.get(callerSessionId);
+        const activeChildren = tracked === undefined ? input.activeChildren : Math.max(input.activeChildren, tracked.size);
         if (activeChildren + this.reservedCount(callerSessionId) >= grant.maxActiveChildren) {
             throw new SessionToolsError('quota-exhausted', 'the active-children limit is exhausted');
         }
@@ -629,6 +647,16 @@ export class SessionSpawnAuthority {
                 createdAt: now,
             };
             this.lineages.set(sessionId, lineage);
+            if (grant !== undefined) {
+                let active = this.activeChildrenByCaller.get(record.callerSessionId);
+                if (active === undefined) {
+                    active = new Set();
+                    this.activeChildrenByCaller.set(record.callerSessionId, active);
+                }
+                active.add(sessionId);
+                this.childVersion += 1;
+                this.childVersions.set(sessionId, this.childVersion);
+            }
             let childCanSpawn = false;
             const childPolicy = record.childPolicy !== undefined && grant !== undefined
                 ? clampChildPolicy(record.childPolicy, grant.expiresAt)
@@ -915,5 +943,7 @@ export class SessionSpawnAuthority {
         this.grants.clear();
         this.requests.clear();
         this.lineages.clear();
+        this.activeChildrenByCaller.clear();
+        this.childVersions.clear();
     }
 }

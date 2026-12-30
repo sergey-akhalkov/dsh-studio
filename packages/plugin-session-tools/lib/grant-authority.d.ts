@@ -13,6 +13,9 @@ export declare class SessionSpawnAuthority {
     private readonly grants;
     private readonly requests;
     private readonly lineages;
+    private readonly activeChildrenByCaller;
+    private readonly childVersions;
+    private childVersion;
     private readonly policies;
     private policyStoreError?;
     private guardActive;
@@ -26,6 +29,8 @@ export declare class SessionSpawnAuthority {
     private revokeAllAutomationGrants;
     private reservedCount;
     private viewOf;
+    childrenVersion(): number;
+    syncActiveChildren(callerSessionId: string, activeSessionIds: readonly string[], baseVersion?: number): void;
     grant(input: OwnerGrantRequest): GrantView;
     revoke(sessionId: string): boolean;
     getGrant(sessionId: string): GrantView | undefined;
