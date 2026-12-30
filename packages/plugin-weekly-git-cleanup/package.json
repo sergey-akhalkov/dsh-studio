@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-weekly-git-cleanup",
-  "version": "11.0.0-rc137",
+  "version": "11.0.0-rc138",
   "description": "Git cleanup bootstrap: creates one reused-session Automation task for stale worktrees and branches across registered DSH workspaces, with lifecycle-coupled pause and removal",
   "license": "MIT",
   "icon": "./icon.svg",
