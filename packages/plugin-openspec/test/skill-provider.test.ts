@@ -636,7 +636,9 @@ describe('openspec plugin skills', () => {
     expect(text).toContain(
       'Approval grants no out-of-scope work; in-scope tasks need verified feasibility.',
     )
-    expect(text).toContain('Prototypes show only verified mechanisms, never impossible flows.')
+    expect(text).toContain(
+      'Prototypes show only verified mechanisms, never impossible flows behind a label',
+    )
     expect(text).toContain(
       '`design.md` records base, boundaries, mechanisms, evidence, dependencies, unresolved prerequisites and assumptions; reassess on base, scope or UX changes.',
     )
@@ -709,6 +711,15 @@ describe('openspec plugin skills', () => {
     expect(text).toContain('GIF-delivery bookkeeping changes do not stale a record')
     expect(text).toContain(
       'or comparison evidence changes, or newly added contradictory evidence, invalidate PASS and reopen the review',
+    )
+  })
+
+  it('keeps first-run interface states and worker context limits in delivery guidance', () => {
+    const text = guidance.replace(/\s+/gu, ' ')
+    expect(text).toContain('cover first-run/empty/loading/success/error states')
+    expect(text).toContain('preserve input/state')
+    expect(text).toContain(
+      'Workers get only task, owned paths, interface, constraints, verification command; no author conversation',
     )
   })
 
