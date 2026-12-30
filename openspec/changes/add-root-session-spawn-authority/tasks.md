@@ -131,7 +131,7 @@ Tracked tasks are implementation work only; planning review is recorded separate
 
 ## 3. Setup packaging and serial delivery (`packages/setup`, generated output, full gate)
 
-- [ ] 3.1 Wire the new plugin into setup generation and vendored output while keeping
+- [x] 3.1 Wire the new plugin into setup generation and vendored output while keeping
   `plugin-remote-agents` disabled by default: run `DSH_SKIP_UPDATE=1 pnpm install`,
   `DSH_SKIP_UPDATE=1 pnpm gen`, and `DSH_SKIP_UPDATE=1 pnpm build`; verify the generated setup
   patch includes `dsh-studio-session-tools` enabled, the vendored `plugin-session-tools` package is
