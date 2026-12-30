@@ -33,7 +33,7 @@ Tracked tasks are implementation work only; planning review is recorded separate
   cancelled while the submitted prompt stays queued (never completed or previous answer), and no
   approval/question decision (expected RED). Implement, run the Vitest file (expected GREEN), then
   simplify duplicate projection/error paths and rerun.
-- [x] 1.3 Implement the pinned Schedule reminder parser and owner-policy binding in
+- [ ] 1.3 Implement the pinned Schedule reminder parser and owner-policy binding in
   `src/host/automation-policy.ts`, the synchronous Host Schedule edit/delete guard (wrap the public
   Schedule service edit/delete entry point and restore it on dispose), and the `agent/pre-step`
   listener. The guard MUST durably suspend an affected owner policy before a target replacement or
@@ -105,7 +105,7 @@ Tracked tasks are implementation work only; planning review is recorded separate
   (expected RED); implement, run the same Vitest file plus
   `packages/plugin-remote-agents/test/host/api.test.ts` (expected GREEN), then remove duplicate
   proof/routing paths and rerun.
-- [x] 2.3 Add cross-plugin integration tests in
+- [ ] 2.3 Add cross-plugin integration tests in
   `packages/plugin-remote-agents/test/host/root-session-tools-integration.test.ts` that load both
   plugins, exercise local-only with Remote agents disabled, remote granted spawn/prompt/wait/stop
   across two Hosts, ungranted child refusal, a depth-limited cross-PC chain whose forwarded child
@@ -138,7 +138,7 @@ Tracked tasks are implementation work only; planning review is recorded separate
   present, Remote agents stays disabled, and `pnpm gen:check`, `pnpm validate:repo`, and `dsh.json`
   pin verification pass. Verify no generated file was hand-edited and no unrelated package version
   moved.
-- [ ] 3.2 Seam pass over the combined diff: remove duplicate grant, wait, Schedule-parser, or
+- [x] 3.2 Seam pass over the combined diff: remove duplicate grant, wait, Schedule-parser, or
   transport mechanisms without changing behavior, contracts, or tests; if code changes, refresh the
   affected lane reviews and rerun their checks. Verify by diff inspection and affected Vitest runs;
   record the result in the integration review.
@@ -147,7 +147,7 @@ Tracked tasks are implementation work only; planning review is recorded separate
   delta requirement and scenario, every proposal goal, the full-lifecycle multi-session load
   scenario, and the no-UI/no-remote-agents boundary to source, tests, commands, and observed
   results; fix any gap before proceeding.
-- [ ] 3.4 Run the full gate on the pinned tree with `DSH_SKIP_UPDATE=1`: `pnpm check`,
+- [x] 3.4 Run the full gate on the pinned tree with `DSH_SKIP_UPDATE=1`: `pnpm check`,
   `pnpm gen:check`, `pnpm validate:repo`, `pnpm build`, `pnpm verify:changed`, and
   `git diff --exit-code`; verify `dsh.json` still pins `0.4.0-rc.1` and no DSH dependency pin moved.
   Fix failures and rerun affected checks until every gate passes; record commands/results in the
@@ -157,7 +157,7 @@ Tracked tasks are implementation work only; planning review is recorded separate
   failure paths, and preservation of board/native UI/workspace boundaries; record verdict and
   closure in `openspec/changes/add-root-session-spawn-authority/reviews/integration-review.md`.
   Verify the record is PASS with no gap rows.
-- [ ] 3.6 GIF pass: this change has no visible Client UI behavior, so record why a GIF is not
+- [x] 3.6 GIF pass: this change has no visible Client UI behavior, so record why a GIF is not
   applicable in the integration review; verify the statement is present and no stale visual
   artifact is presented as current.
 - [ ] 3.7 Before opening the PR, fetch `origin/main`, merge or rebase it into the working branch,
