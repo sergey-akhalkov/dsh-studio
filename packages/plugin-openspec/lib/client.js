@@ -1676,6 +1676,7 @@ window.__ModuleLoader__.load({
       "review.reviewing": "Review running",
       "review.pass": "PASS",
       "review.passCopy": "Current independent spec review PASS; the plan is open and Apply is enabled.",
+      "review.completeCopy": "Current independent spec review PASS; all tasks are complete, so Archive is available.",
       "review.stale": "Review stale",
       "review.findingsState": "FINDINGS",
       "review.unavailable": "Review not completed",
@@ -4585,7 +4586,9 @@ window.__ModuleLoader__.load({
             /* @__PURE__ */ (0, import_jsx_runtime.jsx)("li", { children: t("review.independent") }),
             /* @__PURE__ */ (0, import_jsx_runtime.jsx)("li", { children: t("review.access") })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-openspec-gate-copy", children: t(reviewPass ? "review.passCopy" : "review.locked") }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-openspec-gate-copy", children: t(
+            reviewPass ? complete ? "review.completeCopy" : "review.passCopy" : "review.locked"
+          ) }),
           findings === null ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-openspec-gate-findings", children: [
             /* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: t("review.findings") }),
             /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { children: findings })
@@ -6116,9 +6119,9 @@ window.__ModuleLoader__.load({
       flex-direction: column;
       gap: 8px;
       padding: 12px;
-      border: 1px solid var(--dsw-alias-border-default);
-      border-radius: var(--dsw-alias-radius-m);
-      background: var(--dsw-alias-bg-subtle);
+      border: 1px solid var(--dsw-alias-border-l2);
+      border-radius: var(--dsw-radius-md);
+      background: var(--dsw-alias-bg-layer-1);
     }
     .dsh-openspec-gate-head,
     .dsh-openspec-lifeline-head,
@@ -6136,8 +6139,8 @@ window.__ModuleLoader__.load({
     }
     .dsh-openspec-gate-steps {
       display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
+      flex-direction: column;
+      gap: 4px;
       margin: 0;
       padding-left: 18px;
       color: var(--dsw-alias-label-secondary);
@@ -6158,8 +6161,8 @@ window.__ModuleLoader__.load({
     }
     .dsh-openspec-locked {
       padding: 16px 12px;
-      border: 1px dashed var(--dsw-alias-border-default);
-      border-radius: var(--dsw-alias-radius-m);
+      border: 1px dashed var(--dsw-alias-border-l2);
+      border-radius: var(--dsw-radius-md);
     }
     .dsh-openspec-lifeline {
       display: flex;
@@ -6168,9 +6171,9 @@ window.__ModuleLoader__.load({
       box-sizing: border-box;
       margin: 0 12px 6px;
       padding: 8px 12px;
-      border: 1px solid var(--dsw-alias-border-default);
-      border-radius: var(--dsw-alias-radius-m);
-      background: var(--dsw-alias-bg-subtle);
+      border: 1px solid var(--dsw-alias-border-l2);
+      border-radius: var(--dsw-radius-md);
+      background: var(--dsw-alias-bg-layer-1);
       color: var(--dsw-alias-label-primary);
       font-size: 12px;
     }
@@ -6188,8 +6191,27 @@ window.__ModuleLoader__.load({
     .dsh-openspec-lifeline-badge {
       padding: 1px 6px;
       border-radius: 999px;
-      background: var(--dsw-alias-bg-muted);
+      background: var(--dsw-alias-bg-module-platform);
       color: var(--dsw-alias-label-secondary);
+    }
+    .dsh-openspec-lifeline-ready .dsh-openspec-lifeline-badge,
+    .dsh-openspec-lifeline-implementation .dsh-openspec-lifeline-badge,
+    .dsh-openspec-lifeline-verification .dsh-openspec-lifeline-badge,
+    .dsh-openspec-lifeline-done .dsh-openspec-lifeline-badge {
+      color: var(--dsw-alias-state-success-primary);
+    }
+    .dsh-openspec-lifeline-findings .dsh-openspec-lifeline-badge {
+      color: var(--dsw-alias-state-error-primary);
+    }
+    .dsh-openspec-lifeline-pending .dsh-openspec-lifeline-badge,
+    .dsh-openspec-lifeline-stale .dsh-openspec-lifeline-badge,
+    .dsh-openspec-lifeline-unavailable .dsh-openspec-lifeline-badge,
+    .dsh-openspec-lifeline-draft .dsh-openspec-lifeline-badge,
+    .dsh-openspec-lifeline-cancelled .dsh-openspec-lifeline-badge {
+      color: var(--dsw-alias-state-warn-primary);
+    }
+    .dsh-openspec-lifeline-reviewing .dsh-openspec-lifeline-badge {
+      color: var(--dsw-alias-state-business-primary);
     }
     .dsh-openspec-lifeline-steps {
       display: flex;
@@ -6204,15 +6226,18 @@ window.__ModuleLoader__.load({
       color: var(--dsw-alias-label-tertiary);
     }
     .dsh-openspec-life-done {
-      color: var(--dsw-alias-label-secondary);
+      color: var(--dsw-alias-state-success-primary);
     }
     .dsh-openspec-life-active {
       color: var(--dsw-alias-label-primary);
       font-weight: 600;
     }
-    .dsh-openspec-life-warn,
+    .dsh-openspec-life-warn {
+      color: var(--dsw-alias-state-warn-primary);
+      font-weight: 600;
+    }
     .dsh-openspec-life-bad {
-      color: var(--dsw-alias-label-warning);
+      color: var(--dsw-alias-state-error-primary);
       font-weight: 600;
     }
     .dsh-openspec-lifeline-status p {
@@ -6223,16 +6248,21 @@ window.__ModuleLoader__.load({
     }
     .dsh-openspec-lifeline-action {
       padding: 2px 8px;
-      border: 1px solid var(--dsw-alias-border-default);
-      border-radius: var(--dsw-alias-radius-s);
+      border: 1px solid var(--dsw-alias-border-l2);
+      border-radius: var(--dsw-radius-sm);
       background: transparent;
       color: var(--dsw-alias-label-primary);
       cursor: pointer;
       font: inherit;
     }
     .dsh-openspec-lifeline-primary {
-      background: var(--dsw-alias-bg-inverse);
-      color: var(--dsw-alias-label-inverse);
+      background: var(--dsw-alias-button-primary-fill);
+      color: var(--dsw-alias-label-primary-foreground);
+    }
+    @media (hover: hover) {
+      .dsh-openspec-lifeline-primary:hover {
+        background: var(--dsw-alias-button-primary-hover);
+      }
     }
     `;
     return module.exports;
