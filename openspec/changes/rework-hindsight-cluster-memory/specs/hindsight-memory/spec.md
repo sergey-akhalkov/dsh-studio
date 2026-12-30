@@ -580,6 +580,214 @@ Global Hindsight settings, backup remote, schedule, timeout, and provider/model 
 - **WHEN** a node lacks required settings, credentials, runtime, or repository state
 - **THEN** it is not reported ready for memory ownership
 
+### Requirement: Hindsight settings contract
+
+Hindsight SHALL replicate non-secret settings in namespace `hindsight-memory` version 1: `remote.url`, `remote.branch`, `backup.scheduleMinutes` (`5|15|60`), `llm.provider`, `llm.model`, `failover.absenceTimeoutMs`, and `outage.escalationThresholdMs`. Owner-authorized changes MUST validate the complete object and create a new revision. Unknown fields, secrets, local paths, invalid URLs/branches, unsupported schedules, or non-positive timeouts MUST be rejected without changing effective settings.
+
+#### Scenario: Valid Hindsight revision reaches new nodes
+
+- **WHEN** the owner saves a valid Hindsight settings object
+- **THEN** a new revision is recorded and later-joined nodes receive that same effective object
+
+#### Scenario: Invalid settings are rejected atomically
+
+- **WHEN** an update has an invalid remote URL, invalid branch, unsupported schedule, or non-positive timeout
+- **THEN** no field of the effective settings changes and no new revision is recorded
+
+#### Scenario: Secret field is submitted as setting
+
+- **WHEN** an update includes an API key, Git token, or credential record in the Hindsight settings object
+- **THEN** the update is rejected and the value is absent from cluster state and snapshots
+
+#### Scenario: Machine-local values remain outside cluster state
+
+- **WHEN** runtime paths, activation home, mirror path, or private port are reported for a node
+- **THEN** they stay local and are not present in the replicated Hindsight settings object
+
+#### Scenario: Stale revision does not overwrite newer settings
+
+- **WHEN** a save carries an older settings revision
+- **THEN** the write is rejected, newer settings are returned, and the local draft is retained for review
+
+#### Scenario: Standalone keeps an equivalent local shape
+
+- **WHEN** no Remote Agents cluster is configured
+- **THEN** Hindsight may run standalone with machine-local non-secret settings and no Git remote or owner proof, and once a cluster is configured cluster policy applies with no standalone fallback
+
+### Requirement: Hindsight Settings section states
+
+The plugin SHALL register a DSH Settings section labeled “Hindsight memory” independently of Remote Agents. It MUST show loading, standalone, first-run, ready, remote-outage, restore-blocked, and read-only states from Host status and MUST NOT show Ready before the Host verifies readiness. Standalone MUST show local memory without requiring a Git remote; non-owners MUST see read-only settings with the reason.
+
+#### Scenario: Section is available without Remote Agents
+
+- **WHEN** the Hindsight plugin is enabled on a standalone PC
+- **THEN** Settings shows Hindsight memory with local memory health and no Git-remote setup blocker
+
+#### Scenario: Status is loading or unavailable
+
+- **WHEN** Host status has not arrived or the status request fails
+- **THEN** the page shows a checking or unavailable state with retry and never an optimistic Ready or write-enabled controls
+
+#### Scenario: Configured cluster is not initialized
+
+- **WHEN** the configured cluster has no published generation
+- **THEN** the page shows Not set up with Set up cluster memory, Open credentials, how setup works, and that existing memory on other PCs is not merged automatically
+
+#### Scenario: Ready page describes durability and ownership
+
+- **WHEN** the Host reports a healthy writer and current remote generation
+- **THEN** the page shows Ready, writer, last complete backup, mirror state, full backed-up contents, the two-voter failover note, and Back up now, Reconfigure, and Open credentials
+
+#### Scenario: Non-owner sees read-only status
+
+- **WHEN** a non-owner opens Hindsight memory for a configured cluster
+- **THEN** status is visible, mutations and initialization are unavailable, and the page explains that the owner must change cluster settings
+
+### Requirement: Three-step cluster memory wizard
+
+For a configured cluster, setup and reconfiguration SHALL use a three-step Repository → Credentials → Initialize/Save wizard. Repository fields MUST validate URL, branch, and schedule inline and preserve input across errors, retries, Back navigation, and credential-sheet detours. Continue MUST remain unavailable until both required credentials are reported Configured. Cancel MUST leave saved settings and memory unchanged.
+
+#### Scenario: Invalid repository values stay in step one
+
+- **WHEN** the owner continues with an empty repository URL, a local path, an invalid branch, or an unsupported schedule
+- **THEN** an inline error names the cause, the wizard stays on Repository, and every entered value is retained
+
+#### Scenario: Missing credentials block Continue
+
+- **WHEN** either required credential is Not configured or unreadable
+- **THEN** the Credentials step disables Continue, identifies what is missing, and keeps the repository details while the credential dialog is used
+
+#### Scenario: Summary requires verified inputs
+
+- **WHEN** both credentials are Configured and the repository values are valid
+- **THEN** Continue opens the summary with repository, branch, schedule, full backup contents, and credential readiness, and Back returns without losing values
+
+#### Scenario: Reconfigure keeps memory available
+
+- **WHEN** the owner opens Reconfigure, reviews prefilled values, and selects Save changes
+- **THEN** the Host verifies and commits the new revision while current memory stays available, and Cancel returns to the unchanged status page
+
+#### Scenario: Save failure preserves the draft
+
+- **WHEN** verification or the settings write fails or conflicts
+- **THEN** the wizard remains open with the draft preserved, shows the cause and next action, disables duplicate submission while busy, and effective settings and memory remain unchanged
+
+### Requirement: Explicit initialization from Settings
+
+The Initialize memory action SHALL submit one explicit owner-authorized bootstrap request and show progress until Host verification completes. Memory MUST open only after the first complete generation is published and verified; failure MUST report cause and next action without opening an empty database. If the remote already has a valid generation, the action MUST restore it; no page load, retry, or automatic activation may initialize.
+
+#### Scenario: Viewing the wizard does not initialize
+
+- **WHEN** the owner opens first-run setup or reaches the summary without activating Initialize memory
+- **THEN** no bootstrap request, instance, or generation is created
+
+#### Scenario: Successful initialization shows verified result
+
+- **WHEN** the owner activates Initialize memory on an empty reachable cluster repository
+- **THEN** the button and wizard actions are busy and disabled, the first complete generation is published and verified, and only then does the page report Ready
+
+#### Scenario: Initialization failure leaves memory closed
+
+- **WHEN** initialization cannot reach or verify the remote, credentials, runtime, or first generation
+- **THEN** the page reports the cause with a retry path, no empty database is opened, and the repository draft is retained
+
+#### Scenario: Existing generation is restored
+
+- **WHEN** the owner activates Initialize memory for a repository that already has a valid generation
+- **THEN** Hindsight restores that generation after verification instead of creating empty memory
+
+#### Scenario: Unauthorized initialization is refused
+
+- **WHEN** initialization is requested from a non-owner or without owner authority
+- **THEN** no instance or generation is started and the page states that owner authorization is required
+
+### Requirement: Write-only credentials dialog
+
+Open DSH Credentials SHALL open a dialog reporting DeepSeek API key and Git access as Configured or Not configured with cause and no secret values. It MUST accept masked write-only entry and replacement stored in DSH Credentials, reject blank input inline, clear successful input, update status, and preserve the wizard draft. Store failure MUST preserve the masked draft only in the open dialog and announce recovery; close MUST discard it.
+
+#### Scenario: Configured credentials expose no values
+
+- **WHEN** the owner opens the dialog with both credentials Configured
+- **THEN** both rows show Configured with their source, Replace actions, and no secret value, and Replace opens an empty masked input with Cancel
+
+#### Scenario: Missing credentials are enterable
+
+- **WHEN** one or both credentials are Not configured or unreadable
+- **THEN** each missing row shows its cause and a masked write-only input with Save, and no row reports Configured
+
+#### Scenario: Blank credential submission is rejected inline
+
+- **WHEN** Save is activated with an empty or whitespace-only credential
+- **THEN** an inline error appears, focus stays with that field, no credential write occurs, and status is unchanged
+
+#### Scenario: Successful save clears the secret input
+
+- **WHEN** a non-empty credential is saved through the dialog
+- **THEN** only Configured status remains, the input value is cleared and absent from DOM text, responses, logs, and backups, completion is announced, and closing returns to the same wizard step with repository values intact
+
+#### Scenario: Credential store write fails
+
+- **WHEN** the local credential store refuses or fails a write
+- **THEN** the row remains Not configured, the cause and retry guidance are shown, the masked draft stays only in the open input, and closing discards it
+
+#### Scenario: Git helper or SSH provides node-local access
+
+- **WHEN** a verified Git credential helper or SSH setup grants remote access
+- **THEN** Git access reports Configured for that node, is treated as non-exportable and local-only, and a new node needs its own helper or a delivered DSH-stored Git token before becoming ready
+
+### Requirement: Status recovery actions and feedback
+
+The page SHALL provide safe recovery actions: Check remote now and Back up locally now for backup outage; Retry restore and Review settings when restore is blocked. Each action MUST expose a busy state, prevent duplicate submission, announce success or failure, update only from Host verification, and MUST NOT open unverified or empty memory. Local backup during outage MUST queue publication rather than claim remote durability.
+
+#### Scenario: Remote check recovers publication
+
+- **WHEN** the owner selects Check remote now during a backup outage and the Host verifies the remote again
+- **THEN** the action shows busy, duplicate actions are disabled, queued publication resumes, and success is announced before the page reports Ready
+
+#### Scenario: Local backup does not claim remote durability
+
+- **WHEN** the owner selects Back up locally now while the remote is unreachable
+- **THEN** the Host queues a local generation, the page announces it will publish later, and the status remains Backup delayed with the last complete remote age
+
+#### Scenario: Restore retry succeeds or remains blocked
+
+- **WHEN** the owner selects Retry restore and verification succeeds
+- **THEN** the page reports memory restored and Ready; if verification fails, it stays Restore blocked, preserves retry and Review settings, and opens no empty database
+
+#### Scenario: Duplicate recovery action is ignored while busy
+
+- **WHEN** a recovery action is already running
+- **THEN** its controls are disabled and repeated activation cannot start a second operation
+
+### Requirement: Settings accessibility and narrow layout
+
+The Settings section and credential dialog MUST use labelled controls, keyboard operation, visible focus, modal dialog title and focus restoration, polite live announcements, and text alongside color for status. At narrow viewport widths forms MUST stack, wizard steps wrap, and actions and inputs MUST remain fully reachable without horizontal clipping. Reduced-motion preference MUST disable animation.
+
+#### Scenario: Keyboard completes the credential handoff
+
+- **WHEN** a keyboard user opens the credential dialog, edits a masked field, presses Enter to save, and closes the dialog
+- **THEN** the operation succeeds with visible focus, completion is announced, and focus returns to the invoking control
+
+#### Scenario: Validation error is announced and preserved
+
+- **WHEN** a field validation or action failure occurs
+- **THEN** inline text plus a live announcement states the cause and next action, and entered non-secret values remain
+
+#### Scenario: Narrow layout keeps primary controls visible
+
+- **WHEN** the Settings section, wizard, or credential dialog is shown at a narrow width
+- **THEN** forms use one column, wizard steps wrap, and no primary action or credential input is clipped horizontally
+
+#### Scenario: Status does not rely on color alone
+
+- **WHEN** a state is Ready, Not configured, Backup delayed, or Restore blocked
+- **THEN** its badge or icon uses text in addition to color
+
+#### Scenario: Reduced motion is respected
+
+- **WHEN** the user prefers reduced motion
+- **THEN** spinners and transitions are suppressed without hiding status text
+
 ### Requirement: Legacy data preservation and migration
 
 Upgrade MUST preserve existing Hindsight data, machine-local configuration, and isolated legacy databases; a new runtime MUST use a separate instance directory and MUST NOT silently merge or delete legacy banks. Migration MUST be explicit, backed up before runtime changes, and documented, including stopping legacy logon start.

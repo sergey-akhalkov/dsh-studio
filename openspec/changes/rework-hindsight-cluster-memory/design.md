@@ -2,7 +2,7 @@
 
 ## Context
 
-See `proposal.md` for motivation and the delta specs for behavior contracts. Today `plugin-hindsight` imports the official DSH integration, sets local connection defaults, starts an installer-provisioned `hindsight-embed` daemon, and runs a local exporter with history and attachments disabled by default. Remote Agents owns a Raft cluster with strict voter quorum, authenticated encrypted mesh RPC, and owner proofs. Telegram Bridge creates its own Raft node and Hub; without quorum the Hub checks `isActiveLeader()`, proposes state through Raft, and polls Telegram only while active. DSH already provides a local credential seam (`ctx.credentials`) backed by an owner-only file.
+See `proposal.md` for motivation and the delta specs for behavior contracts. Today `plugin-hindsight` imports the official DSH integration, sets local connection defaults, starts an installer-provisioned `hindsight-embed` daemon, and runs a local exporter with history and attachments disabled by default. Remote Agents owns a Raft cluster with strict voter quorum, authenticated encrypted mesh RPC, and owner proofs. Telegram Bridge creates its own Raft node and Hub; without quorum the Hub checks `isActiveLeader()`, proposes state through Raft, and polls Telegram only while active. DSH already provides a local credential seam (`ctx.credentials`) backed by an owner-only file. The pinned DSH 0.4.0-rc.1 client slot contract also supports plugin-registered `settings.section` and `settings.section.icon` entries, the Host `webServer` accepts same-origin routes requiring peer authentication, and `ctx.credentials` exposes `describe`/`set` for environment references plus `describeRecord`/`readRecord`/`modifyRecord`/`deleteRecord` for plugin-owned records without returning secret values to configuration UIs.
 
 ## Goals / Non-Goals
 
@@ -12,6 +12,7 @@ See `proposal.md` for motivation and the delta specs for behavior contracts. Tod
 - Plugin-owned runtime provisioning, verification, rollback, and supervision on Windows.
 - Safe normal Raft behavior for 1/2/3 voters plus the owner-approved two-voter emergency ownership and returning-node rule.
 - One remote Git memory repository, full verified generations, local clones on every PC, automatic restore and automatic conflict reconciliation.
+- A product-native Hindsight Settings section with guided first-run setup, write-only credential handoff, reconfiguration and recovery.
 - Cluster-wide settings and exportable credentials delivered to new trusted nodes.
 - The same two-voter failover rule for Telegram Hub with durable local state.
 
@@ -64,9 +65,54 @@ Text, topics, questions, approvals, and commands work through the durable emerge
 
 ### Cluster plugin services, settings, and secrets
 
-Remote Agents exposes a narrow service for leadership status/subscription, allowlisted peer RPC registration, calls to the current writer, replicated non-secret settings, capability metadata/readiness, and separate secret delivery. Non-secret global settings (remote URL/branch, schedule, timeouts, provider/model, runtime channel) are versioned per plugin namespace in replicated state; machine-local paths and ports stay local. Secret values or ciphertext bundles never enter Raft commands/state/snapshots, logs, join-admission files, or UI payloads.
+Remote Agents exposes a narrow service for leadership status/subscription, allowlisted peer RPC registration, calls to the current writer, replicated non-secret settings, capability metadata/readiness, and separate secret delivery. Non-secret global settings (remote URL/branch, schedule, timeouts, provider/model, runtime channel) are versioned per plugin namespace in replicated state; Hindsight uses namespace `hindsight-memory` schema version 1 defined below. Machine-local paths and ports stay local. Secret values or ciphertext bundles never enter Raft commands/state/snapshots, logs, join-admission files, or UI payloads.
 
 A trusted node delivers exportable credentials over authenticated encrypted mesh after approved join; each recipient stores them only in its local DSH credential record and acknowledges only a revision/hash. Offline nodes catch up on reconnect. New nodes must complete settings, secret, runtime, and verified repository preparation before reporting ready. Revocation stops later delivery but cannot erase already delivered copies, so exported Git/LLM credentials require rotation; hardware-bound or non-exportable credentials are refused for delivery. The DSH local credential file is owner-only but not encrypted at rest, which is the accepted boundary unless a stronger provider is added later.
+
+### Settings page, schema, first-run and credentials
+
+The chosen Hindsight Settings surface is a root-scoped `settings.section` contributed by a new `./client` export and `dsh.client` manifest entry of `plugin-hindsight`, with id `hindsight-memory`, localized label “Hindsight memory”, and an optional matching `settings.section.icon`. It is registered independently of Remote Agents so standalone PCs can still see local memory state and credentials. The Client reads and changes state only through plugin-owned same-origin Host routes under `/plugins/dsh-studio-hindsight/` with required peer authentication, following the shipped routing pattern. The Host enforces schema validation and owner authority; the browser never accesses Raft, credentials records, or Git directly. DSH owns the real Settings shell and dialog behavior; the prototype's demo bar and faded application background are presentation scaffolding only.
+
+**Replicated settings object.** The cluster settings namespace is `hindsight-memory`, version 1, with complete-object validation:
+
+```json
+{
+  "schemaVersion": 1,
+  "enabled": true,
+  "remote": { "url": null, "branch": null },
+  "backup": { "scheduleMinutes": 5 },
+  "llm": { "provider": "deepseek", "model": "deepseek-chat" },
+  "failover": { "absenceTimeoutMs": 300000 },
+  "outage": { "escalationThresholdMs": 10800000 }
+}
+```
+
+- `schemaVersion` is exactly `1`; unknown fields are rejected. `enabled` controls the Hindsight row without changing stored memory.
+- `remote.url` is required before cluster initialization and accepts `https://`, `ssh://`, or `git@host:path` Git remotes; local paths and `file://` URLs are rejected for a clustered backup because the remote must survive loss of a PC. `remote.branch` is a nonempty Git branch name validated with Git ref rules. Demo values `acme/hindsight-memory.git` and `cluster-memory` are synthetic prefills, not defaults.
+- `backup.scheduleMinutes` accepts `5`, `15`, or `60`, default `5`. Every schedule uses the same full-generation pipeline and durability boundary.
+- `llm.provider` and `llm.model` are nonempty strings; the initial verified pair is DeepSeek `deepseek-chat`. Provider/model settings are replicated even though the approved first-run wizard shows only credential readiness. Advanced failover and outage fields are positive integer milliseconds with the defaults shown above; they are replicated and consumed by capability ownership and the future Observability escalation event, and have no new screen in this change.
+- Machine-local runtime root, isolated activation directory, private loopback port, local mirror path, installed-runtime manifest, and active instance identity are absent from this object and replicated state. Standalone mode stores the same non-secret shape in machine-local plugin settings and requires neither a Git remote nor owner proof; configuring a cluster replaces local policy with replicated policy and standalone is never used as fallback.
+- Cluster writes carry the expected settings revision and require owner authorization; a non-owner sees a read-only page with the reason and cannot initialize, reconfigure, or write credentials. A stale revision returns a conflict diagnostic and the latest settings; the draft is preserved for review rather than overwritten.
+
+**Credential storage and handoff.** The Credentials dialog is a plugin-owned modal backed by Host routes and DSH's credential service. Responses contain only `configured`, `writable`, source, and masked-or-absent status; they never carry a secret value. DeepSeek's memory-extraction key is the DSH credential reference `HINDSIGHT_API_LLM_API_KEY` (`describe`/`set`). An HTTPS Git access token is the plugin-owned record `dsh-studio-hindsight/git-access-token` (`modifyRecord`), used only for Hindsight's own Git commands through an ephemeral credential helper so it is never placed in argv, logs, or tracked configuration. A working node-local Git Credential Manager/SSH setup also satisfies Git access for that node and is reported as configured; that source is non-exportable and is not delivered. Exportable LLM keys and stored Git tokens are sent only over the authenticated encrypted peer channel after join and written to each recipient's local DSH credential store, matching the existing separate-secret-delivery design. Missing or unreadable credentials keep the node unready and never produce a false `Configured` status.
+
+The credential dialog shows both rows, a `Configured`/`Not configured` badge and cause, `Save` on missing rows, and `Replace`/`Cancel` on configured rows. Inputs are masked `password` fields with `autocomplete="new-password"`; empty submission shows an inline error and keeps focus. A successful save clears the input, updates only status, announces completion, and leaves the repository draft and wizard step intact. A failed store write keeps the masked draft only in the open dialog for retry, names the cause, and never logs or persists it. Closing or cancelling discards the unsaved secret draft.
+
+**Status-first page and recovery.** Loading renders an explicit checking state and never an optimistic Ready. Standalone shows local memory health and that no backup remote is required. A configured cluster with no generation shows the Not set up card, “Set up cluster memory”, “Open credentials”, a three-step explanation, and that existing PC memory is not auto-merged. Ready shows writer, last complete backup, mirror state, “Back up now”, “Reconfigure”, “Open credentials”, the full backed-up contents and two-voter failover note. Remote outage shows “Backup delayed”, that PC-1 keeps serving, last complete backup age, queued local changes, “Check remote now” and “Back up locally now”. Restore blocked shows “Memory is not available”, that no empty database was opened, writer/remote identity, “Retry restore” and “Review settings”. Every action has a visible in-progress state with duplicate submission disabled, then updates from Host verification and announces success or failure; retries never auto-bootstrap.
+
+**Three-step wizard.** Repository validates URL, branch and schedule on Continue and preserves values on inline errors. Credentials shows both rows, blocks Continue while either is missing or unreadable, and opens the credential dialog without losing the repository draft. Initialize shows the repository, branch, schedule, full backup contents and credential status; its primary action is the explicit owner-authorized “Initialize memory” in setup mode or “Save changes” in edit mode. Initialization displays progress, opens memory only after the first complete verified generation is published, restores an existing valid generation instead of creating empty memory, and reports failure with a retry path and no empty database. Reconfigure opens the same wizard prefilled; Cancel returns unchanged, and Save changes verifies before committing while current memory remains available. Back returns to the prior step with values intact. No credential value or bootstrap action runs from viewing the page.
+
+The section and dialog use labelled controls, visible keyboard focus, Enter-to-save in credential fields, dialog title/modal semantics with focus restoration, a polite live region for busy/results, and semantic status colors plus text. Forms become single-column at narrow widths, wizard steps wrap, and primary actions and credential inputs do not clip horizontally. Motion is disabled under reduced-motion preference.
+
+### Approved reference and choice evidence
+
+- **Base**: fresh `origin/main` at `4959b05e0ccadb0bb2cca0c9795ef6036413d018`, change branch `rework-hindsight-cluster-memory`.
+- **Three variants shown**: A, a dedicated Hindsight Settings page with an inline form and confirmation sheet; B, a Hindsight tab inside Remote agents with a status strip and nested empty card; C, a status-first page with a three-step guided setup and recovery flow. All three were built as self-contained clickable HTML prototypes in the shipped DSH Settings visual language and verified together (18/18 browser checks, desktop and 390 px, zero runtime errors). Their ready screens and clickable prototypes were presented with controls for Ready, First run, Remote outage and Restore error; C additionally demonstrated the wizard steps, missing credentials and error states in the screenshots shown before approval. Only C is retained as the approved reference.
+- **One choice**: the owner selected “C — статус и мастер настройки” on 2026-12-30T12:46:21+03:00. Variant C was then revised to add the missing-credentials state, write-only entry/replacement and return-to-wizard handoff; the owner approved that revision on 2026-12-30T12:53:22+03:00. Approval is for the interface direction and this elaboration, not yet for the plan or implementation.
+- **Approved revision**: `c-2026-12-30.2`, SHA-256 `955BD65D5609EFF23B9878EBEE1AF39DF81B416721934BE92C43789461E6768E`.
+- **Tracked artifacts**: [self-contained approved prototype](design/approved/index.html), [approval and capture index](design/approved/README.md), [browser verification results](design/approved/verification.json), and state captures under [design/approved/shots](design/approved/shots/): Ready, First run, wizard steps 1–3, initializing, credentials missing, credentials sheet missing/configured, Remote outage, Restore error, and narrow Ready/wizard captures.
+- **Approved states and flows**: status-first Ready / Not set up / Backup delayed / Restore blocked screens; three-step Repository → Credentials → Initialize flow; explicit Initialize memory; Reconfigure with Cancel and Save changes; missing credentials blocking Continue; masked write-only entry, validation, save, Replace/Cancel and return to the same wizard step; busy states, error recovery, and narrow layout.
+- **Plan boundaries**: the prototype shows a configured two-PC cluster with synthetic values, Git access as configured and masked inputs never populated with a secret. Standalone, non-owner read-only, unreadable credential store, save conflict, and Host-verification error states are required by the delta specs using the same shipped components and status patterns; they do not add a new navigation structure. Advanced timeout/provider fields have no new screen in this change.
 
 ### Snapshot generations and conflict resolution
 
@@ -104,6 +150,7 @@ Legacy `~/.hindsight`, `~/.pg0`, and existing machine-local config are preserved
 - [Clock skew affects logical freshness] → Require time synchronization/tolerance, use lineage first and deterministic tie-break; report deterministic priority limitation on skew.
 - [Automatic merge may omit unique edits in conflicting documents] → Winner keeps conflicts automatically, loser archive retains the full alternative; no manual queue and no data destruction.
 - [Secrets are delivered to every trusted node and can be copied] → Local protected store, no Raft/Git/log exposure, revision acknowledgements only, rotate on revocation, refuse non-exportable credentials; DSH local store is not at-rest encrypted.
+- [A credential is briefly present in the browser renderer while being entered] → Masked write-only fields, no response/log/storage echo, clear after save or close, Host-side storage only; the accepted DSH boundary remains an owner-only, non-encrypted local credential file.
 - [Runtime dependency or Hindsight schema update can break startup] → Stage/test candidates, keep previous generation, back up data before schema migration, rollback both, health/backoff supervision, foreign listener protection.
 - [Undiscovered version compatibility] → Verify the chosen latest stable embed/API pair with a live Windows smoke test before release; transfer completeness must be round-trip tested against the real server.
 - [Existing Hindsight data on multiple PCs] → Preserve old data; require explicit initial repository and optional manual import/merge; never auto-merge independent banks.
@@ -113,14 +160,14 @@ Legacy `~/.hindsight`, `~/.pg0`, and existing machine-local config are preserved
 1. Add runtime manager, effective config generator, loopback gateway, supervisor, and runtime tests with local fakes and a real Hindsight smoke check.
 2. Add Remote Agents cluster plugin service, replicated settings, secret delivery, capability metadata, and the shared capability-failover policy/tests.
 3. Add snapshot metadata, immutable Git generation publication, full backup scope, restore-before-serving flow, automatic unique-document merge, local mirrors, and exporter conflict handling.
-4. Apply the same failover/return policy and durable emergency journal to Telegram Bridge with tests for one/two/three voters and reload/partition cases.
-5. Update Hindsight plugin defaults, row docs/locales, dependency inventory, setup generation, and installer cleanup; remove legacy Hindsight phase, `setup-hindsight.ps1`, and logon-task creation while preserving old data.
-6. Run targeted tests, changed-module gate, generated-file checks, and Windows owner acceptance on single-, two-, and three-PC setups using a test remote repository supplied by the owner.
+4. Add the Hindsight client Settings section, Host workflow routes, schema/draft/owner validation, status cards, three-step wizard, write-only credential handoff and recovery actions with component/route tests.
+5. Apply the same failover/return policy and durable emergency journal to Telegram Bridge with tests for one/two/three voters and reload/partition cases.
+6. Update Hindsight plugin defaults, row docs/locales, dependency inventory, setup generation, and installer cleanup; remove legacy Hindsight phase, `setup-hindsight.ps1`, and logon-task creation while preserving old data.
+7. Run targeted tests, changed-module gate, generated-file checks, and Windows owner acceptance on single-, two-, and three-PC setups using a test remote repository supplied by the owner.
 
 Rollback: disable the Hindsight row or return the cluster to a previous release while keeping old databases and Git generations. Never delete legacy Hindsight directories or rewrite Git history; restore the last valid generation or runtime generation instead. Secrets and repository configuration stay outside tracked files and can be rotated independently.
 
 ## Open Questions
 
-- Deferrable: the exact DSH Settings/config field presentation for Hindsight cluster settings (the storage contract and config keys are fixed by the specs; UI wiring can follow existing settings patterns).
 - Deferrable: Git LFS or an object-store adapter for attachments above the current Git blob limit; until then oversized publication is explicit and blocked, never silently dropped.
 - Deferrable: the future Observability plugin's escalation channel and thresholds consumer; this change emits status/events and configurable outage duration only.
