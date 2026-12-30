@@ -202,6 +202,15 @@ function Read-LegacyEmbedProfile([string]$HindsightHome) {
   }
 }
 
+function Get-DirectoryFileCount([string]$Path) {
+  if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return -1 }
+  try {
+    return @(Get-ChildItem -LiteralPath $Path -Recurse -File -Force -ErrorAction Stop).Count
+  } catch {
+    return -1
+  }
+}
+
 function Resolve-LegacyDatabases([string]$HindsightHome, [string]$PgHome, [object]$LegacyConfig) {
   $instancesDir = Join-Path $PgHome 'instances'
   $hasLegacyState =
@@ -214,7 +223,7 @@ function Resolve-LegacyDatabases([string]$HindsightHome, [string]$PgHome, [objec
   if ([string]::IsNullOrWhiteSpace($url) -or $url -notmatch '^(?i)pg0://') {
     return [pscustomobject]@{
       Confirmed = $false
-      Reason = "unsupported legacy database URL '$url' (only pg0:// databases can be backed up)"
+      Reason = 'unsupported legacy database URL (only pg0:// databases can be backed up)'
       Instances = @()
       Primary = @()
     }
@@ -237,22 +246,19 @@ function Resolve-LegacyDatabases([string]$HindsightHome, [string]$PgHome, [objec
   ) {
     return [pscustomobject]@{
       Confirmed = $false
-      Reason = "legacy database URL '$url' has no valid pg0 instance name"
+      Reason = 'configured legacy database URL has no valid pg0 instance name'
       Instances = @()
       Primary = @()
     }
   }
   $required = @()
   $instanceDir = Join-Path $instancesDir $name
-  if (Test-Path -LiteralPath $instanceDir -PathType Container) {
-    $files = @(Get-ChildItem -LiteralPath $instanceDir -Recurse -File -Force -ErrorAction SilentlyContinue)
-    if ($files.Count -gt 0) {
-      $required += [pscustomobject]@{
-        Name = $name
-        Source = (Resolve-Path -LiteralPath $instanceDir).Path
-        Label = 'pg0-instances/' + $name
-        Required = $true
-      }
+  if ((Get-DirectoryFileCount $instanceDir) -gt 0) {
+    $required += [pscustomobject]@{
+      Name = $name
+      Source = (Resolve-Path -LiteralPath $instanceDir).Path
+      Label = 'pg0-instances/' + $name
+      Required = $true
     }
   }
   if (-not [string]::IsNullOrWhiteSpace($queryText)) {
@@ -261,32 +267,46 @@ function Resolve-LegacyDatabases([string]$HindsightHome, [string]$PgHome, [objec
       $equals = $part.IndexOf('=')
       $key = if ($equals -ge 0) { $part.Substring(0, $equals) } else { $part }
       $rawValue = if ($equals -ge 0) { $part.Substring($equals + 1) } else { '' }
-      if ($key -ne 'data_dir' -or [string]::IsNullOrWhiteSpace($rawValue)) { continue }
+      if ($key -ne 'data_dir') { continue }
+      if ([string]::IsNullOrWhiteSpace($rawValue)) {
+        return [pscustomobject]@{
+          Confirmed = $false
+          Reason = 'configured legacy database data_dir is empty'
+          Instances = @()
+          Primary = @()
+        }
+      }
       $decoded = [uri]::UnescapeDataString($rawValue.Replace('+', ' '))
       if (-not [System.IO.Path]::IsPathRooted($decoded)) {
         return [pscustomobject]@{
           Confirmed = $false
-          Reason = "legacy database data_dir '$decoded' is not an absolute path"
+          Reason = 'configured legacy database data_dir is not an absolute path'
           Instances = @()
           Primary = @()
         }
       }
       $dataDir = [System.IO.Path]::GetFullPath($decoded)
-      if (Test-Path -LiteralPath $dataDir -PathType Container) {
-        $sameAsInstance = $false
-        if ($required.Count -gt 0) {
-          $sameAsInstance = $dataDir.Equals([string]$required[0].Source, [StringComparison]::OrdinalIgnoreCase)
+      if ((Get-DirectoryFileCount $dataDir) -le 0) {
+        return [pscustomobject]@{
+          Confirmed = $false
+          Reason = "configured legacy database data_dir is missing, empty or unreadable: $dataDir"
+          Instances = @()
+          Primary = @()
         }
-        if (-not $sameAsInstance) {
-          $files = @(Get-ChildItem -LiteralPath $dataDir -Recurse -File -Force -ErrorAction SilentlyContinue)
-          if ($files.Count -gt 0) {
-            $required += [pscustomobject]@{
-              Name = $name
-              Source = $dataDir
-              Label = 'pg0-data/' + $name
-              Required = $true
-            }
-          }
+      }
+      $sameAsInstance = $false
+      foreach ($existing in $required) {
+        if ($dataDir.Equals([string]$existing.Source, [StringComparison]::OrdinalIgnoreCase)) {
+          $sameAsInstance = $true
+          break
+        }
+      }
+      if (-not $sameAsInstance) {
+        $required += [pscustomobject]@{
+          Name = $name
+          Source = $dataDir
+          Label = 'pg0-data/' + $name
+          Required = $true
         }
       }
     }
@@ -294,7 +314,7 @@ function Resolve-LegacyDatabases([string]$HindsightHome, [string]$PgHome, [objec
   if ($required.Count -eq 0) {
     return [pscustomobject]@{
       Confirmed = $false
-      Reason = "configured legacy database '$url' has no non-empty data directory under $instancesDir"
+      Reason = "configured legacy database has no non-empty data directory under $instancesDir"
       Instances = @()
       Primary = @()
     }
@@ -435,24 +455,88 @@ function Test-PathUnderRoot([string]$Path, [string]$Root) {
   return $fullPath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
 }
 
-function Test-ProcessUnderNewRuntime([string]$Executable, [string]$CommandLine, [string[]]$NewRoots) {
-  foreach ($root in $NewRoots) {
-    if (Test-PathUnderRoot $Executable $root) { return $true }
-    if (-not [string]::IsNullOrWhiteSpace($CommandLine)) {
-      try {
-        $fullRoot = [System.IO.Path]::GetFullPath($root).TrimEnd('\', '/')
-      } catch {
-        continue
-      }
-      if ($CommandLine.IndexOf($fullRoot + [System.IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-        return $true
-      }
-      if ($CommandLine.IndexOf(($fullRoot + '/'), [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-        return $true
-      }
+function Test-ProcessReferencesRoot([string]$Executable, [string]$CommandLine, [string]$Root) {
+  if (Test-PathUnderRoot $Executable $Root) { return $true }
+  if (-not [string]::IsNullOrWhiteSpace($CommandLine)) {
+    try {
+      $fullRoot = [System.IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
+    } catch {
+      return $false
+    }
+    if ($CommandLine.IndexOf($fullRoot + [System.IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+      return $true
+    }
+    if ($CommandLine.IndexOf(($fullRoot + '/'), [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+      return $true
     }
   }
   return $false
+}
+
+function Test-ProcessUnderNewRuntime([string]$Executable, [string]$CommandLine, [string[]]$NewRoots) {
+  foreach ($root in $NewRoots) {
+    if (Test-ProcessReferencesRoot $Executable $CommandLine $root) { return $true }
+  }
+  return $false
+}
+
+function Get-LegacyInstallRoots([string]$HindsightHome) {
+  $roots = @()
+  $startScript = Join-Path $HindsightHome 'start-hindsight.ps1'
+  if (Test-Path -LiteralPath $startScript -PathType Leaf) {
+    try {
+      $text = Get-Content -LiteralPath $startScript -Raw -ErrorAction Stop
+    } catch {
+      $text = ''
+    }
+    $pattern = "(?i)&\s*'([^']+)'\s+daemon\s+start|&\s*`"([^`"]+)`"\s+daemon\s+start"
+    foreach ($match in [regex]::Matches($text, $pattern)) {
+      $embedPath = if ($match.Groups[1].Success) { $match.Groups[1].Value } else { $match.Groups[2].Value }
+      if ([string]::IsNullOrWhiteSpace($embedPath)) { continue }
+      try {
+        $fullEmbed = [System.IO.Path]::GetFullPath($embedPath)
+      } catch {
+        continue
+      }
+      $roots += $fullEmbed
+      $directory = Split-Path -Parent $fullEmbed
+      if (-not [string]::IsNullOrWhiteSpace($directory)) {
+        $roots += $directory
+        $parent = Split-Path -Parent $directory
+        if (
+          (Split-Path -Leaf $directory) -in @('Scripts', 'bin') -and
+          (Split-Path -Leaf $parent) -match '(?i)hindsight-embed'
+        ) {
+          $roots += $parent
+        }
+        if ((Split-Path -Leaf $directory) -match '(?i)hindsight-embed') {
+          $roots += $directory
+        }
+        if ((Split-Path -Leaf $parent) -match '(?i)hindsight-embed') {
+          $roots += $parent
+        }
+      }
+    }
+  }
+  $uvToolRoots = @()
+  if (-not [string]::IsNullOrWhiteSpace($env:UV_TOOL_DIR)) { $uvToolRoots += $env:UV_TOOL_DIR }
+  if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) { $uvToolRoots += (Join-Path $env:APPDATA 'uv\tools') }
+  if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { $uvToolRoots += (Join-Path $env:LOCALAPPDATA 'uv\tools') }
+  if (-not [string]::IsNullOrWhiteSpace($env:XDG_DATA_HOME)) { $uvToolRoots += (Join-Path $env:XDG_DATA_HOME 'uv\tools') }
+  if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+    $uvToolRoots += (Join-Path $env:USERPROFILE '.local\share\uv\tools')
+    $userBinEmbed = Join-Path $env:USERPROFILE '.local\bin\hindsight-embed.exe'
+    if (Test-Path -LiteralPath $userBinEmbed -PathType Leaf) {
+      $roots += $userBinEmbed
+    }
+  }
+  foreach ($uvRoot in $uvToolRoots) {
+    $toolDir = Join-Path $uvRoot 'hindsight-embed'
+    if (Test-Path -LiteralPath $toolDir -PathType Container) {
+      $roots += $toolDir
+    }
+  }
+  return @($roots | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
 }
 
 function Get-LegacyListeningProcessIds([int]$Port) {
@@ -475,7 +559,7 @@ function Get-LegacyListeningProcessIds([int]$Port) {
   return @($processIds | Select-Object -Unique)
 }
 
-function Get-LegacyHindsightProcesses([string]$DshHome, [object]$LegacyConfig) {
+function Get-LegacyHindsightProcesses([string]$DshHome, [string]$HindsightHome, [object]$LegacyConfig) {
   $candidates = @()
   try {
     $processes = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
@@ -508,24 +592,36 @@ function Get-LegacyHindsightProcesses([string]$DshHome, [object]$LegacyConfig) {
     }
   }
   if ($candidates.Count -eq 0) { return @() }
+  $installRoots = @(Get-LegacyInstallRoots $HindsightHome)
+  if ($installRoots.Count -eq 0) {
+    throw 'cannot confirm the legacy Hindsight installation location; refusing to stop processes'
+  }
   $newRoots = @(Get-NewPluginDataRoots $DshHome)
   $listeningProcessIds = @(Get-LegacyListeningProcessIds ([int]$LegacyConfig.Port))
   $verified = @()
   foreach ($candidate in $candidates) {
     if ([string]::IsNullOrWhiteSpace($candidate.ExecutablePath)) { continue }
     if (Test-ProcessUnderNewRuntime $candidate.ExecutablePath $candidate.CommandLine $newRoots) { continue }
+    $owned = $false
+    foreach ($root in $installRoots) {
+      if (Test-ProcessReferencesRoot $candidate.ExecutablePath $candidate.CommandLine $root) {
+        $owned = $true
+        break
+      }
+    }
+    if (-not $owned) { continue }
     if ($listeningProcessIds -notcontains $candidate.ProcessId) { continue }
     $verified += $candidate
   }
   return $verified
 }
 
-function Confirm-LegacyHindsightProcess([object]$Process, [string]$DshHome, [object]$LegacyConfig) {
+function Confirm-LegacyHindsightProcess([object]$Process, [string]$DshHome, [string]$HindsightHome, [object]$LegacyConfig) {
   if ($null -eq $Process -or $null -eq $Process.PSObject.Properties['ProcessId']) {
     throw 'refusing to stop an unverified process'
   }
   $processId = [int]$Process.ProcessId
-  $current = @(Get-LegacyHindsightProcesses $DshHome $LegacyConfig) |
+  $current = @(Get-LegacyHindsightProcesses $DshHome $HindsightHome $LegacyConfig) |
     Where-Object { $_.ProcessId -eq $processId } |
     Select-Object -First 1
   if ($null -eq $current) {
@@ -540,8 +636,8 @@ function Confirm-LegacyHindsightProcess([object]$Process, [string]$DshHome, [obj
   return $current
 }
 
-function Stop-LegacyHindsightProcess([object]$Process, [string]$DshHome, [object]$LegacyConfig) {
-  $confirmed = Confirm-LegacyHindsightProcess $Process $DshHome $LegacyConfig
+function Stop-LegacyHindsightProcess([object]$Process, [string]$DshHome, [string]$HindsightHome, [object]$LegacyConfig) {
+  $confirmed = Confirm-LegacyHindsightProcess $Process $DshHome $HindsightHome $LegacyConfig
   Stop-Process -Id ([int]$confirmed.ProcessId) -Force -ErrorAction Stop
   Write-MigrationStep "stopped verified legacy daemon PID $($confirmed.ProcessId)"
 }
@@ -617,7 +713,7 @@ function Invoke-HindsightMigration {
     throw "cannot confirm complete legacy database backup: $($databasePlan.Reason); refusing to stop the legacy daemon"
   }
   $startScript = Join-Path $HindsightHome 'start-hindsight.ps1'
-  $processes = @(Get-LegacyHindsightProcesses $DshHome $legacyConfig)
+  $processes = @(Get-LegacyHindsightProcesses $DshHome $HindsightHome $legacyConfig)
   $logonTask = Get-LegacyLogonTask $TaskName $startScript
   $processLabel = if ($processes.Count -gt 0) { ($processes | ForEach-Object { [string]$_.ProcessId }) -join ', ' } else { 'none' }
   $taskLabel = if ($null -ne $logonTask) { $TaskName } else { 'none' }
@@ -641,7 +737,7 @@ function Invoke-HindsightMigration {
   $backup = Backup-LegacyHindsight $DshHome $HindsightHome $PgHome $BackupDir $databasePlan
   Write-MigrationStep "verified backup at $($backup.BackupDir) ($($backup.FileCount) file(s))"
   foreach ($process in $processes) {
-    Stop-LegacyHindsightProcess $process $DshHome $legacyConfig
+    Stop-LegacyHindsightProcess $process $DshHome $HindsightHome $legacyConfig
   }
   if ($null -ne $logonTask) {
     $currentTask = Get-LegacyLogonTask $TaskName $startScript

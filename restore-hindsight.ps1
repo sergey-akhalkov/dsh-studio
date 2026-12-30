@@ -145,6 +145,14 @@ function Test-IsJsonObject($Value) {
   return ($null -ne $Value -and $Value.GetType().FullName -eq 'System.Management.Automation.PSCustomObject')
 }
 
+function Get-ExactJsonProperty([object]$Object, [string]$Name) {
+  if ($null -eq $Object) { return $null }
+  foreach ($property in $Object.PSObject.Properties) {
+    if ($property.Name -ceq $Name) { return $property }
+  }
+  return $null
+}
+
 function Test-JsonInteger($Value) {
   if ($null -eq $Value -or $Value -is [bool]) { return $false }
   if (
@@ -173,27 +181,27 @@ function Assert-OperationHistoryEntry([object]$Entry, [int]$Index) {
   $invalid = "generation metadata mismatch: operation-history.json contains an invalid inert entry at index $Index"
   if (-not (Test-IsJsonObject $Entry)) { Stop-WithError 1 $invalid }
   foreach ($name in @('operationId', 'taskType')) {
-    $property = $Entry.PSObject.Properties[$name]
+    $property = Get-ExactJsonProperty $Entry $name
     if ($null -eq $property -or -not (Test-JsonStringLike $property.Value)) {
       Stop-WithError 1 $invalid
     }
   }
   foreach ($name in @('bankId', 'createdAt', 'updatedAt', 'completedAt', 'webhookId', 'eventId')) {
-    $property = $Entry.PSObject.Properties[$name]
+    $property = Get-ExactJsonProperty $Entry $name
     if ($null -eq $property) { Stop-WithError 1 $invalid }
     if ($null -ne $property.Value -and -not (Test-JsonStringLike $property.Value)) {
       Stop-WithError 1 $invalid
     }
   }
-  $statusProperty = $Entry.PSObject.Properties['status']
+  $statusProperty = Get-ExactJsonProperty $Entry 'status'
   if (
     $null -eq $statusProperty -or
     -not ($statusProperty.Value -is [string]) -or
-    @('pending', 'processing') -notcontains $statusProperty.Value
+    -not ($statusProperty.Value -ceq 'pending' -or $statusProperty.Value -ceq 'processing')
   ) {
     Stop-WithError 1 $invalid
   }
-  $attemptsProperty = $Entry.PSObject.Properties['attempts']
+  $attemptsProperty = Get-ExactJsonProperty $Entry 'attempts'
   if (
     $null -eq $attemptsProperty -or
     -not (Test-JsonInteger $attemptsProperty.Value) -or
@@ -201,7 +209,7 @@ function Assert-OperationHistoryEntry([object]$Entry, [int]$Index) {
   ) {
     Stop-WithError 1 $invalid
   }
-  $summaryProperty = $Entry.PSObject.Properties['summary']
+  $summaryProperty = Get-ExactJsonProperty $Entry 'summary'
   if ($null -eq $summaryProperty -or -not (Test-IsJsonObject $summaryProperty.Value)) {
     Stop-WithError 1 $invalid
   }
@@ -223,14 +231,30 @@ function Get-ArchiveHistoryRows([string]$Path) {
   return @()
 }
 
-function Get-AsyncOperationCount([string]$Folder) {
+function Get-AsyncOperationSummary([string]$Folder) {
   $opsPath = Join-Path (Join-Path $Folder 'data') 'async_operations.json'
-  if (-not (Test-Path -LiteralPath $opsPath -PathType Leaf)) { return 0 }
+  if (-not (Test-Path -LiteralPath $opsPath -PathType Leaf)) {
+    return [pscustomobject]@{ Total = 0; Finished = 0 }
+  }
   $ops = Read-JsonFile $opsPath
   if ($null -eq $ops -or -not ($ops -is [System.Array])) {
     Stop-WithError 1 "archive in $Folder has a malformed data/async_operations.json"
   }
-  return @($ops).Count
+  $rows = @($ops)
+  $finished = 0
+  foreach ($row in $rows) {
+    if (-not (Test-IsJsonObject $row)) { continue }
+    $statusProperty = Get-ExactJsonProperty $row 'status'
+    if ($null -eq $statusProperty -or -not ($statusProperty.Value -is [string])) { continue }
+    if (
+      $statusProperty.Value -ceq 'completed' -or
+      $statusProperty.Value -ceq 'failed' -or
+      $statusProperty.Value -ceq 'cancelled'
+    ) {
+      $finished += 1
+    }
+  }
+  return [pscustomobject]@{ Total = $rows.Count; Finished = $finished }
 }
 
 function Resolve-ExportRoot {
@@ -332,7 +356,7 @@ function Confirm-Generation([string]$Root) {
     Stop-WithError 1 'generation metadata mismatch: operation-history.json checksum mismatch'
   }
   $history = Read-JsonFile $historyPath
-  $historySchemaProperty = if (Test-IsJsonObject $history) { $history.PSObject.Properties['schemaVersion'] } else { $null }
+  $historySchemaProperty = Get-ExactJsonProperty $history 'schemaVersion'
   if (
     -not (Test-IsJsonObject $history) -or
     $null -eq $historySchemaProperty -or
@@ -341,7 +365,7 @@ function Confirm-Generation([string]$Root) {
   ) {
     Stop-WithError 1 'generation metadata mismatch: operation-history.json has an unsupported schema'
   }
-  $entriesProperty = $history.PSObject.Properties['entries']
+  $entriesProperty = Get-ExactJsonProperty $history 'entries'
   if ($null -eq $entriesProperty -or -not ($entriesProperty.Value -is [System.Array])) {
     Stop-WithError 1 'generation metadata mismatch: operation-history.json has an unsupported schema'
   }
@@ -430,22 +454,25 @@ function Confirm-BankTree([string]$BankId, [string]$Folder) {
     (Test-Path -LiteralPath (Join-Path $Folder 'history') -PathType Container) -or
     (Test-Path -LiteralPath (Join-Path $Folder 'mental_model_history.json') -PathType Leaf) -or
     (Test-Path -LiteralPath (Join-Path (Join-Path $Folder 'data') 'async_operations.json') -PathType Leaf)
-  $finishedOperations = Get-AsyncOperationCount $Folder
+  $operationSummary = Get-AsyncOperationSummary $Folder
+  $totalOperations = [int]$operationSummary.Total
+  $finishedOperations = [int]$operationSummary.Finished
   $operationCountProperty = $manifest.PSObject.Properties['operation_count']
   if ($null -ne $operationCountProperty -and $null -ne $operationCountProperty.Value) {
     $manifestOperationCount = 0
     if (-not [int]::TryParse([string]$operationCountProperty.Value, [ref]$manifestOperationCount)) {
       Stop-WithError 1 "manifest operation_count is invalid in $Folder"
     }
-    if ($manifestOperationCount -ne $finishedOperations) {
+    if ($manifestOperationCount -ne $totalOperations) {
       $prefix = if ($script:GenerationMode) { 'generation metadata mismatch: ' } else { '' }
-      Stop-WithError 1 "${prefix}manifest operation_count $manifestOperationCount does not match $finishedOperations archived operation row(s)"
+      Stop-WithError 1 "${prefix}manifest operation_count $manifestOperationCount does not match $totalOperations archived operation row(s)"
     }
   }
   $auditRows = @(Get-ArchiveHistoryRows (Join-Path (Join-Path $Folder 'history') 'audit_log.json'))
   $llmRows = @(Get-ArchiveHistoryRows (Join-Path (Join-Path $Folder 'history') 'llm_requests.json'))
   $expectations = [pscustomobject]@{
     FinishedOperations = $finishedOperations
+    TotalOperations = $totalOperations
     IncludesHistory = $includesHistory
     AuditLogCount = $auditRows.Count
     LlmRequestCount = $llmRows.Count
