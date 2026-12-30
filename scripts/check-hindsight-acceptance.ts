@@ -126,6 +126,8 @@ function main(): number {
     console.warn(
       `check-hindsight-acceptance: INTERIM RC ALLOWED (not an acceptance PASS): ${result.reason ?? 'blocked report'}`,
     )
+    console.log('check-hindsight-acceptance: interim RC release permitted with a blocked report')
+    return 0
   }
   console.log(
     `check-hindsight-acceptance: ${result.reports.length === 0 ? 'no acceptance report tracked' : result.reports.length === 1 ? 'verified pass report' : `${result.reports.length} verified pass reports`}`,
