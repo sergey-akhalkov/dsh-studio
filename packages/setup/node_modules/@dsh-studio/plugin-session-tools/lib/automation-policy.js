@@ -1,3 +1,4 @@
+import { symbols as cordisSymbols } from '@deepseek-ai/cordis';
 import { SessionToolsError } from './errors.js';
 const DEFAULT_RECEIPT_TIMEOUT_MS = 10_000;
 const RECEIPT_POLL_MS = 25;
@@ -127,38 +128,61 @@ function receiptInView(view, messageId, sessionId) {
     }
     return undefined;
 }
+const GUARD_SLOTS = Symbol('automation-policy-guard-slots');
+function guardedSlots(service) {
+    const record = service;
+    const existing = record[GUARD_SLOTS];
+    if (existing instanceof Map)
+        return existing;
+    const slots = new Map();
+    Object.defineProperty(service, GUARD_SLOTS, { value: slots, configurable: true });
+    return slots;
+}
 function replaceMethod(service, name, wrapper, onReplaced) {
     const record = service;
-    const original = record[name];
-    if (typeof original !== 'function')
-        return undefined;
-    const ownBefore = Object.hasOwn(record, name);
-    const descriptor = ownBefore ? Object.getOwnPropertyDescriptor(record, name) : undefined;
     try {
-        const wrapped = wrapper(original.bind(service));
-        Object.defineProperty(record, name, {
-            configurable: true,
-            enumerable: descriptor?.enumerable ?? true,
-            get: () => wrapped,
-            set: () => {
-                onReplaced?.();
-            },
-        });
+        const slots = guardedSlots(service);
+        let slot = slots.get(name);
+        if (slot === undefined) {
+            const current = record[name];
+            if (typeof current !== 'function')
+                return undefined;
+            const raw = current[cordisSymbols.original];
+            const original = (typeof raw === 'function' ? raw : current);
+            const wrapped = wrapper(original.bind(service));
+            const created = {
+                original,
+                current: wrapped,
+                setter: onReplaced ?? (() => undefined),
+            };
+            const descriptor = Object.hasOwn(service, name)
+                ? Object.getOwnPropertyDescriptor(service, name)
+                : undefined;
+            Object.defineProperty(service, name, {
+                configurable: false,
+                enumerable: descriptor?.enumerable ?? true,
+                get: () => created.current,
+                set: () => {
+                    created.setter();
+                },
+            });
+            slots.set(name, created);
+            slot = created;
+        }
+        else {
+            const wrapped = wrapper(slot.original.bind(service));
+            slot.current = wrapped;
+            slot.setter = onReplaced ?? (() => undefined);
+        }
+        const active = slot;
+        return () => {
+            active.current = active.original;
+            active.setter = () => undefined;
+        };
     }
     catch {
         return undefined;
     }
-    return () => {
-        try {
-            if (ownBefore && descriptor !== undefined)
-                Object.defineProperty(record, name, descriptor);
-            else
-                delete record[name];
-        }
-        catch {
-            // A failed restore leaves the policy guard fail-closed; reload creates a fresh service.
-        }
-    };
 }
 const GUARD_WRAPPER = Symbol('automation-policy-guard-wrapper');
 function isGuardWrapper(value) {
@@ -189,7 +213,7 @@ export function installAutomationPolicy(ctx, options) {
     if (schedule !== undefined && typeof schedule.edit === 'function') {
         const restoreEdit = replaceMethod(schedule, 'edit', (original) => {
             const wrapped = async (request, ...args) => {
-                if (disposed) {
+                if (disposed || guardLost) {
                     throw new SessionToolsError('schedule-guard-unavailable', 'the Schedule edit guard is no longer active');
                 }
                 if (isRecord(request) &&
@@ -212,7 +236,7 @@ export function installAutomationPolicy(ctx, options) {
         const restoreDelete = typeof schedule.delete === 'function'
             ? replaceMethod(schedule, 'delete', (original) => {
                 const wrapped = async (id, ...args) => {
-                    if (disposed) {
+                    if (disposed || guardLost) {
                         throw new SessionToolsError('schedule-guard-unavailable', 'the Schedule delete guard is no longer active');
                     }
                     if (nonEmptyString(id) && authority.getPolicy(id) !== undefined) {

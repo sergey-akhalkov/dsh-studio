@@ -1,3 +1,4 @@
+import { symbols as cordisSymbols } from '@deepseek-ai/cordis'
 import { SessionToolsError } from './errors.js'
 import type { SessionSpawnAuthority } from './grant-authority.js'
 import type { SessionToolsHost } from './session-tools.js'
@@ -196,37 +197,71 @@ function receiptInView(
   return undefined
 }
 
+interface GuardedMethodSlot {
+  readonly original: (...args: unknown[]) => unknown
+  current: (...args: unknown[]) => unknown
+  setter: () => void
+}
+
+const GUARD_SLOTS = Symbol('automation-policy-guard-slots')
+
+function guardedSlots(service: object): Map<string, GuardedMethodSlot> {
+  const record = service as unknown as Record<PropertyKey, unknown>
+  const existing = record[GUARD_SLOTS]
+  if (existing instanceof Map) return existing as Map<string, GuardedMethodSlot>
+  const slots = new Map<string, GuardedMethodSlot>()
+  Object.defineProperty(service, GUARD_SLOTS, { value: slots, configurable: true })
+  return slots
+}
+
 function replaceMethod(
   service: object,
   name: string,
   wrapper: (original: (...args: unknown[]) => unknown) => (...args: unknown[]) => unknown,
   onReplaced?: () => void,
 ): (() => void) | undefined {
-  const record = service as Record<string, unknown>
-  const original = record[name]
-  if (typeof original !== 'function') return undefined
-  const ownBefore = Object.hasOwn(record, name)
-  const descriptor = ownBefore ? Object.getOwnPropertyDescriptor(record, name) : undefined
+  const record = service as unknown as Record<PropertyKey, unknown>
   try {
-    const wrapped = wrapper((original as (...args: unknown[]) => unknown).bind(service))
-    Object.defineProperty(record, name, {
-      configurable: true,
-      enumerable: descriptor?.enumerable ?? true,
-      get: () => wrapped,
-      set: () => {
-        onReplaced?.()
-      },
-    })
+    const slots = guardedSlots(service)
+    let slot = slots.get(name)
+    if (slot === undefined) {
+      const current = record[name]
+      if (typeof current !== 'function') return undefined
+      const raw = (current as unknown as Record<PropertyKey, unknown>)[cordisSymbols.original]
+      const original = (typeof raw === 'function' ? raw : current) as (
+        ...args: unknown[]
+      ) => unknown
+      const wrapped = wrapper(original.bind(service))
+      const created: GuardedMethodSlot = {
+        original,
+        current: wrapped,
+        setter: onReplaced ?? (() => undefined),
+      }
+      const descriptor = Object.hasOwn(service, name)
+        ? Object.getOwnPropertyDescriptor(service, name)
+        : undefined
+      Object.defineProperty(service, name, {
+        configurable: false,
+        enumerable: descriptor?.enumerable ?? true,
+        get: () => created.current,
+        set: () => {
+          created.setter()
+        },
+      })
+      slots.set(name, created)
+      slot = created
+    } else {
+      const wrapped = wrapper(slot.original.bind(service))
+      slot.current = wrapped
+      slot.setter = onReplaced ?? (() => undefined)
+    }
+    const active = slot
+    return () => {
+      active.current = active.original
+      active.setter = () => undefined
+    }
   } catch {
     return undefined
-  }
-  return () => {
-    try {
-      if (ownBefore && descriptor !== undefined) Object.defineProperty(record, name, descriptor)
-      else delete record[name]
-    } catch {
-      // A failed restore leaves the policy guard fail-closed; reload creates a fresh service.
-    }
   }
 }
 
@@ -269,7 +304,7 @@ export function installAutomationPolicy(
       'edit',
       (original) => {
         const wrapped = async (request: unknown, ...args: unknown[]) => {
-          if (disposed) {
+          if (disposed || guardLost) {
             throw new SessionToolsError(
               'schedule-guard-unavailable',
               'the Schedule edit guard is no longer active',
@@ -303,7 +338,7 @@ export function installAutomationPolicy(
             'delete',
             (original) => {
               const wrapped = async (id: unknown, ...args: unknown[]) => {
-                if (disposed) {
+                if (disposed || guardLost) {
                   throw new SessionToolsError(
                     'schedule-guard-unavailable',
                     'the Schedule delete guard is no longer active',
