@@ -1479,4 +1479,132 @@ describe('full goal lifecycle over real DSH services', () => {
       isError: false,
     })
   }, 30_000)
+
+  it('recovers a restarted Dependencies occurrence after a technical pause', async () => {
+    for (const mode of ['technical-pause'] as const) {
+      const workspace = mkdtempSync(join(tmpdir(), `dsh-goal-loop-dependencies-${mode}-`))
+      tempDirs.push(workspace)
+      const scheduleRoot = `root-dependencies-${mode}` as SessionId
+      const shared: SharedState = {
+        generation: 0,
+        counts: new Map(),
+        requests: [],
+        validatorCalls: [],
+      }
+      const ctxRef = { ctx: undefined as unknown as Context }
+      const stateDir = join(workspace, 'dependencies-state')
+      const script = (_options: GenerateOptions, index: number, ctx: Context) => {
+        if (index === 0) return toolCallChunks(`call-${mode}-admit`, 'dependencies_admit', '{}')
+        if (index === 1) return textChunks('Work remains.')
+        if (mode === 'technical-pause' && index === 2) {
+          ctx.agents
+            .get(scheduleRoot)
+            ?.cancel({ kind: 'hook', reason: 'technical reset' }, { keepInbox: false })
+          return textChunks('Interrupted.')
+        }
+        if (mode === 'retryable-block' && index === 2) {
+          const agent = ctx.agents.get(scheduleRoot)
+          const goal = agent === undefined ? undefined : ctx.goals.get(agent)
+          if (agent !== undefined && goal !== undefined) {
+            ctx.goals.block(
+              agent,
+              { id: goal.id, revision: goal.revision },
+              { code: 'prompt-rejected', message: 'retry the goal round' },
+            )
+          }
+          return textChunks('Blocked for retry.')
+        }
+        const finishIndex = 3
+        if (index === finishIndex)
+          return toolCallChunks(
+            `call-${mode}-finish`,
+            'dependencies_finish',
+            JSON.stringify({ outcome: 'completed', summary: 'recovered after restart' }),
+          )
+        if (index === finishIndex + 1) {
+          const goal = ctx.goals.get(ctx.agents.get(scheduleRoot) as Agent)
+          if (goal === undefined) throw new Error(`${mode} goal missing`)
+          return toolCallChunks(
+            `call-${mode}-complete`,
+            'update_goal',
+            JSON.stringify({ goal_id: goal.id, revision: goal.revision, action: 'complete' }),
+          )
+        }
+        if (index === finishIndex + 2) return textChunks('Goal completed.')
+        throw new Error(`unexpected ${mode} request ${String(index)}`)
+      }
+      const setup = async () => {
+        const fakeSchedule = new FakeSchedule()
+        const host = await mountHost(shared, ctxRef, script as LifecycleScript, fakeSchedule)
+        const { ctx } = host
+        const options = {
+          stateDir,
+          now: () => Date.parse('2026-12-28T09:05:00.000Z'),
+          timeZone: 'UTC',
+          git: fakeGit({
+            [workspace]: { git: true, remote: 'https://github.com/Org/RepoA.git' },
+          }),
+          log: () => undefined,
+          reconcileIntervalMs: 0,
+        }
+        ;(ctx.provide as unknown as (name: string, value: unknown) => unknown)(
+          'workspaceRegistry',
+          registryOf([{ id: 'ws-a', title: 'Repo A', path: workspace }]),
+        )
+        applyDependencies(
+          ctx as never,
+          { remoteAgentsStateDir: join(workspace, 'remote-agents') },
+          options as never,
+        )
+        await waitFor(() => fakeSchedule.tasks.length === 1)
+        const task = fakeSchedule.tasks[0]
+        if (task === undefined) throw new Error('task missing')
+        return { ctx, fakeSchedule, task }
+      }
+      const first = await setup()
+      const root = await addRoot(first.ctx, workspace, scheduleRoot)
+      const anchor = '2026-12-28T09:00:00.000Z'
+      first.fakeSchedule.deliver(first.task.id, {
+        scheduledAt: anchor,
+        targetSessionId: scheduleRoot,
+        messageId: `msg-${mode}`,
+      })
+      root.followup(scheduleMessage(first.task.id, anchor, first.task.prompt))
+      if (mode === 'technical-pause') {
+        await waitFor(() => (shared.counts.get(scheduleRoot) ?? 0) >= 3)
+        await new Promise((resolve) => setTimeout(resolve, 30))
+      } else {
+        await waitFor(() => {
+          const goal = first.ctx.goals.get(root)
+          return goal?.phase === 'blocked' && goal.blockedReason?.code === 'prompt-rejected'
+        })
+      }
+      const sessions = first.ctx.sessions as unknown as {
+        flush(session: Agent['session']): Promise<boolean>
+      }
+      await sessions.flush(root.session).catch(() => false)
+      await disposeContext(first.ctx)
+
+      const second = await setup()
+      const resumed = await second.ctx.agents.resume({
+        resumeSessionId: scheduleRoot,
+        agentOptions: { provider: 'scripted', model: 'test' },
+      })
+      const restored = resumed.agent
+      await waitFor(() => second.ctx.goals.get(restored)?.phase === 'complete', 15_000)
+      await restored.whenIdle().catch(() => undefined)
+      expect(Object.values(readJournal(stateDir).occurrences)[0]).toMatchObject({
+        state: 'completed',
+        summary: 'recovered after restart',
+      })
+      const admitCalls = restored.session
+        .snapshotEvents()
+        .filter(
+          (event) =>
+            event.type === 'tool/call' &&
+            (event.data as { name?: string }).name === 'dependencies_admit',
+        )
+      expect(admitCalls).toHaveLength(1)
+    }
+  }, 40_000)
 })
