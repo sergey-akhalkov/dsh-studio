@@ -273,17 +273,27 @@ Only the active memory writer SHALL run Hindsight. Every PC SHALL run a stable l
 
 ### Requirement: Standalone and configured cluster modes
 
-When Remote Agents is absent, disabled, or unconfigured, memory MAY run as a standalone local writer on that PC. Once a cluster is configured, every PC MUST use the shared cluster memory policy, MUST NOT create independent local memory on quorum loss, and standalone MUST NOT be a fallback.
+When Remote Agents is absent, disabled, or unconfigured, memory MAY run as a standalone local writer on that PC without requiring a Git remote. Once a cluster is configured, every PC MUST use the shared cluster memory policy and MUST NOT create independent local memory on quorum loss. Standalone MUST NOT be a fallback; a fresh configured cluster needs explicit owner-authorized first initialization before normal serving.
 
 #### Scenario: Fresh profile without Remote Agents
 
 - **WHEN** the setup runs without a configured Remote Agents cluster
 - **THEN** memory runs locally as a standalone writer
 
+#### Scenario: Standalone without a backup remote
+
+- **WHEN** memory runs standalone and no backup remote is configured
+- **THEN** local Hindsight serves without waiting for Git pull or push
+
 #### Scenario: Cluster is configured
 
 - **WHEN** the PC joins or configures a Remote Agents cluster
 - **THEN** memory switches to the cluster writer and gateway policy
+
+#### Scenario: Fresh configured cluster has no generation
+
+- **WHEN** a configured cluster has no initialized memory generation
+- **THEN** ordinary and emergency activation do not start empty memory until explicit owner-authorized initialization
 
 #### Scenario: Quorum is lost
 
@@ -459,14 +469,48 @@ The writer SHALL publish a generation only after all banks export and every sect
 - **WHEN** the latest complete generation is damaged in memory content but older generations exist
 - **THEN** an operator can select an earlier retained generation for recovery
 
-### Requirement: Mandatory pull and restore before serving
+### Requirement: Explicit first memory initialization
 
-The writer MUST pull and fast-forward the configured remote branch before serving, select a complete verified generation, start Hindsight in closed maintenance mode, restore banks with full scope and compare composition before opening the gateway; only after readiness may export or push begin. Missing remote, missing snapshot, checksum mismatch, or restore failure MUST leave memory unavailable rather than start empty.
+A configured cluster with no published generation SHALL require one explicit owner-authorized initialization action on a chosen bootstrap writer. It MUST start a fresh isolated instance, create and publish a complete verified first generation to the configured remote, and only then open memory; it MUST NOT run during failover, emergency activation, or without owner authority. If the repository already has a valid generation, bootstrap MUST restore it instead of creating empty memory.
+
+#### Scenario: Owner initializes an empty repository
+
+- **WHEN** the owner explicitly initializes an uninitialized cluster with a reachable configured remote
+- **THEN** the bootstrap writer creates, validates, and publishes the first complete generation before opening memory
+
+#### Scenario: Automatic activation never bootstraps
+
+- **WHEN** failover or emergency activation finds an empty uninitialized repository
+- **THEN** memory remains blocked and reports that explicit initialization is required
+
+#### Scenario: Existing generation during bootstrap
+
+- **WHEN** bootstrap runs and the remote already has a valid generation
+- **THEN** it restores that generation instead of creating empty memory
+
+#### Scenario: Remote unavailable during bootstrap
+
+- **WHEN** the configured remote is unreachable during bootstrap
+- **THEN** bootstrap does not open local-only memory and reports the failure
+
+#### Scenario: Unauthorized bootstrap request
+
+- **WHEN** initialization is requested without owner authority
+- **THEN** no instance or generation is created
+
+### Requirement: Mandatory reconcile and restore before serving
+
+After explicit initialization, the writer MUST fetch the configured remote branch and reconcile any unpublished local generations before selecting and restoring a complete verified generation. It MUST start Hindsight in closed maintenance mode, restore full scope, verify composition before opening the gateway, and only then allow export or push. Missing remote, missing snapshot, checksum or restore failure MUST leave memory unavailable.
 
 #### Scenario: Activation order
 
 - **WHEN** a new writer activates
-- **THEN** it performs pull, closed Hindsight start, restore, verification, gateway opening, and only then allows export and push
+- **THEN** it performs fetch and divergence reconciliation, closed Hindsight start, restore, verification, gateway opening, and only then allows export and push
+
+#### Scenario: Returning writer has unpublished commits and remote advanced
+
+- **WHEN** a returning writer has local unpublished generations and the remote branch has advanced independently
+- **THEN** it retains its local history, fetches both histories, selects the fresher winner, restores that winner into a fresh instance, and follows the conflict publication rule after readiness
 
 #### Scenario: Remote unavailable at activation
 
@@ -487,6 +531,25 @@ The writer MUST pull and fast-forward the configured remote branch before servin
 
 - **WHEN** a writer had served an older generation in a prior activation
 - **THEN** it restores into a fresh isolated instance instead of serving the stale database
+
+### Requirement: Divergent activation publication
+
+After fetch, if a local unpublished generation wins conflict against remote, the writer SHALL preserve it, restore it into a fresh closed instance, and after readiness publish its complete snapshot as a new commit whose parent is the current remote head. The push MUST be fast-forward and non-force with no Git rebase or automatic JSON merge; if remote wins, local work stays archived and no unpublished generation is published.
+
+#### Scenario: Local unpublished generation wins
+
+- **WHEN** fetch finds that the local unpublished generation is fresher than the remote tip
+- **THEN** after restoring and verifying it, the writer creates a new full-snapshot commit on the current remote head and pushes without force
+
+#### Scenario: Remote generation wins
+
+- **WHEN** fetch finds that the remote generation is fresher than local unpublished work
+- **THEN** the writer adopts remote, keeps local work in quarantine, and does not publish the local generation
+
+#### Scenario: Remote head moves again before push
+
+- **WHEN** the remote head advances again between conflict resolution and publication
+- **THEN** the writer re-fetches and re-compares instead of forcing or rebasing snapshot content
 
 ### Requirement: Cluster-wide settings and credentials
 

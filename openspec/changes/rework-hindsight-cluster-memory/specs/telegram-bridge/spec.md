@@ -37,6 +37,25 @@ The Telegram bridge SHALL follow the cluster capability ownership rule: one vote
 - **WHEN** a three-voter bridge has no Raft majority
 - **THEN** it does not activate an emergency Hub
 
+### Requirement: Emergency Hub capability limits
+
+An emergency Hub SHALL keep text delivery, topics, questions, approvals, and commands available under its durable journal. It MUST refuse `telegram_send_file` with a clear unavailable error while no normal leader lease exists, because file transfers require the active leader lease and are not buffered as durable emergency work.
+
+#### Scenario: File sharing during emergency ownership
+
+- **WHEN** a root session calls `telegram_send_file` while only an emergency Hub is active
+- **THEN** the tool returns an explicit unavailable error and sends no file or message
+
+#### Scenario: Text delivery during emergency ownership
+
+- **WHEN** an emergency Hub is active and receives a normal prompt or completion
+- **THEN** text delivery and durable topic state continue through the emergency journal
+
+#### Scenario: File sharing under normal leadership
+
+- **WHEN** a normal Hub with an active leader lease owns the bridge
+- **THEN** existing `telegram_send_file` behavior remains unchanged
+
 ### Requirement: Emergency Hub durable local state
 
 Before polling the next page or exposing a side effect, an emergency Hub SHALL durably store received updates, the confirmed offset, accepted Connector events, outbound items, send outcomes, topic bindings, and interaction state in a local journal. It MUST persist received updates before advancing the Telegram offset, use stable event and action identifiers, and reconcile the journal with the chosen Hub before normal quorum-backed ownership resumes.

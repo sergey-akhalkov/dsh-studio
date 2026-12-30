@@ -25,6 +25,7 @@ Hindsight is currently provisioned by the installer as a separate local daemon o
 ### Modified Capabilities
 
 - `hindsight-memory`: plugin-managed runtime, leader-only memory service, loopback gateway, full backup and restore, automatic conflict reconciliation, and cluster settings.
+- `cluster-mesh`: limited capability-ownership exception for the Telegram two-voter emergency Hub while Raft control-plane election, quorum and lease fencing remain unchanged.
 - `remote-agents`: public cluster plugin services for leadership, allowlisted peer RPC, replicated settings, and secret provisioning; capability ownership remains separate from Raft orchestration authority.
 - `telegram-bridge`: emergency Hub activation and return protocol for two-voter clusters, durable local Hub journal and offset handling, and partition risk disclosure.
 - `portable-setup`: installer no longer provisions or starts a local Hindsight runtime, prompts for its key, or registers its logon task.

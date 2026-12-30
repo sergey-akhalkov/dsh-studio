@@ -46,7 +46,7 @@ Control-plane Raft remains unchanged: strict majority, active leader lease, term
 
 - One voter: the single voter may own the capability directly.
 - Three voters: strict Raft majority; no-quorum capability capture is disabled.
-- Two voters: after the configurable timeout (default five minutes) without an authenticated owner response, the remaining voter may become an emergency capability owner.
+- Two voters: each voter measures authenticated contact with the other voter; a non-owner counts the owner's responses and the owner counts the other voter's responses. After the configurable timeout (default five minutes) without such contact, the surviving voter may become an emergency capability owner. When the follower disappears, the owner loses its Raft lease immediately, stops control-plane authority, and may resume only the capability as emergency owner after the timeout; a cold-started lone voter waits the full timeout from startup.
 
 Emergency ownership is capability-scoped, requires a fresh restore/journal and durable state before serving, and grants no membership, trust, owner-proof, orchestration, or lead-session authority. A node returning after an absence longer than the timeout checks known peers and current ownership before serving or polling; if a newer owner exists it becomes a follower and synchronizes. Membership changes use existing joint consensus; temporary absence or sleep never removes a voter.
 
@@ -59,6 +59,8 @@ Alternatives: lowering the Raft majority or auto-shrinking voters (rejected: wou
 Telegram Bridge keeps its own Raft/Hub and outbound-only bot polling. With two voters and one PC offline, the remaining node activates an emergency Hub under the same timeout and returning-node rules. Because `raft.propose` requires quorum, emergency mode needs a separate durable local journal for received updates, offsets, accepted Connector events, outbox items, send outcomes, topics, and interactions. Updates are durably stored before advancing the offset; queued sends with unknown outcomes are not resent blindly. When quorum returns, the journal is reconciled with the selected Hub before normal polling resumes. A returning former Hub cannot call `getUpdates` until its ownership check completes.
 
 During a symmetric partition two Hubs may poll one bot token, causing `getUpdates` conflicts, duplicate effects, or unavailable updates. This residual risk is exposed and documented; a strict single-consumer design would need an external arbiter or single gateway and is outside this change.
+
+Text, topics, questions, approvals, and commands work through the durable emergency journal; `telegram_send_file` remains limited to a normal active leader lease and returns an explicit unavailable error in emergency-only ownership. `cluster-mesh` retains strict Raft election and lease fencing for control-plane operations and records only the capability-ownership exception for the two-voter Telegram Hub.
 
 ### Cluster plugin services, settings, and secrets
 
@@ -86,7 +88,9 @@ Only the active writer exports and pushes. Each cycle validates all banks before
 
 ### Activation sequence and legacy preservation
 
-New writer activation is strictly: ownership verification → pull/fetch and fast-forward from remote → select and validate a complete generation → start Hindsight in closed maintenance mode on a fresh isolated instance → import/restore → verify composition and counts → open gateway → allow export/push. If the remote or required generation is unavailable, memory waits and never starts empty. Manual restore remains a fallback for operator recovery.
+New writer activation is strictly: ownership verification → fetch the configured remote and retain any unpublished local generations → reconcile divergent histories by the fresher complete generation → start Hindsight in closed maintenance mode on a fresh isolated instance → import/restore → verify composition and counts → open gateway → allow export/push. If a local unpublished generation wins, its full snapshot is published after readiness as a new commit whose parent is the current remote head, never by Git rebase or force; if remote wins, local work remains quarantined. If the remote or required generation is unavailable, memory waits and never starts empty.
+
+First initialization of a configured cluster is a separate explicit owner-authorized bootstrap on a chosen writer: it starts a fresh instance, creates and publishes the first complete verified generation, and only then opens memory. Failover, emergency ownership, or an ordinary restart MUST NOT bootstrap an empty repository; if the repository already has a valid generation, bootstrap restores it. A standalone PC without Remote Agents runs locally without requiring a Git remote. Manual restore remains a fallback for operator recovery.
 
 Legacy `~/.hindsight`, `~/.pg0`, and existing machine-local config are preserved and never deleted. Migration makes a verified backup before runtime changes, disables legacy logon start, and uses isolated new instance data. Existing banks on other PCs are not auto-merged; the shared repository is chosen/initialized explicitly. The runtime, settings/secrets, and repository setup are prepared before a PC reports capability readiness.
 

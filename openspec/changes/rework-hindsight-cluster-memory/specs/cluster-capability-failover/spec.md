@@ -32,12 +32,22 @@ The cluster SHALL select capability ownership according to the configured voter 
 
 ### Requirement: Timeout-based emergency activation
 
-Emergency capability ownership SHALL require a configurable absence timeout with a default of five minutes, measured from the last successful authenticated response of the current capability owner. The timeout MUST NOT weaken Raft quorum, extend an active lease, or grant ownership of unrelated capabilities.
+In a two-voter cluster each voter SHALL measure authenticated contact with the other voter: a non-owner counts the owner's responses, the owner counts the other voter's responses; without any contact since startup the timeout starts at startup. After the configurable timeout (default five minutes) without contact, the surviving voter MAY activate emergency capability ownership. The timeout MUST NOT weaken Raft quorum, extend an active lease, or grant unrelated capabilities.
 
 #### Scenario: Absence timeout starts emergency activation
 
-- **WHEN** a two-voter cluster has no successful authenticated owner response for longer than the timeout
+- **WHEN** a two-voter cluster has no successful authenticated contact between its voters for longer than the timeout
 - **THEN** the remaining voter starts emergency capability preparation
+
+#### Scenario: Follower goes offline while the owner stays up
+
+- **WHEN** the follower of a two-voter cluster is unavailable and the current owner loses its Raft lease for longer than the timeout
+- **THEN** control-plane authority stops immediately and the surviving owner may activate emergency capability ownership only after the timeout
+
+#### Scenario: Cold start with one voter
+
+- **WHEN** one voter of a two-voter cluster starts with no authenticated peer contact
+- **THEN** it waits the full timeout from startup before activating emergency capability ownership
 
 #### Scenario: Short outage stays normal
 
