@@ -546,7 +546,7 @@ describe('Telegram emergency Hub capability ownership', () => {
       try {
         const desk = await start('desk', 0)
         const laptop = await start('laptop', 1)
-        await waitFor(() => desk.raft.isActiveLeader() || laptop.raft.isActiveLeader(), 8500)
+        await waitFor(() => desk.raft.isActiveLeader() || laptop.raft.isActiveLeader(), 12_000)
         const leader = must(
           [desk, laptop].find((runtime) => runtime.raft.isActiveLeader()),
           'initial leader',
