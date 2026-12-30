@@ -31,3 +31,7 @@ PASS at `8fde53288` — no blocking findings.
 - Full-lifecycle multi-session scenario is in `automation-placement-integration.test.ts`; sanitized commands/results in `evidence/lane-1/full-lifecycle.md` and `evidence/lane-1/checks.md`.
 - Owned-path boundaries respected; `packages/mesh-core/lib/**` was built locally for tests and excluded from lane commits; serial tail owns generated output.
 - Reviewers confirmed `leaseStatus`/`RaftStatus` and existing create/mark/clear/list/error-code contracts remain intact.
+
+## Post-PASS integration addendum
+
+After lane PASS, the serial integration tail added the `stateDir` property to the published `AutomationPlacementService` (`automation-placement.ts`, commit `9d30c311e`) so consumers can resolve the actual Remote agents state directory without assuming the default. Independent read-only reviews (`codex-fix-rereview-2`/`-3`/`-4` and final integration `codex-integration-review-5`) verified the service contract, stateDir propagation, and the full-lifecycle placement suite; final integration verdict PASS is recorded in `reviews/integration-review.md`.

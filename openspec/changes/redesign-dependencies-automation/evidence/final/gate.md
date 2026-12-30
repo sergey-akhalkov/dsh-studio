@@ -1,6 +1,6 @@
 # Final gate
 
-Tree: `a244c1033` on `redesign-dependencies-automation` (later commits are review/task records only).
+Tree: `a244c1033` on `redesign-dependencies-automation` (later commits are review/gate/task records and sanitized prototype artifacts only).
 
 Environment: Windows, Node 24 from the DSH primary runtime, pnpm 12.23.0, declared DSH runtime
 `0.4.0-rc.1` (`dsh.json`).
