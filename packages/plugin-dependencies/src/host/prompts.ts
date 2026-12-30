@@ -4,6 +4,9 @@ import { fileURLToPath } from 'node:url'
 
 export type PromptAsset = 'bootstrap.md' | 'maintenance.md' | 'escalation.md'
 
+/** Private first-line marker identifying plugin-owned bootstrap tasks. */
+export const BOOTSTRAP_MARKER = '<!-- dsh-studio:dependencies bootstrap=1 -->'
+
 const cache = new Map<PromptAsset, string>()
 
 /** Read a packaged prompt asset from source or built-lib layouts. */
@@ -25,6 +28,11 @@ export function loadPromptAsset(name: PromptAsset): string {
 
 export function bootstrapPrompt(): string {
   return loadPromptAsset('bootstrap.md').trim()
+}
+
+/** True when a Schedule task prompt is a plugin-owned bootstrap instruction. */
+export function isBootstrapPrompt(prompt: string): boolean {
+  return prompt.trimStart().startsWith(BOOTSTRAP_MARKER) || prompt.trim() === bootstrapPrompt()
 }
 
 export function maintenancePrompt(): string {

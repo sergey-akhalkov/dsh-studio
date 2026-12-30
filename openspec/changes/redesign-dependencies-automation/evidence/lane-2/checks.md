@@ -34,13 +34,26 @@ pnpm exec vitest run packages/plugin-dependencies/test/host/review-fixes.test.ts
 - Two extra regressions (injected dead-session check and shutdown clean-stop recording) were added
   with the same fix round.
 
+## Round 3 regression tests (real DSH Host reload, HMR process identity, intent recovery)
+
+- Added `review-round2.test.ts` covering: same-process HMR/replacement preserves `started` with
+  production `agents.get(sessionId)`/`sessions.get(sessionId)` live checks and allows `finish`;
+  dead same-process session and different `hostProcessId` both reconcile `started` to
+  `unknown/interrupted` without rerun/escalation; intent-only task adoption+pause under blocked
+  placement, deselection delete+mark clear, ambiguous-candidate log/no-delete/no-create,
+  row-disabled/bundle-removed teardown with empty bindings operating on bootstrap-marker owned
+  tasks while preserving user tasks; throwing fake `setInterval` getter
+  (`cannot get property "std:timer" without inject`) falls back to the global timer, ticks reconcile,
+  and clears on dispose.
+- These regression tests were added directly with the fix; final runs are below.
+
 ## GREEN (Host suites)
 
 ```text
 pnpm exec vitest run packages/plugin-dependencies/test/host
 ```
 
-- 8 test files passed, 98 tests passed (0 failed).
+- 9 test files passed, 108 tests passed (0 failed).
 
 Covered scenarios:
 
@@ -89,6 +102,11 @@ Covered scenarios:
   create, adoption after binding write failure, and no create on intent write failure; timer ticks
   for placement-loss pause and standalone missed escalation, `schedule/changed` subscription, timer
   cleanup on dispose, shutdown clean-stop recording, and logged timer reconcile errors.
+- `review-round2.test.ts`: process-scoped HMR `started` preservation with production live-session
+  lookup and `finish`; dead-session and new-process interruption without rerun; intent-only task
+  adoption/pause under blocked placement, deselection delete + mark clear, ambiguous candidates
+  untouched, row-disabled/bundle-removed teardown with empty bindings on marker-owned tasks while
+  preserving user tasks; throwing `std:timer` getter fallback timer tick/dispose.
 - `host-cleanup.test.ts`: exact new Host source/test file sets, absent obsolete files, no old
   inventory/list/sidebar/handoff identifiers, Host entry exports `name`, `inject`, `Config`,
   `apply`.

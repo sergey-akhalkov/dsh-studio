@@ -14,6 +14,7 @@ import {
 import {
   bootstrapPrompt,
   escalationPrompt,
+  isBootstrapPrompt,
   maintenancePrompt,
   promptHash,
   taskTitleFor,
@@ -176,6 +177,7 @@ export interface HostOptions {
   readonly sessionLive?: (sessionId: string) => boolean | Promise<boolean>
   readonly reconcileIntervalMs?: number
   readonly hostInstanceId?: string
+  readonly hostProcessId?: string
   readonly log?: (message: string) => void
   readonly env?: NodeJS.ProcessEnv
   readonly home?: string
@@ -402,9 +404,22 @@ export function evaluateHostAvailability(
   return 'unknown'
 }
 
+const PROCESS_ID_KEY = Symbol.for('dsh-studio.plugin-dependencies.process-id')
+
+function processScopedIdentifier(): string {
+  const store = globalThis as unknown as Record<symbol, string | undefined>
+  let id = store[PROCESS_ID_KEY]
+  if (typeof id !== 'string' || id === '') {
+    id = randomUUID()
+    store[PROCESS_ID_KEY] = id
+  }
+  return id
+}
+
 /** Runtime state for one Host plugin instance. */
 export class DependenciesRuntime {
   readonly instanceId: string
+  readonly processId: string
 
   constructor(
     private readonly ctx: HostContextLike,
@@ -412,6 +427,7 @@ export class DependenciesRuntime {
     private readonly options: HostOptions = {},
   ) {
     this.instanceId = options.hostInstanceId ?? randomUUID()
+    this.processId = options.hostProcessId ?? processScopedIdentifier()
   }
 
   private persistBindings(stateDir: string, bindings: readonly Binding[]): void {
@@ -483,8 +499,16 @@ export class DependenciesRuntime {
     return withStateLock(stateDir, () => run(config, stateDir))
   }
 
+  private serviceOf(name: string): unknown {
+    try {
+      return this.ctx.get(name)
+    } catch {
+      return undefined
+    }
+  }
+
   private scheduleService(): ScheduleApi | undefined {
-    const value = this.ctx.get('schedule')
+    const value = this.serviceOf('schedule')
     if (typeof value !== 'object' || value === null) return undefined
     const schedule = value as Partial<ScheduleApi>
     if (
@@ -498,15 +522,41 @@ export class DependenciesRuntime {
   }
 
   private placementService(): AutomationPlacementServiceLike | undefined {
-    const value = this.ctx.get('automationPlacement')
+    const value = this.serviceOf('automationPlacement')
     return placementServiceAvailable(value) ? (value as AutomationPlacementServiceLike) : undefined
   }
 
   private workspaceRegistry(): WorkspaceRegistryLike | undefined {
-    const value = this.ctx.get('workspaceRegistry')
+    const value = this.serviceOf('workspaceRegistry')
     return typeof value === 'object' && value !== null
       ? (value as WorkspaceRegistryLike)
       : undefined
+  }
+
+  private sessionLiveDefault(sessionId: string): boolean | undefined {
+    const agents = this.serviceOf('agents')
+    if (typeof agents === 'object' && agents !== null) {
+      const get = (agents as { get?: unknown }).get
+      if (typeof get === 'function') {
+        try {
+          return get.call(agents, sessionId) !== undefined
+        } catch (error) {
+          this.log(`agent registry lookup failed for ${sessionId}: ${errorText(error)}`)
+        }
+      }
+    }
+    const sessions = this.serviceOf('sessions')
+    if (typeof sessions === 'object' && sessions !== null) {
+      const get = (sessions as { get?: unknown }).get
+      if (typeof get === 'function') {
+        try {
+          return get.call(sessions, sessionId) !== undefined
+        } catch (error) {
+          this.log(`session lookup failed for ${sessionId}: ${errorText(error)}`)
+        }
+      }
+    }
+    return undefined
   }
 
   private setupStatus(remoteAgentsStateDir: string): ClusterSetupStatus {
@@ -620,6 +670,89 @@ export class DependenciesRuntime {
       }
     }
 
+    const prompt = bootstrapPrompt()
+    const promptDigest = promptHash(prompt)
+    let intents = readIntents(stateDir)
+    const removeIntentFor = (repoId: string): void => {
+      const nextIntents = intents.filter((intent) => intent.repoId !== repoId)
+      if (nextIntents.length === intents.length) return
+      try {
+        this.persistIntents(stateDir, nextIntents)
+        intents = nextIntents
+      } catch (error) {
+        this.log(`creation intent for ${repoId} could not be cleared: ${errorText(error)}`)
+      }
+    }
+    const boundRepos = new Set(bindings.map((binding) => binding.repoId))
+    const withoutStale = intents.filter((intent) => !boundRepos.has(intent.repoId))
+    if (withoutStale.length !== intents.length) {
+      try {
+        this.persistIntents(stateDir, withoutStale)
+        intents = withoutStale
+      } catch (error) {
+        this.log(`stale creation intents could not be cleared: ${errorText(error)}`)
+      }
+    }
+    const deferredIntentRepos = new Set<string>()
+    if (catalog !== undefined) {
+      const occupied = new Set(bindings.map((binding) => binding.taskId))
+      for (const intent of [...intents]) {
+        if (bindings.some((binding) => binding.repoId === intent.repoId)) continue
+        const candidates = [...catalog.values()].filter(
+          (task) =>
+            !occupied.has(task.id) &&
+            isBootstrapPrompt(task.prompt) &&
+            task.title === intent.taskTitle,
+        )
+        if (candidates.length === 0) continue
+        if (candidates.length > 1) {
+          this.log(
+            `multiple owned Schedule tasks match the creation intent for ${intent.repoId}; leaving tasks and intent untouched`,
+          )
+          deferredIntentRepos.add(intent.repoId)
+          continue
+        }
+        const candidate = candidates[0] as ScheduleTask
+        const selectedRepo = selected.get(intent.repoId)
+        if (selectedRepo === undefined) {
+          if (schedule === undefined) continue
+          const deleted = await deleteTask(schedule, candidate, this.log)
+          if (!deleted) continue
+          await clearMark(candidate.id)
+          occupied.delete(candidate.id)
+          removeIntentFor(intent.repoId)
+          continue
+        }
+        const adopted: Binding = {
+          repoId: selectedRepo.id,
+          taskId: candidate.id,
+          title: selectedRepo.title,
+          workspaceId: selectedRepo.workspaceId,
+          frequency: intent.frequency,
+          timeZone: intent.timeZone,
+          anchorAt: intent.anchorAt,
+          scheduleRevision: intent.scheduleRevision,
+          promptHash: intent.promptHash,
+          createdAt: intent.createdAt,
+          ...(candidate.status === 'paused' ? { pausedByPlugin: true } : {}),
+        }
+        bindings.push(adopted)
+        try {
+          this.persistBindings(stateDir, bindings)
+          bindingsChanged = false
+        } catch (error) {
+          bindings.pop()
+          this.log(
+            `adopted binding for ${selectedRepo.title} could not be saved: ${errorText(error)}`,
+          )
+          deferredIntentRepos.add(intent.repoId)
+          continue
+        }
+        occupied.add(candidate.id)
+        removeIntentFor(intent.repoId)
+      }
+    }
+
     if (decision.mode === 'blocked') {
       if (schedule !== undefined && catalog !== undefined) {
         const remaining: Binding[] = []
@@ -653,49 +786,6 @@ export class DependenciesRuntime {
       }
       saveBindings()
     } else {
-      const prompt = bootstrapPrompt()
-      const promptDigest = promptHash(prompt)
-      let intents = readIntents(stateDir)
-      const removeStaleIntents = (): void => {
-        const activeRepos = new Set(bindings.map((binding) => binding.repoId))
-        const keptIntents = intents.filter((intent) => !activeRepos.has(intent.repoId))
-        if (keptIntents.length === intents.length) return
-        try {
-          this.persistIntents(stateDir, keptIntents)
-          intents = keptIntents
-        } catch (error) {
-          this.log(`stale creation intents could not be cleared: ${errorText(error)}`)
-        }
-      }
-      const clearIntentFor = (repoId: string): void => {
-        const nextIntents = intents.filter((intent) => intent.repoId !== repoId)
-        if (nextIntents.length === intents.length) return
-        try {
-          this.persistIntents(stateDir, nextIntents)
-          intents = nextIntents
-        } catch (error) {
-          this.log(`creation intent for ${repoId} could not be cleared: ${errorText(error)}`)
-        }
-      }
-      const findAdoptableTask = (
-        intent: CreationIntent,
-        workspaceId: string,
-      ): ScheduleTask | undefined => {
-        if (catalog === undefined) return undefined
-        const occupied = new Set(bindings.map((binding) => binding.taskId))
-        const candidates = [...catalog.values()].filter(
-          (task) =>
-            !occupied.has(task.id) &&
-            task.prompt.trim() === prompt &&
-            task.title === intent.taskTitle,
-        )
-        return (
-          candidates.find(
-            (task) =>
-              task.target?.kind === 'new' && task.target?.create?.workspaceId === workspaceId,
-          ) ?? candidates[0]
-        )
-      }
       // Deselect or removed repositories lose their owned task and mark.
       const kept: Binding[] = []
       for (const binding of bindings) {
@@ -719,52 +809,11 @@ export class DependenciesRuntime {
         bindingsChanged = true
       }
       bindings = kept
-      removeStaleIntents()
 
       for (const repo of selected.values()) {
         try {
           let index = bindings.findIndex((binding) => binding.repoId === repo.id)
           let binding = index >= 0 ? bindings[index] : undefined
-          if (binding === undefined) {
-            const existingIntent = intents.find((intent) => intent.repoId === repo.id)
-            if (existingIntent !== undefined && schedule !== undefined) {
-              if (catalog === undefined) {
-                this.log(
-                  `Schedule catalog is unavailable; creation intent for ${repo.title} is deferred`,
-                )
-                continue
-              }
-              const candidate = findAdoptableTask(existingIntent, repo.workspaceId)
-              if (candidate !== undefined) {
-                const adopted: Binding = {
-                  repoId: repo.id,
-                  taskId: candidate.id,
-                  title: repo.title,
-                  workspaceId: existingIntent.workspaceId,
-                  frequency: existingIntent.frequency,
-                  timeZone: existingIntent.timeZone,
-                  anchorAt: existingIntent.anchorAt,
-                  scheduleRevision: existingIntent.scheduleRevision,
-                  promptHash: existingIntent.promptHash,
-                  createdAt: existingIntent.createdAt,
-                }
-                bindings.push(adopted)
-                try {
-                  this.persistBindings(stateDir, bindings)
-                  bindingsChanged = false
-                } catch (error) {
-                  bindings.pop()
-                  this.log(
-                    `adopted binding for ${repo.title} could not be saved: ${errorText(error)}`,
-                  )
-                  continue
-                }
-                clearIntentFor(repo.id)
-                index = bindings.length - 1
-                binding = adopted
-              }
-            }
-          }
           if (binding !== undefined && schedule !== undefined && catalog !== undefined) {
             const task = catalog.get(binding.taskId)
             if (task === undefined) {
@@ -881,6 +930,13 @@ export class DependenciesRuntime {
               this.log(`Schedule service is unavailable; task for ${repo.title} was not created`)
               continue
             }
+            if (
+              deferredIntentRepos.has(repo.id) ||
+              (catalog === undefined && intents.some((intent) => intent.repoId === repo.id))
+            ) {
+              this.log(`creation intent for ${repo.title} is deferred by task recovery`)
+              continue
+            }
             const anchorAt = nextOccurrence(
               config.frequency,
               timeZone,
@@ -970,7 +1026,7 @@ export class DependenciesRuntime {
               )
               continue
             }
-            clearIntentFor(repo.id)
+            removeIntentFor(repo.id)
           }
         } catch (error) {
           this.log(`reconciliation for repository ${repo.title} failed: ${errorText(error)}`)
@@ -1023,15 +1079,18 @@ export class DependenciesRuntime {
       if (occurrence.state !== 'started') continue
       let stale = false
       if (occurrence.processId !== undefined) {
-        stale = occurrence.processId !== this.instanceId
+        stale = occurrence.processId !== this.processId
       } else if (occurrence.startedAt !== undefined && journal.hostStartedAt !== undefined) {
         const startedMs = Date.parse(occurrence.startedAt)
         const hostStartMs = Date.parse(journal.hostStartedAt)
         stale = !Number.isNaN(startedMs) && !Number.isNaN(hostStartMs) && startedMs < hostStartMs
       }
-      if (!stale && this.options.sessionLive !== undefined && occurrence.sessionId !== undefined) {
+      if (!stale && occurrence.sessionId !== undefined) {
         try {
-          const live = await this.options.sessionLive(occurrence.sessionId)
+          const live =
+            this.options.sessionLive !== undefined
+              ? await this.options.sessionLive(occurrence.sessionId)
+              : this.sessionLiveDefault(occurrence.sessionId)
           if (live === false) stale = true
         } catch (error) {
           this.log(`session live check failed for ${occurrence.sessionId}: ${errorText(error)}`)
@@ -1524,7 +1583,7 @@ export class DependenciesRuntime {
         state: 'started',
         startedAt: nowIso,
         updatedAt: nowIso,
-        processId: this.instanceId,
+        processId: this.processId,
       }
       this.persistJournalChange(stateDir, journal, {
         occurrences: { ...journal.occurrences, [key]: occurrence },
@@ -1754,7 +1813,7 @@ export class DependenciesRuntime {
   async teardown(kind: Extract<DisposalKind, 'row-disabled' | 'bundle-removed'>): Promise<void> {
     return this.withLock(async (_config, stateDir) => {
       const bindings = readBindings(stateDir)
-      if (bindings.length === 0) return
+      const intents = readIntents(stateDir)
       const schedule = this.scheduleService()
       if (schedule === undefined) {
         this.log('Schedule service is unavailable; owned tasks were not changed by teardown')
@@ -1769,39 +1828,53 @@ export class DependenciesRuntime {
         return
       }
       const placement = this.placementService()
+      const ownedTasks = [...catalog.values()].filter((task) => isBootstrapPrompt(task.prompt))
       if (kind === 'row-disabled') {
-        const next: Binding[] = []
-        for (const binding of bindings) {
-          const task = catalog.get(binding.taskId)
-          if (task === undefined || task.status !== 'active') {
-            next.push(binding)
-            continue
-          }
+        const pausedIds = new Set<string>()
+        for (const task of ownedTasks) {
+          if (task.status !== 'active') continue
           const outcome = await updateTask(schedule, task, { active: false }, this.log)
-          next.push(outcome.kind === 'updated' ? { ...binding, pausedByPlugin: true } : binding)
+          if (outcome.kind === 'updated') pausedIds.add(task.id)
         }
-        this.persistBindings(stateDir, next)
+        if (bindings.length > 0) {
+          this.persistBindings(
+            stateDir,
+            bindings.map((binding) =>
+              pausedIds.has(binding.taskId) ? { ...binding, pausedByPlugin: true } : binding,
+            ),
+          )
+        }
         return
       }
-      const remaining: Binding[] = []
+      const deletedIds = new Set<string>()
+      const failedIds = new Set<string>()
+      for (const task of ownedTasks) {
+        const deleted = await deleteTask(schedule, task, this.log)
+        if (deleted) deletedIds.add(task.id)
+        else failedIds.add(task.id)
+      }
+      const ownedIds = new Set(ownedTasks.map((task) => task.id))
       for (const binding of bindings) {
-        const task = catalog.get(binding.taskId)
-        const deleted = task === undefined ? true : await deleteTask(schedule, task, this.log)
-        if (!deleted) {
-          remaining.push(binding)
-          continue
-        }
-        if (placement !== undefined) {
-          try {
-            await placement.clear(binding.taskId)
-          } catch (error) {
-            this.log(
-              `leader-only mark for ${binding.taskId} could not be cleared: ${errorText(error)}`,
-            )
-          }
+        if (!ownedIds.has(binding.taskId) && !failedIds.has(binding.taskId)) {
+          deletedIds.add(binding.taskId)
         }
       }
-      this.persistBindings(stateDir, remaining)
+      for (const taskId of deletedIds) {
+        if (placement === undefined) continue
+        try {
+          await placement.clear(taskId)
+        } catch (error) {
+          this.log(`leader-only mark for ${taskId} could not be cleared: ${errorText(error)}`)
+        }
+      }
+      const remainingBindings = bindings.filter((binding) => failedIds.has(binding.taskId))
+      this.persistBindings(stateDir, remainingBindings)
+      const remainingIntents = intents.filter((intent) =>
+        ownedTasks.some((task) => failedIds.has(task.id) && task.title === intent.taskTitle),
+      )
+      if (remainingIntents.length !== intents.length || intents.length > 0) {
+        this.persistIntents(stateDir, remainingIntents)
+      }
     })
   }
 }
