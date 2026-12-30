@@ -16,8 +16,11 @@ Dependencies; there is no dashboard, right-sidebar tab, or composer handoff.
 
 - Creates real dependency-update pull requests with the required code adaptation, lockfile and
   generated-output updates, and the repository's checks; no empty PR when nothing changed.
-- Files evidence-backed issues with the `dependencies` label proposing maintained replacements
-  for bespoke implementations, without removing the bespoke code.
+- In every run, also performs a dedicated review of the repository's own code (not just dependency
+  manifests) for bespoke implementations replaceable by popular, widely adopted, actively
+  maintained, well-tested third-party libraries or tools, with current adoption/maintenance
+  evidence. Files evidence-backed issues with the `dependencies` label, without removing the
+  bespoke code; when no credible candidate is found it records that conclusion and opens no issue.
 - Continues open update PRs while preserving human changes, handles closed PRs by their stated
   closure reason, and reuses an existing Renovate/Dependabot PR instead of duplicating it.
 - Never merges, enables auto-merge, publishes releases, or tags.

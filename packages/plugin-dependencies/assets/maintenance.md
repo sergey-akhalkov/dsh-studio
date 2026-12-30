@@ -43,9 +43,11 @@ You are running one admitted Dependencies maintenance occurrence for the reposit
 
 ## Replacement ideas
 
-- When a concrete bespoke implementation has a maintained alternative, file or update an issue with the `dependencies` label in the affected repository.
-- Include the affected files, upstream coverage, remaining gaps, integration cost, and acceptance criteria.
+- In every maintenance run, after dependency updates, perform a dedicated replacement review of the repository's own code, not only dependency manifests. Look for concrete bespoke implementations that can be replaced by an external third-party library, framework, or tool.
+- Consider only popular, widely adopted, actively maintained, and well-tested alternatives. Verify current adoption and maintenance evidence, such as usage, release activity, documentation, and test coverage, before proposing one; do not propose an obscure, unmaintained, or experimental dependency.
+- For each credible candidate, file or update an issue with the `dependencies` label in the affected repository. Include the affected files, the proposed alternative with its popularity and maintenance evidence, upstream coverage, remaining gaps, integration cost, and acceptance criteria.
 - Do not automatically remove the bespoke implementation; leave that decision to the owner.
+- If the review finds no credible replacement candidate, record that conclusion in the run summary; do not create an empty issue.
 
 ## Publication, deduplication, and reconciliation
 
