@@ -132,12 +132,7 @@ export const DEFAULT_CONFIG: Readonly<RecordingConfig> = Object.freeze({
 })
 
 export type RecordingState =
-  | 'starting'
-  | 'recording'
-  | 'finalizing'
-  | 'saved'
-  | 'failed'
-  | 'cancelled'
+  'starting' | 'recording' | 'finalizing' | 'saved' | 'failed' | 'cancelled'
 
 export type Operation = 'start' | 'status' | 'stop' | 'cancel'
 

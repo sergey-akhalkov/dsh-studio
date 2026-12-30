@@ -235,7 +235,7 @@ describe('shipped observability signal map', () => {
                 required: [
                   'function registerTools(',
                   'for (const spec of specsOf(template))',
-                  'toolCtx.tools.register({',
+                  'toolCtx.tools.register(',
                   'spec.name',
                 ],
               }

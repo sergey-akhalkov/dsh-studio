@@ -31,7 +31,7 @@
     "assets/rtk/SKILL.md"
   ],
   "dependencies": {
-    "fflate": "0.8.3"
+    "fflate": "0.8.4"
   },
   "engines": {
     "dsh": ">=0.4.0-rc.2"

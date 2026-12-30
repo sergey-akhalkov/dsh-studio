@@ -42,10 +42,10 @@
     "@dsh-studio/plugin-telegram": "11.0.0-rc123",
     "@dsh-studio/plugin-weekly-git-cleanup": "11.0.0-rc123",
     "@dsh-studio/plugin-working-principles": "11.0.0-rc123",
-    "@deepseek-ai/schemastery": "~3.18.5",
-    "@vectorize-io/hindsight-coding-agents": "0.8.2",
-    "fflate": "0.8.3",
-    "ogg-opus-decoder": "1.6.0",
+    "@deepseek-ai/schemastery": "~3.21.0",
+    "@vectorize-io/hindsight-coding-agents": "0.10.1",
+    "fflate": "0.8.4",
+    "ogg-opus-decoder": "1.7.5",
     "yaml": "2.9.1"
   },
   "bundleDependencies": [

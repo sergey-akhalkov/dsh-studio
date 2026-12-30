@@ -1,8 +1,7 @@
 /** Pluggable authorization policy hook for replicated mesh commands. */
 
 export type PolicyResult =
-  | { readonly ok: true }
-  | { readonly ok: false; readonly code: string; readonly message: string }
+  { readonly ok: true } | { readonly ok: false; readonly code: string; readonly message: string }
 
 /**
  * A plugin supplies the policy for its own commands. The mesh core never

@@ -30,12 +30,7 @@ export interface RuntimeComparison {
 }
 
 export type AuthenticationState =
-  | 'authenticated'
-  | 'unauthenticated'
-  | 'invalid'
-  | 'network-error'
-  | 'unknown'
-  | 'unavailable'
+  'authenticated' | 'unauthenticated' | 'invalid' | 'network-error' | 'unknown' | 'unavailable'
 
 export interface AuthProjection {
   state: AuthenticationState
