@@ -2465,3 +2465,142 @@ describe('implementation guard and multi-session lifecycle', () => {
     for (const list of reloaded.listeners.values()) expect(list).toHaveLength(0)
   })
 })
+
+it('binds /openspec-archive-change per workspace across a two-session load without widening writes', async () => {
+  const wsA = makeWorkspace(['change-a'])
+  const wsB = makeWorkspace(['change-b'])
+  const workspaces = new Map([
+    ['archive-a', wsA],
+    ['apply-b', wsB],
+  ])
+  const options = {
+    workspaceOf: (id: string) => workspaces.get(id),
+    evaluateCanonical: async (ws: string, change: string): Promise<CanonicalAdmission> =>
+      ws === wsA && change === 'change-a' ? pass : pending,
+    deliveryOf: async (): Promise<DeliveryFact> => ({
+      mode: 'record',
+      record: {
+        schema: 1,
+        planPr: {
+          url: 'https://github.com/o/r/pull/1',
+          state: 'merged',
+          mergeCommit: 'abcdef1',
+        },
+      },
+      planMerge: 'current',
+    }),
+    isReviewerCallable: () => true,
+  }
+  const gate = new ReviewGate(options)
+  const agentA = { id: 'archive-a', session: { snapshotEvents: () => [] } }
+  const agentB = { id: 'apply-b', session: { snapshotEvents: () => [] } }
+  gate.observeText('archive-a', '/openspec-explore')
+  expect(gate.mode('archive-a')).toBe('explore')
+  await gate.observePreStep({
+    agent: agentA,
+    messages: [{ content: [{ type: 'text', text: '/openspec-archive-change change-a' }] }],
+  })
+  await gate.observePreStep({
+    agent: agentB,
+    messages: [{ content: [{ type: 'text', text: '/openspec-apply-change change-b' }] }],
+  })
+  expect(gate.binding('archive-a')).toMatchObject({
+    workspace: wsA,
+    change: 'change-a',
+    role: 'author',
+  })
+  expect(gate.specFlow('archive-a')).toBe(true)
+  expect(gate.mode('archive-a')).toBe('plan')
+  expect(gate.binding('apply-b')).toMatchObject({ workspace: wsB, change: 'change-b' })
+
+  gate.observeToolIntent('archive-a', 'skill', { name: 'openspec-archive-change' })
+  expect(gate.binding('archive-a')?.role).toBe('author')
+  expect(gate.activeReviewer('archive-a')).toBeUndefined()
+
+  expect(
+    (
+      await gate.preTool(
+        {
+          agent: { id: 'archive-a' },
+          name: 'write',
+          arguments: {
+            file_path: join(wsA, 'openspec', 'changes', 'change-a', 'reviews', 'delivery.json'),
+          },
+        },
+        allow,
+      )
+    ).kind,
+  ).toBe('allow')
+  expect(
+    (
+      await gate.preTool(
+        {
+          agent: { id: 'archive-a' },
+          name: 'edit',
+          arguments: { file_path: join(wsA, 'openspec', 'specs', 'cap', 'spec.md') },
+        },
+        allow,
+      )
+    ).kind,
+  ).toBe('allow')
+  expect(
+    (
+      await gate.preTool(
+        {
+          agent: { id: 'apply-b' },
+          name: 'write',
+          arguments: { file_path: join(wsB, 'openspec', 'specs', 'cap', 'spec.md') },
+        },
+        allow,
+      )
+    ).kind,
+  ).toBe('deny')
+  expect(gate.binding('apply-b')).toMatchObject({ workspace: wsB, change: 'change-b' })
+
+  await gate.observeToolResult(
+    {
+      agent: { id: 'archive-a' },
+      name: 'edit',
+      arguments: { file_path: join(wsA, 'openspec', 'specs', 'cap', 'spec.md') },
+    },
+    { isError: false },
+  )
+  const steerA = vi.fn()
+  await gate.onTurnStopping({ id: 'archive-a', session: agentA.session, steer: steerA })
+  expect(steerA).not.toHaveBeenCalled()
+  const steerB = vi.fn()
+  await gate.onTurnStopping({ id: 'apply-b', session: agentB.session, steer: steerB })
+  expect(steerB).toHaveBeenCalledTimes(1)
+
+  mkdirSync(join(wsA, 'openspec', 'changes', 'archive'), { recursive: true })
+  renameSync(
+    join(wsA, 'openspec', 'changes', 'change-a'),
+    join(wsA, 'openspec', 'changes', 'archive', '2026-12-31-change-a'),
+  )
+  await gate.stateFor('archive-a')
+  expect(gate.binding('archive-a')).toBeUndefined()
+  expect(gate.archivedChange('archive-a')).toBe('2026-12-31-change-a')
+  expect(gate.binding('apply-b')?.change).toBe('change-b')
+
+  gate.dispose()
+  expect(gate.disposed).toBe(true)
+  const restored = new ReviewGate(options)
+  const restoredAgent = {
+    id: 'archive-a',
+    session: {
+      snapshotEvents: () => [
+        {
+          type: 'user/message',
+          data: { content: [{ type: 'text', text: '/openspec-archive-change change-a' }] },
+        },
+      ],
+    },
+  }
+  restored.observePreStep({
+    agent: restoredAgent,
+    messages: [{ content: [{ type: 'text', text: '/openspec-archive-change change-a' }] }],
+  })
+  expect(restored.binding('archive-a')).toBeUndefined()
+  expect(restored.archivedChange('archive-a')).toBeUndefined()
+  restored.dispose()
+})

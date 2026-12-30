@@ -169,7 +169,8 @@ const MANAGED_MUTATIONS = new Set(['write', 'edit', 'apply_patch'])
 const REVIEWER_TOOLS_SET = new Set(Object.values(REVIEWER_TOOLS))
 const EXPLORE_COMMAND_RE = /^\s*\/openspec-explore(?:\s|$)/imu
 const PROPOSE_COMMAND_RE = /^\s*\/openspec-propose(?:\s|$)/imu
-const NAMED_COMMAND_RE = /^\s*\/openspec-(?:update-change|apply-change)\s+([a-z0-9][a-z0-9-]*)/imu
+const NAMED_COMMAND_RE =
+  /^\s*\/openspec-(?:update-change|apply-change|archive-change)\s+([a-z0-9][a-z0-9-]*)/imu
 const NEW_CHANGE_RE = /\bopenspec\s+new\s+change(?:\s+([a-z0-9][a-z0-9-]*))?/iu
 const CHANGE_PATH_RE = /openspec[\\/]+changes[\\/]+([a-z0-9][a-z0-9-]*)(?:[\\/]|$)/iu
 const WORKTREE_RE = /[\\/]\.agents[\\/]+worktrees[\\/]+([^\\/]+)/iu
@@ -188,6 +189,7 @@ const WORKFLOW_SKILLS = new Set([
   'openspec-propose',
   'openspec-update-change',
   'openspec-apply-change',
+  'openspec-archive-change',
 ])
 
 function contentText(content: unknown): string {
@@ -702,7 +704,11 @@ export class ReviewGate {
         this.startPendingNewChange(sessionId, resolved)
         return
       }
-      if (skill === 'openspec-update-change' || skill === 'openspec-apply-change') {
+      if (
+        skill === 'openspec-update-change' ||
+        skill === 'openspec-apply-change' ||
+        skill === 'openspec-archive-change'
+      ) {
         this.#specFlow.add(sessionId)
         this.#modes.set(sessionId, 'plan')
       }
