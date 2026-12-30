@@ -407,3 +407,106 @@ real Host routes.
   with all 23 requirements/135 scenarios represented, Planning readable at both widths, 17
   captures/13 GIF frames verified, guidance 11233 bytes and generated/vendored equality; task 4.5
   is now satisfied and no PR is opened before this PASS.
+
+## Section 5 — Official stages and separate plan/implementation PRs
+
+This section covers the revised tasks 5.1–5.8 and the final-tree evidence for the owner's
+requirement: use the official OpenSpec stages **Explore → Propose → Review → Apply → Verify →
+Complete → Archive**, and open separate PRs after Propose and Apply. Where earlier sections above
+describe the historical six-phase labels (`Plan`, `Implementation`, `Verification`, `Done`), section
+5 supersedes that nomenclature; the earlier admission, panel, review-record and persistence
+behavior remains in force and is covered by the earlier matrix and the final gate.
+
+- **Plan and review**: plan revision `a11feb155` was reviewed in round 4 (three findings), fixed in
+  `00b25209c` and passed fresh independent review in round 5 at `00b25209c` (`reviews/spec-review.md`);
+  fresh `origin/main` `eb78eab4d` was merged at `dd975d50d`.
+- **Implementation**: seven official phases/state copy in `81e0f36cc`; lane findings fixed in
+  `4e95f6195` (plan links, committed review records, comparison matrix) and `2a0d2ccd8` (generated
+  output stays serial), with `vitest` life-line/panel 265 passed and rulebook/budget/skill 33 passed;
+  guidance is **11263 ≤ 11264 bytes**. Generated outputs refresh in `aaa73df06` (932 files, 27
+  plugins).
+- **Lane review**: fresh read-only `lane4-reviewer-stages-3` returned **PASS** at `2a0d2ccd8`
+  (`reviews/lane-4.md`); generated outputs, live evidence and integration review were outside that
+  code-delta lane review.
+- **Live evidence**: 17 sanitized PNG captures (1442×1093 wide, 1080×919 narrow) and the 14-frame
+  `final-life-line.gif` (1200×910, 22.4 s) under `reviews/ui/`; `reviews/ui/comparison.md` maps every
+  state and records the owner-approved nomenclature/process deviation.
+- **Full gate**: tasks 5.6/5.5 evidence is recorded in `reviews/gate.md` on the final tree.
+
+### Life line delta (`openspec-life-line`)
+
+Abbreviations: `LL` = `packages/plugin-openspec/test/life-line.test.ts`; `PT` =
+`test/panel.test.ts`; `RG` = `test/review-gate.test.ts`; `AR` = `test/archive-route.test.ts`; `CI` = client
+integration tests; live evidence = `reviews/ui/captures/`.
+
+| Requirement | Scenario | Met evidence |
+| --- | --- | --- |
+| Life line appears with spec flow | Explore starts without a change | `LL` "stays hidden in ordinary sessions and shows Explore before a change exists"; live `explore.png` (Explore active, no change). |
+| | Propose starts directly | `LL` "marks Explore done and Propose active when Propose starts directly"; live `planning.png` (`add-auth`, Propose active). |
+| | Ordinary session stays clean | `LL` first test with `specFlow: false`; lifecycle tests. |
+| | Existing dock placement | `LL` registration test asserts `conversation.input.dock`, `id`, styles and no new route; live captures show the dock above composer. |
+| | Explore dialogue stays open | `RG` Explore separation test (`Explore` does not bind/gate text); live `explore.png` shows no plan/reviewer action. |
+| Seven official phases show progress | Explore and Propose | `LL` first/direct-Propose tests assert all seven keys in order and state marks `[active,future×6]` then `[done,active,future×5]`; `PT` locale test asserts exact labels; live `planning.png`. |
+| | Review and findings | `LL` review/findings tests (`life.reviewingStatus`, `life.findingsStatus`, FINDINGS marks); live `reviewing.png`, `findings.png`. |
+| | PASS enables Apply | `LL` readiness test (Explore/Propose/Review done, Apply active, `life.readyStatus`); live `ready.png`. |
+| | Apply progress | `LL` Apply-progress test asserts `1 / 3` and Apply active; live `applying.png`. |
+| | Verify before Complete | `LL` verification test asserts Apply done, Verify active, Complete/Archive future, `life.verifyingStatus`; live `verification.png`. |
+| | Complete requires tasks and integration PASS | `LL` complete test asserts Verify done, Complete active, Archive future and `life.completeStatus`; `PT` complete copy/Archive; live `complete.png`/`complete-1080.png`. |
+| | Archive completes the final phase | `LL` archived test asserts all seven marks done and `life.archivedStatus`; live `archive.png` after clicking panel Archive; `AR` archive route tests. |
+| | Checked code edit returns to Verify | `LL` "returns to Verify when checked code changes while checkboxes stay checked" asserts `life.verifyingStatus` and no Complete; integration admission tests. |
+| Status and next action are explicit | Review running | `LL` reviewing test asserts status, Cancel review POST; live `reviewing.png`. |
+| | Findings | `LL` findings test asserts View findings address, Repair draft and status; live `findings.png`. |
+| | Reviewed plan | `LL` readiness test asserts Open plan and no plan content; live `ready.png`; `PT` unlocked tabs. |
+| | Unavailable draft | `LL` unavailable/draft tests assert Draft/Retry actions, status and no Apply; live `unavailable.png`, `draft.png`. |
+| | Completed | `LL` complete/archived tests assert Complete status/Archive availability and read-only archived status; live `complete.png`, `archive.png`. |
+| Honest pending and unavailable states | Pending plan | `LL` pending/missing-record tests assert Review pending and no PASS/Complete; live `pending.png`; `RA` pending admission. |
+| | Stale plan | `LL` stale test asserts warning Review and no Apply ready; `RA` plan-digest staleness tests. |
+| | Unreadable verification evidence | `LL` stale/invalid integration tests keep Verify active and hide Complete; `IA` integration record tests. |
+| | One session unavailable | `LL` overlay-under-incomplete/session isolation and `RG` overlay tests; live unavailable overlay persisted for one audit session and restored after restart. |
+| Life line isolation and lifecycle | Two sessions show different phases | `LL` "isolates two sessions and releases polling on unmount"; `RG` multi-session lifecycle test; live audit used separate Explore/Propose/Review/Apply sessions in one workspace. |
+| | Reload preserves the line | `LL` effect/reload tests and `RG` persisted overlay/reload tests; live unavailable overlay restored after Host restart. |
+| | Unload releases the dock | `LL` unmount cleanup/fetch-count test and registration lifecycle test; `CI` unload coverage. |
+
+### Delivery flow delta (`openspec-delivery-flow`)
+
+Abbreviations: `LL`/`PT`/`RG` as above; `RB` = `test/rulebook.test.ts`; `BD` = `test/budget.test.ts`;
+`SP` = `test/skill-provider.test.ts`; `RA` = review-admission tests; `GT` = review-gate tests; live =
+`reviews/ui/captures/`.
+
+| Requirement | Scenario | Met evidence |
+| --- | --- | --- |
+| Independent model authoring and review | Lead author and Codex reviewer | Fresh round-5 spec reviewer `spec-reviewer-stages-2` (non-author Codex) on `00b25209c`; round-5 record and earlier rounds in `reviews/spec-review.md`; no author self-review. |
+| | Fallback reviewer is acceptable | Existing `RG`/routing tests and `RB` reviewer routes; current plan review used preferred Codex without fallback. |
+| | Codex authored the plan | Plan authored by lead; Codex only reviewed/researched, never authored the plan. |
+| | Secret in the reviewed request | Reviewer prompts contained no credentials/tokens/secrets; delivery guidance retains the redaction rule (`SP`/`BD` assertions); current verification records redact credentials. |
+| Spec review precedes the human handoff | Plan reaches the user only after PASS | Round-5 PASS precedes final plan/PR presentation; guidance/rulebook state plan-only PR after current PASS (`BD`, `RB`, `SP`); plan evidence `reviews/spec-review.md`. |
+| | No partial plan handoff | Existing `RG` gate/partial-plan tests remain green; full-plan rule retained in guidance (`SP` "Complete plan..."), `RB`; task 5.1. |
+| | Plan edit after PASS | Existing `RA` digest/staleness tests and `RG` publication tests; guidance says plan edits stale PASS and require fresh review/updated plan PR (`BD`, `RB`); integration currentness tests. |
+| | Checkbox-only progress does not stale the plan | `RA` checkbox-normalization tests; live Apply/Verify/Complete progression changed only task checkboxes; `LL` integration admission test. |
+| | Spec-less change | Existing `RA`/spec-review parser tests and guidance rule retained (`SP`); no new spec-less change exception added. |
+| | Review criteria | Round-5 spec-review record checked feasibility, traceability, lane shape, conformance/review tasks and UI/PR evidence; guidance criteria retained (`SP`/`BD`). |
+| | No runtime reproduction required | Round-5 review was static read-only over plan and current contracts; no implementation reproduction demanded; guidance rule retained (`SP`). |
+| | Review unavailable | Existing `RG` unavailable/overlay tests and `LL` unavailable state; guidance/rulebook retain honest review-incomplete and no PASS (`RB`, `SP`); live `unavailable.png`. |
+| Integration review before PR | Integration gate | Fresh integration review is required after lane reviews/gate before implementation PR; delivery guidance states no implementation PR before PASS (`BD`/`SP`), tasks 5.5–5.7; prior integration rounds recorded. |
+| | Conformance gap | This matrix has a row for every section-5 requirement/scenario plus earlier matrix; gap blocks integration PASS; current integration round pending on final tree. |
+| | Code changes after PASS | Earlier integration rounds and guidance require fresh PASS after code/base change; final integration review runs on final tree after all code/docs/gate changes; `GT`/`RA` currentness tests. |
+| Final PR task | PR review | Guidance/rulebook require change link, review records, gate results, GIF, deferred findings and human-owned merge for implementation PR (`RB`, `BD`, `SP`); task 5.8 updates PR #106 with these links. |
+| | Separate plan and implementation PRs | Guidance plan PR is plan-only, no code, separate implementation PR after Apply/Verify/integration PASS, no unmerged plan (`BD`, `RB`, `SP`); D9 migration boundary for in-flight PR #106; spec/rulebook assertions. |
+| | Merge is separate | Guidance says agents MUST NOT merge either PR/enable auto-merge; owner merges before Apply/Archive; rulebook says agents never merge (`BD`, `RB`, `SP`); integration review/PR actions will not merge. |
+| | Branch refreshed before PR | Guidance requires both PRs fetch target branch, merge/rebase, resolve conflicts, rerun required checks if base changed, confirm mergeable with no conflicts; final task 5.8 uses fresh origin/main; PR #106 verified with `gh`. |
+| Plan PR after Propose | Plan PR opens only after spec-review PASS | Guidance/rulebook require plan-only PR after current spec-review PASS (`BD` "plan-only PR", `RB` "plan-only PR after current spec-review PASS", `SP`); no plan PR before PASS in workflow; task 5.8 is the documented in-flight migration. |
+| | Plan PR contains only the plan | Guidance says plan-only PR has planning artifacts, references, review records, no code; rulebook states the same; D9 records the link requirement; `BD`/`RB` assertions. |
+| | Owner merges plan PR before Apply | Guidance/rulebook state human owner merges plan PR before Apply, refreshed target/new branch; `BD`/`RB` assertions; D9 records policy boundary (no GitHub runtime integration). |
+| | Plan change reopens review | Existing `RA` staleness plus guidance plan-edit rule (`BD`); D9 requires fresh review and updated/new merged plan PR; lane/spec records. |
+| | Separate from implementation PR | Guidance explicitly distinguishes plan-only PR from separate implementation PR with no unmerged plan (`BD`, `RB`, `SP`); D9 design decision and task 5.8 in-flight migration note. |
+
+### Notes and limits
+
+- The plan/implementation PR sequence is a workflow commitment in guidance, rulebook, specs and
+  tasks, not a new Host/GitHub runtime service (D9); tests assert the delivered policy/rulebook
+  clauses, while real merge state is owned by the human owner.
+- This change is the documented in-flight migration: PR #106 already contains the original Apply
+  implementation, so the remaining section-5 work updates PR #106 rather than retroactively
+  splitting it; future changes entering Propose use two PR gates.
+- Full gate, final integration review round and PR update results are appended to `reviews/gate.md`,
+  `reviews/integration-review.md` and `tasks.md` when executed.
