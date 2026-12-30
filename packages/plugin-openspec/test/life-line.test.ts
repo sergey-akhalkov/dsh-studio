@@ -231,6 +231,46 @@ async function importClient() {
 }
 
 describe('OpenSpec life line component', () => {
+  it('matches the Timeline composer dock width and elevated surface', async () => {
+    const { client } = await importClient()
+    const css = client.PANEL_CSS
+    const rule = (/\.dsh-openspec-lifeline \{([^}]*)\}/.exec(css)?.[1] ?? '').replace(/\s+/g, ' ')
+    expect(rule).toContain(
+      'width: calc(100% - 2 * var(--dsh-composer-side-clearance) - 4 * var(--dsh-composer-dock-inset))',
+    )
+    expect(rule).toContain(
+      'max-width: calc(var(--dsh-composer-card-max-width) - 4 * var(--dsh-composer-dock-inset))',
+    )
+    expect(rule).toContain('margin: 0 auto')
+    expect(rule).toContain('position: relative')
+    expect(rule).toContain('isolation: isolate')
+    expect(rule).toContain('border: 0')
+    expect(rule).toContain('--dsw-elevation-stroke-color: var(--dsw-alias-border-l1)')
+    expect(rule).toContain('border-radius: var(--dsw-radius-md)')
+    expect(rule).toContain('box-shadow: var(--dsw-elevation-panel)')
+    expect(rule).toContain('font-size: 13px')
+    expect(rule).toContain('line-height: 20px')
+    expect(rule).not.toContain('var(--dsw-alias-bg-layer-1)')
+    expect(rule).not.toContain('border: 1px solid')
+    const brand = (/\.dsh-openspec-lifeline-brand \{([^}]*)\}/.exec(css)?.[1] ?? '').replace(
+      /\s+/g,
+      ' ',
+    )
+    expect(brand).toContain('font-weight: 500')
+    const surface = (/\.dsh-openspec-lifeline::before \{([^}]*)\}/.exec(css)?.[1] ?? '').replace(
+      /\s+/g,
+      ' ',
+    )
+    expect(surface).toContain('position: absolute')
+    expect(surface).toContain('z-index: -1')
+    expect(surface).toContain('inset: 0')
+    expect(surface).toContain('border-radius: inherit')
+    expect(surface).toContain('background: var(--dsw-specific-menu)')
+    expect(surface).toContain('backdrop-filter: var(--dsw-menu-backdrop-filter)')
+    expect(surface).toContain("content: ''")
+    expect(surface).toContain('pointer-events: none')
+  })
+
   it('stays hidden in ordinary sessions and shows Explore before a change exists', async () => {
     vi.useFakeTimers()
     const { client } = await importClient()
