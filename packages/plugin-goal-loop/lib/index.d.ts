@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
-import type { Agent } from '@deepseek-ai/dsh-agent';
+import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent';
 import type { GoalRef, GoalView } from '@deepseek-ai/dsh-goal';
 import type { SessionEvent, TurnEndReason } from '@deepseek-ai/dsh-session';
 import type { PreToolDecision, ToolExecution } from '@deepseek-ai/dsh-tools';
@@ -38,6 +38,7 @@ export interface GoalLoopHost {
         disarm(agent: Agent): GoalView | undefined;
     };
     readonly getSubagents?: () => unknown;
+    readonly getSchedule?: () => unknown;
     readonly logger?: {
         warn?(message: string): void;
     };
@@ -118,6 +119,25 @@ export interface DirectMessageEvidence {
     readonly text: string;
     readonly attachments: boolean;
 }
+export interface ScheduleReminder {
+    readonly taskId: string;
+    readonly occurrenceAt: string;
+    readonly prompt: string;
+    readonly text: string;
+    readonly deferred: boolean;
+    readonly id?: string;
+}
+export interface GoalContinuationState {
+    readonly present: boolean;
+    readonly recoverable: boolean;
+    readonly waitingUser: boolean;
+    readonly reason: string;
+    readonly goalId?: string;
+    readonly objective?: string;
+    readonly phase?: string;
+}
+export declare function parseScheduleReminder(text: string): ScheduleReminder | undefined;
+export declare function classifyGoalContinuation(events: readonly SessionEvent[]): GoalContinuationState;
 /** Whether a persisted session ends with an unfinished goal. */
 export declare function coldSessionHasUnfinishedGoal(events: readonly SessionEvent[]): boolean;
 /** Prompt for a fresh-context validator. It sees only bounded runtime evidence and the workspace. */
@@ -151,7 +171,10 @@ export declare class GoalLoopRuntime {
     private discoveryTimer;
     private discoveryServices;
     constructor(host: GoalLoopHost, deps?: GoalLoopDeps);
-    attach(agent: Agent): void;
+    attach(agent: Agent, continuation?: GoalContinuationState): void;
+    private applyContinuation;
+    private cancelClassification;
+    private initializeClassification;
     detach(agentId: string): void;
     dispose(): void;
     private cancel;
@@ -184,6 +207,14 @@ export declare class GoalLoopRuntime {
         readonly sessionId?: string;
         readonly signal?: AbortSignal;
     }, next: () => AsyncIterable<T>): AsyncIterable<T>;
+    private scheduleGoalStream;
+    private scheduleTargetKind;
+    private applyScheduledGoal;
+    onPreStep(payload: {
+        readonly agent: Agent;
+        readonly messages: readonly unknown[];
+        readonly signal?: AbortSignal;
+    }, next: () => Promise<PreStepDecision>): Promise<PreStepDecision>;
     preTool(exec: ToolExecution, next: () => Promise<PreToolDecision>): Promise<PreToolDecision>;
     /** Read-only compatibility surface for the optional Loop Guard hook. */
     service(): {
@@ -194,6 +225,8 @@ export declare class GoalLoopRuntime {
         notify(sessionId: string, event: {
             kind?: string;
         }): Promise<void>;
+        continuation(sessionId: string): Promise<GoalContinuationState>;
+        classify(events: readonly unknown[]): GoalContinuationState;
     };
     discover(services: ColdDiscoveryServices): Promise<number>;
 }

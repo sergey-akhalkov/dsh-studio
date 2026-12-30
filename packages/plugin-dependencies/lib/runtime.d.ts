@@ -3,7 +3,7 @@ import { type Frequency } from './config.js';
 import type { DisposalKind, LoaderEntryLike } from './lifecycle.js';
 import { type LeadershipSnapshot, type PlacementObservation, type PlacementSnapshot } from './placement.js';
 import { type GitRunner } from './repositories.js';
-import { type Binding, type CreationIntent, type EscalationStatus, type HostInterval, type JournalState } from './state.js';
+import { type Binding, type CreationIntent, type EscalationStatus, type HostInterval, type JournalState, type Occurrence } from './state.js';
 export type { Frequency } from './config.js';
 export type { DisposalKind, LoaderEntryLike } from './lifecycle.js';
 export type { LeadershipSnapshot, PlacementObservation, PlacementSnapshot, SuppressionCause, } from './placement.js';
@@ -159,6 +159,8 @@ export interface IncidentInput {
  * unknown.
  */
 export declare function evaluateHostAvailability(intervals: readonly HostInterval[], occurrenceStart: number, occurrenceEnd: number, nowMs: number, currentInstanceId?: string): RuntimeEvidence;
+/** Deterministic goal objective owned by Dependencies for one admitted occurrence. */
+export declare function occurrenceGoalObjective(occurrence: Pick<Occurrence, 'occurrenceKey' | 'repository' | 'scheduledAt'>): string;
 /** Runtime state for one Host plugin instance. */
 export declare class DependenciesRuntime {
     private readonly ctx;
@@ -179,6 +181,14 @@ export declare class DependenciesRuntime {
     private stateDirFor;
     private withLock;
     private serviceOf;
+    private goalServicesAvailable;
+    private liveAgent;
+    private currentGoalFor;
+    private persistedGoalFor;
+    private occurrenceGoalState;
+    private createOccurrenceGoal;
+    private interruptedOccurrence;
+    private shouldInterruptOccurrence;
     private scheduleService;
     private placementService;
     private workspaceRegistry;
@@ -199,7 +209,8 @@ export declare class DependenciesRuntime {
     private refusal;
     admit(sessionId: string): Promise<Record<string, unknown>>;
     finish(sessionId: string, input: FinishInput): Promise<Record<string, unknown>>;
-    sessionEnded(sessionId: string): Promise<void>;
+    sessionEnded(sessionId: string, reason?: unknown): Promise<void>;
+    goalChanged(sessionId: string, operation?: string): Promise<void>;
     incidents(raw: IncidentInput): Promise<Record<string, unknown>>;
     teardown(kind: Extract<DisposalKind, 'row-disabled' | 'bundle-removed'>): Promise<void>;
 }
