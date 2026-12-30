@@ -53,6 +53,8 @@ export declare class HindsightHostController {
     private mutationsPaused;
     private pendingMutations;
     private mutationDrainResolvers;
+    private mutationGateOwner;
+    private transitionQueue;
     private lastPublished;
     private mirrorLastSyncedAt;
     private outageSince;
@@ -64,7 +66,6 @@ export declare class HindsightHostController {
     private maintenanceTimer;
     private clusterMarker;
     private clusterWasObserved;
-    private lifecycleRunning;
     private runtimeManager;
     private backupTimer;
     private backupTimerKey;
@@ -90,6 +91,7 @@ export declare class HindsightHostController {
     private forwardLocalRequest;
     private pauseGatewayMutations;
     private resumeGatewayMutations;
+    private withTransition;
     private credentialValue;
     private runtimeEnvironment;
     private activationReadiness;
@@ -128,7 +130,9 @@ export declare class HindsightHostController {
     private applyEffectiveSettings;
     private handleSettingsChanged;
     private syncLifecycle;
+    private syncLifecycleLocked;
     private runMaintenance;
+    private runMaintenanceLocked;
     /** Stop owned timers, processes, gateway and RPC registration; data is preserved. */
     dispose(): Promise<void>;
 }

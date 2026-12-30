@@ -1362,6 +1362,7 @@ describe('plugin-hindsight Host entry', () => {
           force?: boolean,
           settingsOverride?: typeof VALID_SETTINGS,
         ): Promise<{ status: string; code?: string }>
+        handleSettingsChanged(settings: typeof VALID_SETTINGS): Promise<void>
         syncLifecycle(): Promise<void>
         runtimeEnvironment(
           settingsOverride?: typeof VALID_SETTINGS,
@@ -1475,10 +1476,152 @@ describe('plugin-hindsight Host entry', () => {
         { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' },
       )
       expect(stillServing.status).toBe(200)
+      ;(
+        controller as unknown as { config: { autoStartRuntime?: boolean } }
+      ).config.autoStartRuntime = true
+      let releaseBackup!: () => void
+      let backupStarted!: () => void
+      const started = new Promise<void>((resolvePromise) => {
+        backupStarted = resolvePromise
+      })
+      const release = new Promise<void>((resolvePromise) => {
+        releaseBackup = resolvePromise
+      })
+      let concurrentBackups = 0
+      raw.runBackup = async () => {
+        concurrentBackups += 1
+        if (concurrentBackups === 1) {
+          backupStarted()
+          await release
+        }
+        return { ok: true, remoteDurable: true }
+      }
+      const concurrent = {
+        ...VALID_SETTINGS,
+        llm: { provider: 'deepseek', model: 'concurrent-model' },
+      }
+      cluster.setSettings(concurrent)
+      const firstTransition = raw.handleSettingsChanged(concurrent)
+      await started
+      const concurrentLifecycle = raw.syncLifecycle()
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 20))
+      expect(concurrentBackups).toBe(1)
+      const blockedDuringFirstBackup = await fetch(
+        `${controller.gatewayUrl}/v1/default/banks/bank-1/memories`,
+        { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' },
+      )
+      expect(blockedDuringFirstBackup.status).toBe(503)
+      releaseBackup()
+      await Promise.all([firstTransition, concurrentLifecycle])
+      expect(concurrentBackups).toBe(1)
+      expect(raw.activationSettings).toEqual(concurrent)
+      const resumedAfterTransitions = await fetch(
+        `${controller.gatewayUrl}/v1/default/banks/bank-1/memories`,
+        { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' },
+      )
+      expect(resumedAfterTransitions.status).toBe(200)
     } finally {
       Object.assign(prototype, original)
       await controller.dispose()
+      historyServer.closeAllConnections?.()
       await new Promise<void>((resolvePromise) => historyServer.close(() => resolvePromise()))
+      for (const dispose of disposers) dispose()
+    }
+  })
+
+  it('closes stale runtime on demotion and activates a new generation despite deferred settings', async () => {
+    const root = tempDir()
+    const cluster = fakeCluster({ settings: VALID_SETTINGS })
+    cluster.state.owners = {
+      'memory-writer': { ownerNodeId: 'pc-1', generation: 1, mode: 'normal' },
+    }
+    const { ctx, disposers } = fakeContext({ remoteAgentsCluster: cluster.service })
+    const controller = new HindsightHostController(ctx, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_123,
+      autoStartRuntime: false,
+    })
+    await controller.prepare()
+    const settingsKey = (settings: typeof VALID_SETTINGS) =>
+      JSON.stringify({
+        remote: settings.remote,
+        llm: settings.llm,
+        enabled: settings.enabled,
+      })
+    try {
+      const close = vi.fn(async () => undefined)
+      const raw = controller as unknown as {
+        runtimeReady: boolean
+        gatewayAdmitted: boolean
+        activationResult?: { status: string }
+        lastActivatedOwnerKey?: string
+        activationSettings?: typeof VALID_SETTINGS
+        activationSettingsKey?: string
+        lastAppliedSettingsKey?: string
+        activationAdapter?: { close(): Promise<void> }
+        runBackup(): Promise<{ ok: boolean }>
+        syncLifecycle(): Promise<void>
+        clusterDeps(): Promise<unknown>
+        activateClusterIfPossible(): Promise<{ status: string }>
+      }
+      raw.activationAdapter = { close }
+      raw.activationResult = { status: 'ready' }
+      raw.lastActivatedOwnerKey = 'pc-1:1'
+      raw.activationSettings = VALID_SETTINGS
+      raw.activationSettingsKey = settingsKey(VALID_SETTINGS)
+      raw.lastAppliedSettingsKey = settingsKey(VALID_SETTINGS)
+      raw.runtimeReady = true
+      raw.gatewayAdmitted = true
+      raw.runBackup = async () => ({ ok: false, message: 'final backup failed' })
+      const changed = {
+        ...VALID_SETTINGS,
+        llm: { provider: 'deepseek', model: 'pending-model' },
+      }
+      cluster.setSettings(changed)
+      await raw.syncLifecycle()
+      await raw.syncLifecycle()
+      expect(close).not.toHaveBeenCalled()
+      expect(raw.activationResult?.status).toBe('ready')
+      expect(raw.activationSettings).toEqual(VALID_SETTINGS)
+      expect(raw.lastActivatedOwnerKey).toBe('pc-1:1')
+
+      raw.clusterDeps = async () => ({
+        mirror: { sync: async () => ({ updated: true, commit: null }) },
+        publisher: {},
+        webhookApi: {},
+      })
+      cluster.state.owners = {
+        'memory-writer': { ownerNodeId: 'pc-2', generation: 2, mode: 'normal' },
+      }
+      await raw.syncLifecycle()
+      expect(close).toHaveBeenCalledTimes(1)
+      expect(raw.activationResult).toBeUndefined()
+      expect(raw.runtimeReady).toBe(false)
+      expect(raw.gatewayAdmitted).toBe(false)
+      expect(raw.lastActivatedOwnerKey).toBeUndefined()
+
+      cluster.state.owners = {
+        'memory-writer': { ownerNodeId: 'pc-1', generation: 3, mode: 'normal' },
+      }
+      let activations = 0
+      raw.activateClusterIfPossible = async () => {
+        activations += 1
+        raw.activationResult = { status: 'ready' }
+        raw.runtimeReady = true
+        raw.gatewayAdmitted = true
+        raw.lastActivatedOwnerKey = 'pc-1:3'
+        raw.activationSettings = changed
+        raw.activationSettingsKey = settingsKey(changed)
+        return { status: 'ready' }
+      }
+      await raw.syncLifecycle()
+      expect(activations).toBe(1)
+      expect(raw.activationResult?.status).toBe('ready')
+      expect(raw.lastActivatedOwnerKey).toBe('pc-1:3')
+      expect(raw.activationSettings).toEqual(changed)
+    } finally {
+      await controller.dispose()
       for (const dispose of disposers) dispose()
     }
   })

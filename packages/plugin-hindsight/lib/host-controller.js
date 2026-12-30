@@ -89,6 +89,8 @@ export class HindsightHostController {
     mutationsPaused = false;
     pendingMutations = 0;
     mutationDrainResolvers = [];
+    mutationGateOwner;
+    transitionQueue = Promise.resolve();
     lastPublished;
     mirrorLastSyncedAt;
     outageSince;
@@ -100,7 +102,6 @@ export class HindsightHostController {
     maintenanceTimer;
     clusterMarker;
     clusterWasObserved = false;
-    lifecycleRunning = false;
     runtimeManager;
     backupTimer;
     backupTimerKey;
@@ -326,10 +327,12 @@ export class HindsightHostController {
         }
     }
     async pauseGatewayMutations() {
+        const token = Symbol('mutation-gate');
         this.mutationsPaused = true;
+        this.mutationGateOwner = token;
         if (this.pendingMutations === 0)
-            return true;
-        return await new Promise((resolve) => {
+            return { token, drained: true };
+        const drained = await new Promise((resolve) => {
             let settled = false;
             const finish = (drained) => {
                 if (settled)
@@ -345,11 +348,20 @@ export class HindsightHostController {
             timer.unref?.();
             this.mutationDrainResolvers.push(finish);
         });
+        return { token, drained };
     }
-    resumeGatewayMutations() {
+    resumeGatewayMutations(token) {
+        if (token !== undefined && this.mutationGateOwner !== token)
+            return;
         this.mutationsPaused = false;
+        this.mutationGateOwner = undefined;
         for (const resolve of this.mutationDrainResolvers.splice(0))
             resolve(true);
+    }
+    async withTransition(task) {
+        const run = this.transitionQueue.then(task, task);
+        this.transitionQueue = run.then(() => undefined, () => undefined);
+        return await run;
     }
     async credentialValue(kind) {
         if (kind === 'llm') {
@@ -1787,15 +1799,15 @@ export class HindsightHostController {
             this.runtimeReady &&
             this.currentOwner()?.nodeId === this.localNodeId() &&
             this.isOwnerNode()) {
-            const drained = await this.pauseGatewayMutations();
-            if (!drained) {
-                this.resumeGatewayMutations();
+            const gate = await this.pauseGatewayMutations();
+            if (!gate.drained) {
+                this.resumeGatewayMutations(gate.token);
                 this.log('hindsight reconfiguration deferred; accepted writes did not drain');
                 return this.deferSettingsTransition(key, previousRuntime, settings);
             }
             const backup = await this.runBackup(previousRuntime);
             if (!backup.ok) {
-                this.resumeGatewayMutations();
+                this.resumeGatewayMutations(gate.token);
                 this.log(`hindsight reconfiguration deferred; final backup failed: ${backup.message ?? 'unknown error'}`);
                 return this.deferSettingsTransition(key, previousRuntime, settings);
             }
@@ -1805,7 +1817,7 @@ export class HindsightHostController {
             this.deferredSettingsKey = undefined;
             this.lastAppliedSettingsKey = key;
             this.startBackupTimer(settings);
-            return { changed: true, deferred: false, paused: true };
+            return { changed: true, deferred: false, paused: true, token: gate.token };
         }
         await this.resetClusterRuntime();
         if (previousRuntime !== undefined)
@@ -1816,20 +1828,26 @@ export class HindsightHostController {
         return { changed: true, deferred: false, paused: false };
     }
     async handleSettingsChanged(settings) {
-        const transition = await this.applyEffectiveSettings(settings);
-        if (this.config.autoStartRuntime !== false && transition.changed && !transition.deferred) {
-            await this.syncLifecycle();
-            if (transition.paused)
-                this.resumeGatewayMutations();
-        }
-        else if (transition.paused) {
-            this.resumeGatewayMutations();
-        }
+        await this.withTransition(async () => {
+            const transition = await this.applyEffectiveSettings(settings);
+            try {
+                if (this.config.autoStartRuntime !== false && transition.changed && !transition.deferred) {
+                    await this.syncLifecycleLocked();
+                }
+            }
+            finally {
+                if (transition.paused)
+                    this.resumeGatewayMutations(transition.token);
+            }
+        });
     }
     async syncLifecycle() {
-        if (this.lifecycleRunning)
-            return;
-        this.lifecycleRunning = true;
+        await this.withTransition(async () => {
+            await this.syncLifecycleLocked();
+        });
+    }
+    async syncLifecycleLocked() {
+        let gateToken;
         try {
             if (!this.clusterConfigured()) {
                 const standaloneView = this.workflowSettingsStore?.get();
@@ -1872,8 +1890,23 @@ export class HindsightHostController {
                 return;
             const settings = view.settings;
             const transition = await this.applyEffectiveSettings(settings);
-            if (transition.deferred)
-                return;
+            if (transition.paused)
+                gateToken = transition.token;
+            const owner = this.currentOwner();
+            const localWriter = owner !== null && owner.nodeId === this.localNodeId() && this.isOwnerNode();
+            const ownerKey = owner === null ? undefined : `${owner.nodeId}:${owner.generation}`;
+            if (transition.deferred) {
+                const stillServingSameOwner = localWriter &&
+                    this.activationResult?.status === 'ready' &&
+                    ownerKey !== undefined &&
+                    this.lastActivatedOwnerKey === ownerKey;
+                if (stillServingSameOwner)
+                    return;
+                if (this.activationAdapter !== undefined || this.activationResult !== undefined) {
+                    await this.resetClusterRuntime();
+                }
+                this.deferredSettingsKey = undefined;
+            }
             if (!settings.enabled) {
                 if (this.activationAdapter !== undefined || this.activationResult !== undefined) {
                     await this.resetClusterRuntime();
@@ -1882,13 +1915,11 @@ export class HindsightHostController {
             }
             if (settings.remote.url === null || settings.remote.branch === null)
                 return;
-            const owner = this.currentOwner();
-            const localWriter = owner !== null && owner.nodeId === this.localNodeId() && this.isOwnerNode();
             if (localWriter) {
-                const ownerKey = `${owner.nodeId}:${owner.generation}`;
                 if (this.activating)
                     return;
                 if (this.activationResult?.status === 'ready' &&
+                    ownerKey !== undefined &&
                     this.lastActivatedOwnerKey === ownerKey &&
                     this.activationSettingsKey !== undefined) {
                     const desiredKey = runtimeSettingsKey(settings);
@@ -1944,13 +1975,18 @@ export class HindsightHostController {
             }
         }
         finally {
-            this.lifecycleRunning = false;
-            this.resumeGatewayMutations();
+            if (gateToken !== undefined)
+                this.resumeGatewayMutations(gateToken);
         }
     }
     async runMaintenance() {
+        await this.withTransition(async () => {
+            await this.runMaintenanceLocked();
+        });
+    }
+    async runMaintenanceLocked() {
         try {
-            await this.syncLifecycle();
+            await this.syncLifecycleLocked();
             if (!this.clusterConfigured())
                 return;
             const view = this.workflowSettingsStore?.get();
