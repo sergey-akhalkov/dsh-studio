@@ -1,4 +1,5 @@
 import type { PresentationOrderStore } from './presentation-order.js'
+import type { RemoteExpansionStore } from './workspace-expansion.js'
 
 export interface RemotePcView {
   readonly nodeId: string
@@ -39,6 +40,7 @@ export interface NativeWorkspacesRuntime {
     subscribe(listener: () => void): () => void
   }
   readonly orderStore: PresentationOrderStore
+  readonly remoteExpansion: RemoteExpansionStore
   splitWorkspaces<T extends RemoteWorkspaceItem>(
     items: readonly T[],
   ): { readonly local: T[]; readonly remoteByPc: Map<string, T[]> }
