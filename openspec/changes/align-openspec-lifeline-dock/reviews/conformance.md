@@ -27,8 +27,8 @@ No gap rows: every proposal goal, design decision, and rendered state maps to co
 | Archived / 1440×900 / light | `reviews/ui/lifeline-dock-1440-light.png` | Width 656px matches; light elevated menu surface, readable contrast, no clipping |
 | Archived / 390×844 / dark | `reviews/ui/lifeline-dock-390-dark.png` | Width 326px matches; phases wrap to two lines; no overlap; `scrollWidth = 390` |
 | Archived / 390×844 / light | `reviews/ui/lifeline-dock-390-light.png` | Width 326px matches; light contrast and wrapping clean; no overflow |
-| Apply / 1440×900 / dark | `reviews/ui/lifeline-dock-1440-apply-dark.png` | Active Apply phase, PASS badge, `Apply in progress. 2 / 5`, Open plan / Open tasks actions; width matches Timeline |
-| Complete / 1440×900 / dark | `reviews/ui/lifeline-dock-1440-complete-dark.png` | Active Complete phase, Complete badge, completion copy, Open plan action; width matches Timeline |
+| Apply / 1440×900 / dark | `reviews/ui/lifeline-dock-apply-dark.png` | Active Apply phase, PASS badge, `Apply in progress. 2 / 5`, Open plan / Open tasks actions; width matches Timeline |
+| Complete / 1440×900 / dark | `reviews/ui/lifeline-dock-complete-dark.png` | Active Complete phase, Complete badge, completion copy, Open plan action; width matches Timeline |
 
 Evidence method, fixture sources, exact computed-style assertions, and the screenshot comparison are recorded in `reviews/ui/README.md`. The fixture embeds the real production `PANEL_CSS` and the exact DSH `0.4.0-rc.2` Timeline/theme CSS; it was captured with Edge headless at native viewport sizes.
 

@@ -14,8 +14,8 @@
 | Archived life line next to Timeline, desktop light | `lifeline-dock-1440-light.png` | 1440×900 light | Same geometry (`656px`), elevated light menu surface (`rgba(252, 253, 254, 0.7)` + `blur(40px) saturate(1.5)`); readable contrast, no clipping. |
 | Archived life line, narrow dark | `lifeline-dock-390-dark.png` | 390×844 dark | Both docks `326px` wide (left `32`, right `358`, deltas 0); phase steps wrap cleanly to two lines; status text wraps without overlap; no horizontal overflow (`scrollWidth = viewport = 390`). |
 | Archived life line, narrow light | `lifeline-dock-390-light.png` | 390×844 light | Same `326px` geometry, light surface and readable contrast; no clipping or horizontal overflow. |
-| Apply state next to Timeline, desktop dark | `lifeline-dock-1440-apply-dark.png` | 1440×900 dark | Apply active, PASS badge, `Apply in progress. 2 / 5`, Open plan / Open tasks actions; geometry `656px` matches Timeline. |
-| Complete state next to Timeline, desktop dark | `lifeline-dock-1440-complete-dark.png` | 1440×900 dark | Complete active, Complete badge, completion copy and Open plan action; geometry `656px` matches Timeline. |
+| Apply state next to Timeline, desktop dark | `lifeline-dock-apply-dark.png` | 1440×900 dark | Apply active, PASS badge, `Apply in progress. 2 / 5`, Open plan / Open tasks actions; geometry `656px` matches Timeline. |
+| Complete state next to Timeline, desktop dark | `lifeline-dock-complete-dark.png` | 1440×900 dark | Complete active, Complete badge, completion copy and Open plan action; geometry `656px` matches Timeline. |
 
 ## Computed-style and geometry checks
 
