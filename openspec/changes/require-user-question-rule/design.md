@@ -57,10 +57,10 @@ Recorded from the session's DSH `ask_user_question` card answers on 2026-12-30:
 The first line becomes:
 
 ```text
-Active workflow guidance wins; fallback, except the decision-question rule below applies in every workflow and governs presentation when a question is allowed.
+Active workflow guidance wins; fallback, except the decision-question rule below applies in every workflow and governs presentation of allowed questions.
 ```
 
-The delivered bullet itself now states that the active workflow decides whether a question is allowed and that the universal rule governs presentation. The design does not rely on an unstated exception.
+The delivered bullet itself requires one focused question when an unverifiable choice changes scope or acceptance, and states that the active workflow decides whether a question is allowed while the universal rule governs its presentation. The design does not rely on an unstated exception.
 
 When no verified options exist, the question is asked through the card without options; when no grounded recommendation exists, the recommendation is omitted and why the user must choose is stated. A free-text answer can cover an unlisted option. No option or recommendation is invented.
 
@@ -69,17 +69,18 @@ When no verified options exist, the question is asked through the card without o
 The replacement bullet is:
 
 ```text
-- Decision questions: use `ask_user_question` when callable; self-contained card, one focused question (or user-requested batch). For real options, list usually 2–3 verified options with benefit/cost, put a grounded recommendation first with `(Recommended)` and rationale, use `multi_select` only for combinable choices, and let free text cover unlisted choices; if options or a recommendation are not grounded, ask without them and invent neither. Unsubmitted preselection, skip or `pending` is not an answer or consent. Text fallback uses the same structure; no new approvals.
+- Decisions: an unverifiable choice changing scope or acceptance requires one focused question. Use `ask_user_question` when callable; self-contained card (user-requested batches may carry several). For real options, list usually 2–3 verified options with benefit/cost; if a recommendation is grounded, put it first with `(Recommended)` and rationale; omit ungrounded options or recommendation and invent neither. `multi_select` only for combinable choices; free text for unlisted. Unsubmitted preselection, skip or `pending` is not an answer or consent. Text fallback keeps the same structure; no new approvals.
 ```
 
 - `(Recommended)` stays English because the installed Web client recognizes that marker and its Chinese equivalent, not a localized Russian marker.
 - Recommendation rationale lives in `question` because the installed tool schema exposes no separate detail field; each option description carries its benefit and cost.
-- `multi_select` is limited to combinable choices, one focused question is preserved unless the user asked for a batch, and `pending` is explicitly not an answer.
+- A material ambiguity explicitly triggers one focused question; known options without a grounded recommendation are still listed with their benefit and cost, while the recommendation is omitted; open-ended questions omit ungrounded parts.
+- `multi_select` is limited to combinable choices, a user-requested batch may carry several questions, and `pending` is explicitly neither an answer nor consent.
 - The final clause prevents the rule from turning already-authorized technical choices into approval gates.
 
 ### D4. Use the owner-approved budget and update both budget specifications
 
-Replace the old first line (40 bytes) and question line (89 bytes) with the new precedence line and 580-byte rule. The raw contract becomes 1,808 bytes; with the 138-byte footer the rendered section is 1,946 bytes (486.5 estimated tokens), within the owner-approved 2,000 bytes and 500 tokens.
+Replace the old first line (40 bytes) and question line (89 bytes) with the new precedence line and 614-byte rule. The raw contract becomes 1,836 bytes; with the 138-byte footer the rendered section is 1,974 bytes (493.5 estimated tokens), within the owner-approved 2,000 bytes and 500 tokens.
 
 - Update both `working-contract-fallback` and `session-guidance` requirements to document the 2,000-byte/500-token budget.
 - Raise the raw-contract test cap in `budget.test.ts` from 1,200 to 1,860 bytes and the rendered check in `skill-provider.test.ts` from 1,600 to 2,000 bytes.
@@ -88,13 +89,13 @@ Replace the old first line (40 bytes) and question line (89 bytes) with the new 
 
 ### D5. Verify the delivered text and budget
 
-Update `prompt.test.ts`, `budget.test.ts` and `skill-provider.test.ts` to assert the explicit precedence line, universal scope, options with benefit/cost and `(Recommended)` rationale, one focused question, `multi_select` restriction, open-ended/ungrounded questions without invented choices, non-consent, text fallback, no extra approvals, raw 1,860-byte cap, rendered 2,000-byte/500-token cap and opt-out behavior. No runtime source changes are planned.
+Update `prompt.test.ts`, `budget.test.ts` and `skill-provider.test.ts` to assert the explicit precedence line, universal scope, the material-ambiguity trigger, one focused question, options with benefit/cost, conditional `(Recommended)` recommendation and rationale, known options without a grounded recommendation, open-ended/ungrounded questions without invented choices, `multi_select` restriction, pending as neither an answer nor consent, text fallback, no extra approvals, the raw 1,860-byte cap, the rendered 2,000-byte/500-token cap and opt-out behavior. No runtime source changes are planned.
 
 ## Risks / Trade-offs
 
 - **Prompt-only compliance** → The rule is explicit in the always-on section; a live session in ordinary work, Explore and another active workflow is still required. A stronger guarantee would need a DSH mechanism outside this change.
 - **Standalone OpenSpec or disabled general guidance** → A standalone `plugin-openspec` install without `plugin-working-principles`, `alwaysOn: false`, or `stop working principles` does not receive the rule. This is the cost of one centralized source; direct plugin packaging is unchanged.
-- **Budget growth** → The owner approved +400 bytes/+100 tokens per session; 1,946/2,000 bytes and 486.5/500 tokens leave limited headroom. Tests report measured sizes.
+- **Budget growth** → The owner approved +400 bytes/+100 tokens per session; 1,974/2,000 bytes and 493.5/500 tokens leave limited headroom. Tests report measured sizes.
 - **Over-asking** → The rule applies only to decision questions that are needed and explicitly adds no approvals; it does not require confirming routine technical choices.
 - **Long cards** → Usually 2–3 options with one-sentence benefit/cost descriptions and a short rationale keep the card compact.
 - **Timed wait** → A 300-second timeout returns `pending`; the rule states it is not an answer or consent and the card stays answerable.

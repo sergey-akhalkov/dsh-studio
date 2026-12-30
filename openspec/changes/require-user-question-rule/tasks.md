@@ -13,11 +13,13 @@
 `packages/plugin-working-principles/locale/en.json`
 
 - [ ] 1.1 Add failing assertions in `prompt.test.ts`, `budget.test.ts`, and `skill-provider.test.ts`
-  for the explicit precedence line, universal scope, one focused question or user-requested batch,
-  options with benefit/cost, grounded `(Recommended)` recommendation and rationale, `multi_select`
-  only for combinable choices, free text for unlisted choices, open-ended or ungrounded questions
-  without invented options or recommendation, pending/skip/preselection non-consent, text fallback,
-  no extra approvals, the raw 1,860-byte cap, the rendered 2,000-byte/500-token cap, and the updated
+  for the explicit precedence line, universal scope, one focused question when an unverifiable
+  choice changes scope or acceptance, user-requested batch wording, options with benefit/cost,
+  conditional grounded `(Recommended)` recommendation and rationale, known options without a
+  grounded recommendation, `multi_select` only for combinable choices, free text for unlisted
+  choices, open-ended or ungrounded questions without invented options or recommendation,
+  preselection/skip non-consent and pending as neither an answer nor consent, text fallback, no
+  extra approvals, the raw 1,860-byte cap, the rendered 2,000-byte/500-token cap, and the updated
   opt-out behavior. Run
   `pnpm exec vitest run packages/plugin-working-principles/test/prompt.test.ts packages/plugin-working-principles/test/budget.test.ts packages/plugin-working-principles/test/skill-provider.test.ts`
   and expect RED.

@@ -4,25 +4,32 @@
 
 ### Requirement: Universal decision-question rule
 
-The always-on section SHALL require decision questions to use `ask_user_question` when callable, with a self-contained card, one focused question, verified options and grounded recommendation only when supported, no invented choices, and no answer or consent from unsubmitted preselection, skip or pending; without the tool it SHALL require the same structure as text.
+The always-on section SHALL require one focused question when an unverifiable choice changes scope or acceptance, using `ask_user_question` when callable with a self-contained card, verified options and grounded recommendation only when supported, no invented choices, and no answer or consent from unsubmitted preselection, skip or pending; without the tool it SHALL require the same structure as text.
 
 #### Scenario: Decision uses native card
 
-- **WHEN** a decision question has real verified options and `ask_user_question` is callable
+- **WHEN** an unverifiable choice changing scope or acceptance requires a focused question and `ask_user_question` is callable
 - **THEN** the guidance requires calling the tool instead of writing the question as ordinary chat text
-- **AND** the card is self-contained and asks one focused question (or a user-requested batch)
-- **AND** the card offers usually 2–3 verified options with each option's benefit and cost, puts a grounded recommendation first with `(Recommended)` and its rationale, uses `multi_select` only for combinable choices, and lets free text cover an unlisted answer
+- **AND** the card is self-contained and carries one focused question, or a user-requested batch
+- **AND** when real verified options exist, the card offers usually 2–3 options with each option's benefit and cost, uses `multi_select` only for combinable choices, and lets free text cover an unlisted answer
+- **AND** when a recommendation is grounded, the card puts it first with `(Recommended)` and its rationale
 
-#### Scenario: Open-ended or ungrounded question
+#### Scenario: Known options without a grounded recommendation
 
-- **WHEN** no verified options or grounded recommendation exist for a needed question
+- **WHEN** verified options exist but no preference is grounded in the user's goals or constraints
+- **THEN** the guidance keeps the options and their benefit and cost
+- **AND** it omits the recommendation and does not invent one
+
+#### Scenario: Open-ended question
+
+- **WHEN** no verified options exist for a needed question
 - **THEN** the guidance allows asking through the card without options or recommendation instead of inventing them
 - **AND** it allows stating why only the user can choose
 
-#### Scenario: Preselection, skip and pending are not answers
+#### Scenario: Preselection, skip and pending are not answers or consent
 
 - **WHEN** a recommended option starts preselected, the user skips a question, or the timed wait returns `pending`
-- **THEN** the guidance does not treat that state as an answer or consent
+- **THEN** the guidance treats that state as neither an answer nor consent
 
 #### Scenario: Tool is unavailable
 
@@ -74,7 +81,7 @@ The fallback SHALL require staying within the user's request and asking before s
 #### Scenario: Material ambiguity
 
 - **WHEN** a real choice changes scope or acceptance and cannot be verified from the workspace
-- **THEN** the fallback asks one focused question and applies the universal decision-question rule, with verified options, benefit and cost, and a grounded recommendation when available
+- **THEN** the fallback asks one focused question and applies the universal decision-question rule, with verified options, benefit and cost, and a grounded recommendation only when available
 
 #### Scenario: Claim without evidence
 
