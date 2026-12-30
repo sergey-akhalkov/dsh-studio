@@ -267,13 +267,8 @@ $SetupVersionFloor = '2.0.0'
 # Verified packed sources are retained inside the profile, keyed by content
 # digest, so a saved manifest and lockfile survive staging cleanup.
 $SetupArchivesDirectory = '.dsh-studio-archives'
-$ToolVersion = '1.1.0'
-$ApiVersion = '1.1.0'
-# hindsight-api 1.1.0 hands openai 3.61 an httpx.Timeout, which httpx2 2.17
-# rejects while building the client, so the daemon cannot start. Install the
-# API into the tool environment and cap httpx2 below the type check. Bump this
-# with $ToolVersion: the tool install re-runs only on a version change.
-$ApiDependencyPin = 'httpx2<2.17'
+$ToolVersion = '1.4.1'
+$ApiVersion = '1.4.1'
 $TaskName = 'Hindsight embed daemon'
 
 function Write-Step([string]$Message) {
@@ -1332,7 +1327,7 @@ function Test-EmbedVersion([string]$ToolList, [string]$Version) {
 }
 
 # The daemon resolves its own API from PyPI unless the tool environment ships
-# one; the installer-owned copy is what keeps $ApiDependencyPin in force.
+# one; the installer-owned copy pins the API version inside the tool environment.
 function Test-EmbedApiInstalled([string]$ToolRoot, [string]$Version) {
   if ([string]::IsNullOrWhiteSpace($ToolRoot)) { return $false }
   $root = Join-Path $ToolRoot 'hindsight-embed'
@@ -1474,7 +1469,7 @@ function Get-EmbedCommand([string]$UvPath, [bool]$Install) {
     }
     Write-Step "Installing hindsight-embed $ToolVersion"
     $installArguments = @('tool', 'install', ('hindsight-embed==' + $ToolVersion))
-    $installArguments += @('--with', ('hindsight-api==' + $ApiVersion), '--with', $ApiDependencyPin)
+    $installArguments += @('--with', ('hindsight-api==' + $ApiVersion))
     $installResult = Invoke-NativeCapture $UvPath $installArguments
     if ($installResult.ExitCode -ne 0) {
       throw "uv tool install hindsight-embed failed: $($installResult.Output)"
@@ -2299,10 +2294,10 @@ function Invoke-HindsightSelfTest {
   $DshHome = [System.IO.Path]::GetFullPath($DshHome)
   Set-HindsightPaths $DshHome
   $cases = @(
-    @{ Text = 'hindsight-embed v1.1.0'; Expected = $true },
-    @{ Text = 'hindsight-embed v1.1.0rc1'; Expected = $false },
-    @{ Text = 'hindsight-embed v1.1.0.1'; Expected = $false },
-    @{ Text = "noise`nhindsight-embed v1.1.0`n- other"; Expected = $true }
+    @{ Text = 'hindsight-embed v1.4.1'; Expected = $true },
+    @{ Text = 'hindsight-embed v1.4.1rc1'; Expected = $false },
+    @{ Text = 'hindsight-embed v1.4.1.1'; Expected = $false },
+    @{ Text = "noise`nhindsight-embed v1.4.1`n- other"; Expected = $true }
   )
   foreach ($case in $cases) {
     if ((Test-EmbedVersion $case.Text $ToolVersion) -ne $case.Expected) {
