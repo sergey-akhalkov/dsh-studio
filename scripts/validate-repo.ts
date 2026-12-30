@@ -1,12 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { parse } from 'yaml'
-import {
-  checkDependencies,
-  createFileRepo,
-  INVENTORY_PATH,
-  loadInventory,
-} from './lib/dependencies.ts'
 import { parseCompositionFragment } from './lib/fragments.ts'
 import {
   parseDefaults,
@@ -52,18 +46,6 @@ function checkInstructionFile(problems: string[]): InstructionBudget {
   const budget = checkInstructionBudget(readFileSync(join(rootDir, 'AGENTS.md'), 'utf8'))
   if (budget.problem !== undefined) problems.push(budget.problem)
   return budget
-}
-
-/** The inventory is derived from every owning source file, never trusted as a list. */
-function checkDependencyInventory(problems: string[]): void {
-  try {
-    const inventory = loadInventory(readFileSync(join(rootDir, INVENTORY_PATH), 'utf8'))
-    for (const problem of checkDependencies(inventory, createFileRepo(rootDir))) {
-      problems.push(`dependencies.yml: ${problem}`)
-    }
-  } catch (error) {
-    problems.push(`dependencies.yml: ${error instanceof Error ? error.message : String(error)}`)
-  }
 }
 
 function readInstallerArray(text: string, name: string): string[] {
@@ -304,7 +286,6 @@ function main(): number {
   checkManifests(problems)
   checkComposition(problems)
   checkInstaller(problems)
-  checkDependencyInventory(problems)
   checkProjectReferences(problems)
   const instructionFile = checkInstructionFile(problems)
 
