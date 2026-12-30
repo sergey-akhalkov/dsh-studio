@@ -14,6 +14,8 @@ export * from './backup-sanitizer.js'
 export * from './bootstrap.js'
 export * from './cluster-settings.js'
 export * from './diagnostics.js'
+export * from './settings-workflow.js'
+export * from './settings-routes.js'
 export * from './conflict-merge.js'
 export * from './effective-config.js'
 export type {

@@ -91,3 +91,33 @@ or standalone directories, mirror path, port) are rejected atomically. Cluster w
 authorization and reject stale revisions with the latest effective settings. Standalone uses the
 same local non-secret shape without owner proof or a remote; configuring a cluster switches to
 replicated policy and never falls back to the standalone copy.
+
+## Host routes, owner confirmation and secret exclusion
+
+Authenticated same-origin Host routes live under `/plugins/dsh-studio-hindsight/`:
+`GET /status`, `GET|POST /credentials`, `POST /settings`, `POST /initialize`,
+`POST /repository/verify`, `POST /backup/now`, `POST /check-remote`, `POST /restore/retry`,
+`POST /owner/begin`, `GET /owner/status?requestId=...`, `POST /owner/cancel`,
+`POST /owner/consume` and `POST /owner/browser-unavailable`. Routes carry DSH required-peer
+authentication and same-origin source checks; unauthenticated requests are rejected before any
+workflow code runs, and method restrictions return `405` with `Allow`.
+
+Cluster mutations (`settings.save`, `initialize`, `credential.write`) begin an allowlisted owner
+ceremony through the lane 1 owner-approval broker for actions `hindsight.settings.update`,
+`hindsight.initialize` and `hindsight.credential.write`. Begin binds target node, cluster, canonical
+payload hash or credential kind/mode, settings revision and random nonce, and returns only the
+handle and a value-free operation summary. Status never returns proof/signing material. Approval is
+single-use: the Host validates and consumes the proof atomically with the operation; replay,
+mismatch, deny, cancellation, expiry or unavailable owner/browser yields an explicit error and no
+mutation. A failed credential-store write after approval leaves the proof burned and requires a new
+confirmation. Success and error responses, owner requests and logs contain only credential status
+(`configured`, `writable`, source/cause), never values.
+
+Host revalidates repository URLs with the strict credential-free parser before creating an owner
+request. Password-bearing URLs, query tokens and fragments are rejected with a generic field error
+before any pending operation exists, and the rejected value is never logged or included in an
+approval request. Cluster settings writes carry `expectedRevision` and return a conflict with the
+latest safe saved settings; drafts stay client-side. Status is reported Ready only after Host
+verification; recovery actions expose explicit busy state and duplicate-submission suppression,
+and initialization opens memory only after an authorized complete generation is published or an
+existing generation is restored.
