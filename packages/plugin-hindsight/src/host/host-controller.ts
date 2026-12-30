@@ -373,19 +373,23 @@ export class HindsightHostController {
     return this.clusterMarker?.clusterId ?? 'cluster'
   }
 
-  private async ensureRuntimeDirectory(mode: 'standalone' | 'cluster'): Promise<string> {
+  private async ensureRuntimeDirectory(
+    mode: 'standalone' | 'cluster',
+    settingsOverride?: HindsightSettingsV1,
+  ): Promise<string> {
     let manager = this.runtimeManager
     if (manager === undefined) {
       manager = new RuntimeManager({ rootDir: this.runtimeRoot })
       this.runtimeManager = manager
     }
+    const verificationEnv = await this.runtimeEnvironment(settingsOverride)
     const current = manager.currentGeneration()
     let targetId: string
     if (current === null) {
-      targetId = (await manager.stageCandidate()).id
+      targetId = (await manager.stageCandidate(undefined, { env: verificationEnv })).id
     } else {
       try {
-        targetId = (await manager.stageCandidate()).id
+        targetId = (await manager.stageCandidate(undefined, { env: verificationEnv })).id
       } catch (error) {
         if (
           error instanceof RuntimeError &&
@@ -1558,7 +1562,7 @@ export class HindsightHostController {
     await this.refreshDeliveredSidecars()
     let runtimeDirectory: string
     try {
-      runtimeDirectory = await this.ensureRuntimeDirectory('cluster')
+      runtimeDirectory = await this.ensureRuntimeDirectory('cluster', settings)
     } catch (error) {
       const reason = `Hindsight runtime activation failed: ${error instanceof Error ? error.message : 'unknown error'}`
       this.log(reason)
@@ -1718,7 +1722,7 @@ export class HindsightHostController {
     this.runtimeReady = false
     let runtimeDirectory: string
     try {
-      runtimeDirectory = await this.ensureRuntimeDirectory('cluster')
+      runtimeDirectory = await this.ensureRuntimeDirectory('cluster', settings)
     } catch (error) {
       const reason = `Hindsight runtime activation failed: ${error instanceof Error ? error.message : 'unknown error'}`
       this.log(reason)
@@ -2082,8 +2086,9 @@ export class HindsightHostController {
     }
     this.standaloneStarting = true
     try {
-      const runtimeDirectory = await this.ensureRuntimeDirectory('standalone')
-      const runtimeEnv = await this.runtimeEnvironment(this.workflowSettingsStore?.get().settings)
+      const settings = this.workflowSettingsStore?.get().settings
+      const runtimeDirectory = await this.ensureRuntimeDirectory('standalone', settings)
+      const runtimeEnv = await this.runtimeEnvironment(settings)
       this.supervisor = new HindsightSupervisor({
         rootDir: this.dataRoot,
         mode: 'standalone',

@@ -897,10 +897,12 @@ describe('plugin-hindsight Host entry', () => {
     const root = tempDir()
     const calls: string[] = []
     let failActivation = false
+    let stagedEnv: NodeJS.ProcessEnv | undefined
     const fakeManager = {
       currentGeneration: () => 'a',
-      stageCandidate: async () => {
+      stageCandidate: async (_requested?: unknown, options?: { env?: NodeJS.ProcessEnv }) => {
         calls.push('stage')
+        stagedEnv = options?.env
         return { id: 'b', directory: join(root, 'runtime', 'runtimes', 'b'), manifest: {} }
       },
       verifyGeneration: async (id: string) => {
@@ -931,7 +933,8 @@ describe('plugin-hindsight Host entry', () => {
         return { backup: {}, generation: 'a' }
       },
     }
-    const { ctx, disposers } = fakeContext()
+    const { ctx, disposers, credentials } = fakeContext()
+    credentials.env.set('HINDSIGHT_API_LLM_API_KEY', 'sentinel-runtime-llm')
     const controller = new HindsightHostController(ctx, {
       dataDir: root,
       gatewayPort: 0,
@@ -951,6 +954,7 @@ describe('plugin-hindsight Host entry', () => {
       raw.runtimeManager = fakeManager as unknown as RuntimeManager
       const directory = await raw.ensureRuntimeDirectory('standalone')
       expect(directory.endsWith(join('runtimes', 'b'))).toBe(true)
+      expect(stagedEnv).toMatchObject({ HINDSIGHT_API_LLM_API_KEY: 'sentinel-runtime-llm' })
       expect(calls).toEqual(['stage', 'activate:b:true'])
       expect(raw.lastRuntimeBackupId).toBe('backup-1')
 

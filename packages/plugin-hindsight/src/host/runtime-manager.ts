@@ -149,6 +149,8 @@ export interface RuntimeCandidateContext {
   readonly pythonExecutable: string
   readonly tempDatabaseDirectory: string
   readonly manifest: RuntimeManifest
+  /** Machine-local environment for the verified candidate (for example the configured LLM key). */
+  readonly env?: NodeJS.ProcessEnv
   readonly run: (
     command: string,
     args: readonly string[],
@@ -409,6 +411,7 @@ async function verifyCandidateOnTemporaryDatabase(context: RuntimeCandidateConte
   const port = await freeLoopbackPort()
   const env: NodeJS.ProcessEnv = {
     ...process.env,
+    ...(context.env ?? {}),
     HINDSIGHT_API_HOST: '127.0.0.1',
     HINDSIGHT_API_PORT: String(port),
     HINDSIGHT_API_DATABASE_URL: `pg0://candidate-${randomUUID()}?data_dir=${encodeURIComponent(context.tempDatabaseDirectory)}`,
@@ -766,7 +769,10 @@ export class RuntimeManager {
   }
 
   /** Install and verify a candidate in staging without changing the active runtime. */
-  async stageCandidate(requested?: RuntimeReleaseCandidate): Promise<StagedRuntime> {
+  async stageCandidate(
+    requested?: RuntimeReleaseCandidate,
+    options: { readonly env?: NodeJS.ProcessEnv } = {},
+  ): Promise<StagedRuntime> {
     const candidate = requested ?? (await this.selectLatestStable())
     if (!candidate.stable || !candidate.compatible) {
       throw new RuntimeError(
@@ -804,6 +810,7 @@ export class RuntimeManager {
         pythonExecutable: installed.pythonExecutable,
         tempDatabaseDirectory: tempDatabaseDir,
         manifest: installed.manifest,
+        ...(options.env === undefined ? {} : { env: options.env }),
         run: (command, args, options) => this.runner.run(command, args, options),
       })
       this.verifyDirectory(stageDir, installed.manifest)

@@ -234,6 +234,7 @@ async function verifyCandidateOnTemporaryDatabase(context) {
     const port = await freeLoopbackPort();
     const env = {
         ...process.env,
+        ...(context.env ?? {}),
         HINDSIGHT_API_HOST: '127.0.0.1',
         HINDSIGHT_API_PORT: String(port),
         HINDSIGHT_API_DATABASE_URL: `pg0://candidate-${randomUUID()}?data_dir=${encodeURIComponent(context.tempDatabaseDirectory)}`,
@@ -538,7 +539,7 @@ export class RuntimeManager {
         }
     }
     /** Install and verify a candidate in staging without changing the active runtime. */
-    async stageCandidate(requested) {
+    async stageCandidate(requested, options = {}) {
         const candidate = requested ?? (await this.selectLatestStable());
         if (!candidate.stable || !candidate.compatible) {
             throw new RuntimeError('no-compatible-release', 'only a stable compatible runtime pair can be staged');
@@ -568,6 +569,7 @@ export class RuntimeManager {
                 pythonExecutable: installed.pythonExecutable,
                 tempDatabaseDirectory: tempDatabaseDir,
                 manifest: installed.manifest,
+                ...(options.env === undefined ? {} : { env: options.env }),
                 run: (command, args, options) => this.runner.run(command, args, options),
             });
             this.verifyDirectory(stageDir, installed.manifest);

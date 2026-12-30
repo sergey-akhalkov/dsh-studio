@@ -152,6 +152,18 @@ describe('Hindsight runtime manager', () => {
     ).rejects.toMatchObject({ code: 'checksum-mismatch' })
   })
 
+  it('forwards machine-local verification environment to the candidate verifier', async () => {
+    const root = tempDir()
+    const verify = vi.fn(async (_context: RuntimeCandidateContext) => undefined)
+    const { manager: runtime } = manager(root, { verifyCandidate: verify })
+    await runtime.stageCandidate(undefined, {
+      env: { HINDSIGHT_API_LLM_API_KEY: 'sentinel-runtime-llm' },
+    })
+    expect(verify.mock.calls[0]?.[0].env).toEqual({
+      HINDSIGHT_API_LLM_API_KEY: 'sentinel-runtime-llm',
+    })
+  })
+
   it('retains the previous working generation when a newer candidate fails verification', async () => {
     const root = tempDir()
     let failB = false

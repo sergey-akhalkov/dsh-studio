@@ -52,6 +52,8 @@ export interface RuntimeCandidateContext {
     readonly pythonExecutable: string;
     readonly tempDatabaseDirectory: string;
     readonly manifest: RuntimeManifest;
+    /** Machine-local environment for the verified candidate (for example the configured LLM key). */
+    readonly env?: NodeJS.ProcessEnv;
     readonly run: (command: string, args: readonly string[], options?: RuntimeCommandOptions) => Promise<RuntimeCommandResult>;
 }
 export type RuntimeCandidateVerifier = (context: RuntimeCandidateContext) => Promise<void>;
@@ -109,7 +111,9 @@ export declare class RuntimeManager {
     private installInto;
     private verifyDirectory;
     /** Install and verify a candidate in staging without changing the active runtime. */
-    stageCandidate(requested?: RuntimeReleaseCandidate): Promise<StagedRuntime>;
+    stageCandidate(requested?: RuntimeReleaseCandidate, options?: {
+        readonly env?: NodeJS.ProcessEnv;
+    }): Promise<StagedRuntime>;
     private readManifest;
     /** List complete staged generations, verifying each manifest on demand. */
     listGenerations(): Promise<StagedRuntime[]>;

@@ -4361,7 +4361,13 @@ async function runClusterPipeline(
         verification,
         credentialFile: nodeACredentialFile,
         absenceTimeoutMs,
-        raft: { electionTimeoutMs },
+        raft: {
+          heartbeatIntervalMs: 200,
+          electionTimeoutMs,
+          leaseDurationMs: 1000,
+          handoffDelayMs: 0,
+          rpcTimeoutMs: 5000,
+        },
         probe: failoverProbe,
       })
       nodeA = handle
@@ -4370,7 +4376,7 @@ async function runClusterPipeline(
     const localControl: FailoverNodeControl = {
       nodeId: localId,
       async prepare() {
-        if (nodeA === undefined) await launchNodeA(400)
+        if (nodeA === undefined) await launchNodeA(2000)
         if (nodeA === undefined) throw new Error('local voter did not start')
         return failoverSnapshotFromStatus(await nodeA.status())
       },
@@ -4381,7 +4387,7 @@ async function runClusterPipeline(
       },
       async start() {
         if (nodeA !== undefined) return failoverSnapshotFromStatus(await nodeA.status())
-        const handle = await launchNodeA(5000)
+        const handle = await launchNodeA(8000)
         return failoverSnapshotFromStatus(await handle.status())
       },
       async snapshot() {
@@ -4416,7 +4422,13 @@ async function runClusterPipeline(
       rpId,
       origin: ownerOrigin,
       absenceTimeoutMs,
-      raft: { electionTimeoutMs: 400 },
+      raft: {
+        heartbeatIntervalMs: 200,
+        electionTimeoutMs: 2000,
+        leaseDurationMs: 1000,
+        handoffDelayMs: 0,
+        rpcTimeoutMs: 5000,
+      },
       probe: failoverProbe,
     }
     const peerControl: FailoverNodeControl = {
