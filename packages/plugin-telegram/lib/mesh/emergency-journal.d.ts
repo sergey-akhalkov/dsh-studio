@@ -19,6 +19,8 @@ export interface EmergencyJournalCommand {
     /** `forwarded` is a durable copy on another owner; only `confirmed` is Raft-applied. */
     readonly status: 'staged' | 'forwarded' | 'confirmed';
     readonly forwardedTo?: string;
+    /** Origin reconciliation batch for a command copied from another journal. */
+    readonly reconciliationId?: string;
     readonly command: HubCommand;
 }
 export interface EmergencyJournalDocument {
@@ -109,6 +111,7 @@ export declare class EmergencyJournal {
         readonly id?: string;
         readonly seq?: number;
         readonly recordedAt?: number;
+        readonly reconciliationId?: string;
     }): EmergencyJournalCommand;
     /** Adds remote journal records without overwriting local staged commands. */
     merge(incoming: readonly EmergencyJournalCommand[], baseState: HubState, reconciliationId?: string): number;

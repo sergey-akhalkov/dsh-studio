@@ -40,6 +40,8 @@ export interface EmergencyJournalCommand {
   /** `forwarded` is a durable copy on another owner; only `confirmed` is Raft-applied. */
   readonly status: 'staged' | 'forwarded' | 'confirmed'
   readonly forwardedTo?: string
+  /** Origin reconciliation batch for a command copied from another journal. */
+  readonly reconciliationId?: string
   readonly command: HubCommand
 }
 
@@ -134,6 +136,11 @@ function validCommandRecord(value: unknown): value is EmergencyJournalCommand {
   if (typeof record.recordedAt !== 'number') return false
   if (record.status !== 'staged' && record.status !== 'forwarded' && record.status !== 'confirmed')
     return false
+  if (
+    record.reconciliationId !== undefined &&
+    (typeof record.reconciliationId !== 'string' || record.reconciliationId === '')
+  )
+    return false
   const command = record.command
   if (typeof command !== 'object' || command === null) return false
   return typeof (command as { type?: unknown }).type === 'string'
@@ -197,9 +204,9 @@ export class EmergencyJournal {
       this.nextSeq = Math.max(doc.nextSeq, highestSeq + 1)
       if (typeof doc.state === 'object' && doc.state !== null)
         this.materialized = doc.state as HubState
-      if (this.pendingCount > 0 && typeof doc.reconciliationId === 'string') {
+      // Completion clears the persisted id atomically, so its presence means unfinished even at zero pending.
+      if (typeof doc.reconciliationId === 'string')
         this.activeReconciliationId = doc.reconciliationId
-      }
       this.revision += 1
     } catch (error) {
       this.healthy = false
@@ -266,6 +273,7 @@ export class EmergencyJournal {
         `emergency journal is unavailable: ${this.loadError ?? 'load failed'}`,
       )
     if (this.activeReconciliationId === reconciliationId) return false
+    // Keep the local batch as the fallback; merged commands retain their own origin batch.
     if (this.activeReconciliationId !== undefined) return false
     const state = this.materialize(this.records, baseState)
     const document = documentFrom(this.nodeId, this.nextSeq, this.records, state, reconciliationId)
@@ -365,7 +373,12 @@ export class EmergencyJournal {
   stage(
     command: HubCommand,
     baseState: HubState,
-    options: { readonly id?: string; readonly seq?: number; readonly recordedAt?: number } = {},
+    options: {
+      readonly id?: string
+      readonly seq?: number
+      readonly recordedAt?: number
+      readonly reconciliationId?: string
+    } = {},
   ): EmergencyJournalCommand {
     if (!this.healthy)
       throw new EmergencyJournalError(
@@ -384,6 +397,9 @@ export class EmergencyJournal {
       seq,
       recordedAt: options.recordedAt ?? this.now(),
       status: 'staged',
+      ...(options.reconciliationId === undefined
+        ? {}
+        : { reconciliationId: options.reconciliationId }),
       command: this.enrich(command, id, seq),
     }
     const candidateRecords = [...this.records, record]
@@ -425,43 +441,53 @@ export class EmergencyJournal {
         'durable-state-unavailable',
         `emergency journal is unavailable: ${this.loadError ?? 'load failed'}`,
       )
+    const incomingId =
+      reconciliationId === undefined || reconciliationId === '' ? undefined : reconciliationId
     const known = new Set(this.records.map((record) => record.id))
     const incomingById = new Map(incoming.map((record) => [record.id, record]))
     const additions: EmergencyJournalCommand[] = []
     for (const raw of incoming) {
       if (!validCommandRecord(raw) || known.has(raw.id)) continue
       known.add(raw.id)
-      additions.push({ ...raw, command: raw.command })
+      const originId = raw.reconciliationId ?? (raw.status === 'confirmed' ? undefined : incomingId)
+      additions.push({
+        ...raw,
+        command: raw.command,
+        ...(originId === undefined ? {} : { reconciliationId: originId }),
+      })
     }
     let changed = additions.length > 0
     const existingRecords = this.records.map((record) => {
       const remote = incomingById.get(record.id)
       if (remote === undefined) return record
-      if (remote.status === 'confirmed' && record.status !== 'confirmed') {
-        changed = true
-        return { ...record, status: 'confirmed' as const, forwardedTo: undefined }
-      }
+      let next = record
+      const originId =
+        remote.reconciliationId ?? (remote.status === 'confirmed' ? undefined : incomingId)
       if (
-        record.status === 'staged' &&
+        next.reconciliationId === undefined &&
+        originId !== undefined &&
+        next.status !== 'confirmed' &&
+        remote.status !== 'confirmed'
+      ) {
+        next = { ...next, reconciliationId: originId }
+      }
+      if (remote.status === 'confirmed' && next.status !== 'confirmed') {
+        next = { ...next, status: 'confirmed' as const, forwardedTo: undefined }
+      } else if (
+        next.status === 'staged' &&
         remote.status === 'forwarded' &&
         remote.forwardedTo !== undefined
       ) {
-        changed = true
-        return { ...record, status: 'forwarded' as const, forwardedTo: remote.forwardedTo }
+        next = { ...next, status: 'forwarded' as const, forwardedTo: remote.forwardedTo }
       }
-      return record
+      if (next !== record) changed = true
+      return next
     })
-    if (
-      reconciliationId !== undefined &&
-      reconciliationId !== '' &&
-      this.activeReconciliationId === undefined
-    ) {
+    if (incomingId !== undefined && this.activeReconciliationId === undefined) {
       changed = true
     }
     if (!changed) return 0
-    const nextReconciliationId =
-      this.activeReconciliationId ??
-      (reconciliationId === undefined || reconciliationId === '' ? undefined : reconciliationId)
+    const nextReconciliationId = this.activeReconciliationId ?? incomingId
     const candidateRecords = [...existingRecords, ...additions]
     const candidateNextSeq = Math.max(this.nextSeq, ...additions.map((record) => record.seq + 1))
     const candidateState = this.materialize(candidateRecords, baseState)
