@@ -1,15 +1,16 @@
 # Spec Review
 
-- Reviewer: Codex (fresh read-only subagent, preferred reviewer tool `subagent_codex`)
-- Prior Codex subagent sessions could not accept follow-up messages; each repair round used a fresh read-only Codex session.
-- Redaction: no credentials, tokens, API keys, passwords, or other secret values were present in the reviewed artifacts or reviewer requests; nothing secret was transmitted or repeated.
-- Reviewed commit: `a65bc6b03` (planning artifacts; repair range `479aae1b1..a65bc6b03`)
-- Verdict: PASS
-- Validation: `openspec validate add-automation-task-goals --strict` passed.
+- **Reviewer**: Subagent (`spec-reviewer-1`; fresh read-only Subagent fallback in this session because the preferred Codex tool `subagent_codex` was not callable)
+- **Session**: `spec-reviewer-1` (same reviewer for the repair round; earlier rounds used fresh read-only Codex subagents that could not accept follow-ups)
+- **Reviewed commit**: `4e3e29114` (planning artifacts; latest repair `proposal.md:16`)
+- **Verdict**: PASS
+- **Findings**: none open
+- **Redaction**: no credentials, tokens, API keys, passwords, or other secret values were present in the reviewed artifacts or reviewer requests; nothing secret was transmitted or repeated.
+- **Validation**: `openspec validate add-automation-task-goals --strict` passed.
 
 ## Findings and closure
 
-### Round 1 (commit `479aae1b1`) — FINDINGS, all must-fix
+### Round 1 (commit `479aae1b1`) — FINDINGS, all must-fix (Codex)
 
 1. Recoverable technical states (technical pauses and retryable `queue-failed`/`prompt-rejected` blocks) could interrupt a started occurrence because recovery was limited to active/validated-stop states.
    - Closure: restored durable continuation classification covering technical pauses, retryable blocks, and validated-stop waiting; occurrence lifetime, restart recovery, and real-driver tests cover those transitions.
@@ -20,7 +21,7 @@
 4. Finish replay after journal persistence returned `already-finished` without stored outcome evidence, stranding an already finished occurrence.
    - Closure: `already-finished` now returns persisted terminal outcome evidence; crash-after-persistence regression and standard-round completion are specified and tasked.
 
-### Round 2 (commit `21af1dce2`) — FINDINGS, three residual must-fix
+### Round 2 (commit `21af1dce2`) — FINDINGS, three residual must-fix (Codex)
 
 1. Restart interruption text still classified all paused goals as interrupted.
    - Closure: limited to owner-paused/non-recoverable goals and explicitly excluded recoverable technical pauses.
@@ -29,6 +30,15 @@
 3. Finish replay completion could include `unknown`/`interrupted` occurrences.
    - Closure: `already-finished` outcome evidence is limited to recorded terminal finishes; `unknown`/`interrupted` replay returns `recorded: false, reason: interrupted`, provides no completion evidence, and has negative test coverage.
 
-### Round 3 (commit `a65bc6b03`) — PASS
+### Round 3 (commit `a65bc6b03`) — PASS (Codex)
 
 All prior must-fix findings are closed. No new defects found. Requirements, design, lane tasks, risks, and migration remain consistent and feasible against installed DSH `0.4.0-rc.1` contracts. Approved Explore decisions are preserved in the planning artifacts.
+
+### Round 4 (commit `6d4168de3`) — FINDINGS, one documentation must-fix (Subagent fallback)
+
+1. `proposal.md:16` still claimed a bounded full-lifecycle scenario "using real Schedule" for the Dependencies lifecycle suite, contradicting `proposal.md:35` and `tasks.md:21`, which split real installed `dsh-schedule` into `schedule-service.integration.test.ts` and use the deterministic `FakeSchedule` test double in `full-lifecycle.integration.test.ts`.
+   - Closure: `proposal.md:16` now describes the two-suite integration matrix accurately (real `dsh-schedule` + Dependencies in `schedule-service.integration.test.ts`; deterministic `FakeSchedule` lifecycle coverage with real DSH services in `full-lifecycle.integration.test.ts`).
+
+### Round 5 (commit `4e3e29114`) — PASS (Subagent fallback, same reviewer)
+
+The `proposal.md:16` repair resolves the only must-fix finding and matches `proposal.md:35`, `tasks.md:21`, and the unchanged specs and design. No must-fix or optional findings remain.
