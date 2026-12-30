@@ -14,15 +14,20 @@ delegation authority must be explicit, owner-issued, non-inherited by default, a
   root sessions. It creates local sessions through the local DSH session controller and works while
   Remote agents is disabled.
 - Add a Host-owned spawn-grant authority. Only the owner or an owner-approved Automation policy
-  issues, scopes, limits, and revokes grants. Grants stay outside prompts and tool arguments, bind
-  to an exact session, disappear on Host restart, and are checked on every call.
+  issues, scopes, limits, and revokes grants. Grants carry finite remaining delegation depth,
+  quotas, expiry, and scope; child depth decreases and expiry/scope cannot widen. Grants stay
+  outside prompts and tool arguments, bind to an exact session, disappear on Host restart, and are
+  checked on every call.
 - Spawned sessions are ordinary root sessions. They receive no spawn grant by default, including
   after fork, rewind, or subagent creation. Only an owner-configured child policy can grant a child
   a bounded right to spawn. Spawn lineage and campaign metadata are stored separately from native
   `parentSession` and subagent origin.
 - Add owner-configured Automation spawn policies keyed by Schedule task id. When a Schedule `new`
   occurrence reaches its session, an `agent/pre-step` listener binds the bounded per-occurrence
-  grant before the model step. Task text, Issue, and PR content cannot create or widen grants.
+  grant before the model step after verifying the owner-pinned recipient target and session. A
+  model retargeting an approved task through `schedule_edit` suspends grants until owner
+  reapproval; the legitimate `new_once` to `session` transition keeps the same reserved session id.
+  Task text, Issue, and PR content cannot create or widen grants.
 - Add optional Remote agents Host transport for granted sessions: authenticated peer catalog,
   remote spawn/prompt/wait/stop, trust and revocation checks, address checks, workspace checks, and
   owner-proof forwarding for remote grant management. Existing board tools and bound-lead
@@ -39,12 +44,15 @@ and Remote agents active, run an owner-configured Schedule `new` triage task bes
 test session, an ungranted spawned worker, an existing unrelated session, a busy turn with queued
 input, and a pending tool call. Reproduce the complete lifecycle: the schedule listener binds the
 per-occurrence grant before the first model step, the triage session spawns local and remote workers
-within quota, the worker's spawn attempt is refused, `new` and `new_once` occurrences, unknown
-remote delivery reservation, retry with the same request id, grant revocation, plugin unload and
-reload, Host restart, and queued reminders behind an active turn. Verify that only granted sessions
-spawn, no grant appears in prompt or tool arguments, no duplicate session follows an unknown
-response, other `agent/pre-step` listeners and ordinary input remain intact, unload/restart fails
-closed, and existing board, lead-binding, Schedule receipt, and workspace behavior stay unchanged.
+within quota, the worker's spawn attempt is refused, a depth-limited cross-PC delegation chain
+reaches its limit, `new` and `new_once` occurrences, a retargeted approved task through
+`schedule_edit`, a cancelled turn with its prompt still queued, unknown remote delivery
+reservation, retry with the same request id, grant revocation, plugin unload and reload, Host
+restart, and queued reminders behind an active turn. Verify that only granted sessions spawn, no
+grant appears in prompt or tool arguments, no duplicate session follows an unknown response,
+queued prompts never report false completion, other `agent/pre-step` listeners and ordinary input
+remain intact, unload/restart fails closed, and existing board, lead-binding, Schedule receipt, and
+workspace behavior stay unchanged.
 
 ## Capabilities
 

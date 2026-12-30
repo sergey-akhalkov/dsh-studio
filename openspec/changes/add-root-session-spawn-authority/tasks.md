@@ -9,35 +9,46 @@ Tracked tasks are implementation work only; planning review is recorded separate
 
 - [ ] 1.1 Create the Host-only package scaffold (`package.json`, `cordis.fragment.yml`, source entry,
   and test setup) and implement `sessionSpawnAuthority` with owner-only grant, revoke, scope, quota,
-  expiry, in-memory fail-closed state, durable owner Automation-policy registry, and deterministic
-  request-id reservation. Add failing tests in
+  expiry, finite remaining-depth/child-policy reduction, suspension state, in-memory fail-closed
+  state, durable owner Automation-policy registry, and deterministic request-id reservation. Add
+  failing tests in
   `packages/plugin-session-tools/test/host/grant-authority.test.ts` for owner grant/revoke, missing
-  authority, model-supplied grant arguments, limits, restart fail-closed, policy persistence, corrupt
-  policy state, and quota reservation on unknown outcome (expected RED). Implement the service, run
+  authority, model-supplied grant arguments, depth reduction and exhaustion, no child grant at
+  depth zero, expiry/scope subset, quota limits, restart fail-closed, policy persistence, corrupt
+  policy state, suspended-policy latch, and quota reservation on unknown outcome (expected RED).
+  Implement the service, run
   `DSH_SKIP_UPDATE=1 pnpm exec vitest run packages/plugin-session-tools/test/host/grant-authority.test.ts`
   (expected GREEN), then remove duplicate state/quota paths within scope and rerun.
 - [ ] 1.2 Implement `sessionToolsHost` and the model tools `root_sessions_list`,
   `root_sessions_spawn`, `root_sessions_prompt`, `root_sessions_wait`, and `root_sessions_stop`
   with caller resolution from DSH execution context, registered local workspace creation through
   `sessionController.create`, no arbitrary `cwd` or registry mutation, prompt baseline cursor,
-  DSH `sessionController.wait` mapping, prompt request-id correlation, bounded output/events,
-  pending-input reporting without decisions, timeout without stop, default own-session access, and
-  separate stop vs revoke. Add failing tests in
+  DSH `sessionController.wait` read mapping, strict completion evidence (`user/message.source.rpcId`
+  plus associated `turn/end` and no pending instance; queued `rpcId` is not completion), bounded
+  output/events, pending-input reporting without decisions, timeout without stop, default
+  own-session access, and separate stop vs revoke. Add failing tests in
   `packages/plugin-session-tools/test/host/session-tools.test.ts` for local-only operation without
   Remote agents/cluster/leader, root session identity and lineage, workspace refusal, ungranted
-  child, existing foreign session refusal, input-required, timeout, unknown delivery, and no
+  child, existing foreign session refusal, input-required, timeout, unknown delivery, active turn
+  cancelled while the submitted prompt stays queued (never completed or previous answer), and no
   approval/question decision (expected RED). Implement, run the Vitest file (expected GREEN), then
   simplify duplicate projection/error paths and rerun.
 - [ ] 1.3 Implement the pinned Schedule reminder parser and owner-policy binding in
   `src/host/automation-policy.ts` and the `agent/pre-step` listener: call `next()` unchanged,
   bind a bounded per-occurrence grant to `payload.agent.id` only from accepted
-  `source.kind === 'schedule'` messages whose task id has an owner policy, replace prior
-  `new_once` occurrence authority, and fail closed on unload, invalid metadata, or parser failure.
-  Add failing tests in `packages/plugin-session-tools/test/host/automation-policy.test.ts` for
-  one-shot and batch framing, forged user text, `new` and `new_once`, queued/overlapping occurrences,
-  unload/reload, other pre-step listeners, unchanged Schedule receipts/ordinary messages, and the
-  full-lifecycle multi-session load scenario from `proposal.md` (expected RED). Implement, run the
-  Vitest file (expected GREEN), then remove duplicate parser/listener paths within scope and rerun.
+  `source.kind === 'schedule'` messages after validating the task's current Schedule entry and
+  actual session/workspace against the owner-approved recipient pin, accept only the legitimate
+  same-reserved-session `new_once` to `session` transition, and latch the policy suspended on any
+  retarget or target-kind/workspace mismatch until owner reapproval. Replace prior occurrence
+  authority and fail closed on unload, invalid metadata, parser failure, or suspension. Add failing
+  tests in `packages/plugin-session-tools/test/host/automation-policy.test.ts` for one-shot and
+  batch framing, forged user text, `new` and `new_once`, the standard transition, queued/overlapping
+  occurrences, unload/reload, other pre-step listeners, unchanged Schedule receipts/ordinary
+  messages, and a real `schedule_edit` retarget to `this_session`/another workspace followed by
+  refusal, suspension, no resume after restoring the old target, and owner-reapproval recovery.
+  Include the full-lifecycle multi-session load scenario from `proposal.md` (expected RED).
+  Implement, run the Vitest file (expected GREEN), then remove duplicate parser/listener paths
+  within scope and rerun.
 - [ ] 1.4 Document the new Host services, model tools, grant/error codes, fail-closed restart/unload
   rules, owner-control boundary, and no-UI scope in
   `packages/plugin-session-tools/README.md`; run
@@ -55,14 +66,16 @@ Tracked tasks are implementation work only; planning review is recorded separate
   handlers in `packages/plugin-remote-agents/src/host/` that call the owning Host's
   `sessionToolsHost` for remote catalog/list, spawn, prompt, wait, and stop. Verify peer trust,
   revocation, address/profile/instance, and registered workspace before local execution; forward
-  bounded grant assertions and child-policy descriptors without changing board tools, helper
-  lifecycle, native UI read-model routes, or lead binding. Add failing tests in
+  bounded grant assertions and child-policy descriptors, and validate on the target that remaining
+  depth decreases and expiry/scope do not widen without changing board tools, helper lifecycle,
+  native UI read-model routes, or lead binding. Add failing tests in
   `packages/plugin-remote-agents/test/host/root-session-transport.test.ts` for trusted remote
   spawn, local delegation, offline/revoked/mismatch/unknown-workspace refusals, unknown delivery,
-  no leader/quorum for granted ordinary sessions, and absence of local fallback (expected RED).
+  reduced-depth child grant, inflated forwarded depth/expiry/scope refusal, no leader/quorum for
+  granted ordinary sessions, and absence of local fallback (expected RED).
   Implement, run the Vitest file (expected GREEN), remove duplicate routing/error mapping within
   scope, and rerun.
-- [ ] 2.2 Add the remote owner-proof path for grant and Policy changes in `plugin-remote-agents`
+- [ ] 2.2 Add the remote owner-proof path for grant and policy changes in `plugin-remote-agents`
   admin/owner handling, calling the owning Host's `sessionSpawnAuthority` only after current owner
   proof verification. Add failing tests for valid owner proof, model/non-owner/peer refusal,
   revoked/stale/untrusted owner trust, replay/altered proof, and no mutation on unavailable proof
@@ -72,9 +85,11 @@ Tracked tasks are implementation work only; planning review is recorded separate
 - [ ] 2.3 Add cross-plugin integration tests in
   `packages/plugin-remote-agents/test/host/root-session-tools-integration.test.ts` that load both
   plugins, exercise local-only with Remote agents disabled, remote granted spawn/prompt/wait/stop
-  across two Hosts, ungranted child refusal, returned lineage, board/lead behavior unchanged, and
-  the full-lifecycle multi-session load scenario; run the file with `DSH_SKIP_UPDATE=1` (expected
-  GREEN) and record the verification result in the lane review.
+  across two Hosts, ungranted child refusal, a depth-limited cross-PC chain whose forwarded child
+  grant cannot exceed parent depth/expiry/scope, real Schedule `schedule_edit` retarget refusal
+  with policy suspension, returned lineage, board/lead behavior unchanged, and the full-lifecycle
+  multi-session load scenario; run the file with `DSH_SKIP_UPDATE=1` (expected GREEN) and record
+  the verification result in the lane review.
 - [ ] 2.4 Update `packages/plugin-remote-agents/README.md` with the optional root-session transport,
   owner-proof grant boundary, no-leader ordinary behavior, and explicit limitation that board and
   native UI behavior are unchanged; run

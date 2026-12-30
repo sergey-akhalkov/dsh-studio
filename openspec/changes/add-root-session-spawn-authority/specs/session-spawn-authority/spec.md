@@ -59,9 +59,9 @@ An orchestrator with a valid grant SHALL spawn an ordinary root session in an ex
 - **WHEN** a root session is spawned and later listed or viewed
 - **THEN** its spawner, campaign, and task lineage are available while its native root identity remains unchanged
 
-### Requirement: Non-inheritance, delegation, and quotas
+### Requirement: Non-inheritance and bounded delegation
 
-Spawned sessions MUST NOT inherit spawn grants; fork, rewind, and subagent creation MUST NOT inherit them. A child MAY receive a bounded grant only through an owner-configured child policy, and no caller model may choose, widen, or transfer grant authority. Each spawn SHALL reserve its quota before dispatch and bind the creation to a request id; an unknown outcome MUST keep the reservation and MUST NOT automatically retry or create a duplicate.
+Spawned sessions MUST NOT inherit spawn grants; fork, rewind, and subagent creation MUST NOT inherit them. Every grant MUST carry a finite owner-set remaining depth. A child MAY receive a bounded grant only through an owner-configured child policy, with depth at most parent depth minus one, expiry no later than parent, target scope no wider than parent, and no grant when parent depth is zero. Caller models MUST NOT choose, widen, or transfer authority.
 
 #### Scenario: Spawned child starts without authority
 
@@ -71,7 +71,16 @@ Spawned sessions MUST NOT inherit spawn grants; fork, rewind, and subagent creat
 #### Scenario: Owner child policy grants bounded authority
 
 - **WHEN** an owner-configured child policy attaches a bounded grant to the child
-- **THEN** the child can spawn only within that policy and a request beyond its limits is refused
+- **THEN** the child can spawn only within that policy, and its depth, expiry, and scope are reduced from the parent's remaining grant
+
+#### Scenario: Delegation depth is exhausted
+
+- **WHEN** a parent grant with depth one grants a child depth zero and that child attempts to attach a grant to a grandchild, including across two PCs
+- **THEN** the Host refuses the child grant, and an inflated depth or wider scope forwarded to another Host is refused
+
+### Requirement: Quota reservation and idempotence
+
+Each grant MUST carry finite active, total, rate, and expiry limits checked by the Host. Each spawn SHALL reserve quota before dispatch and bind creation to a request id; an unknown outcome MUST keep the reservation and MUST NOT automatically retry or create a duplicate. Multiple orchestrators MUST have independent grants; no session may spend or widen another grant's budget.
 
 #### Scenario: Unknown remote delivery
 
@@ -83,9 +92,14 @@ Spawned sessions MUST NOT inherit spawn grants; fork, rewind, and subagent creat
 - **WHEN** multiple sessions hold separate grants and spawn concurrently
 - **THEN** each call is checked against its own scope and limits without granting authority to another session
 
+#### Scenario: Quota is exhausted
+
+- **WHEN** a grant reaches its active, total, or rate limit
+- **THEN** further spawn calls are refused and no reservation or session is created beyond the limit
+
 ### Requirement: Root-session lifecycle tools
 
-Model-facing tools SHALL list permitted local and remote targets and sessions, spawn root sessions, prompt them, wait for and read bounded output or events, and stop runs only for sessions the caller is authorized to control. Results MUST distinguish accepted, refused, unknown, completed, input-required, and timeout. Arbitrary existing-session access MUST require owner authorization.
+Model-facing tools SHALL list permitted local and remote targets and sessions, spawn root sessions, prompt them, wait for and read bounded output or events, and stop runs only for sessions the caller is authorized to control. Results MUST distinguish accepted, queued, running, completed, refused, unknown, input-required, and timeout. Arbitrary existing-session access MUST require owner authorization.
 
 #### Scenario: Prompt and wait for an answer
 
@@ -97,14 +111,19 @@ Model-facing tools SHALL list permitted local and remote targets and sessions, s
 - **WHEN** a session tries to prompt, wait on, or stop an existing session it did not spawn and has no owner authorization to control
 - **THEN** the Host refuses the call without side effects
 
-### Requirement: Wait correlation, human input, and timeout
+### Requirement: Wait completion evidence
 
-Wait SHALL correlate the prompt request id. It MUST report a pending question or approval as input-required with the pending interaction and MUST NOT answer or approve it. A wait timeout MUST return current state and cursor without stopping the session, and an unconfirmed prompt delivery MUST report unknown with its request id without claiming success.
+Wait MUST NOT treat accepted, queued, or inbox `rpcId` delivery as completion. It SHALL report completed only after the prompt appears as a committed user message with matching `source.rpcId`, its associated turn reaches a terminal `turn/end`, and no pending instance remains. A cancelled previous turn with the prompt still queued MUST NOT satisfy completion. Timeout MUST return state and cursor without stopping; unconfirmed delivery MUST report unknown.
 
-#### Scenario: Human input is required
+#### Scenario: Prompt completion requires transcript and turn end
 
-- **WHEN** the target session has a pending question or approval during a wait
-- **THEN** the result reports input-required with the pending interaction and does not answer or approve it
+- **WHEN** the target session commits the matching user message and completes its associated turn
+- **THEN** the wait returns completed with bounded answer/events and the next cursor
+
+#### Scenario: Cancelled turn leaves the prompt queued
+
+- **WHEN** an active turn is cancelled while the submitted prompt remains queued and unconsumed
+- **THEN** the wait reports queued or timeout with current state and cursor, never completed or the previous turn's answer
 
 #### Scenario: Wait times out
 
@@ -115,6 +134,15 @@ Wait SHALL correlate the prompt request id. It MUST report a pending question or
 
 - **WHEN** prompt delivery cannot be confirmed after dispatch
 - **THEN** the result reports unknown with the request id and does not claim success
+
+### Requirement: Wait human input
+
+Wait SHALL report a pending question or approval as input-required with the pending interaction and MUST NOT answer or approve it. Human input MUST take precedence over reporting completion while the input remains pending.
+
+#### Scenario: Human input is required
+
+- **WHEN** the target session has a pending question or approval during a wait
+- **THEN** the result reports input-required with the pending interaction and does not answer or approve it
 
 ### Requirement: Local operation without Remote agents
 
@@ -137,7 +165,7 @@ While the session-tools plugin is active, local root-session listing, spawning, 
 
 ### Requirement: Automation spawn policy binding
 
-An owner-approved Automation policy SHALL bind a per-occurrence grant to the actual Schedule target session through the `agent/pre-step` listener before the first model step, only for a Schedule-sourced message whose task id is registered by the owner. Schedule text, Issue, and PR content MUST NOT create or widen a grant. Plugin unload, missing metadata, or failed validation MUST fail closed without changing unrelated messages, other listeners, or existing board behavior.
+An owner-approved Automation policy SHALL bind a per-occurrence grant to the actual Schedule target session through the `agent/pre-step` listener before the first model step, only after delivery and owner recipient validation for that occurrence. Schedule text, Issue, and PR content MUST NOT create or widen a grant. Plugin unload, missing metadata, validation failure, or policy suspension MUST fail closed without changing unrelated messages, other listeners, or board behavior.
 
 #### Scenario: Schedule creates a fresh triage session
 
@@ -161,5 +189,19 @@ An owner-approved Automation policy SHALL bind a per-occurrence grant to the act
 
 #### Scenario: Full-lifecycle multi-session load
 
-- **WHEN** owner-configured Automation, granted orchestrators, ungranted workers, an existing unrelated session, queued input, pending tool work, unknown remote delivery, revocation, unload, reload, and restart overlap
-- **THEN** only valid grants spawn, quotas and reservations hold, no duplicate follows an unknown response, workers stay refused, and existing board and Schedule behavior remains unchanged
+- **WHEN** owner-configured Automation, granted orchestrators, ungranted workers, an existing unrelated session, queued input, pending tool work, a retargeted task, a depth-limited chain, unknown remote delivery, revocation, unload, reload, and restart overlap
+- **THEN** only valid grants spawn, quotas and depth bounds hold, queued prompts never report false completion, no duplicate follows an unknown response, workers stay refused, and existing board and Schedule behavior remains unchanged
+
+### Requirement: Owner-approved Schedule recipient binding
+
+An owner-approved Automation policy MUST pin the Schedule task id to the owner-approved target kind, creation parameters, workspace, or session identity. Before granting, the Host MUST verify the current task target and actual session/workspace against that pin. A model edit that changes the recipient or target kind MUST withhold grants and suspend the policy until explicit owner reapproval; restoring the old target MUST NOT resume it.
+
+#### Scenario: Legitimate new_once transition
+
+- **WHEN** an approved `new_once` task transitions to a `session` target for its reserved session id
+- **THEN** later occurrences remain eligible for the bounded grant, while a session target with a different session id does not
+
+#### Scenario: Model retargets an approved task
+
+- **WHEN** a model uses the real Schedule edit path to change an approved task to `this_session` or another PC/workspace
+- **THEN** the next occurrence receives no grant, the policy is suspended, and restoring the old target does not resume grants until the owner explicitly reapproves

@@ -88,9 +88,9 @@ keeps Cluster/mesh/owner verification in the plugin that owns those contracts.
 
 A grant is an in-memory Host record bound to one live local session and contains: target node and
 workspace allowlist, allowed operations, campaign/task scope, finite active and total spawn limits,
-rate, expiry, and revocation state. The local session id is the key; remote child grants are stored
-by the owning Host in its own in-memory map. No grant token or quota state crosses into prompts,
-tool arguments, or session transcript content.
+rate, expiry, remaining delegation depth, and revocation state. The local session id is the key;
+remote child grants are stored by the owning Host in its own in-memory map. No grant token or quota
+state crosses into prompts, tool arguments, or session transcript content.
 
 Only owner-authorised Host control calls `sessionSpawnAuthority` to grant, revoke, or set a policy.
 The model tool registry exposes no grant, scope-change, or policy mutation tool. Remote owner
@@ -107,7 +107,10 @@ Multiple orchestrators hold independent grants and cannot see or widen each othe
 Lineage (`spawnedBy`, campaign, task, spawn request id) is plugin metadata in the Host read model and
 session projection, never DSH `parentSession` or subagent origin. Fork, rewind, and subagent
 creation do not inherit grants. A child gets a bounded grant only from an owner-configured child
-policy template; the caller model cannot choose or widen it.
+policy template. Its `remainingDepth` is at most the parent's remaining depth minus one, its expiry
+is no later than the parent's, and its target scope is a subset of the parent's; a parent with
+depth zero cannot grant a child. The caller model cannot choose, widen, or transfer it. Across
+Hosts, the target validates those reductions and refuses a malformed or inflated forwarded grant.
 
 ### Local tools, wait, and identity
 
@@ -120,11 +123,13 @@ Local spawn uses the local Host `sessionController.create` with a registered loc
 generated session id; no arbitrary `cwd` or registry mutation is exposed. Listing local targets
 uses the local workspace registry; owner grant scope restricts allowed workspaces. `prompt` records
 the baseline cursor before dispatch and returns `accepted | refused | unknown` with request id.
-`wait` calls the installed DSH `sessionController.wait` with a bounded `timeoutMs`, `afterSeq`,
-and `maxMessages`, verifies that the prompt's `rpcId` was observed in `user/message.source.rpcId`
-or a queued item before reporting completion, and returns bounded answer/events, state, pending
-input summary, and next cursor. It never answers a question or approval. Timeout returns the
-current cursor/state without cancelling the session.
+`wait` uses the installed DSH `sessionController.wait` as a bounded quiescence read, but its
+completion predicate is stricter: `completed` requires a committed `user/message` with matching
+`source.rpcId`, its associated turn reaching `turn/end`, and no queued or pending instance of that
+request. A queued `rpcId` or inbox splice is delivery evidence only; after cancellation of a
+previous turn leaves the prompt queued, wait reports queued/running or timeout, never completed or
+the previous answer. Wait returns bounded answer/events, pending-input summary, and next cursor;
+it never answers a question or approval. Timeout returns state/cursor without cancelling.
 
 Default control scope is only sessions the caller spawned in its campaign; any other existing
 session requires owner authorisation. The tools report permission, workspace, busy, timeout,
@@ -137,10 +142,11 @@ target; they never log prompt text, events, tokens, or PSKs.
 not revoked; the target verifies peer identity, address/profile/instance, and registered workspace
 before calling `sessionToolsHost` locally. The caller Host forwards its bounded grant assertion and
 child policy descriptor over the authenticated channel; the target Host stores the child's in-memory
-grant and lineage. The trust boundary is the paired Host: the target trusts the caller Host to
-enforce its local session grants, just as mesh peers trust node identity. No leader lease or bound
-lead session is required for granted ordinary root-session operations, preserving the existing
-independence requirement.
+grant and lineage only after validating that remaining depth decreases and expiry/target scope do
+not exceed the parent grant. The trust boundary is the paired Host: the target trusts the caller
+Host to enforce its local session grants, just as mesh peers trust node identity. No leader lease or
+bound lead session is required for granted ordinary root-session operations, preserving the
+existing independence requirement.
 
 Remote grant changes reuse `plugin-remote-agents` owner-device proof verification and are applied
 only by the owning Host's `sessionSpawnAuthority`. Existing lead/board tools, helper lifecycle, and
@@ -149,23 +155,35 @@ native UI read-model routes remain unchanged.
 ### Automation policy and pre-step binding
 
 Owner-configured Automation policies are stored in durable Host-owned policy state keyed by local
-Schedule task id, with finite per-occurrence limits, target scope, and lifetime. Grant state itself
-stays in memory. Policy edits and removals are owner-control operations, not model tools or
-Schedule prompt content.
+Schedule task id, with finite per-occurrence limits, target scope, lifetime, remaining delegation
+depth, and an owner-approved recipient pin. The pin records the target kind and creation
+parameters (`workspaceId`, preset; `cwd` is not accepted for a policy), or for `new_once` the reserved
+session id. The ordinary `schedule_edit` tool can replace a task's target, including `this_session`,
+without owner authority; therefore the pre-step listener reads the current Schedule entry and
+validates the actual target and session workspace against the pin before granting.
+
+The legitimate `new_once` transition to `{ kind: 'session', sessionId: reservedId }` is accepted
+only for that same reserved id. Any other target-kind or recipient change withholds the grant and
+latches the policy as suspended; restoring an old target does not resume it until the owner
+explicitly reapproves the policy. Grant state stays in memory. Policy edits, suspension resets,
+and removals are owner-control operations, not model tools or Schedule prompt content.
 
 `plugin-session-tools` registers one `agent/pre-step` listener. It calls `next()` without changing
 messages. When the returned decision enters the model, the listener inspects only messages whose
 `source.kind === 'schedule'` and parses the pinned Schedule framing (`schedule_id_json`,
-`reminders_json`). For every owner-registered task id, it binds a bounded per-occurrence grant to
-`payload.agent.id` before returning the decision; a fresh occurrence key is derived from the
-Schedule occurrence/message identity. A `new_once` session replaces or expires its previous
-occurrence grant rather than accumulating budget. If parsing fails, the task has no policy, or the
-plugin unloads, no grant is created; messages, other listeners, and Schedule delivery stay intact.
-Plugin tool APIs never create or widen grants.
+`reminders_json`). For every owner-registered task id whose current target and actual
+session/workspace match the owner-approved pin and whose policy is not suspended, it binds a
+bounded per-occurrence grant to `payload.agent.id` before returning the decision. A fresh
+occurrence key is derived from the Schedule occurrence/message identity; a `new_once` session
+replaces or expires its previous occurrence grant rather than accumulating budget. If parsing
+fails, the task has no valid policy pin, the target was retargeted, or the plugin unloads, no grant
+is created; messages, other listeners, and Schedule delivery stay intact. Plugin tool APIs never
+create or widen grants.
 
 The full-lifecycle multi-session scenario from the proposal is the acceptance test for this hook:
 concurrent triage/test/worker/existing sessions, queued input, pending tool work, repeated
-occurrences, unknown remote delivery, revocation, unload/reload, and restart.
+occurrences, a retargeted approved task, a depth-limited cross-PC chain, a cancelled turn with the
+prompt still queued, unknown remote delivery, revocation, unload/reload, and restart.
 
 ### Platform pin and checks
 
@@ -194,6 +212,15 @@ new plugin's fragment/patch and setup vendor output; generated files are never h
   restart drops grants and reservations fail-closed.
 - **Schedule framing is pinned** → Parser targets DSH `0.4.0-rc.1`; unknown or changed framing
   creates no grant and produces a bounded warning. A future DSH update needs a parser change.
+- **Schedule task retargeting** → DSH `schedule_edit` can set `this_session` or replace a `new_once`
+  target without owner authority. The owner-pinned recipient check and suspension latch withhold
+  grants on any mismatch; a real `schedule_edit` integration test covers this attack path.
+- **Infinite or exponential delegation** → Every grant carries finite remaining depth and quotas;
+  child depth is parent depth minus one, expiry/target scope cannot widen, and target Hosts reject
+  inflated forwarded grants. Depth zero forbids granting children.
+- **Queued prompt mistaken for completion** → Wait requires a committed matching user message and
+  terminal end of its associated turn; queued rpcIds after a cancelled turn are delivery evidence
+  only and cannot produce completed or an old answer.
 - **Issue/PR duplicate work** → Request id prevents duplicate RPC-created sessions, not two
   sessions claiming the same item. Campaign/task lineage and caller workflow must use an item
   claim; this change does not add a work-item lock service.

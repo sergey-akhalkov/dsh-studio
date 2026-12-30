@@ -48,3 +48,17 @@ Remote issuance, scope change, and revocation of spawn grants SHALL require curr
 
 - **WHEN** owner trust is unavailable or stale, the credential is revoked, or the proof is replayed or altered
 - **THEN** the Host fails closed and changes no grant
+
+### Requirement: Remote delegation boundary validation
+
+The target Host MUST validate every forwarded caller assertion and child grant against finite remaining depth, expiry, target scope, and caller grant state. A malformed, inflated, expired, or wider forwarded delegation MUST be refused without creating a session or grant.
+
+#### Scenario: Valid delegated child crosses Hosts
+
+- **WHEN** a parent grant with depth one on one PC spawns a child on a paired PC with depth zero
+- **THEN** the target Host records only the reduced child grant and the child cannot delegate further
+
+#### Scenario: Inflated forwarded grant
+
+- **WHEN** a forwarded child grant claims greater remaining depth, later expiry, or wider target scope than the parent allows
+- **THEN** the target Host refuses the spawn and changes no grant or session state
