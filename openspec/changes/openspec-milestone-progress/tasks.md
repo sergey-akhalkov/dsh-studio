@@ -28,11 +28,11 @@
 - [x] 3.2 Full gate — run `pnpm check`, `pnpm gen:check`, `pnpm validate:repo`, `pnpm validate:composition` and `pnpm dogfood` on the final tree; fix failures and rerun affected checks; record exact results in `reviews/gate.md`.
 - [x] 3.3 Fresh independent integration review — check every requirement/scenario, design decision D1–D10, live evidence, legacy/invalid/warning behavior and gate record; record PASS or blockers in `reviews/integration-review.md` with reviewer, session and Reviewed Commit.
 - [x] 3.4 Implementation PR handoff — fetch `origin/main`, merge or rebase, resolve conflicts, rerun affected checks and integration review if implementation-input digest changed, push the implementation branch, open the separate implementation PR with change/review/gate/evidence links and deferred findings. After the PR exists, write `implementationPr: { url, state: "open" }` into `reviews/delivery.json` (keeping planPr merged), commit and push it to the implementation branch, verify the PR head contains the record, post the links and confirm `gh` mergeability. Request the owner's merge; do not merge, auto-merge, release, sync or archive.
-- [ ] 3.5 Implementation PR merged (owner event) — stays unchecked until the owner merges the implementation PR and confirms; verify the merged state and merge commit with `gh`; the agent never merges it.
+- [x] 3.5 Implementation PR merged (owner event) — stays unchecked until the owner merges the implementation PR and confirms; verify the merged state and merge commit with `gh`; the agent never merges it.
 
 ## 4. Owner-confirmed completion record
 
-- [ ] 4.1 Completion record handoff — after task 3.5 is confirmed, fetch `origin/main` containing the merged implementation PR, create a records-only branch from it, update `reviews/delivery.json` to `implementationPr.state: "merged"` with the confirmed merge commit, tick task 3.5 (the PR-merged task) and this task in `tasks.md`, commit and push, open the records-only follow-up PR with the record and links, and request the owner's merge; do not merge, release, sync or archive.
+- [x] 4.1 Completion record handoff — after task 3.5 is confirmed, fetch `origin/main` containing the merged implementation PR, create a records-only branch from it, update `reviews/delivery.json` to `implementationPr.state: "merged"` with the confirmed merge commit, tick task 3.5 (the PR-merged task) and this task in `tasks.md`, commit and push, open the records-only follow-up PR with the record and links, and request the owner's merge; do not merge, release, sync or archive.
 
 > After the owner merges the records-only follow-up all tasks are checked and the change is Complete
 > with Archive active. Release, recording `release.state: "released"` (optional version) and

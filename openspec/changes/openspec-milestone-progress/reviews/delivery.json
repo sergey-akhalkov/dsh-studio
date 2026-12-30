@@ -7,6 +7,7 @@
   },
   "implementationPr": {
     "url": "https://github.com/sergey-akhalkov/dsh-studio/pull/120",
-    "state": "open"
+    "state": "merged",
+    "mergeCommit": "8a3620d9958e0c1a58cc85257f3bae2aa0e58938"
   }
 }
