@@ -1,5 +1,5 @@
 /** Owner consent approval card and active spawn-access chip for root-session tools. */
-import type { KeyboardEvent, ReactNode } from 'react'
+import type { ReactNode } from 'react'
 import { useEffect, useId, useRef, useState } from 'react'
 
 const NS = 'dsh-studio-session-tools'

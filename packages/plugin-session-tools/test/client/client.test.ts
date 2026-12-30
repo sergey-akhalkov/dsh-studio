@@ -50,7 +50,11 @@ interface ClientModule {
 }
 
 interface PollerState {
-  readonly grant: { readonly sessionId: string; readonly remainingMs: number } | null
+  readonly grant: {
+    readonly sessionId: string
+    readonly remainingMs: number
+    readonly spawnedSessions?: readonly Record<string, unknown>[]
+  } | null
   readonly remainingMs: number
   readonly error: 'poll' | 'revoke' | null
   readonly revoking: boolean
