@@ -186,11 +186,24 @@ interface GenerationFixture {
 }
 
 /** Write one complete sanitized generation with history, attachments and inert operation history. */
-function writeGeneration(root: string): GenerationFixture {
+function writeGeneration(
+  root: string,
+  options: { finishedOperations?: number } = {},
+): GenerationFixture {
   const bankId = 'coding-agent::legacy'
   const folder = 'coding-agent%3A%3Alegacy-12345678'
   const dir = join(root, 'banks', folder)
   mkdirSync(join(dir, 'documents'), { recursive: true })
+  const finishedOperations = options.finishedOperations ?? 0
+  const finishedRows = Array.from({ length: finishedOperations }, (_, index) => ({
+    operation_id: `finished-${index + 1}`,
+    bank_id: bankId,
+    operation_type: 'retain',
+    status: 'completed',
+    created_at: '2026-12-30T11:30:00Z',
+    updated_at: '2026-12-30T11:31:00Z',
+    completed_at: '2026-12-30T11:31:00Z',
+  }))
   const manifest = {
     schema_version: 1,
     source_bank_id: bankId,
@@ -204,7 +217,7 @@ function writeGeneration(root: string): GenerationFixture {
     directive_count: 1,
     webhook_count: 0,
     attachment_count: 1,
-    operation_count: 0,
+    operation_count: finishedOperations,
     includes_history: true,
     scope: { data: true, bank_config: true, history: true },
   }
@@ -221,7 +234,7 @@ function writeGeneration(root: string): GenerationFixture {
     'blobs/000000.bin': Buffer.from([0, 1, 2, 3, 255]),
     'history/audit_log.json': JSON.stringify([{ action: 'retain' }]),
     'history/llm_requests.json': JSON.stringify([{ safe: true }]),
-    'data/async_operations.json': '[]',
+    'data/async_operations.json': JSON.stringify(finishedRows),
   }
   for (const [path, content] of Object.entries(files)) {
     const absolute = join(dir, ...path.split('/'))
@@ -280,6 +293,23 @@ function writeGeneration(root: string): GenerationFixture {
   }
   writeFileSync(join(root, 'generation.json'), JSON.stringify(generation, null, 2))
   return { bankId, folder }
+}
+
+/** Rewrite operation history and keep both generation checksums consistent. */
+function rewriteOperationHistory(root: string, artifact: unknown, count?: number): void {
+  const content = `${JSON.stringify(artifact, null, 2)}\n`
+  writeFileSync(join(root, 'operation-history.json'), content)
+  const generation = JSON.parse(readFileSync(join(root, 'generation.json'), 'utf8')) as {
+    snapshot: { checksums: Record<string, string> }
+    operationHistory: { checksum: string; count: number }
+  }
+  const entries = (artifact as { entries?: unknown }).entries
+  generation.operationHistory.checksum = sha256(content)
+  generation.operationHistory.count = Array.isArray(entries)
+    ? entries.length
+    : (count ?? generation.operationHistory.count)
+  generation.snapshot.checksums['operation-history.json'] = sha256(content)
+  writeFileSync(join(root, 'generation.json'), JSON.stringify(generation, null, 2))
 }
 
 interface ScriptResult {
@@ -344,6 +374,8 @@ const DEFAULT_IMPORT_COUNTS = {
   knowledge_pages_imported: 1,
   directives_imported: 0,
   attachments_imported: 0,
+  operations_imported: 0,
+  history_rows_imported: 0,
 }
 
 /** A stand-in for the documented Hindsight REST surface used by the restore path. */
@@ -353,9 +385,14 @@ async function startFakeApi(
     counts?: Record<string, number>
     healthy?: boolean
     pageSize?: number
+    history?: { audit?: unknown[]; llm?: unknown[] }
   } = {},
 ): Promise<FakeApi> {
   const banks = new Set(options.banks ?? [])
+  const historyRows = {
+    audit: options.history?.audit ?? [{ id: 'audit-1' }],
+    llm: options.history?.llm ?? [{ id: 'llm-1' }],
+  }
   const requests: RecordedRequest[] = []
   const operations = new Map<string, { counts: Record<string, number> }>()
   const pageSize = options.pageSize ?? 100
@@ -394,6 +431,18 @@ async function startFakeApi(
       }
       if (segments[0] === 'v1' && segments[2] === 'banks' && segments[3] !== undefined) {
         const bank = decodeURIComponent(segments[3] ?? '')
+        if (method === 'GET' && (segments[4] === 'audit-logs' || segments[4] === 'llm-requests')) {
+          const rows = segments[4] === 'audit-logs' ? historyRows.audit : historyRows.llm
+          const offset = Number(url.searchParams.get('offset') ?? '0')
+          const limit = Number(url.searchParams.get('limit') ?? '100')
+          send(200, {
+            items: rows.slice(offset, offset + limit),
+            total: rows.length,
+            limit,
+            offset,
+          })
+          return
+        }
         if (method === 'PUT' && segments.length === 4) {
           banks.add(bank)
           send(200, { bank_id: bank, name: bank, disposition: {}, mission: '' })
@@ -593,6 +642,50 @@ describe.skipIf(!hasPwsh)('restore-hindsight.ps1', () => {
     }
   })
 
+  it('rejects a restore when archived finished operations were not imported', async () => {
+    const root = tempDir()
+    writeGeneration(root, { finishedOperations: 1 })
+    const api = await startFakeApi({
+      banks: [],
+      counts: {
+        attachments_imported: 1,
+        directives_imported: 1,
+        mental_models_imported: 1,
+        operations_imported: 0,
+      },
+    })
+    try {
+      const result = await runScript(['-From', root, '-ApiUrl', api.url])
+      expect(result.code).toBe(3)
+      expect(result.stderr).toContain('imported counts differ from the manifest')
+      expect(result.stderr).toContain('operations: expected 1, imported 0')
+    } finally {
+      await api.close()
+    }
+  })
+
+  it('rejects a restore when archived history rows are missing after import', async () => {
+    const root = tempDir()
+    writeGeneration(root)
+    const api = await startFakeApi({
+      banks: [],
+      counts: {
+        attachments_imported: 1,
+        directives_imported: 1,
+        mental_models_imported: 1,
+      },
+      history: { audit: [], llm: [{ id: 'llm-1' }] },
+    })
+    try {
+      const result = await runScript(['-From', root, '-ApiUrl', api.url])
+      expect(result.code).toBe(3)
+      expect(result.stderr).toContain('imported history counts differ from the archive')
+      expect(result.stderr).toContain('audit log: expected 1, imported 0')
+    } finally {
+      await api.close()
+    }
+  })
+
   it('restores a full generation from a private remote clone ignoring git metadata', async () => {
     const root = tempDir()
     const bare = join(root, 'remote.git')
@@ -665,6 +758,63 @@ describe.skipIf(!hasPwsh)('restore-hindsight.ps1', () => {
     const result = await runScript(['-From', root, '-DryRun'])
     expect(result.code).toBe(1)
     expect(result.stderr).toContain('operation-history.json checksum mismatch')
+  })
+
+  it('rejects malformed operation-history entries before contacting Hindsight', async () => {
+    const validEntry = {
+      operationId: 'op-pending',
+      bankId: 'coding-agent::legacy',
+      taskType: 'webhook_delivery',
+      status: 'pending',
+      createdAt: null,
+      updatedAt: null,
+      completedAt: null,
+      attempts: 1,
+      webhookId: null,
+      eventId: null,
+      summary: {},
+    }
+    const cases: Array<{
+      name: string
+      artifact: unknown
+      message: string
+      count?: number
+    }> = [
+      {
+        name: 'null entry',
+        artifact: { schemaVersion: 1, entries: [null] },
+        message: 'operation-history.json contains an invalid inert entry',
+      },
+      {
+        name: 'object entries',
+        artifact: { schemaVersion: 1, entries: {} },
+        message: 'operation-history.json has an unsupported schema',
+        count: 1,
+      },
+      {
+        name: 'completed status',
+        artifact: { schemaVersion: 1, entries: [{ ...validEntry, status: 'completed' }] },
+        message: 'operation-history.json contains an invalid inert entry',
+      },
+      {
+        name: 'zero attempts',
+        artifact: { schemaVersion: 1, entries: [{ ...validEntry, attempts: 0 }] },
+        message: 'operation-history.json contains an invalid inert entry',
+      },
+      {
+        name: 'missing summary object',
+        artifact: { schemaVersion: 1, entries: [{ ...validEntry, summary: null }] },
+        message: 'operation-history.json contains an invalid inert entry',
+      },
+    ]
+    for (const testCase of cases) {
+      const root = tempDir()
+      writeGeneration(root)
+      rewriteOperationHistory(root, testCase.artifact, testCase.count)
+      const result = await runScript(['-From', root, '-ApiUrl', 'http://127.0.0.1:9'])
+      expect(result.code, testCase.name).toBe(1)
+      expect(result.stderr, testCase.name).toContain(testCase.message)
+    }
   })
 
   it('rejects a stored file that no checksum covers', async () => {
@@ -871,7 +1021,11 @@ describe.skipIf(!hasPwsh)('restore-hindsight.ps1', () => {
 
     const scratch = (): string[] =>
       readdirSync(tmpdir())
-        .filter((name) => name.startsWith('hindsight-restore-'))
+        .filter(
+          (name) =>
+            name.startsWith('hindsight-restore-') &&
+            /^hindsight-restore-(?:[0-9a-f]{8}|[0-9a-f]{32}\.zip)$/u.test(name),
+        )
         .sort()
     const before = new Set(scratch())
     const api = await startFakeApi({ banks: [] })

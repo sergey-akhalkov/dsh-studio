@@ -84,7 +84,14 @@ function createFixture(): Fixture {
     join(dshHome, 'hindsight-export.json'),
     `${JSON.stringify({ dir: exportDir, remote: 'https://git.example.invalid/private/legacy.git' })}\n`,
   )
-  writeFile(join(hindsightHome, 'embed'), 'HINDSIGHT_API_MODEL=deepseek-chat\n')
+  writeFile(
+    join(hindsightHome, 'embed'),
+    [
+      'HINDSIGHT_API_MODEL=deepseek-chat',
+      'HINDSIGHT_API_PORT=8888',
+      'HINDSIGHT_EMBED_API_DATABASE_URL=pg0://hindsight-embed-default',
+    ].join('\n') + '\n',
+  )
   writeFile(join(hindsightHome, 'coding-agent.json'), '{"serverMode":"self-hosted"}\n')
   writeFile(join(hindsightHome, 'start-hindsight.ps1'), 'Write-Host start\n')
   writeFile(join(hindsightHome, 'deepseek.key'), 'synthetic-key-placeholder\n')
@@ -105,13 +112,40 @@ function createFixture(): Fixture {
       'function Get-CimInstance {',
       '  [CmdletBinding()]',
       '  param([Parameter(Position=0)][string]$ClassName, [string]$Filter)',
+      '  $newExe = Join-Path $env:TEST_DSH_HOME "hindsight\\runtime\\runtimes\\new\\hindsight-api.exe"',
       '  if ($env:FAKE_DAEMON -eq "verified") {',
+      '    return [pscustomobject]@{ ProcessId = 4242; Name = "python.exe"; ExecutablePath = "fake\\python.exe"; CommandLine = "python -m hindsight_api" }',
+      '  }',
+      '  if ($env:FAKE_DAEMON -eq "both") {',
+      '    return @(',
+      '      [pscustomobject]@{ ProcessId = 4242; Name = "python.exe"; ExecutablePath = "fake\\python.exe"; CommandLine = "python -m hindsight_api" },',
+      '      [pscustomobject]@{ ProcessId = 4343; Name = "hindsight-api.exe"; ExecutablePath = $newExe; CommandLine = (""" + $newExe + "" --port 43111") }',
+      '    )',
+      '  }',
+      '  if ($env:FAKE_DAEMON -eq "flip") {',
+      '    $manifest = Join-Path $env:EXPECTED_BACKUP "backup-manifest.json"',
+      '    if (Test-Path -LiteralPath $manifest -PathType Leaf) {',
+      '      return [pscustomobject]@{ ProcessId = 4242; Name = "hindsight-api.exe"; ExecutablePath = $newExe; CommandLine = (""" + $newExe + "" --port 43111") }',
+      '    }',
       '    return [pscustomobject]@{ ProcessId = 4242; Name = "python.exe"; ExecutablePath = "fake\\python.exe"; CommandLine = "python -m hindsight_api" }',
       '  }',
       '  if ($env:FAKE_DAEMON -eq "foreign") {',
       '    return [pscustomobject]@{ ProcessId = 9999; Name = "notepad.exe"; ExecutablePath = "fake\\notepad.exe"; CommandLine = "notepad.exe" }',
       '  }',
       '  return @()',
+      '}',
+      'function Get-NetTCPConnection {',
+      '  [CmdletBinding()]',
+      '  param([int]$LocalPort = 0, [string]$State)',
+      '  $rows = @()',
+      '  if ($env:FAKE_DAEMON -in @("verified", "both", "flip")) {',
+      '    $rows += [pscustomobject]@{ LocalPort = 8888; RemotePort = 0; OwningProcess = 4242; LocalAddress = "127.0.0.1" }',
+      '  }',
+      '  if ($env:FAKE_DAEMON -eq "both") {',
+      '    $rows += [pscustomobject]@{ LocalPort = 43111; RemotePort = 0; OwningProcess = 4343; LocalAddress = "127.0.0.1" }',
+      '  }',
+      '  if ($LocalPort -gt 0) { $rows = @($rows | Where-Object { $_.LocalPort -eq $LocalPort }) }',
+      '  return $rows',
       '}',
       'function Stop-Process {',
       '  [CmdletBinding()]',
@@ -225,6 +259,83 @@ describe.skipIf(!hasPwsh)('migrate-hindsight.ps1', () => {
     expect(result.status, result.stderr).toBe(0)
     expect(existsSync(join(fixture.backupDir, 'backup-manifest.json'))).toBe(true)
     expect(existsSync(fixture.log)).toBe(false)
+  })
+
+  it('stops only the verified legacy daemon while a new plugin runtime is also running', () => {
+    const fixture = createFixture()
+    const result = runMigration(fixture, { daemon: 'both' })
+    expect(result.status, result.stderr).toBe(0)
+    expect(readFileSync(fixture.log, 'utf8').trim().split(/\r?\n/u)).toEqual(['stop:4242'])
+    const manifest = JSON.parse(
+      readFileSync(join(fixture.backupDir, 'backup-manifest.json'), 'utf8'),
+    ) as { verified: boolean; databases: string[] }
+    expect(manifest.verified).toBe(true)
+    expect(manifest.databases).toContain('pg0-instances/hindsight-embed-default')
+  })
+
+  it('refuses to stop a process whose legacy identity changed after the backup', () => {
+    const fixture = createFixture()
+    const before = treeSnapshot(fixture.hindsightHome)
+    const result = runMigration(fixture, { daemon: 'flip' })
+    expect(result.status).not.toBe(0)
+    expect(`${result.stdout}\n${result.stderr}`).toContain('identity could not be re-verified')
+    expect(existsSync(fixture.log)).toBe(false)
+    expect(existsSync(join(fixture.backupDir, 'backup-manifest.json'))).toBe(true)
+    expect(treeSnapshot(fixture.hindsightHome)).toEqual(before)
+  })
+
+  it('backs up an explicitly configured non-default pg0 database before stopping', () => {
+    const fixture = createFixture()
+    writeFile(
+      join(fixture.hindsightHome, 'embed'),
+      [
+        'HINDSIGHT_API_MODEL=deepseek-chat',
+        'HINDSIGHT_API_PORT=8888',
+        'HINDSIGHT_EMBED_API_DATABASE_URL=pg0://personal-memory',
+      ].join('\n') + '\n',
+    )
+    writeFile(
+      join(fixture.pgHome, 'instances', 'personal-memory', 'base', 'personal.bin'),
+      'personal-memory-bytes\n',
+    )
+    const result = runMigration(fixture, { daemon: 'verified' })
+    expect(result.status, result.stderr).toBe(0)
+    const manifest = JSON.parse(
+      readFileSync(join(fixture.backupDir, 'backup-manifest.json'), 'utf8'),
+    ) as { verified: boolean; databases: string[]; files: Array<{ path: string }> }
+    expect(manifest.verified).toBe(true)
+    expect(manifest.databases).toContain('pg0-instances/personal-memory')
+    expect(manifest.files.map((file) => file.path)).toContain(
+      'pg0-instances/personal-memory/base/personal.bin',
+    )
+    expect(
+      readFileSync(
+        join(fixture.backupDir, 'pg0-instances', 'personal-memory', 'base', 'personal.bin'),
+        'utf8',
+      ),
+    ).toBe('personal-memory-bytes\n')
+    expect(readFileSync(fixture.log, 'utf8').trim()).toBe('stop:4242')
+  })
+
+  it('refuses to stop when the configured legacy database cannot be confirmed', () => {
+    for (const databaseUrl of ['pg0://missing-memory', 'postgresql://localhost/memory']) {
+      const fixture = createFixture()
+      writeFile(
+        join(fixture.hindsightHome, 'embed'),
+        [
+          'HINDSIGHT_API_MODEL=deepseek-chat',
+          'HINDSIGHT_API_PORT=8888',
+          `HINDSIGHT_EMBED_API_DATABASE_URL=${databaseUrl}`,
+        ].join('\n') + '\n',
+      )
+      const result = runMigration(fixture, { daemon: 'verified', task: 'verified' })
+      expect(result.status, databaseUrl).not.toBe(0)
+      expect(`${result.stdout}\n${result.stderr}`, databaseUrl).toContain(
+        'cannot confirm complete legacy database backup',
+      )
+      expect(existsSync(fixture.log), databaseUrl).toBe(false)
+      expect(existsSync(fixture.backupDir), databaseUrl).toBe(false)
+    }
   })
 
   it('does not stop anything when the backup cannot be verified', () => {
