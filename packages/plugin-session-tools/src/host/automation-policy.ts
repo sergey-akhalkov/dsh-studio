@@ -200,6 +200,7 @@ function replaceMethod(
   service: object,
   name: string,
   wrapper: (original: (...args: unknown[]) => unknown) => (...args: unknown[]) => unknown,
+  onReplaced?: () => void,
 ): (() => void) | undefined {
   const record = service as Record<string, unknown>
   const original = record[name]
@@ -208,7 +209,14 @@ function replaceMethod(
   const descriptor = ownBefore ? Object.getOwnPropertyDescriptor(record, name) : undefined
   try {
     const wrapped = wrapper((original as (...args: unknown[]) => unknown).bind(service))
-    record[name] = wrapped
+    Object.defineProperty(record, name, {
+      configurable: true,
+      enumerable: descriptor?.enumerable ?? true,
+      get: () => wrapped,
+      set: () => {
+        onReplaced?.()
+      },
+    })
   } catch {
     return undefined
   }
@@ -245,53 +253,72 @@ export function installAutomationPolicy(
 
   const schedule = options.getSchedule()
   let guardInstalled = false
+  let guardLost = false
   let deleteGuarded = false
+  const markGuardLost = (): void => {
+    if (guardLost) return
+    guardLost = true
+    if (guardInstalled) {
+      guardInstalled = false
+      authority.setGuardActive(false)
+    }
+  }
   if (schedule !== undefined && typeof schedule.edit === 'function') {
-    const restoreEdit = replaceMethod(schedule, 'edit', (original) => {
-      const wrapped = async (request: unknown, ...args: unknown[]) => {
-        if (disposed) {
-          throw new SessionToolsError(
-            'schedule-guard-unavailable',
-            'the Schedule edit guard is no longer active',
-          )
-        }
-        if (
-          isRecord(request) &&
-          nonEmptyString(request.id) &&
-          authority.getPolicy(request.id) !== undefined
-        ) {
-          const patch = isRecord(request.patch) ? request.patch : undefined
-          const targetChange =
-            patch !== undefined && Object.hasOwn(patch, 'target') && patch.target !== undefined
-          if (request.action === 'delete' || targetChange) {
-            authority.suspendPolicy(request.id, 'schedule-retarget')
+    const restoreEdit = replaceMethod(
+      schedule,
+      'edit',
+      (original) => {
+        const wrapped = async (request: unknown, ...args: unknown[]) => {
+          if (disposed) {
+            throw new SessionToolsError(
+              'schedule-guard-unavailable',
+              'the Schedule edit guard is no longer active',
+            )
           }
+          if (
+            isRecord(request) &&
+            nonEmptyString(request.id) &&
+            authority.getPolicy(request.id) !== undefined
+          ) {
+            const patch = isRecord(request.patch) ? request.patch : undefined
+            const targetChange =
+              patch !== undefined && Object.hasOwn(patch, 'target') && patch.target !== undefined
+            if (request.action === 'delete' || targetChange) {
+              authority.suspendPolicy(request.id, 'schedule-retarget')
+            }
+          }
+          return await original(request, ...args)
         }
-        return await original(request, ...args)
-      }
-      Object.defineProperty(wrapped, GUARD_WRAPPER, { value: true })
-      return wrapped
-    })
+        Object.defineProperty(wrapped, GUARD_WRAPPER, { value: true })
+        return wrapped
+      },
+      markGuardLost,
+    )
     if (restoreEdit !== undefined) restores.push(restoreEdit)
     let deleteCovered = true
     const restoreDelete =
       typeof schedule.delete === 'function'
-        ? replaceMethod(schedule, 'delete', (original) => {
-            const wrapped = async (id: unknown, ...args: unknown[]) => {
-              if (disposed) {
-                throw new SessionToolsError(
-                  'schedule-guard-unavailable',
-                  'the Schedule delete guard is no longer active',
-                )
+        ? replaceMethod(
+            schedule,
+            'delete',
+            (original) => {
+              const wrapped = async (id: unknown, ...args: unknown[]) => {
+                if (disposed) {
+                  throw new SessionToolsError(
+                    'schedule-guard-unavailable',
+                    'the Schedule delete guard is no longer active',
+                  )
+                }
+                if (nonEmptyString(id) && authority.getPolicy(id) !== undefined) {
+                  authority.suspendPolicy(id, 'schedule-delete')
+                }
+                return await original(id, ...args)
               }
-              if (nonEmptyString(id) && authority.getPolicy(id) !== undefined) {
-                authority.suspendPolicy(id, 'schedule-delete')
-              }
-              return await original(id, ...args)
-            }
-            Object.defineProperty(wrapped, GUARD_WRAPPER, { value: true })
-            return wrapped
-          })
+              Object.defineProperty(wrapped, GUARD_WRAPPER, { value: true })
+              return wrapped
+            },
+            markGuardLost,
+          )
         : undefined
     if (typeof schedule.delete === 'function') {
       if (restoreDelete === undefined) deleteCovered = false
@@ -308,7 +335,7 @@ export function installAutomationPolicy(
     }
   }
   const coverageIntact = (): boolean => {
-    if (!guardInstalled || disposed || schedule === undefined) return false
+    if (!guardInstalled || disposed || guardLost || schedule === undefined) return false
     const record = schedule as unknown as Record<string, unknown>
     if (!isGuardWrapper(record.edit)) return false
     if (!deleteGuarded) {

@@ -127,7 +127,7 @@ function receiptInView(view, messageId, sessionId) {
     }
     return undefined;
 }
-function replaceMethod(service, name, wrapper) {
+function replaceMethod(service, name, wrapper, onReplaced) {
     const record = service;
     const original = record[name];
     if (typeof original !== 'function')
@@ -136,7 +136,14 @@ function replaceMethod(service, name, wrapper) {
     const descriptor = ownBefore ? Object.getOwnPropertyDescriptor(record, name) : undefined;
     try {
         const wrapped = wrapper(original.bind(service));
-        record[name] = wrapped;
+        Object.defineProperty(record, name, {
+            configurable: true,
+            enumerable: descriptor?.enumerable ?? true,
+            get: () => wrapped,
+            set: () => {
+                onReplaced?.();
+            },
+        });
     }
     catch {
         return undefined;
@@ -168,7 +175,17 @@ export function installAutomationPolicy(ctx, options) {
     const restores = [];
     const schedule = options.getSchedule();
     let guardInstalled = false;
+    let guardLost = false;
     let deleteGuarded = false;
+    const markGuardLost = () => {
+        if (guardLost)
+            return;
+        guardLost = true;
+        if (guardInstalled) {
+            guardInstalled = false;
+            authority.setGuardActive(false);
+        }
+    };
     if (schedule !== undefined && typeof schedule.edit === 'function') {
         const restoreEdit = replaceMethod(schedule, 'edit', (original) => {
             const wrapped = async (request, ...args) => {
@@ -188,7 +205,7 @@ export function installAutomationPolicy(ctx, options) {
             };
             Object.defineProperty(wrapped, GUARD_WRAPPER, { value: true });
             return wrapped;
-        });
+        }, markGuardLost);
         if (restoreEdit !== undefined)
             restores.push(restoreEdit);
         let deleteCovered = true;
@@ -205,7 +222,7 @@ export function installAutomationPolicy(ctx, options) {
                 };
                 Object.defineProperty(wrapped, GUARD_WRAPPER, { value: true });
                 return wrapped;
-            })
+            }, markGuardLost)
             : undefined;
         if (typeof schedule.delete === 'function') {
             if (restoreDelete === undefined)
@@ -225,7 +242,7 @@ export function installAutomationPolicy(ctx, options) {
         }
     }
     const coverageIntact = () => {
-        if (!guardInstalled || disposed || schedule === undefined)
+        if (!guardInstalled || disposed || guardLost || schedule === undefined)
             return false;
         const record = schedule;
         if (!isGuardWrapper(record.edit))

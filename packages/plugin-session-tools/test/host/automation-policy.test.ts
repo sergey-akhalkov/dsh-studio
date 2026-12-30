@@ -362,6 +362,29 @@ describe('Automation policy guard and pre-step binding', () => {
     expect(h.runtime.guardInstalled).toBe(false)
   })
 
+  it('detects transient wrapper replacement even when the wrapper is restored before checking', async () => {
+    const h = makeHarness({ statePath: tempState() })
+    h.session('session-a', 1_500)
+    h.task('task-1', { kind: 'new', create: { workspaceId: 'ws1' } })
+    h.authority.setPolicy(policy('task-1', { kind: 'new', workspaceId: 'ws1' }))
+    const scheduleMessage = message('msg-1', ['task-1'])
+    h.deliver('task-1', 'session-a', 'msg-1', '1970-01-01T00:00:01.100Z')
+    await h.runtime.onPreStep(
+      { agent: { id: 'session-a' }, messages: [scheduleMessage] },
+      async () => ({ kind: 'enter', messages: [scheduleMessage] }),
+    )
+    expect(h.authority.getGrant('session-a')).toMatchObject({ source: 'automation' })
+    const wrappedEdit = h.schedule.edit
+    ;(h.schedule as unknown as Record<string, unknown>).edit = vi.fn(async () => undefined)
+    ;(h.schedule as unknown as Record<string, unknown>).edit = wrappedEdit
+    expect(h.runtime.guardInstalled).toBe(false)
+    expect(h.authority.getPolicy('task-1')?.suspended).toBe(true)
+    expect(h.authority.getGrant('session-a')).toMatchObject({ revoked: true })
+    expect(() => h.authority.approvePolicy('task-1')).toThrowError(
+      expect.objectContaining({ code: 'schedule-guard-unavailable' }),
+    )
+  })
+
   it('keeps decisions and messages unchanged and refuses missing, mismatched, older, or cancelled receipts', async () => {
     const h = makeHarness({ receiptTimeoutMs: 40 })
     h.session('s1', 1_200)
