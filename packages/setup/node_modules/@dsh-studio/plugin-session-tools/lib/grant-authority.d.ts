@@ -1,6 +1,7 @@
 import { type AttachAutomationGrantRequest, type AutomationPolicyView, type CompleteSpawnRequest, type GrantView, type OwnerAutomationPolicyRequest, type OwnerGrantRequest, type ReserveSpawnRequest, type RootSessionOperation, type SpawnLineageRecord, type SpawnOutcome, type SpawnReservationResult } from './types.js';
 export interface SessionSpawnAuthorityOptions {
     readonly statePath?: string;
+    readonly managedChildrenPath?: string;
     readonly now?: () => number;
     readonly profileId?: string;
     readonly instanceId?: string;
@@ -8,6 +9,7 @@ export interface SessionSpawnAuthorityOptions {
 export declare class SessionSpawnAuthority {
     private readonly now;
     private readonly statePath?;
+    private readonly managedChildrenPath?;
     private readonly profileId;
     private readonly instanceId;
     private readonly grants;
@@ -20,10 +22,17 @@ export declare class SessionSpawnAuthority {
     private policyStoreError?;
     private guardActive;
     private guardVerifier;
+    private managedChildrenError?;
+    private readonly managedChildren;
+    private readonly pendingIntents;
+    private provenanceStoreCorrupt;
+    private disposed;
     constructor(options?: SessionSpawnAuthorityOptions);
     private assertPolicyStore;
     private persistPolicies;
     private loadPolicies;
+    private persistProvenance;
+    private loadProvenance;
     private normalizedGrant;
     private activeGrant;
     private revokeGrantsForTask;
@@ -35,6 +44,12 @@ export declare class SessionSpawnAuthority {
     grant(input: OwnerGrantRequest): GrantView;
     revoke(sessionId: string): boolean;
     getGrant(sessionId: string): GrantView | undefined;
+    getActiveGrant(sessionId: string): GrantView | undefined;
+    hasActiveGrant(sessionId: string): boolean;
+    nowMs(): number;
+    isDisposed(): boolean;
+    isManagedChild(sessionId: string): boolean;
+    managedChildStateError(): string | undefined;
     listGrants(): readonly GrantView[];
     lineageOf(sessionId: string): SpawnLineageRecord | undefined;
     lineageChildren(sessionId: string): readonly SpawnLineageRecord[];
@@ -53,4 +68,5 @@ export declare class SessionSpawnAuthority {
     listPolicies(): readonly AutomationPolicyView[];
     attachAutomationGrant(request: AttachAutomationGrantRequest): GrantView | undefined;
     dispose(): void;
+    private assertNotDisposed;
 }

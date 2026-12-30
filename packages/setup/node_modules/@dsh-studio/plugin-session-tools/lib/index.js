@@ -2,6 +2,8 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { installAutomationPolicy } from './automation-policy.js';
 import { SessionSpawnAuthority } from './grant-authority.js';
+import { registerOwnerAccessRoutes, } from './owner-access.js';
+import { OwnerConsentService } from './owner-consent.js';
 import { registerRootSessionTools, SessionToolsHost, } from './session-tools.js';
 export const name = '@dsh-studio/plugin-session-tools';
 export const inject = [];
@@ -41,6 +43,7 @@ export function apply(rawCtx, rawConfig) {
         (nonEmptyString(process.env.DSH_INSTANCE_ID) ? process.env.DSH_INSTANCE_ID.trim() : 'default');
     const authority = new SessionSpawnAuthority({
         statePath: join(stateDir, 'policies.json'),
+        managedChildrenPath: join(stateDir, 'managed-children.json'),
         profileId,
         instanceId,
     });
@@ -51,6 +54,11 @@ export function apply(rawCtx, rawConfig) {
         sessions: () => ctx.get('sessions'),
         sessionQuery: () => ctx.get('sessionQuery'),
         remoteTransport: () => ctx.get('remoteRootSessionTransport'),
+    });
+    const ownerConsent = new OwnerConsentService({
+        authority,
+        host,
+        userQuestions: () => ctx.get('userQuestions'),
     });
     ctx.provide?.('sessionSpawnAuthority', authority);
     ctx.provide?.('sessionToolsHost', host);
@@ -81,16 +89,29 @@ export function apply(rawCtx, rawConfig) {
         const tools = owner.get('tools');
         if (tools === undefined || typeof tools.register !== 'function')
             return;
-        owner.effect?.(() => registerRootSessionTools(tools, host), 'root session tools');
+        owner.effect?.(() => registerRootSessionTools(tools, host, { ownerConsent }), 'root session tools');
     };
     if (typeof ctx.inject === 'function')
         ctx.inject(['tools'], registerTools);
     else
         registerTools(ctx);
+    const setupOwnerAccessRoutes = (owner) => {
+        if (disposed)
+            return;
+        const connection = owner.get('connection');
+        if (connection?.fetch === undefined || typeof connection.fetch.register !== 'function')
+            return;
+        owner.effect?.(() => registerOwnerAccessRoutes(connection, ownerConsent), 'session tools owner access routes');
+    };
+    if (typeof ctx.inject === 'function')
+        ctx.inject(['connection'], setupOwnerAccessRoutes);
+    else
+        setupOwnerAccessRoutes(ctx);
     ctx.effect?.(() => () => {
         disposed = true;
         automation?.dispose();
         automation = undefined;
+        ownerConsent.dispose();
         authority.dispose();
     }, 'session tools lifecycle');
 }
