@@ -6478,7 +6478,11 @@ export const PANEL_CSS = `
   flex-direction: column;
   gap: 6px;
   box-sizing: border-box;
-  margin: 0 12px 6px;
+  width: calc(
+    100% - var(--dsh-composer-side-clearance, 16px) - var(--dsh-composer-side-clearance, 16px)
+  );
+  max-width: var(--dsh-composer-card-max-width, 912px);
+  margin: 0 auto 6px;
   padding: 8px 12px;
   border: 1px solid var(--dsw-alias-border-l2);
   border-radius: var(--dsw-radius-md);
