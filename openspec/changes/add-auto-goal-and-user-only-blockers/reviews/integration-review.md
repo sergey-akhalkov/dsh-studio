@@ -35,3 +35,11 @@ The reviewer checked the combined tree and lane reviews against every delta requ
 - Visible behavior: `packages/plugin-openspec` Client rulebook instructions/notes and goal notices change their wording. No approved prototype/reference exists because no interaction flow changed; the final-tree GIF pass is task 3.8 and must be recorded before opening the PR. Any code change after this PASS requires a fresh integration review.
 
 No blocking findings remain. This review record is bookkeeping and changes no reviewed implementation input.
+
+## GIF pass (task 3.8)
+
+- **Final-tree code commit**: `a295bd230` (captured through `2ad28e621` docs state; no code changes after integration PASS).
+- **Artifact**: `openspec/changes/add-auto-goal-and-user-only-blockers/evidence/rulebook.gif` — 1280×900, 3 frames, 700/700/2400 ms, 229,693 bytes, SHA-256 `13B7258C8D1F55148A183B2DD8DAE82E96E312D0104BBC9596C912D3F394A78A`.
+- **Capture**: isolated dev host started from the final tree with throwaway `DSH_HOME`/`DSH_DEV_HOME` under the worktree `.tmp`; the OpenSpec plugin's real Client rulebook was opened through **Configure OpenSpec** in Microsoft Edge (the only permitted browser) and rendered frames were captured through Edge CDP and assembled into the GIF. The `computer_recording` DSH preview was unavailable for this invoking session, and the live profile was never used or modified. Temporary dev home, Edge profile and frames were removed after capture.
+- **Inspection**: the final frame clearly shows the Update rulebook card with the updated visible sentence `reports met, missing, stale, not applicable or unresolved gaps`, followed by the Apply card; spacing, alignment, typography and wrapping are readable at 1280×900 with no clipping or overlap in the inspected frames. No secrets, machine paths or unrelated sessions are visible. No visible defect was found, so no code change or repeat integration review was needed.
+- **Attachment**: committed to the branch and attached in the PR body as an embedded image link to this tracked GIF (task 3.9).
