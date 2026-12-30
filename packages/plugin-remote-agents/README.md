@@ -123,7 +123,8 @@ approved request durably revokes its proof id. `authorizeProof` rejects settings
 cannot bypass replicated consumption.
 
 The Host wires `setSettingsProofLifecycle` to the broker, so both `authorize` and direct
-`setPluginSettings` calls share one in-flight set. `cancelApproval` refuses with
+`setPluginSettings` calls share one in-flight set; the broker links the proof to its originating
+approval from the verification service without relying on prior status polling. `cancelApproval` refuses with
 `owner-approval-pending` while a proposal awaits Raft commit, and reports `proof-replayed` after
 commit updates the durable consumed log and approval status. A proposal that rejects after Raft may
 have appended it still burns the proof, so cancellation never claims success for an uncertain

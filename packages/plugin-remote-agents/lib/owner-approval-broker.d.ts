@@ -80,6 +80,7 @@ export declare class OwnerApprovalBroker {
      */
     finishSettingsProof(proof: OwnerProof, committed: boolean): void;
     private markSettingsCommitted;
+    private approvalForProof;
     private retainInFlight;
     private releaseInFlight;
     authorizeProof<T>(proof: OwnerProof, expectedInput: OwnerApprovalRequestInput, operation: (proof: OwnerProof) => T | Promise<T>): Promise<T>;

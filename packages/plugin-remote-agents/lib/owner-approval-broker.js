@@ -8,9 +8,7 @@ export const DEFAULT_OWNER_APPROVAL_ACTIONS = [
     'hindsight.settings.update',
     'hindsight.credential.write',
 ];
-export const DEFAULT_OWNER_APPROVAL_CREDENTIAL_ACTIONS = [
-    'hindsight.credential.write',
-];
+export const DEFAULT_OWNER_APPROVAL_CREDENTIAL_ACTIONS = ['hindsight.credential.write'];
 const ALLOWED_INPUT_KEYS = new Set([
     'action',
     'targetNode',
@@ -72,9 +70,7 @@ export class OwnerApprovalBroker {
         const binding = ownerApprovalBinding(ownerState.clusterId, normalized);
         const context = {
             title: normalized.context.title,
-            ...(normalized.context.detail === undefined
-                ? {}
-                : { detail: normalized.context.detail }),
+            ...(normalized.context.detail === undefined ? {} : { detail: normalized.context.detail }),
             action: normalized.action,
             targetNode: normalized.targetNode,
         };
@@ -140,11 +136,13 @@ export class OwnerApprovalBroker {
     }
     cancelApproval(requestId) {
         const record = this.refresh(requestId);
-        if (record.consumed) {
+        const linkedProofId = record.proof?.proofId;
+        if (record.consumed ||
+            (linkedProofId !== undefined && this.consumed.has(linkedProofId))) {
             throw new ClusterError('proof-replayed', 'owner approval was already consumed');
         }
         if (this.inFlight.has(requestId) ||
-            (record.proof !== undefined && this.inFlight.has(record.proof.proofId))) {
+            (linkedProofId !== undefined && this.inFlight.has(linkedProofId))) {
             throw new ClusterError('owner-approval-pending', 'owner approval is being applied');
         }
         if (record.proof !== undefined) {
@@ -248,6 +246,15 @@ export class OwnerApprovalBroker {
         if (this.consumed.has(proof.proofId)) {
             throw new ClusterError('proof-replayed', 'owner proof was already consumed');
         }
+        const approval = this.approvalForProof(proof, true);
+        if (approval?.consumed === true) {
+            throw new ClusterError('proof-replayed', 'owner proof was already consumed');
+        }
+        if (approval !== undefined) {
+            if (approval.state === 'pending')
+                approval.state = 'approved';
+            approval.proof = proof;
+        }
         this.retainInFlight(proof.proofId);
     }
     /**
@@ -265,11 +272,15 @@ export class OwnerApprovalBroker {
         }
     }
     markSettingsCommitted(proof) {
-        const approval = [...this.approvals.values()].find((record) => record.proof?.proofId === proof.proofId);
+        const approval = this.approvalForProof(proof);
         const requestId = approval?.requestId ??
             (typeof proof.requestId === 'string' && proof.requestId !== ''
                 ? proof.requestId
                 : `direct:${proof.proofId}`);
+        if (approval !== undefined) {
+            approval.proof = proof;
+            approval.consumed = true;
+        }
         if (!this.consumed.has(proof.proofId)) {
             const entry = {
                 proofId: proof.proofId,
@@ -287,8 +298,25 @@ export class OwnerApprovalBroker {
                 throw new ClusterError('invalid-state', `owner approval could not be durably consumed: ${error instanceof Error ? error.message : 'storage error'}`);
             }
         }
-        if (approval !== undefined)
-            approval.consumed = true;
+    }
+    approvalForProof(proof, syncVerification = false) {
+        const linked = [...this.approvals.values()].find((record) => record.proof?.proofId === proof.proofId);
+        if (linked !== undefined)
+            return linked;
+        if (!syncVerification)
+            return undefined;
+        for (const record of this.approvals.values()) {
+            try {
+                const view = this.verification.getRequest(record.requestId);
+                if (view?.state === 'completed' && view.proof?.proofId === proof.proofId) {
+                    return record;
+                }
+            }
+            catch {
+                // An unavailable verification request cannot link this approval.
+            }
+        }
+        return undefined;
     }
     retainInFlight(key) {
         this.inFlight.set(key, (this.inFlight.get(key) ?? 0) + 1);
@@ -493,7 +521,8 @@ export class OwnerApprovalBroker {
             if (input.payloadHash !== undefined) {
                 throw invalid('credential approval must not include a payload hash');
             }
-            if (typeof input.credentialKind !== 'string' || !CREDENTIAL_KIND_PATTERN.test(input.credentialKind)) {
+            if (typeof input.credentialKind !== 'string' ||
+                !CREDENTIAL_KIND_PATTERN.test(input.credentialKind)) {
                 throw invalid('credential approval requires a credential kind');
             }
             if (input.credentialMode !== 'set' && input.credentialMode !== 'replace') {

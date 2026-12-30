@@ -251,12 +251,13 @@ export class OwnerApprovalBroker {
 
   cancelApproval(requestId: string): OwnerApprovalStatus {
     const record = this.refresh(requestId)
-    if (record.consumed) {
+    const linkedProofId = record.proof?.proofId
+    if (record.consumed || (linkedProofId !== undefined && this.consumed.has(linkedProofId))) {
       throw new ClusterError('proof-replayed', 'owner approval was already consumed')
     }
     if (
       this.inFlight.has(requestId) ||
-      (record.proof !== undefined && this.inFlight.has(record.proof.proofId))
+      (linkedProofId !== undefined && this.inFlight.has(linkedProofId))
     ) {
       throw new ClusterError('owner-approval-pending', 'owner approval is being applied')
     }
@@ -371,6 +372,14 @@ export class OwnerApprovalBroker {
     if (this.consumed.has(proof.proofId)) {
       throw new ClusterError('proof-replayed', 'owner proof was already consumed')
     }
+    const approval = this.approvalForProof(proof, true)
+    if (approval?.consumed === true) {
+      throw new ClusterError('proof-replayed', 'owner proof was already consumed')
+    }
+    if (approval !== undefined) {
+      if (approval.state === 'pending') approval.state = 'approved'
+      approval.proof = proof
+    }
     this.retainInFlight(proof.proofId)
   }
 
@@ -388,14 +397,16 @@ export class OwnerApprovalBroker {
   }
 
   private markSettingsCommitted(proof: OwnerProof): void {
-    const approval = [...this.approvals.values()].find(
-      (record) => record.proof?.proofId === proof.proofId,
-    )
+    const approval = this.approvalForProof(proof)
     const requestId =
       approval?.requestId ??
       (typeof proof.requestId === 'string' && proof.requestId !== ''
         ? proof.requestId
         : `direct:${proof.proofId}`)
+    if (approval !== undefined) {
+      approval.proof = proof
+      approval.consumed = true
+    }
     if (!this.consumed.has(proof.proofId)) {
       const entry: ConsumedRecord = {
         proofId: proof.proofId,
@@ -415,7 +426,28 @@ export class OwnerApprovalBroker {
         )
       }
     }
-    if (approval !== undefined) approval.consumed = true
+  }
+
+  private approvalForProof(
+    proof: OwnerProof,
+    syncVerification = false,
+  ): StoredApproval | undefined {
+    const linked = [...this.approvals.values()].find(
+      (record) => record.proof?.proofId === proof.proofId,
+    )
+    if (linked !== undefined) return linked
+    if (!syncVerification) return undefined
+    for (const record of this.approvals.values()) {
+      try {
+        const view = this.verification.getRequest(record.requestId)
+        if (view?.state === 'completed' && view.proof?.proofId === proof.proofId) {
+          return record
+        }
+      } catch {
+        // An unavailable verification request cannot link this approval.
+      }
+    }
+    return undefined
   }
 
   private retainInFlight(key: string): void {

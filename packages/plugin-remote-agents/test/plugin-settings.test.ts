@@ -631,7 +631,7 @@ describe('ClusterPluginService settings API', () => {
   })
 
   it('blocks cancellation during a direct settings proposal and after its commit', async () => {
-    const now = 1000
+    let now = 1000
     let state = makeState()
     const requests = new Map<
       string,
@@ -736,10 +736,6 @@ describe('ClusterPluginService settings API', () => {
       signature: owner.sign(canonicalOwnerProofMessage(unsigned)),
     }
     entry.view = { ...entry.view, state: 'completed', proof }
-    expect(broker.getApproval(handle.requestId)).toMatchObject({
-      state: 'approved',
-      consumed: false,
-    })
 
     const direct = service.setPluginSettings({
       namespace: VALID_SUBJECT.namespace,
@@ -750,6 +746,7 @@ describe('ClusterPluginService settings API', () => {
     })
     await Promise.resolve()
     expect(pending).toHaveLength(1)
+    now = entry.expiresAt + 1000
     expect(() => broker.cancelApproval(handle.requestId)).toThrow(
       expect.objectContaining({ code: 'owner-approval-pending' }),
     )
@@ -767,12 +764,12 @@ describe('ClusterPluginService settings API', () => {
       proofId: proof.proofId,
       value: VALID_SUBJECT.value,
     })
+    expect(() => broker.cancelApproval(handle.requestId)).toThrow(
+      expect.objectContaining({ code: 'proof-replayed' }),
+    )
     expect(broker.getApproval(handle.requestId)).toMatchObject({
       state: 'approved',
       consumed: true,
     })
-    expect(() => broker.cancelApproval(handle.requestId)).toThrow(
-      expect.objectContaining({ code: 'proof-replayed' }),
-    )
   })
 })

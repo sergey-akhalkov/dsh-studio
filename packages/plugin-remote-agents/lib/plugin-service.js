@@ -201,12 +201,8 @@ export class ClusterPluginService {
         const base = this.host.status();
         if (!base.configured || base.nodeId === null)
             return undefined;
-        const role = base.role === 'worker' || base.role === 'both' || base.role === 'voter'
-            ? base.role
-            : 'voter';
-        const roster = [
-            ...new Set([...base.voters, ...(base.jointWith ?? [])]),
-        ];
+        const role = base.role === 'worker' || base.role === 'both' || base.role === 'voter' ? base.role : 'voter';
+        const roster = [...new Set([...base.voters, ...(base.jointWith ?? [])])];
         let controller = this.liveCapabilityController;
         if (controller === undefined) {
             const lastSeenWall = this.host.capabilityLastSeen?.();
@@ -280,7 +276,9 @@ export class ClusterPluginService {
             throw new ClusterError('invalid-request', 'plugin settings namespace is invalid');
         }
         const entry = this.host.pluginSettingsState?.()?.entries[namespace];
-        return entry === undefined ? undefined : JSON.parse(JSON.stringify(entry));
+        return entry === undefined
+            ? undefined
+            : JSON.parse(JSON.stringify(entry));
     }
     async setPluginSettings(input) {
         const base = this.host.status();

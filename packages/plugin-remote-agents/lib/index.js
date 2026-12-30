@@ -16,7 +16,7 @@ import { LOCAL_OWNER_UI } from './cluster.js';
 import { GitWorkspaceCheckout } from './git-workspace.js';
 import { OwnerApprovalBroker } from './owner-approval-broker.js';
 import { OwnerVerificationService } from './owner-verification.js';
-import { createDshSecretStore, } from './plugin-secrets.js';
+import { createDshSecretStore } from './plugin-secrets.js';
 import { createRemoteAgentsHost, resolveRemoteAgentsConfig, } from './runtime.js';
 import { createLeadSessionHost } from './session-host.js';
 import { WorkerSupervisor } from './worker.js';
