@@ -153,7 +153,11 @@ clean and working tree clean. It left tasks 4.5/4.7 to the delivery bookkeeping;
   `dogfood`), and all 587 `plugin-openspec` tests passed. After the round-7 tab-label fix
   (`61f349bb0`/`3af467c7c`), the full gate passed again with the same totals and `planning-1080.png`
   was added (17 captures total), recorded in `reviews/gate.md`. Round 8 on `ca10d1ffe` returned
-  **PASS**; task 4.5 is satisfied and task 4.7 (PR) remains before final bookkeeping.
+  **PASS**; task 4.5 is satisfied. PR [#106](https://github.com/sergey-akhalkov/dsh-studio/pull/106)
+  was opened from `enforce-spec-review-admission` to `main` with the change/review links, gate
+  results, attached final GIF and deferred findings; `gh pr view` reported `mergeable: MERGEABLE`
+  (no merge conflicts; CI check pending at opening). No merge, auto-merge, sync or archive was
+  performed.
 
 ## Scope and limits
 
