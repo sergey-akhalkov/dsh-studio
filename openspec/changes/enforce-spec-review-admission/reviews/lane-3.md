@@ -83,3 +83,18 @@ returns `pass`; approved E `ready`/`applying`, overlay precedence, lifecycle/seq
 panel/Apply lock, archived reads and life-line states remain intact; conformance/UI docs honestly
 record the live/GIF blocker and do not claim visual PASS. The reviewer did not run Vitest, build,
 servers or live UI/GIF; visual/integration acceptance remains separate.
+
+## Post-live delta review
+
+The live audit found two client integration defects after the previous lane-3 PASS: list slot
+`conversation.input.dock` must register with `id` rather than `key`, and the life line must render
+`PANEL_CSS` itself because it can appear without the panel. Fixed in
+`914a2f11fae738ab915a7d53d1388ebdef65d6c0`; generated outputs refreshed in
+`cc451d829373b1a82eb214ff9e33cd9d83b69ee8`. A fresh read-only reviewer
+`lane3-reviewer-post-visual` checked the delta against tasks 3.1–3.4, D7–D8, the delta specs and
+approved E and returned **PASS**: dock registration uses `id: OPENSPEC_ID, order: 30`; sidebar and
+plugin-config registrations are unchanged; tests assert id/order/locale and the life-line style
+without weakening prior checks; the repeated `PANEL_CSS` is identical to the panel copy with no new
+conflicting selectors; states/copy/actions and handlers remain intact; both generated client
+bundles match and contain the fixes. The reviewer did not run Vitest, build or live UI; visual/
+integration acceptance remains separate and is recorded in `reviews/ui/comparison.md`.

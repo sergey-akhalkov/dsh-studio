@@ -1,14 +1,14 @@
 # Conformance Matrix
 
 - **Change**: `enforce-spec-review-admission`
-- **Branch/HEAD**: `enforce-spec-review-admission` at `e78d3f759948453b4b3a19c9819e5260ad4e7bc8` (lane 3 source through `5362bfdcf`; integration fixes `117c44023`, `b5c08a6f6`, `41b10e09e`; generated outputs refreshed)
+- **Branch/HEAD**: `enforce-spec-review-admission` at `cc451d829373b1a82eb214ff9e33cd9d83b69ee8` (final client fix `914a2f11fae738ab915a7d53d1388ebdef65d6c0`; earlier lane 3 source through `5362bfdcf`; integration fixes `117c44023`, `b5c08a6f6`, `41b10e09e`; generated outputs refreshed)
 - **Author**: `lead` (implementation); independent reviewers recorded in `reviews/`
 - **Scope**: every delta requirement and scenario in `specs/**/spec.md`, proposal goals, design
   decisions D1–D8 and approved reference states in `design/approved/`.
-- **Method**: static trace from each normative statement to implementation paths and named automated
-  tests. The named tests are in `packages/plugin-openspec/test/` unless prefixed; they passed in the
-  lane runs and the final gate recorded below. This matrix does not replace the independent
-  integration review, live/GIF audit or PR checks, which are tracked separately.
+- **Method**: static trace from each normative statement to implementation paths, named automated
+  tests, and live rendered/interaction evidence for the approved E states. The named tests are in
+  `packages/plugin-openspec/test/` unless prefixed; they passed in the lane runs and the final gate
+  recorded below. The independent integration review and PR checks are tracked separately.
 
 ## Evidence key
 
@@ -44,7 +44,7 @@
 | D4 bind before first model output/tool dispatch; explicit change/role; reviewer child read-only; bindings clear on archive/disappear | Conformant | `RG` pre-step/pre-tool/bind/reviewer-child/archive tests; `GT` “binds Propose before the first generation…”, “binds a read of an existing change…”, “rebuilds from session log and clears bindings on archive”, reviewer/generic child tests, and “archives one workspace change without clearing a same-named change in another workspace” (workspace-scoped binding/overlay/guard cleanup) |
 | D5 controlled publication: buffer attempt, release only current PASS, withhold non-PASS text/reasoning, deterministic notices/steers, tool-call forwarding, recheck at finish, abort/unload cleanup | Conformant | `RG` stream buffer/publication; `GT` release/withhold/steer/recheck/abort/unload/unbound tests |
 | D6 unavailable is labelled draft-discussion mode, never handoff; draft/cancelled persist until explicit retry | Conformant | `RA` `transitionOverlay`; `RG` notice/steer behavior and durable `review-overlays.json` storage restored into a fresh gate with address-scoped clears and explicit persisted overlays taking priority over replayed historical reviewer attempts; `GT` unavailable/draft/cancel tests plus reload tests “restores draft and cancelled overlays until an explicit retry”, “persists overlays in a durable file and clears them on archive”, “restores unavailable, draft and cancelled overlays after an A to B to A replay and repeated rebuilds”, “keeps another session persisted overlay when one session retries” and “keeps an explicit cancelled overlay over a replayed open reviewer call”; `LL` draft/unavailable/cancel/retry tests; `PT` unavailable/draft gate tests |
-| D7 one admission across panel/gate/lifecycle/approved E UI; guard; `changePhase`; locked artifacts; archived read-only | Conformant | `CL` `changePhase`; `CD`/`HI` review facts; `CI` `ChangeView`/`lifeState`/life line/`ChangeBody` retry handoff; `RG` `tools/pre-execute` guard; `PT` gate/Apply/archived tests; `LL` approval-state tests; `GT` guard tests |
+| D7 one admission across panel/gate/lifecycle/approved E UI; guard; `changePhase`; locked artifacts; archived read-only | Conformant | `CL` `changePhase`; `CD`/`HI` review facts; `CI` `ChangeView`/`lifeState`/life line/`ChangeBody` retry handoff; `RG` `tools/pre-execute` guard; `PT` gate/Apply/archived tests; `LL` approval-state tests; `GT` guard tests; live captures/GIF and interaction results in `reviews/ui/comparison.md` and `reviews/ui/captures/` |
 | D8 Explore capture hands off to Propose full plan; cached upstream untouched; guidance budget/precedence | Conformant | `explore-context.md`, `delivery-guidance.md`, `rulebook.ts`; `EXP`/`SK`/`RB`/`BUD` guidance tests (exact budgets enforced) |
 
 ## Delta requirements and scenarios
@@ -311,27 +311,44 @@
 
 ## Approved reference states (design/approved)
 
-Comparison is recorded in `reviews/ui/comparison.md`. Summary:
+Comparison and live audit results are recorded in `reviews/ui/comparison.md`; sanitized captures are
+in `reviews/ui/captures/` and the final-tree GIF is `reviews/ui/final-life-line.gif`.
 
-| Approved state | Surface evidence |
-| --- | --- |
-| `explore` | Life line Explore status/marks; `LL` Explore-before-change test |
-| `planning` | Life line Plan active/Plan status; `LL` Propose-direct test |
-| `reviewing` | Life line Review active/status + Cancel; `LL` review-state test; gate locked |
-| `findings` | Life line findings state with View findings/Repair; `PT` findings gate locked |
-| `ready` | Panel PASS gate unlocks tabs/Apply; `LL` Implementation after PASS; `PT` PASS test |
-| `applying` | Life line Implementation counts + open plan/tasks; `LL` Implementation test |
-| `complete` | Life line Done only with tasks+integration PASS or archive; `LL` Verification/Done test |
-| `unavailable` | Life line unavailable status + draft/retry; `PT` unavailable gate |
-| `draft` | Life line draft status; `RG` labelled draft replies; `PT` draft gate |
-| cancel/return controls | Life line Cancel/Restart; `LL` review-state/cancelled tests; `RA` overlay transitions |
+| Approved state | Implementation/automated evidence | Final rendered/interaction evidence |
+| --- | --- | --- |
+| `explore` | `LL` Explore-before-change test; `CI` dock registration | `captures/explore.png` — Explore active, status, no change; live Edge session |
+| `planning` | `LL` Propose-direct/planning test | `captures/planning.png` — Explore done, Plan active, locked panel |
+| `reviewing` | `LL` review-state test; `PT` locked gate | `captures/reviewing.png` — Retry review -> Review running, Cancel action |
+| `findings` | `LL` findings actions; `PT` findings gate | `captures/findings.png` — FINDINGS badge, View findings opened locked panel, Repair action |
+| `ready` | `PT` PASS gate; `LL` readiness test | `captures/ready.png` — PASS, tabs unlocked, Apply enabled; Apply click inserted draft (`captures/ready-apply-draft-1080.png`) |
+| `applying` | `LL` Implementation progress test | `captures/applying.png` — 1/3 progress, open plan/tasks, Apply enabled |
+| `verification` | `LL` Verification/Done test | `captures/verification.png` — 3/3 tasks, Verification active, integration missing |
+| `complete` | `LL` Done/current integration test | `captures/complete.png` — Done active, 3/3 tasks, integration PASS, Archive offered |
+| `unavailable` | `LL` unavailable actions; `PT` unavailable gate | `captures/unavailable.png` — restored unavailable overlay, draft/retry actions, Apply disabled |
+| `draft` | `RG` labelled draft replies; `PT` draft gate | `captures/draft.png` — Discuss draft -> draft status, explicit Retry, Apply disabled |
+| cancel/return controls | `LL` Cancel/Restart; `RA` overlay transitions | `captures/cancelled.png`, `captures/reviewing-from-draft.png` — Cancel -> Restart -> Review running; Draft -> Retry -> Review running |
+| narrow layout (`ready-1080`, `complete-1080`) | `PT` narrow facts; `CI` wrapping layout | `captures/ready-1080.png`, `captures/complete-1080.png` — 1080px-wide window, phases wrap without clipping |
+
+Live audit interaction coverage: Explore before change; direct planning; pending -> Retry review ->
+reviewing -> Cancel review -> cancelled -> Restart review -> reviewing; unavailable -> Discuss draft
+-> draft -> Retry review -> reviewing; findings -> View findings; ready -> Apply change (draft only);
+applying via Open tasks; verification; complete via current integration PASS. The final-tree GIF
+`final-life-line.gif` is assembled from 13 live captured frames of the final tree (1200x907, 19.8s).
+Captures were cropped to the app viewport; browser chrome, tokens and credentials are absent. The
+throwaway dev host lacks a model credential, so chat turns show the environment's
+`MISSING_CREDENTIAL` card; session binding and all OpenSpec states/actions still run against the
+real Host routes.
 
 ## Verification notes and remaining gates
 
-- Full gate on final tree `e78d3f759`: `DSH_SKIP_UPDATE=1 pnpm check` passed typecheck/lint/build/tests
+- Full gate on final tree `cc451d829` (code `914a2f11f`): `DSH_SKIP_UPDATE=1 pnpm check` passed typecheck/lint/build/tests
   (`Test Files 290 passed | 1 skipped (291)`, `Tests 3829 passed | 5 skipped (3834)`),
   `pnpm gen:check` (902 generated files match), `pnpm validate:repo`, `pnpm validate:composition`
   and `pnpm dogfood` all passed. Exact commands/results are in `reviews/gate.md`.
+- Post-PASS lane-3 delta review on `cc451d829` returned PASS (read-only reviewer
+  `lane3-reviewer-post-visual`): dock list-slot registration uses `id`/`order`, life line renders its
+  own styles, tests track both, generated client bundles match, and prior lane-3 behavior is not
+  regressed. Recorded in `reviews/lane-3.md`.
 - Seam pass (task 4.2): bounded review of the merged diff found no safe further removal after the
   shared mechanisms already used (`readStable` in `workspace-reads.ts`, `reviewPrompt` and
   `handoff.startReview` shared by panel and life line, `notifyAdmissionChanged`, `review-gate` reuse
@@ -359,9 +376,12 @@ Comparison is recorded in `reviews/ui/comparison.md`. Summary:
   `reviews/spec-review.md` uses the portable single-SHA `Reviewed Commit` + `Session` fields and
   is parsed by the real `ADM` repository-record test; delivery guidance states the field format
   within its 11259-byte budget.
-- Live/GIF audit, integration review and PR creation are separate tasks (4.5–4.7); live inspection
-  remained blocked in this session (recorded in `reviews/ui/comparison.md`), so visual PASS is not
-  claimed and the blocker remains open.
-- Final integration review on `6849c760a` (code `e78d3f759`) returned **GAP** solely for the
-  missing rendered/interaction/GIF evidence; all functional and documentary findings are closed
-  (`reviews/integration-review.md`). Tasks 4.3/4.5/4.6/4.7 remain open and no PR was opened.
+- Live/GIF audit task 4.6 is complete: the two defects found during the first live attempt (dock
+  list-slot `id` registration and life-line styles missing without the panel) were fixed in
+  `914a2f11f` and re-captured on `cc451d829`; every approved E state, cancel/return, unavailable/
+  draft, pending, Apply handoff and 1080px narrow layout was exercised in Edge. Evidence is recorded
+  in `reviews/ui/comparison.md`, `reviews/ui/captures/` and `reviews/ui/final-life-line.gif`.
+- Earlier integration review on `6849c760a` (code `e78d3f759`) returned **GAP** solely for the
+  missing rendered/interaction/GIF evidence; all functional and documentary findings were closed
+  (`reviews/integration-review.md`). A fresh integration review on the final tree with the live
+  evidence is the next delivery step; no PR is opened before its PASS.

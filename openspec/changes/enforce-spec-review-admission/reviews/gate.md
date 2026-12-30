@@ -1,7 +1,7 @@
 # Full Gate Results
 
 - **Change**: `enforce-spec-review-admission`
-- **Tree**: `e78d3f759948453b4b3a19c9819e5260ad4e7bc8` (branch `enforce-spec-review-admission`)
+- **Tree**: `cc451d829373b1a82eb214ff9e33cd9d83b69ee8` (code `914a2f11fae738ab915a7d53d1388ebdef65d6c0`; branch `enforce-spec-review-admission`)
 - **Environment**: Windows, Node v26.15.1, pnpm 11.28.5, DSH pins unchanged at 0.4.0-rc.1.
   `DSH_SKIP_UPDATE=1` was set for all commands because the repository's `prebuild`/`pretest`/
   `pretypecheck` hooks run `scripts/update-dsh.ts`, which attempts a DSH pin bump and fails spawning
@@ -32,7 +32,11 @@
 - It was rerun after explicit-overlay priority and workspace-scoped archive fixes
   (`41b10e09e`/`e78d3f759`): all commands passed with 3829 tests passing and 5 platform-gated tests
   skipped.
+- It was rerun on the final tree after the live-audit client fixes (`914a2f11f`/`cc451d829`):
+  typecheck/lint/build and Vitest all passed again (`Test Files 290 passed | 1 skipped (291)`,
+  `Tests 3829 passed | 5 skipped (3834)`), with `gen:check`, `validate:repo`,
+  `validate:composition` and `dogfood` all passing.
 - `pnpm gen:check` and `git diff --exit-code` after `pnpm build` were clean at the time of task 4.1;
   the final tree keeps generated outputs in sync (verified again by `gen:check` above).
-- Live UI/GIF inspection is tracked separately in task 4.6 and its outcome is recorded there; this
+- Live UI/GIF inspection is recorded in `reviews/ui/comparison.md` and `reviews/ui/captures/`; this
   file records the automated full-gate commands only.

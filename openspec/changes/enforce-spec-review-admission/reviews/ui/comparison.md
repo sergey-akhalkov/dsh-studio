@@ -11,19 +11,62 @@
 - **Implementation paths**: `packages/plugin-openspec/src/client/index.tsx` (`OpenSpecLifeLine`,
   `ChangeView`, `ChangeBody`), `src/client/panel.ts` (phase/watch helpers),
   `src/host/index.ts` (`life=1` and change routes).
+- **Final audited tree**: code commit `914a2f11fae738ab915a7d53d1388ebdef65d6c0`, generated outputs
+  `cc451d829373b1a82eb214ff9e33cd9d83b69ee8`. Full gate results: `reviews/gate.md`.
+- **Evidence**: sanitized live captures in `reviews/ui/captures/` and the animated final-tree GIF
+  `reviews/ui/final-life-line.gif`.
 
-| Approved state / capture | Approved E content | Implementation and automated evidence | Live/GIF status |
+| Approved state / capture | Approved E content | Implementation and automated evidence | Live result and capture |
 | --- | --- | --- | --- |
-| Explore — `explore.png` | Line visible before a change, Explore active, other phases future, status explains Explore and next capture step | `lifeState('explore')`, `lifeMarks` Explore active; `LL` “stays hidden in ordinary sessions and shows Explore before a change exists”; registered via `conversation.input.dock` in `CI` | Pending live capture in task 4.6 |
-| Planning — `planning.png` | Explore done, Plan active; line shows planning status, no plan content | `lifeState('planning')`; `LL` “marks Explore done and Plan active when Propose starts directly” | Pending live capture in task 4.6 |
-| Reviewing — `reviewing.png` | Review active, status says independent review is running, Cancel action | `lifeState('reviewing')`; `LL` review-state test asserts `life.reviewingStatus` and Cancel POST; summary/handoff stays closed | Pending live capture in task 4.6 |
-| Findings — `findings.png` | Review warning/bad, findings status, View findings and Repair actions, plan closed | `lifeMarks('findings')`; `LL` review-state test asserts `life.findingsStatus`, `life.viewFindings` change address, `review.repair` draft; `PT` findings gate locked | Pending live capture in task 4.6 |
-| Ready — `ready.png` / `ready-1080.png` | Current PASS opens plan tabs and enables Apply; Review done, Implementation active, status says ready and offers Open plan only | `PT` “opens readable tabs and Apply on current PASS”; `LL` “shows readiness after PASS before any task is done and progress once implementation starts” asserts `life.readyStatus`, Implementation active and Open plan address; `PT` invalidation unlock test | Pending live capture in task 4.6 |
-| Applying — `applying.png` | Implementation active with completed/total task counts; status reports implementation progress and open tasks action | `LL` “shows Implementation progress after PASS and opens plan or tasks” asserts `4 / 12` and addresses; readiness/progress test asserts `1 / 12` and `life.applyingStatus`; `CI` Apply enabled only when current PASS and not complete (`PT` Apply tests) | Pending live capture in task 4.6 |
-| Complete — `complete.png` / `complete-1080.png` | Done complete only with tasks checked and current integration PASS, or archived | `LL` “keeps Verification active until tasks are complete and integration PASS is current”; integration admission tests; archived state shows Done | Pending live capture in task 4.6 |
-| Unavailable — `unavailable.png` | Review warning, review-not-completed status, draft discussion and retry actions, Apply closed | `LL` review-state test asserts `life.unavailableStatus`, `review.draft` and `review.retry` POSTs; `PT` unavailable gate shows draft action and locked Apply | Pending live capture in task 4.6 |
-| Draft — `draft.png` | Draft discussion explicitly labelled, never a plan handoff; retry remains explicit | `lifeState('draft')`; `LL` draft status/actions and overlay-under-incomplete test; `RG` draft publication labels replies; `GT` draft tests; `PT` draft gate locked | Pending live capture in task 4.6 |
-| Cancel / return controls | Cancel while reviewing; restart after cancellation; overlay stays until explicit retry | `LL` cancelled state and Cancel/Restart tests; `RA` transition table; `GT` cancelled persistence; `HI` review action route tests | Pending live capture in task 4.6 |
+| Explore — `explore.png` | Line visible before a change, Explore active, other phases future, status explains Explore and next capture step | `lifeState('explore')`, `lifeMarks` Explore active; `LL` “stays hidden in ordinary sessions and shows Explore before a change exists”; registered via `conversation.input.dock` in `CI` | PASS — [captures/explore.png](captures/explore.png): Explore active, other phases future, status “Clarifying the task and boundaries; no change is created yet.”; dock mounted in the chat above the composer. |
+| Planning — `planning.png` | Explore done, Plan active; line shows planning status, no plan content | `lifeState('planning')`; `LL` “marks Explore done and Plan active when Propose starts directly” | PASS — [captures/planning.png](captures/planning.png): `add-auth` incomplete plan shows Explore done, Plan active, planning status; no plan content in the line; panel add-auth locked. |
+| Reviewing — `reviewing.png` | Review active, status says independent review is running, Cancel action | `lifeState('reviewing')`; `LL` review-state test asserts `life.reviewingStatus` and Cancel POST; summary/handoff stays closed | PASS — [captures/reviewing.png](captures/reviewing.png): clicked Retry review in live UI; Review active, “The independent reviewer is checking the plan.”, Cancel review shown; panel gate `Review running` with Apply change disabled. |
+| Findings — `findings.png` | Review warning/bad, findings status, View findings and Repair actions, plan closed | `lifeMarks('findings')`; `LL` review-state test asserts `life.findingsStatus`, `life.viewFindings` change address, `review.repair` draft; `PT` findings gate locked | PASS — [captures/findings.png](captures/findings.png): FINDINGS badge, Review marked warning, View findings and Repair and re-review actions; clicking View findings opened the locked panel with blocking findings and disabled Apply. |
+| Ready — `ready.png` / `ready-1080.png` | Current PASS opens plan tabs and enables Apply; Review done, Implementation active, status says ready and offers Open plan only | `PT` “opens readable tabs and Apply on current PASS”; `LL` “shows readiness after PASS before any task is done and progress once implementation starts” asserts `life.readyStatus`, Implementation active and Open plan address; `PT` invalidation unlock test | PASS — [captures/ready.png](captures/ready.png): PASS badge, Explore/Plan/Review done, Implementation active, `PASS received; implementation can start.`, Open plan; panel tabs unlocked, proposal readable and `Apply change` enabled. Live click of Apply filled composer with `/openspec-apply-change add-export` without submitting: [captures/ready-apply-draft-1080.png](captures/ready-apply-draft-1080.png). |
+| Applying — `applying.png` | Implementation active with completed/total task counts; status reports implementation progress and open tasks action | `LL` “shows Implementation progress after PASS and opens plan or tasks” asserts `4 / 12` and addresses; readiness/progress test asserts `1 / 12` and `life.applyingStatus`; `CI` Apply enabled only when current PASS and not complete (`PT` Apply tests) | PASS — [captures/applying.png](captures/applying.png): Implementation active, `Implementation in progress. 1 / 3`, Open plan and Open tasks actions; panel tasks view shows progress 1/3 with checked/unchecked rows and Apply change enabled. |
+| Verification — (life-line progression) | Verification active when all tasks are checked but integration PASS is not current | `LL` “keeps Verification active until tasks are complete and integration PASS is current”; `LL` integration admission tests | PASS — [captures/verification.png](captures/verification.png): all tasks 3/3 checked, no current integration record, Verification active, Done future, status “All tasks are checked; verification needs a current integration PASS.” |
+| Complete — `complete.png` / `complete-1080.png` | Done complete only with tasks checked and current integration PASS, or archived | `LL` “keeps Verification active until tasks are complete and integration PASS is current”; integration admission tests; archived state shows Done | PASS — [captures/complete.png](captures/complete.png): current integration PASS and 3/3 tasks show all phases done including Done, `Done; all tasks and checks are complete.`; panel shows PASS, 3/3 tasks, Archive offered and no Apply action. |
+| Unavailable — `unavailable.png` | Review warning, review-not-completed status, draft discussion and retry actions, Apply closed | `LL` review-state test asserts `life.unavailableStatus`, `review.draft` and `review.retry` POSTs; `PT` unavailable gate shows draft action and locked Apply | PASS — [captures/unavailable.png](captures/unavailable.png): persisted `unavailable` overlay restored after Host restart; Review not completed badge, warning mark, Discuss draft and Retry review actions; panel shows draft discussion/retry and Apply change disabled. |
+| Draft — `draft.png` | Draft discussion explicitly labelled, never a plan handoff; retry remains explicit | `lifeState('draft')`; `LL` draft status/actions and overlay-under-incomplete test; `RG` draft publication labels replies; `GT` draft tests; `PT` draft gate locked | PASS — [captures/draft.png](captures/draft.png): clicked Discuss draft; status “Draft discussion is active; this is not an approval or handoff.”, badge Review not completed, explicit Retry review; panel gate Draft discussion with Apply change disabled. |
+| Cancel / return controls | Cancel while reviewing; restart after cancellation; overlay stays until explicit retry | `LL` cancelled state and Cancel/Restart tests; `RA` transition table; `GT` cancelled persistence; `HI` review action route tests | PASS — clicked Cancel review -> [captures/cancelled.png](captures/cancelled.png) (Review cancelled, Restart review, panel Review cancelled); clicked Restart review -> live UI returned to Review running with Cancel review; from Draft, Retry review returned to [captures/reviewing-from-draft.png](captures/reviewing-from-draft.png) with Review running. |
+| Pending (additional honest state) | — | `RA` canonical pending; `LL` pending action/status tests; `PT` locked gate | PASS — [captures/pending.png](captures/pending.png): pending change with no record shows Review pending, Review active, Retry review; panel gate Review pending and disabled Apply. |
+| Narrow layout — `ready-1080.png`, `complete-1080.png` | Life line and panel remain legible at 1080px with facts and actions wrapped rather than clipped | `PT` narrow card tests; `CI` responsive flex/wrap life-line layout; `LL` phase/action rendering | PASS — [captures/ready-1080.png](captures/ready-1080.png) and [captures/complete-1080.png](captures/complete-1080.png): 1080px-wide window; phases wrap to a second line, status and action remain visible; panel detail and task facts remain readable without horizontal scrolling. |
+
+## Final live/GIF audit
+
+The live audit ran on the final tree in an isolated dev host using throwaway `DSH_HOME` and
+`DSH_DEV_HOME` directories under `%TEMP%`, a temporary Git OpenSpec workspace with fixture changes
+`add-auth`, `add-payment`, `add-export`, `add-search`, `add-audit`, `add-sync`, and `add-import`,
+and Microsoft Edge (the only permitted browser). The Host was started with
+`DSH_SKIP_UPDATE=1 node scripts/dev.ts --plugin plugin-openspec`; the OpenSpec panel and life line
+were exercised through their real HTTP routes and live UI controls.
+
+All states in the table above were exercised live: Explore from `/openspec-explore`, planning from
+an incomplete change, pending/retry, reviewing, findings, ready, applying, verification, complete,
+unavailable, draft, cancelled, cancel -> restart, draft -> retry, View findings, and Apply. The
+two-session/lifecycle and archive paths remain covered by the automated gate; this live run
+focused on the approved E visible journey and interactions. The model credential is absent in the
+throwaway home, so model turns end in the UI's `MISSING_CREDENTIAL` card; the Host bound the
+session before that failure, so every life-line/panel state and action worked from real session
+and workspace data. No token or credential value is shown in the captures; the browser chrome was
+cropped out and the throwaway workspace is identified only by the neutral `audit-workspace` name.
+
+Two visible integration defects were found in the first live attempt and fixed before re-capturing:
+
+- `conversation.input.dock` is a list slot: registering it with `key` (instead of `id`) made the
+  slots runtime reject the registration and the life line never mounted. Fixed in `914a2f11f`:
+  `id: OPENSPEC_ID, order: 30` (with optional `key`/`id`/`order` in `SlotOptions`), tests updated in
+  `LL` and `PT`.
+- The life line's CSS lives in `PANEL_CSS`, which was previously rendered only by panel components,
+  so the chat-dock line rendered unstyled when no panel was open. Fixed in `914a2f11f`:
+  `OpenSpecLifeLine` renders `<style>{PANEL_CSS}</style>`; `LL` asserts the mounted style includes
+  `.dsh-openspec-lifeline`.
+
+The sanitized final-tree GIF [final-life-line.gif](final-life-line.gif) was assembled from live
+captured frames of the final tree (13 frames, 1200x907, 19.8 seconds; no browser chrome, tokens or
+credentials). It walks Explore -> Planning -> Pending -> Reviewing -> Cancelled -> Unavailable ->
+Draft -> Reviewing-from-Draft -> Findings -> Ready -> Applying -> Verification -> Complete. The
+individual PNG captures above preserve the same live states at full app-viewport resolution.
 
 ## Surface consistency notes
 
@@ -37,17 +80,5 @@
   keys.
 - Approved E was selected by the owner with «Да, вариант E» (record:
   `design/approved/approval.md`). The rejected top strip from variant C is not implemented.
-- Live path, state captures and sanitized GIF are audited under task 4.6; until then this file
-  records reference parity from code/tests, not a visual pass.
-
-## Live inspection blocker (2026-12-30)
-
-An isolated dev-host attempt used throwaway `DSH_HOME`/`DSH_DEV_HOME` directories under `%TEMP%`
-and Microsoft Edge (the only permitted browser), first with the setup bundle and then with
-`--plugin plugin-openspec`. The Host life-line route returned HTTP 200 with `specFlow: true`
-for the test session in a temporary OpenSpec workspace, but the dev Web page did not mount the
-OpenSpec client bundle (`document.body` contained no `.dsh-openspec-lifeline`; resource entries
-showed no plugin client load) and no approved state could be captured. No screenshots or GIF from
-the final tree were produced, the narrow life-line layout was not visually inspected, and visual
-PASS is blocked. This is an environment/tooling blocker for the required live/GIF evidence, not a
-claim that the automated state tests fail.
+- The live audit found no remaining approved-state visual gaps after the two fixes above; the
+  missing model credential card is an audit-environment condition, not an OpenSpec UI state.
