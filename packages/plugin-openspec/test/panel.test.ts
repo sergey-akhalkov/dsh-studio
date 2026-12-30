@@ -5282,7 +5282,8 @@ describe('OpenSpec panel snapshot paint', () => {
       return response(listBody())
     })
     vi.stubGlobal('fetch', fetchMock)
-    const first = mount(RootBody as never, rootBodyProps() as never)
+    const firstTab = fakeTab(ROOT_ADDRESS)
+    const first = mount(RootBody as never, rootBodyProps({ tab: firstTab.tab }) as never)
     const secondTab = fakeTab(ROOT_ADDRESS)
     const second = mount(
       RootBody as never,
@@ -5322,13 +5323,15 @@ describe('OpenSpec panel snapshot paint', () => {
     capability.render()
     expect(restReads).toBe(1)
 
-    // The archive lands outside the panel; the page observes the new workspace version.
+    // The archive lands outside the panel; the first session's Refresh sees the new version.
     archived = true
     version = 1
-    invalidateWorkspaceReads('w', 1)
-    notifyAdmissionChanged('s1', 'w')
+    firstTab.commands[0]?.refresh?.()
     await settle()
     first.render()
+    second.render()
+    capability.render()
+    await settle()
     second.render()
     capability.render()
     // The preloaded Archive and the capability history re-read without a switch.
@@ -5353,6 +5356,62 @@ describe('OpenSpec panel snapshot paint', () => {
     first.destroy()
     second.destroy()
     capability.destroy()
+  })
+
+  it('refreshes a preloaded Specs view when another session sees a newer workspace version', async () => {
+    let version = 0
+    const fetchMock = vi.fn(async (url: string, _init?: { method?: string }) => {
+      const target = String(url)
+      if (target.includes(SPECS_PATH)) {
+        return response({
+          capabilities: version === 0 ? [CAPABILITY_ROWS[0]] : CAPABILITY_ROWS,
+          workspace: 'w',
+          version,
+        })
+      }
+      return response({
+        changes: [],
+        archived: [],
+        counts: { active: 0, archived: 0, capabilities: version === 0 ? 1 : 2 },
+        pending: [],
+        workspace: 'w',
+        version,
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const changesTab = fakeTab(ROOT_ADDRESS)
+    const changes = mount(RootBody as never, rootBodyProps({ tab: changesTab.tab }) as never)
+    const specsTab = fakeTab(ROOT_ADDRESS)
+    const specs = mount(
+      RootBody as never,
+      rootBodyProps({ sessionId: 's2', initialSegment: 'specs', tab: specsTab.tab }) as never,
+    )
+    changes.render()
+    specs.render()
+    await settle()
+    changes.render()
+    specs.render()
+    const specsText = (): string => textOf(RootView(viewProps(specs.tree, RootView) as never))
+    expect(specsText()).toContain('admin-indicator')
+    expect(specsText()).not.toContain('openspec-panel')
+
+    // An external spec sync advances the version; the Changes session's Refresh
+    // discovers it and the preloaded Specs view re-reads without a segment switch.
+    version = 1
+    changesTab.commands[0]?.refresh?.()
+    await settle()
+    changes.render()
+    specs.render()
+    await settle()
+    specs.render()
+    expect(specsText()).toContain('openspec-panel')
+    expect(
+      fetchMock.mock.calls.some(
+        ([, init]) => (init as { method?: string } | undefined)?.method === 'POST',
+      ),
+    ).toBe(false)
+    changes.destroy()
+    specs.destroy()
   })
 
   it('clears the body as soon as the session loses access', () => {
@@ -7308,10 +7367,9 @@ describe('OpenSpec panel snapshot paint', () => {
       buttonByText(ChangeView(viewProps(second.tree, ChangeView) as never), 'Archive'),
     ).toBeDefined()
 
-    // The change is archived outside the panel; both sessions observe the new version.
+    // The change is archived outside the panel; the first session's Refresh sees the new version.
     archived = true
-    invalidateWorkspaceReads('w', 1)
-    notifyAdmissionChanged('s1', 'w')
+    firstTab.commands[0]?.refresh?.()
     await settle()
     first.render()
     second.render()
@@ -7373,10 +7431,9 @@ describe('OpenSpec panel snapshot paint', () => {
       typed(ChangeView(viewProps(reader.tree, ChangeView) as never), 'MarkdownText')[0]?.props.text,
     ).toBe('# Why')
 
-    // Another change is archived in the same workspace outside the panel.
+    // Another change is archived outside the panel; the writer session's Refresh sees the new version.
     archivedElsewhere = true
-    invalidateWorkspaceReads('w', 1)
-    notifyAdmissionChanged('s1', 'w')
+    writerTab.commands[0]?.refresh?.()
     await settle()
     writer.render()
     reader.render()

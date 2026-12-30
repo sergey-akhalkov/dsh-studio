@@ -1566,14 +1566,8 @@ export class AbsentItemError extends Error {}
 export type BindingNotice =
   | { readonly kind: 'confirmed'; readonly sessionId: string }
   | { readonly kind: 'rebound'; readonly sessionId: string }
-  | {
-      readonly kind: 'advanced'
-      readonly sessionId: string
-      readonly workspace: string
-      readonly version: number
-    }
   | { readonly kind: 'lost'; readonly sessionId: string; readonly message: string }
-  /** A write this page saw: views of its workspace (or of one session) are stale. */
+  /** A newer workspace version was observed: views of its workspace are stale. */
   | {
       readonly kind: 'invalidated'
       readonly sessionId: string
@@ -1764,10 +1758,10 @@ export function confirmedSnapshot<T>(sessionId: string, view: ReadView): T | und
 }
 
 /**
- * Drop every page-memory value of one workspace after this page archived a
- * change there, so a later mount cannot paint the pre-archive rows. The known
- * version advances only to the version the Host reported: inventing one would
- * make every later reply look obsolete.
+ * Drop every page-memory value of one workspace when any read sees a newer Host
+ * version, so no later mount paints superseded rows. The known version advances
+ * only to the version the Host reported: inventing one would make every later
+ * reply look obsolete.
  */
 export function invalidateWorkspaceReads(workspace: string, version?: number): void {
   const prefix = `${workspace}\u0000`
@@ -1902,23 +1896,12 @@ function applyBinding(
 }
 
 /**
- * The session's current root no longer matches the binding this panel painted
- * (the Host refused a write for another workspace): drop the permission and
- * every mounted view before the next read confirms the real root.
- */
-export function rebindSession(sessionId: string): void {
-  bindingGenerations.set(sessionId, bindingGeneration(sessionId) + 1)
-  sessionBindings.delete(sessionId)
-  notifyBinding({ kind: 'rebound', sessionId })
-}
-
-/**
  * One panel read. The Host returns `{ error }` for every failure, exactly like
  * the change-list route, so the message reaches the panel unchanged.
  * A response that carries the Host-issued workspace identity records it and the
  * value under that identity; a path or session id never establishes either.
  * A response that belongs to a binding this page already left is discarded, and
- * one older than a write this page saw is read again instead of painted.
+ * one older than a newer workspace version this page saw is read again.
  */
 async function request<T>(
   sessionId: string,
@@ -1931,6 +1914,7 @@ async function request<T>(
   decode: (body: Record<string, unknown>) => T | undefined,
   store = true,
   stale?: { readonly version: number; readonly count: number },
+  announce = true,
 ): Promise<T> {
   const generation = bindingGeneration(sessionId)
   // Only a connection that holds this session may grant paint permission; a
@@ -1981,13 +1965,26 @@ async function request<T>(
         `${failure}: the Host kept returning an older workspace version than this page already saw.`,
       )
     }
-    return request(sessionId, view, item, archived, path, failure, notUnderstood, decode, store, {
-      version,
-      count: (stale?.count ?? 0) + 1,
-    })
+    return request(
+      sessionId,
+      view,
+      item,
+      archived,
+      path,
+      failure,
+      notUnderstood,
+      decode,
+      store,
+      { version, count: (stale?.count ?? 0) + 1 },
+      announce,
+    )
   }
   if (version !== undefined && (knownVersion === undefined || version > knownVersion)) {
     workspaceVersions.set(workspace, version)
+    if (knownVersion !== undefined) {
+      invalidateWorkspaceReads(workspace, version)
+      if (announce) notifyBinding({ kind: 'invalidated', sessionId, workspace, version })
+    }
   }
   if (store) lastReads.set(readKey(workspace, view, item, archived), value)
   return value
@@ -2418,6 +2415,8 @@ export async function requestActiveRow(
     'The OpenSpec change row request failed',
     'The OpenSpec change row response was not understood.',
     decodeActiveRow,
+    false,
+    undefined,
     false,
   )
 }

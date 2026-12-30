@@ -2312,7 +2312,8 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
       reload()
     },
     invalidated() {
-      if (!started.current) return
+      // A read in flight re-checks itself against the newer version.
+      if (!started.current || busy.current) return
       // Another view archived or changed this workspace: drop retained parts
       // and recheck active-family membership, so a removed change shows its
       // refusal instead of a stale card and Archive action.
@@ -2926,11 +2927,6 @@ export function RootBody(props: RootBodyProps): ReactNode {
               ? notice.sessionId === sessionId
               : notice.workspace === workspaceOf(sessionId)
           if (mine) refreshRow(notice.name, false)
-          return
-        }
-        if (notice.kind === 'advanced') {
-          if (notice.sessionId !== sessionId || notice.workspace !== workspaceOf(sessionId)) return
-          reloadForNewerVersion({ workspace: notice.workspace, version: notice.version })
           return
         }
         if (notice.kind === 'confirmed') return
@@ -6371,17 +6367,6 @@ export const PANEL_CSS = `
   gap: 4px;
   margin-left: auto;
   min-width: 0;
-}
-.dsh-openspec-change-body .dsh-openspec-action-refusal {
-  flex: none;
-}
-.dsh-openspec-action-refusal {
-  flex: 1 1 160px;
-  min-width: 0;
-  margin: 0;
-  font: var(--dsw-font-xxs-12);
-  color: var(--dsw-alias-state-error-primary);
-  overflow-wrap: anywhere;
 }
 .dsh-openspec-commit {
   display: inline-flex;
