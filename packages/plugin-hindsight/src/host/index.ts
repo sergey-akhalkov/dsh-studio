@@ -102,6 +102,8 @@ export type { ArchiveEntries } from './export-zip.js'
 export { packArchive, unpackArchive } from './export-zip.js'
 export * from './runtime-manager.js'
 export * from './supervisor.js'
+export * from './effective-config.js'
+export * from './gateway.js'
 
 /**
  * Hindsight memory plugin: delegates the whole memory lifecycle (seeding,

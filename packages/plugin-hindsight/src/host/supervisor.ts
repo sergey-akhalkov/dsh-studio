@@ -66,6 +66,8 @@ export interface HindsightSupervisorOptions {
   readonly mode: HindsightMode
   readonly port: number
   readonly runtimeVersion?: string
+  /** Staged runtime generation directory containing the venv. */
+  readonly runtimeDirectory?: string
   readonly processCommand?: string
   readonly processArgs?: readonly string[]
   readonly launcher?: ProcessLauncher
@@ -103,10 +105,6 @@ export const MEMORY_PROVIDER_CREDENTIAL = 'provider-credential'
 export const MEMORY_PROVIDER_QUOTA = 'provider-quota'
 
 const LOOPBACK_HOST = '127.0.0.1'
-
-function executableName(platform: NodeJS.Platform): string {
-  return platform === 'win32' ? 'python.exe' : 'python'
-}
 
 function defaultProcessLauncher(): ProcessLauncher {
   return {
@@ -181,9 +179,11 @@ function parseVersionBody(text: string): string | undefined {
     if (
       typeof parsed === 'object' &&
       parsed !== null &&
-      typeof (parsed as { version?: unknown }).version === 'string'
+      (typeof (parsed as { version?: unknown }).version === 'string' ||
+        typeof (parsed as { api_version?: unknown }).api_version === 'string')
     ) {
-      return (parsed as { version: string }).version
+      return ((parsed as { version?: string }).version ??
+        (parsed as { api_version?: string }).api_version) as string
     }
     if (typeof parsed === 'string') return parsed
   } catch {
@@ -475,32 +475,47 @@ export class HindsightSupervisor {
   }
 
   private processEnvironment(layout: StoreLayout): NodeJS.ProcessEnv {
+    const instanceName =
+      layout.mode === 'standalone'
+        ? 'dsh-hindsight-standalone'
+        : `dsh-hindsight-cluster-${layout.activationId ?? 'activation'}`
     return {
       ...(this.options.env ?? process.env),
       HINDSIGHT_API_HOST: LOOPBACK_HOST,
       HINDSIGHT_API_PORT: String(this.options.port),
+      HINDSIGHT_API_DATABASE_URL: `pg0://${instanceName}?data_dir=${encodeURIComponent(layout.dataDir)}`,
       HINDSIGHT_HOME: layout.homeDir,
       HINDSIGHT_DATA_DIR: layout.dataDir,
+      HINDSIGHT_EMBED_DAEMON_IDLE_TIMEOUT: '0',
       HINDSIGHT_EMBED_IDLE_TIMEOUT_SECONDS: '0',
       HINDSIGHT_API_IDLE_TIMEOUT_SECONDS: '0',
       HINDSIGHT_DISABLE_UPDATE_CHECK: '1',
       HINDSIGHT_EMBED_AUTO_UPDATE: '0',
       HINDSIGHT_AUTO_UPDATE: '0',
+      HINDSIGHT_API_ENABLE_DOCUMENT_EXPORT_API: 'true',
+      HINDSIGHT_API_ENABLE_DOCUMENT_IMPORT_API: 'true',
+      HINDSIGHT_API_WORKER_ENABLED: 'true',
     }
   }
 
   private launchProcess(layout: StoreLayout): void {
+    const runtimeDirectory =
+      this.options.runtimeDirectory ?? join(this.options.rootDir, 'runtime', 'current')
+    const apiExecutable = process.platform === 'win32' ? 'hindsight-api.exe' : 'hindsight-api'
     const command =
       this.options.processCommand ??
       join(
-        this.options.rootDir,
-        'runtimes',
-        'current',
+        runtimeDirectory,
         'venv',
         process.platform === 'win32' ? 'Scripts' : 'bin',
-        executableName(process.platform),
+        apiExecutable,
       )
-    const args = this.options.processArgs ?? ['-m', 'hindsight_api']
+    const args = this.options.processArgs ?? [
+      '--host',
+      LOOPBACK_HOST,
+      '--port',
+      String(this.options.port),
+    ]
     const child = this.launcher.launch({
       command,
       args,

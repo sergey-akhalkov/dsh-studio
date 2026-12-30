@@ -19,6 +19,7 @@
     "./package.json": "./package.json"
   },
   "files": [
+    "README.md",
     "icon.svg",
     "locale/*.json",
     "lib/index.js",

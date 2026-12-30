@@ -10,9 +10,6 @@ export const CLUSTER_ACTIVATION_MARKER = 'activation.json';
 export const MEMORY_PROVIDER_CREDENTIAL = 'provider-credential';
 export const MEMORY_PROVIDER_QUOTA = 'provider-quota';
 const LOOPBACK_HOST = '127.0.0.1';
-function executableName(platform) {
-    return platform === 'win32' ? 'python.exe' : 'python';
-}
 function defaultProcessLauncher() {
     return {
         launch(spec) {
@@ -79,8 +76,10 @@ function parseVersionBody(text) {
         const parsed = JSON.parse(trimmed);
         if (typeof parsed === 'object' &&
             parsed !== null &&
-            typeof parsed.version === 'string') {
-            return parsed.version;
+            (typeof parsed.version === 'string' ||
+                typeof parsed.api_version === 'string')) {
+            return (parsed.version ??
+                parsed.api_version);
         }
         if (typeof parsed === 'string')
             return parsed;
@@ -335,23 +334,38 @@ export class HindsightSupervisor {
         return { ok: true, layout };
     }
     processEnvironment(layout) {
+        const instanceName = layout.mode === 'standalone'
+            ? 'dsh-hindsight-standalone'
+            : `dsh-hindsight-cluster-${layout.activationId ?? 'activation'}`;
         return {
             ...(this.options.env ?? process.env),
             HINDSIGHT_API_HOST: LOOPBACK_HOST,
             HINDSIGHT_API_PORT: String(this.options.port),
+            HINDSIGHT_API_DATABASE_URL: `pg0://${instanceName}?data_dir=${encodeURIComponent(layout.dataDir)}`,
             HINDSIGHT_HOME: layout.homeDir,
             HINDSIGHT_DATA_DIR: layout.dataDir,
+            HINDSIGHT_EMBED_DAEMON_IDLE_TIMEOUT: '0',
             HINDSIGHT_EMBED_IDLE_TIMEOUT_SECONDS: '0',
             HINDSIGHT_API_IDLE_TIMEOUT_SECONDS: '0',
             HINDSIGHT_DISABLE_UPDATE_CHECK: '1',
             HINDSIGHT_EMBED_AUTO_UPDATE: '0',
             HINDSIGHT_AUTO_UPDATE: '0',
+            HINDSIGHT_API_ENABLE_DOCUMENT_EXPORT_API: 'true',
+            HINDSIGHT_API_ENABLE_DOCUMENT_IMPORT_API: 'true',
+            HINDSIGHT_API_WORKER_ENABLED: 'true',
         };
     }
     launchProcess(layout) {
+        const runtimeDirectory = this.options.runtimeDirectory ?? join(this.options.rootDir, 'runtime', 'current');
+        const apiExecutable = process.platform === 'win32' ? 'hindsight-api.exe' : 'hindsight-api';
         const command = this.options.processCommand ??
-            join(this.options.rootDir, 'runtimes', 'current', 'venv', process.platform === 'win32' ? 'Scripts' : 'bin', executableName(process.platform));
-        const args = this.options.processArgs ?? ['-m', 'hindsight_api'];
+            join(runtimeDirectory, 'venv', process.platform === 'win32' ? 'Scripts' : 'bin', apiExecutable);
+        const args = this.options.processArgs ?? [
+            '--host',
+            LOOPBACK_HOST,
+            '--port',
+            String(this.options.port),
+        ];
         const child = this.launcher.launch({
             command,
             args,

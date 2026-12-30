@@ -20,6 +20,8 @@ export type { ArchiveEntries } from './export-zip.js';
 export { packArchive, unpackArchive } from './export-zip.js';
 export * from './runtime-manager.js';
 export * from './supervisor.js';
+export * from './effective-config.js';
+export * from './gateway.js';
 /** Cordis plugin name, equal to the package name. */
 export declare const name = "@dsh-studio/plugin-hindsight";
 /** The official plugin binds the agent lifecycle events. */

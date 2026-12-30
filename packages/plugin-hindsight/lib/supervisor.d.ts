@@ -43,6 +43,8 @@ export interface HindsightSupervisorOptions {
     readonly mode: HindsightMode;
     readonly port: number;
     readonly runtimeVersion?: string;
+    /** Staged runtime generation directory containing the venv. */
+    readonly runtimeDirectory?: string;
     readonly processCommand?: string;
     readonly processArgs?: readonly string[];
     readonly launcher?: ProcessLauncher;
