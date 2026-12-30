@@ -343,7 +343,11 @@ function runGit(args, cwd, buffer = false) {
 /** Plan-input digest of one change at a commit; null when the tree cannot be read. */
 export async function planInputDigestAtCommit(workspace, change, commit) {
     const changeRel = `openspec/changes/${change}`;
-    const list = await runGit(['ls-tree', '-r', '-z', '--name-only', commit, '--', changeRel], workspace);
+    const resolved = await runGit(['rev-parse', '--verify', `${commit}^{commit}`], workspace);
+    if (typeof resolved !== 'string' || resolved.trim() === '')
+        return null;
+    const commitSha = resolved.trim();
+    const list = await runGit(['ls-tree', '-r', '-z', '--name-only', commitSha, '--', changeRel], workspace);
     if (list === null)
         return null;
     const files = new Map();
@@ -356,7 +360,7 @@ export async function planInputDigestAtCommit(workspace, change, commit) {
         const relativePath = path.slice(changeRel.length + 1);
         if (!isPlanInputPath(relativePath))
             continue;
-        const content = await runGit(['show', `${commit}:${path}`], workspace, true);
+        const content = await runGit(['show', `${commitSha}:${path}`], workspace, true);
         if (!(content instanceof Buffer))
             return null;
         files.set(relativePath, content);

@@ -1730,8 +1730,11 @@ window.__ModuleLoader__.load({
       "life.archivePendingStatus": "All tasks are checked; sync the delta specs and archive the change.",
       "life.syncPendingStatus": "Change is archived; spec sync is not confirmed.",
       "life.integrationFindingsStatus": "Integration review returned findings; refresh it before the PR merges.",
+      "life.integrationFindingsMergedStatus": "Integration review returned findings; refresh it for the merged implementation.",
       "life.integrationStaleStatus": "Integration review is stale; refresh it before the PR merges.",
+      "life.integrationStaleMergedStatus": "Integration review is stale; refresh it for the merged implementation.",
       "life.integrationPendingStatus": "Integration review is missing or pending; Verify needs current integration PASS before the PR merges.",
+      "life.integrationPendingMergedStatus": "Integration review is missing or pending; record a current integration PASS for the merged implementation.",
       "life.badge.proposing": "Proposing",
       "life.badge.ready": "Ready to apply",
       "life.badge.applying": "Applying",
@@ -5291,24 +5294,24 @@ window.__ModuleLoader__.load({
       }
       return void 0;
     }
-    function integrationTechnicalWarning(state) {
+    function integrationTechnicalWarning(state, implementationMerged) {
       if (state === "pass") return void 0;
       if (state === "findings") {
         return {
-          statusKey: "life.integrationFindingsStatus",
+          statusKey: implementationMerged ? "life.integrationFindingsMergedStatus" : "life.integrationFindingsStatus",
           badgeKey: "review.findingsState",
           mark: "bad"
         };
       }
       if (state === "stale") {
         return {
-          statusKey: "life.integrationStaleStatus",
+          statusKey: implementationMerged ? "life.integrationStaleMergedStatus" : "life.integrationStaleStatus",
           badgeKey: "life.badge.integrationStale",
           mark: "warn"
         };
       }
       return {
-        statusKey: "life.integrationPendingStatus",
+        statusKey: implementationMerged ? "life.integrationPendingMergedStatus" : "life.integrationPendingStatus",
         badgeKey: "life.badge.integrationPending",
         mark: "warn"
       };
@@ -5342,7 +5345,7 @@ window.__ModuleLoader__.load({
           };
         }
         const reviewWarning2 = reviewTechnicalWarning(change?.review, includeIncomplete);
-        const integrationWarning2 = session.integration === void 0 ? void 0 : integrationTechnicalWarning(session.integration.state);
+        const integrationWarning2 = session.integration === void 0 ? void 0 : integrationTechnicalWarning(session.integration.state, false);
         const warningKeys2 = [
           ...reviewWarning2 === void 0 ? [] : [reviewWarning2.statusKey],
           ...integrationWarning2 === void 0 ? [] : [integrationWarning2.statusKey],
@@ -5389,7 +5392,10 @@ window.__ModuleLoader__.load({
       }
       const stage = LIFE_PHASES.find((phase) => !completed[phase]);
       const reviewWarning = reviewTechnicalWarning(change?.review, includeIncomplete);
-      const integrationWarning = applyDone && (session.integration !== void 0 || !archived) ? integrationTechnicalWarning(session.integration?.state ?? "incomplete") : void 0;
+      const integrationWarning = applyDone && (session.integration !== void 0 || !archived) ? integrationTechnicalWarning(
+        session.integration?.state ?? "incomplete",
+        implementationState === "merged"
+      ) : void 0;
       const technicalKeys = [
         ...reviewWarning === void 0 ? [] : [reviewWarning.statusKey],
         ...integrationWarning === void 0 ? [] : [integrationWarning.statusKey]

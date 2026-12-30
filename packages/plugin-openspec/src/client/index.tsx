@@ -452,9 +452,15 @@ const EN: Record<string, string> = {
   'life.syncPendingStatus': 'Change is archived; spec sync is not confirmed.',
   'life.integrationFindingsStatus':
     'Integration review returned findings; refresh it before the PR merges.',
+  'life.integrationFindingsMergedStatus':
+    'Integration review returned findings; refresh it for the merged implementation.',
   'life.integrationStaleStatus': 'Integration review is stale; refresh it before the PR merges.',
+  'life.integrationStaleMergedStatus':
+    'Integration review is stale; refresh it for the merged implementation.',
   'life.integrationPendingStatus':
     'Integration review is missing or pending; Verify needs current integration PASS before the PR merges.',
+  'life.integrationPendingMergedStatus':
+    'Integration review is missing or pending; record a current integration PASS for the merged implementation.',
   'life.badge.proposing': 'Proposing',
   'life.badge.ready': 'Ready to apply',
   'life.badge.applying': 'Applying',
@@ -5603,24 +5609,33 @@ function reviewTechnicalWarning(
   return undefined
 }
 
-function integrationTechnicalWarning(state: string | undefined): LifeWarning | undefined {
+function integrationTechnicalWarning(
+  state: string | undefined,
+  implementationMerged: boolean,
+): LifeWarning | undefined {
   if (state === 'pass') return undefined
   if (state === 'findings') {
     return {
-      statusKey: 'life.integrationFindingsStatus',
+      statusKey: implementationMerged
+        ? 'life.integrationFindingsMergedStatus'
+        : 'life.integrationFindingsStatus',
       badgeKey: 'review.findingsState',
       mark: 'bad',
     }
   }
   if (state === 'stale') {
     return {
-      statusKey: 'life.integrationStaleStatus',
+      statusKey: implementationMerged
+        ? 'life.integrationStaleMergedStatus'
+        : 'life.integrationStaleStatus',
       badgeKey: 'life.badge.integrationStale',
       mark: 'warn',
     }
   }
   return {
-    statusKey: 'life.integrationPendingStatus',
+    statusKey: implementationMerged
+      ? 'life.integrationPendingMergedStatus'
+      : 'life.integrationPendingStatus',
     badgeKey: 'life.badge.integrationPending',
     mark: 'warn',
   }
@@ -5662,7 +5677,7 @@ function milestoneLifeView(
     const integrationWarning =
       session.integration === undefined
         ? undefined
-        : integrationTechnicalWarning(session.integration.state)
+        : integrationTechnicalWarning(session.integration.state, false)
     const warningKeys = [
       ...(reviewWarning === undefined ? [] : [reviewWarning.statusKey]),
       ...(integrationWarning === undefined ? [] : [integrationWarning.statusKey]),
@@ -5713,7 +5728,10 @@ function milestoneLifeView(
   const reviewWarning = reviewTechnicalWarning(change?.review, includeIncomplete)
   const integrationWarning =
     applyDone && (session.integration !== undefined || !archived)
-      ? integrationTechnicalWarning(session.integration?.state ?? 'incomplete')
+      ? integrationTechnicalWarning(
+          session.integration?.state ?? 'incomplete',
+          implementationState === 'merged',
+        )
       : undefined
   const technicalKeys = [
     ...(reviewWarning === undefined ? [] : [reviewWarning.statusKey]),

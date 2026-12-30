@@ -1333,7 +1333,7 @@ describe('OpenSpec life line component', () => {
     expect(lifeMarksOf(view.tree)).toEqual(['done', 'done', 'done', 'done', 'done', 'done', 'done'])
     text = textOf(view.tree)
     expect(text).toContain('life.doneDoneStatus')
-    expect(text).toContain('life.integrationStaleStatus')
+    expect(text).toContain('life.integrationStaleMergedStatus')
     view.destroy()
   })
 
@@ -1393,7 +1393,7 @@ describe('OpenSpec life line component', () => {
     expect(text).toContain('life.doneDoneStatus')
     expect(text).toContain('life.doneDone')
     expect(text).toContain('life.findingsStatus')
-    expect(text).toContain('life.integrationStaleStatus')
+    expect(text).toContain('life.integrationStaleMergedStatus')
     view.destroy()
 
     const invalidError =
@@ -1551,7 +1551,7 @@ describe('OpenSpec life line component', () => {
     ])
     text = textOf(view.tree)
     expect(text).toContain('life.completeTasksStatus')
-    expect(text).toContain('life.integrationStaleStatus')
+    expect(text).toContain('life.integrationStaleMergedStatus')
     view.destroy()
 
     const unavailableReview = {
@@ -1589,6 +1589,25 @@ describe('OpenSpec life line component', () => {
     expect(button(view.tree, 'review.draft')).toBeUndefined()
     expect(textOf(view.tree)).toContain('life.reviewStatus')
     view.destroy()
+  })
+
+  it('uses post-merge wording for integration warnings after the implementation PR merges', async () => {
+    for (const [integration, key] of [
+      ['stale', 'life.integrationStaleMergedStatus'],
+      ['findings', 'life.integrationFindingsMergedStatus'],
+      ['pending', 'life.integrationPendingMergedStatus'],
+    ] as const) {
+      const view = await renderMilestone(
+        milestoneSnapshot({ plan: 'merged', impl: 'merged', completed: 12, integration }),
+      )
+      expect(textOf(view.tree)).toContain(key)
+      view.destroy()
+    }
+    const openView = await renderMilestone(
+      milestoneSnapshot({ plan: 'merged', impl: 'open', integration: 'findings' }),
+    )
+    expect(textOf(openView.tree)).toContain('life.integrationFindingsStatus')
+    openView.destroy()
   })
 
   it('shows invalid-record diagnostics and legacy fallback without false Done-Done', async () => {

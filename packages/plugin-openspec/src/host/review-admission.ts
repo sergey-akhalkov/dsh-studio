@@ -461,8 +461,11 @@ export async function planInputDigestAtCommit(
   commit: string,
 ): Promise<string | null> {
   const changeRel = `openspec/changes/${change}`
+  const resolved = await runGit(['rev-parse', '--verify', `${commit}^{commit}`], workspace)
+  if (typeof resolved !== 'string' || resolved.trim() === '') return null
+  const commitSha = resolved.trim()
   const list = await runGit(
-    ['ls-tree', '-r', '-z', '--name-only', commit, '--', changeRel],
+    ['ls-tree', '-r', '-z', '--name-only', commitSha, '--', changeRel],
     workspace,
   )
   if (list === null) return null
@@ -474,7 +477,7 @@ export async function planInputDigestAtCommit(
     if (!path.startsWith(`${changeRel}/`)) continue
     const relativePath = path.slice(changeRel.length + 1)
     if (!isPlanInputPath(relativePath)) continue
-    const content = await runGit(['show', `${commit}:${path}`], workspace, true)
+    const content = await runGit(['show', `${commitSha}:${path}`], workspace, true)
     if (!(content instanceof Buffer)) return null
     files.set(relativePath, content)
   }

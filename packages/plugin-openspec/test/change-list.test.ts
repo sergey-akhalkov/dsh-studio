@@ -237,6 +237,10 @@ function mockPlanCommit(
       callback: (error: Error | null, stdout?: string | Buffer) => void,
     ) => {
       const git = args.slice(2)
+      if (git[0] === 'rev-parse') {
+        callback(null, 'abcdef0\n')
+        return
+      }
       if (git[0] === 'ls-files') {
         callback(null, '')
         return
