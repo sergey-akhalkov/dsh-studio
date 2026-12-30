@@ -9,6 +9,11 @@ import {
   parseOperationHistoryArtifact,
 } from './backup-sanitizer.js'
 import {
+  type ConflictMergeResult,
+  type HindsightDocumentMergeApi,
+  reconcileConflictMerge,
+} from './conflict-merge.js'
+import {
   type FollowerMirror,
   GENERATION_MANIFEST_FILE,
   GenerationError,
@@ -298,6 +303,7 @@ export interface ActivationResult {
   readonly historyEntries: number
   readonly webhooks: readonly WebhookRehydrationDiagnostic[]
   readonly postPublish?: PublishGenerationResult
+  readonly mergeOutcomes?: readonly ConflictMergeResult[]
 }
 
 export interface HindsightActivationOptions {
@@ -319,6 +325,20 @@ export interface HindsightActivationOptions {
   readonly quarantineDir?: string
   readonly now?: () => Date
   readonly log?: (line: string) => void
+  readonly mergeApi?: HindsightDocumentMergeApi
+  readonly resolveCommonAncestor?: (
+    loser: {
+      readonly files: ReadonlyMap<string, Uint8Array>
+      readonly manifest: GenerationManifest
+    },
+    winner: {
+      readonly files: ReadonlyMap<string, Uint8Array>
+      readonly manifest: GenerationManifest
+    },
+  ) => Promise<
+    | { readonly files: ReadonlyMap<string, Uint8Array>; readonly manifest: GenerationManifest }
+    | undefined
+  >
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -496,6 +516,10 @@ export class HindsightActivationService {
     }
 
     const quarantined: string[] = []
+    const losers: Array<{
+      files: ReadonlyMap<string, Uint8Array>
+      manifest: GenerationManifest
+    }> = []
     let active: {
       files: ReadonlyMap<string, Uint8Array>
       manifest: GenerationManifest
@@ -519,7 +543,9 @@ export class HindsightActivationService {
           { retainedAt: this.now().toISOString(), archiveFileName: 'generation.zip' },
         )
         quarantined.push(retained.directory)
+        losers.push({ files: candidate.files, manifest: candidate.manifest })
       } else {
+        losers.push({ files: active.files, manifest: active.manifest })
         if (active.source === 'local' && active.queuePath !== undefined) {
           const previousComparison = compareSnapshotFreshness(
             active.manifest.snapshot,
@@ -717,6 +743,8 @@ export class HindsightActivationService {
         }
       }
     }
+    const mergeOutcomes =
+      this.options.mergeApi === undefined ? [] : await this.mergeLosingDocuments(active, losers)
     this.options.log?.(
       `activated ${active.source} generation ${active.manifest.snapshot.generationId} with ${artifact.entries.length} inert operation(s)`,
     )
@@ -731,7 +759,93 @@ export class HindsightActivationService {
       historyEntries: artifact.entries.length,
       webhooks,
       ...(postPublish === undefined ? {} : { postPublish }),
+      ...(mergeOutcomes.length === 0 ? {} : { mergeOutcomes }),
     }
+  }
+
+  private async mergeLosingDocuments(
+    active: {
+      readonly files: ReadonlyMap<string, Uint8Array>
+      readonly manifest: GenerationManifest
+    },
+    losers: ReadonlyArray<{
+      readonly files: ReadonlyMap<string, Uint8Array>
+      readonly manifest: GenerationManifest
+    }>,
+  ): Promise<ConflictMergeResult[]> {
+    const mergeApi = this.options.mergeApi
+    if (mergeApi === undefined) return []
+    const results: ConflictMergeResult[] = []
+    const bankEntries = (
+      files: ReadonlyMap<string, Uint8Array>,
+      folder: string,
+    ): Map<string, Uint8Array> => {
+      const prefix = `banks/${folder}/`
+      const entries = new Map<string, Uint8Array>()
+      for (const [path, bytes] of files) {
+        if (path.startsWith(prefix)) entries.set(path.slice(prefix.length), bytes)
+      }
+      return entries
+    }
+    for (const winnerBank of active.manifest.banks) {
+      const winnerEntries = bankEntries(active.files, winnerBank.folder)
+      for (const loser of losers) {
+        const loserBank = loser.manifest.banks.find((bank) => bank.bankId === winnerBank.bankId)
+        if (loserBank === undefined) continue
+        try {
+          let ancestor:
+            | {
+                readonly files: ReadonlyMap<string, Uint8Array>
+                readonly manifest: GenerationManifest
+              }
+            | undefined
+          if (this.options.resolveCommonAncestor !== undefined) {
+            ancestor = await this.options.resolveCommonAncestor(loser, active)
+          } else {
+            const mirror = this.options.mirror as unknown as {
+              readCommonAncestorGeneration?: (ids: readonly string[]) => Promise<
+                | {
+                    readonly files: ReadonlyMap<string, Uint8Array>
+                    readonly manifest: GenerationManifest
+                  }
+                | undefined
+              >
+            }
+            if (typeof mirror.readCommonAncestorGeneration === 'function') {
+              const winnerAncestors = new Set(active.manifest.snapshot.ancestorIds)
+              const common = loser.manifest.snapshot.ancestorIds.filter((id) =>
+                winnerAncestors.has(id),
+              )
+              if (
+                loser.manifest.snapshot.ancestorIds.includes(active.manifest.snapshot.generationId)
+              ) {
+                common.unshift(active.manifest.snapshot.generationId)
+              }
+              ancestor = await mirror.readCommonAncestorGeneration(common)
+            }
+          }
+          if (ancestor === undefined) continue
+          const ancestorBank = ancestor.manifest.banks.find(
+            (bank) => bank.bankId === winnerBank.bankId,
+          )
+          if (ancestorBank === undefined) continue
+          const outcome = await reconcileConflictMerge({
+            bankId: winnerBank.bankId,
+            loser: bankEntries(loser.files, loserBank.folder),
+            winner: winnerEntries,
+            commonAncestor: bankEntries(ancestor.files, ancestorBank.folder),
+            api: mergeApi,
+            ...(this.options.log === undefined ? {} : { log: this.options.log }),
+          })
+          results.push(outcome)
+        } catch (error) {
+          this.options.log?.(
+            `automatic conflict merge failed for bank ${winnerBank.bankId}: ${error instanceof Error ? error.message : 'unknown error'}`,
+          )
+        }
+      }
+    }
+    return results
   }
 
   /** Re-run webhook attachment after a sidecar delivery arrives or an owner re-enters config. */

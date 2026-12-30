@@ -13,6 +13,7 @@ import {
   GenerationError,
   type GenerationManifest,
   GenerationPublisher,
+  type HindsightActivationOptions,
   HindsightActivationService,
   type HindsightWebhookApi,
   type HindsightWebhookInput,
@@ -101,7 +102,7 @@ function opRow(status: string, id: string) {
     updated_at: '2026-12-30T09:11:00Z',
     completed_at: status === 'pending' || status === 'processing' ? null : '2026-12-30T09:12:00Z',
     error_message: `retrying ${SECRET}`,
-    result_metadata: { safe: 'kept' },
+    result_metadata: { last_response_body: 'kept' },
     worker_id: null,
     claimed_at: null,
     retry_count: 2,
@@ -130,16 +131,20 @@ function opRow(status: string, id: string) {
 function archiveEntries(
   options: {
     document?: string
+    documents?: Array<{ id: string; original_text: string }>
     webhook?: Record<string, unknown>
     operations?: Record<string, unknown>[]
   } = {},
 ): Map<string, Uint8Array> {
+  const documents = options.documents ?? [
+    { id: 'doc-1', original_text: options.document ?? 'memory' },
+  ]
   const manifest = {
     schema_version: 1,
     source_bank_id: 'bank-1',
     exported_at: '2026-12-30T10:00:00Z',
     archive_type: 'bank',
-    document_count: 1,
+    document_count: documents.length,
     fact_count: 1,
     observation_count: 0,
     mental_model_count: 1,
@@ -151,12 +156,16 @@ function archiveEntries(
     includes_history: true,
     scope: { data: true, bank_config: true, history: true },
   }
+  const documentFiles = documents.map(
+    (document, index) =>
+      [
+        `documents/${String(index).padStart(6, '0')}.json`,
+        encoder.encode(JSON.stringify(document)),
+      ] as [string, Uint8Array],
+  )
   return new Map<string, Uint8Array>([
     ['manifest.json', encoder.encode(JSON.stringify(manifest))],
-    [
-      'documents/000000.json',
-      encoder.encode(JSON.stringify({ id: 'doc-1', original_text: options.document ?? 'memory' })),
-    ],
+    ...documentFiles,
     ['observations.json', encoder.encode('[]')],
     ['banks.json', encoder.encode(JSON.stringify([{ bank_id: 'bank-1' }]))],
     ['directives.json', encoder.encode(JSON.stringify([{ id: 'dir-1' }]))],
@@ -184,6 +193,7 @@ async function makeGeneration(
     store?: MemoryCredentialStore
     sidecar?: WebhookDeliverySidecar
     document?: string
+    documents?: Array<{ id: string; original_text: string }>
     webhook?: Record<string, unknown>
     operations?: Record<string, unknown>[]
     parent?: GenerationBuild['snapshot']
@@ -357,6 +367,8 @@ function makeService(
     >
     historyStore?: OperationHistoryStore
     publisher?: GenerationPublisher
+    mergeApi?: HindsightActivationOptions['mergeApi']
+    resolveCommonAncestor?: HindsightActivationOptions['resolveCommonAncestor']
   } = {},
 ) {
   const runtime = options.runtime ?? new FakeRuntime()
@@ -377,6 +389,10 @@ function makeService(
     ...(options.localCandidates === undefined ? {} : { localCandidates: options.localCandidates }),
     ...(options.historyStore === undefined ? {} : { historyStore: options.historyStore }),
     ...(options.publisher === undefined ? {} : { publisher: options.publisher }),
+    ...(options.mergeApi === undefined ? {} : { mergeApi: options.mergeApi }),
+    ...(options.resolveCommonAncestor === undefined
+      ? {}
+      : { resolveCommonAncestor: options.resolveCommonAncestor }),
   })
   return { service, runtime, webhookApi }
 }
@@ -484,6 +500,85 @@ describe('Hindsight activation and restore', () => {
     expect(h.webhookApi.updated).toHaveLength(1)
     expect(h.runtime.queueRows).toHaveLength(0)
     expect(h.runtime.instanceIds[0]).not.toBe(h.runtime.instanceIds[1])
+  })
+
+  it('merges unique losing documents after readiness and keeps activation ready when the merge fails', async () => {
+    const root = tempDir()
+    const ancestor = await makeGeneration({ document: 'shared memory' })
+    const remote = await makeGeneration({ document: 'remote winner', mutationCount: 2 })
+    const local = await makeGeneration({
+      documents: [
+        { id: 'doc-1', original_text: 'shared memory' },
+        { id: 'doc-extra', original_text: 'only on the losing PC' },
+      ],
+      mutationCount: 1,
+    })
+    const imported: Array<{
+      bankId: string
+      documentConflict: string
+      documents: string[]
+    }> = []
+    const mergeApi = {
+      async importDocuments(input: {
+        readonly bankId: string
+        readonly archive: Uint8Array
+        readonly documentConflict: 'skip'
+      }) {
+        const entries = unpackArchive(input.archive)
+        const documents = [...entries.keys()]
+          .filter((path) => path.startsWith('documents/'))
+          .map(
+            (path) =>
+              (JSON.parse(new TextDecoder().decode(entries.get(path))) as { id: string }).id,
+          )
+        imported.push({
+          bankId: input.bankId,
+          documentConflict: input.documentConflict,
+          documents,
+        })
+        return { documentsImported: documents.length }
+      },
+    }
+    const localCandidate = {
+      files: local.build.files,
+      manifest: local.build.manifest,
+      queuePath: join(root, 'local-queue'),
+    }
+    const h = makeService(root, remote.build, {
+      mergeApi,
+      resolveCommonAncestor: async () => ancestor.build,
+      localCandidates: async () => [localCandidate],
+    })
+    const result = await h.service.activate()
+    expect(result.status).toBe('ready')
+    expect(result.source).toBe('remote')
+    expect(result.quarantinedLocalGenerations).toHaveLength(1)
+    expect(result.mergeOutcomes).toEqual([
+      expect.objectContaining({
+        status: 'merged',
+        documentIds: ['doc-extra'],
+        importedDocuments: 1,
+      }),
+    ])
+    expect(imported).toEqual([
+      { bankId: 'bank-1', documentConflict: 'skip', documents: ['doc-extra'] },
+    ])
+
+    const failing = makeService(tempDir(), remote.build, {
+      mergeApi: {
+        async importDocuments() {
+          throw new Error('merge endpoint down')
+        },
+      },
+      resolveCommonAncestor: async () => ancestor.build,
+      localCandidates: async () => [localCandidate],
+    })
+    const failedMerge = await failing.service.activate()
+    expect(failedMerge.status).toBe('ready')
+    expect(failing.runtime.gatewayOpen).toBe(true)
+    expect(failedMerge.mergeOutcomes).toEqual([
+      expect.objectContaining({ status: 'failed', error: 'merge endpoint down' }),
+    ])
   })
 
   it('rehydrates a later sidecar delivery and owner re-entry without rewriting memory', async () => {

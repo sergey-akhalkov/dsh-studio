@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { CapabilityFailoverController, } from '@dsh-studio/mesh-core';
 import { ClusterError } from './cluster.js';
-import { isPluginSettingsNamespace, pluginSettingsProofBinding, validatePluginSettingsUpdate, } from './plugin-settings.js';
+import { isPluginSettingsNamespace, pluginInitializationSettingsProofBinding, pluginSettingsProofBinding, validatePluginSettingsUpdate, } from './plugin-settings.js';
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -300,8 +300,14 @@ export class ClusterPluginService {
         if (input.expectedRevision !== currentRevision) {
             throw new ClusterError('conflict', 'plugin settings revision is stale');
         }
-        const binding = pluginSettingsProofBinding(base.clusterId, subject, base.nodeId);
         const proof = input.proof;
+        const initializationProof = typeof proof === 'object' &&
+            proof !== null &&
+            proof.action === 'hindsight.initialize' &&
+            typeof proof.nonce === 'string';
+        const binding = initializationProof
+            ? pluginInitializationSettingsProofBinding(base.clusterId, subject, base.nodeId, proof.nonce)
+            : pluginSettingsProofBinding(base.clusterId, subject, base.nodeId);
         if (typeof proof !== 'object' ||
             proof === null ||
             proof.action !== binding.action ||

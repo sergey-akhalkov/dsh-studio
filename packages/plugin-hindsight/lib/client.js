@@ -453,6 +453,37 @@ window.__ModuleLoader__.load({
         }
       };
     }
+    var FOCUSABLE_SELECTOR = "a[href],button,input,select,textarea,[tabindex]";
+    function modalFocusables(container) {
+      return Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter((element) => {
+        if (element.disabled === true || element.hidden === true) return false;
+        const attribute = element.getAttribute?.bind(element);
+        if (attribute?.("aria-hidden") === "true" || attribute?.("hidden") !== null) return false;
+        const tabIndex = attribute?.("tabindex");
+        if (tabIndex !== null && tabIndex !== void 0 && Number(tabIndex) < 0) return false;
+        return typeof element.focus === "function";
+      });
+    }
+    function trapModalKeyDown(event, container, dialog, active) {
+      if (event.key !== "Tab") return false;
+      const focusables = modalFocusables(container);
+      if (focusables.length === 0) {
+        event.preventDefault?.();
+        dialog.focus?.({ preventScroll: true });
+        return true;
+      }
+      const index = active === null ? -1 : focusables.indexOf(active);
+      let next;
+      if (event.shiftKey === true) {
+        next = index <= 0 ? focusables[focusables.length - 1] : void 0;
+      } else {
+        next = index === -1 || index === focusables.length - 1 ? focusables[0] : void 0;
+      }
+      if (next === void 0) return false;
+      event.preventDefault?.();
+      next.focus?.({ preventScroll: true });
+      return true;
+    }
 
     // packages/plugin-hindsight/src/host/settings-rules.ts
     var HINDSIGHT_SETTINGS_SCHEMA_VERSION = 1;
@@ -793,6 +824,7 @@ window.__ModuleLoader__.load({
     .hs-li { margin: 0; padding-left: 18px; font-size: 12.5px; }
     .hs-dialog-layer { position: fixed; inset: 0; z-index: 60; background: var(--dsw-alias-bg-mask-1, rgba(16,24,40,.35)); display: flex; align-items: center; justify-content: center; padding: 16px; }
     .hs-dialog { box-sizing: border-box; width: min(560px, 100%); max-height: calc(100vh - 32px); overflow: auto; border: 1px solid var(--dsw-alias-border-l2, #d0d5dd); border-radius: var(--dsw-radius-lg, 12px); background: var(--dsw-alias-bg-layer-2, #fff); box-shadow: var(--dsw-elevation-prominent, 0 12px 32px rgba(0,0,0,.2)); padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+    .hs-dialog:focus { outline: none; }
     .hs-dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
     .hs-dialog-head h2 { margin: 0; font-size: 15px; }
     .hs-cred-row { border: 1px solid var(--dsw-alias-border-l2, #d0d5dd); border-radius: var(--dsw-radius-md, 8px); padding: 10px; display: flex; flex-direction: column; gap: 8px; }
@@ -928,17 +960,75 @@ window.__ModuleLoader__.load({
         ] }) : null
       ] });
     }
+    var openDialogs = [];
+    function ModalSurface(props) {
+      const dialog = (0, import_react.useRef)(null);
+      (0, import_react.useEffect)(() => {
+        const element = dialog.current;
+        if (element === null || typeof document === "undefined") return;
+        const active = document.activeElement;
+        const opener = active !== null && active !== document.body && active !== document.documentElement ? active : openDialogs.at(-1) ?? null;
+        openDialogs.push(element);
+        element.focus?.({ preventScroll: true });
+        return () => {
+          const index = openDialogs.lastIndexOf(element);
+          if (index >= 0) openDialogs.splice(index, 1);
+          const top = openDialogs.at(-1);
+          if (top !== void 0) {
+            top.focus?.({ preventScroll: true });
+          } else if (opener !== null && opener.isConnected !== false) {
+            try {
+              opener.focus?.({ preventScroll: true });
+            } catch {
+            }
+          }
+        };
+      }, []);
+      return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+        "div",
+        {
+          className: "hs-dialog-layer",
+          style: props.zIndex === void 0 ? void 0 : { zIndex: props.zIndex },
+          ...props.inactive === true ? { inert: true, "aria-hidden": true } : {},
+          children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            "section",
+            {
+              ref: dialog,
+              className: "hs-dialog",
+              role: "dialog",
+              "aria-modal": "true",
+              "aria-labelledby": props.labelledBy,
+              ...props.describedBy === void 0 ? {} : { "aria-describedby": props.describedBy },
+              tabIndex: -1,
+              onKeyDown: (event) => {
+                if (event.key === "Escape") {
+                  if (props.onEscape !== void 0) {
+                    event.preventDefault?.();
+                    props.onEscape();
+                  }
+                  return;
+                }
+                const element = dialog.current;
+                if (element === null) return;
+                const active = typeof document === "undefined" ? null : document.activeElement;
+                trapModalKeyDown(event, element, element, active);
+              },
+              children: props.children
+            }
+          )
+        }
+      );
+    }
     function CredentialDialog(props) {
       const { state, credentials, t, actions } = props;
       const readOnly = state.status?.readOnly === true;
       const busy = state.credentialBusy || state.owner !== void 0 && state.owner.operation === "credential.write" && state.owner.state !== "failed" && state.owner.state !== "denied" && state.owner.state !== "cancelled" && state.owner.state !== "expired";
-      return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "hs-dialog-layer", children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
-        "section",
+      return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+        ModalSurface,
         {
-          className: "hs-dialog",
-          role: "dialog",
-          "aria-modal": "true",
-          "aria-labelledby": "hs-credentials-title",
+          labelledBy: "hs-credentials-title",
+          inactive: props.inactive,
+          onEscape: busy ? void 0 : () => actions.closeCredentials(),
           children: [
             /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "hs-dialog-head", children: [
               /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", { id: "hs-credentials-title", children: t("Open credentials") }),
@@ -997,7 +1087,7 @@ window.__ModuleLoader__.load({
             ] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "hs-muted", children: t("Standalone local settings do not require owner approval.") })
           ]
         }
-      ) });
+      );
     }
     function OwnerDialog(props) {
       const { owner, t, actions } = props;
@@ -1007,17 +1097,13 @@ window.__ModuleLoader__.load({
       const isCredential = owner.operation === "credential.write";
       const terminal = !waiting;
       const errorMessage = owner.error?.message ?? (owner.state === "denied" ? t("Owner denied this request. Nothing was changed.") : owner.state === "cancelled" ? t("Owner confirmation was cancelled. Nothing was changed.") : owner.state === "expired" ? t("Owner confirmation expired. Start a new confirmation to try again.") : void 0);
-      return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "hs-dialog-layer", style: { zIndex: 70 }, children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
-        "section",
+      return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+        ModalSurface,
         {
-          className: "hs-dialog",
-          role: "dialog",
-          "aria-modal": "true",
-          "aria-labelledby": "hs-owner-title",
-          "aria-describedby": "hs-owner-summary",
-          onKeyDown: (event) => {
-            if (event.key === "Escape" && waiting && !applying) actions.cancelOwnerApproval();
-          },
+          labelledBy: "hs-owner-title",
+          describedBy: "hs-owner-summary",
+          zIndex: 70,
+          onEscape: waiting && !applying ? () => actions.cancelOwnerApproval() : void 0,
           children: [
             /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "hs-dialog-head", children: [
               /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", { id: "hs-owner-title", children: t("Owner confirmation") }),
@@ -1076,7 +1162,7 @@ window.__ModuleLoader__.load({
             ] })
           ]
         }
-      ) });
+      );
     }
     function StatusCardView(props) {
       const { status, state, t, actions } = props;
@@ -1498,50 +1584,69 @@ window.__ModuleLoader__.load({
       const actions = defaultActions(props.actions);
       const credentials = state.credentials ?? state.status?.credentials;
       const busy = state.wizardBusy || state.recoveryBusy !== void 0;
+      const modalOpen = state.credentialDialogOpen || state.owner !== void 0;
       return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "hs-settings", children: [
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("style", { children: CSS }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "hs-sr", role: "status", "aria-live": "polite", children: state.notice?.text ?? "" }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", { children: t("Hindsight memory settings") }),
-        state.notice !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
           "div",
           {
-            className: `hs-notice ${state.notice.kind === "ok" ? "ok" : state.notice.kind === "error" ? "error" : ""}`,
-            role: state.notice.kind === "error" ? "alert" : void 0,
-            children: state.notice.text
+            className: "hs-settings-main",
+            ...modalOpen ? { inert: true, "aria-hidden": true } : {},
+            children: [
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "hs-sr", role: "status", "aria-live": "polite", children: state.notice?.text ?? "" }),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", { children: t("Hindsight memory settings") }),
+              state.notice !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                "div",
+                {
+                  className: `hs-notice ${state.notice.kind === "ok" ? "ok" : state.notice.kind === "error" ? "error" : ""}`,
+                  role: state.notice.kind === "error" ? "alert" : void 0,
+                  children: state.notice.text
+                }
+              ) : null,
+              state.status === void 0 ? state.statusLoading || state.statusError === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "hs-card", role: "status", "aria-live": "polite", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "hs-spinner", "aria-hidden": "true" }),
+                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { children: t("Checking memory status\u2026") })
+              ] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "hs-card", "data-state": "unavailable", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime.jsx)(StatusPill, { kind: "err", text: t("Unavailable") }),
+                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", { children: t("Memory status is unavailable") }),
+                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "hs-error", role: "alert", children: state.statusError.message }),
+                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "hs-row", children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", className: "hs-btn", onClick: () => actions.retry(), children: t("Retry") }) })
+              ] }) : state.wizardOpen ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                WizardView,
+                {
+                  state,
+                  status: state.status,
+                  credentials,
+                  t,
+                  actions
+                }
+              ) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+                /* @__PURE__ */ (0, import_jsx_runtime.jsx)(StatusCardView, { status: state.status, state, t, actions }),
+                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", { className: "hs-muted", children: [
+                  t("Runtime"),
+                  ": ",
+                  state.status.runtimeVersion ?? "\u2014",
+                  " \xB7 ",
+                  t("Health"),
+                  ":",
+                  " ",
+                  state.status.health ?? "\u2014"
+                ] })
+              ] }),
+              busy && !state.owner ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "hs-muted", role: "status", children: t("Working\u2026") }) : null
+            ]
           }
-        ) : null,
-        state.status === void 0 ? state.statusLoading || state.statusError === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "hs-card", role: "status", "aria-live": "polite", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "hs-spinner", "aria-hidden": "true" }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { children: t("Checking memory status\u2026") })
-        ] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "hs-card", "data-state": "unavailable", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(StatusPill, { kind: "err", text: t("Unavailable") }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", { children: t("Memory status is unavailable") }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "hs-error", role: "alert", children: state.statusError.message }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "hs-row", children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", className: "hs-btn", onClick: () => actions.retry(), children: t("Retry") }) })
-        ] }) : state.wizardOpen ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-          WizardView,
+        ),
+        state.credentialDialogOpen ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          CredentialDialog,
           {
             state,
-            status: state.status,
             credentials,
             t,
-            actions
+            actions,
+            inactive: state.owner !== void 0
           }
-        ) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(StatusCardView, { status: state.status, state, t, actions }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", { className: "hs-muted", children: [
-            t("Runtime"),
-            ": ",
-            state.status.runtimeVersion ?? "\u2014",
-            " \xB7 ",
-            t("Health"),
-            ":",
-            " ",
-            state.status.health ?? "\u2014"
-          ] })
-        ] }),
-        busy && !state.owner ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "hs-muted", role: "status", children: t("Working\u2026") }) : null,
-        state.credentialDialogOpen ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CredentialDialog, { state, credentials, t, actions }) : null,
+        ) : null,
         state.owner !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(OwnerDialog, { owner: state.owner, t, actions }) : null
       ] });
     }
@@ -1577,15 +1682,13 @@ window.__ModuleLoader__.load({
         retryOwner: () => void store.retryOwner(),
         cancelOwner: () => {
           store.setOwnerDismissed();
-          restoreFocus();
         },
         cancelOwnerApproval: () => void store.cancelOwnerApproval(),
         openCredentials: () => {
-          rememberFocus();
           store.openCredentialDialog();
         },
         closeCredentials: () => {
-          void store.closeCredentialDialog().then(restoreFocus);
+          void store.closeCredentialDialog();
         },
         beginCredentialEdit: (kind) => store.beginCredentialEdit(kind),
         cancelCredentialEdit: () => store.cancelCredentialEdit(),

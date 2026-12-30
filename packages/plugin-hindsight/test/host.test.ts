@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -59,6 +59,10 @@ class FakeCredentials {
     this.env.set(reference, value)
   }
 
+  get(reference: string) {
+    return this.env.get(reference)
+  }
+
   async describeRecord(key: string) {
     return { configured: this.records.has(key), writable: true }
   }
@@ -79,6 +83,183 @@ class FakeCredentials {
     const next = await mutate(this.records.get(key))
     if (next !== undefined) this.records.set(key, next)
     return next
+  }
+}
+
+interface FakeSecretDescriptor {
+  readonly secretId: string
+  readonly revision: number
+  readonly digest: string
+  readonly required: boolean
+  readonly exportable: boolean
+  readonly updatedAt: number
+  readonly updatedBy: string
+}
+
+class FakeSecrets {
+  readonly published: Array<{
+    readonly secretId: string
+    readonly value: string
+    readonly required?: boolean
+    readonly exportable?: boolean
+  }> = []
+  readonly descriptors = new Map<string, FakeSecretDescriptor>()
+  syncCalls = 0
+
+  addDescriptor(secretId: string, required = false): FakeSecretDescriptor {
+    const descriptor = {
+      secretId,
+      revision: 1,
+      digest: 'synthetic-digest',
+      required,
+      exportable: true,
+      updatedAt: 1000,
+      updatedBy: 'pc-1',
+    }
+    this.descriptors.set(secretId, descriptor)
+    return descriptor
+  }
+
+  async publishSecret(input: {
+    readonly secretId: string
+    readonly value: string
+    readonly required?: boolean
+    readonly exportable?: boolean
+  }): Promise<FakeSecretDescriptor> {
+    this.published.push(input)
+    const descriptor = {
+      ...this.addDescriptor(input.secretId, input.required ?? false),
+      exportable: input.exportable ?? true,
+      revision: (this.descriptors.get(input.secretId)?.revision ?? 0) + 1,
+    }
+    this.descriptors.set(input.secretId, descriptor)
+    return descriptor
+  }
+
+  async secretReadiness(
+    requests: readonly { readonly secretId: string; readonly required: boolean }[],
+  ) {
+    const entries = requests.map((request) => {
+      const descriptor = this.descriptors.get(request.secretId)
+      return {
+        ...request,
+        state: descriptor === undefined ? ('missing' as const) : ('ready' as const),
+        ...(descriptor === undefined
+          ? {}
+          : { revision: descriptor.revision, digest: descriptor.digest }),
+      }
+    })
+    const requiredReady = entries
+      .filter((entry) => entry.required)
+      .every((entry) => entry.state === 'ready')
+    return {
+      requiredReady,
+      coreReady: requiredReady,
+      allReady: entries.every((entry) => entry.state === 'ready'),
+      degraded: false,
+      entries,
+    }
+  }
+
+  async syncSecrets(): Promise<void> {
+    this.syncCalls += 1
+  }
+
+  listSecrets(): FakeSecretDescriptor[] {
+    return [...this.descriptors.values()]
+  }
+
+  getSecretDescriptor(secretId: string): FakeSecretDescriptor | undefined {
+    return this.descriptors.get(secretId)
+  }
+}
+
+function secretCredentialKey(secretId: string): string {
+  return `dsh-studio-remote-agents/secret-${Buffer.from(secretId, 'utf8').toString('base64url')}`
+}
+
+function fakeCluster(options: { configured?: boolean; settings?: unknown } = {}) {
+  const state: {
+    configured: boolean
+    clusterId: string
+    nodeId: string
+    role: string
+    leaderId: string
+    owners: Record<string, { ownerNodeId: string | null; generation: number; mode?: string }>
+    currentWriter: string | null
+    entry: { value: unknown; revision: number } | undefined
+  } = {
+    configured: options.configured ?? true,
+    clusterId: 'home',
+    nodeId: 'pc-1',
+    role: 'voter',
+    leaderId: 'pc-1',
+    owners: {},
+    currentWriter: 'pc-1',
+    entry: options.settings === undefined ? undefined : { value: options.settings, revision: 1 },
+  }
+  const listeners: Array<() => void> = []
+  const unsubscribe = vi.fn()
+  const service = {
+    status: () => ({
+      configured: state.configured,
+      running: true,
+      nodeId: state.nodeId,
+      clusterId: state.clusterId,
+      role: state.role,
+      leaderId: state.leaderId,
+      activeLeader: true,
+      term: 2,
+      commitIndex: 2,
+      quorum: 1,
+      voters: ['pc-1'],
+      workers: [],
+      owners: state.owners,
+    }),
+    getPluginSettings: (namespace: string) =>
+      namespace === 'hindsight-memory' && state.entry !== undefined
+        ? {
+            namespace: 'hindsight-memory',
+            schemaVersion: 1,
+            value: state.entry.value,
+            revision: state.entry.revision,
+            updatedAt: 1000,
+            updatedBy: 'pc-1',
+            proofId: `proof-${state.entry.revision}`,
+          }
+        : undefined,
+    setPluginSettings: async (input: { value: unknown; expectedRevision: number }) => {
+      state.entry = {
+        value: JSON.parse(JSON.stringify(input.value)) as unknown,
+        revision: input.expectedRevision + 1,
+      }
+      return {
+        namespace: 'hindsight-memory',
+        schemaVersion: 1,
+        value: state.entry.value,
+        revision: state.entry.revision,
+        updatedAt: 2000,
+        updatedBy: 'pc-1',
+        proofId: 'proof-new',
+      }
+    },
+    currentWriter: (capability?: string) =>
+      capability === 'memory-writer' ? state.currentWriter : null,
+    callCurrentWriter: async () => ({ status: 200, body: new Uint8Array() }),
+    registerPeerRpc: () => () => undefined,
+    subscribe: (listener: () => void) => {
+      listeners.push(listener)
+      return unsubscribe
+    },
+  }
+  return {
+    state,
+    service,
+    listeners,
+    unsubscribe,
+    setSettings(value: unknown) {
+      state.entry = { value, revision: 1 }
+    },
   }
 }
 
@@ -273,10 +454,239 @@ describe('plugin-hindsight Host entry', () => {
         settingsInitialized: true,
         settingsRevision: 1,
       })
+      const raw = controller as unknown as { backupTimer?: ReturnType<typeof setInterval> }
+      expect(raw.backupTimer).toBeDefined()
+      const firstTimer = raw.backupTimer
+      const second = await controller.workflow.beginOwnerApproval({
+        operation: 'settings.save',
+        settings: {
+          ...VALID_SETTINGS,
+          remote: { ...VALID_SETTINGS.remote, branch: 'second-branch' },
+        },
+        expectedRevision: 1,
+      })
+      broker.approve(second.requestId)
+      await controller.workflow.consumeOwnerApproval(second.requestId)
+      expect(raw.backupTimer).toBeDefined()
+      expect(raw.backupTimer).not.toBe(firstTimer)
       expect(officialState).toBeDefined()
     } finally {
       await controller.dispose()
       for (const dispose of disposers) dispose()
+    }
+  })
+
+  it('keeps cluster gateway ownership explicit, publishes credentials and consumes delivered sidecar secrets', async () => {
+    const root = tempDir()
+    const cluster = fakeCluster()
+    const broker = new FakeOwnerBroker()
+    const secrets = new FakeSecrets()
+    const { ctx, disposers, credentials } = fakeContext({
+      remoteAgentsCluster: cluster.service,
+      remoteAgentsSecrets: secrets,
+      remoteAgentsOwnerApprovals: broker as unknown as HindsightOwnerApprovalPort,
+    })
+    const controller = new HindsightHostController(ctx, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_114,
+      autoStartRuntime: false,
+    })
+    await controller.prepare()
+    try {
+      const raw = controller as unknown as {
+        gatewayAdmitted: boolean
+        gatewayOwnership(): unknown
+        runtimeEnvironment(): Promise<Record<string, string | undefined>>
+        credentialValue(kind: 'llm' | 'git'): Promise<string | undefined>
+        clusterDeps(settings: typeof VALID_SETTINGS): Promise<
+          | {
+              publisher: { options?: { gitEnv?: Record<string, string | undefined> } }
+              mirror: { options?: { gitEnv?: Record<string, string | undefined> } }
+            }
+          | undefined
+        >
+        refreshDeliveredSidecars(): Promise<boolean>
+        publishManifestWebhookSidecars(manifest: unknown): Promise<void>
+        sidecar: {
+          readPayload(): Promise<{
+            deliveries: Record<string, unknown>
+            redactionRegistry: string[]
+          }>
+        }
+      }
+      cluster.state.owners = {
+        'memory-writer': { ownerNodeId: null, generation: 2, mode: 'normal' },
+      }
+      expect(raw.gatewayOwnership()).toBeNull()
+
+      cluster.state.owners = {
+        'memory-writer': { ownerNodeId: 'pc-1', generation: 2, mode: 'normal' },
+      }
+      expect(raw.gatewayOwnership()).toBeNull()
+      const denied = await fetch(`${controller.gatewayUrl}/v1/default/banks/demo/config`)
+      expect(denied.status).toBe(503)
+      expect(await denied.json()).toMatchObject({
+        ok: false,
+        error: { code: 'owner-unavailable' },
+      })
+      raw.gatewayAdmitted = true
+      expect(raw.gatewayOwnership()).toEqual({
+        writerNodeId: 'pc-1',
+        generation: 2,
+        localIsWriter: true,
+      })
+
+      const begin = await controller.workflow.beginOwnerApproval({
+        operation: 'credential.write',
+        credentialKind: 'llm',
+        credentialMode: 'set',
+        revision: 0,
+      })
+      broker.approve(begin.requestId)
+      await controller.workflow.consumeOwnerApproval(begin.requestId, {
+        value: 'sentinel-cluster-llm',
+        expectedOperation: 'credential.write',
+        expectedCredentialKind: 'llm',
+      })
+      expect(credentials.env.get('HINDSIGHT_API_LLM_API_KEY')).toBe('sentinel-cluster-llm')
+      expect(secrets.published).toContainEqual(
+        expect.objectContaining({
+          secretId: 'hindsight-memory/llm-api-key',
+          value: 'sentinel-cluster-llm',
+          required: true,
+          exportable: true,
+        }),
+      )
+      expect(await raw.runtimeEnvironment()).toEqual({
+        HINDSIGHT_API_LLM_PROVIDER: 'deepseek',
+        HINDSIGHT_API_LLM_MODEL: 'deepseek-chat',
+        HINDSIGHT_API_LLM_API_KEY: 'sentinel-cluster-llm',
+      })
+
+      const gitSecretId = 'hindsight-memory/git-access-token'
+      credentials.records.set(secretCredentialKey(gitSecretId), {
+        kind: 'api-key',
+        key: 'sentinel-delivered-git',
+      })
+      expect(await raw.credentialValue('git')).toBe('sentinel-delivered-git')
+      const deps = await raw.clusterDeps(VALID_SETTINGS)
+      expect(deps).toBeDefined()
+      expect(deps?.publisher.options?.gitEnv).toMatchObject({
+        HINDSIGHT_GIT_TOKEN: 'sentinel-delivered-git',
+      })
+      expect(deps?.mirror.options?.gitEnv?.HINDSIGHT_GIT_TOKEN).toBe('sentinel-delivered-git')
+      expect(existsSync(deps?.publisher.options?.gitEnv?.GIT_ASKPASS ?? '')).toBe(true)
+
+      const webhookSecretId = 'hindsight-memory/webhook-wh-ref-1'
+      secrets.addDescriptor(webhookSecretId)
+      const delivery = {
+        version: 1,
+        deliveryRef: 'wh-ref-1',
+        clusterId: 'home',
+        bankId: 'bank-1',
+        webhookId: 'wh-1',
+        url: 'https://hooks.example.test/hook?token=sidecar-query',
+        secret: 'sidecar-secret',
+        httpConfig: {
+          method: 'POST',
+          timeout_seconds: 30,
+          headers: { Authorization: 'Bearer sidecar-auth' },
+          params: {},
+        },
+      }
+      credentials.records.set(secretCredentialKey(webhookSecretId), {
+        kind: 'api-key',
+        key: JSON.stringify(delivery),
+      })
+      expect(await raw.refreshDeliveredSidecars()).toBe(true)
+      expect(secrets.syncCalls).toBeGreaterThan(0)
+      const payload = await raw.sidecar.readPayload()
+      expect(payload.deliveries['wh-ref-1']).toMatchObject({
+        deliveryRef: 'wh-ref-1',
+        clusterId: 'home',
+        bankId: 'bank-1',
+        webhookId: 'wh-1',
+        url: delivery.url,
+        secret: delivery.secret,
+      })
+      for (const sensitive of [
+        delivery.url,
+        delivery.secret,
+        delivery.httpConfig.headers.Authorization,
+      ]) {
+        expect(payload.redactionRegistry).toContain(sensitive)
+      }
+      expect(await raw.refreshDeliveredSidecars()).toBe(false)
+
+      await raw.publishManifestWebhookSidecars({
+        banks: [{ bankId: 'bank-1', webhooks: [{ id: 'wh-1', deliveryRef: 'wh-ref-1' }] }],
+      })
+      const webhookPublished = secrets.published.find((entry) => entry.secretId === webhookSecretId)
+      expect(webhookPublished).toBeDefined()
+      expect(JSON.parse(webhookPublished?.value ?? '{}')).toMatchObject(delivery)
+    } finally {
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
+    }
+  })
+
+  it('persists cluster policy, detaches standalone data, reacts to cluster subscriptions and stops activation on ownership loss', async () => {
+    const root = tempDir()
+    const cluster = fakeCluster({ configured: false })
+    const { ctx, disposers } = fakeContext({ remoteAgentsCluster: cluster.service })
+    const controller = new HindsightHostController(ctx, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_115,
+      autoStartRuntime: false,
+    })
+    await controller.prepare()
+    try {
+      expect(cluster.listeners).toHaveLength(1)
+      mkdirSync(join(root, 'standalone'), { recursive: true })
+      cluster.state.configured = true
+      cluster.listeners[0]?.()
+      await vi.waitFor(() => {
+        expect(existsSync(join(root, 'cluster-configured.json'))).toBe(true)
+        expect(existsSync(join(root, 'standalone', '.dsh-hindsight-cluster-configured'))).toBe(true)
+      })
+
+      cluster.setSettings({
+        ...VALID_SETTINGS,
+        remote: { url: 'https://127.0.0.1:1/memory.git', branch: 'main' },
+      })
+      cluster.state.owners = {
+        'memory-writer': { ownerNodeId: 'pc-2', generation: 3, mode: 'normal' },
+      }
+      const close = vi.fn(async () => undefined)
+      const raw = controller as unknown as {
+        activationAdapter?: unknown
+        activationResult?: unknown
+        runtimeReady: boolean
+        gatewayAdmitted: boolean
+        backupTimer?: ReturnType<typeof setInterval>
+        syncLifecycle(): Promise<void>
+      }
+      raw.activationAdapter = { close }
+      raw.activationResult = { status: 'ready' }
+      raw.runtimeReady = true
+      raw.gatewayAdmitted = true
+      raw.backupTimer = setInterval(() => undefined, 100_000)
+      await raw.syncLifecycle()
+      expect(close).toHaveBeenCalledTimes(1)
+      expect(raw.activationAdapter).toBeUndefined()
+      expect(raw.runtimeReady).toBe(false)
+      expect(raw.gatewayAdmitted).toBe(false)
+      expect(raw.backupTimer).toBeUndefined()
+
+      cluster.state.configured = false
+      expect((await controller.workflow.getStatus()).policy).toBe('cluster')
+      expect(existsSync(join(root, 'cluster-configured.json'))).toBe(true)
+    } finally {
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
+      expect(cluster.unsubscribe).toHaveBeenCalled()
     }
   })
 })

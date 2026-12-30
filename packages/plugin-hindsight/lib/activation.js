@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { OPERATION_HISTORY_ARTIFACT_FILE, parseOperationHistoryArtifact, } from './backup-sanitizer.js';
+import { reconcileConflictMerge, } from './conflict-merge.js';
 import { GENERATION_MANIFEST_FILE, GenerationError, validateGenerationForPublication, } from './export-generations.js';
 import { packArchive } from './export-zip.js';
 import { compareSnapshotFreshness, retainLosingSnapshot, } from './snapshot-version.js';
@@ -293,6 +294,7 @@ export class HindsightActivationService {
             return this.blocked('snapshot-invalid', error instanceof Error ? error.message : 'local unpublished generation failed validation');
         }
         const quarantined = [];
+        const losers = [];
         let active = { files: remote.files, manifest: remote.manifest, source: 'remote' };
         for (const candidate of localCandidates) {
             const comparison = compareSnapshotFreshness(candidate.manifest.snapshot, active.manifest.snapshot);
@@ -303,8 +305,10 @@ export class HindsightActivationService {
                     comparison,
                 }, packArchive(candidate.files), { retainedAt: this.now().toISOString(), archiveFileName: 'generation.zip' });
                 quarantined.push(retained.directory);
+                losers.push({ files: candidate.files, manifest: candidate.manifest });
             }
             else {
+                losers.push({ files: active.files, manifest: active.manifest });
                 if (active.source === 'local' && active.queuePath !== undefined) {
                     const previousComparison = compareSnapshotFreshness(active.manifest.snapshot, candidate.manifest.snapshot);
                     if (previousComparison.winner === 'right') {
@@ -458,6 +462,7 @@ export class HindsightActivationService {
                 };
             }
         }
+        const mergeOutcomes = this.options.mergeApi === undefined ? [] : await this.mergeLosingDocuments(active, losers);
         this.options.log?.(`activated ${active.source} generation ${active.manifest.snapshot.generationId} with ${artifact.entries.length} inert operation(s)`);
         return {
             status: 'ready',
@@ -470,7 +475,66 @@ export class HindsightActivationService {
             historyEntries: artifact.entries.length,
             webhooks,
             ...(postPublish === undefined ? {} : { postPublish }),
+            ...(mergeOutcomes.length === 0 ? {} : { mergeOutcomes }),
         };
+    }
+    async mergeLosingDocuments(active, losers) {
+        const mergeApi = this.options.mergeApi;
+        if (mergeApi === undefined)
+            return [];
+        const results = [];
+        const bankEntries = (files, folder) => {
+            const prefix = `banks/${folder}/`;
+            const entries = new Map();
+            for (const [path, bytes] of files) {
+                if (path.startsWith(prefix))
+                    entries.set(path.slice(prefix.length), bytes);
+            }
+            return entries;
+        };
+        for (const winnerBank of active.manifest.banks) {
+            const winnerEntries = bankEntries(active.files, winnerBank.folder);
+            for (const loser of losers) {
+                const loserBank = loser.manifest.banks.find((bank) => bank.bankId === winnerBank.bankId);
+                if (loserBank === undefined)
+                    continue;
+                try {
+                    let ancestor;
+                    if (this.options.resolveCommonAncestor !== undefined) {
+                        ancestor = await this.options.resolveCommonAncestor(loser, active);
+                    }
+                    else {
+                        const mirror = this.options.mirror;
+                        if (typeof mirror.readCommonAncestorGeneration === 'function') {
+                            const winnerAncestors = new Set(active.manifest.snapshot.ancestorIds);
+                            const common = loser.manifest.snapshot.ancestorIds.filter((id) => winnerAncestors.has(id));
+                            if (loser.manifest.snapshot.ancestorIds.includes(active.manifest.snapshot.generationId)) {
+                                common.unshift(active.manifest.snapshot.generationId);
+                            }
+                            ancestor = await mirror.readCommonAncestorGeneration(common);
+                        }
+                    }
+                    if (ancestor === undefined)
+                        continue;
+                    const ancestorBank = ancestor.manifest.banks.find((bank) => bank.bankId === winnerBank.bankId);
+                    if (ancestorBank === undefined)
+                        continue;
+                    const outcome = await reconcileConflictMerge({
+                        bankId: winnerBank.bankId,
+                        loser: bankEntries(loser.files, loserBank.folder),
+                        winner: winnerEntries,
+                        commonAncestor: bankEntries(ancestor.files, ancestorBank.folder),
+                        api: mergeApi,
+                        ...(this.options.log === undefined ? {} : { log: this.options.log }),
+                    });
+                    results.push(outcome);
+                }
+                catch (error) {
+                    this.options.log?.(`automatic conflict merge failed for bank ${winnerBank.bankId}: ${error instanceof Error ? error.message : 'unknown error'}`);
+                }
+            }
+        }
+        return results;
     }
     /** Re-run webhook attachment after a sidecar delivery arrives or an owner re-enters config. */
     async rehydrateWebhooks() {

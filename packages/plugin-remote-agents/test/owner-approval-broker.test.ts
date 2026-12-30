@@ -15,7 +15,6 @@ import {
   type OwnerApprovalRequestInput,
   ownerApprovalBinding,
 } from '../src/host/owner-approval-broker.js'
-import { pluginSettingsProofBinding } from '../src/host/plugin-settings.js'
 import type {
   OwnerAssertionRequest,
   OwnerVerificationContext,
@@ -23,6 +22,7 @@ import type {
   OwnerVerificationRequestView,
   OwnerVerificationService,
 } from '../src/host/owner-verification.js'
+import { pluginSettingsProofBinding } from '../src/host/plugin-settings.js'
 
 const tempDirs: string[] = []
 afterEach(() => {
@@ -160,7 +160,10 @@ function makeBroker(options: {
       OwnerVerificationService,
       'beginAssertion' | 'getRequest' | 'failRequest' | 'verify'
     >,
-    owners: () => ({ clusterId: options.cluster?.id ?? 'home', owners: options.owners ?? [DEVICE] }),
+    owners: () => ({
+      clusterId: options.cluster?.id ?? 'home',
+      owners: options.owners ?? [DEVICE],
+    }),
     now,
     ...(options.statePath === undefined ? {} : { statePath: options.statePath }),
     ...(options.openBrowser === undefined ? {} : { openBrowser: options.openBrowser }),
@@ -222,10 +225,10 @@ describe('OwnerApprovalBroker', () => {
     expect(handle.url).toContain(handle.requestId)
     expect(JSON.stringify(handle)).not.toContain('proof')
     expect(h.verification.beginInputs).toHaveLength(1)
-    expect(h.verification.beginInputs[0].binding).toEqual({
+    expect(h.verification.beginInputs[0]!.binding).toEqual({
       ...ownerApprovalBinding('home', INITIALIZE),
     })
-    const context: OwnerVerificationContext | undefined = h.verification.beginInputs[0].context
+    const context: OwnerVerificationContext | undefined = h.verification.beginInputs[0]!.context
     expect(context).toEqual({
       title: 'Initialize Hindsight cluster memory',
       detail: 'PC-1 repository and schedule',
@@ -240,15 +243,15 @@ describe('OwnerApprovalBroker', () => {
 
   it('refuses actions outside the allowlist and malformed or secret-bearing requests before the ceremony', () => {
     const h = makeBroker({})
-    expect(() =>
-      h.broker.beginApproval({ ...INITIALIZE, action: 'hindsight.delete' }),
-    ).toThrow(expect.objectContaining({ code: 'owner-action-not-allowed' }))
-    expect(() =>
-      h.broker.beginApproval({ ...INITIALIZE, payloadHash: undefined }),
-    ).toThrow(expect.objectContaining({ code: 'invalid-request' }))
-    expect(() =>
-      h.broker.beginApproval({ ...INITIALIZE, targetNode: '../bad node' }),
-    ).toThrow(ClusterError)
+    expect(() => h.broker.beginApproval({ ...INITIALIZE, action: 'hindsight.delete' })).toThrow(
+      expect.objectContaining({ code: 'owner-action-not-allowed' }),
+    )
+    expect(() => h.broker.beginApproval({ ...INITIALIZE, payloadHash: undefined })).toThrow(
+      expect.objectContaining({ code: 'invalid-request' }),
+    )
+    expect(() => h.broker.beginApproval({ ...INITIALIZE, targetNode: '../bad node' })).toThrow(
+      ClusterError,
+    )
     expect(() =>
       h.broker.beginApproval({ ...INITIALIZE, secretValue: 'sentinel-secret-value' } as never),
     ).toThrow(expect.objectContaining({ code: 'invalid-request' }))
@@ -258,9 +261,9 @@ describe('OwnerApprovalBroker', () => {
         payloadHash: 'secret-derived-hash',
       }),
     ).toThrow(expect.objectContaining({ code: 'invalid-request' }))
-    expect(() =>
-      h.broker.beginApproval({ ...CREDENTIAL, nonce: undefined }),
-    ).toThrow(expect.objectContaining({ code: 'invalid-request' }))
+    expect(() => h.broker.beginApproval({ ...CREDENTIAL, nonce: undefined })).toThrow(
+      expect.objectContaining({ code: 'invalid-request' }),
+    )
     expect(() =>
       h.broker.beginApproval({
         ...CREDENTIAL,
@@ -275,8 +278,8 @@ describe('OwnerApprovalBroker', () => {
     const h = makeBroker({})
     const first = h.broker.beginApproval(CREDENTIAL)
     const second = h.broker.beginApproval({ ...CREDENTIAL, nonce: 'credential-nonce-2' })
-    const firstBinding = h.verification.beginInputs[0].binding
-    const secondBinding = h.verification.beginInputs[1].binding
+    const firstBinding = h.verification.beginInputs[0]!.binding
+    const secondBinding = h.verification.beginInputs[1]!.binding
     expect(firstBinding.action).toBe('hindsight.credential.write')
     expect(firstBinding.targetNode).toBe('pc-1')
     expect(firstBinding.payloadHash).not.toBe(secondBinding.payloadHash)
@@ -308,7 +311,10 @@ describe('OwnerApprovalBroker', () => {
     }
     expect(persisted.schema).toBe(1)
     expect(persisted.consumed).toEqual([
-      expect.objectContaining({ proofId: `proof-${handle.requestId}`, requestId: handle.requestId }),
+      expect.objectContaining({
+        proofId: `proof-${handle.requestId}`,
+        requestId: handle.requestId,
+      }),
     ])
     const text = readFileSync(statePath, 'utf8')
     expect(text).not.toContain('sentinel-secret-value')
@@ -334,9 +340,11 @@ describe('OwnerApprovalBroker', () => {
     const handle = h.broker.beginApproval(INITIALIZE)
     h.verification.approve(handle.requestId, 'bad-signature')
     const operation = vi.fn()
-    await expect(h.broker.authorize(handle.requestId, INITIALIZE, operation)).rejects.toMatchObject({
-      code: 'invalid-proof',
-    })
+    await expect(h.broker.authorize(handle.requestId, INITIALIZE, operation)).rejects.toMatchObject(
+      {
+        code: 'invalid-proof',
+      },
+    )
     expect(operation).not.toHaveBeenCalled()
 
     const good = h.broker.beginApproval(INITIALIZE)
@@ -417,9 +425,11 @@ describe('OwnerApprovalBroker', () => {
     h.verification.approve(handle.requestId)
     cluster.id = 'other-cluster'
     const operation = vi.fn()
-    await expect(h.broker.authorize(handle.requestId, INITIALIZE, operation)).rejects.toMatchObject({
-      code: 'binding-mismatch',
-    })
+    await expect(h.broker.authorize(handle.requestId, INITIALIZE, operation)).rejects.toMatchObject(
+      {
+        code: 'binding-mismatch',
+      },
+    )
     expect(operation).not.toHaveBeenCalled()
   })
 
@@ -444,7 +454,9 @@ describe('OwnerApprovalBroker', () => {
     h.verification.approve(handle.requestId)
     cluster.id = 'other-cluster'
     const operation = vi.fn()
-    await expect(h.broker.authorize(handle.requestId, settingsInput, operation)).rejects.toMatchObject({
+    await expect(
+      h.broker.authorize(handle.requestId, settingsInput, operation),
+    ).rejects.toMatchObject({
       code: 'binding-mismatch',
     })
     expect(operation).not.toHaveBeenCalled()

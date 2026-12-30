@@ -2,11 +2,11 @@ import { describe, expect, it, vi } from 'vitest'
 import { ClusterError } from '../src/host/cluster.js'
 import {
   type ClusterCapabilityOwnership,
+  type ClusterPeerRpcHandler,
   type ClusterPluginHostStatus,
+  ClusterPluginService,
   type ClusterPluginServiceHost,
   type ClusterPluginStatus,
-  ClusterPluginService,
-  type ClusterPeerRpcHandler,
 } from '../src/host/plugin-service.js'
 
 const BASE_STATUS: ClusterPluginHostStatus = {
@@ -54,12 +54,13 @@ function harness(initial: Partial<ClusterPluginHostStatus> = {}) {
     status: () => ({ ...status, voters: [...status.voters], workers: [...status.workers] }),
     authorizePeer: (nodeId) => {
       if (revoked.has(nodeId)) throw new ClusterError('node-revoked', `node ${nodeId} is revoked`)
-      if (!authorized.has(nodeId)) throw new ClusterError('unknown-node', `node ${nodeId} is untrusted`)
+      if (!authorized.has(nodeId))
+        throw new ClusterError('unknown-node', `node ${nodeId} is untrusted`)
       if (nodeId.includes(':')) {
         throw new ClusterError('forbidden', `node ${nodeId} identity mismatch`)
       }
     },
-    requestPeer,
+    requestPeer: requestPeer as unknown as ClusterPluginServiceHost['requestPeer'],
     registerInbound: (method, handler) => {
       registered.set(method, handler)
       const dispose = () => registered.delete(method)
@@ -112,7 +113,7 @@ describe('ClusterPluginService', () => {
 
     h.service.updateCapabilityOwnership(ownership())
     expect(listener).toHaveBeenCalledTimes(3)
-    expect(snapshots[2].owners['memory-writer']).toEqual(ownership())
+    expect(snapshots[2]!.owners['memory-writer']).toEqual(ownership())
 
     dispose()
     h.setStatus({ leaderId: 'pc-1' })
@@ -130,9 +131,19 @@ describe('ClusterPluginService', () => {
 
     expect(h.service.currentWriter('memory-writer')).toBe('pc-2')
     await expect(
-      h.service.callCurrentWriter('memory-writer', 'plugin.hindsight.memory', { op: 'recall' }, { timeoutMs: 500 }),
+      h.service.callCurrentWriter(
+        'memory-writer',
+        'plugin.hindsight.memory',
+        { op: 'recall' },
+        { timeoutMs: 500 },
+      ),
     ).resolves.toEqual({ from: 'peer' })
-    expect(h.requestPeer).toHaveBeenCalledWith('pc-2', 'plugin.hindsight.memory', { op: 'recall' }, 500)
+    expect(h.requestPeer).toHaveBeenCalledWith(
+      'pc-2',
+      'plugin.hindsight.memory',
+      { op: 'recall' },
+      500,
+    )
     expect(handler).not.toHaveBeenCalled()
 
     h.setStatus({ leaderId: 'pc-1', activeLeader: true })
@@ -177,7 +188,14 @@ describe('ClusterPluginService', () => {
     const h = harness()
     const handler = async () => 'ok'
 
-    for (const method of ['', 'recall', 'raft.requestVote', 'remote-agents.lead.open', 'plugin.', 'plugin.only']) {
+    for (const method of [
+      '',
+      'recall',
+      'raft.requestVote',
+      'remote-agents.lead.open',
+      'plugin.',
+      'plugin.only',
+    ]) {
       expect(() => h.service.registerPeerRpc(method, handler)).toThrow(ClusterError)
     }
     expect(() => h.service.registerPeerRpc('plugin.hindsight.memory', null as never)).toThrow(
@@ -185,7 +203,9 @@ describe('ClusterPluginService', () => {
     )
 
     const dispose = h.service.registerPeerRpc('plugin.hindsight.memory', handler)
-    expect(() => h.service.registerPeerRpc('plugin.hindsight.memory', handler)).toThrow(ClusterError)
+    expect(() => h.service.registerPeerRpc('plugin.hindsight.memory', handler)).toThrow(
+      ClusterError,
+    )
     dispose()
     const again = h.service.registerPeerRpc('plugin.hindsight.memory', handler)
     again()

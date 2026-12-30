@@ -78,6 +78,8 @@ export interface GenerationPublisherOptions {
     readonly now?: () => Date;
     readonly maxConflictRetries?: number;
     readonly readSentinels?: () => Promise<readonly string[]>;
+    readonly assertWriter?: () => void;
+    readonly gitEnv?: NodeJS.ProcessEnv;
 }
 export interface PublishGenerationResult {
     readonly status: 'published' | 'unchanged' | 'remote-winner' | 'deferred';
@@ -126,6 +128,7 @@ export interface FollowerMirrorOptions {
     readonly repoDir: string;
     readonly remote: string;
     readonly branch: string;
+    readonly gitEnv?: NodeJS.ProcessEnv;
 }
 /** Read-only follower mirror: fetch updates only, never publishes or pushes. */
 export declare class FollowerMirror {
@@ -140,6 +143,11 @@ export declare class FollowerMirror {
     }>;
     readCurrent(): Promise<{
         commit: string;
+        files: Map<string, Uint8Array>;
+        manifest: GenerationManifest;
+    } | undefined>;
+    /** Resolve the closest fetched ancestor generation for document-only conflict merge. */
+    readCommonAncestorGeneration(ancestorIds: readonly string[]): Promise<{
         files: Map<string, Uint8Array>;
         manifest: GenerationManifest;
     } | undefined>;

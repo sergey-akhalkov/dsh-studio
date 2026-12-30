@@ -71,14 +71,8 @@ import {
   REMOTE_AGENTS_RPC_METHODS,
 } from './network.js'
 import { resolveOwnerOrigin } from './owner-verification.js'
-import {
-  ClusterPluginService,
-  type ClusterPluginHostStatus,
-} from './plugin-service.js'
-import {
-  ClusterSecretProvisioner,
-  type PluginSecretStore,
-} from './plugin-secrets.js'
+import { ClusterSecretProvisioner, type PluginSecretStore } from './plugin-secrets.js'
+import { type ClusterPluginHostStatus, ClusterPluginService } from './plugin-service.js'
 import {
   assertHostAddress,
   ReadModelError,
@@ -682,8 +676,7 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
             )
           }
         },
-        activeLeaderObservation: () =>
-          this.cluster.replicationHost?.leaderObservation?.() ?? null,
+        activeLeaderObservation: () => this.cluster.replicationHost?.leaderObservation?.() ?? null,
         capabilityLastSeen: () => this.readCapabilityLastSeen(),
         saveCapabilityLastSeen: (wallTime) => this.saveCapabilityLastSeen(wallTime),
       },
@@ -1113,13 +1106,9 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
       quorum: status.quorum,
       voters: [...status.voters],
       workers: [...status.workers],
-      ...(replication?.jointWith === undefined
-        ? {}
-        : { jointWith: [...replication.jointWith] }),
+      ...(replication?.jointWith === undefined ? {} : { jointWith: [...replication.jointWith] }),
       lease:
-        lease === null
-          ? null
-          : { term: lease.term, epoch: lease.epoch, leaderId: lease.leaderId },
+        lease === null ? null : { term: lease.term, epoch: lease.epoch, leaderId: lease.leaderId },
     }
   }
 

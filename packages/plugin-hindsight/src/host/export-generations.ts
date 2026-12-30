@@ -78,6 +78,7 @@ const WEBHOOK_MANIFEST_KEYS = new Set([
   'updatedAt',
   'deliveryRef',
 ])
+const WEBHOOK_RESULT_KEYS = new Set(['last_status_code', 'last_response_body', 'last_attempt_at'])
 
 export type GenerationErrorCode =
   | 'invalid-generation'
@@ -276,9 +277,27 @@ export function buildGeneration(input: BuildGenerationOptions): GenerationBuild 
   const operationHistoryBytes = encodeJson(operationHistory)
   files.set(OPERATION_HISTORY_ARTIFACT_FILE, operationHistoryBytes)
   const checksums = snapshotChecksums(files)
-  const contentHash = sha256(
-    JSON.stringify(Object.entries(checksums).sort(([left], [right]) => left.localeCompare(right))),
-  )
+  // Freshness ignores volatile export timestamps; checksums still cover exact archive bytes.
+  const memoryDigests: Array<[string, string]> = []
+  for (const [path, bytes] of [...files.entries()].sort(([left], [right]) =>
+    left.localeCompare(right),
+  )) {
+    if (path.endsWith('/manifest.json')) {
+      try {
+        const parsed = JSON.parse(new TextDecoder().decode(bytes)) as unknown
+        if (isRecord(parsed)) {
+          const normalized: Record<string, unknown> = { ...parsed }
+          delete normalized.exported_at
+          memoryDigests.push([path, sha256(JSON.stringify(normalized))])
+          continue
+        }
+      } catch {
+        // Fall through to bytes hashing for a malformed archive; the guard rejects it later.
+      }
+    }
+    memoryDigests.push([path, sha256(bytes)])
+  }
+  const contentHash = sha256(JSON.stringify(memoryDigests))
   const previousClock =
     input.previousClock ??
     (input.parent === undefined || input.parent === null
@@ -347,6 +366,17 @@ function containsForbiddenDeliveryKeys(value: unknown, path: string): string | u
     if (hit !== undefined) return hit
   }
   return undefined
+}
+
+function parseJsonEncoded(value: unknown): unknown {
+  if (typeof value !== 'string') return value
+  const trimmed = value.trim()
+  if (trimmed === '' || !(trimmed.startsWith('{') || trimmed.startsWith('['))) return value
+  try {
+    return JSON.parse(trimmed) as unknown
+  } catch {
+    return value
+  }
 }
 
 function findSentinelInBytes(bytes: Uint8Array, sentinels: readonly string[]): string | undefined {
@@ -525,18 +555,51 @@ export function validateGenerationForPublication(
               },
             )
           }
-          const deliveryHit = containsForbiddenDeliveryKeys(
-            row.result_metadata,
-            `${rowPath}.result_metadata`,
-          )
-          if (deliveryHit !== undefined) {
-            throw new GenerationError(
-              'webhook-delivery-field',
-              `delivery field is present at ${deliveryHit}`,
-              {
-                path: deliveryHit,
-              },
+          const resultValue = parseJsonEncoded(row.result_metadata)
+          if (row.operation_type === 'webhook_delivery') {
+            if (isRecord(resultValue)) {
+              for (const key of Object.keys(resultValue)) {
+                if (!WEBHOOK_RESULT_KEYS.has(key)) {
+                  throw new GenerationError(
+                    'unknown-operation-field',
+                    `${rowPath}.result_metadata.${key} is not a classified webhook result field`,
+                    { path: `${rowPath}.result_metadata.${key}` },
+                  )
+                }
+              }
+            } else if (Array.isArray(resultValue)) {
+              throw new GenerationError(
+                'unknown-operation-field',
+                `${rowPath}.result_metadata is an unclassified array`,
+                { path: `${rowPath}.result_metadata` },
+              )
+            }
+            const deliveryHit = containsForbiddenDeliveryKeys(
+              resultValue,
+              `${rowPath}.result_metadata`,
             )
+            if (deliveryHit !== undefined) {
+              throw new GenerationError(
+                'webhook-delivery-field',
+                `delivery field is present at ${deliveryHit}`,
+                {
+                  path: deliveryHit,
+                },
+              )
+            }
+          }
+          if (typeof row.error_message === 'string') {
+            const errorDelivery = containsForbiddenDeliveryKeys(
+              parseJsonEncoded(row.error_message),
+              `${rowPath}.error_message`,
+            )
+            if (errorDelivery !== undefined) {
+              throw new GenerationError(
+                'webhook-delivery-field',
+                `delivery field is present at ${errorDelivery}`,
+                { path: errorDelivery },
+              )
+            }
           }
         })
       }
@@ -676,7 +739,11 @@ async function gitText(
   return result.stdout.toString('utf8').trim()
 }
 
-async function ensureBareRepo(repoDir: string, remote: string): Promise<void> {
+async function ensureBareRepo(
+  repoDir: string,
+  remote: string,
+  extraEnv: NodeJS.ProcessEnv = {},
+): Promise<void> {
   if (!existsSync(repoDir)) {
     mkdirSync(dirname(repoDir), { recursive: true })
     const init = await git(['init', '--bare', repoDir], { cwd: dirname(repoDir) })
@@ -687,7 +754,7 @@ async function ensureBareRepo(repoDir: string, remote: string): Promise<void> {
       )
     }
   }
-  const env = { GIT_DIR: repoDir }
+  const env = { GIT_DIR: repoDir, ...extraEnv }
   const current = await git(['remote', 'get-url', 'origin'], { env })
   if (current.code !== 0) {
     const added = await git(['remote', 'add', 'origin', remote], { env })
@@ -712,9 +779,10 @@ async function fetchRemoteHead(
   repoDir: string,
   remote: string,
   branch: string,
+  extraEnv: NodeJS.ProcessEnv = {},
 ): Promise<string | null> {
-  await ensureBareRepo(repoDir, remote)
-  const env = { GIT_DIR: repoDir }
+  await ensureBareRepo(repoDir, remote, extraEnv)
+  const env = { GIT_DIR: repoDir, ...extraEnv }
   const listed = await git(['ls-remote', '--heads', 'origin', `refs/heads/${branch}`], { env })
   if (listed.code !== 0) {
     throw new GenerationError(
@@ -830,8 +898,9 @@ async function pushNonForce(
   branch: string,
   expectedHead: string | null,
   commit: string,
+  extraEnv: NodeJS.ProcessEnv = {},
 ): Promise<{ pushed: boolean; rejected: boolean; reason?: string }> {
-  const env = { GIT_DIR: repoDir }
+  const env = { GIT_DIR: repoDir, ...extraEnv }
   // Explicit expected-head check; the non-force push below is the final race guard.
   const listed = await git(['ls-remote', '--heads', 'origin', `refs/heads/${branch}`], { env })
   if (listed.code !== 0) {
@@ -980,6 +1049,8 @@ export interface GenerationPublisherOptions {
   readonly now?: () => Date
   readonly maxConflictRetries?: number
   readonly readSentinels?: () => Promise<readonly string[]>
+  readonly assertWriter?: () => void
+  readonly gitEnv?: NodeJS.ProcessEnv
 }
 
 export interface PublishGenerationResult {
@@ -1060,12 +1131,23 @@ export class GenerationPublisher {
     let lastReason = 'remote publication did not complete'
     while (attempts < this.maxConflictRetries) {
       attempts += 1
+      try {
+        this.options.assertWriter?.()
+      } catch (error) {
+        return {
+          status: 'deferred',
+          reason: error instanceof Error ? error.message : 'writer ownership changed',
+          queuePath,
+          attempts,
+        }
+      }
       let remoteHead: string | null
       try {
         remoteHead = await fetchRemoteHead(
           this.options.repoDir,
           this.options.remote,
           this.options.branch,
+          this.options.gitEnv,
         )
       } catch (error) {
         const reason = error instanceof Error ? error.message : 'remote unavailable'
@@ -1131,7 +1213,14 @@ export class GenerationPublisher {
       )
       let pushed: { pushed: boolean; rejected: boolean; reason?: string }
       try {
-        pushed = await pushNonForce(this.options.repoDir, this.options.branch, remoteHead, commit)
+        this.options.assertWriter?.()
+        pushed = await pushNonForce(
+          this.options.repoDir,
+          this.options.branch,
+          remoteHead,
+          commit,
+          this.options.gitEnv,
+        )
       } catch (error) {
         pushed = {
           pushed: false,
@@ -1254,6 +1343,7 @@ export interface FollowerMirrorOptions {
   readonly repoDir: string
   readonly remote: string
   readonly branch: string
+  readonly gitEnv?: NodeJS.ProcessEnv
 }
 
 /** Read-only follower mirror: fetch updates only, never publishes or pushes. */
@@ -1278,6 +1368,7 @@ export class FollowerMirror {
       this.options.repoDir,
       this.options.remote,
       this.options.branch,
+      this.options.gitEnv,
     )
     const previous = this.commitValue
     this.commitValue = head
@@ -1309,5 +1400,28 @@ export class FollowerMirror {
     if (this.commitValue === null) return undefined
     const generation = await readGenerationAtCommit(this.options.repoDir, this.commitValue)
     return { commit: this.commitValue, ...generation }
+  }
+
+  /** Resolve the closest fetched ancestor generation for document-only conflict merge. */
+  async readCommonAncestorGeneration(
+    ancestorIds: readonly string[],
+  ): Promise<{ files: Map<string, Uint8Array>; manifest: GenerationManifest } | undefined> {
+    if (ancestorIds.length === 0) return undefined
+    const listed = await git(['log', '--all', '--format=%H'], {
+      env: { GIT_DIR: this.options.repoDir },
+    })
+    if (listed.code !== 0) return undefined
+    const wanted = new Set(ancestorIds)
+    for (const commit of listed.stdout.toString('utf8').split(/\r?\n/u)) {
+      const trimmed = commit.trim()
+      if (trimmed === '') continue
+      try {
+        const generation = await readGenerationAtCommit(this.options.repoDir, trimmed)
+        if (wanted.has(generation.manifest.snapshot.generationId)) return generation
+      } catch {
+        // Non-generation commits in the mirror are ignored.
+      }
+    }
+    return undefined
   }
 }

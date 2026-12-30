@@ -52,6 +52,7 @@ const WEBHOOK_MANIFEST_KEYS = new Set([
     'updatedAt',
     'deliveryRef',
 ]);
+const WEBHOOK_RESULT_KEYS = new Set(['last_status_code', 'last_response_body', 'last_attempt_at']);
 export class GenerationError extends Error {
     code;
     path;
@@ -168,7 +169,26 @@ export function buildGeneration(input) {
     const operationHistoryBytes = encodeJson(operationHistory);
     files.set(OPERATION_HISTORY_ARTIFACT_FILE, operationHistoryBytes);
     const checksums = snapshotChecksums(files);
-    const contentHash = sha256(JSON.stringify(Object.entries(checksums).sort(([left], [right]) => left.localeCompare(right))));
+    // Freshness ignores volatile export timestamps; checksums still cover exact archive bytes.
+    const memoryDigests = [];
+    for (const [path, bytes] of [...files.entries()].sort(([left], [right]) => left.localeCompare(right))) {
+        if (path.endsWith('/manifest.json')) {
+            try {
+                const parsed = JSON.parse(new TextDecoder().decode(bytes));
+                if (isRecord(parsed)) {
+                    const normalized = { ...parsed };
+                    delete normalized.exported_at;
+                    memoryDigests.push([path, sha256(JSON.stringify(normalized))]);
+                    continue;
+                }
+            }
+            catch {
+                // Fall through to bytes hashing for a malformed archive; the guard rejects it later.
+            }
+        }
+        memoryDigests.push([path, sha256(bytes)]);
+    }
+    const contentHash = sha256(JSON.stringify(memoryDigests));
     const previousClock = input.previousClock ??
         (input.parent === undefined || input.parent === null
             ? undefined
@@ -233,6 +253,19 @@ function containsForbiddenDeliveryKeys(value, path) {
             return hit;
     }
     return undefined;
+}
+function parseJsonEncoded(value) {
+    if (typeof value !== 'string')
+        return value;
+    const trimmed = value.trim();
+    if (trimmed === '' || !(trimmed.startsWith('{') || trimmed.startsWith('[')))
+        return value;
+    try {
+        return JSON.parse(trimmed);
+    }
+    catch {
+        return value;
+    }
 }
 function findSentinelInBytes(bytes, sentinels) {
     for (const sentinel of sentinels) {
@@ -377,11 +410,30 @@ export function validateGenerationForPublication(files, options = {}) {
                             path: `${rowPath}.task_payload`,
                         });
                     }
-                    const deliveryHit = containsForbiddenDeliveryKeys(row.result_metadata, `${rowPath}.result_metadata`);
-                    if (deliveryHit !== undefined) {
-                        throw new GenerationError('webhook-delivery-field', `delivery field is present at ${deliveryHit}`, {
-                            path: deliveryHit,
-                        });
+                    const resultValue = parseJsonEncoded(row.result_metadata);
+                    if (row.operation_type === 'webhook_delivery') {
+                        if (isRecord(resultValue)) {
+                            for (const key of Object.keys(resultValue)) {
+                                if (!WEBHOOK_RESULT_KEYS.has(key)) {
+                                    throw new GenerationError('unknown-operation-field', `${rowPath}.result_metadata.${key} is not a classified webhook result field`, { path: `${rowPath}.result_metadata.${key}` });
+                                }
+                            }
+                        }
+                        else if (Array.isArray(resultValue)) {
+                            throw new GenerationError('unknown-operation-field', `${rowPath}.result_metadata is an unclassified array`, { path: `${rowPath}.result_metadata` });
+                        }
+                        const deliveryHit = containsForbiddenDeliveryKeys(resultValue, `${rowPath}.result_metadata`);
+                        if (deliveryHit !== undefined) {
+                            throw new GenerationError('webhook-delivery-field', `delivery field is present at ${deliveryHit}`, {
+                                path: deliveryHit,
+                            });
+                        }
+                    }
+                    if (typeof row.error_message === 'string') {
+                        const errorDelivery = containsForbiddenDeliveryKeys(parseJsonEncoded(row.error_message), `${rowPath}.error_message`);
+                        if (errorDelivery !== undefined) {
+                            throw new GenerationError('webhook-delivery-field', `delivery field is present at ${errorDelivery}`, { path: errorDelivery });
+                        }
                     }
                 });
             }
@@ -495,7 +547,7 @@ async function gitText(args, options = {}) {
     }
     return result.stdout.toString('utf8').trim();
 }
-async function ensureBareRepo(repoDir, remote) {
+async function ensureBareRepo(repoDir, remote, extraEnv = {}) {
     if (!existsSync(repoDir)) {
         mkdirSync(dirname(repoDir), { recursive: true });
         const init = await git(['init', '--bare', repoDir], { cwd: dirname(repoDir) });
@@ -503,7 +555,7 @@ async function ensureBareRepo(repoDir, remote) {
             throw new GenerationError('remote-unavailable', `cannot create local mirror repository: ${init.stderr}`);
         }
     }
-    const env = { GIT_DIR: repoDir };
+    const env = { GIT_DIR: repoDir, ...extraEnv };
     const current = await git(['remote', 'get-url', 'origin'], { env });
     if (current.code !== 0) {
         const added = await git(['remote', 'add', 'origin', remote], { env });
@@ -518,9 +570,9 @@ async function ensureBareRepo(repoDir, remote) {
         }
     }
 }
-async function fetchRemoteHead(repoDir, remote, branch) {
-    await ensureBareRepo(repoDir, remote);
-    const env = { GIT_DIR: repoDir };
+async function fetchRemoteHead(repoDir, remote, branch, extraEnv = {}) {
+    await ensureBareRepo(repoDir, remote, extraEnv);
+    const env = { GIT_DIR: repoDir, ...extraEnv };
     const listed = await git(['ls-remote', '--heads', 'origin', `refs/heads/${branch}`], { env });
     if (listed.code !== 0) {
         throw new GenerationError('remote-unavailable', `memory remote is unavailable: ${listed.stderr || listed.stdout.toString().trim()}`);
@@ -605,8 +657,8 @@ async function updateLocalRefs(repoDir, branch, commit) {
         }
     }
 }
-async function pushNonForce(repoDir, branch, expectedHead, commit) {
-    const env = { GIT_DIR: repoDir };
+async function pushNonForce(repoDir, branch, expectedHead, commit, extraEnv = {}) {
+    const env = { GIT_DIR: repoDir, ...extraEnv };
     // Explicit expected-head check; the non-force push below is the final race guard.
     const listed = await git(['ls-remote', '--heads', 'origin', `refs/heads/${branch}`], { env });
     if (listed.code !== 0) {
@@ -770,9 +822,20 @@ export class GenerationPublisher {
         let lastReason = 'remote publication did not complete';
         while (attempts < this.maxConflictRetries) {
             attempts += 1;
+            try {
+                this.options.assertWriter?.();
+            }
+            catch (error) {
+                return {
+                    status: 'deferred',
+                    reason: error instanceof Error ? error.message : 'writer ownership changed',
+                    queuePath,
+                    attempts,
+                };
+            }
             let remoteHead;
             try {
-                remoteHead = await fetchRemoteHead(this.options.repoDir, this.options.remote, this.options.branch);
+                remoteHead = await fetchRemoteHead(this.options.repoDir, this.options.remote, this.options.branch, this.options.gitEnv);
             }
             catch (error) {
                 const reason = error instanceof Error ? error.message : 'remote unavailable';
@@ -827,7 +890,8 @@ export class GenerationPublisher {
             const commit = await commitGenerationTree(this.options.repoDir, build.files, remoteHead, `hindsight generation ${build.manifest.snapshot.generationId}`);
             let pushed;
             try {
-                pushed = await pushNonForce(this.options.repoDir, this.options.branch, remoteHead, commit);
+                this.options.assertWriter?.();
+                pushed = await pushNonForce(this.options.repoDir, this.options.branch, remoteHead, commit, this.options.gitEnv);
             }
             catch (error) {
                 pushed = {
@@ -959,7 +1023,7 @@ export class FollowerMirror {
         return this.commitValue;
     }
     async sync() {
-        const head = await fetchRemoteHead(this.options.repoDir, this.options.remote, this.options.branch);
+        const head = await fetchRemoteHead(this.options.repoDir, this.options.remote, this.options.branch, this.options.gitEnv);
         const previous = this.commitValue;
         this.commitValue = head;
         if (head === null)
@@ -981,5 +1045,30 @@ export class FollowerMirror {
             return undefined;
         const generation = await readGenerationAtCommit(this.options.repoDir, this.commitValue);
         return { commit: this.commitValue, ...generation };
+    }
+    /** Resolve the closest fetched ancestor generation for document-only conflict merge. */
+    async readCommonAncestorGeneration(ancestorIds) {
+        if (ancestorIds.length === 0)
+            return undefined;
+        const listed = await git(['log', '--all', '--format=%H'], {
+            env: { GIT_DIR: this.options.repoDir },
+        });
+        if (listed.code !== 0)
+            return undefined;
+        const wanted = new Set(ancestorIds);
+        for (const commit of listed.stdout.toString('utf8').split(/\r?\n/u)) {
+            const trimmed = commit.trim();
+            if (trimmed === '')
+                continue;
+            try {
+                const generation = await readGenerationAtCommit(this.options.repoDir, trimmed);
+                if (wanted.has(generation.manifest.snapshot.generationId))
+                    return generation;
+            }
+            catch {
+                // Non-generation commits in the mirror are ignored.
+            }
+        }
+        return undefined;
     }
 }

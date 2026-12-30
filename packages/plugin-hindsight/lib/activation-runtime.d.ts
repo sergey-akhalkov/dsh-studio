@@ -12,6 +12,9 @@ export interface HostActivationRuntimeOptions {
     readonly processArgs?: readonly string[];
     readonly supervisorOptions?: Partial<HindsightSupervisorOptions>;
     readonly now?: () => Date;
+    readonly env?: NodeJS.ProcessEnv;
+    readonly onGatewayOpened?: () => void;
+    readonly onGatewayClosed?: () => void;
 }
 /** Runs the plugin-owned loopback Hindsight and its restore/verification calls. */
 export declare class HostHindsightActivationRuntime implements ActivationRuntime, BootstrapRuntime {
@@ -20,7 +23,7 @@ export declare class HostHindsightActivationRuntime implements ActivationRuntime
     private gatewayOpened;
     private exportPushEnabled;
     private runtimeVersion;
-    private lastImportMetadata;
+    private readonly importMetadataByBank;
     constructor(options: HostActivationRuntimeOptions);
     get apiUrl(): string;
     get supervisorInstance(): HindsightSupervisor | undefined;

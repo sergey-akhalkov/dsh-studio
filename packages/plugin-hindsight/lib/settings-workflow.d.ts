@@ -1,7 +1,7 @@
 import type { BootstrapResult } from './bootstrap.js';
 import type { HindsightClusterSettings, HindsightWebhookReference } from './cluster-settings.js';
 import { type HindsightHealthState, type HindsightWebhookStatus } from './diagnostics.js';
-import { type HindsightSettingsStore, type HindsightSettingsV1 } from './settings-schema.js';
+import { type HindsightSettingsStore, type HindsightSettingsV1, type HindsightSettingsView } from './settings-schema.js';
 export type HindsightPageState = 'loading' | 'standalone' | 'first-run' | 'ready' | 'outage' | 'restore-blocked' | 'unavailable';
 export declare const HINDSIGHT_FULL_BACKUP_CONTENTS: readonly string[];
 export declare const HINDSIGHT_FAILOVER_NOTE = "With two voters, a connected surviving voter can take over memory writing after the configured quorum-absence timeout. Memory ownership is expected to move back only after reconciliation.";
@@ -186,6 +186,7 @@ export interface HindsightWorkflowOptions {
     readonly webhookRefs?: () => Promise<readonly HindsightWebhookReference[]> | readonly HindsightWebhookReference[];
     readonly now?: () => number;
     readonly log?: (line: string) => void;
+    readonly onSettingsChanged?: (view: HindsightSettingsView) => void | Promise<void>;
 }
 export declare class HindsightWorkflowError extends Error {
     readonly code: string;

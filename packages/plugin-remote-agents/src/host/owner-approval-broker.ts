@@ -355,7 +355,9 @@ export class OwnerApprovalBroker {
     if (proof.credentialId !== record.device.credentialId) {
       throw new ClusterError('unknown-owner-device', 'owner device is not trusted')
     }
-    const deferredConsume = record.binding.action === 'hindsight.settings.update'
+    const deferredConsume =
+      record.binding.action === 'hindsight.settings.update' ||
+      record.binding.action === 'hindsight.initialize'
     this.retainInFlight(proof.proofId)
     this.retainInFlight(`request:${requestId}`)
     try {
@@ -369,6 +371,18 @@ export class OwnerApprovalBroker {
         record.consumed = true
       }
       return result
+    } catch (error) {
+      // Initialization may already have committed the settings transition before a
+      // later bootstrap failure; the owner proof must stay single-use regardless.
+      if (record.binding.action === 'hindsight.initialize' && !this.consumed.has(proof.proofId)) {
+        try {
+          this.consumeProof(proof, requestId, now)
+          record.consumed = true
+        } catch {
+          // A concurrent revoke/consume already burned the proof.
+        }
+      }
+      throw error
     } finally {
       this.releaseInFlight(proof.proofId)
       this.releaseInFlight(`request:${requestId}`)

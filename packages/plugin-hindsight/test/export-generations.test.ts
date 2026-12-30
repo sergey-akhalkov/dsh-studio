@@ -110,13 +110,14 @@ function allGitBytes(repoDir: string): Buffer {
 
 function archive(options: {
   document: string
+  exportedAt?: string
   webhook?: Record<string, unknown>
   operations?: Record<string, unknown>[]
 }) {
   const manifest = {
     schema_version: 1,
     source_bank_id: 'bank-1',
-    exported_at: '2026-12-30T10:00:00Z',
+    exported_at: options.exportedAt ?? '2026-12-30T10:00:00Z',
     archive_type: 'bank',
     document_count: 1,
     fact_count: 0,
@@ -173,7 +174,7 @@ function opRow(status: string, id: string, overrides: Record<string, unknown> = 
     updated_at: '2026-12-30T09:11:00Z',
     completed_at: null,
     error_message: `retrying ${SECRET_A}`,
-    result_metadata: { safe: 'kept' },
+    result_metadata: { last_response_body: 'kept' },
     worker_id: null,
     claimed_at: null,
     retry_count: 1,
@@ -197,6 +198,7 @@ function opRow(status: string, id: string, overrides: Record<string, unknown> = 
 
 function makeBuild(options: {
   document: string
+  exportedAt?: string
   webhook?: Record<string, unknown>
   operations?: Record<string, unknown>[]
   store: MemoryCredentialStore
@@ -376,6 +378,38 @@ describe('immutable generation publication and mirrors', () => {
     expect(publisher.listRetained()).toHaveLength(3)
   })
 
+  it('ignores volatile export timestamps when deciding snapshot freshness', async () => {
+    const store = new MemoryCredentialStore()
+    const sidecar = new WebhookDeliverySidecar(store)
+    const first = await makeBuild({
+      document: 'unchanged memory',
+      exportedAt: '2026-12-30T10:00:00Z',
+      store,
+      sidecar,
+    })
+    const reexport = await makeBuild({
+      document: 'unchanged memory',
+      exportedAt: '2026-12-30T10:30:00Z',
+      store,
+      sidecar,
+    })
+    expect(reexport.contentHash).toBe(first.contentHash)
+    expect(reexport.snapshot.contentHash).toBe(first.snapshot.contentHash)
+    expect(reexport.snapshot.logicalClock).toBe(first.snapshot.logicalClock)
+    expect(reexport.snapshot.generationId).toBe(first.snapshot.generationId)
+    expect(reexport.snapshot.checksums).not.toEqual(first.snapshot.checksums)
+
+    const changed = await makeBuild({
+      document: 'changed memory',
+      exportedAt: '2026-12-30T10:30:00Z',
+      parent: first.snapshot,
+      store,
+      sidecar,
+    })
+    expect(changed.contentHash).not.toBe(first.contentHash)
+    expect(changed.snapshot.logicalClock).toBeGreaterThan(first.snapshot.logicalClock)
+  })
+
   it('retains queued generations through a remote outage and retries independently of a new export', async () => {
     const root = tempDir()
     const remote = join(root, 'remote-later.git')
@@ -402,6 +436,30 @@ describe('immutable generation publication and mirrors', () => {
     expect(retried).toHaveLength(1)
     expect(retried[0]?.status).toBe('published')
     expect(gitOk(['--git-dir', remote, 'rev-parse', 'refs/heads/main'])).toBe(retried[0]?.commit)
+  })
+
+  it('fences queued publication after writer ownership changes', async () => {
+    const root = tempDir()
+    const remote = join(root, 'remote.git')
+    initRemote(remote)
+    const store = new MemoryCredentialStore()
+    const sidecar = new WebhookDeliverySidecar(store)
+    const generation = await makeBuild({ document: 'fenced memory', store, sidecar })
+    const publisher = new GenerationPublisher({
+      repoDir: join(root, 'writer.git'),
+      stateDir: join(root, 'state'),
+      remote,
+      branch: 'main',
+      assertWriter: () => {
+        throw new Error('ownership lost')
+      },
+    })
+    const deferred = await publisher.publish(generation)
+    expect(deferred.status).toBe('deferred')
+    expect(deferred.reason).toContain('ownership lost')
+    expect(deferred.commit).toBeUndefined()
+    expect(deferred.queuePath && existsSync(deferred.queuePath)).toBe(true)
+    expect(git(['--git-dir', remote, 'rev-parse', '--verify', 'refs/heads/main']).code).not.toBe(0)
   })
 
   it('catches up a read-only follower mirror without publishing', async () => {

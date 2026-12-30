@@ -18,6 +18,7 @@ import {
   HindsightSettingsError,
   type HindsightSettingsStore,
   type HindsightSettingsV1,
+  type HindsightSettingsView,
   isValidHindsightBranch,
   parseHindsightRemoteUrl,
   SettingsConflictError,
@@ -238,6 +239,7 @@ export interface HindsightWorkflowOptions {
     | readonly HindsightWebhookReference[]
   readonly now?: () => number
   readonly log?: (line: string) => void
+  readonly onSettingsChanged?: (view: HindsightSettingsView) => void | Promise<void>
 }
 
 export class HindsightWorkflowError extends Error {
@@ -1215,6 +1217,7 @@ export class HindsightSettingsWorkflow {
                 }
                 throw error
               }
+              await this.options.onSettingsChanged?.(view)
               return {
                 operation: descriptor.operation,
                 status: 'saved',
@@ -1237,6 +1240,28 @@ export class HindsightSettingsWorkflow {
                   500,
                 )
               }
+              // Persist the selected non-secret configuration through the same
+              // authorized transition before restoring or publishing memory.
+              let savedView: HindsightSettingsView
+              try {
+                savedView = await this.options.settingsStore.saveCluster({
+                  settings: descriptor.settings,
+                  expectedRevision: descriptor.expectedRevision,
+                  proof,
+                })
+              } catch (error) {
+                if (error instanceof SettingsConflictError) {
+                  throw new HindsightWorkflowError('conflict', error.message, 409, {
+                    latest: error.latest.settings,
+                    revision: error.latest.revision,
+                  })
+                }
+                if (error instanceof HindsightSettingsError) {
+                  throw new HindsightWorkflowError(error.code, error.message, 409)
+                }
+                throw error
+              }
+              await this.options.onSettingsChanged?.(savedView)
               let result: BootstrapResult
               try {
                 result = await this.options.initializeMemory({
@@ -1264,6 +1289,8 @@ export class HindsightSettingsWorkflow {
                 created: result.created === true,
                 restored: result.restored === true,
                 ...(result.generationId === undefined ? {} : { generationId: result.generationId }),
+                settings: savedView.settings,
+                revision: savedView.revision,
               }
             }
             if (
@@ -1297,6 +1324,9 @@ export class HindsightSettingsWorkflow {
           },
         )
         this.pending.delete(requestId)
+        if (descriptor.operation === 'initialize') {
+          await this.options.onSettingsChanged?.(this.options.settingsStore.get())
+        }
         return result as Record<string, unknown>
       } catch (error) {
         const mapped = mapBrokerError(error)

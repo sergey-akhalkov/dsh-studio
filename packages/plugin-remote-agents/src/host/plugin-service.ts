@@ -14,6 +14,7 @@ import {
   isPluginSettingsNamespace,
   type PluginSettingsEntry,
   type PluginSettingsState,
+  pluginInitializationSettingsProofBinding,
   pluginSettingsProofBinding,
   validatePluginSettingsUpdate,
 } from './plugin-settings.js'
@@ -455,8 +456,20 @@ export class ClusterPluginService {
     if (input.expectedRevision !== currentRevision) {
       throw new ClusterError('conflict', 'plugin settings revision is stale')
     }
-    const binding = pluginSettingsProofBinding(base.clusterId, subject, base.nodeId)
     const proof = input.proof
+    const initializationProof =
+      typeof proof === 'object' &&
+      proof !== null &&
+      (proof as { action?: unknown }).action === 'hindsight.initialize' &&
+      typeof (proof as { nonce?: unknown }).nonce === 'string'
+    const binding = initializationProof
+      ? pluginInitializationSettingsProofBinding(
+          base.clusterId,
+          subject,
+          base.nodeId,
+          (proof as { nonce: string }).nonce,
+        )
+      : pluginSettingsProofBinding(base.clusterId, subject, base.nodeId)
     if (
       typeof proof !== 'object' ||
       proof === null ||

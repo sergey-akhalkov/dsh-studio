@@ -201,7 +201,9 @@ export class ClusterSecretProvisioner {
                     : { revision: descriptor.revision, digest: descriptor.digest }),
             });
         }
-        const requiredReady = entries.filter((entry) => entry.required).every((entry) => entry.state === 'ready');
+        const requiredReady = entries
+            .filter((entry) => entry.required)
+            .every((entry) => entry.state === 'ready');
         const allReady = entries.every((entry) => entry.state === 'ready');
         return {
             requiredReady,
@@ -290,8 +292,7 @@ export class ClusterSecretProvisioner {
                     const fetchedValue = response.value;
                     const installed = await this.runExclusive(descriptor.secretId, async () => {
                         const current = this.descriptors.get(descriptor.secretId);
-                        if (current?.revision !== descriptor.revision ||
-                            current.digest !== descriptor.digest) {
+                        if (current?.revision !== descriptor.revision || current.digest !== descriptor.digest) {
                             return false;
                         }
                         await this.store.write(descriptor.secretId, fetchedValue);

@@ -1,5 +1,5 @@
 /** Host composition: effective config, managed runtime, gateway, workflow and routes. */
-import { mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import {
   type ActivationResult,
@@ -12,15 +12,19 @@ import { runHindsightBackupCycle } from './backup-cycle.js'
 import { type BootstrapResult, HindsightBootstrapService } from './bootstrap.js'
 import {
   createDshSecretValueReader,
+  HINDSIGHT_SECRET_IDS,
   type HindsightClusterServicePort,
   HindsightClusterSettings,
   type HindsightSecretProvisionerPort,
   type HindsightWebhookReference,
 } from './cluster-settings.js'
+import { createHttpDocumentMergeApi } from './conflict-merge.js'
 import {
   createDshHindsightCredentialStore,
   createDshWebhookRecordStore,
   type DshHindsightCredentialsLike,
+  HINDSIGHT_GIT_CREDENTIAL_RECORD,
+  HINDSIGHT_LLM_CREDENTIAL_REF,
 } from './credentials.js'
 import { HindsightDiagnostics } from './diagnostics.js'
 import { effectiveConfigPath, writeEffectiveHindsightConfig } from './effective-config.js'
@@ -36,6 +40,7 @@ import {
   MemoryGateway,
   registerGatewayRpcHandler,
 } from './gateway.js'
+import { createGitCredentialEnv } from './git-credentials.js'
 import { RuntimeManager } from './runtime-manager.js'
 import {
   type HindsightHostContextLike,
@@ -54,8 +59,17 @@ import {
   type HindsightStatusSource,
   type HindsightStatusSourceSnapshot,
 } from './settings-workflow.js'
-import { HindsightSupervisor, type HindsightSupervisorStatus } from './supervisor.js'
-import { WebhookDeliverySidecar } from './webhook-delivery-sidecar.js'
+import {
+  detachStandaloneStore,
+  HindsightSupervisor,
+  type HindsightSupervisorStatus,
+} from './supervisor.js'
+import {
+  deliverySensitiveValues,
+  normalizeHttpConfig,
+  type ProtectedWebhookDelivery,
+  WebhookDeliverySidecar,
+} from './webhook-delivery-sidecar.js'
 
 export interface HindsightHostConfig {
   /** Machine-local plugin data root; never replicated. */
@@ -69,6 +83,8 @@ export interface HindsightHostConfig {
   readonly processArgs?: readonly string[]
   /** Optional override used by tests or advanced setups. */
   readonly backupIntervalMs?: number
+  readonly maintenanceIntervalMs?: number
+  readonly onDiagnosticEvent?: (event: import('./diagnostics.js').HindsightDiagnosticEvent) => void
 }
 
 interface ClusterServiceLike extends HindsightClusterServicePort {
@@ -150,12 +166,36 @@ export class HindsightHostController {
   private supervisor: HindsightSupervisor | undefined
   private runtimeReady = false
   private repositoryReady = false
+  private gatewayAdmitted = false
+  private standaloneStarting = false
   private activationResult: ActivationResult | undefined
   private activationAdapter: HostHindsightActivationRuntime | undefined
+  private activationServiceLast: HindsightActivationService | undefined
+  private activating = false
+  private lastActivatedOwnerKey: string | undefined
+  private lastAppliedSettingsKey: string | undefined
+  private lastPublished:
+    | {
+        readonly commit?: string
+        readonly generationId?: string
+        readonly completedAt: string
+      }
+    | undefined
+  private mirrorLastSyncedAt: number | undefined
+  private outageSince: number | undefined
+  private diagnosticsReport: import('./diagnostics.js').HindsightDiagnosticsReport | undefined
+  private readonly webhookRefsValue: HindsightWebhookReference[] = []
+  private clusterSettingsCoordinator: HindsightClusterSettings | undefined
+  private readonly secretValueReader: ReturnType<typeof createDshSecretValueReader>
+  private lifecycleTimer: ReturnType<typeof setInterval> | undefined
+  private maintenanceTimer: ReturnType<typeof setInterval> | undefined
+  private clusterMarker: { readonly clusterId?: string } | undefined
+  private clusterWasObserved = false
+  private lifecycleRunning = false
   private runtimeManager: RuntimeManager | undefined
   private backupTimer: ReturnType<typeof setInterval> | undefined
   private disposers: Array<() => void> = []
-  private readonly diagnostics = new HindsightDiagnostics()
+  private readonly diagnostics: HindsightDiagnostics
   private readonly log: (line: string) => void
 
   constructor(
@@ -177,6 +217,25 @@ export class HindsightHostController {
       this.ctx.get('credentials') as DshHindsightCredentialsLike | undefined
     this.sidecar = new WebhookDeliverySidecar(createDshWebhookRecordStore(this.credentialsService))
     this.historyStore = new OperationHistoryStore(join(this.dataRoot, 'state'))
+    this.secretValueReader = createDshSecretValueReader(() => this.ctx.get('credentials') as never)
+    const markerPath = join(this.dataRoot, 'cluster-configured.json')
+    try {
+      if (existsSync(markerPath)) {
+        this.clusterMarker = JSON.parse(readFileSync(markerPath, 'utf8')) as {
+          readonly clusterId?: string
+        }
+        this.clusterWasObserved = true
+      }
+    } catch {
+      this.clusterMarker = { clusterId: 'cluster' }
+      this.clusterWasObserved = true
+    }
+    this.diagnostics = new HindsightDiagnostics({
+      emitEvent: (event) => {
+        this.config.onDiagnosticEvent?.(event)
+        this.log(`hindsight diagnostic event ${event.type}`)
+      },
+    })
     this.log = (line) => {
       const logger = this.ctx as unknown as { logger?: { warn?: (line: string) => void } }
       logger.logger?.warn?.(line)
@@ -197,16 +256,40 @@ export class HindsightHostController {
     return this.workflowValue
   }
 
+  get diagnosticsStatus(): import('./diagnostics.js').HindsightDiagnosticsReport | undefined {
+    return this.diagnosticsReport
+  }
+
   private clusterService(): ClusterServiceLike | undefined {
     return this.ctx.get('remoteAgentsCluster') as ClusterServiceLike | undefined
   }
 
   private clusterConfigured(): boolean {
     try {
-      return this.clusterService()?.status().configured === true
+      const status = this.clusterService()?.status()
+      if (status?.configured === true) {
+        if (!this.clusterWasObserved || this.clusterMarker === undefined) {
+          this.clusterWasObserved = true
+          this.clusterMarker = {
+            ...(status.clusterId == null ? {} : { clusterId: status.clusterId }),
+          }
+          try {
+            mkdirSync(this.dataRoot, { recursive: true })
+            writeFileSync(
+              join(this.dataRoot, 'cluster-configured.json'),
+              JSON.stringify({ schemaVersion: 1, ...this.clusterMarker }, null, 2),
+              'utf8',
+            )
+          } catch {
+            // A local marker write failure keeps the in-memory cluster policy until restart.
+          }
+        }
+        return true
+      }
     } catch {
-      return false
+      // Fall through to the persisted cluster observation.
     }
+    return this.clusterWasObserved || this.clusterMarker !== undefined
   }
 
   private localNodeId(): string {
@@ -221,29 +304,55 @@ export class HindsightHostController {
   private clusterId(): string {
     const cluster = this.clusterService()
     try {
-      return cluster?.status().clusterId ?? 'standalone'
+      const status = cluster?.status()
+      if (status?.configured === true && status.clusterId != null) return status.clusterId
     } catch {
-      return 'standalone'
+      // Use the persisted cluster identity.
     }
+    return this.clusterMarker?.clusterId ?? 'cluster'
   }
 
-  private async ensureRuntimeDirectory(): Promise<string> {
+  private async ensureRuntimeDirectory(mode: 'standalone' | 'cluster'): Promise<string> {
     let manager = this.runtimeManager
     if (manager === undefined) {
       manager = new RuntimeManager({ rootDir: this.runtimeRoot })
       this.runtimeManager = manager
     }
     let current = manager.currentGeneration()
+    const previous = current
     if (current === null) {
       const staged = await manager.stageCandidate()
       current = staged.id
     }
+    try {
+      const dataDir =
+        mode === 'standalone'
+          ? join(this.dataRoot, 'standalone', 'data')
+          : join(this.dataRoot, 'state', 'cluster-runtime-data')
+      mkdirSync(this.dataRoot, { recursive: true })
+      const activation = await manager.activateGeneration(current, {
+        dataDir,
+        mayMigrateSchema: mode === 'standalone' && previous !== null && previous !== current,
+      })
+      if (activation.backup !== undefined) {
+        this.lastRuntimeBackupId = activation.backup.backupId
+      } else {
+        this.lastRuntimeBackupId = undefined
+      }
+    } catch (error) {
+      this.lastRuntimeBackupId = undefined
+      this.log(
+        `hindsight runtime activation failed: ${error instanceof Error ? error.message : 'activation error'}`,
+      )
+    }
     return join(this.runtimeRoot, 'runtimes', current)
   }
 
+  private lastRuntimeBackupId: string | undefined
+
   private gatewayOwnership(): GatewayOwnership | null {
     if (!this.clusterConfigured()) {
-      return this.runtimeReady
+      return this.runtimeReady && this.gatewayAdmitted
         ? { writerNodeId: this.localNodeId(), generation: 1, localIsWriter: true }
         : null
     }
@@ -251,20 +360,14 @@ export class HindsightHostController {
     if (cluster === undefined) return null
     try {
       const status = cluster.status()
-      const owner = status.owners?.[MEMORY_CAPABILITY]
-      if (owner?.ownerNodeId != null) {
-        return {
-          writerNodeId: owner.ownerNodeId,
-          generation: owner.generation,
-          localIsWriter: owner.ownerNodeId === status.nodeId,
-        }
-      }
-      if (status.leaderId != null) {
-        return {
-          writerNodeId: status.leaderId,
-          generation: status.term ?? 0,
-          localIsWriter: status.leaderId === status.nodeId,
-        }
+      const owner = this.currentOwner()
+      if (owner === null) return null
+      const localIsWriter = owner.nodeId === status.nodeId
+      if (localIsWriter && !this.gatewayAdmitted) return null
+      return {
+        writerNodeId: owner.nodeId,
+        generation: owner.generation,
+        localIsWriter,
       }
     } catch {
       // Ownership lookup errors are treated as no current owner.
@@ -299,20 +402,141 @@ export class HindsightHostController {
     }
   }
 
-  private clusterDeps(settings: HindsightSettingsV1):
+  private async credentialValue(kind: 'llm' | 'git'): Promise<string | undefined> {
+    if (kind === 'llm') {
+      try {
+        const credentials = this.credentialsService()
+        if (typeof credentials?.get === 'function') {
+          const value = await credentials.get(HINDSIGHT_LLM_CREDENTIAL_REF)
+          if (typeof value === 'string' && value !== '') return value
+        }
+      } catch {
+        // Fall through to delivered secret storage.
+      }
+      try {
+        return await this.secretValueReader.readSecret(HINDSIGHT_SECRET_IDS.llmApiKey)
+      } catch {
+        return undefined
+      }
+    }
+    try {
+      const delivered = await this.secretValueReader.readSecret(HINDSIGHT_SECRET_IDS.gitAccessToken)
+      if (typeof delivered === 'string' && delivered !== '') return delivered
+    } catch {
+      // Fall through to the local token record.
+    }
+    try {
+      const record = await this.credentialsService()?.readRecord?.(HINDSIGHT_GIT_CREDENTIAL_RECORD)
+      if (record?.kind === 'api-key' && typeof record.key === 'string' && record.key !== '') {
+        return record.key
+      }
+    } catch {
+      // No readable Git token; node-local Git helper/SSH may still work.
+    }
+    return undefined
+  }
+
+  private async runtimeEnvironment(): Promise<NodeJS.ProcessEnv> {
+    const settings = this.workflowSettingsStore?.get().settings
+    const env: NodeJS.ProcessEnv = {}
+    if (settings !== undefined) {
+      env.HINDSIGHT_API_LLM_PROVIDER = settings.llm.provider
+      env.HINDSIGHT_API_LLM_MODEL = settings.llm.model
+    }
+    const llmKey = await this.credentialValue('llm')
+    if (llmKey !== undefined) env.HINDSIGHT_API_LLM_API_KEY = llmKey
+    return env
+  }
+
+  private async refreshDeliveredSidecars(): Promise<boolean> {
+    if (!this.clusterConfigured()) return false
+    const secrets = this.ctx.get('remoteAgentsSecrets') as SecretsServiceLike | undefined
+    if (secrets !== undefined) {
+      try {
+        await secrets.syncSecrets()
+      } catch {
+        // Existing local secret records and sidecars remain usable when peers are offline.
+      }
+    }
+    const descriptors = secrets?.listSecrets?.() ?? []
+    let changed = false
+    for (const descriptor of descriptors) {
+      if (!descriptor.secretId.startsWith('hindsight-memory/webhook-')) continue
+      const reference = descriptor.secretId.slice('hindsight-memory/webhook-'.length)
+      let value: string | undefined
+      try {
+        value = await this.secretValueReader.readSecret(descriptor.secretId)
+      } catch {
+        value = undefined
+      }
+      if (value === undefined) continue
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(value) as unknown
+      } catch {
+        continue
+      }
+      if (
+        !isRecord(parsed) ||
+        parsed.version !== 1 ||
+        parsed.deliveryRef !== reference ||
+        typeof parsed.clusterId !== 'string' ||
+        typeof parsed.bankId !== 'string' ||
+        typeof parsed.webhookId !== 'string' ||
+        typeof parsed.url !== 'string' ||
+        (parsed.secret !== null && typeof parsed.secret !== 'string')
+      ) {
+        continue
+      }
+      let httpConfig: ReturnType<typeof normalizeHttpConfig>
+      try {
+        httpConfig = normalizeHttpConfig(parsed.httpConfig)
+      } catch {
+        continue
+      }
+      const entry: ProtectedWebhookDelivery = {
+        deliveryRef: reference,
+        clusterId: parsed.clusterId,
+        bankId: parsed.bankId,
+        webhookId: parsed.webhookId,
+        url: parsed.url,
+        secret: typeof parsed.secret === 'string' ? parsed.secret : null,
+        httpConfig,
+      }
+      const current = await this.sidecar.readPayload()
+      const existing = current.deliveries[reference]
+      if (existing !== undefined && JSON.stringify(existing) === JSON.stringify(entry)) continue
+      const values = deliverySensitiveValues(entry.url, entry.secret, httpConfig)
+      await this.sidecar.update((payload) => ({
+        version: 1,
+        deliveries: { ...payload.deliveries, [reference]: entry },
+        redactionRegistry: [...new Set([...payload.redactionRegistry, ...values])].sort(),
+      }))
+      changed = true
+    }
+    return changed
+  }
+
+  private async clusterDeps(settings: HindsightSettingsV1): Promise<
     | {
         mirror: FollowerMirror
         publisher: GenerationPublisher
         webhookApi: ReturnType<typeof createHttpHindsightWebhookApi>
       }
-    | undefined {
+    | undefined
+  > {
     if (settings.remote.url === null || settings.remote.branch === null) return undefined
     const remote = settings.remote.url
     const branch = settings.remote.branch
+    const gitEnv = createGitCredentialEnv(
+      join(this.dataRoot, 'state'),
+      await this.credentialValue('git'),
+    )
     const mirror = new FollowerMirror({
       repoDir: join(this.dataRoot, 'mirror.git'),
       remote,
       branch,
+      gitEnv,
     })
     const publisher = new GenerationPublisher({
       repoDir: join(this.dataRoot, 'writer.git'),
@@ -320,6 +544,8 @@ export class HindsightHostController {
       remote,
       branch,
       readSentinels: async () => (await this.sidecar.readPayload()).redactionRegistry,
+      assertWriter: () => this.ownershipCheck(),
+      gitEnv,
     })
     const webhookApi = createHttpHindsightWebhookApi(`http://127.0.0.1:${this.hindsightPort}`)
     return { mirror, publisher, webhookApi }
@@ -355,6 +581,110 @@ export class HindsightHostController {
       }
     }
     const activation = this.activationResult
+    const owner = this.currentOwner()
+    const localWriter = owner !== null && owner.nodeId === this.localNodeId() && this.isOwnerNode()
+    const settingsView = this.workflowSettingsStore?.get()
+    const settings = settingsView?.settings
+    const deps = settings === undefined ? undefined : await this.clusterDeps(settings)
+    const pendingList = deps === undefined ? [] : await deps.publisher.listPendingGenerations()
+    const queued = pendingList.length
+    const ownerMode: 'normal' | 'emergency' =
+      this.clusterService()?.status().owners?.[MEMORY_CAPABILITY]?.mode === 'emergency'
+        ? 'emergency'
+        : 'normal'
+    const writer =
+      owner === null
+        ? undefined
+        : { nodeId: owner.nodeId, generation: owner.generation, ownershipMode: ownerMode }
+    const mirror = {
+      ...(this.currentMirror?.commit === undefined || this.currentMirror?.commit === null
+        ? { commit: null }
+        : { commit: this.currentMirror.commit }),
+      inSync: this.outageSince === undefined && this.mirrorLastSyncedAt !== undefined,
+      ...(this.mirrorLastSyncedAt === undefined
+        ? {}
+        : { lastSyncedAt: new Date(this.mirrorLastSyncedAt).toISOString() }),
+    }
+    const lastGeneration =
+      this.lastPublished ??
+      (activation?.manifest === undefined
+        ? undefined
+        : {
+            ...(activation.manifest.snapshot.generationId === undefined
+              ? {}
+              : { generationId: activation.manifest.snapshot.generationId }),
+            completedAt: activation.manifest.snapshot.createdAt,
+          })
+    const lastComplete =
+      lastGeneration === undefined
+        ? undefined
+        : {
+            ...(lastGeneration.commit === undefined ? {} : { commit: lastGeneration.commit }),
+            ...(lastGeneration.generationId === undefined
+              ? {}
+              : { generationId: lastGeneration.generationId }),
+            completedAt: lastGeneration.completedAt,
+            ageMs: Math.max(0, Date.now() - Date.parse(lastGeneration.completedAt)),
+          }
+    const supervisorStatus = localWriter
+      ? this.activationAdapter?.supervisorInstance?.status()
+      : undefined
+    const health =
+      supervisorStatus === undefined
+        ? localWriter
+          ? 'unavailable'
+          : 'healthy'
+        : supervisorStatus.state === 'ready'
+          ? 'healthy'
+          : supervisorStatus.state === 'problem'
+            ? 'problem'
+            : 'unavailable'
+    if (this.clusterSettingsCoordinator !== undefined && owner !== null && settings !== undefined) {
+      this.diagnosticsReport = this.diagnostics.update({
+        writer: {
+          nodeId: owner.nodeId,
+          generation: owner.generation,
+          ownershipMode: ownerMode,
+        },
+        health,
+        ...(lastComplete === undefined ? {} : { lastCompleteRemoteGeneration: lastComplete }),
+        mirror: {
+          ...(mirror.commit === null ? {} : { commit: mirror.commit }),
+          inSync: mirror.inSync,
+          ...(mirror.lastSyncedAt === undefined ? {} : { lastSyncedAt: mirror.lastSyncedAt }),
+        },
+        unpushed: {
+          count: queued,
+          queuedGenerationIds: pendingList.map((entry) => entry.manifest.snapshot.generationId),
+        },
+        ...(this.outageSince === undefined ? {} : { remoteOutage: { since: this.outageSince } }),
+        escalationThresholdMs: settings.outage.escalationThresholdMs,
+        ...(this.activationResult?.mergeOutcomes?.length
+          ? {
+              mergeOutcome: {
+                status: this.activationResult.mergeOutcomes[0]?.status ?? 'none',
+                ...(this.activationResult.mergeOutcomes[0]?.error === undefined
+                  ? {}
+                  : { error: this.activationResult.mergeOutcomes[0].error }),
+              },
+            }
+          : {}),
+        now: Date.now(),
+      })
+    }
+    if (this.outageSince !== undefined) {
+      return {
+        state: 'outage',
+        ready: false,
+        health: 'unavailable',
+        stateReason: 'Backup delayed: the memory remote is unavailable.',
+        ...(writer === undefined ? {} : { writer }),
+        ...(lastComplete === undefined ? {} : { lastCompleteRemoteGeneration: lastComplete }),
+        mirror,
+        unpushedCount: queued,
+        queuedGenerationIds: pendingList.map((entry) => entry.manifest.snapshot.generationId),
+      }
+    }
     if (activation === undefined) {
       return {
         state: 'loading',
@@ -375,37 +705,34 @@ export class HindsightHostController {
         ready: false,
         health: 'unavailable',
         stateReason: activation.reason,
-        ...(this.localNodeId() === ''
-          ? {}
-          : { writer: { nodeId: this.localNodeId(), generation: 1, ownershipMode: 'normal' } }),
+        ...(writer === undefined ? {} : { writer }),
       }
     }
-    const manifest = activation.manifest
-    const settingsStore = this.workflowSettingsStore
-    const pending = this.clusterDeps(settingsStore?.get().settings ?? ({} as HindsightSettingsV1))
-    const queued =
-      pending === undefined ? 0 : (await pending.publisher.listPendingGenerations()).length
+    if (localWriter && health !== 'healthy') {
+      return {
+        state: 'unavailable',
+        ready: false,
+        health,
+        stateReason: 'Local Hindsight health verification has not passed.',
+        ...(writer === undefined ? {} : { writer }),
+        ...(lastComplete === undefined ? {} : { lastCompleteRemoteGeneration: lastComplete }),
+        mirror,
+        unpushedCount: queued,
+      }
+    }
     return {
       state: 'ready',
       ready: true,
-      health: 'healthy',
+      health,
       ...(this.activationAdapter?.version === undefined
         ? {}
         : {
             runtimeVersion: this.activationAdapter.version,
             apiVersion: this.activationAdapter.version,
           }),
-      writer: { nodeId: this.localNodeId(), generation: 1, ownershipMode: 'normal' },
-      ...(manifest === undefined
-        ? {}
-        : {
-            lastCompleteRemoteGeneration: {
-              ...(manifest.snapshot.generationId === undefined
-                ? {}
-                : { generationId: manifest.snapshot.generationId }),
-              completedAt: manifest.snapshot.createdAt,
-            },
-          }),
+      ...(writer === undefined ? {} : { writer }),
+      ...(lastComplete === undefined ? {} : { lastCompleteRemoteGeneration: lastComplete }),
+      mirror,
       ...(this.activationResult === undefined
         ? {}
         : {
@@ -433,7 +760,11 @@ export class HindsightHostController {
             },
           }),
       unpushedCount: queued,
-      ...(queued > 0 ? { queuedGenerationIds: [] } : {}),
+      ...(queued > 0
+        ? {
+            queuedGenerationIds: pendingList.map((entry) => entry.manifest.snapshot.generationId),
+          }
+        : {}),
     }
   }
 
@@ -467,15 +798,38 @@ export class HindsightHostController {
         if (!this.clusterConfigured()) return { ok: true }
         const settings = this.workflowSettingsStore?.get().settings
         if (settings === undefined) return { ok: false, message: 'Settings are unavailable.' }
-        const deps = this.clusterDeps(settings)
+        const deps = await this.clusterDeps(settings)
         if (deps === undefined) return { ok: false, message: 'No backup remote is configured.' }
         try {
-          await deps.mirror.sync()
+          const synced = await deps.mirror.sync()
+          this.mirrorLastSyncedAt = Date.now()
+          if (synced.manifest !== undefined) this.setWebhookRefs(synced.manifest)
+          if (this.activationResult?.status !== 'ready') {
+            const activated = await this.activateClusterIfPossible(true)
+            if (activated.status !== 'ready') {
+              return { ok: false, message: activated.reason ?? 'Restore is still blocked.' }
+            }
+          }
           const pending = await deps.publisher.retryPending()
           const deferred = pending.find((entry) => entry.status === 'deferred')
-          return deferred === undefined
-            ? { ok: true }
-            : { ok: false, message: deferred.reason ?? 'Remote is still unavailable.' }
+          if (deferred !== undefined) {
+            return { ok: false, message: deferred.reason ?? 'Remote is still unavailable.' }
+          }
+          const published = pending.find((entry) => entry.status === 'published')
+          if (published !== undefined) {
+            this.outageSince = undefined
+            this.lastPublished = {
+              ...(published.commit === undefined ? {} : { commit: published.commit }),
+              ...(published.generationId === undefined
+                ? {}
+                : { generationId: published.generationId }),
+              completedAt: new Date().toISOString(),
+            }
+            await this.publishManifestWebhookSidecars(published.manifest)
+          } else if (this.mirrorLastSyncedAt !== undefined) {
+            this.outageSince = undefined
+          }
+          return { ok: true }
         } catch {
           return { ok: false, message: 'Memory remote is still unavailable.' }
         }
@@ -495,9 +849,15 @@ export class HindsightHostController {
       return { ok: false, message: 'Standalone memory has no backup remote.' }
     const settings = this.workflowSettingsStore?.get().settings
     if (settings === undefined) return { ok: false, message: 'Settings are unavailable.' }
-    const deps = this.clusterDeps(settings)
+    const deps = await this.clusterDeps(settings)
     if (deps === undefined) return { ok: false, message: 'No backup remote is configured.' }
     if (!this.runtimeReady) return { ok: false, message: 'Memory is not available.' }
+    try {
+      this.ownershipCheck()
+    } catch {
+      return { ok: false, message: 'Memory ownership changed; publication was stopped.' }
+    }
+    this.currentMirror = deps.mirror
     const result = await runHindsightBackupCycle({
       apiUrl: `http://127.0.0.1:${this.hindsightPort}`,
       clusterId: this.clusterId(),
@@ -510,12 +870,27 @@ export class HindsightHostController {
       log: this.log,
     })
     if (result.status === 'deferred') {
-      this.diagnostics.update({
-        writer: { nodeId: this.localNodeId(), generation: 1, ownershipMode: 'normal' },
+      this.outageSince ??= Date.now()
+      const owner = this.currentOwner()
+      this.diagnosticsReport = this.diagnostics.update({
+        writer: {
+          nodeId: owner?.nodeId ?? this.localNodeId(),
+          generation: owner?.generation ?? 1,
+          ownershipMode: 'normal',
+        },
         health: 'unavailable',
         unpushed: { count: Math.max(1, result.banks) },
-        remoteOutage: { since: Date.now() },
+        remoteOutage: { since: this.outageSince },
         escalationThresholdMs: settings.outage.escalationThresholdMs,
+        ...(this.lastPublished === undefined
+          ? {}
+          : { lastCompleteRemoteGeneration: this.lastPublished }),
+        mirror: {
+          inSync: false,
+          ...(this.mirrorLastSyncedAt === undefined
+            ? {}
+            : { lastSyncedAt: this.mirrorLastSyncedAt }),
+        },
         now: Date.now(),
       })
       return { ok: true, queued: true, remoteDurable: false }
@@ -523,19 +898,100 @@ export class HindsightHostController {
     if (result.status === 'failed') {
       return { ok: false, message: 'Local backup failed.' }
     }
+    this.outageSince = undefined
+    this.mirrorLastSyncedAt = Date.now()
+    const owner = this.currentOwner()
+    this.lastPublished = {
+      ...(result.publish?.commit === undefined ? {} : { commit: result.publish.commit }),
+      ...(result.manifest === undefined
+        ? {}
+        : { generationId: result.manifest.snapshot.generationId }),
+      completedAt: new Date().toISOString(),
+    }
+    await this.publishManifestWebhookSidecars(result.manifest)
+    this.diagnosticsReport = this.diagnostics.update({
+      writer: {
+        nodeId: owner?.nodeId ?? this.localNodeId(),
+        generation: owner?.generation ?? 1,
+        ownershipMode: 'normal',
+      },
+      health: 'healthy',
+      unpushed: { count: 0 },
+      ...(this.lastPublished === undefined
+        ? {}
+        : { lastCompleteRemoteGeneration: this.lastPublished }),
+      mirror: { inSync: true, lastSyncedAt: this.mirrorLastSyncedAt },
+      now: Date.now(),
+    })
     return { ok: true, remoteDurable: true }
+  }
+
+  private currentMirror: FollowerMirror | undefined
+
+  private currentOwner(): { readonly nodeId: string; readonly generation: number } | null {
+    const cluster = this.clusterService()
+    if (cluster === undefined) return null
+    try {
+      const status = cluster.status()
+      if (status.owners !== undefined && Object.hasOwn(status.owners, MEMORY_CAPABILITY)) {
+        const owner = status.owners[MEMORY_CAPABILITY]
+        return owner?.ownerNodeId == null
+          ? null
+          : { nodeId: owner.ownerNodeId, generation: owner.generation }
+      }
+      if (cluster.currentWriter !== undefined) {
+        const writer = cluster.currentWriter(MEMORY_CAPABILITY)
+        return writer == null ? null : { nodeId: writer, generation: status.term ?? 0 }
+      }
+    } catch {
+      return null
+    }
+    return null
+  }
+
+  private async publishManifestWebhookSidecars(
+    manifest: import('./export-generations.js').GenerationManifest | undefined,
+  ): Promise<void> {
+    if (manifest === undefined || this.clusterSettingsCoordinator === undefined) return
+    const payload = await this.sidecar.readPayload()
+    for (const bank of manifest.banks) {
+      for (const webhook of bank.webhooks) {
+        const entry = payload.deliveries[webhook.deliveryRef]
+        if (entry !== undefined) {
+          try {
+            await this.clusterSettingsCoordinator.publishWebhookDelivery(entry)
+          } catch (error) {
+            this.log(
+              `hindsight webhook sidecar publication failed: ${error instanceof Error ? error.message : 'secret channel unavailable'}`,
+            )
+          }
+        }
+      }
+    }
+    this.setWebhookRefs(manifest)
+  }
+
+  private setWebhookRefs(
+    manifest: import('./export-generations.js').GenerationManifest | undefined,
+  ): void {
+    this.webhookRefsValue.length = 0
+    if (manifest === undefined) return
+    for (const bank of manifest.banks) {
+      for (const webhook of bank.webhooks) {
+        this.webhookRefsValue.push({
+          clusterId: this.clusterId(),
+          bankId: bank.bankId,
+          webhookId: webhook.id,
+          deliveryRef: webhook.deliveryRef,
+        })
+      }
+    }
   }
 
   private ownershipCheck(): void {
     if (!this.clusterConfigured()) return
-    const cluster = this.clusterService()
-    const status = cluster?.status()
-    const local = status?.nodeId
-    const owner =
-      cluster?.currentWriter?.(MEMORY_CAPABILITY) ??
-      status?.owners?.[MEMORY_CAPABILITY]?.ownerNodeId ??
-      status?.leaderId
-    if (local == null || owner !== local) {
+    const owner = this.currentOwner()
+    if (owner === null || owner.nodeId !== this.localNodeId()) {
       throw new Error('this node is not the active memory writer')
     }
   }
@@ -556,7 +1012,7 @@ export class HindsightHostController {
         restored: false,
       }
     }
-    const deps = this.clusterDeps(settings)
+    const deps = await this.clusterDeps(settings)
     if (deps === undefined) {
       return {
         status: 'blocked',
@@ -566,12 +1022,22 @@ export class HindsightHostController {
         restored: false,
       }
     }
-    const runtimeDirectory = await this.ensureRuntimeDirectory()
+    await this.refreshDeliveredSidecars()
+    const runtimeDirectory = await this.ensureRuntimeDirectory('cluster')
+    await this.activationAdapter?.close()
+    const runtimeEnv = await this.runtimeEnvironment()
     this.activationAdapter = new HostHindsightActivationRuntime({
       rootDir: this.dataRoot,
       stateDir: join(this.dataRoot, 'state'),
       port: this.hindsightPort,
       runtimeDirectory,
+      env: runtimeEnv,
+      onGatewayOpened: () => {
+        this.gatewayAdmitted = true
+      },
+      onGatewayClosed: () => {
+        this.gatewayAdmitted = false
+      },
       ...(this.config.processCommand === undefined
         ? {}
         : { processCommand: this.config.processCommand }),
@@ -591,6 +1057,9 @@ export class HindsightHostController {
       authorized: () => true,
       trigger: 'owner-explicit',
       historyStore: this.historyStore,
+      mergeApi: createHttpDocumentMergeApi(`http://127.0.0.1:${this.hindsightPort}`),
+      resolveCommonAncestor: async (loser, winner) =>
+        await this.resolveCommonAncestor(deps.mirror, loser, winner),
       requiredReadiness: async () => {
         const llm = await this.credentialStore.status('llm')
         const git = await this.credentialStore.status('git')
@@ -608,6 +1077,19 @@ export class HindsightHostController {
       this.activationResult = result.activation
       this.runtimeReady = result.status === 'ready'
       this.repositoryReady = result.status === 'ready'
+      this.gatewayAdmitted = result.status === 'ready'
+      const owner = this.currentOwner()
+      if (owner !== null) this.lastActivatedOwnerKey = `${owner.nodeId}:${owner.generation}`
+      this.setWebhookRefs(result.activation.manifest)
+      if (result.activation.manifest !== undefined) {
+        this.lastPublished = {
+          ...(result.activation.manifest.snapshot.generationId === undefined
+            ? {}
+            : { generationId: result.activation.manifest.snapshot.generationId }),
+          completedAt: new Date().toISOString(),
+        }
+      }
+      this.startBackupTimer(settings)
     }
     return result
   }
@@ -624,7 +1106,8 @@ export class HindsightHostController {
         webhooks: [],
       }
     }
-    const deps = this.clusterDeps(settings)
+    await this.refreshDeliveredSidecars()
+    const deps = await this.clusterDeps(settings)
     if (deps === undefined) {
       return {
         status: 'blocked',
@@ -649,12 +1132,25 @@ export class HindsightHostController {
       }
     }
     if (!force && this.activationResult?.status === 'ready') return this.activationResult
-    const runtimeDirectory = await this.ensureRuntimeDirectory()
+    await this.activationAdapter?.close()
+    this.activationAdapter = undefined
+    this.activationServiceLast = undefined
+    this.gatewayAdmitted = false
+    this.runtimeReady = false
+    const runtimeDirectory = await this.ensureRuntimeDirectory('cluster')
+    const runtimeEnv = await this.runtimeEnvironment()
     this.activationAdapter = new HostHindsightActivationRuntime({
       rootDir: this.dataRoot,
       stateDir: join(this.dataRoot, 'state'),
       port: this.hindsightPort,
       runtimeDirectory,
+      env: runtimeEnv,
+      onGatewayOpened: () => {
+        this.gatewayAdmitted = true
+      },
+      onGatewayClosed: () => {
+        this.gatewayAdmitted = false
+      },
       ...(this.config.processCommand === undefined
         ? {}
         : { processCommand: this.config.processCommand }),
@@ -682,13 +1178,54 @@ export class HindsightHostController {
         }
       },
       historyStore: this.historyStore,
+      mergeApi: createHttpDocumentMergeApi(`http://127.0.0.1:${this.hindsightPort}`),
+      resolveCommonAncestor: async (loser, winner) =>
+        await this.resolveCommonAncestor(deps.mirror, loser, winner),
       log: this.log,
     })
+    this.activationServiceLast = service
     const result = await service.activate()
     this.activationResult = result
     this.runtimeReady = result.status === 'ready'
     this.repositoryReady = result.status === 'ready'
+    this.gatewayAdmitted = result.status === 'ready'
+    if (result.status === 'ready') {
+      const owner = this.currentOwner()
+      if (owner !== null) this.lastActivatedOwnerKey = `${owner.nodeId}:${owner.generation}`
+      this.setWebhookRefs(result.manifest)
+      if (result.manifest !== undefined) {
+        this.lastPublished = {
+          ...(result.manifest.snapshot.generationId === undefined
+            ? {}
+            : { generationId: result.manifest.snapshot.generationId }),
+          completedAt: new Date().toISOString(),
+        }
+      }
+      this.startBackupTimer(settings)
+    }
     return result
+  }
+
+  private async resolveCommonAncestor(
+    mirror: FollowerMirror,
+    loser: { readonly manifest: import('./export-generations.js').GenerationManifest },
+    winner: { readonly manifest: import('./export-generations.js').GenerationManifest },
+  ): Promise<
+    | {
+        readonly files: ReadonlyMap<string, Uint8Array>
+        readonly manifest: import('./export-generations.js').GenerationManifest
+      }
+    | undefined
+  > {
+    const winnerAncestors = new Set(winner.manifest.snapshot.ancestorIds)
+    const common = loser.manifest.snapshot.ancestorIds.filter((id) => winnerAncestors.has(id))
+    if (loser.manifest.snapshot.ancestorIds.includes(winner.manifest.snapshot.generationId)) {
+      common.unshift(winner.manifest.snapshot.generationId)
+    }
+    if (winner.manifest.snapshot.ancestorIds.includes(loser.manifest.snapshot.generationId)) {
+      common.unshift(loser.manifest.snapshot.generationId)
+    }
+    return await mirror.readCommonAncestorGeneration(common)
   }
 
   private startBackupTimer(settings: HindsightSettingsV1): void {
@@ -725,89 +1262,187 @@ export class HindsightHostController {
       outputPath: this.effectiveConfigPathValue,
     })
 
-    const cluster = this.clusterService()
-    const clusterConfigured = this.clusterConfigured()
+    const controller = this
+    const dynamicCluster: HindsightClusterSettingsPort = {
+      status: () => {
+        const configured = controller.clusterConfigured()
+        return {
+          configured,
+          ...(configured ? { clusterId: controller.clusterId() } : {}),
+          nodeId: controller.localNodeId(),
+        }
+      },
+      getPluginSettings: (namespace) => controller.clusterService()?.getPluginSettings(namespace),
+      setPluginSettings: async (input) => {
+        const service = controller.clusterService()
+        if (service?.setPluginSettings === undefined) {
+          throw new Error('replicated settings API is unavailable')
+        }
+        return await service.setPluginSettings(input as never)
+      },
+    }
+    const dynamicSecrets: HindsightSecretProvisionerPort = {
+      publishSecret: async (input) => {
+        const secrets = controller.ctx.get('remoteAgentsSecrets') as SecretsServiceLike | undefined
+        if (secrets === undefined) throw new Error('secret channel is unavailable')
+        return await secrets.publishSecret(input)
+      },
+      secretReadiness: async (requests) => {
+        const secrets = controller.ctx.get('remoteAgentsSecrets') as SecretsServiceLike | undefined
+        if (secrets === undefined) {
+          return {
+            requiredReady: false,
+            coreReady: false,
+            allReady: false,
+            degraded: true,
+            entries: requests.map((request) => ({
+              secretId: request.secretId,
+              required: request.required,
+              state: 'missing' as const,
+            })),
+          }
+        }
+        return await secrets.secretReadiness(requests)
+      },
+      syncSecrets: async (peers) => {
+        const secrets = controller.ctx.get('remoteAgentsSecrets') as SecretsServiceLike | undefined
+        if (secrets !== undefined) await secrets.syncSecrets(peers)
+      },
+      listSecrets: () =>
+        (
+          controller.ctx.get('remoteAgentsSecrets') as SecretsServiceLike | undefined
+        )?.listSecrets?.() ?? [],
+      getSecretDescriptor: (secretId) =>
+        (
+          controller.ctx.get('remoteAgentsSecrets') as SecretsServiceLike | undefined
+        )?.getSecretDescriptor?.(secretId),
+    }
+    const currentOwnerApprovals = (): OwnerApprovalsLike | undefined =>
+      controller.ctx.get('remoteAgentsOwnerApprovals') as OwnerApprovalsLike | undefined
+    const ownerApprovals: HindsightOwnerApprovalPort = {
+      beginApproval: (input) => {
+        const broker = currentOwnerApprovals()
+        if (broker === undefined) {
+          throw Object.assign(new Error('owner verification service is unavailable'), {
+            code: 'owner-verification-unavailable',
+          })
+        }
+        return broker.beginApproval(input)
+      },
+      getApproval: (requestId) => {
+        const broker = currentOwnerApprovals()
+        if (broker === undefined) {
+          throw Object.assign(new Error('owner verification service is unavailable'), {
+            code: 'owner-verification-unavailable',
+          })
+        }
+        return broker.getApproval(requestId)
+      },
+      cancelApproval: (requestId) => {
+        const broker = currentOwnerApprovals()
+        if (broker === undefined) {
+          throw Object.assign(new Error('owner verification service is unavailable'), {
+            code: 'owner-verification-unavailable',
+          })
+        }
+        return broker.cancelApproval(requestId)
+      },
+      browserUnavailable: (requestId, message) => {
+        const broker = currentOwnerApprovals()
+        if (broker?.browserUnavailable === undefined) {
+          throw Object.assign(new Error('system browser is not available'), {
+            code: 'missing-browser',
+          })
+        }
+        return broker.browserUnavailable(requestId, message)
+      },
+      authorize: async (requestId, expectedInput, operation) => {
+        const broker = currentOwnerApprovals()
+        if (broker === undefined) {
+          throw Object.assign(new Error('owner verification service is unavailable'), {
+            code: 'owner-verification-unavailable',
+          })
+        }
+        return await broker.authorize(requestId, expectedInput, operation)
+      },
+    }
     const settingsStore = new HindsightSettingsStore({
       statePath: join(this.dataRoot, 'settings.json'),
-      ...(clusterConfigured && cluster !== undefined
-        ? {
-            cluster: cluster as unknown as HindsightClusterSettingsPort,
-            ownerCheck: (input) => input.proof !== undefined && input.proof !== null,
-          }
-        : {}),
+      cluster: dynamicCluster,
+      ownerCheck: (input) => input.proof !== undefined && input.proof !== null,
     })
     this.workflowSettingsStore = settingsStore
-    const secrets = this.ctx.get('remoteAgentsSecrets') as SecretsServiceLike | undefined
-    const clusterSettings =
-      clusterConfigured && cluster !== undefined && secrets !== undefined
-        ? new HindsightClusterSettings({
-            cluster: cluster as unknown as HindsightClusterServicePort,
-            secrets,
-            secretValues: createDshSecretValueReader(() => this.ctx.get('credentials') as never),
-            runtimeReady: () => this.runtimeReady,
-            repositoryReady: async () => ({ ok: this.repositoryReady }),
-          })
-        : undefined
-    const ownerApprovals = this.ctx.get('remoteAgentsOwnerApprovals') as
-      | OwnerApprovalsLike
-      | undefined
+    this.clusterSettingsCoordinator = new HindsightClusterSettings({
+      cluster: dynamicCluster as unknown as HindsightClusterServicePort,
+      secrets: dynamicSecrets,
+      secretValues: this.secretValueReader,
+      runtimeReady: () => this.runtimeReady,
+      repositoryReady: async () => ({ ok: this.repositoryReady }),
+    })
     const authority: HindsightAuthority = {
-      standalone: !clusterConfigured,
+      get standalone() {
+        return !controller.clusterConfigured()
+      },
       isOwner: () => {
-        if (!clusterConfigured) return true
+        if (!controller.clusterConfigured()) return true
         try {
-          return cluster?.status().role !== 'worker'
+          return controller.clusterService()?.status().role !== 'worker'
         } catch {
           return false
         }
       },
     }
+    const credentialPort = {
+      status: (kind: 'llm' | 'git') => this.credentialStore.status(kind),
+      write: async (kind: 'llm' | 'git', value: string): Promise<void> => {
+        await this.credentialStore.write(kind, value)
+        if (this.clusterConfigured()) {
+          await this.clusterSettingsCoordinator?.publishCredential(kind, value)
+        }
+      },
+    }
     const workflow = new HindsightSettingsWorkflow({
       authority,
-      targetNodeId: this.localNodeId(),
-      clusterId: this.clusterId(),
+      get targetNodeId() {
+        return controller.localNodeId()
+      },
+      get clusterId() {
+        return controller.clusterId()
+      },
       settingsStore,
-      ...(clusterSettings === undefined ? {} : { clusterSettings }),
-      credentials: this.credentialStore,
-      ...(ownerApprovals === undefined ? {} : { ownerApprovals }),
+      clusterSettings: this.clusterSettingsCoordinator,
+      credentials: credentialPort,
+      ownerApprovals,
       statusSource: this.statusSource(),
-      ...(clusterConfigured
-        ? {
-            initializeMemory: async (input) =>
-              await this.initializeCluster(input.settings, input.expectedRevision, input.proof),
-            webhookRefs: async (): Promise<readonly HindsightWebhookReference[]> => [],
-          }
-        : {}),
+      initializeMemory: async (input) =>
+        await this.initializeCluster(input.settings, input.expectedRevision, input.proof),
+      webhookRefs: async (): Promise<readonly HindsightWebhookReference[]> => [
+        ...this.webhookRefsValue,
+      ],
+      onSettingsChanged: async (view) => {
+        await this.handleSettingsChanged(view.settings)
+      },
       log: this.log,
     })
     this.workflowValue = workflow
     registerHindsightSettingsRoutes(this.ctx, workflow, { log: this.log })
 
-    if (
-      clusterConfigured &&
-      cluster?.registerPeerRpc !== undefined &&
-      this.gatewayCore !== undefined
-    ) {
+    const cluster = this.clusterService()
+    if (cluster?.registerPeerRpc !== undefined && this.gatewayCore !== undefined) {
       const core = this.gatewayCore
       this.disposers.push(
         cluster.registerPeerRpc(GATEWAY_RPC_METHOD, registerGatewayRpcHandler(core)),
       )
     }
-
+    const subscribable = this.clusterService() as
+      | (ClusterServiceLike & { subscribe?(listener: () => void): () => void })
+      | undefined
+    if (subscribable?.subscribe !== undefined) {
+      this.disposers.push(subscribable.subscribe(() => void this.syncLifecycle()))
+    }
     if (this.config.autoStartRuntime !== false) {
-      if (!clusterConfigured) {
-        void this.startStandaloneRuntime()
-      } else {
-        const settings = settingsStore.get()
-        if (settings.initialized) {
-          this.startBackupTimer(settings.settings)
-          void this.activateClusterIfPossible().catch((error) => {
-            this.log(
-              `hindsight cluster activation failed: ${error instanceof Error ? error.message : 'unknown error'}`,
-            )
-          })
-        }
-      }
+      this.startLifecycleTimers()
+      void this.syncLifecycle()
     }
     return {
       gatewayUrl: this.gatewayUrlValue,
@@ -816,14 +1451,18 @@ export class HindsightHostController {
   }
 
   private async startStandaloneRuntime(): Promise<void> {
+    if (this.clusterConfigured() || this.supervisor !== undefined || this.standaloneStarting) return
+    this.standaloneStarting = true
     try {
-      const runtimeDirectory = await this.ensureRuntimeDirectory()
+      const runtimeDirectory = await this.ensureRuntimeDirectory('standalone')
+      const runtimeEnv = await this.runtimeEnvironment()
       this.supervisor = new HindsightSupervisor({
         rootDir: this.dataRoot,
         mode: 'standalone',
         port: this.hindsightPort,
         runtimeDirectory,
         healthIntervalMs: 30_000,
+        env: { ...process.env, ...runtimeEnv },
         ...(this.config.processCommand === undefined
           ? {}
           : { processCommand: this.config.processCommand }),
@@ -831,19 +1470,231 @@ export class HindsightHostController {
       })
       const status = await this.supervisor.start()
       this.runtimeReady = status.state === 'ready'
+      this.gatewayAdmitted = this.runtimeReady
       if (!this.runtimeReady) {
         this.log(`hindsight standalone start is ${status.state}: ${status.reason ?? 'not ready'}`)
+        await this.supervisor.stop()
+        this.supervisor = undefined
+        if (this.lastRuntimeBackupId !== undefined && this.runtimeManager !== undefined) {
+          try {
+            await this.runtimeManager.rollback(this.lastRuntimeBackupId)
+          } catch (error) {
+            this.log(
+              `hindsight runtime rollback failed: ${error instanceof Error ? error.message : 'rollback error'}`,
+            )
+          }
+        }
+        this.gatewayAdmitted = false
       }
     } catch (error) {
       this.runtimeReady = false
+      this.gatewayAdmitted = false
       this.log(
         `hindsight standalone runtime could not start: ${error instanceof Error ? error.message : 'unknown error'}`,
       )
+    } finally {
+      this.standaloneStarting = false
+    }
+  }
+
+  private startLifecycleTimers(): void {
+    if (this.lifecycleTimer === undefined) {
+      this.lifecycleTimer = setInterval(() => void this.syncLifecycle(), 1000)
+      this.lifecycleTimer.unref?.()
+    }
+    if (this.maintenanceTimer === undefined) {
+      const interval = this.config.maintenanceIntervalMs ?? 60_000
+      if (interval > 0) {
+        this.maintenanceTimer = setInterval(() => void this.runMaintenance(), interval)
+        this.maintenanceTimer.unref?.()
+      }
+    }
+  }
+
+  private async resetClusterRuntime(): Promise<void> {
+    await this.activationAdapter?.close()
+    this.activationAdapter = undefined
+    this.activationServiceLast = undefined
+    this.activationResult = undefined
+    this.runtimeReady = false
+    this.repositoryReady = false
+    this.gatewayAdmitted = false
+    this.lastActivatedOwnerKey = undefined
+    this.currentMirror = undefined
+    if (this.backupTimer !== undefined) {
+      clearInterval(this.backupTimer)
+      this.backupTimer = undefined
+    }
+  }
+
+  private isOwnerNode(): boolean {
+    try {
+      return this.clusterService()?.status().role !== 'worker'
+    } catch {
+      return false
+    }
+  }
+
+  private async handleSettingsChanged(settings: HindsightSettingsV1): Promise<void> {
+    const key = JSON.stringify({
+      remote: settings.remote,
+      llm: settings.llm,
+      enabled: settings.enabled,
+    })
+    const previous = this.lastAppliedSettingsKey
+    this.lastAppliedSettingsKey = key
+    if (!this.clusterConfigured()) {
+      this.startBackupTimer(settings)
+      return
+    }
+    if (previous !== undefined && previous !== key) {
+      await this.resetClusterRuntime()
+    }
+    this.startBackupTimer(settings)
+    if (this.config.autoStartRuntime !== false) {
+      await this.syncLifecycle()
+    }
+  }
+
+  private async syncLifecycle(): Promise<void> {
+    if (this.lifecycleRunning) return
+    this.lifecycleRunning = true
+    try {
+      if (!this.clusterConfigured()) {
+        if (!this.clusterWasObserved) await this.startStandaloneRuntime()
+        return
+      }
+      // Configured cluster: detach/preserve standalone data and never reopen it.
+      if (this.supervisor !== undefined) {
+        await this.supervisor.stop()
+        this.supervisor = undefined
+        this.runtimeReady = false
+        this.gatewayAdmitted = false
+      }
+      if (existsSync(join(this.dataRoot, 'standalone'))) {
+        try {
+          detachStandaloneStore(this.dataRoot)
+        } catch {
+          // Preserve the existing store even if the detach marker cannot be refreshed.
+        }
+      }
+      const view = this.workflowSettingsStore?.get()
+      if (view === undefined || !view.initialized) return
+      const settings = view.settings
+      if (settings.remote.url === null || settings.remote.branch === null) return
+      const owner = this.currentOwner()
+      const localWriter =
+        owner !== null && owner.nodeId === this.localNodeId() && this.isOwnerNode()
+      if (localWriter) {
+        const ownerKey = `${owner.nodeId}:${owner.generation}`
+        if (this.activating) return
+        if (this.activationResult?.status === 'ready' && this.lastActivatedOwnerKey === ownerKey) {
+          this.startBackupTimer(settings)
+          return
+        }
+        this.activating = true
+        try {
+          await this.refreshDeliveredSidecars()
+          await this.activateClusterIfPossible()
+        } catch (error) {
+          this.log(
+            `hindsight cluster activation failed: ${error instanceof Error ? error.message : 'unknown error'}`,
+          )
+        } finally {
+          this.activating = false
+        }
+      } else {
+        if (this.activationAdapter !== undefined || this.activationResult !== undefined) {
+          await this.resetClusterRuntime()
+        }
+        this.lastActivatedOwnerKey = undefined
+        const deps = await this.clusterDeps(settings)
+        if (deps !== undefined) {
+          try {
+            const synced = await deps.mirror.sync()
+            this.mirrorLastSyncedAt = Date.now()
+            this.currentMirror = deps.mirror
+            if (synced.manifest !== undefined) this.setWebhookRefs(synced.manifest)
+            await this.refreshDeliveredSidecars()
+          } catch {
+            // Mirror catch-up retries on the next lifecycle/maintenance tick.
+          }
+        }
+      }
+    } finally {
+      this.lifecycleRunning = false
+    }
+  }
+
+  private async runMaintenance(): Promise<void> {
+    try {
+      await this.syncLifecycle()
+      if (!this.clusterConfigured()) return
+      const view = this.workflowSettingsStore?.get()
+      if (view === undefined || !view.initialized) return
+      const settings = view.settings
+      if (settings.remote.url === null || settings.remote.branch === null) return
+      const changedSidecars = await this.refreshDeliveredSidecars()
+      const deps = await this.clusterDeps(settings)
+      if (deps === undefined) return
+      const owner = this.currentOwner()
+      const localWriter =
+        owner !== null && owner.nodeId === this.localNodeId() && this.isOwnerNode()
+      if (localWriter) {
+        if (this.activationResult?.status === 'ready') {
+          try {
+            const retried = await deps.publisher.retryPending()
+            const published = retried.find((entry) => entry.status === 'published')
+            if (published !== undefined) {
+              this.outageSince = undefined
+              this.lastPublished = {
+                ...(published.commit === undefined ? {} : { commit: published.commit }),
+                ...(published.generationId === undefined
+                  ? {}
+                  : { generationId: published.generationId }),
+                completedAt: new Date().toISOString(),
+              }
+            }
+          } catch {
+            // Queue and remote checks retry later.
+          }
+        }
+      } else {
+        try {
+          const synced = await deps.mirror.sync()
+          this.mirrorLastSyncedAt = Date.now()
+          if (synced.manifest !== undefined) this.setWebhookRefs(synced.manifest)
+        } catch {
+          // Follower mirror catch-up retries on the next maintenance tick.
+        }
+      }
+      if (
+        changedSidecars &&
+        this.activationServiceLast !== undefined &&
+        this.activationResult?.status === 'ready'
+      ) {
+        try {
+          const webhooks = await this.activationServiceLast.rehydrateWebhooks()
+          this.activationResult = { ...this.activationResult, webhooks }
+        } catch {
+          // Webhook rehydration retries when the sidecar or runtime is available.
+        }
+      }
+    } catch {
+      // Maintenance failures never stop memory serving.
     }
   }
 
   /** Stop owned timers, processes, gateway and RPC registration; data is preserved. */
   async dispose(): Promise<void> {
+    if (this.lifecycleTimer !== undefined) {
+      clearInterval(this.lifecycleTimer)
+      this.lifecycleTimer = undefined
+    }
+    if (this.maintenanceTimer !== undefined) {
+      clearInterval(this.maintenanceTimer)
+      this.maintenanceTimer = undefined
+    }
     if (this.backupTimer !== undefined) {
       clearInterval(this.backupTimer)
       this.backupTimer = undefined

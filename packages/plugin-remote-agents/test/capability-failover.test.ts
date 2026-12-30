@@ -6,9 +6,9 @@ import {
 } from '@dsh-studio/mesh-core'
 import { describe, expect, it } from 'vitest'
 import {
+  ClusterPluginService,
   type ClusterPluginServiceHost,
   type ClusterPluginStatus,
-  ClusterPluginService,
 } from '../src/host/plugin-service.js'
 
 const TIMEOUT = 1000
@@ -441,8 +441,16 @@ describe('capability failover policy', () => {
       ownerNodeId: 'n1',
       servingAllowed: true,
     })
-    expect(DEFAULT_CAPABILITY_DEFINITIONS.find((d) => d.capability === MEMORY_WRITER_CAPABILITY)?.allowsEmergency(3)).toBe(false)
-    expect(DEFAULT_CAPABILITY_DEFINITIONS.find((d) => d.capability === TELEGRAM_HUB_CAPABILITY)?.allowsEmergency(5)).toBe(true)
+    expect(
+      DEFAULT_CAPABILITY_DEFINITIONS.find(
+        (d) => d.capability === MEMORY_WRITER_CAPABILITY,
+      )?.allowsEmergency(3),
+    ).toBe(false)
+    expect(
+      DEFAULT_CAPABILITY_DEFINITIONS.find(
+        (d) => d.capability === TELEGRAM_HUB_CAPABILITY,
+      )?.allowsEmergency(5),
+    ).toBe(true)
   })
 
   it('lets a single available voter select itself and discloses symmetric partition owners', () => {
@@ -465,8 +473,14 @@ describe('capability failover policy', () => {
       ownerNodeId: 'n2',
       localIsOwner: true,
     })
-    expect(leftSnapshot.partition).toMatchObject({ partitioned: true, possibleConcurrentOwners: true })
-    expect(rightSnapshot.partition).toMatchObject({ partitioned: true, possibleConcurrentOwners: true })
+    expect(leftSnapshot.partition).toMatchObject({
+      partitioned: true,
+      possibleConcurrentOwners: true,
+    })
+    expect(rightSnapshot.partition).toMatchObject({
+      partitioned: true,
+      possibleConcurrentOwners: true,
+    })
   })
 
   it('never gives a worker-only node voter-authority capabilities', () => {
@@ -549,11 +563,13 @@ describe('capability failover policy', () => {
       owners: { [MEMORY_WRITER_CAPABILITY]: { ownerNodeId: 'n2', generation: 2 } },
     })
     removedOwner.controller.updateMembership({ voters: ['n1'] })
-    expect(removedOwner.controller.evaluate().capabilities[MEMORY_WRITER_CAPABILITY]).toMatchObject({
-      mode: 'direct',
-      ownerNodeId: 'n1',
-      servingAllowed: true,
-    })
+    expect(removedOwner.controller.evaluate().capabilities[MEMORY_WRITER_CAPABILITY]).toMatchObject(
+      {
+        mode: 'direct',
+        ownerNodeId: 'n1',
+        servingAllowed: true,
+      },
+    )
   })
 
   it('does not force a returning check after a short absence', () => {

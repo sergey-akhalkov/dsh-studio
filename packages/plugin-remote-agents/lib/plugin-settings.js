@@ -129,6 +129,28 @@ export function pluginSettingsProofBinding(clusterId, subject, actorNodeId) {
         }),
     };
 }
+/** Binding for the initialization proof's authorized settings transition. */
+export function pluginInitializationSettingsProofBinding(clusterId, subject, actorNodeId, nonce) {
+    const innerPayloadHash = ownerPayloadHash({
+        kind: 'hindsight.initialize',
+        clusterId,
+        targetNode: actorNodeId,
+        settings: subject.value,
+        expectedRevision: subject.expectedRevision,
+    });
+    return {
+        action: 'hindsight.initialize',
+        targetNode: actorNodeId,
+        payloadHash: ownerPayloadHash({
+            clusterId,
+            action: 'hindsight.initialize',
+            targetNode: actorNodeId,
+            revision: subject.expectedRevision,
+            nonce,
+            payloadHash: innerPayloadHash,
+        }),
+    };
+}
 function proofShape(value) {
     return (isRecord(value) &&
         value.version === 1 &&
@@ -177,7 +199,9 @@ export async function applyPluginSettingsCommand(state, _entry, commandInput, co
     if (subject.expectedRevision !== currentRevision)
         return state;
     const proof = command.proof;
-    const binding = pluginSettingsProofBinding(config.clusterId, subject, command.actorNodeId);
+    const binding = proof.action === 'hindsight.initialize'
+        ? pluginInitializationSettingsProofBinding(config.clusterId, subject, command.actorNodeId, proof.nonce)
+        : pluginSettingsProofBinding(config.clusterId, subject, command.actorNodeId);
     try {
         await verifyOwnerProofAtApply(proof, binding, state.ownerTrust, config, verifier);
     }

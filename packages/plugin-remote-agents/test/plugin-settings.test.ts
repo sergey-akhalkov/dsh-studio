@@ -188,7 +188,10 @@ describe('replicated plugin settings', () => {
 
     expect(await apply(accepted, command(VALID_SUBJECT, proof))).toBe(accepted)
 
-    const changed = { ...VALID_SUBJECT, value: { ...VALID_SUBJECT.value, enabled: false } }
+    const changed = {
+      ...VALID_SUBJECT,
+      value: { ...(VALID_SUBJECT.value as Record<string, unknown>), enabled: false },
+    }
     expect(
       await apply(makeState(), command(changed, makeProof(VALID_SUBJECT, 'settings-2'))),
     ).toEqual(makeState())
@@ -371,7 +374,7 @@ describe('ClusterPluginService settings API', () => {
       h.service.setPluginSettings({
         ...VALID_SUBJECT,
         expectedRevision: 1,
-        value: { ...VALID_SUBJECT.value, enabled: false },
+        value: { ...(VALID_SUBJECT.value as Record<string, unknown>), enabled: false },
         proof: wrongBinding,
       }),
     ).rejects.toMatchObject({ code: 'binding-mismatch' })
@@ -456,22 +459,22 @@ describe('ClusterPluginService settings API', () => {
 
     state = await applyPluginSettingsCommand(
       state,
-      { index: 2, term: 1, command: pending[0].command },
-      pending[0].command,
+      { index: 2, term: 1, command: pending[0]!.command },
+      pending[0]!.command,
       CONFIG,
       verifier,
     )
-    pending[0].resolve()
+    pending[0]!.resolve()
     await expect(first).resolves.toMatchObject({ revision: 1, proofId: 'concurrent-1' })
 
     state = await applyPluginSettingsCommand(
       state,
-      { index: 3, term: 1, command: pending[1].command },
-      pending[1].command,
+      { index: 3, term: 1, command: pending[1]!.command },
+      pending[1]!.command,
       CONFIG,
       verifier,
     )
-    pending[1].resolve()
+    pending[1]!.resolve()
     await expect(second).rejects.toMatchObject({ code: 'conflict' })
     expect(state.pluginSettings.entries['hindsight-memory']?.proofId).toBe('concurrent-1')
   })
@@ -761,12 +764,12 @@ describe('ClusterPluginService settings API', () => {
 
     state = await applyPluginSettingsCommand(
       state,
-      { index: 2, term: 1, command: pending[0].command },
-      pending[0].command,
+      { index: 2, term: 1, command: pending[0]!.command },
+      pending[0]!.command,
       CONFIG,
       verifier,
     )
-    pending[0].resolve()
+    pending[0]!.resolve()
     await expect(direct).resolves.toMatchObject({
       revision: 1,
       proofId: proof.proofId,

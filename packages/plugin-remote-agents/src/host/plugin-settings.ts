@@ -56,8 +56,7 @@ const MAX_SETTINGS_BYTES = 256 * 1024
 const MAX_DEPTH = 32
 const SECRET_KEY_PATTERN =
   /(secret|password|passwd|token|apikey|privatekey|credential|cookie|authorization|bearer|accesskey)/
-const LOCAL_KEY_PATTERN =
-  /(path|dir|directory|port|socket|hostname|machineid|root)/
+const LOCAL_KEY_PATTERN = /(path|dir|directory|port|socket|hostname|machineid|root)/
 const ABSOLUTE_PATH_PATTERN = /^(?:[A-Za-z]:[\\/]|\\\\|\/|file:\/\/|~[\\/])/
 const SECRET_VALUE_PATTERNS: readonly RegExp[] = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
@@ -98,7 +97,8 @@ function assertSafeValue(value: unknown, path: string, depth: number, seen: Weak
   if (depth > MAX_DEPTH) throw invalid(`plugin setting ${path} is nested too deeply`)
   if (value === null || typeof value === 'boolean') return
   if (typeof value === 'number') {
-    if (!Number.isFinite(value)) throw invalid(`plugin setting ${path} must be a finite JSON number`)
+    if (!Number.isFinite(value))
+      throw invalid(`plugin setting ${path} must be a finite JSON number`)
     return
   }
   if (typeof value === 'string') {
@@ -196,6 +196,34 @@ export function pluginSettingsProofBinding(
   }
 }
 
+/** Binding for the initialization proof's authorized settings transition. */
+export function pluginInitializationSettingsProofBinding(
+  clusterId: string,
+  subject: PluginSettingsUpdateSubject,
+  actorNodeId: string,
+  nonce: string,
+): OwnerProofBinding {
+  const innerPayloadHash = ownerPayloadHash({
+    kind: 'hindsight.initialize',
+    clusterId,
+    targetNode: actorNodeId,
+    settings: subject.value,
+    expectedRevision: subject.expectedRevision,
+  })
+  return {
+    action: 'hindsight.initialize',
+    targetNode: actorNodeId,
+    payloadHash: ownerPayloadHash({
+      clusterId,
+      action: 'hindsight.initialize',
+      targetNode: actorNodeId,
+      revision: subject.expectedRevision,
+      nonce,
+      payloadHash: innerPayloadHash,
+    }),
+  }
+}
+
 function proofShape(value: unknown): value is OwnerProof {
   return (
     isRecord(value) &&
@@ -258,7 +286,15 @@ export async function applyPluginSettingsCommand<T extends PluginSettingsCarrier
   if (subject.expectedRevision !== currentRevision) return state
 
   const proof = command.proof
-  const binding = pluginSettingsProofBinding(config.clusterId, subject, command.actorNodeId)
+  const binding =
+    proof.action === 'hindsight.initialize'
+      ? pluginInitializationSettingsProofBinding(
+          config.clusterId,
+          subject,
+          command.actorNodeId,
+          proof.nonce,
+        )
+      : pluginSettingsProofBinding(config.clusterId, subject, command.actorNodeId)
   try {
     await verifyOwnerProofAtApply(proof, binding, state.ownerTrust, config, verifier)
   } catch {

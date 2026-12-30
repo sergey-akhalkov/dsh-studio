@@ -16,8 +16,8 @@ import { RemoteJoinCoordinator } from './join.js';
 import { applyLeadReplicatedCommand, initialLeadReplicatedState, RemoteAgentsLeadService, } from './lead.js';
 import { createDeferredMeshRaftTransport, createHostDiscovery, createHostJoinTargetDiscovery, createHostMeshTransport, createManagedMeshTransport, DEFAULT_JOIN_DISCOVERY_PORT, parseDiscovery, parseHostNetworkConfig, REMOTE_AGENTS_RPC_METHODS, } from './network.js';
 import { resolveOwnerOrigin } from './owner-verification.js';
-import { ClusterPluginService, } from './plugin-service.js';
-import { ClusterSecretProvisioner, } from './plugin-secrets.js';
+import { ClusterSecretProvisioner } from './plugin-secrets.js';
+import { ClusterPluginService } from './plugin-service.js';
 import { assertHostAddress, ReadModelError, RemoteSessionReadModel, } from './read-model.js';
 import { applyRemoteDecision, RemoteDecisionError } from './remote-decision.js';
 import { RemoteSessionUiReader, } from './session-ui.js';
@@ -778,12 +778,8 @@ export class RemoteAgentsHostRuntime {
             quorum: status.quorum,
             voters: [...status.voters],
             workers: [...status.workers],
-            ...(replication?.jointWith === undefined
-                ? {}
-                : { jointWith: [...replication.jointWith] }),
-            lease: lease === null
-                ? null
-                : { term: lease.term, epoch: lease.epoch, leaderId: lease.leaderId },
+            ...(replication?.jointWith === undefined ? {} : { jointWith: [...replication.jointWith] }),
+            lease: lease === null ? null : { term: lease.term, epoch: lease.epoch, leaderId: lease.leaderId },
         };
     }
     readCapabilityLastSeen() {

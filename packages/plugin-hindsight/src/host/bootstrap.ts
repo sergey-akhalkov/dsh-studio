@@ -4,6 +4,7 @@ import {
   type ActivationRequiredReadiness,
   type ActivationResult,
   type ActivationRuntime,
+  type HindsightActivationOptions,
   HindsightActivationService,
   type HindsightWebhookApi,
   type OperationHistoryStore,
@@ -85,6 +86,8 @@ export interface HindsightBootstrapOptions {
   readonly quarantineDir?: string
   readonly now?: () => Date
   readonly log?: (line: string) => void
+  readonly mergeApi?: HindsightActivationOptions['mergeApi']
+  readonly resolveCommonAncestor?: HindsightActivationOptions['resolveCommonAncestor']
 }
 
 function blocked(
@@ -125,6 +128,10 @@ export class HindsightBootstrapService {
         : { quarantineDir: this.options.quarantineDir }),
       ...(this.options.now === undefined ? {} : { now: this.options.now }),
       ...(this.options.log === undefined ? {} : { log: this.options.log }),
+      ...(this.options.mergeApi === undefined ? {} : { mergeApi: this.options.mergeApi }),
+      ...(this.options.resolveCommonAncestor === undefined
+        ? {}
+        : { resolveCommonAncestor: this.options.resolveCommonAncestor }),
     })
   }
 

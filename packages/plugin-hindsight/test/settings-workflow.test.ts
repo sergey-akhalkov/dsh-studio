@@ -421,10 +421,18 @@ describe('Hindsight settings workflow', () => {
       created: false,
       restored: false,
     })
+    const revisionAfterFirstSave = h.settingsStore.get().revision
+    expect(revisionAfterFirstSave).toBe(2)
+    expect(h.cluster?.writes).toHaveLength(1)
+    expect(h.cluster?.writes[0]).toMatchObject({
+      namespace: 'hindsight-memory',
+      expectedRevision: 1,
+      value: VALID_SETTINGS,
+    })
     const failing = await h.workflow.beginOwnerApproval({
       operation: 'initialize',
       settings: VALID_SETTINGS,
-      expectedRevision: 1,
+      expectedRevision: revisionAfterFirstSave,
     })
     h.broker.approve(failing.requestId)
     await expect(h.workflow.consumeOwnerApproval(failing.requestId)).rejects.toMatchObject({
@@ -436,12 +444,13 @@ describe('Hindsight settings workflow', () => {
       code: 'not-found',
     })
     expect(h.initializeCalls).toHaveLength(2)
+    expect(h.cluster?.writes).toHaveLength(2)
 
     await expect(
       h.workflow.beginOwnerApproval({
         operation: 'initialize',
         settings: { ...VALID_SETTINGS, remote: { url: passwordUrl, branch: 'main' } },
-        expectedRevision: 1,
+        expectedRevision: revisionAfterFirstSave,
       }),
     ).rejects.toMatchObject({ code: 'invalid-request' })
     expect(h.broker.beginCalls).toHaveLength(2)

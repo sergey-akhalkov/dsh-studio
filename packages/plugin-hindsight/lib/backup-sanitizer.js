@@ -68,6 +68,16 @@ const KNOWN_OPERATION_TYPES = new Set([
 ]);
 const OPERATION_STATUSES = new Set(['pending', 'processing', 'completed', 'failed', 'cancelled']);
 const LIVE_STATUSES = new Set(['pending', 'processing']);
+const WEBHOOK_RESULT_KEYS = new Set(['last_status_code', 'last_response_body', 'last_attempt_at']);
+const ERROR_JSON_KEYS = new Set([
+    'message',
+    'error',
+    'detail',
+    'reason',
+    'code',
+    'status',
+    'last_response_body',
+]);
 const ALLOWLISTED_REDACTION_FILES = new Set([
     'data/async_operations.json',
     'history/audit_log.json',
@@ -246,6 +256,111 @@ function sanitizeNestedValue(raw, path, sensitive, opaqueRef) {
     }
     return walkSensitive(parsed, path, sensitive, opaqueRef, true);
 }
+function sanitizeStrictJson(raw, path, sensitive, opaqueRef, allowedKeys, what) {
+    const parsed = parseMaybeJson(raw);
+    if (!isRecord(parsed) && !Array.isArray(parsed)) {
+        throw new SanitizerError('invalid-operation-field', `${path} is not classified ${what} JSON`, {
+            path,
+            opaqueRef,
+        });
+    }
+    const walk = (value, childPath) => {
+        if (typeof value === 'string') {
+            const nested = parseMaybeJson(value);
+            if (nested !== value && (isRecord(nested) || Array.isArray(nested))) {
+                const cleaned = walk(nested, childPath);
+                return JSON.stringify(cleaned);
+            }
+            extractUrlsFromText(value, sensitive);
+            return value;
+        }
+        if (Array.isArray(value)) {
+            return value.map((entry, index) => walk(entry, `${childPath}[${index}]`));
+        }
+        if (!isRecord(value))
+            return value;
+        const output = {};
+        for (const [key, entry] of Object.entries(value)) {
+            const fieldPath = `${childPath}.${key}`;
+            if (key === 'url' || key === 'secret') {
+                addValue(sensitive, entry);
+                continue;
+            }
+            if (key === 'http_config') {
+                extractHttpConfig(entry, fieldPath, sensitive, opaqueRef);
+                continue;
+            }
+            if (key === 'headers' || key === 'params') {
+                if (isRecord(entry)) {
+                    for (const item of Object.values(entry))
+                        addValue(sensitive, item);
+                }
+                continue;
+            }
+            if (!allowedKeys.has(key)) {
+                throw new SanitizerError('unknown-operation-field', `${fieldPath} is not a classified ${what} field`, { path: fieldPath, opaqueRef });
+            }
+            if (key === 'last_status_code') {
+                if (typeof entry !== 'number' || !Number.isFinite(entry)) {
+                    throw new SanitizerError('invalid-operation-field', `${fieldPath} is invalid`, {
+                        path: fieldPath,
+                        opaqueRef,
+                    });
+                }
+                output[key] = entry;
+                continue;
+            }
+            if (key === 'last_attempt_at' || key === 'status' || key === 'code') {
+                if (typeof entry !== 'string' && typeof entry !== 'number') {
+                    throw new SanitizerError('invalid-operation-field', `${fieldPath} is invalid`, {
+                        path: fieldPath,
+                        opaqueRef,
+                    });
+                }
+                output[key] = entry;
+                continue;
+            }
+            if (key === 'last_response_body') {
+                if (typeof entry !== 'string') {
+                    throw new SanitizerError('invalid-operation-field', `${fieldPath} is invalid`, {
+                        path: fieldPath,
+                        opaqueRef,
+                    });
+                }
+                const nested = parseMaybeJson(entry);
+                if (nested !== entry && (isRecord(nested) || Array.isArray(nested))) {
+                    output[key] = JSON.stringify(sanitizeStrictJson(nested, fieldPath, sensitive, opaqueRef, ERROR_JSON_KEYS, 'operation error'));
+                }
+                else {
+                    extractUrlsFromText(entry, sensitive);
+                    output[key] = entry;
+                }
+                continue;
+            }
+            if (typeof entry !== 'string' && typeof entry !== 'number' && typeof entry !== 'boolean') {
+                throw new SanitizerError('unknown-operation-field', `${fieldPath} has an unclassified nested structure`, { path: fieldPath, opaqueRef });
+            }
+            output[key] = typeof entry === 'string' ? walk(entry, fieldPath) : entry;
+        }
+        return output;
+    };
+    const cleaned = walk(parsed, path);
+    return typeof raw === 'string' ? JSON.stringify(cleaned) : cleaned;
+}
+function sanitizeOperationError(raw, path, sensitive, opaqueRef) {
+    if (typeof raw !== 'string') {
+        throw new SanitizerError('invalid-operation-field', `${path} is not a string`, {
+            path,
+            opaqueRef,
+        });
+    }
+    const parsed = parseMaybeJson(raw);
+    if (parsed !== raw && (isRecord(parsed) || Array.isArray(parsed))) {
+        return JSON.stringify(sanitizeStrictJson(parsed, path, sensitive, opaqueRef, ERROR_JSON_KEYS, 'operation error'));
+    }
+    extractUrlsFromText(raw, sensitive);
+    return raw;
+}
 function stringifySafe(value) {
     if (typeof value === 'string')
         return value;
@@ -403,12 +518,14 @@ function parseAsyncOperations(value, sensitive) {
         const taskPayload = raw.operation_type === 'webhook_delivery'
             ? collectWebhookTaskPayload(raw.task_payload, `${path}.task_payload`, sensitive, operationId)
             : { webhookId: null, eventId: null };
-        const errorMessage = typeof raw.error_message === 'string' ? raw.error_message : undefined;
-        if (errorMessage !== undefined)
-            extractUrlsFromText(errorMessage, sensitive);
+        const errorMessage = raw.error_message === undefined || raw.error_message === null
+            ? undefined
+            : sanitizeOperationError(raw.error_message, `${path}.error_message`, sensitive, operationId);
         const cleanResult = raw.result_metadata === undefined || raw.result_metadata === null
             ? undefined
-            : sanitizeNestedValue(raw.result_metadata, `${path}.result_metadata`, sensitive, operationId);
+            : raw.operation_type === 'webhook_delivery'
+                ? sanitizeStrictJson(raw.result_metadata, `${path}.result_metadata`, sensitive, operationId, WEBHOOK_RESULT_KEYS, 'webhook result metadata')
+                : sanitizeNestedValue(raw.result_metadata, `${path}.result_metadata`, sensitive, operationId);
         if (errorMessage !== undefined) {
             // Text errors are redacted later against the complete active+retired registry.
             extractUrlsFromText(JSON.stringify(cleanResult ?? ''), sensitive);

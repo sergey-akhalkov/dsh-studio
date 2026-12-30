@@ -4,8 +4,8 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { ClusterError } from '../src/host/cluster.js'
 import {
-  type ClusterSecretTransport,
   ClusterSecretProvisioner,
+  type ClusterSecretTransport,
   createDshSecretStore,
   type DshCredentialRecordLike,
   type DshCredentialsServiceLike,
@@ -70,11 +70,7 @@ class FakeMesh {
           if (self.rpcs.get(method) === handler) self.rpcs.delete(method)
         }
       },
-      callPeer: async <T>(
-        target: string,
-        method: string,
-        params: unknown,
-      ): Promise<T> => {
+      callPeer: async <T>(target: string, method: string, params: unknown): Promise<T> => {
         if (target === nodeId) throw new ClusterError('not-trusted', 'self peer call')
         const peer = this.nodes.get(target)
         if (peer === undefined || !peer.trusted) {
@@ -187,7 +183,12 @@ describe('ClusterSecretProvisioner', () => {
     await recipient.syncSecrets(['pc-1'])
     const readiness = await recipient.secretReadiness(READINESS)
     expect(readiness).toEqual(
-      expect.objectContaining({ requiredReady: true, coreReady: true, allReady: true, degraded: false }),
+      expect.objectContaining({
+        requiredReady: true,
+        coreReady: true,
+        allReady: true,
+        degraded: false,
+      }),
     )
     expect(recipientDsh.records.size).toBe(2)
     expect([...recipientDsh.records.values()].map((record) => record.key).sort()).toEqual(
@@ -201,7 +202,9 @@ describe('ClusterSecretProvisioner', () => {
 
     const acks = source.receivedAcknowledgements()
     expect(acks).toHaveLength(2)
-    expect(acks.map((ack) => ({ secretId: ack.secretId, revision: ack.revision, from: ack.from }))).toEqual(
+    expect(
+      acks.map((ack) => ({ secretId: ack.secretId, revision: ack.revision, from: ack.from })),
+    ).toEqual(
       expect.arrayContaining([
         { secretId: 'hindsight/llm-api-key', revision: 1, from: 'pc-2' },
         { secretId: 'hindsight/webhook-delivery', revision: 1, from: 'pc-2' },
@@ -235,16 +238,20 @@ describe('ClusterSecretProvisioner', () => {
       statePath: join(dir, 'recipient.json'),
       pollIntervalMs: 0,
     })
-    await source.publishSecret({ secretId: 'hindsight/llm-api-key', value: LLM_KEY, required: true })
+    await source.publishSecret({
+      secretId: 'hindsight/llm-api-key',
+      value: LLM_KEY,
+      required: true,
+    })
     mesh.setOnline('pc-1', false)
     await recipient.syncSecrets(['pc-1'])
-    expect((await recipient.secretReadiness(READINESS)).entries[0].state).toBe('missing')
+    expect((await recipient.secretReadiness(READINESS)).entries[0]?.state).toBe('missing')
     expect(recipientStore.values.size).toBe(0)
     expect(source.receivedAcknowledgements()).toHaveLength(0)
 
     mesh.setOnline('pc-1', true)
     await recipient.syncSecrets(['pc-1'])
-    expect((await recipient.secretReadiness(READINESS)).entries[0].state).toBe('ready')
+    expect((await recipient.secretReadiness(READINESS)).entries[0]?.state).toBe('ready')
     expect(recipientStore.values.get('hindsight/llm-api-key')).toBe(LLM_KEY)
   })
 
@@ -260,7 +267,11 @@ describe('ClusterSecretProvisioner', () => {
       store: memoryStore().store,
       pollIntervalMs: 0,
     })
-    await source.publishSecret({ secretId: 'hindsight/llm-api-key', value: LLM_KEY, required: true })
+    await source.publishSecret({
+      secretId: 'hindsight/llm-api-key',
+      value: LLM_KEY,
+      required: true,
+    })
     await recipient.syncSecrets(['pc-1'])
     const readiness = await recipient.secretReadiness(READINESS)
     expect(readiness.requiredReady).toBe(true)
@@ -302,12 +313,10 @@ describe('ClusterSecretProvisioner', () => {
     expect(recipientStore.values.size).toBe(0)
 
     await expect(
-      mesh
-        .nodes.get('pc-1')
-        ?.rpcs.get(PLUGIN_SECRET_RPC_METHODS.fetch)?.(
-          { secretId: descriptor.secretId, revision: descriptor.revision, digest: descriptor.digest },
-          'pc-2',
-        ),
+      mesh.nodes.get('pc-1')?.rpcs.get(PLUGIN_SECRET_RPC_METHODS.fetch)?.(
+        { secretId: descriptor.secretId, revision: descriptor.revision, digest: descriptor.digest },
+        'pc-2',
+      ),
     ).rejects.toMatchObject({ code: 'secret-not-exportable' })
   })
 
@@ -324,7 +333,11 @@ describe('ClusterSecretProvisioner', () => {
       store: recipientStore.store,
       pollIntervalMs: 0,
     })
-    await source.publishSecret({ secretId: 'hindsight/llm-api-key', value: LLM_KEY, required: true })
+    await source.publishSecret({
+      secretId: 'hindsight/llm-api-key',
+      value: LLM_KEY,
+      required: true,
+    })
 
     const original = mesh.replaceHandler('pc-1', PLUGIN_SECRET_RPC_METHODS.fetch, async () => ({
       secretId: 'hindsight/llm-api-key',
@@ -334,7 +347,7 @@ describe('ClusterSecretProvisioner', () => {
     }))
     await recipient.syncSecrets(['pc-1'])
     expect(recipientStore.values.has('hindsight/llm-api-key')).toBe(false)
-    expect((await recipient.secretReadiness(READINESS)).entries[0].state).toBe('missing')
+    expect((await recipient.secretReadiness(READINESS)).entries[0]?.state).toBe('missing')
     expect(source.receivedAcknowledgements()).toHaveLength(0)
 
     mesh.replaceHandler('pc-1', PLUGIN_SECRET_RPC_METHODS.fetch, original!)
@@ -354,7 +367,11 @@ describe('ClusterSecretProvisioner', () => {
       statePath,
       pollIntervalMs: 0,
     })
-    await source.publishSecret({ secretId: 'hindsight/llm-api-key', value: LLM_KEY, required: true })
+    await source.publishSecret({
+      secretId: 'hindsight/llm-api-key',
+      value: LLM_KEY,
+      required: true,
+    })
     expect(existsSync(statePath)).toBe(true)
     const persisted = readFileSync(statePath, 'utf8')
     expect(persisted).toContain('hindsight/llm-api-key')
@@ -376,7 +393,11 @@ describe('ClusterSecretProvisioner', () => {
       statePath: join(dir, 'recipient.json'),
       pollIntervalMs: 0,
     })
-    await source.publishSecret({ secretId: 'hindsight/llm-api-key', value: LLM_KEY, required: true })
+    await source.publishSecret({
+      secretId: 'hindsight/llm-api-key',
+      value: LLM_KEY,
+      required: true,
+    })
     const valid = source.getSecretDescriptor('hindsight/llm-api-key')!
     mesh.replaceHandler('pc-1', PLUGIN_SECRET_RPC_METHODS.manifest, async () => ({
       descriptors: [{ ...valid, value: LLM_KEY }],
@@ -385,7 +406,7 @@ describe('ClusterSecretProvisioner', () => {
     expect(recipient.listSecrets()).toEqual([])
     expect(JSON.stringify(recipient.listSecrets())).not.toContain(LLM_KEY)
     expect(existsSync(join(dir, 'recipient.json'))).toBe(false)
-    expect((await recipient.secretReadiness(READINESS)).entries[0].state).toBe('missing')
+    expect((await recipient.secretReadiness(READINESS)).entries[0]?.state).toBe('missing')
   })
 
   it('converges deterministically after concurrent rotations during a partition', async () => {
@@ -402,15 +423,27 @@ describe('ClusterSecretProvisioner', () => {
       store: secondStore.store,
       pollIntervalMs: 0,
     })
-    await first.publishSecret({ secretId: 'hindsight/llm-api-key', value: 'initial-value', required: true })
+    await first.publishSecret({
+      secretId: 'hindsight/llm-api-key',
+      value: 'initial-value',
+      required: true,
+    })
     await second.syncSecrets(['pc-1'])
     expect((await second.secretReadiness(READINESS)).coreReady).toBe(true)
 
     mesh.setOnline('pc-1', false)
-    await second.publishSecret({ secretId: 'hindsight/llm-api-key', value: 'partition-value-B', required: true })
+    await second.publishSecret({
+      secretId: 'hindsight/llm-api-key',
+      value: 'partition-value-B',
+      required: true,
+    })
     mesh.setOnline('pc-2', false)
     mesh.setOnline('pc-1', true)
-    await first.publishSecret({ secretId: 'hindsight/llm-api-key', value: 'partition-value-A', required: true })
+    await first.publishSecret({
+      secretId: 'hindsight/llm-api-key',
+      value: 'partition-value-A',
+      required: true,
+    })
     expect(first.getSecretDescriptor('hindsight/llm-api-key')?.revision).toBe(2)
     expect(second.getSecretDescriptor('hindsight/llm-api-key')?.revision).toBe(2)
     expect(first.getSecretDescriptor('hindsight/llm-api-key')?.digest).not.toBe(

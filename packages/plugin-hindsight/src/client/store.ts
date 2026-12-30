@@ -158,9 +158,7 @@ export class HindsightSettingsStore {
         statusError: undefined,
         credentials: status.credentials,
         savedDraft,
-        ...(!this.state.wizardOpen
-          ? { draft: savedDraft, draftErrors: {} }
-          : {}),
+        ...(!this.state.wizardOpen ? { draft: savedDraft, draftErrors: {} } : {}),
       }
       this.set(patch)
       return status

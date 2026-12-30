@@ -34,6 +34,10 @@ export class HindsightBootstrapService {
                 : { quarantineDir: this.options.quarantineDir }),
             ...(this.options.now === undefined ? {} : { now: this.options.now }),
             ...(this.options.log === undefined ? {} : { log: this.options.log }),
+            ...(this.options.mergeApi === undefined ? {} : { mergeApi: this.options.mergeApi }),
+            ...(this.options.resolveCommonAncestor === undefined
+                ? {}
+                : { resolveCommonAncestor: this.options.resolveCommonAncestor }),
         });
     }
     mapActivationBlock(result, partial = {}) {

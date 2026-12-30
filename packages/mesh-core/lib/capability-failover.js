@@ -234,7 +234,8 @@ export class CapabilityFailoverController {
         if (this.returningRequired &&
             this.returningChecked &&
             yielded !== undefined &&
-            (yielded.ownerNodeId !== null && yielded.ownerNodeId !== this.localNodeId)) {
+            yielded.ownerNodeId !== null &&
+            yielded.ownerNodeId !== this.localNodeId) {
             return this.record(definition.capability, {
                 ...base,
                 mode: 'none',
@@ -319,7 +320,8 @@ export class CapabilityFailoverController {
                 candidates,
             });
         }
-        if (definition.requiresDurableState !== false && !this.durableReady.has(definition.capability)) {
+        if (definition.requiresDurableState !== false &&
+            !this.durableReady.has(definition.capability)) {
             return this.record(definition.capability, {
                 ...base,
                 mode: 'none',

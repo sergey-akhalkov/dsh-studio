@@ -82,6 +82,7 @@ function manager(
     uvPath: 'uv',
     runner: fake.runner,
     catalog: async () => [A, B],
+    verifyCandidate: async () => undefined,
     now: () => new Date('2026-12-30T10:00:00.000Z'),
     ...options,
   })
@@ -137,7 +138,7 @@ describe('Hindsight runtime manager', () => {
     })
     expect(await tampered.manager.listGenerations()).toEqual([])
 
-    const healthy = manager(root)
+    const healthy = manager(root, { verifyCandidate: async () => undefined })
     const staged = await healthy.manager.stageCandidate(A)
     writeFileSync(join(staged.directory, 'venv', 'hindsight.json'), 'changed')
     await expect(healthy.manager.verifyGeneration(staged.id)).rejects.toMatchObject({
@@ -188,6 +189,13 @@ describe('Hindsight runtime manager', () => {
     expect((await h.manager.listGenerations()).map((entry) => entry.manifest.embed).sort()).toEqual(
       ['1.0.0', '1.2.0'],
     )
+  })
+
+  it('fails closed when the default verifier cannot find the staged API executable', async () => {
+    const root = tempDir()
+    const h = manager(root, { catalog: async () => [A], verifyCandidate: undefined })
+    await expect(h.manager.stageCandidate()).rejects.toMatchObject({ code: 'candidate-failed' })
+    expect(await h.manager.listGenerations()).toHaveLength(0)
   })
 
   it('backs up data before a schema migration and rolls runtime and data back together', async () => {

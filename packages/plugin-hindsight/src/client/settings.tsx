@@ -1,6 +1,11 @@
 /** Approved status-first Hindsight memory settings page and confirmation dialogs. */
 import { type ReactNode, useEffect, useRef, useSyncExternalStore } from 'react'
-import { captureFocusRestorer, type FocusRestorer } from './browser.js'
+import {
+  captureFocusRestorer,
+  type FocusRestorer,
+  type ModalKeyboardEventLike,
+  trapModalKeyDown,
+} from './browser.js'
 import type { Translate } from './locale.js'
 import {
   type CredentialStatuses,
@@ -49,6 +54,7 @@ export const CSS = `
 .hs-li { margin: 0; padding-left: 18px; font-size: 12.5px; }
 .hs-dialog-layer { position: fixed; inset: 0; z-index: 60; background: var(--dsw-alias-bg-mask-1, rgba(16,24,40,.35)); display: flex; align-items: center; justify-content: center; padding: 16px; }
 .hs-dialog { box-sizing: border-box; width: min(560px, 100%); max-height: calc(100vh - 32px); overflow: auto; border: 1px solid var(--dsw-alias-border-l2, #d0d5dd); border-radius: var(--dsw-radius-lg, 12px); background: var(--dsw-alias-bg-layer-2, #fff); box-shadow: var(--dsw-elevation-prominent, 0 12px 32px rgba(0,0,0,.2)); padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+.hs-dialog:focus { outline: none; }
 .hs-dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .hs-dialog-head h2 { margin: 0; font-size: 15px; }
 .hs-cred-row { border: 1px solid var(--dsw-alias-border-l2, #d0d5dd); border-radius: var(--dsw-radius-md, 8px); padding: 10px; display: flex; flex-direction: column; gap: 8px; }
@@ -238,11 +244,83 @@ function CredentialRow(props: {
   )
 }
 
+const openDialogs: HTMLElement[] = []
+
+function ModalSurface(props: {
+  readonly labelledBy: string
+  readonly describedBy?: string
+  readonly zIndex?: number
+  readonly inactive?: boolean
+  readonly onEscape?: () => void
+  readonly children: ReactNode
+}): ReactNode {
+  const dialog = useRef<HTMLElement | null>(null)
+  useEffect(() => {
+    const element = dialog.current
+    if (element === null || typeof document === 'undefined') return
+    const active = document.activeElement as (HTMLElement & { focus?: () => void }) | null
+    const opener =
+      active !== null && active !== document.body && active !== document.documentElement
+        ? active
+        : (openDialogs.at(-1) ?? null)
+    openDialogs.push(element)
+    element.focus?.({ preventScroll: true })
+    return () => {
+      const index = openDialogs.lastIndexOf(element)
+      if (index >= 0) openDialogs.splice(index, 1)
+      const top = openDialogs.at(-1)
+      if (top !== undefined) {
+        top.focus?.({ preventScroll: true })
+      } else if (opener !== null && opener.isConnected !== false) {
+        try {
+          opener.focus?.({ preventScroll: true })
+        } catch {
+          // Focus restoration is best effort when the invoking control was removed.
+        }
+      }
+    }
+  }, [])
+  return (
+    <div
+      className="hs-dialog-layer"
+      style={props.zIndex === undefined ? undefined : { zIndex: props.zIndex }}
+      {...(props.inactive === true ? { inert: true, 'aria-hidden': true } : {})}
+    >
+      <section
+        ref={dialog}
+        className="hs-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={props.labelledBy}
+        {...(props.describedBy === undefined ? {} : { 'aria-describedby': props.describedBy })}
+        tabIndex={-1}
+        onKeyDown={(event: ModalKeyboardEventLike) => {
+          if (event.key === 'Escape') {
+            if (props.onEscape !== undefined) {
+              event.preventDefault?.()
+              props.onEscape()
+            }
+            return
+          }
+          const element = dialog.current
+          if (element === null) return
+          const active =
+            typeof document === 'undefined' ? null : (document.activeElement as HTMLElement | null)
+          trapModalKeyDown(event, element, element, active)
+        }}
+      >
+        {props.children}
+      </section>
+    </div>
+  )
+}
+
 function CredentialDialog(props: {
   readonly state: HindsightUiState
   readonly credentials?: CredentialStatuses
   readonly t: Translate
   readonly actions: HindsightSettingsActions
+  readonly inactive?: boolean
 }): ReactNode {
   const { state, credentials, t, actions } = props
   const readOnly = state.status?.readOnly === true
@@ -255,68 +333,63 @@ function CredentialDialog(props: {
       state.owner.state !== 'cancelled' &&
       state.owner.state !== 'expired')
   return (
-    <div className="hs-dialog-layer">
-      <section
-        className="hs-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="hs-credentials-title"
-      >
-        <div className="hs-dialog-head">
-          <h2 id="hs-credentials-title">{t('Open credentials')}</h2>
-          <button
-            type="button"
-            className="hs-btn ghost"
-            disabled={busy}
-            onClick={() => actions.closeCredentials()}
-          >
-            {t('Close')}
-          </button>
-        </div>
-        <p className="hs-muted">
-          {t('Write-only credential')} — {t('Masked input is never shown after saving.')}
+    <ModalSurface
+      labelledBy="hs-credentials-title"
+      inactive={props.inactive}
+      onEscape={busy ? undefined : () => actions.closeCredentials()}
+    >
+      <div className="hs-dialog-head">
+        <h2 id="hs-credentials-title">{t('Open credentials')}</h2>
+        <button
+          type="button"
+          className="hs-btn ghost"
+          disabled={busy}
+          onClick={() => actions.closeCredentials()}
+        >
+          {t('Close')}
+        </button>
+      </div>
+      <p className="hs-muted">
+        {t('Write-only credential')} — {t('Masked input is never shown after saving.')}
+      </p>
+      {state.credentialsError !== undefined ? (
+        <p className="hs-error" role="alert">
+          {state.credentialsError.message}
         </p>
-        {state.credentialsError !== undefined ? (
-          <p className="hs-error" role="alert">
-            {state.credentialsError.message}
-          </p>
-        ) : null}
-        <CredentialRow
-          kind="llm"
-          status={credentials?.llm}
-          editing={state.credentialEditKind === 'llm'}
-          mode={state.credentialEditMode}
-          value={state.credentialValue}
-          error={state.credentialEditKind === 'llm' ? state.credentialError : undefined}
-          busy={busy}
-          readOnly={readOnly}
-          t={t}
-          actions={actions}
-        />
-        <CredentialRow
-          kind="git"
-          status={credentials?.git}
-          editing={state.credentialEditKind === 'git'}
-          mode={state.credentialEditMode}
-          value={state.credentialValue}
-          error={state.credentialEditKind === 'git' ? state.credentialError : undefined}
-          busy={busy}
-          readOnly={readOnly}
-          t={t}
-          actions={actions}
-        />
-        {state.status?.readOnly === true ? (
-          <p className="hs-muted">
-            {t('Read-only')}:{' '}
-            {state.status.readOnlyReason ?? t('Only the owner can change cluster memory settings.')}
-          </p>
-        ) : (
-          <p className="hs-muted">
-            {t('Standalone local settings do not require owner approval.')}
-          </p>
-        )}
-      </section>
-    </div>
+      ) : null}
+      <CredentialRow
+        kind="llm"
+        status={credentials?.llm}
+        editing={state.credentialEditKind === 'llm'}
+        mode={state.credentialEditMode}
+        value={state.credentialValue}
+        error={state.credentialEditKind === 'llm' ? state.credentialError : undefined}
+        busy={busy}
+        readOnly={readOnly}
+        t={t}
+        actions={actions}
+      />
+      <CredentialRow
+        kind="git"
+        status={credentials?.git}
+        editing={state.credentialEditKind === 'git'}
+        mode={state.credentialEditMode}
+        value={state.credentialValue}
+        error={state.credentialEditKind === 'git' ? state.credentialError : undefined}
+        busy={busy}
+        readOnly={readOnly}
+        t={t}
+        actions={actions}
+      />
+      {state.status?.readOnly === true ? (
+        <p className="hs-muted">
+          {t('Read-only')}:{' '}
+          {state.status.readOnlyReason ?? t('Only the owner can change cluster memory settings.')}
+        </p>
+      ) : (
+        <p className="hs-muted">{t('Standalone local settings do not require owner approval.')}</p>
+      )}
+    </ModalSurface>
   )
 }
 
@@ -342,117 +415,105 @@ function OwnerDialog(props: {
           ? t('Owner confirmation expired. Start a new confirmation to try again.')
           : undefined)
   return (
-    <div className="hs-dialog-layer" style={{ zIndex: 70 }}>
-      <section
-        className="hs-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="hs-owner-title"
-        aria-describedby="hs-owner-summary"
-        onKeyDown={(event: { key: string }) => {
-          if (event.key === 'Escape' && waiting && !applying) actions.cancelOwnerApproval()
-        }}
-      >
-        <div className="hs-dialog-head">
-          <h2 id="hs-owner-title">{t('Owner confirmation')}</h2>
-          <StatusPill
-            kind={
-              owner.state === 'failed' || owner.state === 'denied'
-                ? 'err'
+    <ModalSurface
+      labelledBy="hs-owner-title"
+      describedBy="hs-owner-summary"
+      zIndex={70}
+      onEscape={waiting && !applying ? () => actions.cancelOwnerApproval() : undefined}
+    >
+      <div className="hs-dialog-head">
+        <h2 id="hs-owner-title">{t('Owner confirmation')}</h2>
+        <StatusPill
+          kind={
+            owner.state === 'failed' || owner.state === 'denied'
+              ? 'err'
+              : waiting
+                ? 'warn'
+                : 'neutral'
+          }
+          text={
+            owner.state === 'denied'
+              ? t('Deny')
+              : owner.state === 'expired'
+                ? t('Expired')
                 : waiting
-                  ? 'warn'
-                  : 'neutral'
-            }
-            text={
-              owner.state === 'denied'
-                ? t('Deny')
-                : owner.state === 'expired'
-                  ? t('Expired')
-                  : waiting
-                    ? t('Waiting')
-                    : t('Unavailable')
-            }
-          />
-        </div>
-        <div id="hs-owner-summary" className="hs-summary">
-          <dl className="hs-kv">
-            <dt>{t('Target PC')}</dt>
-            <dd>{owner.targetNode}</dd>
-            <dt>{t('Settings revision')}</dt>
-            <dd>{summary?.revision ?? ''}</dd>
-            {isCredential ? (
-              <>
-                <dt>{t('Credential kind')}</dt>
-                <dd>
-                  {summary?.credentialKind === 'git' ? t('Git access') : t('DeepSeek API key')}
-                </dd>
-                <dt>{t('Credential mode')}</dt>
-                <dd>{summary?.credentialMode === 'replace' ? t('Replace') : t('Save')}</dd>
-              </>
-            ) : (
-              <>
-                <dt>{t('Repository')}</dt>
-                <dd>{summary?.repository ?? t('Not configured')}</dd>
-                <dt>{t('Repository branch')}</dt>
-                <dd>{summary?.branch ?? ''}</dd>
-                <dt>{t('Backup schedule')}</dt>
-                <dd>
-                  {summary?.scheduleMinutes === 60
-                    ? t('Every 60 minutes')
-                    : summary?.scheduleMinutes === 15
-                      ? t('Every 15 minutes')
-                      : t('Every 5 minutes')}
-                </dd>
-              </>
-            )}
-          </dl>
-          {summary?.note !== undefined ? <p className="hs-muted">{summary.note}</p> : null}
-        </div>
-        {waiting ? (
-          <div className="hs-row" role="status" aria-live="polite">
-            <span className="hs-spinner" aria-hidden="true" />
-            <span>
-              {applying ? t('Applying owner approval…') : t('Waiting for owner approval…')}
-            </span>
-          </div>
-        ) : null}
-        {waiting ? (
-          <p className="hs-muted">{t('This request expires after two minutes.')}</p>
-        ) : null}
-        {!terminal ? (
-          <a className="hs-link" href={owner.url} target="_blank" rel="noreferrer">
-            {t('Open verification page')}
-          </a>
-        ) : null}
-        {errorMessage !== undefined ? (
-          <p className="hs-error" role="alert">
-            {errorMessage}
-          </p>
-        ) : null}
-        <div className="hs-row">
-          {waiting ? (
-            <button
-              type="button"
-              className="hs-btn"
-              disabled={applying}
-              onClick={() => actions.cancelOwnerApproval()}
-            >
-              {t('Cancel approval')}
-            </button>
-          ) : null}
-          {terminal ? (
+                  ? t('Waiting')
+                  : t('Unavailable')
+          }
+        />
+      </div>
+      <div id="hs-owner-summary" className="hs-summary">
+        <dl className="hs-kv">
+          <dt>{t('Target PC')}</dt>
+          <dd>{owner.targetNode}</dd>
+          <dt>{t('Settings revision')}</dt>
+          <dd>{summary?.revision ?? ''}</dd>
+          {isCredential ? (
             <>
-              <button type="button" className="hs-btn primary" onClick={() => actions.retryOwner()}>
-                {t('Try again')}
-              </button>
-              <button type="button" className="hs-btn ghost" onClick={() => actions.cancelOwner()}>
-                {t('Close')}
-              </button>
+              <dt>{t('Credential kind')}</dt>
+              <dd>{summary?.credentialKind === 'git' ? t('Git access') : t('DeepSeek API key')}</dd>
+              <dt>{t('Credential mode')}</dt>
+              <dd>{summary?.credentialMode === 'replace' ? t('Replace') : t('Save')}</dd>
             </>
-          ) : null}
+          ) : (
+            <>
+              <dt>{t('Repository')}</dt>
+              <dd>{summary?.repository ?? t('Not configured')}</dd>
+              <dt>{t('Repository branch')}</dt>
+              <dd>{summary?.branch ?? ''}</dd>
+              <dt>{t('Backup schedule')}</dt>
+              <dd>
+                {summary?.scheduleMinutes === 60
+                  ? t('Every 60 minutes')
+                  : summary?.scheduleMinutes === 15
+                    ? t('Every 15 minutes')
+                    : t('Every 5 minutes')}
+              </dd>
+            </>
+          )}
+        </dl>
+        {summary?.note !== undefined ? <p className="hs-muted">{summary.note}</p> : null}
+      </div>
+      {waiting ? (
+        <div className="hs-row" role="status" aria-live="polite">
+          <span className="hs-spinner" aria-hidden="true" />
+          <span>{applying ? t('Applying owner approval…') : t('Waiting for owner approval…')}</span>
         </div>
-      </section>
-    </div>
+      ) : null}
+      {waiting ? <p className="hs-muted">{t('This request expires after two minutes.')}</p> : null}
+      {!terminal ? (
+        <a className="hs-link" href={owner.url} target="_blank" rel="noreferrer">
+          {t('Open verification page')}
+        </a>
+      ) : null}
+      {errorMessage !== undefined ? (
+        <p className="hs-error" role="alert">
+          {errorMessage}
+        </p>
+      ) : null}
+      <div className="hs-row">
+        {waiting ? (
+          <button
+            type="button"
+            className="hs-btn"
+            disabled={applying}
+            onClick={() => actions.cancelOwnerApproval()}
+          >
+            {t('Cancel approval')}
+          </button>
+        ) : null}
+        {terminal ? (
+          <>
+            <button type="button" className="hs-btn primary" onClick={() => actions.retryOwner()}>
+              {t('Try again')}
+            </button>
+            <button type="button" className="hs-btn ghost" onClick={() => actions.cancelOwner()}>
+              {t('Close')}
+            </button>
+          </>
+        ) : null}
+      </div>
+    </ModalSurface>
   )
 }
 
@@ -937,65 +998,77 @@ export function HindsightSettingsView(props: HindsightSettingsViewProps): ReactN
   const actions = defaultActions(props.actions)
   const credentials = state.credentials ?? state.status?.credentials
   const busy = state.wizardBusy || state.recoveryBusy !== undefined
+  const modalOpen = state.credentialDialogOpen || state.owner !== undefined
   return (
     <div className="hs-settings">
       <style>{CSS}</style>
-      <div className="hs-sr" role="status" aria-live="polite">
-        {state.notice?.text ?? ''}
-      </div>
-      <h2>{t('Hindsight memory settings')}</h2>
-      {state.notice !== undefined ? (
-        <div
-          className={`hs-notice ${state.notice.kind === 'ok' ? 'ok' : state.notice.kind === 'error' ? 'error' : ''}`}
-          role={state.notice.kind === 'error' ? 'alert' : undefined}
-        >
-          {state.notice.text}
+      <div
+        className="hs-settings-main"
+        {...(modalOpen ? { inert: true, 'aria-hidden': true } : {})}
+      >
+        <div className="hs-sr" role="status" aria-live="polite">
+          {state.notice?.text ?? ''}
         </div>
-      ) : null}
-      {state.status === undefined ? (
-        state.statusLoading || state.statusError === undefined ? (
-          <section className="hs-card" role="status" aria-live="polite">
-            <span className="hs-spinner" aria-hidden="true" />
-            <p>{t('Checking memory status…')}</p>
-          </section>
+        <h2>{t('Hindsight memory settings')}</h2>
+        {state.notice !== undefined ? (
+          <div
+            className={`hs-notice ${state.notice.kind === 'ok' ? 'ok' : state.notice.kind === 'error' ? 'error' : ''}`}
+            role={state.notice.kind === 'error' ? 'alert' : undefined}
+          >
+            {state.notice.text}
+          </div>
+        ) : null}
+        {state.status === undefined ? (
+          state.statusLoading || state.statusError === undefined ? (
+            <section className="hs-card" role="status" aria-live="polite">
+              <span className="hs-spinner" aria-hidden="true" />
+              <p>{t('Checking memory status…')}</p>
+            </section>
+          ) : (
+            <section className="hs-card" data-state="unavailable">
+              <StatusPill kind="err" text={t('Unavailable')} />
+              <h3>{t('Memory status is unavailable')}</h3>
+              <p className="hs-error" role="alert">
+                {state.statusError.message}
+              </p>
+              <div className="hs-row">
+                <button type="button" className="hs-btn" onClick={() => actions.retry()}>
+                  {t('Retry')}
+                </button>
+              </div>
+            </section>
+          )
+        ) : state.wizardOpen ? (
+          <WizardView
+            state={state}
+            status={state.status}
+            credentials={credentials}
+            t={t}
+            actions={actions}
+          />
         ) : (
-          <section className="hs-card" data-state="unavailable">
-            <StatusPill kind="err" text={t('Unavailable')} />
-            <h3>{t('Memory status is unavailable')}</h3>
-            <p className="hs-error" role="alert">
-              {state.statusError.message}
+          <>
+            <StatusCardView status={state.status} state={state} t={t} actions={actions} />
+            <p className="hs-muted">
+              {t('Runtime')}: {state.status.runtimeVersion ?? '—'} · {t('Health')}:{' '}
+              {state.status.health ?? '—'}
             </p>
-            <div className="hs-row">
-              <button type="button" className="hs-btn" onClick={() => actions.retry()}>
-                {t('Retry')}
-              </button>
-            </div>
-          </section>
-        )
-      ) : state.wizardOpen ? (
-        <WizardView
+          </>
+        )}
+        {busy && !state.owner ? (
+          <p className="hs-muted" role="status">
+            {t('Working…')}
+          </p>
+        ) : null}
+      </div>
+      {state.credentialDialogOpen ? (
+        <CredentialDialog
           state={state}
-          status={state.status}
           credentials={credentials}
           t={t}
           actions={actions}
+          inactive={state.owner !== undefined}
         />
-      ) : (
-        <>
-          <StatusCardView status={state.status} state={state} t={t} actions={actions} />
-          <p className="hs-muted">
-            {t('Runtime')}: {state.status.runtimeVersion ?? '—'} · {t('Health')}:{' '}
-            {state.status.health ?? '—'}
-          </p>
-        </>
-      )}
-      {busy && !state.owner ? (
-        <p className="hs-muted" role="status">
-          {t('Working…')}
-        </p>
-      ) : null}
-      {state.credentialDialogOpen ? (
-        <CredentialDialog state={state} credentials={credentials} t={t} actions={actions} />
       ) : null}
       {state.owner !== undefined ? (
         <OwnerDialog owner={state.owner} t={t} actions={actions} />
@@ -1041,15 +1114,13 @@ export function HindsightSettingsPage(props: HindsightSettingsPageProps): ReactN
     retryOwner: () => void store.retryOwner(),
     cancelOwner: () => {
       store.setOwnerDismissed()
-      restoreFocus()
     },
     cancelOwnerApproval: () => void store.cancelOwnerApproval(),
     openCredentials: () => {
-      rememberFocus()
       store.openCredentialDialog()
     },
     closeCredentials: () => {
-      void store.closeCredentialDialog().then(restoreFocus)
+      void store.closeCredentialDialog()
     },
     beginCredentialEdit: (kind) => store.beginCredentialEdit(kind),
     cancelCredentialEdit: () => store.cancelCredentialEdit(),

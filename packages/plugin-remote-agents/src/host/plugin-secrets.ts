@@ -84,7 +84,9 @@ export interface DshCredentialsServiceLike {
   readRecord(key: string): Promise<DshCredentialRecordLike | undefined>
   modifyRecord(
     key: string,
-    mutate: (current: DshCredentialRecordLike | undefined) => Promise<DshCredentialRecordLike | undefined>,
+    mutate: (
+      current: DshCredentialRecordLike | undefined,
+    ) => Promise<DshCredentialRecordLike | undefined>,
   ): Promise<DshCredentialRecordLike | undefined>
   deleteRecord?(key: string): Promise<void>
 }
@@ -228,8 +230,9 @@ export class ClusterSecretProvisioner {
       this.cluster.registerPeerRpc(PLUGIN_SECRET_RPC_METHODS.manifest, async () => ({
         descriptors: this.listSecrets(),
       })),
-      this.cluster.registerPeerRpc(PLUGIN_SECRET_RPC_METHODS.fetch, async (params, from) =>
-        await this.handleFetch(params, from),
+      this.cluster.registerPeerRpc(
+        PLUGIN_SECRET_RPC_METHODS.fetch,
+        async (params, from) => await this.handleFetch(params, from),
       ),
       this.cluster.registerPeerRpc(PLUGIN_SECRET_RPC_METHODS.ack, async (params, from) =>
         this.handleAck(params, from),
@@ -308,7 +311,9 @@ export class ClusterSecretProvisioner {
           : { revision: descriptor.revision, digest: descriptor.digest }),
       })
     }
-    const requiredReady = entries.filter((entry) => entry.required).every((entry) => entry.state === 'ready')
+    const requiredReady = entries
+      .filter((entry) => entry.required)
+      .every((entry) => entry.state === 'ready')
     const allReady = entries.every((entry) => entry.state === 'ready')
     return {
       requiredReady,
@@ -350,9 +355,9 @@ export class ClusterSecretProvisioner {
   private async syncOnce(peerIds?: readonly string[]): Promise<void> {
     const status = this.cluster.status()
     if (!status.configured || status.nodeId === null) return
-    const peers = (
-      peerIds ?? [...new Set([...status.voters, ...status.workers])]
-    ).filter((peer) => peer !== status.nodeId)
+    const peers = (peerIds ?? [...new Set([...status.voters, ...status.workers])]).filter(
+      (peer) => peer !== status.nodeId,
+    )
     const peerDescriptors = new Map<string, PluginSecretDescriptor[]>()
     for (const peer of peers) {
       try {
@@ -412,10 +417,7 @@ export class ClusterSecretProvisioner {
           const fetchedValue: string = response.value
           const installed = await this.runExclusive(descriptor.secretId, async () => {
             const current = this.descriptors.get(descriptor.secretId)
-            if (
-              current?.revision !== descriptor.revision ||
-              current.digest !== descriptor.digest
-            ) {
+            if (current?.revision !== descriptor.revision || current.digest !== descriptor.digest) {
               return false
             }
             await this.store.write(descriptor.secretId, fetchedValue)

@@ -181,16 +181,16 @@ export class CapabilityFailoverController {
   observeReachableVoters(voters: readonly string[]): void {
     const allowed = new Set(this.roster)
     const connected = new Set(
-      uniqueNodeIds(voters).filter(
-        (nodeId) => allowed.has(nodeId) && this.isVoterNode(nodeId),
-      ),
+      uniqueNodeIds(voters).filter((nodeId) => allowed.has(nodeId) && this.isVoterNode(nodeId)),
     )
     if (this.isVoter(this.localNodeId)) connected.add(this.localNodeId)
     this.reachable = [...connected]
   }
 
   /** Peer-reported voters that are returning/yielding for a capability cannot be selected. */
-  observeEmergencyIneligible(votersByCapability: Readonly<Record<string, readonly string[]>>): void {
+  observeEmergencyIneligible(
+    votersByCapability: Readonly<Record<string, readonly string[]>>,
+  ): void {
     this.emergencyIneligible = new Map(
       Object.entries(votersByCapability).map(([capability, voters]) => [
         capability,
@@ -359,7 +359,8 @@ export class CapabilityFailoverController {
       this.returningRequired &&
       this.returningChecked &&
       yielded !== undefined &&
-      (yielded.ownerNodeId !== null && yielded.ownerNodeId !== this.localNodeId)
+      yielded.ownerNodeId !== null &&
+      yielded.ownerNodeId !== this.localNodeId
     ) {
       return this.record(definition.capability, {
         ...base,
@@ -451,7 +452,10 @@ export class CapabilityFailoverController {
         candidates,
       })
     }
-    if (definition.requiresDurableState !== false && !this.durableReady.has(definition.capability)) {
+    if (
+      definition.requiresDurableState !== false &&
+      !this.durableReady.has(definition.capability)
+    ) {
       return this.record(definition.capability, {
         ...base,
         mode: 'none',

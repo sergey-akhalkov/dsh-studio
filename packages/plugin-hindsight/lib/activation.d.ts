@@ -1,4 +1,5 @@
 import { type InertOperationRecord, type OperationHistoryArtifact } from './backup-sanitizer.js';
+import { type ConflictMergeResult, type HindsightDocumentMergeApi } from './conflict-merge.js';
 import { type FollowerMirror, type GenerationManifest, type GenerationPublisher, type PendingGeneration, type PublishGenerationResult } from './export-generations.js';
 import { type SnapshotComparison } from './snapshot-version.js';
 import { type WebhookDeliverySidecar, type WebhookHttpConfig } from './webhook-delivery-sidecar.js';
@@ -111,6 +112,7 @@ export interface ActivationResult {
     readonly historyEntries: number;
     readonly webhooks: readonly WebhookRehydrationDiagnostic[];
     readonly postPublish?: PublishGenerationResult;
+    readonly mergeOutcomes?: readonly ConflictMergeResult[];
 }
 export interface HindsightActivationOptions {
     readonly clusterId: string;
@@ -129,6 +131,17 @@ export interface HindsightActivationOptions {
     readonly quarantineDir?: string;
     readonly now?: () => Date;
     readonly log?: (line: string) => void;
+    readonly mergeApi?: HindsightDocumentMergeApi;
+    readonly resolveCommonAncestor?: (loser: {
+        readonly files: ReadonlyMap<string, Uint8Array>;
+        readonly manifest: GenerationManifest;
+    }, winner: {
+        readonly files: ReadonlyMap<string, Uint8Array>;
+        readonly manifest: GenerationManifest;
+    }) => Promise<{
+        readonly files: ReadonlyMap<string, Uint8Array>;
+        readonly manifest: GenerationManifest;
+    } | undefined>;
 }
 /**
  * Reconciles remote/local generations before restoring into a fresh closed
@@ -146,6 +159,7 @@ export declare class HindsightActivationService {
     private checkOwnership;
     private blocked;
     activate(): Promise<ActivationResult>;
+    private mergeLosingDocuments;
     /** Re-run webhook attachment after a sidecar delivery arrives or an owner re-enters config. */
     rehydrateWebhooks(): Promise<readonly WebhookRehydrationDiagnostic[]>;
     private rehydrateWithPayload;

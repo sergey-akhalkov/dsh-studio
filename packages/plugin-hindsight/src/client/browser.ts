@@ -61,3 +61,61 @@ export function captureFocusRestorer(
     },
   }
 }
+
+const FOCUSABLE_SELECTOR = 'a[href],button,input,select,textarea,[tabindex]'
+
+export interface FocusTargetLike {
+  focus?(options?: { preventScroll?: boolean }): void
+  disabled?: boolean
+  hidden?: boolean
+  getAttribute?(name: string): string | null
+  isConnected?: boolean
+}
+
+export interface FocusContainerLike {
+  querySelectorAll(selector: string): ArrayLike<FocusTargetLike>
+}
+
+export interface ModalKeyboardEventLike {
+  readonly key: string
+  readonly shiftKey?: boolean
+  preventDefault?(): void
+}
+
+export function modalFocusables(container: FocusContainerLike): FocusTargetLike[] {
+  return Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter((element) => {
+    if (element.disabled === true || element.hidden === true) return false
+    const attribute = element.getAttribute?.bind(element)
+    if (attribute?.('aria-hidden') === 'true' || attribute?.('hidden') !== null) return false
+    const tabIndex = attribute?.('tabindex')
+    if (tabIndex !== null && tabIndex !== undefined && Number(tabIndex) < 0) return false
+    return typeof element.focus === 'function'
+  })
+}
+
+/** Keep Tab/Shift+Tab inside the active dialog; returns whether the event was handled. */
+export function trapModalKeyDown(
+  event: ModalKeyboardEventLike,
+  container: FocusContainerLike,
+  dialog: FocusTargetLike,
+  active: FocusTargetLike | null,
+): boolean {
+  if (event.key !== 'Tab') return false
+  const focusables = modalFocusables(container)
+  if (focusables.length === 0) {
+    event.preventDefault?.()
+    dialog.focus?.({ preventScroll: true })
+    return true
+  }
+  const index = active === null ? -1 : focusables.indexOf(active)
+  let next: FocusTargetLike | undefined
+  if (event.shiftKey === true) {
+    next = index <= 0 ? focusables[focusables.length - 1] : undefined
+  } else {
+    next = index === -1 || index === focusables.length - 1 ? focusables[0] : undefined
+  }
+  if (next === undefined) return false
+  event.preventDefault?.()
+  next.focus?.({ preventScroll: true })
+  return true
+}

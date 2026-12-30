@@ -313,21 +313,6 @@ describe('integrated Hindsight settings journey', () => {
     if (restoreOwner === undefined) throw new Error('missing restore owner')
     expect(restoreOwner.requestId).not.toBe(failedInitOwner.requestId)
     h.broker.approve(restoreOwner.requestId)
-    if (h.cluster !== undefined) {
-      h.cluster.entry = {
-        namespace: 'hindsight-memory',
-        schemaVersion: 1,
-        value: {
-          ...VALID_SETTINGS,
-          remote: { url: 'git@github.com:acme/memory.git', branch: 'main' },
-          backup: { scheduleMinutes: 15 },
-        },
-        revision: 1,
-        updatedAt: 1500,
-        updatedBy: 'pc-1',
-        proofId: 'init-proof',
-      }
-    }
     h.statusSource.snapshot = {
       state: 'ready',
       ready: true,
@@ -336,6 +321,15 @@ describe('integrated Hindsight settings journey', () => {
       unpushedCount: 0,
     }
     await store.refreshOwner()
+    expect(h.cluster?.writes).toHaveLength(2)
+    expect(h.cluster?.entry).toMatchObject({
+      revision: 2,
+      value: {
+        ...VALID_SETTINGS,
+        remote: { url: 'git@github.com:acme/memory.git', branch: 'main' },
+        backup: { scheduleMinutes: 15 },
+      },
+    })
     expect(store.getSnapshot().wizardOpen).toBe(false)
     expect(store.getSnapshot().status?.state).toBe('ready')
     expect(store.getSnapshot().status?.ready).toBe(true)
@@ -381,7 +375,7 @@ describe('integrated Hindsight settings journey', () => {
     const savedView = await api.getStatus()
     expect(savedView.settingsRevision).toBe(revisionBefore + 1)
     expect(savedView.settings.remote.branch).toBe('release-memory')
-    expect(h.cluster?.writes).toHaveLength(1)
+    expect(h.cluster?.writes).toHaveLength(3)
     expect(viewFor(store).text()).toContain('Settings saved.')
 
     // Outage recovery: local backup queues without claiming remote durability; Check remote recovers.

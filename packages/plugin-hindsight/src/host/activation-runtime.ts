@@ -20,6 +20,9 @@ export interface HostActivationRuntimeOptions {
   readonly processArgs?: readonly string[]
   readonly supervisorOptions?: Partial<HindsightSupervisorOptions>
   readonly now?: () => Date
+  readonly env?: NodeJS.ProcessEnv
+  readonly onGatewayOpened?: () => void
+  readonly onGatewayClosed?: () => void
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -42,7 +45,7 @@ export class HostHindsightActivationRuntime implements ActivationRuntime, Bootst
   private gatewayOpened = false
   private exportPushEnabled = false
   private runtimeVersion: string | undefined
-  private lastImportMetadata: Record<string, unknown> | undefined
+  private readonly importMetadataByBank = new Map<string, Record<string, unknown>>()
 
   constructor(options: HostActivationRuntimeOptions) {
     this.options = options
@@ -69,6 +72,7 @@ export class HostHindsightActivationRuntime implements ActivationRuntime, Bootst
   }
 
   async startClosed(input: { readonly instanceId: string }): Promise<void> {
+    this.options.onGatewayClosed?.()
     await this.supervisor?.stop()
     this.gatewayOpened = false
     this.exportPushEnabled = false
@@ -84,7 +88,7 @@ export class HostHindsightActivationRuntime implements ActivationRuntime, Bootst
         : { processCommand: this.options.processCommand }),
       ...(this.options.processArgs === undefined ? {} : { processArgs: this.options.processArgs }),
       ...(this.options.now === undefined ? {} : { now: this.options.now }),
-      healthIntervalMs: 0,
+      ...(this.options.env === undefined ? {} : { env: { ...process.env, ...this.options.env } }),
       ...(this.options.supervisorOptions ?? {}),
     })
     this.supervisor = supervisor
@@ -201,7 +205,10 @@ export class HostHindsightActivationRuntime implements ActivationRuntime, Bootst
     if (!response.ok) {
       throw new Error(`Hindsight restore import answered HTTP ${response.status}`)
     }
-    this.lastImportMetadata = await this.waitForImport(anchor, await responseJson(response))
+    this.importMetadataByBank.set(
+      input.bankId,
+      await this.waitForImport(anchor, await responseJson(response)),
+    )
     if (empty) {
       await fetch(`${this.apiUrl}/v1/default/banks/${encodeURIComponent(anchor)}`, {
         method: 'DELETE',
@@ -245,16 +252,37 @@ export class HostHindsightActivationRuntime implements ActivationRuntime, Bootst
           )
           if (!documents.ok) errors.push(`bank ${bank.bankId} documents could not be verified`)
         }
-      }
-      if (this.lastImportMetadata !== undefined) {
-        const imported = this.lastImportMetadata.documents_imported
-        const expectedDocuments = expected.banks.reduce((sum, bank) => sum + bank.documents, 0)
-        if (
-          typeof imported === 'number' &&
-          expectedDocuments > 0 &&
-          imported !== expectedDocuments
-        ) {
-          errors.push('restored document count does not match the verified generation')
+        const metadata = this.importMetadataByBank.get(bank.bankId)
+        if (metadata === undefined) {
+          errors.push(`bank ${bank.bankId} import metadata is unavailable`)
+        } else {
+          const checks: Array<[string, string, number]> = [
+            ['documents', 'documents_imported', bank.documents],
+            ['facts', 'facts_imported', bank.facts],
+            ['observations', 'observations_imported', bank.observations],
+            ['mental models', 'mental_models_imported', bank.mentalModels],
+            ['pages', 'knowledge_pages_imported', bank.knowledgePages],
+            ['directives', 'directives_imported', bank.directives],
+            ['attachments', 'attachments_imported', bank.attachments],
+            ['finished operations', 'operations_imported', bank.finishedOperations],
+          ]
+          for (const [label, key, expectedCount] of checks) {
+            const actual = metadata[key]
+            if (expectedCount > 0 && typeof actual !== 'number') {
+              errors.push(`bank ${bank.bankId} ${label} import could not be verified`)
+            } else if (
+              typeof actual === 'number' &&
+              Number.isFinite(actual) &&
+              actual !== expectedCount
+            ) {
+              errors.push(
+                `bank ${bank.bankId} ${label} count does not match the verified generation`,
+              )
+            }
+          }
+          if (typeof metadata.history_rows_imported !== 'number' && bank.includesHistory) {
+            errors.push(`bank ${bank.bankId} history import could not be verified`)
+          }
         }
       }
     } catch (error) {
@@ -266,6 +294,7 @@ export class HostHindsightActivationRuntime implements ActivationRuntime, Bootst
   async openGateway(): Promise<void> {
     if (this.supervisor === undefined) throw new Error('Hindsight memory is not running')
     this.gatewayOpened = true
+    this.options.onGatewayOpened?.()
   }
 
   async enableExportPush(): Promise<void> {
@@ -273,6 +302,7 @@ export class HostHindsightActivationRuntime implements ActivationRuntime, Bootst
   }
 
   async close(): Promise<void> {
+    this.options.onGatewayClosed?.()
     this.gatewayOpened = false
     this.exportPushEnabled = false
     await this.supervisor?.stop()

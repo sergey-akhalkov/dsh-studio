@@ -1,4 +1,4 @@
-import { type ActivationRequiredReadiness, type ActivationResult, type ActivationRuntime, type HindsightWebhookApi, type OperationHistoryStore } from './activation.js';
+import { type ActivationRequiredReadiness, type ActivationResult, type ActivationRuntime, type HindsightActivationOptions, type HindsightWebhookApi, type OperationHistoryStore } from './activation.js';
 import { type FollowerMirror, type GenerationManifest, type GenerationPublisher } from './export-generations.js';
 import type { WebhookDeliverySidecar } from './webhook-delivery-sidecar.js';
 export type BootstrapTrigger = 'owner-explicit' | 'activation' | 'failover' | 'emergency' | 'restart' | 'automatic';
@@ -38,6 +38,8 @@ export interface HindsightBootstrapOptions {
     readonly quarantineDir?: string;
     readonly now?: () => Date;
     readonly log?: (line: string) => void;
+    readonly mergeApi?: HindsightActivationOptions['mergeApi'];
+    readonly resolveCommonAncestor?: HindsightActivationOptions['resolveCommonAncestor'];
 }
 export declare class HindsightBootstrapService {
     private readonly options;

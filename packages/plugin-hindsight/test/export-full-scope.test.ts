@@ -348,9 +348,13 @@ describe('complete transfer backup and fail-closed sanitizer', () => {
           operationRow('completed', {
             operation_id: 'op-old',
             result_metadata: {
-              nested: { secret: OLD_SECRET, url: URL_OLD },
-              json_copy: JSON.stringify({
-                http_config: { headers: { Authorization: AUTH_HEADER } },
+              last_status_code: 500,
+              last_response_body: JSON.stringify({
+                secret: OLD_SECRET,
+                message: `nested copy ${URL_OLD}`,
+                last_response_body: JSON.stringify({
+                  http_config: { headers: { Authorization: AUTH_HEADER } },
+                }),
               }),
             },
             error_message: `could not deliver to ${URL_OLD} with ${OLD_SECRET}`,
@@ -504,13 +508,18 @@ describe('complete transfer backup and fail-closed sanitizer', () => {
             operation_id: 'op-pending',
             retry_count: 0,
             error_message: `waiting on ${OLD_SECRET}`,
-            result_metadata: { safe: 'pending-safe', nested: { secret: OLD_SECRET } },
+            result_metadata: {
+              last_response_body: JSON.stringify({
+                message: 'pending-safe',
+                secret: OLD_SECRET,
+              }),
+            },
           }),
           operationRow('processing', { operation_id: 'op-processing', retry_count: 4 }),
           operationRow('completed', {
             operation_id: 'op-finished',
             error_message: `done ${OLD_SECRET}`,
-            result_metadata: { response: URL_OLD },
+            result_metadata: { last_response_body: URL_OLD },
           }),
           operationRow('failed', { operation_id: 'op-failed' }),
         ],
@@ -548,7 +557,7 @@ describe('complete transfer backup and fail-closed sanitizer', () => {
       completedAt: null,
       summary: {
         errorMessage: `waiting on ${REDACTION_MARKER}`,
-        resultMetadata: { safe: 'pending-safe' },
+        resultMetadata: { last_response_body: '{"message":"pending-safe"}' },
       },
     })
     expect(artifact.entries.find((entry) => entry.operationId === 'op-processing')).toMatchObject({
@@ -650,5 +659,81 @@ describe('complete transfer backup and fail-closed sanitizer', () => {
       expect(String((error as Error).message)).not.toContain(OLD_SECRET)
     }
     expect(SanitizerError).toBeTypeOf('function')
+  })
+
+  it('recursively classifies JSON-encoded operation errors and result bodies on a first export without current webhooks', async () => {
+    const h = sidecar()
+    const retired = 'synthetic-history-secret'
+    const retiredBody = 'synthetic-history-body-secret'
+    const result = await sanitizeTransferBackup({
+      entries: fullArchive({
+        webhooks: [],
+        operations: [
+          operationRow('completed', {
+            operation_id: 'op-json-error',
+            error_message: JSON.stringify({ secret: retired, message: 'provider failed' }),
+            result_metadata: {
+              last_status_code: 502,
+              last_response_body: JSON.stringify({
+                secret: retiredBody,
+                message: 'upstream failed',
+              }),
+            },
+          }),
+        ],
+      }),
+      bankId: 'bank-1',
+      clusterId: 'home',
+      sidecar: h.sidecar,
+    })
+    const output = [...result.entries.values()].map(allText).join('\n')
+    expect(output).not.toContain(retired)
+    expect(output).not.toContain(retiredBody)
+    expect(result.entries.has('webhooks.json')).toBe(false)
+    const payload = h.store.records.get(WEBHOOK_DELIVERY_RECORD_KEY)?.payload as {
+      redactionRegistry: string[]
+    }
+    expect(payload.redactionRegistry).toEqual(expect.arrayContaining([retired, retiredBody]))
+    const ops = JSON.parse(
+      new TextDecoder().decode(result.entries.get('data/async_operations.json')),
+    ) as Array<Record<string, unknown>>
+    expect(JSON.parse(String(ops[0]?.error_message))).toEqual({ message: 'provider failed' })
+    expect(ops[0]?.result_metadata).toEqual({
+      last_status_code: 502,
+      last_response_body: JSON.stringify({ message: 'upstream failed' }),
+    })
+
+    await expect(
+      sanitizeTransferBackup({
+        entries: fullArchive({
+          webhooks: [],
+          operations: [
+            operationRow('completed', {
+              operation_id: 'op-unknown-error',
+              error_message: JSON.stringify({ unknown_nested: { secret: retired } }),
+            }),
+          ],
+        }),
+        bankId: 'bank-1',
+        clusterId: 'home',
+        sidecar: sidecar().sidecar,
+      }),
+    ).rejects.toMatchObject({ code: 'unknown-operation-field' })
+    await expect(
+      sanitizeTransferBackup({
+        entries: fullArchive({
+          webhooks: [],
+          operations: [
+            operationRow('completed', {
+              operation_id: 'op-unknown-result',
+              result_metadata: { last_response_body: JSON.stringify({ unknown_key: 'x' }) },
+            }),
+          ],
+        }),
+        bankId: 'bank-1',
+        clusterId: 'home',
+        sidecar: sidecar().sidecar,
+      }),
+    ).rejects.toMatchObject({ code: 'unknown-operation-field' })
   })
 })

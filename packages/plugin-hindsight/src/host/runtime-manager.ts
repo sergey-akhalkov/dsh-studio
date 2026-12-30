@@ -13,6 +13,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
+import { createServer } from 'node:net'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { unzipSync } from 'fflate'
 
@@ -383,6 +384,111 @@ function locateOnPath(executable: string, platform: NodeJS.Platform): string | u
   return undefined
 }
 
+async function freeLoopbackPort(): Promise<number> {
+  const server = createServer()
+  await new Promise<void>((resolvePromise, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolvePromise())
+  })
+  const address = server.address()
+  const port = typeof address === 'object' && address !== null ? address.port : 0
+  await new Promise<void>((resolvePromise) => server.close(() => resolvePromise()))
+  return port
+}
+
+/** Verify the staged candidate by opening a real temporary Hindsight DB and checking health/version. */
+async function verifyCandidateOnTemporaryDatabase(context: RuntimeCandidateContext): Promise<void> {
+  const executableName = process.platform === 'win32' ? 'hindsight-api.exe' : 'hindsight-api'
+  const apiExecutable = join(dirname(context.pythonExecutable), executableName)
+  if (!existsSync(apiExecutable)) {
+    throw new RuntimeError(
+      'candidate-failed',
+      `staged Hindsight API executable is missing beside the candidate Python environment`,
+    )
+  }
+  const port = await freeLoopbackPort()
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HINDSIGHT_API_HOST: '127.0.0.1',
+    HINDSIGHT_API_PORT: String(port),
+    HINDSIGHT_API_DATABASE_URL: `pg0://candidate-${randomUUID()}?data_dir=${encodeURIComponent(context.tempDatabaseDirectory)}`,
+    HINDSIGHT_HOME: context.tempDatabaseDirectory,
+    HINDSIGHT_DATA_DIR: context.tempDatabaseDirectory,
+    HINDSIGHT_API_RUN_MIGRATIONS_ON_STARTUP: 'true',
+    HINDSIGHT_API_WORKER_ENABLED: 'false',
+  }
+  const child = spawn(apiExecutable, ['--host', '127.0.0.1', '--port', String(port)], {
+    cwd: context.directory,
+    env,
+    stdio: ['ignore', 'ignore', 'pipe'],
+    windowsHide: true,
+  })
+  let stderr = ''
+  let exited: number | undefined
+  child.stderr?.on('data', (chunk: Buffer) => {
+    stderr = `${stderr}${String(chunk)}`.slice(-4000)
+  })
+  child.once('exit', (code) => {
+    exited = code ?? 1
+  })
+  const base = `http://127.0.0.1:${port}`
+  let version: string | undefined
+  try {
+    const deadline = Date.now() + 90_000
+    while (Date.now() < deadline) {
+      if (exited !== undefined) {
+        throw new Error(`candidate API exited with code ${exited}: ${stderr || 'no diagnostics'}`)
+      }
+      try {
+        const versionResponse = await fetch(`${base}/version`, {
+          signal: AbortSignal.timeout(1000),
+        })
+        if (versionResponse.ok) {
+          const text = await versionResponse.text()
+          try {
+            const parsed = JSON.parse(text) as { api_version?: unknown; version?: unknown }
+            version =
+              typeof parsed.api_version === 'string'
+                ? parsed.api_version
+                : typeof parsed.version === 'string'
+                  ? parsed.version
+                  : undefined
+          } catch {
+            version = text.trim().split(/\s+/u)[0]
+          }
+        }
+        const healthResponse = await fetch(`${base}/health`, {
+          signal: AbortSignal.timeout(1000),
+        })
+        if (versionResponse.ok && healthResponse.ok && version !== undefined) {
+          const health = (await healthResponse.json()) as {
+            status?: unknown
+            database?: unknown
+          }
+          if (
+            typeof health.status === 'string' &&
+            health.status.toLowerCase() === 'healthy' &&
+            health.database === 'connected'
+          ) {
+            if (version !== context.manifest.api) {
+              throw new Error(
+                `candidate API version ${version} does not match staged runtime ${context.manifest.api}`,
+              )
+            }
+            return
+          }
+        }
+      } catch (error) {
+        if (error instanceof Error && /does not match/u.test(error.message)) throw error
+      }
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 250))
+    }
+    throw new Error(`candidate API health check timed out: ${stderr || 'no diagnostics'}`)
+  } finally {
+    if (exited === undefined) child.kill()
+  }
+}
+
 /**
  * Owns plugin-private runtime generations, the latest-stable selection, staging
  * verification, activation pointers and schema-safe data backups.
@@ -409,29 +515,7 @@ export class RuntimeManager {
     this.uvPath = options.uvPath
     this.fetchImpl = options.fetchImpl ?? fetch
     this.catalog = options.catalog ?? (() => defaultCatalog(this.fetchImpl))
-    this.verifyCandidate =
-      options.verifyCandidate ??
-      (async (context) => {
-        const result = await context.run(
-          context.pythonExecutable,
-          ['-c', 'import hindsight_embed, hindsight_api; print("hindsight-runtime-ok")'],
-          {
-            cwd: context.directory,
-            env: {
-              ...process.env,
-              HINDSIGHT_HOME: context.tempDatabaseDirectory,
-              HINDSIGHT_DATA_DIR: context.tempDatabaseDirectory,
-            },
-            timeoutMs: 60_000,
-          },
-        )
-        if (result.code !== 0) {
-          throw new RuntimeError(
-            'candidate-failed',
-            `candidate runtime check failed: ${result.stderr || result.stdout || `exit ${result.code}`}`,
-          )
-        }
-      })
+    this.verifyCandidate = options.verifyCandidate ?? verifyCandidateOnTemporaryDatabase
     this.now = options.now ?? (() => new Date())
   }
 

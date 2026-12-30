@@ -747,6 +747,7 @@ export class HindsightSettingsWorkflow {
                             }
                             throw error;
                         }
+                        await this.options.onSettingsChanged?.(view);
                         return {
                             operation: descriptor.operation,
                             status: 'saved',
@@ -761,6 +762,29 @@ export class HindsightSettingsWorkflow {
                         if (descriptor.settings === undefined || descriptor.expectedRevision === undefined) {
                             throw new HindsightWorkflowError('invalid-state', 'Pending initialization is incomplete.', 500);
                         }
+                        // Persist the selected non-secret configuration through the same
+                        // authorized transition before restoring or publishing memory.
+                        let savedView;
+                        try {
+                            savedView = await this.options.settingsStore.saveCluster({
+                                settings: descriptor.settings,
+                                expectedRevision: descriptor.expectedRevision,
+                                proof,
+                            });
+                        }
+                        catch (error) {
+                            if (error instanceof SettingsConflictError) {
+                                throw new HindsightWorkflowError('conflict', error.message, 409, {
+                                    latest: error.latest.settings,
+                                    revision: error.latest.revision,
+                                });
+                            }
+                            if (error instanceof HindsightSettingsError) {
+                                throw new HindsightWorkflowError(error.code, error.message, 409);
+                            }
+                            throw error;
+                        }
+                        await this.options.onSettingsChanged?.(savedView);
                         let result;
                         try {
                             result = await this.options.initializeMemory({
@@ -781,6 +805,8 @@ export class HindsightSettingsWorkflow {
                             created: result.created === true,
                             restored: result.restored === true,
                             ...(result.generationId === undefined ? {} : { generationId: result.generationId }),
+                            settings: savedView.settings,
+                            revision: savedView.revision,
                         };
                     }
                     if (descriptor.operation === 'credential.write' &&
@@ -801,6 +827,9 @@ export class HindsightSettingsWorkflow {
                     throw new HindsightWorkflowError('invalid-state', 'Pending owner operation is invalid.', 500);
                 });
                 this.pending.delete(requestId);
+                if (descriptor.operation === 'initialize') {
+                    await this.options.onSettingsChanged?.(this.options.settingsStore.get());
+                }
                 return result;
             }
             catch (error) {

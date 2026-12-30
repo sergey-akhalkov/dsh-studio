@@ -12,6 +12,8 @@ export interface HindsightHostConfig {
     readonly processArgs?: readonly string[];
     /** Optional override used by tests or advanced setups. */
     readonly backupIntervalMs?: number;
+    readonly maintenanceIntervalMs?: number;
+    readonly onDiagnosticEvent?: (event: import('./diagnostics.js').HindsightDiagnosticEvent) => void;
 }
 /**
  * Owns one Host-side Hindsight composition. Kept separate from the static
@@ -37,8 +39,26 @@ export declare class HindsightHostController {
     private supervisor;
     private runtimeReady;
     private repositoryReady;
+    private gatewayAdmitted;
+    private standaloneStarting;
     private activationResult;
     private activationAdapter;
+    private activationServiceLast;
+    private activating;
+    private lastActivatedOwnerKey;
+    private lastAppliedSettingsKey;
+    private lastPublished;
+    private mirrorLastSyncedAt;
+    private outageSince;
+    private diagnosticsReport;
+    private readonly webhookRefsValue;
+    private clusterSettingsCoordinator;
+    private readonly secretValueReader;
+    private lifecycleTimer;
+    private maintenanceTimer;
+    private clusterMarker;
+    private clusterWasObserved;
+    private lifecycleRunning;
     private runtimeManager;
     private backupTimer;
     private disposers;
@@ -51,21 +71,31 @@ export declare class HindsightHostController {
     get gatewayUrl(): string;
     get effectiveConfigPath(): string;
     get workflow(): HindsightSettingsWorkflow;
+    get diagnosticsStatus(): import('./diagnostics.js').HindsightDiagnosticsReport | undefined;
     private clusterService;
     private clusterConfigured;
     private localNodeId;
     private clusterId;
     private ensureRuntimeDirectory;
+    private lastRuntimeBackupId;
     private gatewayOwnership;
     private gatewayCallbacks;
+    private credentialValue;
+    private runtimeEnvironment;
+    private refreshDeliveredSidecars;
     private clusterDeps;
     private statusSnapshot;
     private workflowSettingsStore;
     private statusSource;
     private runBackup;
+    private currentMirror;
+    private currentOwner;
+    private publishManifestWebhookSidecars;
+    private setWebhookRefs;
     private ownershipCheck;
     private initializeCluster;
     private activateClusterIfPossible;
+    private resolveCommonAncestor;
     private startBackupTimer;
     /** Start the gateway, write effective config, and create workflow/routes. */
     prepare(): Promise<{
@@ -73,6 +103,12 @@ export declare class HindsightHostController {
         effectiveConfigPath: string;
     }>;
     private startStandaloneRuntime;
+    private startLifecycleTimers;
+    private resetClusterRuntime;
+    private isOwnerNode;
+    private handleSettingsChanged;
+    private syncLifecycle;
+    private runMaintenance;
     /** Stop owned timers, processes, gateway and RPC registration; data is preserved. */
     dispose(): Promise<void>;
 }
