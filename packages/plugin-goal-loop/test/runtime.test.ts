@@ -386,7 +386,7 @@ describe('direct-message goal hook', () => {
     expect(h.current.activation).toBe('armed')
   })
 
-  it('applies the direct-message state policy', () => {
+  it('applies the direct-message state policy', async () => {
     const cases: Array<{
       name: string
       setup: (h: Harness) => void
@@ -469,6 +469,9 @@ describe('direct-message goal hook', () => {
     ]
     for (const item of cases) {
       const h = new Harness()
+      h.noGoal = true
+      await flush()
+      h.noGoal = false
       item.setup(h)
       h.direct('m1', 'Continue the work')
       h.model()
@@ -1744,5 +1747,117 @@ describe('scheduled automation goals', () => {
     expect(changed.resumes).toEqual([])
     await changed.advance(1)
     expect(changed.resumes).toHaveLength(1)
+  })
+})
+
+describe('goal-loop durable guard regressions', () => {
+  it('fails closed when lookup fails and durable history is unavailable', async () => {
+    const h = new Harness()
+    await flush()
+    h.failReadEvents = 1
+    h.scheduleView = async () => {
+      throw new Error('view failed')
+    }
+    const reminder = {
+      source: { kind: 'schedule' },
+      content: [
+        {
+          type: 'text',
+          text: [
+            '[SCHEDULE REMINDER]',
+            'This is a scheduled message from the user',
+            'schedule_id_json: "task-1"',
+            'occurrence_at: 2026-12-30T13:14:57.106Z',
+            'reminder_prompt_json: "Do the work"',
+          ].join('\n'),
+        },
+      ],
+    }
+    let forwarded = 0
+    const decision = await h.runtime.onPreStep(
+      { agent: h.agent, messages: [reminder] },
+      async () => {
+        forwarded += 1
+        return { kind: 'enter', messages: [] }
+      },
+    )
+    expect(decision).toEqual({ kind: 'reject' })
+    expect(forwarded).toBe(0)
+  })
+
+  it('rejects duplicate deferred reminders when lookup is unavailable but history is readable', async () => {
+    const h = new Harness()
+    await flush()
+    h.scheduleView = async () => {
+      throw new Error('view failed')
+    }
+    const text = [
+      '[SCHEDULE REMINDER]',
+      'This is a scheduled message from the user',
+      'schedule_id_json: "task-1"',
+      'occurrence_at: 2026-12-30T13:14:57.106Z',
+      'reminder_prompt_json: "<!-- dsh-studio:goal-deferred -->"',
+    ].join('\n')
+    h.events.push({
+      type: 'user/message',
+      data: { source: { kind: 'schedule' }, content: [{ type: 'text', text }] },
+    })
+    const message = {
+      source: { kind: 'schedule' },
+      content: [{ type: 'text', text }],
+    }
+    const decision = await h.runtime.onPreStep(
+      { agent: h.agent, messages: [message] },
+      async () => ({ kind: 'enter', messages: [] }),
+    )
+    expect(decision).toEqual({ kind: 'reject' })
+  })
+
+  it('does not resume an unclassified direct-message goal before owner-stop classification', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const h = new Harness('root', { readEventsGate: gate })
+    h.current = goal({ phase: 'active', activation: 'disarmed' })
+    h.events.push(
+      {
+        type: 'goal/change',
+        data: {
+          operation: 'create',
+          goal: { id: 'goal-1', revision: 1, objective: 'Ship', phase: 'active' },
+        },
+      },
+      {
+        type: 'turn/end',
+        data: { reason: { kind: 'aborted', reason: { kind: 'user' } } },
+      },
+    )
+    h.direct('m1', 'continue')
+    h.model()
+    expect(h.resumes).toEqual([])
+    release()
+    await flush()
+    expect(h.resumes).toEqual([])
+  })
+
+  it('classifies round-limit blocked goals with a terminal reason', () => {
+    expect(
+      classifyGoalContinuation([
+        {
+          type: 'goal/change',
+          data: {
+            operation: 'create',
+            goal: {
+              id: 'g',
+              revision: 1,
+              objective: 'o',
+              phase: 'blocked',
+              blockedReason: { code: 'round-limit' },
+            },
+          },
+        },
+      ] as never),
+    ).toMatchObject({ recoverable: false, reason: 'round-limit' })
   })
 })

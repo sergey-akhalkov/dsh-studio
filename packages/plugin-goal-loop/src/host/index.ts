@@ -390,7 +390,9 @@ export function classifyGoalContinuation(events: readonly SessionEvent[]): GoalC
         : waitingUser
           ? 'validated-stop'
           : phase === 'blocked'
-            ? 'retryable-block'
+            ? goal.blockedCode === 'round-limit'
+              ? 'round-limit'
+              : 'retryable-block'
             : phase === 'active'
               ? 'active'
               : 'terminal'
@@ -1361,7 +1363,9 @@ export class GoalLoopRuntime {
       try {
         const goal = this.readGoal(agent)
         if (goal?.phase === 'active' && goal.activation === 'disarmed') {
-          this.host.goals.resume(agent, { id: goal.id, revision: goal.revision })
+          if (state.classified && !state.ownerStopped) {
+            this.host.goals.resume(agent, { id: goal.id, revision: goal.revision })
+          }
         } else if (goal === undefined || goal.phase === 'complete') {
           this.host.goals.create(agent, { objective: directObjective(pending) })
         }
@@ -1529,7 +1533,7 @@ export class GoalLoopRuntime {
         if (parsed === undefined) continue
         const kind = await this.scheduleTargetKind(parsed.taskId, payload.signal)
         if (kind === 'new') candidates.push(parsed)
-        else if (kind === undefined && !parsed.deferred) uncertain.push(parsed)
+        else if (kind === undefined) uncertain.push(parsed)
       }
       if (candidates.length === 0 && uncertain.length === 0) return next()
       const events = await readSessionEvents(payload.agent)
@@ -1547,11 +1551,13 @@ export class GoalLoopRuntime {
         seen.add(key)
       }
       for (const candidate of uncertain) {
-        if (seen.has(scheduleIdentity(candidate))) return { kind: 'reject' }
+        const key = scheduleIdentity(candidate)
+        if (seen.has(key)) return { kind: 'reject' }
+        seen.add(key)
       }
     } catch (error) {
       this.host.logger?.warn?.(`goal-loop: duplicate schedule guard failed: ${messageOf(error)}`)
-      if (candidates.length > 0) return { kind: 'reject' }
+      if (candidates.length > 0 || uncertain.length > 0) return { kind: 'reject' }
     }
     return next()
   }
