@@ -405,6 +405,7 @@ export class RemoteAgentsHostRuntime {
             },
             verifier: options.verifier,
             maxOwnerTrustStalenessMs: options.ownerTrustStalenessMs ?? 30_000,
+            proofStatePath: join(options.stateDir, 'root-session-owner-proofs.json'),
         });
     }
     /** Optional authenticated transport consumed by plugin-session-tools for paired targets. */

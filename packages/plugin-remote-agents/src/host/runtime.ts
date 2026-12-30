@@ -685,6 +685,7 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
       },
       verifier: options.verifier,
       maxOwnerTrustStalenessMs: options.ownerTrustStalenessMs ?? 30_000,
+      proofStatePath: join(options.stateDir, 'root-session-owner-proofs.json'),
     })
   }
 

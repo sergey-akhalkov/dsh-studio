@@ -119,14 +119,19 @@ export interface RootSessionTransportOptions {
     readonly ownerConfig: () => OwnerAuthorityConfig;
     readonly verifier: OwnerProofVerifier;
     readonly maxOwnerTrustStalenessMs: number;
+    readonly proofStatePath?: string;
 }
 export declare function rootSessionOwnerCommandBinding(clusterId: string, targetNode: string, command: unknown): OwnerProofBinding;
 export declare class RootSessionTransport {
     private readonly options;
     private readonly addresses;
-    private readonly consumedProofIds;
+    private readonly consumedProofs;
+    private proofStateError;
     readonly transport: RemoteRootSessionTransportPort;
     constructor(options: RootSessionTransportOptions);
+    private proofStatePath;
+    private loadConsumedProofs;
+    private persistConsumedProofs;
     private status;
     private requireConfigured;
     private requireHost;
@@ -144,7 +149,7 @@ export declare class RootSessionTransport {
     private handlePrompt;
     private handleWait;
     private handleStop;
-    private reserveProofId;
+    private reserveProof;
     applyOwnerCommand(command: unknown, proof: unknown): Promise<unknown>;
     private handleOwnerCommand;
     rpcHandlers(): Record<string, (params: unknown, from: string) => Promise<unknown>>;

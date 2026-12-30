@@ -1,4 +1,6 @@
-import { resolve, sep } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname, resolve, sep } from 'node:path';
 import { ownerPayloadHash, verifyOwnerProofAtIngress, } from '@dsh-studio/mesh-core';
 import { ClusterError } from './cluster.js';
 import { REMOTE_AGENTS_RPC_METHODS } from './network.js';
@@ -145,9 +147,6 @@ function parseForwardedGrant(value, context) {
     const childPolicy = value.childPolicy === undefined
         ? undefined
         : parseChildPolicy(value.childPolicy, 'callerGrant.childPolicy', limits, context.now);
-    if (context.operation !== 'spawn' && childPolicy !== undefined) {
-        throw invalidDelegation('child policy is only valid on a spawn assertion');
-    }
     return {
         ...limits,
         ...(nonEmptyString(value.campaign) ? { campaign: value.campaign.trim() } : {}),
@@ -256,7 +255,8 @@ export function rootSessionOwnerCommandBinding(clusterId, targetNode, command) {
 export class RootSessionTransport {
     options;
     addresses = new Map();
-    consumedProofIds = new Set();
+    consumedProofs = new Map();
+    proofStateError;
     transport = {
         listTargets: () => this.listTargets(),
         spawn: (request, signal) => this.request('spawn', request, signal),
@@ -266,6 +266,60 @@ export class RootSessionTransport {
     };
     constructor(options) {
         this.options = options;
+        this.loadConsumedProofs();
+    }
+    proofStatePath() {
+        return this.options.proofStatePath === undefined
+            ? undefined
+            : resolve(this.options.proofStatePath);
+    }
+    loadConsumedProofs() {
+        const path = this.proofStatePath();
+        if (path === undefined || !existsSync(path))
+            return;
+        try {
+            const parsed = JSON.parse(readFileSync(path, 'utf8'));
+            if (!isRecord(parsed) || parsed.version !== 1 || !Array.isArray(parsed.consumed)) {
+                throw new Error('invalid proof state');
+            }
+            const loaded = new Map();
+            for (const entry of parsed.consumed) {
+                if (!isRecord(entry) ||
+                    !nonEmptyString(entry.proofId) ||
+                    !positiveInteger(entry.expiresAt)) {
+                    throw new Error('invalid proof entry');
+                }
+                loaded.set(entry.proofId.trim(), entry.expiresAt);
+            }
+            for (const [proofId, expiresAt] of loaded) {
+                if (expiresAt > this.options.now())
+                    this.consumedProofs.set(proofId, expiresAt);
+            }
+        }
+        catch {
+            this.proofStateError = 'owner-proof-state-corrupt';
+            this.consumedProofs.clear();
+        }
+    }
+    persistConsumedProofs() {
+        const path = this.proofStatePath();
+        if (path === undefined)
+            return;
+        try {
+            mkdirSync(dirname(path), { recursive: true });
+            const temp = `${path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+            writeFileSync(temp, `${JSON.stringify({
+                version: 1,
+                consumed: [...this.consumedProofs.entries()].map(([proofId, expiresAt]) => ({
+                    proofId,
+                    expiresAt,
+                })),
+            })}\n`, 'utf8');
+            renameSync(temp, path);
+        }
+        catch {
+            throw new ClusterError('owner-proof-state-persist-failed', 'owner proof consumption state could not be persisted');
+        }
     }
     status() {
         return this.options.status();
@@ -574,11 +628,17 @@ export class RootSessionTransport {
         });
         return remoteKey;
     }
-    async checkTargetSessionScope(host, grant, sessionId) {
+    async checkTargetSessionScope(host, grant, sessionId, from) {
         const binding = await host.sessionBinding(sessionId);
-        if (binding?.workspaceId === undefined ||
-            !grant.allowedWorkspaceIds.includes(binding.workspaceId)) {
+        if (binding?.workspaceId === undefined) {
+            throw new ClusterError('target-not-allowed', 'target session workspace is unavailable');
+        }
+        if (!grant.allowedWorkspaceIds.includes(binding.workspaceId)) {
             throw new ClusterError('target-not-allowed', 'target session is outside the caller workspace scope');
+        }
+        const allowed = await this.targetWorkspaces(from);
+        if (!allowed.some((workspace) => workspace.id === binding.workspaceId)) {
+            throw new ClusterError('target-not-allowed', 'target workspace is not permitted by this Host');
         }
     }
     async handlePrompt(params, from, signal) {
@@ -599,7 +659,7 @@ export class RootSessionTransport {
             targetNodeId: address.nodeId,
             now: this.options.now(),
         });
-        await this.checkTargetSessionScope(host, grant, sessionId);
+        await this.checkTargetSessionScope(host, grant, sessionId, from);
         const remoteKey = await this.installRemoteGrant(from, params.callerSessionId.trim(), grant);
         return await host.prompt(remoteKey, { sessionId, text: params.text, requestId: params.requestId.trim() }, signal);
     }
@@ -620,7 +680,7 @@ export class RootSessionTransport {
             targetNodeId: address.nodeId,
             now: this.options.now(),
         });
-        await this.checkTargetSessionScope(host, grant, sessionId);
+        await this.checkTargetSessionScope(host, grant, sessionId, from);
         const remoteKey = await this.installRemoteGrant(from, params.callerSessionId.trim(), grant);
         return await host.wait(remoteKey, {
             sessionId,
@@ -649,22 +709,31 @@ export class RootSessionTransport {
             targetNodeId: address.nodeId,
             now: this.options.now(),
         });
-        await this.checkTargetSessionScope(host, grant, sessionId);
+        await this.checkTargetSessionScope(host, grant, sessionId, from);
         const remoteKey = await this.installRemoteGrant(from, params.callerSessionId.trim(), grant);
         return await host.stop(remoteKey, {
             sessionId,
             ...(params.requestId === undefined ? {} : { requestId: params.requestId.trim() }),
         }, signal);
     }
-    reserveProofId(proofId) {
-        if (this.consumedProofIds.has(proofId)) {
+    reserveProof(proof, now) {
+        if (this.proofStateError !== undefined) {
+            throw new ClusterError(this.proofStateError, 'owner proof state is unavailable');
+        }
+        for (const [proofId, expiresAt] of this.consumedProofs) {
+            if (expiresAt <= now)
+                this.consumedProofs.delete(proofId);
+        }
+        if (this.consumedProofs.has(proof.proofId)) {
             throw new ClusterError('proof-replayed', 'owner proof was already consumed');
         }
-        this.consumedProofIds.add(proofId);
-        if (this.consumedProofIds.size > 10_000) {
-            const oldest = this.consumedProofIds.values().next().value;
-            if (oldest !== undefined)
-                this.consumedProofIds.delete(oldest);
+        this.consumedProofs.set(proof.proofId, proof.expiresAt);
+        try {
+            this.persistConsumedProofs();
+        }
+        catch (error) {
+            this.consumedProofs.delete(proof.proofId);
+            throw error;
         }
     }
     async applyOwnerCommand(command, proof) {
@@ -676,9 +745,9 @@ export class RootSessionTransport {
             throw new ClusterError('owner-proof-required', 'owner-device proof is required');
         }
         const parsedProof = asOwnerProof(proof);
-        this.reserveProofId(parsedProof.proofId);
         const trust = this.options.ownerTrustView();
         const now = this.options.now();
+        this.reserveProof(parsedProof, now);
         if (trust.confirmation === null ||
             trust.confirmation.revision !== trust.state.revision ||
             !Number.isFinite(trust.confirmation.confirmedAt) ||

@@ -258,13 +258,13 @@ async function mountSessionTools(
   ctx: Context,
   services: NodeServices,
   stateDir: string,
-): Promise<void> {
+): Promise<{ dispose(): Promise<void> }> {
   ctx.provide('tools', services.tools)
   ctx.provide('sessionController', services.controller)
   ctx.provide('workspaceRegistry', services.workspace)
   ctx.provide('sessions', services.sessions)
   ctx.provide('sessionQuery', services.sessionQuery)
-  await ctx.plugin(SessionToolsPlugin, { stateDir, receiptTimeoutMs: 100 })
+  return await ctx.plugin(SessionToolsPlugin, { stateDir, receiptTimeoutMs: 100 })
 }
 
 function runtimeFor(
@@ -339,7 +339,8 @@ async function startPair() {
   contexts.push(ctx1, ctx2)
   const services1 = makeNodeServices('profile-1', 'n1')
   const services2 = makeNodeServices('profile-2', 'n2')
-  await mountSessionTools(ctx1, services1, join(root, 'session-tools-n1'))
+  const stateDir1 = join(root, 'session-tools-n1')
+  const fiber1 = await mountSessionTools(ctx1, services1, stateDir1)
   await mountSessionTools(ctx2, services2, join(root, 'session-tools-n2'))
   const runtime1 = runtimeFor(ctx1, services1, {
     root,
@@ -389,6 +390,8 @@ async function startPair() {
     runtime2,
     services1,
     services2,
+    fiber1,
+    stateDir1,
     host1: ctx1.get('sessionToolsHost') as RootSessionHostPort,
     host2: ctx2.get('sessionToolsHost') as RootSessionHostPort,
     authority1: ctx1.get('sessionSpawnAuthority') as RootSessionAuthorityPort,
@@ -543,6 +546,29 @@ describe('root session tools with Remote agents across paired Hosts', () => {
       allowedNodeIds: expect.arrayContaining(['local', 'n1']),
       allowedWorkspaceIds: ['ws1'],
     })
+    const parentPrompt = await pair.host1.prompt('chain-parent', {
+      nodeId: 'n2',
+      sessionId: childId,
+      text: 'manage delegated child',
+      requestId: 'chain-parent-prompt',
+    })
+    expect(parentPrompt).toMatchObject({ outcome: 'accepted' })
+    const parentWait = await pair.host1.wait('chain-parent', {
+      nodeId: 'n2',
+      sessionId: childId,
+      promptRequestId: 'chain-parent-prompt',
+      timeoutMs: 1_000,
+    })
+    expect(parentWait).toMatchObject({
+      reason: 'completed',
+      answer: 'answer from n2',
+    })
+    const parentStop = await pair.host1.stop('chain-parent', {
+      nodeId: 'n2',
+      sessionId: childId,
+      requestId: 'chain-parent-stop',
+    })
+    expect(parentStop).toMatchObject({ outcome: 'accepted' })
     const grandchild = (await pair.host2.spawn(childId, {
       nodeId: 'n1',
       workspaceId: 'ws1',
@@ -735,6 +761,25 @@ describe('root session tools with Remote agents across paired Hosts', () => {
       requestId: 'full-unknown-1',
     })
     expect(replay).toEqual(unknown)
+
+    await pair.fiber1.dispose()
+    expect(pair.services1.registeredTools.size).toBe(0)
+    const reloadedFiber = await pair.ctx1.plugin(SessionToolsPlugin, {
+      stateDir: pair.stateDir1,
+      receiptTimeoutMs: 100,
+    })
+    const reloadedAuthority = pair.ctx1.get('sessionSpawnAuthority') as RootSessionAuthorityPort
+    const reloadedHost = pair.ctx1.get('sessionToolsHost') as RootSessionHostPort
+    expect(reloadedAuthority.getGrant('triage-n1')).toBeUndefined()
+    expect([...pair.services1.registeredTools.keys()]).toHaveLength(5)
+    await expect(
+      reloadedHost.spawn('triage-n1', {
+        workspaceId: 'ws1',
+        requestId: 'after-reload-spawn',
+      }),
+    ).rejects.toMatchObject({ code: 'grant-required' })
+    expect(pair.services1.records.has(String(localWorker.sessionId))).toBe(true)
+    await reloadedFiber.dispose()
   })
 })
 
@@ -848,28 +893,29 @@ describe('real Schedule edit guard and receipt race', () => {
     await new Promise((resolve) => setTimeout(resolve, 30))
     expect(h.authority.getGrant('session-attacker')).toBeUndefined()
 
-    const freshTask = await h.schedule.create({
-      title: 'Fresh triage',
-      prompt: 'FRESH_PROMPT',
-      timing: { kind: 'every', every_seconds: 60 },
-      target: { kind: 'new', create: { workspaceId: 'ws1' } },
-    })
-    const freshPin = derivePolicyPin(await h.schedule.view({ id: freshTask.id }))
-    if (freshPin === undefined) throw new Error('missing fresh pin')
-    h.authority.setPolicy(policy(freshTask.id, freshPin))
-    await h.schedule.run({ id: freshTask.id })
-    await waitUntil(async () => {
-      const view = await h.schedule.view({ id: freshTask.id })
-      const delivery = view.lastDelivery as { targetSessionId?: string } | undefined
-      const sessionId = delivery?.targetSessionId
-      return sessionId !== undefined && h.authority.getGrant(sessionId) !== undefined
-    })
-    const finalView = await h.schedule.view({ id: freshTask.id })
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(Date.now() + 61_000)
+    try {
+      await h.schedule.run({ id: task.id })
+      await waitUntil(async () => {
+        const view = await h.schedule.view({ id: task.id })
+        const delivery = view.lastDelivery as { targetSessionId?: string } | undefined
+        const sessionId = delivery?.targetSessionId
+        return (
+          sessionId !== undefined &&
+          sessionId !== 'session-attacker' &&
+          h.authority.getGrant(sessionId) !== undefined
+        )
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+    const finalView = await h.schedule.view({ id: task.id })
     const freshSession = (finalView.lastDelivery as { targetSessionId: string }).targetSessionId
     expect(freshSession).not.toBe('session-attacker')
     expect(h.authority.getGrant(freshSession)).toMatchObject({
       source: 'automation',
-      taskId: freshTask.id,
+      taskId: task.id,
     })
     const worker = await h.host.spawn(freshSession, {
       workspaceId: 'ws1',
@@ -947,28 +993,29 @@ describe('real Schedule edit guard and receipt race', () => {
     await sleep(30)
     expect(reloaded.authority.getGrant('session-reload-attacker')).toBeUndefined()
 
-    const freshTask = await h.schedule.create({
-      title: 'Fresh triage',
-      prompt: 'FRESH_PROMPT',
-      timing: { kind: 'every', every_seconds: 60 },
-      target: { kind: 'new', create: { workspaceId: 'ws1' } },
-    })
-    const freshPin = derivePolicyPin(await h.schedule.view({ id: freshTask.id }))
-    if (freshPin === undefined) throw new Error('missing fresh pin')
-    reloaded.authority.setPolicy(policy(freshTask.id, freshPin))
-    await h.schedule.run({ id: freshTask.id })
-    await waitUntil(async () => {
-      const view = await h.schedule.view({ id: freshTask.id })
-      const delivery = view.lastDelivery as { targetSessionId?: string } | undefined
-      const sessionId = delivery?.targetSessionId
-      return sessionId !== undefined && reloaded.authority.getGrant(sessionId) !== undefined
-    })
-    const freshView = await h.schedule.view({ id: freshTask.id })
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(Date.now() + 61_000)
+    try {
+      await h.schedule.run({ id: task.id })
+      await waitUntil(async () => {
+        const view = await h.schedule.view({ id: task.id })
+        const delivery = view.lastDelivery as { targetSessionId?: string } | undefined
+        const sessionId = delivery?.targetSessionId
+        return (
+          sessionId !== undefined &&
+          sessionId !== 'session-reload-attacker' &&
+          reloaded.authority.getGrant(sessionId) !== undefined
+        )
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+    const freshView = await h.schedule.view({ id: task.id })
     const freshSession = (freshView.lastDelivery as { targetSessionId: string }).targetSessionId
     expect(freshSession).not.toBe('session-reload-attacker')
     expect(reloaded.authority.getGrant(freshSession)).toMatchObject({
       source: 'automation',
-      taskId: freshTask.id,
+      taskId: task.id,
     })
   })
 
