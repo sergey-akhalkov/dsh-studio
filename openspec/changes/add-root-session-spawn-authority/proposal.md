@@ -26,11 +26,12 @@ delegation authority must be explicit, owner-issued, non-inherited by default, a
   occurrence reaches its session, an `agent/pre-step` listener binds the bounded per-occurrence
   grant before the model step after verifying the owner-pinned recipient target and session. A
   synchronous Schedule edit guard durably suspends a policy before any target replacement or
-  deletion, even if the target is restored before pre-step; dynamic `new` grants require the
-  receiving session to be created after the latest owner approval, and the legitimate `new_once` to
-  `session` transition keeps the same reserved session id. Every persisted policy starts suspended
-  after plugin start/reload or any guard coverage loss until owner reapproval; task text, Issue, and
-  PR content cannot create or widen grants.
+  deletion, even if the target is restored before pre-step; grants bind the specific Schedule
+  receipt (`messageId`, `targetSessionId`, `deliveredAt`) to the latest owner approval, dynamic
+  `new` additionally requires a session created after that approval, and the legitimate `new_once`
+  to `session` transition keeps the same reserved session id. Every persisted policy starts
+  suspended after plugin start/reload or any guard coverage loss until owner reapproval; task text,
+  Issue, and PR content cannot create or widen grants.
 - Add optional Remote agents Host transport for granted sessions: authenticated peer catalog,
   remote spawn/prompt/wait/stop, trust and revocation checks, address checks, workspace checks, and
   owner-proof forwarding for remote grant management. Existing board tools and bound-lead
@@ -51,7 +52,8 @@ within quota, the worker's spawn attempt is refused, a depth-limited cross-PC de
 reaches its limit, `new` and `new_once` occurrences, a retargeted approved task through
 `schedule_edit` with a queued delivery and hidden target restoration before pre-step (and another
 retarget while the plugin is unloaded before reload), a cancelled
-turn with its prompt still queued, unknown remote delivery
+turn with its prompt still queued, an old queued `new_once` delivery after reload and owner
+reapproval followed by a fresh delivery to that same session, unknown remote delivery
 reservation, retry with the same request id, grant revocation, plugin unload and reload, Host
 restart, and queued reminders behind an active turn. Verify that only granted sessions spawn, no
 grant appears in prompt or tool arguments, no duplicate session follows an unknown response,

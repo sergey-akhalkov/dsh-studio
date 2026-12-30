@@ -40,7 +40,9 @@ Tracked tasks are implementation work only; planning review is recorded separate
   deletion reaches Schedule; if the wrapper or durable suspension write fails, refuse the edit and
   issue no grant. Policies allow only `new`/`new_once` tasks; bind a per-occurrence grant to
   `payload.agent.id` only after validating the task's current Schedule entry and actual
-  session/workspace against the owner-approved recipient pin, accepting the legitimate
+  session/workspace against the owner-approved recipient pin, matching the pre-step message's
+  Schedule receipt (`messageId`, `targetSessionId`) with `deliveredAt` strictly later than the
+  latest owner approval, accepting the legitimate
   same-reserved-session `new_once` to `session` transition and requiring `SessionHeader.createdAt`
   strictly later than the latest owner approval for dynamic `new`. Suspension MUST survive target
   restoration, queued delivery, pre-step, and restart until owner reapproval. Add failing tests in
@@ -55,9 +57,12 @@ Tracked tasks are implementation work only; planning review is recorded separate
   the approved `new` task to an existing session created after initial approval, queue delivery,
   restore target, reload; verify startup durably suspends the policy before any grant path, the
   queued session gets no grant, owner reapproval does not rescue that old delivery, and a later
-  fresh occurrence is eligible. Include startup-with-active-policy, guard installation failure,
-  guard/persistence-failure refusal, and the full-lifecycle multi-session load scenario from
-  `proposal.md` (expected RED). Implement, run the Vitest file (expected GREEN), then remove
+  fresh occurrence is eligible. Add the `new_once` queue variant: old queued delivery through
+  unload/reload and owner reapproval in the same pinned session must be refused by the older
+  receipt `deliveredAt`, while a fresh delivery in that same session after reapproval is eligible.
+  Include missing/mismatched/older receipt refusals, startup-with-active-policy, guard installation
+  failure, guard/persistence-failure refusal, and the full-lifecycle multi-session load scenario
+  from `proposal.md` (expected RED). Implement, run the Vitest file (expected GREEN), then remove
   duplicate parser/guard/listener paths within scope and rerun.
 - [ ] 1.4 Document the new Host services, model tools, grant/error codes, fail-closed restart/unload
   rules, owner-control boundary, and no-UI scope in
@@ -99,7 +104,9 @@ Tracked tasks are implementation work only; planning review is recorded separate
   grant cannot exceed parent depth/expiry/scope, real Schedule `schedule_edit` retarget followed by
   queued delivery and target restoration before pre-step with persisted suspension and no grant,
   the same attack while the plugin is unloaded followed by reload suspending the policy, old queued
-  session still refused after owner reapproval, returned lineage, board/lead behavior
+  session still refused after owner reapproval, an old queued `new_once` delivery in the same pinned
+  session refused after reload/reapproval while a fresh delivery there is eligible, returned
+  lineage, board/lead behavior
   unchanged, and the full-lifecycle multi-session load scenario; run the file with
   `DSH_SKIP_UPDATE=1` (expected GREEN) and record the verification result in the lane review.
 - [ ] 2.4 Update `packages/plugin-remote-agents/README.md` with the optional root-session transport,

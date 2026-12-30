@@ -194,22 +194,45 @@ An owner-approved Automation policy SHALL bind a per-occurrence grant to the act
 
 ### Requirement: Owner-approved Schedule recipient pin
 
-Owner-approved Automation policies SHALL apply only to Schedule `new` or `new_once` tasks and MUST pin the task id to approved target kind, creation parameters, workspace, preset, or reserved `new_once` session id. Before granting, the Host MUST verify the current task target and actual session/workspace against that pin. A `new` grant additionally requires the receiving session's immutable `createdAt` to be later than the latest owner approval.
+Owner-approved Automation policies SHALL apply only to Schedule `new` or `new_once` tasks and MUST pin the task id to approved target kind, creation parameters, workspace, preset, or reserved `new_once` session id. Before granting, the Host MUST verify the current task target, actual session/workspace/preset, and the permitted `new_once` transition to `session` with that reserved id.
 
 #### Scenario: Legitimate new_once transition
 
 - **WHEN** an approved `new_once` task transitions to a `session` target for its reserved session id
 - **THEN** later occurrences remain eligible for the bounded grant, while a session target with a different session id does not
 
-#### Scenario: Dynamic new binds a fresh session
-
-- **WHEN** an approved `new` task delivers to a session created after its latest owner approval
-- **THEN** that fresh session receives the bounded occurrence grant, while a session created earlier receives none
-
 #### Scenario: Existing-session target cannot carry an Automation policy
 
 - **WHEN** an owner Automation policy names a `session` or `this_session` target
 - **THEN** policy creation is refused and no Automation grant can be issued for that target
+
+### Requirement: Schedule delivery freshness binding
+
+Before granting, the Host MUST verify the Schedule delivery receipt for the pre-step message belongs to the task and session: receipt `messageId` matches the claimed Schedule message, `targetSessionId` matches the actual session, and `deliveredAt` is strictly later than the latest owner approval. Missing, mismatched, or older receipts MUST refuse the grant.
+
+#### Scenario: Old queued new_once delivery after reapproval
+
+- **WHEN** a `new_once` delivery is queued before plugin unload/reload and owner reapproval, then processed after reapproval in the same pinned session
+- **THEN** the old receipt's earlier `deliveredAt` refuses the grant, while a later fresh delivery in that same session is eligible
+
+#### Scenario: Receipt is missing or belongs elsewhere
+
+- **WHEN** the Schedule receipt is missing, names another message, or targets another session
+- **THEN** no grant issues for the pre-step message
+
+### Requirement: Schedule target freshness
+
+For a `new` target, the receiving session's immutable `createdAt` MUST be strictly later than the latest owner approval. A `new_once` target uses its owner-pinned reserved session id without a session-creation-age requirement, so a fresh delivery in that same session after reapproval remains eligible.
+
+#### Scenario: Dynamic new binds a fresh session
+
+- **WHEN** an approved `new` task delivers a receipt after its latest owner approval to a session created after that approval
+- **THEN** that fresh session receives the bounded occurrence grant, while a session created earlier receives none
+
+#### Scenario: New_once pinned session stays eligible
+
+- **WHEN** a fresh `new_once` delivery in the owner-pinned session has a receipt newer than the latest owner approval
+- **THEN** that delivery receives the bounded occurrence grant without requiring the pinned session to be recreated
 
 ### Requirement: Schedule retarget suspension latch
 

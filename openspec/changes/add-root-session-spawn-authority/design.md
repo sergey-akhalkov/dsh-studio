@@ -29,7 +29,9 @@ Verified mechanisms this design relies on:
   deliveries mutate tasks and emit `schedule/changed`, and there is no pre-edit event. The design
   therefore wraps the public edit/delete entry point synchronously and fails closed if that guard
   cannot be installed. `SessionHeader.createdAt` is an immutable epoch-millisecond field, used for
-  the dynamic `new` recipient freshness check.
+  the dynamic `new` recipient freshness check. Schedule task views expose `lastDelivery` receipts
+  with `messageId`, `targetSessionId`, and `deliveredAt`, used to bind the specific delivery to the
+  latest owner approval for both `new` and `new_once`.
 - DSH subagents start in the caller's workspace and take no directory argument
   (`@deepseek-ai/dsh-tool-subagent` README); they cannot satisfy cross-workspace or paired-PC root
   spawning.
@@ -189,15 +191,16 @@ from before reapproval remain ineligible. Unload removes all in-memory grants an
 if unload cannot persist suspension, the next startup suspends the policy before any grant path is
 active.
 
-The recipient pin also binds a specific delivery to the approved recipient for dynamic `new`
-targets. Before granting, the Host verifies the current Schedule target still matches the pin, the
-actual session workspace/preset matches, and the receiving session's immutable
-`SessionHeader.createdAt` is strictly later than the policy's latest owner-approval time. Thus a
-queued old delivery to a session that existed before approval gets no grant even after the owner
-reapproves; a later fresh occurrence receives a fresh approval-time-relative grant. A `new_once`
-grant verifies the pinned reserved session id instead. Grant state stays in memory; the approval
-timestamp, pin, and suspension state are durable. Policy edits, suspension resets, and removals are
-owner-control operations, not model tools or Schedule prompt content.
+The recipient pin also binds the specific delivery, not only the session identity. Before
+granting, the Host reads the current Schedule entry and verifies its delivery receipt for the
+pre-step message: receipt `messageId` matches the claimed Schedule message, `targetSessionId`
+matches the actual session, and `deliveredAt` is strictly later than the policy's latest
+owner-approval time. Missing, mismatched, or older receipts grant nothing. For dynamic `new`, the
+receiving session's immutable `SessionHeader.createdAt` MUST also be strictly later than that
+approval; for `new_once`, a fresh delivery in the same pinned reserved session is eligible after
+reapproval while an older queued delivery in that same session is not. Grant state stays in memory;
+the approval timestamp, pin, and suspension state are durable. Policy edits, suspension resets,
+and removals are owner-control operations, not model tools or Schedule prompt content.
 
 `plugin-session-tools` registers one `agent/pre-step` listener. It calls `next()` without changing
 messages. When the returned decision enters the model, the listener inspects only messages whose
@@ -215,7 +218,9 @@ The full-lifecycle multi-session scenario from the proposal is the acceptance te
 concurrent triage/test/worker/existing sessions, queued input, pending tool work, repeated
 occurrences, a hidden retarget-restore of an approved task with a queued delivery, a depth-limited
 cross-PC chain, a retarget performed while the plugin is unloaded followed by reload, a cancelled
-turn with the prompt still queued, unknown remote delivery, revocation, unload/reload, and restart.
+turn with the prompt still queued, an old queued `new_once` delivery processed after reload and
+reapproval followed by a fresh delivery in the same session, unknown remote delivery, revocation,
+unload/reload, and restart.
 
 ### Platform pin and checks
 
@@ -250,6 +255,10 @@ new plugin's fragment/patch and setup vendor output; generated files are never h
   `schedule_edit` integration test covers retarget, queued delivery, restore, and old-delivery
   refusal after reapproval. Coverage lost while unloaded is closed by suspending every persisted
   policy on startup/reload before any grant path activates.
+- **Old queued delivery after reapproval** → Even in the same `new_once` session, a delivery queued
+  before reload/reapproval must not receive a new grant. The Host checks the specific Schedule
+  receipt's `messageId`, `targetSessionId`, and `deliveredAt` against the latest approval; missing,
+  mismatched, or older receipts fail closed, while a later fresh delivery in that session passes.
 - **Infinite or exponential delegation** → Every grant carries finite remaining depth and quotas;
   child depth is parent depth minus one, expiry/target scope cannot widen, and target Hosts reject
   inflated forwarded grants. Depth zero forbids granting children.
