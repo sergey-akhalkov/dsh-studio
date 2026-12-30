@@ -8,7 +8,7 @@ Task 3.4 (real DSH Host screenshots/GIF) is owned by the lead after integration.
 Node 24 runtime in PATH (`...\node\bin`).
 
 - `pnpm exec vitest run packages/plugin-dependencies/test/client packages/plugin-dependencies/test/assets`
-  - 5 test files, 41 tests passed (13 asset policy, 6 settings/ops, 5 registration, 4 status, 13 page render/interaction).
+  - 5 test files, 42 tests passed (13 asset policy, 6 settings/ops, 5 registration, 4 status, 14 page render/interaction).
 - `pnpm exec biome check --write packages/plugin-dependencies/src/client packages/plugin-dependencies/locale packages/plugin-dependencies/test/client packages/plugin-dependencies/test/assets`
   - Checked 11 files, no fixes needed.
 - `pnpm exec tsc -p tsconfig.check.json --noEmit --incremental false`
@@ -32,3 +32,9 @@ Node 24 runtime in PATH (`...\node\bin`).
 - `repositories` is persisted explicitly on the first save (even when only frequency changes), so a later new Workspace is not enabled silently.
 - Escalations card is shown when any non-dismissed escalation exists, with pending/blocked/published status and the issue URL when present; no separate maintenance run is required.
 - `assets/maintenance.md` intentionally contains the policy phrase “setup-only inventory” as a prohibition; it is not the removed dashboard/inventory surface.
+
+## Follow-up after real DSH Host inspection
+
+- Removed the duplicate page-mode `<header>` hero (`icon` + `h1` title + lead) from `DependenciesSettingsPage` and its CSS; page content now starts with the placement banner/cards as in other plugins. `title`/`lead` copy keys remain available only for summary-style presentation if needed.
+- Shortened `locale/en.json` and `locale/ru.json` meta descriptions to one phrase each (the package description is fixed in the serial tail).
+- Added client tests asserting no `<h1>`/`<header>`/hero classes/lead text in page, loading, and error states while the placement banner, repository/frequency cards, note, and locale meta remain present.

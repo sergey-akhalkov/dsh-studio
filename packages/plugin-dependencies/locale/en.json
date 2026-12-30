@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Dependencies",
-    "description": "Weekly maintenance of local Workspace repositories: selects Git repositories and frequency in native settings, marks local tasks leader-only when a Remote agents cluster is configured, prepares dependency-update pull requests with code adaptation, lockfile updates, and project checks, proposes maintained replacements in dependencies-labeled issues, and escalates proven missed runs as bugs in dsh-studio without requiring a GitHub App, workflow, CI/CD, secrets, or repository-specific GitHub settings."
+    "description": "Weekly maintenance of selected local repositories: dependency-update PRs with code adaptation and replacement-idea issues."
   }
 }

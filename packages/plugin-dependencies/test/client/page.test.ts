@@ -350,6 +350,22 @@ function role(tree: unknown, name: string): Element[] {
   return findAll(tree, (element) => element.props.role === name)
 }
 
+function expectNoDuplicateHero(tree: unknown, text: string): void {
+  expect(
+    findAll(tree, (element) => element.type === 'h1' || element.type === 'header'),
+  ).toHaveLength(0)
+  const heroClasses = new Set([
+    'dsh-deps-settings__hero',
+    'dsh-deps-settings__icon',
+    'dsh-deps-settings__title',
+    'dsh-deps-settings__lead',
+  ])
+  expect(
+    findAll(tree, (element) => heroClasses.has(String(element.props.className ?? ''))),
+  ).toHaveLength(0)
+  expect(text).not.toContain(copy('lead'))
+}
+
 describe('Dependencies settings page states', () => {
   it('renders summary, loading, unavailable, and read-only states', async () => {
     const t = translate(RU)
@@ -408,7 +424,7 @@ describe('Dependencies settings page states', () => {
     resetHooks()
     const loading = expand(renderPage(props))
     expect(textOf(loading)).toContain(copy('statusLoading'))
-    expect(textOf(loading)).toContain(copy('title'))
+    expectNoDuplicateHero(loading, textOf(loading))
 
     resetHooks()
     fetchMock = vi
@@ -421,6 +437,7 @@ describe('Dependencies settings page states', () => {
     const failed = expand(renderPage(props))
     expect(textOf(failed)).toContain(copy('statusError'))
     expect(textOf(failed)).toContain('network down')
+    expectNoDuplicateHero(failed, textOf(failed))
     expect(role(failed, 'alert')).toHaveLength(1)
     const retry = findAll(
       failed,
@@ -433,7 +450,24 @@ describe('Dependencies settings page states', () => {
     const ready = expand(renderPage(props))
     expect(textOf(ready)).not.toContain(copy('statusError'))
     expect(textOf(ready)).toContain(copy('repositories'))
+    expectNoDuplicateHero(ready, textOf(ready))
     expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('starts page mode with the placement banner and cards, without the plugin title or lead', async () => {
+    const view = await rendered(readyProps().props)
+    expectNoDuplicateHero(view.tree, view.text)
+    expect(view.text).toContain(copy('repositories'))
+    expect(view.text).toContain(copy('frequency'))
+    expect(view.text).toContain(copy('note'))
+    const root = view.tree as Element
+    const children = root.props.children as unknown[]
+    const first = children.find((child) => isElement(child) && child.type !== 'style')
+    expect(isElement(first)).toBe(true)
+    expect(String((first as Element).props.className)).toContain('dsh-deps-settings__banner')
+    const styles = findAll(view.tree, (element) => element.type === 'style')
+    expect(styles).toHaveLength(1)
+    expect(textOf(styles[0]?.props.children)).not.toContain('dsh-deps-settings__hero')
   })
 })
 

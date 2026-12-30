@@ -198,6 +198,7 @@ describe('Dependencies settings registration', () => {
     for (const locale of [en, ru]) {
       expect(locale.meta.title).toBe('Dependencies')
       expect(locale.meta.description.length).toBeGreaterThan(40)
+      expect(locale.meta.description.length).toBeLessThanOrEqual(180)
       for (const oldTerm of [
         /dashboard/i,
         /inventory/i,
@@ -208,7 +209,10 @@ describe('Dependencies settings registration', () => {
         expect(locale.meta.description).not.toMatch(oldTerm)
       }
     }
-    expect(ru.meta.description).toContain('dsh-studio')
+    expect(en.meta.description).toContain('local repositories')
+    expect(en.meta.description).toContain('dependency-update PRs')
+    expect(ru.meta.description).toContain('локальные репозитории')
+    expect(ru.meta.description).toContain('обновления')
 
     const clientFiles = readdirSync(join(packageDir, 'src', 'client')).sort()
     expect(clientFiles).toEqual(['index.tsx', 'page.tsx', 'settings.ts', 'status.ts'])

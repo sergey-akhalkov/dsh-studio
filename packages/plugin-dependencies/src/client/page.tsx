@@ -158,10 +158,6 @@ export const RU: Readonly<Record<string, string>> = {
 
 const CSS = `
 .dsh-deps-settings { display: flex; flex-direction: column; gap: 18px; max-width: 700px; color: var(--dsw-alias-label-primary); font-size: 13px; }
-.dsh-deps-settings__hero { display: flex; align-items: flex-start; gap: 12px; }
-.dsh-deps-settings__icon { display: grid; place-items: center; width: 36px; height: 36px; flex: none; border-radius: 9px; background: var(--dsw-alias-fill-l1); color: var(--dsw-alias-brand-primary); font-weight: 700; }
-.dsh-deps-settings__title { margin: 0 0 5px; font-size: 20px; line-height: 1.25; letter-spacing: -.01em; }
-.dsh-deps-settings__lead { margin: 0; max-width: 58ch; color: var(--dsw-alias-label-secondary); line-height: 1.55; }
 .dsh-deps-settings__banner { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 9px 12px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 9px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 1.45; }
 .dsh-deps-settings__banner strong { color: var(--dsw-alias-label-primary); font-weight: 600; }
 .dsh-deps-settings__banner--warn { border-color: var(--dsw-alias-state-warn-primary); color: var(--dsw-alias-state-warn-label); }
@@ -251,20 +247,6 @@ function placementView(placement: DependenciesPlacement): PlacementView {
   if (placement.previouslyConfigured && placement.confirmationRequired) return 'removed'
   if (placement.mode === 'blocked') return 'blocked'
   return 'standalone'
-}
-
-function Hero(props: { readonly t: Translate }): ReactNode {
-  return (
-    <header className="dsh-deps-settings__hero">
-      <span className="dsh-deps-settings__icon" aria-hidden="true">
-        ↻
-      </span>
-      <div>
-        <h1 className="dsh-deps-settings__title">{props.t('title')}</h1>
-        <p className="dsh-deps-settings__lead">{props.t('lead')}</p>
-      </div>
-    </header>
-  )
 }
 
 function PlacementBanner(props: {
@@ -472,7 +454,6 @@ export function DependenciesSettingsPage(props: DependenciesSettingsProps): Reac
     return (
       <div className="dsh-deps-settings">
         <style>{CSS}</style>
-        <Hero t={t} />
         <p className="dsh-deps-settings__note" role="status">
           {t('statusLoading')}
         </p>
@@ -483,7 +464,6 @@ export function DependenciesSettingsPage(props: DependenciesSettingsProps): Reac
     return (
       <div className="dsh-deps-settings">
         <style>{CSS}</style>
-        <Hero t={t} />
         <div className="dsh-deps-settings__banner dsh-deps-settings__banner--error" role="alert">
           <strong>{t('statusError')}</strong>
           <span>{statusState.message}</span>
@@ -643,7 +623,6 @@ export function DependenciesSettingsPage(props: DependenciesSettingsProps): Reac
   return (
     <div className="dsh-deps-settings">
       <style>{CSS}</style>
-      <Hero t={t} />
       <PlacementBanner
         placement={statusState.data.placement}
         t={t}
