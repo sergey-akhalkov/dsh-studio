@@ -1,4 +1,5 @@
 import { type AdapterResourceSlot, type NodeRole, type OwnerProofVerifier, type PairingInvitation, type TrustedNode } from '@dsh-studio/mesh-core';
+import type { PlacementLeadershipSnapshot } from './automation-placement.js';
 import type { BoardCommand, BoardCommandResult, BoardState } from './board.js';
 import { type AdminCaller, type ClusterLifecycleStatus, type ClusterRaftOptions, type ClusterRuntimeFactory, type OwnerRegistrationVerifier, RemoteAgentsCluster } from './cluster.js';
 import { PendingInteractionBridge } from './interaction-bridge.js';
@@ -192,6 +193,7 @@ export declare class RemoteAgentsHostRuntime implements OrchestrationLeadService
     /** Lead-session authority for the currently configured cluster; refuses while unconfigured. */
     get lead(): RemoteAgentsLeadService;
     leaseStatus(): LeaderLeaseStatus;
+    leadershipSnapshot(): PlacementLeadershipSnapshot;
     resolveLeadCaller(input: {
         readonly sessionId: string;
         readonly nodeId?: string;

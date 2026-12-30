@@ -80,6 +80,11 @@ export const EN: Readonly<Record<string, string>> = {
   'placement.blockedTitle': 'Dependencies tasks are blocked',
   'placement.blockedText': 'Dependencies cannot schedule tasks in the current placement state.',
   'placement.reason': 'Reason: {reason}',
+  'placement.reason.providerUnavailable':
+    'The automation placement service is unavailable while a cluster is configured.',
+  'placement.reason.removed':
+    'The cluster setup was removed; confirm standalone mode for this removal.',
+  'placement.reason.unknown': 'The cluster setup status is unknown.',
   'escalations.title': 'Escalations',
   'escalations.status.pending': 'Pending publication',
   'escalations.status.blocked': 'Publication blocked',
@@ -147,6 +152,11 @@ export const RU: Readonly<Record<string, string>> = {
   'placement.blockedText':
     'Dependencies не может запланировать задачи в текущем состоянии размещения.',
   'placement.reason': 'Причина: {reason}',
+  'placement.reason.providerUnavailable':
+    'Сервис automation placement недоступен при настроенном кластере.',
+  'placement.reason.removed':
+    'Настройка кластера удалена; подтвердите автономный режим для этого удаления.',
+  'placement.reason.unknown': 'Статус настройки кластера неизвестен.',
   'escalations.title': 'Эскалации',
   'escalations.status.pending': 'Ожидает публикации',
   'escalations.status.blocked': 'Публикация заблокирована',
@@ -249,6 +259,13 @@ function placementView(placement: DependenciesPlacement): PlacementView {
   return 'standalone'
 }
 
+const KNOWN_PLACEMENT_REASONS: Readonly<Record<string, string>> = {
+  'automation placement service is unavailable while a cluster is configured':
+    'placement.reason.providerUnavailable',
+  'cluster setup was removed; confirm standalone mode for this removal': 'placement.reason.removed',
+  'cluster setup status is unknown': 'placement.reason.unknown',
+}
+
 function PlacementBanner(props: {
   readonly placement: DependenciesPlacement
   readonly t: Translate
@@ -258,10 +275,14 @@ function PlacementBanner(props: {
 }): ReactNode {
   const { placement, t } = props
   const view = placementView(placement)
+  const placementReasonKey =
+    placement.reason === null ? undefined : KNOWN_PLACEMENT_REASONS[placement.reason]
   const reason =
     placement.reason !== null && placement.reason.trim() !== '' ? (
       <span className="dsh-deps-settings__bannermeta">
-        {t('placement.reason', { reason: placement.reason })}
+        {t('placement.reason', {
+          reason: placementReasonKey === undefined ? placement.reason : t(placementReasonKey),
+        })}
       </span>
     ) : null
   if (view === 'cluster' || view === 'standalone') {

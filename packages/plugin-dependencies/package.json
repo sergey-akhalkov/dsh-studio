@@ -1,7 +1,7 @@
 {
   "name": "@dsh-studio/plugin-dependencies",
   "version": "11.0.0-rc119",
-  "description": "Weekly dependency maintenance for locally selected repositories: dependency-update pull requests with code adaptation and replacement-idea issues, scheduled locally and leader-only when a Remote agents cluster is configured",
+  "description": "Weekly maintenance of selected local repositories: dependency-update PRs with code adaptation and replacement-idea issues.",
   "license": "MIT",
   "icon": "./icon.svg",
   "type": "module",
