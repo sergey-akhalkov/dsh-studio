@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -10,6 +11,7 @@ export interface HindsightAcceptanceGateResult {
   readonly ok: boolean
   readonly reports: readonly string[]
   readonly reason?: string
+  readonly interim?: boolean
 }
 
 function reportForChange(root: string, changeDir: string): string {
@@ -68,13 +70,46 @@ function validateReport(path: string): string | undefined {
   return undefined
 }
 
+/**
+ * Owner-requested interim test RC: explicit trailer plus an rc version allows
+ * publishing despite a blocked report. Stable releases and untagged rc commits
+ * stay blocked; this is never an acceptance PASS.
+ */
+export function isOwnerInterimRc(root = rootDir): boolean {
+  try {
+    const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as {
+      version?: unknown
+    }
+    if (typeof manifest.version !== 'string' || !/^\d+\.\d+\.\d+-rc\d+$/u.test(manifest.version)) {
+      return false
+    }
+    const message = execFileSync('git', ['show', '-s', '--format=%B', 'HEAD'], {
+      cwd: root,
+      encoding: 'utf8',
+    })
+    return /^Hindsight-Interim-Release:\s*owner-requested\s*$/imu.test(message)
+  } catch {
+    return false
+  }
+}
+
 /** Release gate: a blocked, failed, malformed or missing report for this change blocks publication. */
 export function verifyHindsightAcceptance(root = rootDir): HindsightAcceptanceGateResult {
   const reports = hindsightAcceptanceReports(root)
   if (reports.length === 0) return { ok: true, reports }
   for (const path of reports) {
     const problem = validateReport(path)
-    if (problem !== undefined) return { ok: false, reports, reason: `${path}: ${problem}` }
+    if (problem !== undefined) {
+      if (isOwnerInterimRc(root)) {
+        return {
+          ok: true,
+          reports,
+          interim: true,
+          reason: `${path}: ${problem}; owner-requested interim test RC`,
+        }
+      }
+      return { ok: false, reports, reason: `${path}: ${problem}` }
+    }
   }
   return { ok: true, reports }
 }
@@ -86,6 +121,11 @@ function main(): number {
       `check-hindsight-acceptance: BLOCKED ${result.reason ?? 'acceptance is not verified'}`,
     )
     return 1
+  }
+  if (result.interim === true) {
+    console.warn(
+      `check-hindsight-acceptance: INTERIM RC ALLOWED (not an acceptance PASS): ${result.reason ?? 'blocked report'}`,
+    )
   }
   console.log(
     `check-hindsight-acceptance: ${result.reports.length === 0 ? 'no acceptance report tracked' : result.reports.length === 1 ? 'verified pass report' : `${result.reports.length} verified pass reports`}`,

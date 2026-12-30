@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -73,6 +74,51 @@ describe('Hindsight acceptance release gate', () => {
     writeReport(archived, passReport(), true)
     expect(verifyHindsightAcceptance(archived).reports).toHaveLength(1)
     expect(verifyHindsightAcceptance(archived)).toMatchObject({ ok: true })
+  })
+
+  it('allows a blocked report only for an rc with explicit owner-requested interim trailer', () => {
+    const gitCommit = (root: string, subject: string, body: string): void => {
+      execFileSync('git', ['add', '.'], { cwd: root, stdio: 'ignore' })
+      execFileSync(
+        'git',
+        [
+          '-c',
+          'user.name=Acceptance Test',
+          '-c',
+          'user.email=acceptance@example.invalid',
+          'commit',
+          '-m',
+          body === '' ? subject : `${subject}\n\n${body}`,
+        ],
+        { cwd: root, stdio: 'ignore' },
+      )
+    }
+    const commit = (root: string, version: string, subject: string, body = ''): void => {
+      writeFileSync(join(root, 'package.json'), JSON.stringify({ version }), 'utf8')
+      execFileSync('git', ['init', '--initial-branch=main'], { cwd: root, stdio: 'ignore' })
+      gitCommit(root, subject, body)
+    }
+
+    const interim = workspace()
+    const report = writeReport(interim, { ...passReport(), result: 'blocked' })
+    expect(report).toContain(`${CHANGE}`)
+    commit(
+      interim,
+      '11.0.0-rc127',
+      'release: v11.0.0-rc127',
+      'Hindsight-Interim-Release: owner-requested',
+    )
+    expect(verifyHindsightAcceptance(interim)).toMatchObject({ ok: true, interim: true })
+
+    const noTrailer = workspace()
+    writeReport(noTrailer, { ...passReport(), result: 'blocked' })
+    commit(noTrailer, '11.0.0-rc127', 'release: v11.0.0-rc127')
+    expect(verifyHindsightAcceptance(noTrailer)).toMatchObject({ ok: false })
+
+    const stable = workspace()
+    writeReport(stable, { ...passReport(), result: 'blocked' })
+    commit(stable, '11.0.0', 'release: v11.0.0', 'Hindsight-Interim-Release: owner-requested')
+    expect(verifyHindsightAcceptance(stable)).toMatchObject({ ok: false })
   })
 
   it('wires the gate before publication and before market generation', () => {

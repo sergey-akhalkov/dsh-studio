@@ -137,7 +137,7 @@ function createCase(): {
   )
   write(join(userProfile, '.hindsight', 'embed'), 'legacy profile\n')
   write(join(userProfile, '.pg0', 'instances', 'hindsight-embed-default', 'data'), 'legacy db\n')
-  write(join(stubs, 'npm.cmd'), '@echo off\r\necho 0.4.0-rc.1\r\nexit /b 0\r\n')
+  write(join(stubs, 'npm.cmd'), '@echo off\r\necho 0.4.0-rc.2\r\nexit /b 0\r\n')
   write(join(stubs, 'uv.cmd'), `@echo off\r\necho uv-called>>"%UV_MARKER%"\r\nexit /b 0\r\n`)
   const stub = writeStubCli(root)
   const baseEnv = { ...process.env }
@@ -151,7 +151,7 @@ function createCase(): {
     HOME: userProfile,
     PATH: `${stubs};${baseEnv.PATH ?? baseEnv.Path ?? ''}`,
     UV_MARKER: marker,
-    STUB_DSH_VERSION: '0.4.0-rc.1',
+    STUB_DSH_VERSION: '0.4.0-rc.2',
     STUB_SETUP_VERSION: SETUP_VERSION,
     STUB_SETUP_SPEC: SETUP_DIR,
   }
