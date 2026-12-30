@@ -281,6 +281,10 @@ export function transitionOverlay(current, action) {
 /** Per-session overlay table; a change's overlay in one session never touches another. */
 export class SessionOverlayTable {
     #overlays = new Map();
+    #onChange;
+    constructor(onChange) {
+        this.#onChange = onChange;
+    }
     static #key(sessionId, change) {
         return `${sessionId}\0${change}`;
     }
@@ -294,7 +298,22 @@ export class SessionOverlayTable {
             this.#overlays.delete(key);
         else
             this.#overlays.set(key, next);
+        this.#onChange?.();
         return next;
+    }
+    /** Restore one persisted overlay without notifying the write callback. */
+    restore(sessionId, change, overlay) {
+        this.#overlays.set(SessionOverlayTable.#key(sessionId, change), overlay);
+    }
+    entries() {
+        return [...this.#overlays.entries()].map(([key, overlay]) => {
+            const separator = key.indexOf('\0');
+            return {
+                sessionId: key.slice(0, separator),
+                change: key.slice(separator + 1),
+                overlay,
+            };
+        });
     }
     clearChange(change) {
         const suffix = `\0${change}`;
@@ -302,9 +321,11 @@ export class SessionOverlayTable {
             if (key.endsWith(suffix))
                 this.#overlays.delete(key);
         }
+        this.#onChange?.();
     }
     clear(sessionId, change) {
         this.#overlays.delete(SessionOverlayTable.#key(sessionId, change));
+        this.#onChange?.();
     }
 }
 function runGit(args, cwd, buffer = false) {
@@ -379,10 +400,31 @@ export async function readCanonicalAdmission(workspace, change) {
         reviewedCommitResolved: resolved !== null && reviewedDigest !== null,
     });
 }
-/** Review records and delivery evidence never make an integration result stale. */
+/**
+ * Review records and delivery evidence never make an integration result stale.
+ * Everything under a change directory except its plan inputs and approved
+ * reference is delivery/bookkeeping evidence.
+ */
+function isDeliveryEvidencePath(normalized) {
+    if (/(^|\/)reviews\//u.test(normalized))
+        return true;
+    const match = /^openspec\/changes\/(?!archive\/)[^/]+\/(.+)$/u.exec(normalized);
+    if (match?.[1] === undefined)
+        return false;
+    const rest = match[1];
+    if (rest === '.openspec.yaml')
+        return false;
+    if (rest === 'proposal.md' || rest === 'design.md' || rest === 'tasks.md')
+        return false;
+    if (rest === 'specs' || rest.startsWith('specs/'))
+        return false;
+    if (rest === 'design/approved' || rest.startsWith('design/approved/'))
+        return false;
+    return true;
+}
 export function isImplementationInputPath(path) {
     const normalized = normalizePath(path);
-    return (normalized !== '' && !normalized.startsWith('.git/') && !/(^|\/)reviews\//u.test(normalized));
+    return normalized !== '' && !normalized.startsWith('.git/') && !isDeliveryEvidencePath(normalized);
 }
 async function tasksCheckboxOnlyDiffers(workspace, commit, path) {
     const before = await runGit(['show', `${commit}:${path}`], workspace, true);

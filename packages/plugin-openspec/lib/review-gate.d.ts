@@ -59,7 +59,22 @@ export interface ReviewGateOptions {
     readonly evaluateCanonical?: (workspace: string, change: string) => Promise<CanonicalAdmission>;
     readonly isReviewerCallable?: (sessionId: string, tool: string) => boolean;
     readonly reviewerPreference?: () => ReviewerId;
+    readonly overlayStorage?: OverlayStorage;
 }
+/** Overlays that persist until an explicit retry or a canonical PASS. */
+export type PersistentOverlay = 'unavailable' | 'draft' | 'cancelled';
+export interface PersistedOverlay {
+    readonly sessionId: string;
+    readonly change: string;
+    readonly overlay: SessionReviewOverlay;
+}
+/** Durable storage for explicit session overlays across Host/plugin reloads. */
+export interface OverlayStorage {
+    load(): readonly PersistedOverlay[];
+    save(entries: readonly PersistedOverlay[]): void;
+}
+/** Read and write one plugin-private JSON file of persisted session overlays. */
+export declare function createFileOverlayStorage(file: string): OverlayStorage;
 export declare class ReviewGate {
     #private;
     readonly overlays: SessionOverlayTable;

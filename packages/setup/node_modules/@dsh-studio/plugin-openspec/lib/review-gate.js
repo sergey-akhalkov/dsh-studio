@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, readdirSync } from 'node:fs';
-import { join, resolve, sep } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve, sep } from 'node:path';
 import { readCanonicalAdmission, resolveEffectiveReviewState, SessionOverlayTable, selectCallableReviewer, } from './review-admission.js';
 import { REVIEWER_LABELS, REVIEWER_PROVIDERS, REVIEWER_TOOLS, reviewerCandidates, } from './reviewers.js';
 export const GATE_NOTICES = {
@@ -13,6 +13,50 @@ export const GATE_NOTICES = {
     draft: 'Ревью не завершено · обсуждение черновика. Это не согласованный план и не допуск к Apply или реализации.\n\n',
     cancelled: 'Ревью отменено. План остаётся черновиком до явного повторного запуска ревью.',
 };
+function isPersistentOverlay(overlay) {
+    return overlay === 'unavailable' || overlay === 'draft' || overlay === 'cancelled';
+}
+/** Read and write one plugin-private JSON file of persisted session overlays. */
+export function createFileOverlayStorage(file) {
+    return {
+        load() {
+            try {
+                const parsed = JSON.parse(readFileSync(file, 'utf8'));
+                if (!Array.isArray(parsed.overlays))
+                    return [];
+                return parsed.overlays.flatMap((entry) => {
+                    if (typeof entry !== 'object' || entry === null)
+                        return [];
+                    const record = entry;
+                    if (typeof record.sessionId !== 'string' ||
+                        typeof record.change !== 'string' ||
+                        !isPersistentOverlay(record.overlay)) {
+                        return [];
+                    }
+                    return [
+                        {
+                            sessionId: record.sessionId,
+                            change: record.change,
+                            overlay: record.overlay,
+                        },
+                    ];
+                });
+            }
+            catch {
+                return [];
+            }
+        },
+        save(entries) {
+            try {
+                mkdirSync(dirname(file), { recursive: true });
+                writeFileSync(file, `${JSON.stringify({ schema: 1, overlays: entries }, null, 2)}\n`, 'utf8');
+            }
+            catch {
+                // Persistence is best-effort; the in-memory admission remains authoritative.
+            }
+        },
+    };
+}
 const MANAGED_MUTATIONS = new Set(['write', 'edit', 'apply_patch']);
 const REVIEWER_TOOLS_SET = new Set(Object.values(REVIEWER_TOOLS));
 const EXPLORE_COMMAND_RE = /^\s*\/openspec-explore(?:\s|$)/imu;
@@ -207,7 +251,7 @@ function providerMatchesTool(tool, provider) {
     return reviewer !== undefined && REVIEWER_PROVIDERS[reviewer] === provider;
 }
 export class ReviewGate {
-    overlays = new SessionOverlayTable();
+    overlays;
     #bindings = new Map();
     #specFlow = new Set();
     #modes = new Map();
@@ -225,13 +269,28 @@ export class ReviewGate {
     #evaluateCanonical;
     #isReviewerCallable;
     #reviewerPreference;
+    #overlayStorage;
     #disposed = false;
     constructor(options = {}) {
+        this.overlays = new SessionOverlayTable(() => this.#saveOverlays());
+        this.#overlayStorage = options.overlayStorage;
         this.#workspaceOf = options.workspaceOf;
         this.#changesOf = options.changesOf ?? ((workspace) => listActiveChanges(workspace));
         this.#evaluateCanonical = options.evaluateCanonical ?? readCanonicalAdmission;
         this.#isReviewerCallable = options.isReviewerCallable;
         this.#reviewerPreference = options.reviewerPreference ?? (() => 'codex');
+        if (this.#overlayStorage !== undefined) {
+            for (const entry of this.#overlayStorage.load()) {
+                if (isPersistentOverlay(entry.overlay)) {
+                    this.overlays.restore(entry.sessionId, entry.change, entry.overlay);
+                }
+            }
+        }
+    }
+    #saveOverlays() {
+        if (this.#overlayStorage === undefined)
+            return;
+        this.#overlayStorage.save(this.overlays.entries().filter((entry) => isPersistentOverlay(entry.overlay)));
     }
     get disposed() {
         return this.#disposed;

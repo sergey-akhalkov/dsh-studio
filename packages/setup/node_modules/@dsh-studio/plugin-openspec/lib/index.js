@@ -1,12 +1,13 @@
 import { createHash } from 'node:crypto';
 import { realpathSync, statSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join, resolve } from 'node:path';
 import { assertReportedCapability, capabilitySpecVersion, limitConcurrency, listWorkspaceCapabilityRows, readCapabilityOverview, readWorkspaceCapability, readWorkspaceCapabilityExtra, readWorkspaceCapabilityHeader, readWorkspaceChange, readWorkspaceChangeBodies, readWorkspaceChangeCommit, readWorkspaceChangeDeltas, readWorkspaceChangeExtra, readWorkspaceChangeHeader, readWorkspaceChangeTasks, UnreportedItemError, unreportedArchivedChangeMessage, unreportedChangeMessage, } from './change-detail.js';
 import { archiveWorkspaceChange, changePhase, enrichActiveChanges, enrichArchivedChanges, listWorkspaceCapabilities, listWorkspaceChanges, NO_LOCAL_ROOT_MESSAGE, readActiveWorkspaceRows, readWorkspaceChangeRows, scanArchiveProducers, } from './change-list.js';
 import { currentOpenSpecCli, invalidateOpenSpecCli, withOpenSpecCli } from './cli-context.js';
 import { loadExploreContextGuidance } from './explore-guidance.js';
 import { readIntegrationAdmission, resolveEffectiveReviewState, } from './review-admission.js';
-import { ReviewGate } from './review-gate.js';
+import { createFileOverlayStorage, ReviewGate } from './review-gate.js';
 import { buildReviewerSettingsView, normalizeReviewerPreferences, REVIEWER_PROVIDERS, REVIEWER_TOOLS, } from './reviewers.js';
 import { buildOpenSpecRulebook } from './rulebook.js';
 import { OpenSpecRuntimeError, OpenSpecRuntimeManager } from './runtime.js';
@@ -92,6 +93,7 @@ export function apply(ctx, config = {}) {
                 return 'codex';
             }
         },
+        overlayStorage: createFileOverlayStorage(join(runtime.config?.cacheDir ?? join(tmpdir(), 'dsh-openspec-cache'), 'review-overlays.json')),
     });
     registerChangeRoute(ctx, runtime, (name, archivedName) => reviewGate.archiveChange(name, archivedName), reviewGate);
     const agentsService = () => ctx.get('agents');
@@ -384,7 +386,31 @@ export function workspaceIdentity(workspace) {
  * local `openspec/` root before any shared read can answer. A session that is
  * not live, and a workspace whose root is missing, never reach shared data.
  */
-function readWorkspaceOf(services, request) {
+function readWorkspaceOf(services, request, allowWorkspaceParam = false) {
+    const params = new URL(request.url).searchParams;
+    const sessionId = params.get('session');
+    if (allowWorkspaceParam && (sessionId === null || sessionId === '')) {
+        const explicit = params.get('workspace');
+        if (explicit !== null && explicit.trim() !== '') {
+            if (!isAbsolute(explicit)) {
+                return {
+                    response: jsonResponse(400, {
+                        error: 'The workspace path must be absolute.',
+                        code: 'workspace',
+                    }),
+                };
+            }
+            const workspace = canonicalWorkspace(explicit);
+            try {
+                if (statSync(join(workspace, 'openspec')).isDirectory())
+                    return { workspace };
+            }
+            catch {
+                // Fall through to the no-root refusal.
+            }
+            return { response: jsonResponse(500, { error: NO_LOCAL_ROOT_MESSAGE, code: 'root' }) };
+        }
+    }
     const resolved = sessionWorkspace(services, request);
     if ('response' in resolved)
         return resolved;
@@ -570,8 +596,22 @@ function registerRoutes(ctx, runtime, onArchived, reviewGate) {
     };
     const reviewOf = (workspace, request) => {
         const sessionId = requestSession(request);
-        if (reviewGate === undefined || sessionId === null || sessionId === '')
+        if (reviewGate === undefined)
             return undefined;
+        if (sessionId === null || sessionId === '') {
+            return async (_workspace, change, archived) => {
+                if (archived)
+                    return undefined;
+                const canonical = await reviewGate.admission(workspace, change);
+                return {
+                    canonical,
+                    effective: canonical.state,
+                    callableReviewer: null,
+                    sessionAvailable: false,
+                    hostAvailable: hostReviewerAvailable(),
+                };
+            };
+        }
         return async (_workspace, change, archived) => {
             if (archived)
                 return undefined;
@@ -633,7 +673,7 @@ function registerRoutes(ctx, runtime, onArchived, reviewGate) {
             methods: ['GET', 'POST'],
             requestBody: 'buffered',
             async fetch(request) {
-                const resolved = readWorkspaceOf(services, request);
+                const resolved = readWorkspaceOf(services, request, request.method === 'GET');
                 if ('response' in resolved)
                     return resolved.response;
                 const workspace = resolved.workspace;
@@ -888,7 +928,7 @@ function registerRoutes(ctx, runtime, onArchived, reviewGate) {
             methods: ['GET'],
             requestBody: 'buffered',
             async fetch(request) {
-                const resolved = readWorkspaceOf(services, request);
+                const resolved = readWorkspaceOf(services, request, true);
                 if ('response' in resolved)
                     return resolved.response;
                 const workspace = resolved.workspace;
@@ -1083,7 +1123,7 @@ function registerRoutes(ctx, runtime, onArchived, reviewGate) {
             methods: ['GET'],
             requestBody: 'buffered',
             async fetch(request) {
-                const resolved = readWorkspaceOf(services, request);
+                const resolved = readWorkspaceOf(services, request, true);
                 if ('response' in resolved)
                     return resolved.response;
                 const workspace = resolved.workspace;

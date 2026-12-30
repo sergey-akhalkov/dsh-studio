@@ -63,14 +63,21 @@ export declare function transitionOverlay(current: SessionReviewOverlay | undefi
 /** Per-session overlay table; a change's overlay in one session never touches another. */
 export declare class SessionOverlayTable {
     #private;
+    constructor(onChange?: () => void);
     get(sessionId: string, change: string): SessionReviewOverlay | undefined;
     transition(sessionId: string, change: string, action: OverlayAction): SessionReviewOverlay | undefined;
+    /** Restore one persisted overlay without notifying the write callback. */
+    restore(sessionId: string, change: string, overlay: SessionReviewOverlay): void;
+    entries(): Array<{
+        readonly sessionId: string;
+        readonly change: string;
+        readonly overlay: SessionReviewOverlay;
+    }>;
     clearChange(change: string): void;
     clear(sessionId: string, change: string): void;
 }
 /** Read a change's canonical admission from its working tree, record and Git history. */
 export declare function readCanonicalAdmission(workspace: string, change: string): Promise<CanonicalAdmission>;
-/** Review records and delivery evidence never make an integration result stale. */
 export declare function isImplementationInputPath(path: string): boolean;
 /**
  * Read integration-review admission against the reviewed working-tree commit.

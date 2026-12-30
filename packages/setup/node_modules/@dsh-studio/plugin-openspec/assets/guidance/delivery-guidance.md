@@ -67,8 +67,8 @@ approves neither plan nor elaboration. Reference/UX changes need renewed user ap
    progress, review records and GIF-delivery bookkeeping do not stale spec PASS;
    consistent supplementary comparison evidence leaving inputs unchanged does not; contradictory
    added/changed comparison evidence reopens.
-6. Record reviewer/session, commit, verdict, findings and closure in `reviews/spec-review.md`;
-   precondition, not checkbox.
+6. `reviews/spec-review.md`: fields `Reviewer`, `Session`, one-SHA `Reviewed Commit`,
+   `Verdict`; closure below; not a checkbox.
 7. Complete plan: proposal, design, delta specs and tasks (`skip_specs: true` reviews
    proposal/design/tasks). No handoff or implementation without current independent spec-review
    PASS; Apply and `openspec-apply-change` MUST refuse without it.
