@@ -160,7 +160,7 @@ Tracked tasks are implementation work only; planning review is recorded separate
 - [x] 3.6 GIF pass: this change has no visible Client UI behavior, so record why a GIF is not
   applicable in the integration review; verify the statement is present and no stale visual
   artifact is presented as current.
-- [ ] 3.7 Before opening the PR, fetch `origin/main`, merge or rebase it into the working branch,
+- [x] 3.7 Before opening the PR, fetch `origin/main`, merge or rebase it into the working branch,
   resolve conflicts, rerun the full gate and integration review if code or base changed, push, and
   confirm `gh pr view --json mergeable,mergeStateStatus` reports no merge conflicts. Open the PR
   with the change link, review records, gate results, GIF-not-applicable note, and deferred

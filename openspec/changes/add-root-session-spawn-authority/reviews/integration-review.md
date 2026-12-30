@@ -83,5 +83,7 @@ vendored files byte-identical, origin/main ancestor verified, clean tree.
 
 ## PR (task 3.7)
 
-Opening PR after syncing the branch with `origin/main` and confirming mergeability; no merge,
-auto-merge, release, or deployment will be performed.
+Opened https://github.com/sergey-akhalkov/dsh-studio/pull/93 at `f27721ba9` after merging
+`origin/main` `1044b4e38` and confirming mergeability. `gh pr view 93 --json` reported
+`mergeable: MERGEABLE` and `mergeStateStatus: CLEAN`; no merge, auto-merge, release, or deployment
+was performed.
