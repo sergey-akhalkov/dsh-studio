@@ -134,8 +134,7 @@ export function buildOpenSpecRulebook(
         skill: 'openspec-archive-change',
         draft: '/openspec-archive-change <name>',
         custom: true,
-        instructions:
-          archiveGuidance.trim(),
+        instructions: archiveGuidance.trim(),
         notes: [
           'The archive completion guidance is appended to the delivered openspec-archive-change skill body at load time; cached upstream SKILL.md and workspace files are never modified.',
           'Preflight verifies the merged implementation, confirmed release and evidence-backed closeout tasks; it stops on any gap without changing main.',

@@ -288,9 +288,9 @@ describe('OpenSpec rulebook', () => {
     expect(body.workflows.find((workflow) => workflow.id === 'explore')?.instructions).toContain(
       'Managed guidance.',
     )
-    expect(
-      body.workflows.find((workflow) => workflow.id === 'archive')?.instructions,
-    ).toBe(archiveGuidance.trim())
+    expect(body.workflows.find((workflow) => workflow.id === 'archive')?.instructions).toBe(
+      archiveGuidance.trim(),
+    )
     expect(body.reviewers.status).toBe('ready')
     expect(body.reviewers.available).toEqual(['codex'])
     expect(body.reviewers.routes.spec).toMatchObject({
@@ -574,7 +574,13 @@ describe('OpenSpec rulebook', () => {
         return callback()
       },
     }
-    registerRulebookRoute(ctx as never, runtime as never, '## Policy\nManaged guidance.', () => ({}), null)
+    registerRulebookRoute(
+      ctx as never,
+      runtime as never,
+      '## Policy\nManaged guidance.',
+      () => ({}),
+      null,
+    )
     const route = routes.get(RULES_ROUTE)
     if (route === undefined) throw new Error('rulebook route was not registered')
     const response = await route.fetch(new Request(`http://localhost${RULES_ROUTE}`))

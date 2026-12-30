@@ -387,7 +387,11 @@ function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim()
 }
 
-function realWorkspace(changeName = 'change-a'): { root: string; changeDir: string; commit: string } {
+function realWorkspace(changeName = 'change-a'): {
+  root: string
+  changeDir: string
+  commit: string
+} {
   const root = makeRoot()
   git(root, 'init', '-q')
   git(root, 'config', 'user.email', 'test@example.invalid')
@@ -2759,10 +2763,7 @@ it('runs the archive command full lifecycle through Host callbacks across two wo
   expect(b.steerMessages).toHaveLength(2)
 
   mkdirSync(join(wsA.root, 'openspec', 'changes', 'archive'), { recursive: true })
-  renameSync(
-    wsA.changeDir,
-    join(wsA.root, 'openspec', 'changes', 'archive', '2026-12-31-change-a'),
-  )
+  renameSync(wsA.changeDir, join(wsA.root, 'openspec', 'changes', 'archive', '2026-12-31-change-a'))
   expect(
     emittedText(
       await collect(

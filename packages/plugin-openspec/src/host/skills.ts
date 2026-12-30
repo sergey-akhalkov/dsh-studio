@@ -383,7 +383,8 @@ export class OpenSpecSkills {
               : ''
           }${skill.name === EXPLORE_SKILL ? `\n\n${this.exploreGuidance}` : ''}${
             skill.name === UPDATE_SKILL ? `\n\n${this.updateGuidance}` : ''
-          }${skill.name === ARCHIVE_SKILL ? `\n\n${this.archiveGuidance}` : ''
+          }${
+            skill.name === ARCHIVE_SKILL ? `\n\n${this.archiveGuidance}` : ''
           }${adapterNote(catalog.version)}`,
         }
       },
