@@ -73,30 +73,29 @@ interface Fixture {
   readonly log: string
 }
 
-function createFixture(): Fixture {
+function createFixture(options: { sharedLauncher?: boolean } = {}): Fixture {
   const root = tempDir()
   const dshHome = join(root, 'dsh-home')
   const hindsightHome = join(root, 'hindsight-home')
   const pgHome = join(root, 'pg-home')
   const backupDir = join(root, 'backup')
   const exportDir = join(root, 'legacy-export')
-  const legacyEmbed = join(
-    root,
-    'legacy-tools',
-    'hindsight-embed',
-    'Scripts',
-    'hindsight-embed.exe',
-  )
+  const legacyEmbed = options.sharedLauncher
+    ? join(root, 'shared-bin', 'hindsight-embed.exe')
+    : join(root, 'legacy-tools', 'hindsight-embed', 'Scripts', 'hindsight-embed.exe')
   const legacyPython = join(root, 'legacy-tools', 'hindsight-embed', 'Scripts', 'python.exe')
-  const newRuntimeExe = join(
-    root,
-    'custom-plugin-data',
-    'runtime',
-    'current',
-    'venv',
-    'Scripts',
-    'hindsight-api.exe',
-  )
+  const newRuntimeExe = options.sharedLauncher
+    ? join(
+        root,
+        'shared-bin',
+        'managed-data',
+        'runtime',
+        'current',
+        'venv',
+        'Scripts',
+        'hindsight-api.exe',
+      )
+    : join(root, 'custom-plugin-data', 'runtime', 'current', 'venv', 'Scripts', 'hindsight-api.exe')
   const profile = join(dshHome, 'profiles', 'desktop')
   writeFile(join(profile, 'package.json'), '{"name":"desktop-profile"}\n')
   writeFile(join(profile, 'cordis.patch.yml'), '- id: owner-row\n  config:\n    keep: true\n')
@@ -232,6 +231,7 @@ function runMigration(
 ): { status: number | null; stdout: string; stderr: string } {
   const result = spawnSync(PWSH, ['-NoProfile', '-File', fixture.harness], {
     encoding: 'utf8',
+    cwd: fixture.root,
     env: {
       ...process.env,
       MIGRATE_SCRIPT: SCRIPT,
@@ -313,6 +313,17 @@ describe.skipIf(!hasPwsh)('migrate-hindsight.ps1', () => {
 
   it('does not stop a new runtime with nonstandard dataDir reusing the legacy port', () => {
     const fixture = createFixture()
+    const result = runMigration(fixture, { daemon: 'new-on-legacy-port' })
+    expect(result.status, result.stderr).toBe(0)
+    expect(existsSync(fixture.log)).toBe(false)
+    const manifest = JSON.parse(
+      readFileSync(join(fixture.backupDir, 'backup-manifest.json'), 'utf8'),
+    ) as { verified: boolean }
+    expect(manifest.verified).toBe(true)
+  })
+
+  it('does not stop a new runtime placed inside the shared legacy launcher directory', () => {
+    const fixture = createFixture({ sharedLauncher: true })
     const result = runMigration(fixture, { daemon: 'new-on-legacy-port' })
     expect(result.status, result.stderr).toBe(0)
     expect(existsSync(fixture.log)).toBe(false)
@@ -441,6 +452,36 @@ describe.skipIf(!hasPwsh)('migrate-hindsight.ps1', () => {
     expect(output).not.toContain(databaseUrl)
     expect(existsSync(fixture.log)).toBe(false)
     expect(existsSync(fixture.backupDir)).toBe(false)
+  })
+
+  it('rejects drive-relative and root-relative data_dir paths before stopping', () => {
+    for (const relativePath of [
+      (root: string) => `${root.slice(0, 2)}relative-db`,
+      (root: string) => `${root.slice(2)}\\relative-db`,
+    ]) {
+      const fixture = createFixture()
+      writeFile(join(fixture.root, 'relative-db', 'marker.bin'), 'relative-data\n')
+      writeFile(
+        join(fixture.pgHome, 'instances', 'personal-memory', 'base', 'personal.bin'),
+        'personal-memory-bytes\n',
+      )
+      const dataDir = relativePath(fixture.root)
+      writeFile(
+        join(fixture.hindsightHome, 'embed'),
+        [
+          'HINDSIGHT_API_MODEL=deepseek-chat',
+          'HINDSIGHT_API_PORT=8888',
+          `HINDSIGHT_EMBED_API_DATABASE_URL=pg0://personal-memory?data_dir=${encodeURIComponent(dataDir)}`,
+        ].join('\n') + '\n',
+      )
+      const result = runMigration(fixture, { daemon: 'verified', task: 'verified' })
+      const output = `${result.stdout}\n${result.stderr}`
+      expect(result.status, dataDir).not.toBe(0)
+      expect(output, dataDir).toContain('cannot confirm complete legacy database backup')
+      expect(output, dataDir).toContain('data_dir is not a fully qualified path')
+      expect(existsSync(fixture.log), dataDir).toBe(false)
+      expect(existsSync(fixture.backupDir), dataDir).toBe(false)
+    }
   })
 
   it('does not stop anything when the backup cannot be verified', () => {

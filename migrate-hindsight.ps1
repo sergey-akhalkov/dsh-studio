@@ -211,6 +211,19 @@ function Get-DirectoryFileCount([string]$Path) {
   }
 }
 
+function Test-FullyQualifiedPath([string]$Path) {
+  if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+  if ($Path -notmatch '^(?:[A-Za-z]:[\\/]|\\\\(?:\?[\\/])?[^\\/]+[\\/][^\\/]+)') {
+    return $false
+  }
+  try {
+    [System.IO.Path]::GetFullPath($Path) | Out-Null
+  } catch {
+    return $false
+  }
+  return $true
+}
+
 function Resolve-LegacyDatabases([string]$HindsightHome, [string]$PgHome, [object]$LegacyConfig) {
   $instancesDir = Join-Path $PgHome 'instances'
   $hasLegacyState =
@@ -277,10 +290,10 @@ function Resolve-LegacyDatabases([string]$HindsightHome, [string]$PgHome, [objec
         }
       }
       $decoded = [uri]::UnescapeDataString($rawValue.Replace('+', ' '))
-      if (-not [System.IO.Path]::IsPathRooted($decoded)) {
+      if (-not (Test-FullyQualifiedPath $decoded)) {
         return [pscustomobject]@{
           Confirmed = $false
-          Reason = 'configured legacy database data_dir is not an absolute path'
+          Reason = 'configured legacy database data_dir is not a fully qualified path'
           Instances = @()
           Primary = @()
         }
@@ -501,18 +514,12 @@ function Get-LegacyInstallRoots([string]$HindsightHome) {
       $roots += $fullEmbed
       $directory = Split-Path -Parent $fullEmbed
       if (-not [string]::IsNullOrWhiteSpace($directory)) {
-        $roots += $directory
+        $directoryLeaf = Split-Path -Leaf $directory
         $parent = Split-Path -Parent $directory
-        if (
-          (Split-Path -Leaf $directory) -in @('Scripts', 'bin') -and
-          (Split-Path -Leaf $parent) -match '(?i)hindsight-embed'
-        ) {
-          $roots += $parent
-        }
-        if ((Split-Path -Leaf $directory) -match '(?i)hindsight-embed') {
+        $parentLeaf = if (-not [string]::IsNullOrWhiteSpace($parent)) { Split-Path -Leaf $parent } else { '' }
+        if ($directoryLeaf -match '(?i)^hindsight-embed$') {
           $roots += $directory
-        }
-        if ((Split-Path -Leaf $parent) -match '(?i)hindsight-embed') {
+        } elseif ($parentLeaf -match '(?i)^hindsight-embed$') {
           $roots += $parent
         }
       }
