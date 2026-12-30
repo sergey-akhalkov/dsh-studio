@@ -3,11 +3,13 @@ import type { GoalRef, GoalView } from '@deepseek-ai/dsh-goal'
 import { describe, expect, it } from 'vitest'
 import {
   buildValidationPrompt,
+  classifyGoalContinuation,
   coldSessionHasUnfinishedGoal,
   correctiveMessage,
   createSubagentValidator,
   GoalLoopRuntime,
   parseResumeVerdict,
+  parseScheduleReminder,
   parseValidationVerdict,
   type ValidationOutcome,
   type ValidationRequest,
@@ -38,6 +40,7 @@ const agent = (origin: 'root' | 'subagent' | 'side' = 'root'): Agent => {
       id: 'session-1',
       header: { origin, cwd: '/workspace' },
       snapshotEvents: () => [],
+      readEvents: async () => [],
     },
     sent: [] as unknown[],
     followup(message: unknown) {
@@ -62,6 +65,12 @@ class Harness {
   edits: Array<{ ref: GoalRef; objective?: string; maxGoalRounds?: number }> = []
   agent: Agent
   sent: Array<{ id: string; content: Array<{ text: string }>; source: { kind: string } }> = []
+  events: Array<{ type: string; data: Record<string, unknown> }> = []
+  scheduleKinds = new Map<string, string>()
+  scheduleView: ((request: { readonly id: string }) => Promise<unknown>) | undefined
+  failScheduleView = false
+  readEventsGate: Promise<void> | undefined
+  failReadEvents = 0
   validateCalls: ValidationRequest[] = []
   validator: (request: ValidationRequest) => Promise<ValidatorOutcome> = async () => ({
     kind: 'unavailable',
@@ -69,9 +78,27 @@ class Harness {
   })
   runtime: GoalLoopRuntime
 
-  constructor(origin: 'root' | 'subagent' | 'side' = 'root') {
+  constructor(
+    origin: 'root' | 'subagent' | 'side' = 'root',
+    options: { readonly readEventsGate?: Promise<void>; readonly failReadEvents?: number } = {},
+  ) {
+    this.readEventsGate = options.readEventsGate
+    this.failReadEvents = options.failReadEvents ?? 0
     this.agent = agent(origin)
     ;(this.agent as unknown as { sent: unknown[] }).sent = this.sent
+    const session = this.agent.session as unknown as {
+      snapshotEvents: () => readonly unknown[]
+      readEvents: () => Promise<readonly unknown[]>
+    }
+    session.snapshotEvents = () => this.events
+    session.readEvents = async () => {
+      if (this.readEventsGate !== undefined) await this.readEventsGate
+      if (this.failReadEvents > 0) {
+        this.failReadEvents -= 1
+        throw new Error('history unavailable')
+      }
+      return this.events
+    }
     let id = 0
     this.runtime = new GoalLoopRuntime(
       {
@@ -138,6 +165,16 @@ class Harness {
             return this.current
           },
         },
+        getSchedule: () => ({
+          view: async ({ id }: { readonly id: string }) => {
+            if (this.scheduleView !== undefined) return await this.scheduleView({ id })
+            if (this.failScheduleView) throw new Error('schedule unavailable')
+            const kind = this.scheduleKinds.get(id)
+            return kind === undefined
+              ? { id, code: 'schedule_not_found' }
+              : { id, target: { kind } }
+          },
+        }),
       },
       {
         now: () => this.now,
@@ -170,6 +207,7 @@ class Harness {
   }
 
   event(type: string, data: Record<string, unknown> = {}): void {
+    this.events.push({ type, data })
     this.runtime.onSessionEvent('session-1', { type, data } as never)
     if (type === 'turn/end') this.runtime.onTurnEnd('session-1', data.reason as never)
   }
@@ -196,6 +234,49 @@ class Harness {
       source: { kind: 'user' },
       content: [{ type: 'text', text }, ...extra],
     })
+  }
+
+  schedule(
+    id: string,
+    taskId: string,
+    occurrenceAt: string,
+    prompt: string,
+    trigger = '[SCHEDULE REMINDER]',
+  ): void {
+    const text = [
+      trigger,
+      'This is a scheduled message from the user',
+      `schedule_id_json: ${JSON.stringify(taskId)}`,
+      `occurrence_at: ${occurrenceAt}`,
+      `reminder_prompt_json: ${JSON.stringify(prompt)}`,
+    ].join('\n')
+    this.event('user/message', {
+      id,
+      source: { kind: 'schedule' },
+      content: [{ type: 'text', text }],
+    })
+  }
+
+  goalEvent(operation: string, value: Record<string, unknown>): void {
+    this.events.push({ type: 'goal/change', data: { operation, goal: value } })
+  }
+
+  async modelAsync(options: { sessionId?: string; aborted?: boolean } = {}): Promise<{
+    nextCalled: number
+  }> {
+    let nextCalled = 0
+    const signal = options.aborted === true ? AbortSignal.abort() : new AbortController().signal
+    const stream = this.runtime.onLlmStream(
+      { sessionId: options.sessionId ?? 'session-1', signal },
+      () => {
+        nextCalled += 1
+        return (async function* () {})()
+      },
+    )
+    for await (const _chunk of stream) {
+      // consume the wrapped schedule stream
+    }
+    return { nextCalled }
   }
 
   model(options: { sessionId?: string; aborted?: boolean } = {}): { nextCalled: number } {
@@ -253,7 +334,7 @@ describe('Goal Loop native wrapper', () => {
       h.runtime.onTurnEnd('session-1', { kind: 'max-tokens' } as never)
       await h.advance(delay)
     }
-    expect(h.scheduled).toEqual([0, ...delays])
+    expect(h.scheduled).toEqual(delays)
     expect(h.resumes).toHaveLength(delays.length + 1)
   })
 
@@ -305,7 +386,7 @@ describe('direct-message goal hook', () => {
     expect(h.current.activation).toBe('armed')
   })
 
-  it('applies the direct-message state policy', () => {
+  it('applies the direct-message state policy', async () => {
     const cases: Array<{
       name: string
       setup: (h: Harness) => void
@@ -388,6 +469,9 @@ describe('direct-message goal hook', () => {
     ]
     for (const item of cases) {
       const h = new Harness()
+      h.noGoal = true
+      await flush()
+      h.noGoal = false
       item.setup(h)
       h.direct('m1', 'Continue the work')
       h.model()
@@ -1062,5 +1146,732 @@ describe('restart discovery', () => {
       },
     })
     expect(count).toBe(1)
+  })
+})
+
+describe('scheduled automation goals', () => {
+  const occurrence = '2026-12-30T13:14:57.106Z'
+  const reminderText = (taskId: string, prompt: string, trigger = '[SCHEDULE REMINDER]') =>
+    [
+      trigger,
+      'This is a scheduled message from the user',
+      `schedule_id_json: ${JSON.stringify(taskId)}`,
+      `occurrence_at: ${occurrence}`,
+      `reminder_prompt_json: ${JSON.stringify(prompt)}`,
+    ].join('\n')
+
+  it('creates one active armed goal before the model request after async Schedule lookup', async () => {
+    const h = new Harness()
+    h.noGoal = true
+    h.scheduleKinds.set('task-1', 'new')
+    h.schedule('m1', 'task-1', occurrence, 'Complete the whole scheduled task')
+    const { nextCalled } = await h.modelAsync()
+    expect(nextCalled).toBe(1)
+    expect(h.created).toHaveLength(1)
+    expect(h.created[0]?.objective).toContain('Complete the whole scheduled task')
+    expect(h.created[0]?.objective).toContain('follow-up instructions')
+    expect(h.current.phase).toBe('active')
+    expect(h.current.activation).toBe('armed')
+  })
+
+  it('excludes session/new_once targets, batches, deferred prompts, unknown ids, and view failures', async () => {
+    const cases: Array<(h: Harness) => void> = [
+      (h) => {
+        h.scheduleKinds.set('task-1', 'session')
+        h.schedule('m1', 'task-1', occurrence, 'reminder')
+      },
+      (h) => {
+        h.scheduleKinds.set('task-1', 'new_once')
+        h.schedule('m1', 'task-1', occurrence, 'reminder')
+      },
+      (h) => {
+        h.scheduleKinds.set('task-1', 'new')
+        h.schedule('m1', 'task-1', occurrence, 'reminder', '[SCHEDULE REMINDER BATCH]')
+      },
+      (h) => {
+        h.scheduleKinds.set('task-1', 'new')
+        h.schedule('m1', 'task-1', occurrence, '<!-- dsh-studio:goal-deferred -->')
+      },
+      (h) => {
+        h.schedule('m1', 'missing-task', occurrence, 'reminder')
+      },
+      (h) => {
+        h.failScheduleView = true
+        h.scheduleKinds.set('task-1', 'new')
+        h.schedule('m1', 'task-1', occurrence, 'reminder')
+      },
+    ]
+    for (const setup of cases) {
+      const h = new Harness()
+      h.noGoal = true
+      setup(h)
+      await h.modelAsync()
+      expect(h.created).toEqual([])
+      expect(h.resumes).toEqual([])
+    }
+  })
+
+  it('does not create a goal when the request is aborted before mutation', async () => {
+    const h = new Harness()
+    h.noGoal = true
+    h.scheduleKinds.set('task-1', 'new')
+    h.schedule('m1', 'task-1', occurrence, 'Do the work')
+    await h.modelAsync({ aborted: true })
+    expect(h.created).toEqual([])
+    await h.modelAsync()
+    expect(h.created).toEqual([])
+  })
+
+  it('applies the scheduled state policy and never revives an owner-stopped active goal', async () => {
+    const active = new Harness()
+    active.current = goal({ phase: 'active', activation: 'armed' })
+    active.goalEvent('create', { id: 'goal-1', objective: 'Ship', phase: 'active' })
+    active.scheduleKinds.set('task-1', 'new')
+    active.schedule('m1', 'task-1', occurrence, 'Do the work')
+    await active.modelAsync()
+    expect(active.created).toEqual([])
+    expect(active.resumes).toEqual([])
+
+    for (const value of [
+      goal({ phase: 'paused', activation: 'disarmed' }),
+      goal({
+        phase: 'blocked',
+        activation: 'disarmed',
+        blockedReason: { code: 'validated-stop', message: 'Waiting for you: login' },
+      }),
+    ]) {
+      const h = new Harness()
+      h.current = value
+      h.goalEvent('create', { id: value.id, objective: value.objective, phase: value.phase })
+      h.scheduleKinds.set('task-1', 'new')
+      h.schedule('m1', 'task-1', occurrence, 'Do the work')
+      await h.modelAsync()
+      expect(h.created).toEqual([])
+      expect(h.resumes).toEqual([])
+    }
+
+    const recoverable = new Harness()
+    recoverable.current = goal({ phase: 'active', activation: 'disarmed' })
+    recoverable.goalEvent('create', {
+      id: 'goal-1',
+      objective: 'Ship',
+      phase: 'active',
+    })
+    recoverable.scheduleKinds.set('task-1', 'new')
+    recoverable.schedule('m1', 'task-1', occurrence, 'Do the work')
+    await recoverable.modelAsync()
+    expect(recoverable.resumes).toHaveLength(1)
+
+    const stopped = new Harness()
+    stopped.current = goal({ phase: 'active', activation: 'disarmed' })
+    stopped.goalEvent('create', { id: 'goal-1', objective: 'Ship', phase: 'active' })
+    stopped.event('turn/end', { reason: { kind: 'aborted', reason: { kind: 'user' } } })
+    stopped.scheduleKinds.set('task-1', 'new')
+    stopped.schedule('m1', 'task-1', occurrence, 'Do the work')
+    await stopped.modelAsync()
+    expect(stopped.resumes).toEqual([])
+    expect(stopped.created).toEqual([])
+    expect(await stopped.runtime.service().continuation('session-1')).toMatchObject({
+      recoverable: false,
+      reason: 'owner-stopped',
+    })
+  })
+
+  it('rejects a duplicate target-new occurrence before model dispatch', async () => {
+    const h = new Harness()
+    h.noGoal = true
+    h.scheduleKinds.set('task-1', 'new')
+    h.schedule('m1', 'task-1', occurrence, 'Do the work')
+    await h.modelAsync()
+    expect(h.created).toHaveLength(1)
+    const duplicate = {
+      source: { kind: 'schedule' },
+      content: [{ type: 'text', text: reminderText('task-1', 'Do the work') }],
+    }
+    const duplicateDecision = await h.runtime.onPreStep(
+      { agent: h.agent, messages: [duplicate] },
+      async () => ({ kind: 'enter', messages: [] }),
+    )
+    expect(duplicateDecision).toEqual({ kind: 'reject' })
+    const fresh = {
+      source: { kind: 'schedule' },
+      content: [
+        {
+          type: 'text',
+          text: reminderText('task-1', 'Do the work').replace(
+            occurrence,
+            '2026-12-31T13:14:57.106Z',
+          ),
+        },
+      ],
+    }
+    const freshDecision = await h.runtime.onPreStep(
+      { agent: h.agent, messages: [fresh] },
+      async () => ({ kind: 'enter', messages: [] }),
+    )
+    expect(freshDecision).toEqual({ kind: 'enter', messages: [] })
+  })
+
+  it('keeps schedule triggers out of direct-human resume evidence', async () => {
+    const h = new Harness()
+    h.current = goal({
+      phase: 'blocked',
+      activation: 'disarmed',
+      blockedReason: { code: 'validated-stop', message: 'Waiting for you: login' },
+    })
+    h.scheduleKinds.set('task-1', 'new')
+    h.schedule('m1', 'task-1', occurrence, 'Do the work')
+    await h.modelAsync()
+    let captured: readonly string[] | undefined
+    h.validator = async (request) => {
+      captured = request.directMessages
+      return { kind: 'deny', reason: 'not resolved' }
+    }
+    await h.runtime.preTool(
+      { name: 'update_goal', agent: h.agent, arguments: { action: 'resume' } } as never,
+      async () => ({ kind: 'enter', messages: [] }) as never,
+    )
+    expect(captured).toEqual([])
+  })
+
+  it('keeps durable continuation classification across owner stop, technical pause, retryable blocks, and resume', () => {
+    expect(parseScheduleReminder(reminderText('task-1', 'x'))?.taskId).toBe('task-1')
+    expect(
+      classifyGoalContinuation([
+        {
+          type: 'goal/change',
+          data: { operation: 'create', goal: { id: 'g', objective: 'o', phase: 'active' } },
+        },
+        { type: 'turn/end', data: { reason: { kind: 'aborted', reason: { kind: 'user' } } } },
+      ] as never),
+    ).toMatchObject({ present: true, recoverable: false, reason: 'owner-stopped' })
+    expect(
+      classifyGoalContinuation([
+        {
+          type: 'goal/change',
+          data: {
+            operation: 'create',
+            goal: { id: 'g', revision: 1, objective: 'o', phase: 'active' },
+          },
+        },
+        {
+          type: 'user/message',
+          data: { source: { kind: 'goal', goalId: 'g', revision: 1, round: 1 } },
+        },
+        {
+          type: 'turn/end',
+          data: { reason: { kind: 'aborted', reason: { kind: 'hook', reason: 'reset' } } },
+        },
+        {
+          type: 'goal/change',
+          data: {
+            operation: 'pause',
+            goal: { id: 'g', revision: 2, objective: 'o', phase: 'paused' },
+          },
+        },
+      ] as never),
+    ).toMatchObject({ recoverable: true, reason: 'technical-pause' })
+    expect(
+      classifyGoalContinuation([
+        {
+          type: 'goal/change',
+          data: {
+            operation: 'create',
+            goal: { id: 'g', revision: 1, objective: 'o', phase: 'active' },
+          },
+        },
+        {
+          type: 'turn/end',
+          data: { reason: { kind: 'aborted', reason: { kind: 'hook', reason: 'reset' } } },
+        },
+        {
+          type: 'goal/change',
+          data: {
+            operation: 'pause',
+            goal: { id: 'g', revision: 2, objective: 'o', phase: 'paused' },
+          },
+        },
+      ] as never),
+    ).toMatchObject({ recoverable: false, reason: 'owner-paused' })
+    expect(
+      classifyGoalContinuation([
+        {
+          type: 'goal/change',
+          data: {
+            operation: 'create',
+            goal: { id: 'g', revision: 1, objective: 'o', phase: 'active' },
+          },
+        },
+        {
+          type: 'user/message',
+          data: { source: { kind: 'goal', goalId: 'g', revision: 1, round: 1 } },
+        },
+        { type: 'turn/end', data: { reason: { kind: 'max-tokens' } } },
+        {
+          type: 'goal/change',
+          data: {
+            operation: 'pause',
+            goal: { id: 'g', revision: 2, objective: 'o', phase: 'paused' },
+          },
+        },
+      ] as never),
+    ).toMatchObject({ recoverable: false, reason: 'owner-paused' })
+    for (const code of ['queue-failed', 'prompt-rejected']) {
+      expect(
+        classifyGoalContinuation([
+          {
+            type: 'goal/change',
+            data: {
+              operation: 'create',
+              goal: { id: 'g', objective: 'o', phase: 'blocked', blockedReason: { code } },
+            },
+          },
+        ] as never),
+      ).toMatchObject({ recoverable: true, reason: 'retryable-block' })
+    }
+    expect(
+      classifyGoalContinuation([
+        {
+          type: 'goal/change',
+          data: {
+            operation: 'create',
+            goal: {
+              id: 'g',
+              objective: 'o',
+              phase: 'blocked',
+              blockedReason: { code: 'validated-stop' },
+            },
+          },
+        },
+      ] as never),
+    ).toMatchObject({ recoverable: true, waitingUser: true })
+    expect(
+      classifyGoalContinuation([
+        {
+          type: 'goal/change',
+          data: {
+            operation: 'create',
+            goal: { id: 'g', revision: 1, objective: 'o', phase: 'active' },
+          },
+        },
+        { type: 'turn/end', data: { reason: { kind: 'aborted', reason: { kind: 'user' } } } },
+        {
+          type: 'goal/change',
+          data: {
+            operation: 'resume',
+            goal: { id: 'g', revision: 2, objective: 'o', phase: 'active' },
+          },
+        },
+      ] as never),
+    ).toMatchObject({ recoverable: true, reason: 'active' })
+  })
+
+  it('rejects ambiguous schedule framing and aborts during the async read without mutation', async () => {
+    expect(
+      parseScheduleReminder(
+        [
+          '[SCHEDULE REMINDER]',
+          'This is a scheduled message from the user',
+          'schedule_id_json: "task-1"',
+          'schedule_id_json: "task-2"',
+          `occurrence_at: ${occurrence}`,
+          'reminder_prompt_json: "Do the work"',
+        ].join('\n'),
+      ),
+    ).toBeUndefined()
+    expect(
+      parseScheduleReminder(
+        `${reminderText('task-1', 'Do the work')}\n${reminderText('task-2', 'Do it again')}`,
+      ),
+    ).toBeUndefined()
+
+    const h = new Harness()
+    h.current = goal({ phase: 'active', activation: 'armed' })
+    await flush()
+    h.current = goal({ phase: 'active', activation: 'disarmed' })
+    h.goalEvent('create', {
+      id: 'goal-1',
+      revision: 1,
+      objective: 'Ship',
+      phase: 'active',
+    })
+    h.scheduleKinds.set('task-1', 'new')
+    h.schedule('m1', 'task-1', occurrence, 'Do the work')
+    let release!: () => void
+    h.readEventsGate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const abort = new AbortController()
+    const stream = h.runtime.onLlmStream({ sessionId: 'session-1', signal: abort.signal }, () =>
+      (async function* () {})(),
+    )
+    const consumed = (async () => {
+      for await (const _chunk of stream) {
+        // wait for stream completion
+      }
+    })()
+    await flush()
+    abort.abort()
+    release()
+    await consumed
+    expect(h.resumes).toEqual([])
+    expect(h.created).toEqual([])
+  })
+
+  it('rejects a target-new delivery when durable history cannot be checked', async () => {
+    const h = new Harness()
+    await flush()
+    h.failReadEvents = 1
+    h.scheduleKinds.set('task-1', 'new')
+    const reminder = {
+      source: { kind: 'schedule' },
+      content: [{ type: 'text', text: reminderText('task-1', 'Do the work') }],
+    }
+    let forwarded = 0
+    const decision = await h.runtime.onPreStep(
+      { agent: h.agent, messages: [reminder] },
+      async () => {
+        forwarded += 1
+        return { kind: 'enter', messages: [] }
+      },
+    )
+    expect(decision).toEqual({ kind: 'reject' })
+    expect(forwarded).toBe(0)
+  })
+
+  it('reserves objective space for the task completion contract on long prompts', async () => {
+    const h = new Harness()
+    h.noGoal = true
+    h.scheduleKinds.set('task-1', 'new')
+    h.schedule('m1', 'task-1', occurrence, 'x'.repeat(8_000))
+    await h.modelAsync()
+    expect(h.created).toHaveLength(1)
+    const objective = h.created[0]?.objective ?? ''
+    expect(objective.length).toBeLessThanOrEqual(8_000)
+    expect(objective).toContain('follow-up instructions returned by tools')
+  })
+
+  it('bounds Schedule lookup and cancels it without late mutation', async () => {
+    const timedOut = new Harness()
+    timedOut.noGoal = true
+    timedOut.scheduleView = () => new Promise(() => undefined)
+    timedOut.schedule('m1', 'task-1', occurrence, 'Do the work')
+    const pending = timedOut.modelAsync()
+    await flush()
+    await timedOut.advance(2_000)
+    const result = await pending
+    expect(result.nextCalled).toBe(1)
+    expect(timedOut.created).toEqual([])
+
+    let releaseLate!: (value: unknown) => void
+    const late = new Promise<unknown>((resolve) => {
+      releaseLate = resolve
+    })
+    const cancelled = new Harness()
+    cancelled.noGoal = true
+    cancelled.scheduleView = () => late
+    cancelled.schedule('m1', 'task-1', occurrence, 'Do the work')
+    const abort = new AbortController()
+    const stream = cancelled.runtime.onLlmStream(
+      { sessionId: 'session-1', signal: abort.signal },
+      () => (async function* () {})(),
+    )
+    const consumed = (async () => {
+      for await (const _chunk of stream) {
+        // consume
+      }
+    })()
+    await flush()
+    abort.abort()
+    await consumed
+    releaseLate({ id: 'task-1', target: { kind: 'new' } })
+    await flush()
+    expect(cancelled.created).toEqual([])
+  })
+
+  it('rejects a duplicate delivery when Schedule lookup times out but allows a fresh reminder', async () => {
+    const duplicate = new Harness()
+    await flush()
+    duplicate.scheduleView = () => new Promise(() => undefined)
+    duplicate.events.push({
+      type: 'user/message',
+      data: {
+        source: { kind: 'schedule' },
+        content: [{ type: 'text', text: reminderText('task-1', 'Do the work') }],
+      },
+    })
+    const reminder = {
+      source: { kind: 'schedule' },
+      content: [{ type: 'text', text: reminderText('task-1', 'Do the work') }],
+    }
+    let forwarded = 0
+    const pending = duplicate.runtime.onPreStep(
+      { agent: duplicate.agent, messages: [reminder] },
+      async () => {
+        forwarded += 1
+        return { kind: 'enter', messages: [] }
+      },
+    )
+    await flush()
+    await duplicate.advance(2_000)
+    expect(await pending).toEqual({ kind: 'reject' })
+    expect(forwarded).toBe(0)
+
+    const fresh = new Harness()
+    await flush()
+    fresh.scheduleView = () => new Promise(() => undefined)
+    const freshPending = fresh.runtime.onPreStep(
+      { agent: fresh.agent, messages: [reminder] },
+      async () => {
+        forwarded += 1
+        return { kind: 'enter', messages: [] }
+      },
+    )
+    await flush()
+    await fresh.advance(2_000)
+    expect(await freshPending).toEqual({ kind: 'enter', messages: [] })
+    expect(forwarded).toBe(1)
+  })
+
+  it('applies durable classification to an already-attached restored agent', async () => {
+    const stopped = new Harness()
+    stopped.current = goal({ phase: 'active', activation: 'disarmed' })
+    stopped.goalEvent('create', {
+      id: 'goal-1',
+      revision: 1,
+      objective: 'Ship',
+      phase: 'active',
+    })
+    stopped.events.push({
+      type: 'turn/end',
+      data: { reason: { kind: 'aborted', reason: { kind: 'user' } } },
+    })
+    stopped.runtime.attach(stopped.agent, classifyGoalContinuation(stopped.events as never))
+    await stopped.advance(86_400_000)
+    expect(stopped.resumes).toEqual([])
+
+    const technical = new Harness()
+    technical.current = goal({ phase: 'paused', activation: 'disarmed' })
+    technical.events.push(
+      {
+        type: 'goal/change',
+        data: {
+          operation: 'create',
+          goal: { id: 'goal-1', revision: 1, objective: 'Ship', phase: 'active' },
+        },
+      },
+      {
+        type: 'user/message',
+        data: { source: { kind: 'goal', goalId: 'goal-1', revision: 1, round: 1 } },
+      },
+      {
+        type: 'turn/end',
+        data: { reason: { kind: 'aborted', reason: { kind: 'hook', reason: 'reset' } } },
+      },
+      {
+        type: 'goal/change',
+        data: {
+          operation: 'pause',
+          goal: { id: 'goal-1', revision: 2, objective: 'Ship', phase: 'paused' },
+        },
+      },
+    )
+    technical.runtime.attach(technical.agent, classifyGoalContinuation(technical.events as never))
+    await technical.advance(4_999)
+    expect(technical.resumes).toEqual([])
+    await technical.advance(1)
+    expect(technical.resumes).toHaveLength(1)
+  })
+
+  it('does not cancel initialization on goal change and fails closed on history errors', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const changed = new Harness('root', { readEventsGate: gate })
+    changed.current = goal({ phase: 'active', activation: 'disarmed' })
+    changed.events.push({
+      type: 'goal/change',
+      data: {
+        operation: 'create',
+        goal: { id: 'goal-1', revision: 1, objective: 'Ship', phase: 'active' },
+      },
+    })
+    changed.runtime.onGoalChanged(changed.agent, { operation: 'create', goal: changed.current })
+    await changed.advance(0)
+    release()
+    await flush()
+    expect(changed.resumes).toHaveLength(1)
+
+    const failing = new Harness('root', { failReadEvents: 1 })
+    failing.current = goal({ phase: 'active', activation: 'disarmed' })
+    failing.events.push({
+      type: 'goal/change',
+      data: {
+        operation: 'create',
+        goal: { id: 'goal-1', revision: 1, objective: 'Ship', phase: 'active' },
+      },
+    })
+    await flush()
+    expect(failing.resumes).toEqual([])
+    await failing.advance(5_000)
+    expect(failing.resumes).toHaveLength(1)
+  })
+
+  it('honors the retryable blocked backoff on restore and goal change without double delay', async () => {
+    const restored = new Harness()
+    restored.current = goal({
+      phase: 'blocked',
+      activation: 'disarmed',
+      blockedReason: { code: 'prompt-rejected', message: 'retry' },
+    })
+    await flush()
+    expect(restored.resumes).toEqual([])
+    await restored.advance(4_999)
+    expect(restored.resumes).toEqual([])
+    await restored.advance(1)
+    expect(restored.resumes).toHaveLength(1)
+
+    const changed = new Harness()
+    changed.current = goal({ phase: 'active', activation: 'armed' })
+    await flush()
+    changed.current = goal({
+      phase: 'blocked',
+      activation: 'disarmed',
+      blockedReason: { code: 'queue-failed', message: 'retry' },
+    })
+    changed.runtime.onGoalChanged(changed.agent, {
+      operation: 'block',
+      goal: changed.current,
+    })
+    expect(changed.scheduled.at(-1)).toBe(5_000)
+    await changed.advance(4_999)
+    expect(changed.resumes).toEqual([])
+    await changed.advance(1)
+    expect(changed.resumes).toHaveLength(1)
+  })
+})
+
+describe('goal-loop durable guard regressions', () => {
+  it('does not resume through scheduled fallback when durable classification is absent', async () => {
+    const h = new Harness()
+    h.current = goal({ phase: 'active', activation: 'armed' })
+    await h.advance(0)
+    h.events.length = 0
+    h.current = goal({ phase: 'active', activation: 'disarmed' })
+    h.scheduleKinds.set('task-1', 'new')
+    h.schedule('m1', 'task-1', '2026-12-30T13:14:57.106Z', 'Do the work')
+    await h.modelAsync()
+    expect(h.resumes).toEqual([])
+  })
+
+  it('fails closed when lookup fails and durable history is unavailable', async () => {
+    const h = new Harness()
+    await flush()
+    h.failReadEvents = 1
+    h.scheduleView = async () => {
+      throw new Error('view failed')
+    }
+    const reminder = {
+      source: { kind: 'schedule' },
+      content: [
+        {
+          type: 'text',
+          text: [
+            '[SCHEDULE REMINDER]',
+            'This is a scheduled message from the user',
+            'schedule_id_json: "task-1"',
+            'occurrence_at: 2026-12-30T13:14:57.106Z',
+            'reminder_prompt_json: "Do the work"',
+          ].join('\n'),
+        },
+      ],
+    }
+    let forwarded = 0
+    const decision = await h.runtime.onPreStep(
+      { agent: h.agent, messages: [reminder] },
+      async () => {
+        forwarded += 1
+        return { kind: 'enter', messages: [] }
+      },
+    )
+    expect(decision).toEqual({ kind: 'reject' })
+    expect(forwarded).toBe(0)
+  })
+
+  it('rejects duplicate deferred reminders when lookup is unavailable but history is readable', async () => {
+    const h = new Harness()
+    await flush()
+    h.scheduleView = async () => {
+      throw new Error('view failed')
+    }
+    const text = [
+      '[SCHEDULE REMINDER]',
+      'This is a scheduled message from the user',
+      'schedule_id_json: "task-1"',
+      'occurrence_at: 2026-12-30T13:14:57.106Z',
+      'reminder_prompt_json: "<!-- dsh-studio:goal-deferred -->"',
+    ].join('\n')
+    h.events.push({
+      type: 'user/message',
+      data: { source: { kind: 'schedule' }, content: [{ type: 'text', text }] },
+    })
+    const message = {
+      source: { kind: 'schedule' },
+      content: [{ type: 'text', text }],
+    }
+    const decision = await h.runtime.onPreStep(
+      { agent: h.agent, messages: [message] },
+      async () => ({ kind: 'enter', messages: [] }),
+    )
+    expect(decision).toEqual({ kind: 'reject' })
+  })
+
+  it('does not resume an unclassified direct-message goal before owner-stop classification', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const h = new Harness('root', { readEventsGate: gate })
+    h.current = goal({ phase: 'active', activation: 'disarmed' })
+    h.events.push(
+      {
+        type: 'goal/change',
+        data: {
+          operation: 'create',
+          goal: { id: 'goal-1', revision: 1, objective: 'Ship', phase: 'active' },
+        },
+      },
+      {
+        type: 'turn/end',
+        data: { reason: { kind: 'aborted', reason: { kind: 'user' } } },
+      },
+    )
+    h.direct('m1', 'continue')
+    h.model()
+    expect(h.resumes).toEqual([])
+    release()
+    await flush()
+    expect(h.resumes).toEqual([])
+  })
+
+  it('classifies round-limit blocked goals with a terminal reason', () => {
+    expect(
+      classifyGoalContinuation([
+        {
+          type: 'goal/change',
+          data: {
+            operation: 'create',
+            goal: {
+              id: 'g',
+              revision: 1,
+              objective: 'o',
+              phase: 'blocked',
+              blockedReason: { code: 'round-limit' },
+            },
+          },
+        },
+      ] as never),
+    ).toMatchObject({ recoverable: false, reason: 'round-limit' })
   })
 })

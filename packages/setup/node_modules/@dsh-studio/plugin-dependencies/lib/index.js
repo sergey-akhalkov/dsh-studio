@@ -218,7 +218,7 @@ export function apply(ctx, rawConfig = {}, options = {}) {
                     if (id === undefined)
                         return;
                     void runtime
-                        .sessionEnded(id)
+                        .sessionEnded(id, isRecord(event.data) ? event.data.reason : undefined)
                         .catch((error) => log(`session end handling failed: ${String(error)}`));
                 });
                 if (typeof offSession === 'function')
@@ -226,6 +226,25 @@ export function apply(ctx, rawConfig = {}, options = {}) {
             }
             catch (error) {
                 log(`session event subscription failed: ${String(error)}`);
+            }
+            try {
+                const offGoal = on.call(hostCtx, 'goal/changed', (payload) => {
+                    if (!isRecord(payload) || !isRecord(payload.agent))
+                        return;
+                    const id = typeof payload.agent.id === 'string' ? payload.agent.id : undefined;
+                    if (id === undefined)
+                        return;
+                    const change = isRecord(payload.change) ? payload.change : undefined;
+                    const operation = typeof change?.operation === 'string' ? change.operation : undefined;
+                    void runtime
+                        .goalChanged(id, operation)
+                        .catch((error) => log(`goal change handling failed: ${String(error)}`));
+                });
+                if (typeof offGoal === 'function')
+                    offs.push(offGoal);
+            }
+            catch (error) {
+                log(`goal change subscription failed: ${String(error)}`);
             }
         }
         return async () => {

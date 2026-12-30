@@ -10,7 +10,12 @@ const VALIDATOR_PRESET = 'goal-validator';
 const MAX_MESSAGE_CHARS = 4_000;
 const MAX_OBJECTIVE_CHARS = 8_000;
 const MAX_DIRECT_EVIDENCE = 8;
+const MAX_SCHEDULE_EVIDENCE = 4;
+const GOAL_DEFERRED_MARKER = '<!-- dsh-studio:goal-deferred -->';
+const SCHEDULE_VIEW_TIMEOUT_MS = 2_000;
+const SCHEDULE_TASK_SUFFIX = 'Complete the entire scheduled task, including any follow-up instructions returned by tools and its completion contract.';
 const messageOf = (error) => error instanceof Error ? error.message : String(error);
+const signalAborted = (signal) => signal?.aborted === true;
 const delayFor = (failures) => Math.min(CAP_MS, BASE_MS * 2 ** Math.min(12, Math.max(0, failures - 1)));
 const isSubagent = (agent) => agent.session.header.origin === 'subagent' || agent.session.header.origin === 'side';
 const trim = (value, limit = 500) => value.length <= limit ? value : `${value.slice(0, limit)}…`;
@@ -22,6 +27,216 @@ function directObjective(evidence) {
     const fallback = "Fulfill the user's request in the published message and its attachments.";
     const value = combined.length > 0 ? combined : fallback;
     return value.length <= MAX_OBJECTIVE_CHARS ? value : `${value.slice(0, MAX_OBJECTIVE_CHARS - 1)}…`;
+}
+function boundedObjective(value) {
+    return value.length <= MAX_OBJECTIVE_CHARS ? value : `${value.slice(0, MAX_OBJECTIVE_CHARS - 1)}…`;
+}
+function scheduledObjective(prompt) {
+    const body = prompt.trim().length > 0 ? prompt.trim() : 'Fulfill the delivered scheduled task.';
+    const suffix = `\n\n${SCHEDULE_TASK_SUFFIX}`;
+    const budget = MAX_OBJECTIVE_CHARS - suffix.length;
+    const boundedBody = body.length <= budget ? body : `${body.slice(0, Math.max(0, budget - 1))}…`;
+    return boundedObjective(`${boundedBody}${suffix}`);
+}
+export function parseScheduleReminder(text) {
+    const lines = text.split('\n');
+    if (lines[0] !== '[SCHEDULE REMINDER]' ||
+        lines.filter((line) => line.trim() === '[SCHEDULE REMINDER]').length !== 1 ||
+        lines.some((line) => line.trim() === '[SCHEDULE REMINDER BATCH]'))
+        return undefined;
+    const field = (prefix) => {
+        const matches = lines.filter((candidate) => candidate.startsWith(prefix));
+        if (matches.length !== 1)
+            return undefined;
+        return matches[0]?.slice(prefix.length).trim();
+    };
+    const taskRaw = field('schedule_id_json: ');
+    const occurrenceAt = field('occurrence_at: ');
+    const promptRaw = field('reminder_prompt_json: ');
+    if (taskRaw === undefined || occurrenceAt === undefined || promptRaw === undefined)
+        return undefined;
+    let taskId;
+    let prompt;
+    try {
+        taskId = JSON.parse(taskRaw);
+        prompt = JSON.parse(promptRaw);
+    }
+    catch {
+        return undefined;
+    }
+    if (typeof taskId !== 'string' || taskId.trim() === '' || typeof prompt !== 'string')
+        return undefined;
+    if (occurrenceAt === '')
+        return undefined;
+    return {
+        taskId: taskId.trim(),
+        occurrenceAt,
+        prompt,
+        text,
+        deferred: prompt.includes(GOAL_DEFERRED_MARKER) || text.includes(GOAL_DEFERRED_MARKER),
+    };
+}
+function scheduleIdentity(reminder) {
+    return `${reminder.taskId}\u0000${reminder.occurrenceAt}`;
+}
+export function classifyGoalContinuation(events) {
+    let goal;
+    let ownerStopped = false;
+    let ownerPaused = false;
+    let technicalPause = false;
+    let goalRound;
+    let technicalRoundGoal;
+    for (const event of events) {
+        const data = event.data;
+        if (event.type === 'turn/start') {
+            goalRound = undefined;
+            technicalRoundGoal = undefined;
+            continue;
+        }
+        if (event.type === 'user/message') {
+            const source = typeof data.source === 'object' && data.source !== null
+                ? data.source
+                : undefined;
+            if (source?.kind === 'goal') {
+                goalRound = {
+                    ...(typeof source.goalId === 'string' ? { goalId: source.goalId } : {}),
+                    ...(typeof source.revision === 'number' ? { revision: source.revision } : {}),
+                };
+            }
+            continue;
+        }
+        if (event.type === 'goal/change') {
+            const operation = typeof data.operation === 'string' ? data.operation : undefined;
+            const previous = goal;
+            if (operation === 'clear') {
+                goal = undefined;
+                ownerStopped = false;
+                ownerPaused = false;
+                technicalPause = false;
+                goalRound = undefined;
+                technicalRoundGoal = undefined;
+                continue;
+            }
+            const nextGoal = data.goal;
+            if (typeof nextGoal === 'object' && nextGoal !== null) {
+                const value = nextGoal;
+                const blocked = typeof value.blockedReason === 'object' && value.blockedReason !== null
+                    ? value.blockedReason
+                    : undefined;
+                goal = {
+                    ...(typeof value.id === 'string' ? { id: value.id } : {}),
+                    ...(typeof value.revision === 'number' ? { revision: value.revision } : {}),
+                    ...(typeof value.objective === 'string' ? { objective: value.objective } : {}),
+                    ...(typeof value.phase === 'string' ? { phase: value.phase } : {}),
+                    ...(typeof blocked?.code === 'string' ? { blockedCode: blocked.code } : {}),
+                };
+            }
+            if (operation === 'create' || operation === 'resume') {
+                ownerStopped = false;
+                ownerPaused = false;
+                technicalPause = false;
+                goalRound = undefined;
+                technicalRoundGoal = undefined;
+            }
+            else if (operation === 'pause') {
+                const matchingRound = technicalRoundGoal !== undefined &&
+                    technicalRoundGoal.goalId !== undefined &&
+                    technicalRoundGoal.goalId === previous?.id &&
+                    technicalRoundGoal.revision === previous?.revision;
+                if (ownerStopped) {
+                    technicalPause = false;
+                }
+                else if (matchingRound) {
+                    technicalPause = true;
+                }
+                else {
+                    ownerPaused = true;
+                }
+                technicalRoundGoal = undefined;
+            }
+            continue;
+        }
+        if (event.type === 'turn/end') {
+            const reason = data.reason;
+            if (reason?.kind === 'completed') {
+                goalRound = undefined;
+                technicalRoundGoal = undefined;
+            }
+            else if (reason?.kind === 'aborted' && reason.reason?.kind === 'user') {
+                ownerStopped = true;
+                ownerPaused = false;
+                technicalPause = false;
+                goalRound = undefined;
+                technicalRoundGoal = undefined;
+            }
+            else if (reason?.kind === 'aborted' && reason.reason?.kind === 'disposed') {
+                goalRound = undefined;
+                technicalRoundGoal = undefined;
+            }
+            else if (reason?.kind === 'aborted') {
+                if (goalRound?.goalId !== undefined &&
+                    goalRound.revision !== undefined &&
+                    goal?.id === goalRound.goalId &&
+                    goal.revision === goalRound.revision) {
+                    technicalRoundGoal = goalRound;
+                }
+                else {
+                    technicalRoundGoal = undefined;
+                }
+                goalRound = undefined;
+            }
+            else {
+                goalRound = undefined;
+                technicalRoundGoal = undefined;
+            }
+        }
+    }
+    if (goal === undefined) {
+        return { present: false, recoverable: false, waitingUser: false, reason: 'none' };
+    }
+    const phase = goal.phase;
+    const waitingUser = phase === 'blocked' && goal.blockedCode === 'validated-stop';
+    const recoverable = ownerStopped || ownerPaused
+        ? false
+        : phase === 'active'
+            ? true
+            : phase === 'paused'
+                ? technicalPause
+                : phase === 'blocked'
+                    ? goal.blockedCode !== 'round-limit'
+                    : false;
+    const reason = ownerStopped
+        ? 'owner-stopped'
+        : ownerPaused
+            ? 'owner-paused'
+            : phase === 'paused' && technicalPause
+                ? 'technical-pause'
+                : waitingUser
+                    ? 'validated-stop'
+                    : phase === 'blocked'
+                        ? goal.blockedCode === 'round-limit'
+                            ? 'round-limit'
+                            : 'retryable-block'
+                        : phase === 'active'
+                            ? 'active'
+                            : 'terminal';
+    return {
+        present: true,
+        recoverable,
+        waitingUser,
+        reason,
+        ...(goal.id === undefined ? {} : { goalId: goal.id }),
+        ...(goal.objective === undefined ? {} : { objective: goal.objective }),
+        ...(phase === undefined ? {} : { phase }),
+    };
+}
+async function readSessionEvents(agent) {
+    const session = agent.session;
+    if (typeof session.readEvents === 'function')
+        return await session.readEvents();
+    if (typeof session.snapshotEvents === 'function')
+        return session.snapshotEvents();
+    return [];
 }
 function stable(value) {
     if (typeof value === 'string') {
@@ -297,16 +512,30 @@ export class GoalLoopRuntime {
             deps.clearTimer ?? ((handle) => clearTimeout(handle));
         this.validate = deps.validate ?? createSubagentValidator(() => this.host.getSubagents?.());
     }
-    attach(agent) {
-        if (this.stopped || isSubagent(agent) || this.states.has(agent.id))
+    attach(agent, continuation) {
+        if (this.stopped || isSubagent(agent))
             return;
-        this.states.set(agent.id, {
+        const existing = this.states.get(agent.id);
+        if (existing !== undefined) {
+            if (continuation === undefined)
+                return;
+            this.applyContinuation(existing, continuation);
+            existing.classified = true;
+            this.cancelClassification(existing);
+            this.cancel(existing);
+            this.armContinuation(agent, existing, continuation);
+            return;
+        }
+        const state = {
             failures: 0,
             nextAt: 0,
             timer: undefined,
             technical: false,
             technicalPauseExpected: false,
             ownerStopped: false,
+            classified: continuation !== undefined,
+            classificationTimer: undefined,
+            classificationFailures: 0,
             applying: false,
             disposed: false,
             goalId: undefined,
@@ -320,9 +549,73 @@ export class GoalLoopRuntime {
             auditReason: '',
             auditFailures: 0,
             pendingDirect: [],
+            pendingSchedule: [],
             turnEvidence: [],
-        });
-        this.arm(agent, 0);
+        };
+        this.states.set(agent.id, state);
+        if (continuation !== undefined) {
+            this.applyContinuation(state, continuation);
+            this.armContinuation(agent, state, continuation);
+            return;
+        }
+        void this.initializeClassification(agent, state);
+    }
+    applyContinuation(state, continuation) {
+        if (!continuation.present) {
+            state.technicalPauseExpected = false;
+            return;
+        }
+        state.technical = continuation.phase === 'paused' && continuation.recoverable;
+        if (state.technical)
+            state.failures = Math.max(1, state.failures);
+        state.ownerStopped =
+            continuation.reason === 'owner-stopped' || continuation.reason === 'owner-paused';
+        state.technicalPauseExpected = false;
+    }
+    armContinuation(agent, state, continuation) {
+        if (!continuation.recoverable && continuation.present)
+            return;
+        this.arm(agent, continuation.reason === 'technical-pause' ? this.now() + delayFor(state.failures) : 0);
+    }
+    cancelClassification(state) {
+        if (state.classificationTimer === undefined)
+            return;
+        this.clearTimer(state.classificationTimer);
+        state.classificationTimer = undefined;
+    }
+    async initializeClassification(agent, state) {
+        try {
+            const events = await readSessionEvents(agent);
+            if (this.stopped || state.disposed || this.states.get(agent.id) !== state)
+                return;
+            if (state.classified)
+                return;
+            const classified = classifyGoalContinuation(events);
+            this.applyContinuation(state, classified);
+            state.classified = true;
+            state.classificationFailures = 0;
+            if (!classified.recoverable && classified.present) {
+                this.cancel(state);
+            }
+            else if (classified.reason === 'technical-pause') {
+                this.arm(agent, this.now() + delayFor(state.failures));
+            }
+            else {
+                this.evaluate(agent);
+            }
+        }
+        catch (error) {
+            if (this.stopped || state.disposed || this.states.get(agent.id) !== state)
+                return;
+            state.classificationFailures += 1;
+            const delay = Math.min(CAP_MS, BASE_MS * 2 ** Math.min(6, state.classificationFailures - 1));
+            this.host.logger?.warn?.(`goal-loop: could not classify restored goal for "${agent.id}": ${messageOf(error)}`);
+            this.cancelClassification(state);
+            state.classificationTimer = this.setTimer(() => {
+                state.classificationTimer = undefined;
+                void this.initializeClassification(agent, state);
+            }, delay);
+        }
     }
     detach(agentId) {
         const state = this.states.get(agentId);
@@ -330,6 +623,7 @@ export class GoalLoopRuntime {
             return;
         state.disposed = true;
         this.cancel(state);
+        this.cancelClassification(state);
         this.states.delete(agentId);
     }
     dispose() {
@@ -340,6 +634,7 @@ export class GoalLoopRuntime {
         for (const state of this.states.values()) {
             state.disposed = true;
             this.cancel(state);
+            this.cancelClassification(state);
         }
         this.states.clear();
     }
@@ -396,6 +691,8 @@ export class GoalLoopRuntime {
         const state = this.states.get(agent.id);
         if (this.stopped || state === undefined || state.disposed || state.ownerStopped)
             return;
+        if (!state.classified)
+            return;
         if (state.validating || state.auditHold)
             return;
         if (this.host.agents.get(agent.id) !== agent || agent.status !== 'idle')
@@ -411,10 +708,22 @@ export class GoalLoopRuntime {
         this.resetGoalProgress(state, goal);
         if (goal.phase === 'paused' && !state.technical)
             return;
+        if (goal.phase === 'paused' && state.failures === 0) {
+            state.failures = 1;
+            this.arm(agent, this.now() + delayFor(1));
+            return;
+        }
         if (goal.phase === 'blocked') {
             const code = goal.blockedReason?.code;
             if (code === 'round-limit' || code === 'validated-stop') {
                 this.cancel(state);
+                return;
+            }
+            if (state.timer !== undefined)
+                return;
+            if (state.failures === 0) {
+                state.failures = 1;
+                this.arm(agent, this.now() + delayFor(1));
                 return;
             }
         }
@@ -641,6 +950,7 @@ export class GoalLoopRuntime {
         if (agent === undefined || state === undefined)
             return;
         state.pendingDirect = [];
+        state.pendingSchedule = [];
         state.turnEvidence = [];
         const wasGoalTurn = state.goalTurn;
         state.goalTurn = false;
@@ -719,7 +1029,8 @@ export class GoalLoopRuntime {
                 this.cancel(state);
             }
             else if (state.timer === undefined) {
-                this.arm(agent, this.now() + delayFor(Math.max(1, state.failures)));
+                state.failures = Math.max(1, state.failures);
+                this.arm(agent, this.now() + delayFor(state.failures));
             }
             return;
         }
@@ -735,6 +1046,7 @@ export class GoalLoopRuntime {
             state.goalTurn = false;
             state.calls.clear();
             state.pendingDirect = [];
+            state.pendingSchedule = [];
             state.turnEvidence = [];
             return;
         }
@@ -765,6 +1077,22 @@ export class GoalLoopRuntime {
                         state.pendingDirect.splice(0, state.pendingDirect.length - MAX_DIRECT_EVIDENCE);
                     if (state.turnEvidence.length > MAX_DIRECT_EVIDENCE)
                         state.turnEvidence.splice(0, state.turnEvidence.length - MAX_DIRECT_EVIDENCE);
+                }
+            }
+            else if (source.kind === 'schedule') {
+                const text = outputText(event.data.content).trim();
+                if (text.length > 0) {
+                    const parsed = parseScheduleReminder(text);
+                    if (parsed !== undefined) {
+                        const id = typeof event.data.id === 'string' ? event.data.id : undefined;
+                        state.pendingSchedule.push({
+                            ...parsed,
+                            text: trim(parsed.text, MAX_MESSAGE_CHARS),
+                            ...(id === undefined ? {} : { id }),
+                        });
+                        if (state.pendingSchedule.length > MAX_SCHEDULE_EVIDENCE)
+                            state.pendingSchedule.splice(0, state.pendingSchedule.length - MAX_SCHEDULE_EVIDENCE);
+                    }
                 }
             }
             return;
@@ -801,32 +1129,213 @@ export class GoalLoopRuntime {
         if (sessionId === undefined)
             return next();
         const state = this.states.get(sessionId);
-        if (state === undefined || state.disposed || state.pendingDirect.length === 0)
+        if (state === undefined || state.disposed)
+            return next();
+        if (state.pendingDirect.length > 0) {
+            if (options.signal?.aborted === true ||
+                state.ownerStopped ||
+                state.validating ||
+                state.auditHold) {
+                state.pendingDirect = [];
+                state.pendingSchedule = [];
+                return next();
+            }
+            const agent = this.host.agents.get(sessionId);
+            if (agent === undefined || isSubagent(agent) || this.host.agents.get(agent.id) !== agent) {
+                state.pendingDirect = [];
+                state.pendingSchedule = [];
+                return next();
+            }
+            const pending = state.pendingDirect.splice(0);
+            state.pendingSchedule = [];
+            try {
+                const goal = this.readGoal(agent);
+                if (goal?.phase === 'active' && goal.activation === 'disarmed') {
+                    if (state.classified && !state.ownerStopped) {
+                        this.host.goals.resume(agent, { id: goal.id, revision: goal.revision });
+                    }
+                }
+                else if (goal === undefined || goal.phase === 'complete') {
+                    this.host.goals.create(agent, { objective: directObjective(pending) });
+                }
+            }
+            catch (error) {
+                this.host.logger?.warn?.(`goal-loop: could not reconcile goal from message "${sessionId}": ${messageOf(error)}`);
+            }
+            return next();
+        }
+        if (state.pendingSchedule.length === 0)
             return next();
         if (options.signal?.aborted === true ||
             state.ownerStopped ||
             state.validating ||
             state.auditHold) {
             state.pendingDirect = [];
+            state.pendingSchedule = [];
             return next();
         }
         const agent = this.host.agents.get(sessionId);
         if (agent === undefined || isSubagent(agent) || this.host.agents.get(agent.id) !== agent) {
             state.pendingDirect = [];
+            state.pendingSchedule = [];
             return next();
         }
-        const pending = state.pendingDirect.splice(0);
+        const pending = state.pendingSchedule.splice(0);
+        const stream = next();
+        return this.scheduleGoalStream(stream, agent, state, pending, options.signal);
+    }
+    async *scheduleGoalStream(stream, agent, state, pending, signal) {
         try {
-            const goal = this.readGoal(agent);
-            if (goal?.phase === 'active' && goal.activation === 'disarmed') {
-                this.host.goals.resume(agent, { id: goal.id, revision: goal.revision });
-            }
-            else if (goal === undefined || goal.phase === 'complete') {
-                this.host.goals.create(agent, { objective: directObjective(pending) });
+            if (signal?.aborted !== true &&
+                !state.disposed &&
+                !state.ownerStopped &&
+                !state.validating &&
+                !state.auditHold) {
+                await this.applyScheduledGoal(agent, state, pending, signal);
             }
         }
         catch (error) {
-            this.host.logger?.warn?.(`goal-loop: could not reconcile goal from message "${sessionId}": ${messageOf(error)}`);
+            this.host.logger?.warn?.(`goal-loop: could not reconcile scheduled goal for "${agent.id}": ${messageOf(error)}`);
+        }
+        yield* stream;
+    }
+    async scheduleTargetKind(taskId, signal) {
+        const schedule = this.host.getSchedule?.();
+        if (schedule === undefined || typeof schedule.view !== 'function')
+            return undefined;
+        if (signal?.aborted === true)
+            return undefined;
+        let clearAbort = () => undefined;
+        let timer;
+        try {
+            const boundary = new Promise((resolve) => {
+                timer = this.setTimer(() => resolve(undefined), SCHEDULE_VIEW_TIMEOUT_MS);
+                if (signal !== undefined) {
+                    const onAbort = () => resolve(undefined);
+                    signal.addEventListener('abort', onAbort, { once: true });
+                    clearAbort = () => signal.removeEventListener('abort', onAbort);
+                }
+            });
+            const view = await Promise.race([
+                Promise.resolve()
+                    .then(() => schedule.view?.({ id: taskId }))
+                    .catch((error) => {
+                    this.host.logger?.warn?.(`goal-loop: could not read Schedule task "${taskId}": ${messageOf(error)}`);
+                    return undefined;
+                }),
+                boundary,
+            ]);
+            if (timer !== undefined)
+                this.clearTimer(timer);
+            clearAbort();
+            if (signalAborted(signal))
+                return undefined;
+            if (typeof view !== 'object' || view === null)
+                return undefined;
+            const target = view.target;
+            if (typeof target !== 'object' || target === null)
+                return undefined;
+            const kind = target.kind;
+            return typeof kind === 'string' ? kind : undefined;
+        }
+        catch (error) {
+            if (timer !== undefined)
+                this.clearTimer(timer);
+            clearAbort();
+            this.host.logger?.warn?.(`goal-loop: could not read Schedule task "${taskId}": ${messageOf(error)}`);
+            return undefined;
+        }
+    }
+    async applyScheduledGoal(agent, state, pending, signal) {
+        if (pending.length !== 1)
+            return;
+        const trigger = pending[0];
+        if (trigger === undefined || trigger.deferred)
+            return;
+        const stopped = () => signal?.aborted === true ||
+            state.disposed ||
+            state.ownerStopped ||
+            state.validating ||
+            state.auditHold ||
+            this.host.agents.get(agent.id) !== agent;
+        const kind = await this.scheduleTargetKind(trigger.taskId, signal);
+        if (kind !== 'new' || stopped())
+            return;
+        const goal = this.readGoal(agent);
+        if (goal?.phase === 'active' && goal.activation === 'disarmed') {
+            const events = await readSessionEvents(agent);
+            if (stopped())
+                return;
+            const current = this.readGoal(agent);
+            if (current === undefined ||
+                current.id !== goal.id ||
+                current.revision !== goal.revision ||
+                current.phase !== 'active' ||
+                current.activation !== 'disarmed')
+                return;
+            const classified = classifyGoalContinuation(events);
+            if (!classified.present || !classified.recoverable || stopped())
+                return;
+            this.host.goals.resume(agent, { id: goal.id, revision: goal.revision });
+        }
+        else if (goal === undefined || goal.phase === 'complete') {
+            if (stopped())
+                return;
+            this.host.goals.create(agent, { objective: scheduledObjective(trigger.prompt) });
+        }
+    }
+    async onPreStep(payload, next) {
+        const candidates = [];
+        const uncertain = [];
+        try {
+            if (payload.signal?.aborted === true)
+                return next();
+            for (const raw of payload.messages) {
+                if (typeof raw !== 'object' || raw === null)
+                    continue;
+                const message = raw;
+                if (message.source?.kind !== 'schedule')
+                    continue;
+                const parsed = parseScheduleReminder(outputText(message.content));
+                if (parsed === undefined)
+                    continue;
+                const kind = await this.scheduleTargetKind(parsed.taskId, payload.signal);
+                if (kind === 'new')
+                    candidates.push(parsed);
+                else if (kind === undefined)
+                    uncertain.push(parsed);
+            }
+            if (candidates.length === 0 && uncertain.length === 0)
+                return next();
+            const events = await readSessionEvents(payload.agent);
+            const seen = new Set();
+            for (const event of events) {
+                if (event.type !== 'user/message')
+                    continue;
+                const source = (event.data.source ?? {});
+                if (source.kind !== 'schedule')
+                    continue;
+                const parsed = parseScheduleReminder(outputText(event.data.content));
+                if (parsed !== undefined)
+                    seen.add(scheduleIdentity(parsed));
+            }
+            for (const candidate of candidates) {
+                const key = scheduleIdentity(candidate);
+                if (seen.has(key))
+                    return { kind: 'reject' };
+                seen.add(key);
+            }
+            for (const candidate of uncertain) {
+                const key = scheduleIdentity(candidate);
+                if (seen.has(key))
+                    return { kind: 'reject' };
+                seen.add(key);
+            }
+        }
+        catch (error) {
+            this.host.logger?.warn?.(`goal-loop: duplicate schedule guard failed: ${messageOf(error)}`);
+            if (candidates.length > 0 || uncertain.length > 0)
+                return { kind: 'reject' };
         }
         return next();
     }
@@ -952,6 +1461,47 @@ export class GoalLoopRuntime {
                     this.arm(agent, this.now());
                 }
             },
+            continuation: async (sessionId) => {
+                const agent = this.host.agents.get(sessionId);
+                if (agent === undefined) {
+                    return { present: false, recoverable: false, waitingUser: false, reason: 'no-session' };
+                }
+                const goal = this.readGoal(agent);
+                if (goal === undefined) {
+                    return { present: false, recoverable: false, waitingUser: false, reason: 'none' };
+                }
+                const events = await readSessionEvents(agent);
+                const classified = classifyGoalContinuation(events);
+                if (classified.present)
+                    return classified;
+                const state = this.states.get(sessionId);
+                const waitingUser = goal.phase === 'blocked' && goal.blockedReason?.code === 'validated-stop';
+                const recoverable = goal.phase === 'active'
+                    ? state?.ownerStopped !== true
+                    : goal.phase === 'paused'
+                        ? state?.technical === true
+                        : goal.phase === 'blocked'
+                            ? goal.blockedReason?.code !== 'round-limit'
+                            : false;
+                return {
+                    present: true,
+                    recoverable,
+                    waitingUser,
+                    reason: waitingUser
+                        ? 'validated-stop'
+                        : goal.phase === 'active'
+                            ? 'active'
+                            : goal.phase === 'paused'
+                                ? 'technical-pause'
+                                : goal.phase === 'blocked'
+                                    ? 'retryable-block'
+                                    : 'terminal',
+                    goalId: goal.id,
+                    objective: goal.objective,
+                    phase: goal.phase,
+                };
+            },
+            classify: (events) => classifyGoalContinuation(events),
         };
     }
     async discover(services) {
@@ -979,6 +1529,7 @@ export class GoalLoopRuntime {
                 if (this.host.agents.get(item.sessionId) !== undefined)
                     continue;
                 let unfinished = false;
+                let continuation;
                 if (services.sessionQuery !== undefined) {
                     try {
                         const observation = await services.sessionQuery.observeSession(item.sessionId, {
@@ -987,7 +1538,8 @@ export class GoalLoopRuntime {
                         try {
                             if (observation.header.origin === 'subagent' || observation.header.origin === 'side')
                                 continue;
-                            unfinished = coldSessionHasUnfinishedGoal(observation.events);
+                            continuation = classifyGoalContinuation(observation.events);
+                            unfinished = continuation.recoverable;
                         }
                         finally {
                             observation[Symbol.dispose]();
@@ -1006,7 +1558,7 @@ export class GoalLoopRuntime {
                         failed = true;
                         continue;
                     }
-                    this.attach(resolved.agent);
+                    this.attach(resolved.agent, continuation);
                     attached += 1;
                 }
                 catch (error) {
@@ -1038,6 +1590,7 @@ function hostFromContext(ctx) {
         agents: ctx.agents,
         goals: ctx.goals,
         getSubagents: () => ctx.get('subagents'),
+        getSchedule: () => ctx.get('schedule'),
         logger: ctx.logger,
     };
 }
@@ -1081,6 +1634,7 @@ export function apply(ctx) {
             runtime.onTurnEnd(session.id, event.data.reason);
     });
     ctx.on('tools/pre-execute', async (exec, next) => runtime.preTool(exec, next));
+    ctx.on('agent/pre-step', async (payload, next) => runtime.onPreStep(payload, next));
     ctx.on('llm/stream', (options, next) => runtime.onLlmStream(options, next));
     ctx.effect(() => () => runtime.dispose(), 'goal-loop lifecycle');
     const startDiscovery = () => {

@@ -32,6 +32,12 @@ import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it } from 'vitest'
 import * as GoalLoop from '../src/host/index.js'
 
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    schedule: { kind: 'schedule' }
+  }
+}
+
 const tempDirs: string[] = []
 const contexts: Context[] = []
 
@@ -112,7 +118,13 @@ class MemorySessionDataService extends SessionDataService {
 }
 
 async function mountHost(
-  options: { driver?: boolean; commands?: boolean; toolGoal?: boolean } = {},
+  options: {
+    driver?: boolean
+    commands?: boolean
+    toolGoal?: boolean
+    scheduleKind?: string
+    scheduleView?: (request: { readonly id: string }) => Promise<unknown>
+  } = {},
 ): Promise<{
   ctx: Context
   adapter: ScriptedAdapter
@@ -138,6 +150,16 @@ async function mountHost(
   if (options.commands === true) {
     await ctx.plugin(CommandRuntime)
     await ctx.plugin(CommandGoal)
+  }
+  if (options.scheduleKind !== undefined || options.scheduleView !== undefined) {
+    ;(ctx.provide as unknown as (name: string, value: unknown) => unknown)('schedule', {
+      view:
+        options.scheduleView ??
+        (async ({ id }: { readonly id: string }) => ({
+          id,
+          target: { kind: options.scheduleKind },
+        })),
+    })
   }
   if (options.driver !== false) await ctx.plugin(GoalRoundDriver)
   await ctx.plugin(GoalLoop)
@@ -201,6 +223,24 @@ function enqueueDirect(agent: RootAgent, text: string): void {
       source: { kind: 'user' },
     }),
   )
+}
+
+function scheduleMessage(taskId: string, occurrenceAt: string, prompt: string) {
+  return createUserMessage({
+    content: [
+      {
+        type: 'text',
+        text: [
+          '[SCHEDULE REMINDER]',
+          'This is a scheduled message from the user',
+          `schedule_id_json: ${JSON.stringify(taskId)}`,
+          `occurrence_at: ${occurrenceAt}`,
+          `reminder_prompt_json: ${JSON.stringify(prompt)}`,
+        ].join('\n'),
+      },
+    ],
+    source: { kind: 'schedule' },
+  })
 }
 
 async function sendDirect(agent: RootAgent, text: string) {
@@ -455,5 +495,158 @@ describe('published-message goal hook', () => {
     )
     expect(ctx.goals.get(agent)?.phase).toBe('blocked')
     expect(ctx.goals.get(agent)?.blockedReason?.code).toBe('validated-stop')
+  })
+})
+
+describe('scheduled-message goal hook integration', () => {
+  it('creates a goal before the adapter request for a target-new schedule delivery', async () => {
+    const { ctx, adapter, dir } = await mountHost({ scheduleKind: 'new' })
+    const agent = await addRoot(ctx, dir)
+    const atRequest: Array<{ phase: string | undefined; activation: string | undefined }> = []
+    adapter.onRequest = (options) => {
+      const target = options.sessionId === undefined ? undefined : ctx.agents.get(options.sessionId)
+      const goal = target === undefined ? undefined : ctx.goals.get(target)
+      atRequest.push({ phase: goal?.phase, activation: goal?.activation })
+    }
+    agent.followup(scheduleMessage('task-1', '2026-12-30T13:14:57.106Z', 'Run the full task'))
+    await agent.whenIdle().catch(() => undefined)
+    expect(adapter.requests.length).toBeGreaterThanOrEqual(1)
+    expect(atRequest[0]).toEqual({ phase: 'active', activation: 'armed' })
+    expect(ctx.goals.get(agent)?.objective).toContain('Run the full task')
+  })
+
+  it('creates no goal for a schedule target other than new or a rejected step', async () => {
+    const existing = await mountHost({ scheduleKind: 'session', driver: false })
+    const existingAgent = await addRoot(existing.ctx, existing.dir)
+    existingAgent.followup(scheduleMessage('task-1', '2026-12-30T13:14:57.106Z', 'Send a reminder'))
+    await existingAgent.whenIdle().catch(() => undefined)
+    expect(existing.adapter.requests).toHaveLength(1)
+    expect(existing.ctx.goals.get(existingAgent)).toBeUndefined()
+
+    const rejected = await mountHost({ scheduleKind: 'new', driver: false })
+    rejected.ctx.on('agent/pre-step', async () => ({ kind: 'reject' }), { prepend: true })
+    const rejectedAgent = await addRoot(rejected.ctx, rejected.dir)
+    rejectedAgent.followup(scheduleMessage('task-1', '2026-12-30T13:14:57.106Z', 'Do not start'))
+    await rejectedAgent.whenIdle().catch(() => undefined)
+    expect(rejected.adapter.requests).toEqual([])
+    expect(rejected.ctx.goals.get(rejectedAgent)).toBeUndefined()
+  })
+
+  it('rejects duplicate target-new delivery before the adapter request', async () => {
+    const { ctx, adapter, dir } = await mountHost({ scheduleKind: 'new', driver: false })
+    const agent = await addRoot(ctx, dir)
+    agent.followup(scheduleMessage('task-1', '2026-12-30T13:14:57.106Z', 'Run once'))
+    await agent.whenIdle().catch(() => undefined)
+    expect(adapter.requests).toHaveLength(1)
+    const goalId = ctx.goals.get(agent)?.id
+    agent.followup(scheduleMessage('task-1', '2026-12-30T13:14:57.106Z', 'Run once'))
+    await agent.whenIdle().catch(() => undefined)
+    expect(adapter.requests).toHaveLength(1)
+    expect(ctx.goals.get(agent)?.id).toBe(goalId)
+  })
+
+  it('keeps schedule traffic out of direct-human evidence', async () => {
+    const { ctx, dir } = await mountHost({ scheduleKind: 'new', driver: false })
+    const agent = await addRoot(ctx, dir)
+    agent.followup(scheduleMessage('task-1', '2026-12-30T13:14:57.106Z', 'Run the task'))
+    await agent.whenIdle().catch(() => undefined)
+    const goal = ctx.goals.get(agent)
+    if (goal === undefined) throw new Error('scheduled goal missing')
+    ctx.goals.block(
+      agent,
+      { id: goal.id, revision: goal.revision },
+      { code: 'validated-stop', message: 'Waiting for you: login' },
+    )
+    const prompts = installCapturingValidator(ctx, () => 'deny')
+    agent.followup(scheduleMessage('task-1', '2026-12-30T13:15:57.106Z', 'Run another task'))
+    await agent.whenIdle().catch(() => undefined)
+    expect(prompts).toHaveLength(0)
+  })
+
+  it('creates no goal when a downstream listener removes or throws on a schedule step', async () => {
+    const removed = await mountHost({ scheduleKind: 'new', driver: false })
+    removed.ctx.on('agent/pre-step', async () => ({ kind: 'enter', messages: [] }), {
+      prepend: true,
+    })
+    const removedAgent = await addRoot(removed.ctx, removed.dir)
+    removedAgent.followup(scheduleMessage('task-1', '2026-12-30T13:14:57.106Z', 'Do not start'))
+    await removedAgent.whenIdle().catch(() => undefined)
+    expect(removed.adapter.requests).toEqual([])
+    expect(removed.ctx.goals.get(removedAgent)).toBeUndefined()
+
+    const failed = await mountHost({ scheduleKind: 'new', driver: false })
+    failed.ctx.on(
+      'agent/pre-step',
+      async () => {
+        throw new Error('pre-step failed')
+      },
+      { prepend: true },
+    )
+    const failedAgent = await addRoot(failed.ctx, failed.dir)
+    failedAgent.followup(scheduleMessage('task-1', '2026-12-30T13:14:57.106Z', 'Do not start'))
+    await failedAgent.whenIdle().catch(() => undefined)
+    expect(failed.adapter.requests).toEqual([])
+    expect(failed.ctx.goals.get(failedAgent)).toBeUndefined()
+  })
+
+  it('does not mutate a goal when the turn aborts during the async Schedule lookup', async () => {
+    let releaseView!: () => void
+    let markViewStarted!: () => void
+    const viewStarted = new Promise<void>((resolve) => {
+      markViewStarted = resolve
+    })
+    const viewGate = new Promise<void>((resolve) => {
+      releaseView = resolve
+    })
+    const { ctx, adapter, dir } = await mountHost({
+      driver: false,
+      scheduleView: async ({ id }) => {
+        markViewStarted()
+        await viewGate
+        return { id, target: { kind: 'new' } }
+      },
+    })
+    const agent = await addRoot(ctx, dir)
+    agent.followup(scheduleMessage('task-1', '2026-12-30T13:14:57.106Z', 'Do not create'))
+    await viewStarted
+    agent.cancel({ kind: 'user' }, { keepInbox: false })
+    releaseView()
+    await agent.whenIdle().catch(() => undefined)
+    expect(adapter.requests).toEqual([])
+    expect(ctx.goals.get(agent)).toBeUndefined()
+  })
+
+  it('keeps stock completion authority on the first schedule turn and completes in the goal round', async () => {
+    const { ctx, adapter, dir } = await mountHost({
+      scheduleKind: 'new',
+      toolGoal: true,
+    })
+    const agent = await addRoot(ctx, dir)
+    let requestIndex = 0
+    adapter.response = () => {
+      const goal = ctx.goals.get(agent)
+      requestIndex += 1
+      if (goal !== undefined && (requestIndex === 1 || requestIndex === 3)) {
+        return toolCallChunks(
+          `call-${String(requestIndex)}`,
+          'update_goal',
+          JSON.stringify({ goal_id: goal.id, revision: goal.revision, action: 'complete' }),
+        )
+      }
+      return textChunks('Done.')
+    }
+    agent.followup(scheduleMessage('task-1', '2026-12-30T13:14:57.106Z', 'Run the task'))
+    await agent.whenIdle().catch(() => undefined)
+    expect(adapter.requests.length).toBeGreaterThanOrEqual(4)
+    const toolResults = agent.session
+      .snapshotEvents()
+      .filter((event) => event.type === 'tool/result')
+      .map((event) => event.data.message as { isError?: boolean; content?: unknown })
+    expect(toolResults[0]?.isError).toBe(true)
+    expect(JSON.stringify(toolResults[0]?.content)).toContain(
+      'direct human turn or the current goal round',
+    )
+    expect(toolResults.some((result) => result.isError !== true)).toBe(true)
+    expect(ctx.goals.get(agent)?.phase).toBe('complete')
   })
 })
