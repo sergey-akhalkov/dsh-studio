@@ -1,6 +1,6 @@
 {
   "name": "dsh-studio",
-  "version": "11.0.0-rc123",
+  "version": "11.0.0-rc125",
   "private": true,
   "type": "module",
   "description": "A portable, installable DeepSeek Harness setup: plugin bundles, agent presets, and a static plugin market index",
@@ -45,20 +45,20 @@
     "release:window": "node scripts/release-window.ts"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.3",
+    "@biomejs/biome": "2.6.12",
     "@deepseek-ai/cordis": "4.3.0",
-    "@deepseek-ai/dsh-error": "0.4.0-rc.1",
-    "@deepseek-ai/dsh-plugin-market-index": "0.4.0-rc.1",
-    "@types/node": "24.19.2",
-    "@types/react": "19.3.0",
+    "@deepseek-ai/dsh-error": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-plugin-market-index": "0.4.0-rc.2",
+    "@types/node": "24.19.5",
+    "@types/react": "19.3.4",
     "@types/semver": "7.8.0",
-    "@vectorize-io/hindsight-coding-agents": "0.8.2",
+    "@vectorize-io/hindsight-coding-agents": "0.10.1",
     "esbuild": "0.28.2",
-    "semver": "7.8.5",
+    "semver": "7.8.6",
     "tinyglobby": "0.2.17",
-    "typescript": "5.9.3",
-    "vite": "8.3.5",
-    "vitest": "5.0.5",
+    "typescript": "7.1.2",
+    "vite": "8.4.6",
+    "vitest": "5.1.2",
     "yaml": "2.9.1"
   }
 }

@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-selection-sync",
-  "version": "11.0.0-rc123",
+  "version": "11.0.0-rc125",
   "description": "Desktop profile plugin selection sync: records the enabled setup rows and pushes the deterministic snapshot to the configured Git branch",
   "license": "MIT",
   "icon": "./icon.svg",
@@ -29,7 +29,7 @@
     "cordis.fragment.yml"
   ],
   "engines": {
-    "dsh": ">=0.4.0-rc.1"
+    "dsh": ">=0.4.0-rc.2"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.3.0"

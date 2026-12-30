@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -724,5 +724,248 @@ describe('SessionSpawnAuthority', () => {
       return result.reservation.sessionId
     }
     expect(reserve(first)).not.toBe(reserve(second))
+  })
+})
+
+describe('SessionSpawnAuthority managed-child provenance', () => {
+  function tempDir(): string {
+    const dir = mkdtempSync(join(tmpdir(), 'session-tools-provenance-'))
+    dirs.push(dir)
+    return dir
+  }
+
+  function stored(path: string): {
+    children: string[]
+    pending: { requestId: string; reservationSessionId: string }[]
+  } {
+    return JSON.parse(readFileSync(path, 'utf8')) as {
+      children: string[]
+      pending: { requestId: string; reservationSessionId: string }[]
+    }
+  }
+
+  it('persists the intent before creation, records the actual returned id, and survives dispose', () => {
+    const path = join(tempDir(), 'managed-children.json')
+    const authority = new SessionSpawnAuthority({ now: () => 1_000, managedChildrenPath: path })
+    authority.grant(limits({ expiresAt: 100_000 }))
+    const reserved = authority.reserveSpawn({
+      callerSessionId: 's1',
+      requestId: 'req-1',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      activeChildren: 0,
+    })
+    if (reserved.kind !== 'reserved') throw new Error('expected reservation')
+    expect(stored(path).pending).toEqual([
+      expect.objectContaining({
+        requestId: 'req-1',
+        reservationSessionId: reserved.reservation.sessionId,
+      }),
+    ])
+    expect(stored(path).children).toEqual([])
+    const accepted = authority.completeSpawn('req-1', {
+      outcome: 'accepted',
+      sessionId: 'session-controller-actual',
+    })
+    expect(accepted).toMatchObject({
+      outcome: 'accepted',
+      sessionId: 'session-controller-actual',
+    })
+    expect(stored(path).children).toEqual(['session-controller-actual'])
+    expect(stored(path).pending).toEqual([])
+    authority.dispose()
+
+    const restarted = new SessionSpawnAuthority({ now: () => 1_000, managedChildrenPath: path })
+    expect(restarted.isManagedChild('session-controller-actual')).toBe(true)
+    expect(restarted.isManagedChild(`session-ts-${'a'.repeat(24)}`)).toBe(true)
+    expect(restarted.isManagedChild('session-ordinary')).toBe(false)
+    expect(restarted.managedChildStateError()).toBeUndefined()
+    expect(restarted.getGrant('s1')).toBeUndefined()
+  })
+
+  it('aborts reservation without consuming quota when the pending intent cannot be persisted', () => {
+    const dir = tempDir()
+    const blocker = join(dir, 'blocker')
+    writeFileSync(blocker, 'x', 'utf8')
+    const authority = new SessionSpawnAuthority({
+      now: () => 1_000,
+      managedChildrenPath: join(blocker, 'managed-children.json'),
+    })
+    authority.grant(limits({ expiresAt: 100_000, maxTotalSpawns: 1 }))
+    expect(() =>
+      authority.reserveSpawn({
+        callerSessionId: 's1',
+        requestId: 'req-fail',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        activeChildren: 0,
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'managed-child-state-persist-failed' }))
+    expect(authority.getGrant('s1')?.totalSpawns).toBe(0)
+    expect(authority.managedChildStateError()).toBe('managed-child-state-persist-failed')
+  })
+
+  it('keeps the child in memory and fail-closed after completion persistence fails', () => {
+    const dir = tempDir()
+    const stateDir = join(dir, 'state')
+    const path = join(stateDir, 'managed-children.json')
+    const authority = new SessionSpawnAuthority({ now: () => 1_000, managedChildrenPath: path })
+    authority.grant(limits({ expiresAt: 100_000 }))
+    const reserved = authority.reserveSpawn({
+      callerSessionId: 's1',
+      requestId: 'req-write-fail',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      activeChildren: 0,
+    })
+    if (reserved.kind !== 'reserved') throw new Error('expected reservation')
+    const pendingContent = readFileSync(path, 'utf8')
+    rmSync(stateDir, { recursive: true, force: true })
+    writeFileSync(stateDir, 'blocker', 'utf8')
+    const accepted = authority.completeSpawn('req-write-fail', {
+      outcome: 'accepted',
+      sessionId: 'session-actual-write-fail',
+    })
+    expect(accepted).toMatchObject({
+      outcome: 'accepted',
+      sessionId: 'session-actual-write-fail',
+    })
+    expect(authority.isManagedChild('session-actual-write-fail')).toBe(true)
+    expect(authority.managedChildStateError()).toBe('managed-child-state-persist-failed')
+
+    rmSync(stateDir, { recursive: true, force: true })
+    mkdirSync(stateDir, { recursive: true })
+    writeFileSync(path, pendingContent, 'utf8')
+    const restarted = new SessionSpawnAuthority({ now: () => 1_000, managedChildrenPath: path })
+    expect(restarted.managedChildStateError()).toBe('managed-child-state-pending')
+    expect(restarted.isManagedChild('session-actual-write-fail')).toBe(false)
+  })
+
+  it('keeps the pending intent and fails closed on unknown spawn outcomes', () => {
+    const path = join(tempDir(), 'managed-children.json')
+    const authority = new SessionSpawnAuthority({ now: () => 1_000, managedChildrenPath: path })
+    authority.grant(limits({ expiresAt: 100_000 }))
+    authority.reserveSpawn({
+      callerSessionId: 's1',
+      requestId: 'req-unknown',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      activeChildren: 0,
+    })
+    const outcome = authority.completeSpawn('req-unknown', { outcome: 'unknown' })
+    expect(outcome).toMatchObject({ outcome: 'unknown' })
+    expect(authority.managedChildStateError()).toBe('managed-child-state-uncertain')
+    expect(stored(path).pending).toHaveLength(1)
+    const restarted = new SessionSpawnAuthority({ now: () => 1_000, managedChildrenPath: path })
+    expect(restarted.managedChildStateError()).toBe('managed-child-state-pending')
+    expect(stored(path).pending).toHaveLength(1)
+  })
+
+  it('removes the pending intent on definite refusal', () => {
+    const path = join(tempDir(), 'managed-children.json')
+    const authority = new SessionSpawnAuthority({ now: () => 1_000, managedChildrenPath: path })
+    authority.grant(limits({ expiresAt: 100_000 }))
+    authority.reserveSpawn({
+      callerSessionId: 's1',
+      requestId: 'req-refused',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      activeChildren: 0,
+    })
+    authority.completeSpawn('req-refused', { outcome: 'refused', code: 'invalid-request' })
+    expect(stored(path).pending).toEqual([])
+    const restarted = new SessionSpawnAuthority({ now: () => 1_000, managedChildrenPath: path })
+    expect(restarted.managedChildStateError()).toBeUndefined()
+  })
+
+  it('fails closed on a corrupt record without overwriting it', () => {
+    const path = join(tempDir(), 'managed-children.json')
+    writeFileSync(path, '{not-json', 'utf8')
+    const authority = new SessionSpawnAuthority({ now: () => 1_000, managedChildrenPath: path })
+    expect(authority.managedChildStateError()).toBe('managed-child-state-corrupt')
+    expect(authority.isManagedChild(`session-ts-${'d'.repeat(24)}`)).toBe(true)
+    authority.grant(limits({ expiresAt: 100_000, maxTotalSpawns: 1 }))
+    expect(() =>
+      authority.reserveSpawn({
+        callerSessionId: 's1',
+        requestId: 'req-corrupt',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        activeChildren: 0,
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'managed-child-state-persist-failed' }))
+    expect(authority.getGrant('s1')?.totalSpawns).toBe(0)
+    expect(readFileSync(path, 'utf8')).toBe('{not-json')
+  })
+
+  it('keeps a startup pending intent while allowing an already-granted spawn to record its child', () => {
+    const path = join(tempDir(), 'managed-children.json')
+    const first = new SessionSpawnAuthority({ now: () => 1_000, managedChildrenPath: path })
+    first.grant(limits({ expiresAt: 100_000 }))
+    first.reserveSpawn({
+      callerSessionId: 's1',
+      requestId: 'old-interrupted',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      activeChildren: 0,
+    })
+    const restarted = new SessionSpawnAuthority({ now: () => 1_000, managedChildrenPath: path })
+    expect(restarted.managedChildStateError()).toBe('managed-child-state-pending')
+    restarted.grant(limits({ expiresAt: 100_000 }))
+    const next = restarted.reserveSpawn({
+      callerSessionId: 's1',
+      requestId: 'new-request',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      activeChildren: 0,
+    })
+    if (next.kind !== 'reserved') throw new Error('expected reservation')
+    restarted.completeSpawn('new-request', {
+      outcome: 'accepted',
+      sessionId: 'session-new-actual',
+    })
+    expect(restarted.managedChildStateError()).toBe('managed-child-state-pending')
+    expect(stored(path).pending.map((intent) => intent.requestId)).toEqual(['old-interrupted'])
+    expect(stored(path).children).toContain('session-new-actual')
+    const after = new SessionSpawnAuthority({ now: () => 1_000, managedChildrenPath: path })
+    expect(after.managedChildStateError()).toBe('managed-child-state-pending')
+    expect(after.isManagedChild('session-new-actual')).toBe(true)
+  })
+
+  it('makes dispose terminal for every grant-creation and reactivation entry', () => {
+    const authority = new SessionSpawnAuthority({ now: () => 1_000 })
+    authority.setGuardActive(true)
+    authority.setPolicy(policy())
+    authority.approvePolicy('task-1')
+    authority.dispose()
+    expect(authority.isDisposed()).toBe(true)
+    const disposed = expect.objectContaining({ code: 'session-service-unavailable' })
+    expect(() => authority.grant(limits())).toThrowError(disposed)
+    expect(() => authority.revoke('s1')).toThrowError(disposed)
+    expect(() =>
+      authority.reserveSpawn({
+        callerSessionId: 's1',
+        requestId: 'after-dispose',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        activeChildren: 0,
+      }),
+    ).toThrowError(disposed)
+    expect(() => authority.completeSpawn('after-dispose', { outcome: 'refused' })).toThrowError(
+      disposed,
+    )
+    expect(() => authority.setGuardActive(true)).toThrowError(disposed)
+    expect(() => authority.setPolicy(policy())).toThrowError(disposed)
+    expect(() => authority.approvePolicy('task-1')).toThrowError(disposed)
+    expect(() => authority.suspendPolicy('task-1')).toThrowError(disposed)
+    expect(() => authority.clearPolicy('task-1')).toThrowError(disposed)
+    expect(() =>
+      authority.attachAutomationGrant({
+        taskId: 'task-1',
+        sessionId: 'automation-session',
+        occurrenceKey: 'msg-1',
+      }),
+    ).toThrowError(disposed)
+    expect(authority.getGrant('automation-session')).toBeUndefined()
   })
 })

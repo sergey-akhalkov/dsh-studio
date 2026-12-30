@@ -153,6 +153,7 @@ import {
   isRootSegment,
   LOADING,
   matchesQuery,
+  notifyAdmissionChanged,
   OPENSPEC_ID,
   OPENSPEC_KIND,
   observationContinuous,
@@ -413,6 +414,14 @@ const BILLING_DELTA: Delta = {
   ],
 }
 
+const PASS_REVIEW = {
+  canonical: { state: 'pass' as const, reason: 'current independent review PASS' },
+  effective: 'pass' as const,
+  callableReviewer: { reviewer: 'codex' as const, tool: 'subagent_codex', fallback: false },
+  sessionAvailable: true,
+  hostAvailable: true,
+}
+
 const FULL: ChangeDetail = {
   name: 'add-auth',
   status: 'in-progress',
@@ -426,6 +435,7 @@ const FULL: ChangeDetail = {
   commit: COMMIT,
   phase: 'applying',
   presence: { proposal: true, design: true, tasks: true, specs: 1 },
+  review: PASS_REVIEW,
 }
 
 const LATER: ChangeDetail = {
@@ -548,7 +558,7 @@ function row(
   presence: ChangePresence = EMPTY_PRESENCE,
   extra: Partial<ChangeRow> = {},
 ): ChangeRow {
-  return { name, status, completedTasks, totalTasks, presence, ...extra }
+  return { name, status, completedTasks, totalTasks, presence, review: PASS_REVIEW, ...extra }
 }
 
 function listOf(
@@ -1311,6 +1321,347 @@ describe('OpenSpec panel addresses', () => {
   })
 })
 
+describe('spec-review gate in change detail and cards', () => {
+  const PENDING_REVIEW = {
+    canonical: { state: 'pending' as const, reason: 'review pending' },
+    effective: 'pending' as const,
+    callableReviewer: { reviewer: 'codex' as const, tool: 'subagent_codex', fallback: false },
+    sessionAvailable: true,
+    hostAvailable: true,
+  }
+
+  it('locks artifact content and Apply before current PASS and explains independent review', () => {
+    const tree = ChangeView(changeViewProps({ change: { ...FULL, review: PENDING_REVIEW } }))
+    const text = textOf(tree)
+    expect(text).toContain('review.title')
+    expect(text).toContain('review.locked')
+    expect(text).not.toContain('# Why')
+    expect(typed(tree, 'MarkdownText')).toHaveLength(0)
+    const apply = buttonByText(tree, 'Apply change')
+    expect(apply.props.disabled).toBe(true)
+    expect(apply.props.title).toBe('change.applyNeedsReview')
+    const tasks = (
+      segmented(tree).props.options as Array<{ value: string; disabled?: boolean }>
+    ).find((option) => option.value === 'tasks')
+    expect(tasks?.disabled).toBe(true)
+  })
+
+  it('shows findings and a repair/re-review action while keeping the plan closed', () => {
+    const repaired: string[] = []
+    const findingsReview = {
+      ...PENDING_REVIEW,
+      canonical: {
+        state: 'findings' as const,
+        reason: 'blocking review findings remain',
+        findings: 'Missing rollback path',
+      },
+      effective: 'findings' as const,
+    }
+    const tree = ChangeView(
+      changeViewProps({
+        change: { ...FULL, review: findingsReview },
+        onRepairFindings: () => repaired.push('repair'),
+      }),
+    )
+    const text = textOf(tree)
+    expect(text).toContain('review.findings')
+    expect(text).toContain('Missing rollback path')
+    expect(text).not.toContain('# Why')
+    click(buttonByText(tree, 'review.repair'))
+    expect(repaired).toEqual(['repair'])
+    expect(buttonByText(tree, 'Apply change').props.disabled).toBe(true)
+  })
+
+  it('opens readable tabs and Apply on current PASS', () => {
+    const applied: string[] = []
+    const tree = ChangeView(changeViewProps({ onApply: () => applied.push('apply') }))
+    const text = textOf(tree)
+    expect(text).toContain('review.title')
+    expect(text).toContain('review.pass')
+    expect(text).toContain('review.passCopy')
+    expect(typed(tree, 'MarkdownText')[0]?.props.text).toBe('# Why')
+    const apply = buttonByText(tree, 'Apply change')
+    expect(apply.props.disabled).toBe(false)
+    click(apply)
+    expect(applied).toEqual(['apply'])
+  })
+
+  it('describes Archive instead of Apply once the PASS change is complete', () => {
+    const tree = ChangeView(changeViewProps({ change: COMPLETE }))
+    const text = textOf(tree)
+    expect(text).toContain('review.completeCopy')
+    expect(text).not.toContain('review.passCopy')
+    expect(text).not.toContain('Apply change')
+    expect(text).toContain('Archive')
+  })
+
+  it('repaints an open change and unlocks Apply after an admission invalidation', async () => {
+    let pass = false
+    const fetchMock = vi.fn(async (_url: string) =>
+      response({
+        change: { ...FULL, review: pass ? PASS_REVIEW : PENDING_REVIEW },
+        workspace: 'w',
+        version: pass ? 1 : 0,
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const tab = fakeTab(changeAddress('add-auth'))
+    const body = mount(ChangeBody as never, changeProps({ tab: tab.tab }) as never)
+    body.render()
+    await settle()
+    body.render()
+    const locked = ChangeView(viewProps(body.tree, ChangeView) as never)
+    expect(textOf(locked)).toContain('review.pending')
+    expect(typed(locked, 'MarkdownText')).toHaveLength(0)
+    expect(buttonByText(locked, 'Apply change').props.disabled).toBe(true)
+
+    pass = true
+    notifyAdmissionChanged('s1', 'w')
+    await settle()
+    body.render()
+    const unlocked = ChangeView(viewProps(body.tree, ChangeView) as never)
+    expect(textOf(unlocked)).toContain('review.pass')
+    expect(typed(unlocked, 'MarkdownText')[0]?.props.text).toBe('# Why')
+    expect(buttonByText(unlocked, 'Apply change').props.disabled).toBe(false)
+    expect(
+      fetchMock.mock.calls.some(
+        ([url]) => String(url).includes('session=s1') && String(url).includes('fresh=1'),
+      ),
+    ).toBe(true)
+    body.destroy()
+  })
+
+  it('starts the review workflow from the panel retry action', async () => {
+    const calls: Array<{ url: string; method: string; body?: string }> = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        calls.push({
+          url: String(url),
+          method: init?.method ?? 'GET',
+          ...(typeof init?.body === 'string' ? { body: init.body } : {}),
+        })
+        if (init?.method === 'POST') return response({ ok: true, overlay: 'reviewing' })
+        return response({
+          change: {
+            ...FULL,
+            review: { ...PENDING_REVIEW, overlay: 'unavailable', effective: 'unavailable' },
+          },
+          workspace: 'w',
+          version: 0,
+        })
+      }),
+    )
+    const composer = {
+      draft: '',
+      draftRev: 1,
+      phase: 'plain',
+      attachmentIds: [] as unknown[],
+      occurrences: [] as unknown[],
+    }
+    const writes: string[] = []
+    const submits: string[] = []
+    const facade = {
+      setDraft(text: string) {
+        composer.draft = text
+        composer.draftRev += 1
+        writes.push(text)
+      },
+      state: { getSnapshot: () => ({ ...composer }) },
+      actions: {
+        setDraft(text: string) {
+          facade.setDraft(text)
+        },
+        submit() {
+          submits.push(composer.draft)
+        },
+        captureInsertion: () => ({ draftRev: composer.draftRev }),
+      },
+    }
+    const handoff = createHandoff(
+      { scope: (id: string) => (id === 's1' ? { remote: {} } : undefined) },
+      { input: { for: () => facade } },
+      { openResource: () => {} },
+    )
+    const tab = fakeTab(changeAddress('add-auth'))
+    const body = mount(ChangeBody as never, changeProps({ tab: tab.tab, handoff }) as never)
+    body.render()
+    await settle()
+    body.render()
+    const view = ChangeView(viewProps(body.tree, ChangeView) as never)
+    click(buttonByText(view, 'review.retry') as Found)
+    await settle()
+    expect(
+      calls.some((call) => call.method === 'POST' && call.body?.includes('retry-review')),
+    ).toBe(true)
+    expect(writes).toHaveLength(1)
+    expect(writes[0]).toContain('add-auth')
+    expect(writes[0]).toContain('independent spec review')
+    expect(submits).toEqual([writes[0]])
+    body.destroy()
+  })
+
+  it('does not start a panel retry workflow or reload after the body unmounts', async () => {
+    let resolvePost: ((value: Response) => void) | undefined
+    const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolvePost = resolve
+        })
+      }
+      return Promise.resolve(
+        response({
+          change: {
+            ...FULL,
+            review: { ...PENDING_REVIEW, overlay: 'unavailable', effective: 'unavailable' },
+          },
+          workspace: 'w',
+          version: 0,
+        }),
+      )
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const startReview = vi.fn()
+    const tab = fakeTab(changeAddress('add-auth'))
+    const body = mount(
+      ChangeBody as never,
+      changeProps({
+        tab: tab.tab,
+        handoff: { draft: () => {}, open: () => {}, startReview },
+      }) as never,
+    )
+    body.render()
+    await settle()
+    body.render()
+    click(
+      buttonByText(ChangeView(viewProps(body.tree, ChangeView) as never), 'review.retry') as Found,
+    )
+    await settle()
+    expect(resolvePost).toBeDefined()
+    const callsAfterClick = fetchMock.mock.calls.length
+    body.destroy()
+    resolvePost?.(response({ ok: true, overlay: 'reviewing' }))
+    await settle()
+    expect(startReview).not.toHaveBeenCalled()
+    expect(fetchMock.mock.calls.length).toBe(callsAfterClick)
+  })
+
+  it('does not let a panel retry from a replaced session update it when the POST returns', async () => {
+    let resolvePost: ((value: Response) => void) | undefined
+    const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolvePost = resolve
+        })
+      }
+      return Promise.resolve(
+        response({
+          change: {
+            ...FULL,
+            review: { ...PENDING_REVIEW, overlay: 'unavailable', effective: 'unavailable' },
+          },
+          workspace: 'w',
+          version: 0,
+        }),
+      )
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const startReview = vi.fn()
+    const handoff = { draft: () => {}, open: () => {}, startReview }
+    const tabA = fakeTab(changeAddress('add-auth'))
+    const tabB = fakeTab(changeAddress('add-auth'))
+    const body = mount(
+      ChangeBody as never,
+      changeProps({ tab: tabA.tab, sessionId: 'A', handoff }) as never,
+    )
+    body.render()
+    await settle()
+    body.render()
+    click(
+      buttonByText(ChangeView(viewProps(body.tree, ChangeView) as never), 'review.retry') as Found,
+    )
+    await settle()
+    expect(resolvePost).toBeDefined()
+    body.render(changeProps({ tab: tabB.tab, sessionId: 'B', handoff }) as never)
+    body.render()
+    await settle()
+    body.render()
+    body.render(changeProps({ tab: tabA.tab, sessionId: 'A', handoff }) as never)
+    body.render()
+    await settle()
+    body.render()
+    const callsBeforePost = fetchMock.mock.calls.length
+    resolvePost?.(response({ ok: true, overlay: 'reviewing' }))
+    await settle()
+    body.render()
+    expect(startReview).not.toHaveBeenCalled()
+    expect(fetchMock.mock.calls.length).toBe(callsBeforePost)
+    body.destroy()
+  })
+
+  it('offers draft discussion and retry when the session overlay is unavailable', () => {
+    const actions: string[] = []
+    const unavailableReview = {
+      ...PENDING_REVIEW,
+      overlay: 'unavailable' as const,
+      effective: 'unavailable' as const,
+    }
+    const tree = ChangeView(
+      changeViewProps({
+        change: { ...FULL, review: unavailableReview },
+        onReviewAction: (action) => actions.push(action),
+      }),
+    )
+    const text = textOf(tree)
+    expect(text).toContain('review.unavailable')
+    expect(text).not.toContain('# Why')
+    click(buttonByText(tree, 'review.draft'))
+    click(buttonByText(tree, 'review.retry'))
+    expect(actions).toEqual(['discuss-draft', 'retry-review'])
+    expect(buttonByText(tree, 'Apply change').props.disabled).toBe(true)
+  })
+
+  it('relocks a stale PASS', () => {
+    const staleReview = {
+      ...PENDING_REVIEW,
+      canonical: { state: 'stale' as const, reason: 'plan inputs changed after review' },
+      effective: 'stale' as const,
+    }
+    const tree = ChangeView(changeViewProps({ change: { ...FULL, review: staleReview } }))
+    expect(textOf(tree)).toContain('review.stale')
+    expect(textOf(tree)).not.toContain('# Why')
+    expect(buttonByText(tree, 'Apply change').props.disabled).toBe(true)
+  })
+
+  it('keeps archived changes readable without requiring any recognized review record', () => {
+    for (const review of [undefined, PENDING_REVIEW] as const) {
+      const tree = ChangeView(
+        changeViewProps({
+          change: { ...ARCHIVED, review },
+          artifact: 'proposal',
+        }),
+      )
+      expect(textOf(tree)).not.toContain('review.title')
+      expect(typed(tree, 'MarkdownText')[0]?.props.text).toBe('# Why')
+    }
+  })
+
+  it('disables Apply on cards without current PASS and explains the reason', () => {
+    const pendingRow = row('add-auth', 'in-progress', 4, 12, EMPTY_PRESENCE, {
+      phase: 'planning',
+      review: PENDING_REVIEW,
+    })
+    const tree = RootView(rootProps({ changes: { phase: 'ready', value: listOf([pendingRow]) } }))
+    const card = cardButtons(tree)[0]
+    if (card === undefined) throw new Error('card missing')
+    const apply = typed(card, 'Button').find((node) => node.props.children === 'Apply')
+    expect(apply?.props.disabled).toBe(true)
+    expect(apply?.props.title).toBe('change.applyNeedsReview')
+    const gutter = nodes(card).find((node) => node.props.className === 'dsh-openspec-change-gutter')
+    expect(textOf(gutter)).not.toContain('review.')
+  })
+})
+
 describe('OpenSpec panel data layer', () => {
   it('decodes a legacy list response and derives the missing totals', async () => {
     const fetchMock = vi.fn(async () =>
@@ -1413,6 +1764,10 @@ describe('OpenSpec panel data layer', () => {
       fileAddress('s1', 'openspec/changes/add-auth/proposal.md'),
       fileAddress('s1', 'openspec/changes/add-auth/design.md'),
       fileAddress('s1', 'openspec/changes/add-auth/tasks.md'),
+      fileAddress('s1', 'openspec/changes/add-auth/reviews/spec-review.md'),
+      fileAddress('s1', 'openspec/changes/add-auth/reviews/integration-review.md'),
+      fileAddress('s1', 'openspec/changes/add-auth/reviews'),
+      fileAddress('s1', 'openspec/changes/add-auth/design/approved'),
       fileAddress('s1', 'openspec/changes/add-auth/specs/auth/spec.md'),
       fileAddress('s1', 'openspec/changes/add-auth/specs/identity/auth/spec.md'),
     ])
@@ -1424,6 +1779,10 @@ describe('OpenSpec panel data layer', () => {
       fileAddress('s1', 'openspec/changes/older/proposal.md'),
       fileAddress('s1', 'openspec/changes/older/design.md'),
       fileAddress('s1', 'openspec/changes/older/tasks.md'),
+      fileAddress('s1', 'openspec/changes/older/reviews/spec-review.md'),
+      fileAddress('s1', 'openspec/changes/older/reviews/integration-review.md'),
+      fileAddress('s1', 'openspec/changes/older/reviews'),
+      fileAddress('s1', 'openspec/changes/older/design/approved'),
     ])
     // Archived rows contribute no address.
     expect(changeListWatchAddresses('s1', [ARCHIVED_ROW])).toEqual([])
@@ -1956,6 +2315,25 @@ describe('OpenSpec panel registration', () => {
     expect(fake.locales[0]?.dictionary['phase.archived']).toBe('archived')
     expect(fake.locales[0]?.dictionary).not.toHaveProperty('phase.applying')
     expect(fake.locales[0]?.dictionary).not.toHaveProperty('phase.complete')
+    expect(
+      Object.entries(fake.locales[0]?.dictionary ?? {}).filter(([key]) =>
+        key.startsWith('life.phase.'),
+      ),
+    ).toEqual([
+      ['life.phase.explore', 'Explore'],
+      ['life.phase.propose', 'Propose'],
+      ['life.phase.review', 'Review'],
+      ['life.phase.apply', 'Apply'],
+      ['life.phase.verify', 'Verify'],
+      ['life.phase.complete', 'Complete'],
+      ['life.phase.archive', 'Archive'],
+    ])
+    expect(fake.locales[0]?.dictionary['life.completeStatus']).toBe(
+      'Complete; all tasks and checks are complete. Archive is available.',
+    )
+    expect(fake.locales[0]?.dictionary['life.archivedStatus']).toBe(
+      'Archive complete; the change is read-only.',
+    )
     // The plain task label and the planning action ship in this dictionary, with no review copy.
     expect(fake.locales[0]?.dictionary['change.tasks']).toBe('tasks')
     expect(fake.locales[0]?.dictionary['change.finishPlan']).toBe('Finish plan')
@@ -1986,7 +2364,11 @@ describe('OpenSpec panel registration', () => {
     })
     expect(definition?.guide?.[0]?.title()).toBe('OpenSpec')
     expect(definition?.guide?.[0]?.description?.()).toContain('OpenSpec')
-    expect(fake.injections).toEqual(['sidebar.right.pane.tab', 'plugins.row.config'])
+    expect(fake.injections).toEqual([
+      'sidebar.right.pane.tab',
+      'conversation.input.dock',
+      'plugins.row.config',
+    ])
     expect(fake.slotOptions[0]).toMatchObject({
       name: 'sidebar.right.pane.tab',
       key: OPENSPEC_ID,
@@ -2012,12 +2394,19 @@ describe('OpenSpec panel registration', () => {
     expect(fake.commands).toEqual([])
     expect(fake.locales).toHaveLength(1)
     expect(fake.tabs).toHaveLength(1)
-    expect(fake.bodies).toHaveLength(3)
+    expect(fake.bodies).toHaveLength(4)
     expect(fake.slotOptions.map((option) => option.key)).toEqual([
       OPENSPEC_ID,
+      undefined,
       '@dsh-studio/setup#dsh-studio-openspec',
       '@dsh-studio/plugin-openspec#dsh-studio-openspec',
     ])
+    expect(fake.slotOptions[1]).toMatchObject({
+      name: 'conversation.input.dock',
+      id: OPENSPEC_ID,
+      order: 30,
+      locale: 'dsh-studio-openspec-panel',
+    })
   })
 
   it('registers no command or panel without the right-sidebar services', () => {
@@ -2058,6 +2447,72 @@ describe('OpenSpec panel composer handoff', () => {
     expect(drafts).toEqual(['/openspec-apply-change add-auth'])
     expect(submits).toEqual([])
     expect(() => handoff.draft('closed', applyDraft('add-auth'))).toThrow(/not open/)
+  })
+
+  it('submits a retry prompt only in a free composer and appends it to an occupied draft', async () => {
+    const writes: string[] = []
+    const submits: string[] = []
+    const appended: Array<{ binding: unknown; prompt: string; when: string | undefined }> = []
+    let composer = {
+      draft: '',
+      draftRev: 1,
+      phase: 'plain',
+      attachmentIds: [] as unknown[],
+      occurrences: [] as unknown[],
+    }
+    const facade = {
+      setDraft(text: string) {
+        composer = { ...composer, draft: text, draftRev: composer.draftRev + 1 }
+        writes.push(text)
+      },
+      state: { getSnapshot: () => ({ ...composer }) },
+      actions: {
+        setDraft(text: string) {
+          facade.setDraft(text)
+        },
+        submit() {
+          submits.push(composer.draft)
+        },
+        captureInsertion: () => ({ draftRev: composer.draftRev }),
+      },
+    }
+    const handoff = createHandoff(
+      {
+        scope: (id) => (id === 's1' ? { remote: {} } : undefined),
+        binding: () => 'binding-1',
+      },
+      {
+        input: {
+          for: () => facade,
+          requestDraftInitialization(binding, options) {
+            appended.push({
+              binding,
+              prompt: options.prompt,
+              when: options.whenDraftExists,
+            })
+            composer = {
+              ...composer,
+              draft: `${composer.draft}${options.prompt}`,
+              draftRev: composer.draftRev + 1,
+            }
+            return 'applied'
+          },
+        },
+      },
+      { openResource: () => {} },
+    )
+    handoff.startReview?.('s1', 'run review')
+    await settle()
+    expect(writes).toEqual(['run review'])
+    expect(submits).toEqual(['run review'])
+
+    composer = { ...composer, draft: 'my own notes', draftRev: composer.draftRev + 1 }
+    handoff.startReview?.('s1', 'run review')
+    await settle()
+    expect(appended).toEqual([{ binding: 'binding-1', prompt: '\nrun review', when: 'append' }])
+    expect(submits).toEqual(['run review'])
+    expect(composer.draft).toBe('my own notes\nrun review')
+    expect(writes).toEqual(['run review'])
   })
 
   it('fills the exact explore and propose drafts from the mounted root without submitting', async () => {
@@ -5019,6 +5474,7 @@ describe('OpenSpec panel snapshot paint', () => {
         presence: { proposal: true, design: true, tasks: true, specs: 1 },
         taskFilePaths: ['openspec/changes/add-auth/tasks.md'],
         initial: 'proposal',
+        review: PASS_REVIEW,
         ...overrides,
       },
       pending: ['bodies', 'deltas', 'tasks', 'commit'],
@@ -5082,6 +5538,7 @@ describe('OpenSpec panel snapshot paint', () => {
         initial: 'proposal',
         workspace,
         version: 0,
+        review: PASS_REVIEW,
       },
       pending: ['bodies', 'commit'],
       parts: true,
@@ -6236,6 +6693,7 @@ describe('OpenSpec panel snapshot paint', () => {
         presence: { proposal: true, design: false, tasks: false, specs: 0 },
         taskFilePaths: [],
         initial: 'proposal',
+        review: PASS_REVIEW,
       },
       pending: ['bodies', 'deltas', 'tasks', 'commit'],
       parts: true,
@@ -6523,6 +6981,7 @@ describe('OpenSpec panel snapshot paint', () => {
         modified: '2026-11-05T14:03:00',
         presence: { proposal: true, design: true, tasks: true, specs: 1 },
         initial: requested === 'design' ? 'design' : 'proposal',
+        review: PASS_REVIEW,
       },
       pending: ['bodies', 'deltas', 'tasks', 'commit'],
       parts: true,
@@ -6890,6 +7349,7 @@ describe('OpenSpec panel snapshot paint', () => {
                 modified: saved ? '2026-11-05T15:20:00' : '2026-11-05T14:03:00',
                 presence: { proposal: true, design: false, tasks: false, specs: 0 },
                 initial: 'tasks',
+                review: PASS_REVIEW,
               },
               pending: saved
                 ? ['bodies', 'deltas', 'tasks', 'commit', 'progress']
@@ -7054,7 +7514,8 @@ describe('OpenSpec change view', () => {
     const design = options.find((option) => option.value === 'design')
     expect(design?.disabled).toBe(true)
     expect(design?.title).toBe('Not written yet.')
-    expect(design?.label).toContain('Not written yet.')
+    expect(design?.label).toBe('Design')
+    expect(textOf(tree)).toContain('Design: Not written yet.')
     // A disabled option cannot be selected; the view also refuses a keyboard
     // change that lands on a missing artifact kind.
     ;(tabControl(tree).props.onChange as (value: string) => void)('design')
@@ -8135,7 +8596,7 @@ describe('OpenSpec live observation', () => {
       ...changeListDirectoryAddresses('s1', [activeRow]),
     ]
     expect(addresses).toEqual(expected)
-    expect(addresses).toHaveLength(7)
+    expect(addresses).toHaveLength(11)
     expect(addresses).toContain(fileAddress('s1', 'openspec/changes'))
     expect(addresses).toContain(fileAddress('s1', 'openspec/changes/add-auth/specs'))
     expect(addresses).not.toContain(
@@ -8237,7 +8698,7 @@ describe('OpenSpec live observation', () => {
       // The list is re-reading; the observation and its shown rows stay mounted.
       body.render()
       expect(observationOf(body.tree).props.rows).toEqual([activeRow])
-      expect(watchesOf(mounted.tree)).toHaveLength(6)
+      expect(watchesOf(mounted.tree)).toHaveLength(10)
       await settle()
       body.render()
       expect(fetchMock).toHaveBeenCalledTimes(2)
@@ -8818,7 +9279,7 @@ describe('OpenSpec live observation', () => {
       body.render()
       expect(fetchMock).toHaveBeenCalledTimes(1)
       const addresses = watchesOf(body.tree).map((node) => node.props.address as string)
-      expect(addresses).toHaveLength(4)
+      expect(addresses).toHaveLength(8)
       const watches = new Map<string, WatchMount>()
 
       // Every address but the last settles without a check: the batch is open.
@@ -9432,6 +9893,10 @@ describe('OpenSpec live observation', () => {
         'openspec/changes/add-auth/proposal.md',
         'openspec/changes/add-auth/design.md',
         'openspec/changes/add-auth/tasks.md',
+        'openspec/changes/add-auth/reviews/spec-review.md',
+        'openspec/changes/add-auth/reviews/integration-review.md',
+        'openspec/changes/add-auth/reviews',
+        'openspec/changes/add-auth/design/approved',
         'openspec/changes/add-auth/specs/auth/spec.md',
         'openspec/changes/add-auth/specs/billing/spec.md',
         'openspec/changes/add-auth/specs',

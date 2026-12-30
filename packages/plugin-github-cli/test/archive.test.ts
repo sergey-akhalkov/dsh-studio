@@ -13,7 +13,7 @@ function patchZipDeclaredSize(zip: Uint8Array, size: number): Uint8Array {
   const view = new DataView(copy.buffer, copy.byteOffset, copy.byteLength)
   for (let offset = 0; offset + 30 <= copy.length; offset++) {
     const signature = view.getUint32(offset, true)
-    if (signature === 0x04034b50) view.setUint32(offset + 24, size, true)
+    if (signature === 0x04034b50) view.setUint32(offset + 22, size, true)
     if (signature === 0x02014b50) view.setUint32(offset + 24, size, true)
   }
   return copy
@@ -107,7 +107,12 @@ describe('GitHub CLI archive extraction', () => {
     expect(() =>
       extractGhArchive('gh_1.0.0_windows_amd64.zip', new Uint8Array(MAX_ARCHIVE_BYTES + 1)),
     ).toThrow('size limit')
-    const huge = patchZipDeclaredSize(makeGhZip('x'), MAX_UNPACKED_BYTES + 1)
+    // fflate 0.8.4 rejects declared sizes above its DEFLATE bound before the filter
+    // runs, so a stored entry supplies the compressed bytes that bound requires.
+    const huge = patchZipDeclaredSize(
+      zipSync({ 'bin/gh.exe': new Uint8Array(300_000) }, { level: 0 }),
+      MAX_UNPACKED_BYTES + 1,
+    )
     expect(() => extractGhArchive('gh_1.0.0_windows_amd64.zip', huge)).toThrow('unpacked size')
     const many: Record<string, Uint8Array> = {}
     for (let index = 0; index <= MAX_ARCHIVE_ENTRIES; index++) many[`f${index}`] = new Uint8Array(0)

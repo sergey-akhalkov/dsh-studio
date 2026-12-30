@@ -183,8 +183,7 @@ function normalizeRecoveryRun(entry: Record<string, unknown>): Record<string, un
 }
 
 type RunsRead =
-  | { readonly ok: true; readonly runs: unknown[] }
-  | { readonly ok: false; readonly reason: string }
+  { readonly ok: true; readonly runs: unknown[] } | { readonly ok: false; readonly reason: string }
 
 type CloseoutStatusRead =
   | { readonly ok: true; readonly kind: 'none' | 'success' }

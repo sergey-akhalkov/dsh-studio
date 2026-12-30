@@ -25,6 +25,7 @@ import {
   planningRoot,
   proposalSummary,
   purposeSection,
+  type ReviewView,
   readGitLog,
   readWorkspaceChangeRows,
   requireSafeCliName,
@@ -108,6 +109,7 @@ export interface WorkspaceChangeDetail {
   readonly initial?: ChangeArtifactKind
   /** Task files the local walk found; their bodies may still be deferred. */
   readonly taskFilePaths?: readonly string[]
+  readonly review?: ReviewView
 }
 
 /** The header and file artifacts of one change, before its named CLI reads. */
@@ -859,10 +861,11 @@ async function readChangeHeader(
     allBodies ? 'all' : first,
     archived,
   )
+  const review = archived ? undefined : await options.reviewOf?.(workspace, name, false)
   return {
     name: row.name,
     status: row.status,
-    phase: changePhase({ ...row, archived }),
+    phase: changePhase({ ...row, archived, reviewState: review?.canonical.state }),
     completedTasks: row.completedTasks,
     totalTasks: row.totalTasks,
     archived,
@@ -879,6 +882,7 @@ async function readChangeHeader(
     initial: first,
     taskFilePaths: taskFacts.map((fact) => workspaceRelative(workspace, fact.path)),
     ...(loaded.deltas === undefined ? {} : { deltas: loaded.deltas }),
+    ...(review === undefined ? {} : { review }),
   }
 }
 

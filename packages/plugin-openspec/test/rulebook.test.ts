@@ -47,6 +47,10 @@ describe('OpenSpec rulebook', () => {
       'approved states/flows and decision are handed off to Propose/Update for tracked capture',
     )
     expect(explore?.notes.join('\n')).toContain('Explore writes no OpenSpec artifacts')
+    expect(explore?.notes.join('\n')).toContain(
+      'Accepting change creation loads openspec-propose and its complete planning workflow',
+    )
+    expect(explore?.notes.join('\n')).toContain('references/create-change.md is not terminal')
     const propose = rulebook.workflows.find((workflow) => workflow.id === 'propose')
     expect(propose?.custom).toBe(true)
     expect(propose?.instructions).toContain('delivery guidance')
@@ -70,6 +74,19 @@ describe('OpenSpec rulebook', () => {
     expect(propose?.instructions).toContain('current target branch')
     expect(propose?.instructions).toContain('verifying no merge conflicts')
     expect(propose?.instructions).toContain('never merged by an agent')
+    expect(propose?.instructions).toContain('plan-only PR after current spec-review PASS')
+    expect(propose?.instructions).toContain('human owner merge before Apply')
+    expect(propose?.instructions).toContain('agents never merge')
+    expect(propose?.instructions).toContain('complete plan before any handoff or implementation')
+    expect(propose?.instructions).toContain(
+      'no plan handoff without current independent spec-review PASS',
+    )
+    expect(propose?.instructions).toContain('reviewer-neutral route and fallback')
+    expect(propose?.instructions).toContain('unavailable draft-discussion rule')
+    expect(propose?.notes.join('\n')).toContain(
+      'Host review gate withholds plan text and refuses implementation until current spec-review PASS',
+    )
+    expect(propose?.notes.join('\n')).toContain('A local GIF path is not an attachment')
     const update = rulebook.workflows.find((workflow) => workflow.id === 'update')
     expect(update?.label).toBe('Update')
     expect(update?.skill).toBe('openspec-update-change')
@@ -105,6 +122,12 @@ describe('OpenSpec rulebook', () => {
       'final rendered/interaction comparison against the approved prototype',
     )
     expect(apply?.instructions).toContain('never merged by an agent')
+    expect(apply?.instructions).toContain('separate implementation PR after integration PASS')
+    expect(apply?.instructions).toContain('human owner merge before Archive')
+    expect(apply?.instructions).toContain('agents never merge')
+    expect(apply?.instructions).toContain('current spec-review PASS before implementation')
+    expect(apply?.instructions).toContain('reviewer-neutral route and fallback')
+    expect(apply?.instructions).toContain('unavailable draft-discussion rule')
     for (const workflow of [propose, apply]) {
       expect(workflow?.instructions).toContain('recorded journey and three-variant selection')
       expect(workflow?.instructions).toContain(
@@ -124,6 +147,10 @@ describe('OpenSpec rulebook', () => {
       )
     }
     expect(apply?.notes.join(' ')).toContain('does not consult review records or a whole-spec PASS')
+    expect(apply?.notes.join('\n')).toContain(
+      'Host review gate refuses managed implementation writes without current spec-review PASS',
+    )
+    expect(apply?.notes.join('\n')).toContain('A local GIF path is not an attachment')
   })
 
   it('includes the additive Host-backed reviewer view in the rulebook', () => {

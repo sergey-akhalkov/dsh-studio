@@ -1179,8 +1179,7 @@ export interface Prerequisites {
 
 /** One preflight failure and its one-line remedy. */
 export type PreflightResult =
-  | { ok: true; prerequisites: Prerequisites }
-  | { ok: false; remedy: string }
+  { ok: true; prerequisites: Prerequisites } | { ok: false; remedy: string }
 
 /** One failed prerequisite check. */
 type CheckResult = { ok: true; repository: string } | { ok: false; remedy: string }

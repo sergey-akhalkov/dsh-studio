@@ -1,3 +1,21 @@
+/**
+ * Run a derived read at one stable workspace version. A version advance while
+ * the read runs makes the value unpaintable, so rerun against the new version
+ * instead of labelling stale data with a newer version.
+ */
+export async function readStable(reads, workspace, run, fresh, maxAttempts = 5) {
+    let useFresh = fresh;
+    for (let attempt = 0;; attempt += 1) {
+        const version = reads.versionOf(workspace);
+        const value = await run(useFresh);
+        if (reads.versionOf(workspace) === version)
+            return { version, value };
+        if (attempt >= maxAttempts - 1) {
+            throw new Error('The workspace kept changing while the read was being refreshed.');
+        }
+        useFresh = false;
+    }
+}
 /** Most workspaces whose reads stay retained; the least recently used is dropped. */
 export const WORKSPACE_READ_MAX = 32;
 /** Most named reads retained per workspace; every name keeps one current value. */

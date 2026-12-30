@@ -33,12 +33,7 @@ export type CredentialSource = 'keyring' | 'plaintext' | 'environment' | 'other'
 export type AuthVerification = 'valid' | 'invalid' | 'network-error' | 'unknown'
 
 export type AuthenticationState =
-  | 'authenticated'
-  | 'unauthenticated'
-  | 'invalid'
-  | 'network-error'
-  | 'unknown'
-  | 'unavailable'
+  'authenticated' | 'unauthenticated' | 'invalid' | 'network-error' | 'unknown' | 'unavailable'
 
 export interface AuthAccount {
   host: string

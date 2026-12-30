@@ -1,0 +1,406 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenSpec life line — фазы работы</title>
+<style>
+  :root {
+    --base: #111113; --sidebar: #1b1b1b; --panel: #151517; --card: #232323; --bubble: #28272a;
+    --border: #353539; --soft: #2b2b2f; --text: #ececec; --text2: #a7a7ad; --text3: #7c7c84;
+    --blue: #7c9cff; --blue-bg: rgba(124,156,255,.12); --green: #55d49a; --green-bg: rgba(85,212,154,.11);
+    --amber: #e9bb68; --amber-bg: rgba(233,187,104,.11); --red: #f07b7b; --red-bg: rgba(240,123,123,.12);
+    --font: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #0c0c0e; color: var(--text); font-family: var(--font); }
+  button, textarea { font: inherit; } button { cursor: pointer; }
+  button:focus-visible, textarea:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+  .demo-bar { height: 44px; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 0 18px; background: #18181b; border-bottom: 1px solid #2d2d31; font-size: 12px; color: var(--text2); }
+  .demo-id { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+  .demo-id strong { color: var(--text); font-size: 12px; font-weight: 600; }
+  .demo-kicker { font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: #8b8b93; }
+  .demo-states { display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
+  .demo-states button { border: 1px solid transparent; background: transparent; color: var(--text2); border-radius: 7px; padding: 5px 8px; font-size: 11.5px; }
+  .demo-states button:hover { background: #242428; color: var(--text); }
+  .demo-states button[aria-pressed="true"] { background: #2c2c31; border-color: #3d3d44; color: var(--text); }
+  .app { height: calc(100vh - 44px); min-height: 720px; display: grid; grid-template-columns: 184px minmax(280px, 1fr) 492px; background: var(--base); }
+  .sidebar { background: var(--sidebar); border-right: 1px solid var(--soft); padding: 16px 10px; display: flex; flex-direction: column; gap: 14px; }
+  .brand { display: flex; align-items: center; gap: 8px; padding: 2px 8px 8px; font-size: 15px; font-weight: 650; }
+  .brand-mark { width: 22px; height: 22px; border-radius: 6px; background: linear-gradient(135deg,#ffffff,#bcbcbc); display: grid; place-items: center; color: #1a1a1c; font-size: 12px; font-weight: 800; }
+  .new-session { width: 100%; border: 1px solid #3a3a40; background: #28282b; color: var(--text); border-radius: 8px; padding: 9px 10px; text-align: left; font-size: 13px; }
+  .side-label { font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: var(--text3); padding: 4px 8px 0; }
+  .side-list { display: flex; flex-direction: column; gap: 3px; margin: 0; padding: 0; list-style: none; }
+  .side-item { padding: 8px; border-radius: 7px; color: var(--text2); font-size: 12.5px; display: flex; align-items: center; gap: 8px; }
+  .side-item.active { background: #2a2a2e; color: var(--text); }
+  .side-dot { width: 7px; height: 7px; border-radius: 50%; border: 1px solid #6b6b74; }
+  .side-item.active .side-dot { border-color: var(--blue); background: var(--blue); }
+  .side-foot { margin-top: auto; padding: 8px; font-size: 11px; color: var(--text3); border-top: 1px solid var(--soft); }
+  .main { display: flex; flex-direction: column; min-width: 0; background: #131315; }
+  .topbar { height: 50px; flex: 0 0 auto; display: flex; align-items: center; gap: 18px; padding: 0 20px; border-bottom: 1px solid var(--soft); }
+  .top-title { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tab { font-size: 12px; color: var(--text3); padding: 16px 0 14px; border-bottom: 2px solid transparent; }
+  .tab.active { color: var(--text); border-color: var(--blue); }
+  .chat { flex: 1 1 auto; overflow: auto; padding: 22px 22px 16px; display: flex; flex-direction: column; gap: 16px; }
+  .msg-user { align-self: flex-end; max-width: 88%; background: var(--bubble); border: 1px solid #343438; border-radius: 13px 13px 4px 13px; padding: 10px 13px; font-size: 13px; line-height: 1.5; }
+  .msg-assistant { font-size: 13px; line-height: 1.55; color: #dedee2; }
+  .assistant-head { display: flex; align-items: center; gap: 8px; color: var(--text2); font-size: 12px; margin-bottom: 7px; }
+  .spark { color: var(--blue); }
+  .card-copy { margin: 0; font-size: 12.5px; color: var(--text2); line-height: 1.55; }
+  .banner { border: 1px solid var(--border); background: #1c1c20; border-radius: 9px; padding: 11px 12px; font-size: 12.5px; line-height: 1.5; color: #d6d6dc; }
+  .banner.warn { border-color: rgba(233,187,104,.4); background: rgba(233,187,104,.07); color: #efd6a6; }
+  .banner.good { border-color: rgba(85,212,154,.35); background: rgba(85,212,154,.06); color: #c9efdd; }
+  .banner.bad { border-color: rgba(240,123,123,.35); background: rgba(240,123,123,.06); color: #f2d0d0; }
+  .draft-reply { border: 1px solid rgba(233,187,104,.28); background: #1c1b19; border-radius: 10px; padding: 11px 13px; font-size: 13px; line-height: 1.55; color: #d9d2c5; }
+  .lifecycle-wrap { flex: 0 0 auto; padding: 0 18px 6px; }
+  .lifecycle { border: 1px solid var(--border); background: linear-gradient(90deg, #1d1d20, #1a1a1d); border-radius: 11px; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+  .lifecycle.pass { border-color: rgba(85,212,154,.34); background: linear-gradient(90deg, rgba(85,212,154,.08), #191b1a); }
+  .lifecycle.bad { border-color: rgba(240,123,123,.34); background: linear-gradient(90deg, rgba(240,123,123,.07), #1c191a); }
+  .lifecycle.warn { border-color: rgba(233,187,104,.36); background: linear-gradient(90deg, rgba(233,187,104,.07), #1c1a18); }
+  .lifecycle-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .lifecycle-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+  .os-badge { display: inline-flex; align-items: center; gap: 5px; border: 1px solid rgba(124,156,255,.35); background: rgba(124,156,255,.09); color: #cdd8ff; border-radius: 6px; padding: 2px 6px; font-size: 10.5px; font-weight: 600; letter-spacing: .02em; white-space: nowrap; }
+  .lifecycle-context { font-size: 12px; color: var(--text); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .lifecycle-title { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 600; color: var(--text2); }
+  .lifecycle-status { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+  .lifecycle-status-text { margin: 0; font-size: 11.5px; line-height: 1.42; color: var(--text2); min-width: 0; }
+  .lifecycle-status-text strong { color: var(--text); font-weight: 600; }
+  .lifecycle-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; flex: 0 0 auto; }
+  .lifecycle-steps { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+  .gstep { display: inline-flex; align-items: center; gap: 5px; border: 1px solid #38383e; border-radius: 99px; padding: 3px 7px; font-size: 10.5px; color: var(--text3); white-space: nowrap; }
+  .gstep.done { color: #b9e8d3; border-color: rgba(85,212,154,.3); background: rgba(85,212,154,.06); }
+  .gstep.active { color: #cdd8ff; border-color: rgba(124,156,255,.42); background: rgba(124,156,255,.09); font-weight: 600; }
+  .gstep.bad { color: #f1cccc; border-color: rgba(240,123,123,.34); background: rgba(240,123,123,.06); }
+  .gstep.warn { color: #ecd3a1; border-color: rgba(233,187,104,.34); background: rgba(233,187,104,.06); }
+  .gstep .mark { width: 13px; height: 13px; display: grid; place-items: center; border-radius: 50%; border: 1px solid currentColor; font-size: 8.5px; line-height: 1; }
+  .gstep .mark .spinner { width: 9px; height: 9px; border-width: 1.5px; }
+  .gstep-arrow { color: #55555f; font-size: 10px; }
+  .pill { display: inline-flex; align-items: center; gap: 5px; border-radius: 99px; padding: 3px 8px; font-size: 11px; line-height: 1.25; border: 1px solid transparent; white-space: nowrap; }
+  .pill.blue { color: var(--blue); background: var(--blue-bg); border-color: rgba(124,156,255,.22); }
+  .pill.green { color: var(--green); background: var(--green-bg); border-color: rgba(85,212,154,.22); }
+  .pill.amber { color: var(--amber); background: var(--amber-bg); border-color: rgba(233,187,104,.22); }
+  .pill.red { color: var(--red); background: var(--red-bg); border-color: rgba(240,123,123,.22); }
+  .btn { border: 1px solid #414148; background: #2b2b2f; color: var(--text); border-radius: 7px; padding: 6px 10px; font-size: 11.5px; line-height: 1.25; }
+  .btn:hover { background: #35353a; } .btn.primary { border-color: #7f9dff; background: #3c5ce2; color: #fff; } .btn.primary:hover { background: #4a6af0; }
+  .btn.ghost { background: transparent; color: var(--text2); } .btn.ghost:hover { background: #252529; color: var(--text); }
+  .btn:disabled { opacity: .42; cursor: not-allowed; }
+  .composer { flex: 0 0 auto; padding: 10px 18px 12px; }
+  .composer-box { border: 1px solid #3a3a40; background: #19191c; border-radius: 12px; padding: 10px 10px 9px 13px; display: flex; align-items: flex-end; gap: 8px; }
+  .composer textarea { flex: 1 1 auto; resize: none; border: 0; background: transparent; color: var(--text); font-size: 13px; line-height: 1.45; outline: none; min-height: 22px; }
+  .composer textarea::placeholder { color: var(--text3); }
+  .send { width: 29px; height: 29px; border-radius: 50%; border: 0; display: grid; place-items: center; background: #3d5fe6; color: #fff; font-size: 15px; flex: 0 0 auto; }
+  .send:disabled { background: #2c2c31; color: #6f6f77; }
+  .composer-hint { color: var(--text3); font-size: 11px; padding: 7px 4px 0; }
+  .timeline-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; border-top: 1px solid var(--soft); margin-top: 8px; padding: 7px 3px 0; color: var(--text3); font-size: 10.5px; }
+  .timeline-meta { display: flex; gap: 12px; flex-wrap: wrap; }
+  .spinner { width: 11px; height: 11px; border: 1.5px solid rgba(124,156,255,.25); border-top-color: var(--blue); border-radius: 50%; animation: spin 1s linear infinite; display: inline-block; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
+  .rightbar { background: var(--panel); border-left: 1px solid var(--soft); display: flex; flex-direction: column; min-height: 0; }
+  .panel-head { display: flex; align-items: center; justify-content: space-between; height: 50px; flex: 0 0 auto; padding: 0 18px; border-bottom: 1px solid var(--soft); }
+  .panel-title { font-size: 13px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  .panel-title .mini { color: var(--text3); font-size: 11px; font-weight: 400; }
+  .panel-close { color: var(--text3); font-size: 17px; background: transparent; border: 0; }
+  .panel-body { padding: 16px 18px 22px; overflow: auto; display: flex; flex-direction: column; gap: 14px; }
+  .change-head h2 { margin: 0; font-size: 16px; line-height: 1.35; font-weight: 650; word-break: break-word; }
+  .change-head p { margin: 6px 0 0; font-size: 12.5px; line-height: 1.5; color: var(--text2); }
+  .meta-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+  .gate { border: 1px solid var(--border); border-radius: 10px; background: var(--card); overflow: hidden; }
+  .gate-head { padding: 12px 14px; display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; border-bottom: 1px solid #303034; }
+  .gate-head h3 { margin: 0; font-size: 13px; font-weight: 650; }
+  .gate-head p { margin: 3px 0 0; font-size: 11.5px; line-height: 1.4; color: var(--text2); }
+  .steps { margin: 0; padding: 12px 14px; list-style: none; display: flex; flex-direction: column; gap: 10px; }
+  .step { display: flex; align-items: flex-start; gap: 9px; font-size: 12px; line-height: 1.4; color: var(--text3); }
+  .step .mark { width: 17px; height: 17px; flex: 0 0 auto; border-radius: 50%; display: grid; place-items: center; font-size: 10px; border: 1px solid #494950; color: var(--text3); margin-top: 1px; }
+  .step.done { color: var(--text2); } .step.done .mark { border-color: rgba(85,212,154,.45); color: var(--green); background: var(--green-bg); }
+  .step.active { color: var(--text); } .step.active .mark { border-color: rgba(124,156,255,.6); color: var(--blue); background: var(--blue-bg); }
+  .step.bad { color: #f1d3d3; } .step.bad .mark { border-color: rgba(240,123,123,.55); color: var(--red); background: var(--red-bg); }
+  .step.warn { color: #efd6a6; } .step.warn .mark { border-color: rgba(233,187,104,.55); color: var(--amber); background: var(--amber-bg); }
+  .step strong { display: block; font-weight: 600; font-size: 12.5px; }
+  .step span.sub { display: block; margin-top: 1px; color: var(--text2); font-size: 11.5px; }
+  .gate-actions { display: flex; flex-wrap: wrap; gap: 8px; padding: 11px 14px; border-top: 1px solid #303034; background: #202023; }
+  .findings { margin: 0; padding: 0 14px 12px; list-style: none; display: flex; flex-direction: column; gap: 9px; }
+  .finding { border-left: 2px solid #dd6f6f; padding-left: 10px; font-size: 12px; line-height: 1.45; color: var(--text2); }
+  .finding strong { display: block; color: #f2dede; font-weight: 600; margin-bottom: 2px; }
+  .locked-preview { border: 1px dashed #414148; border-radius: 10px; background: #18181b; padding: 14px; }
+  .lock-title { display: flex; align-items: center; gap: 8px; font-size: 12.5px; font-weight: 600; color: var(--text); }
+  .lock-copy { margin: 5px 0 0; font-size: 11.5px; line-height: 1.45; color: var(--text3); }
+  .blur-lines { display: flex; flex-direction: column; gap: 7px; margin-top: 12px; }
+  .blur-line { height: 8px; border-radius: 3px; background: #303034; opacity: .75; }
+  .blur-line:nth-child(2) { width: 82%; } .blur-line:nth-child(3) { width: 64%; } .blur-line:nth-child(4) { width: 73%; }
+  .doc-tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--soft); margin-top: 2px; overflow-x: auto; }
+  .doc-tab { border: 0; background: transparent; color: var(--text3); padding: 8px 9px 7px; font-size: 11.5px; border-bottom: 2px solid transparent; white-space: nowrap; }
+  .doc-tab:hover:not(:disabled) { color: var(--text); }
+  .doc-tab.active { color: var(--text); border-color: var(--blue); }
+  .doc-tab:disabled { cursor: not-allowed; color: #61616a; }
+  .doc-body { border: 1px solid var(--border); border-radius: 9px; background: #1b1b1e; padding: 13px 14px; font-size: 12px; line-height: 1.55; color: var(--text2); }
+  .doc-body h4 { margin: 0 0 7px; font-size: 12.5px; color: var(--text); font-weight: 650; }
+  .doc-body ul { margin: 6px 0 0; padding-left: 17px; } .doc-body li { margin: 3px 0; }
+  .doc-body code { font-family: Consolas, monospace; font-size: 11px; color: #c6d2ff; }
+  .task-progress { height: 4px; border-radius: 99px; background: #303034; overflow: hidden; margin-top: 10px; }
+  .task-progress span { display: block; height: 100%; width: 33%; background: var(--green); border-radius: inherit; }
+  .empty-panel { border: 1px dashed #3b3b42; border-radius: 10px; padding: 18px 16px; color: var(--text2); font-size: 12.5px; line-height: 1.55; }
+  .empty-panel h3 { margin: 0 0 7px; font-size: 13px; color: var(--text); font-weight: 650; }
+  .phase-list { margin: 10px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 8px; }
+  .phase-list li { display: flex; gap: 8px; align-items: flex-start; }
+  .phase-list b { color: var(--text); font-weight: 600; }
+  .phase-list .num { width: 18px; height: 18px; flex: 0 0 auto; border: 1px solid #4a4a52; border-radius: 50%; display: grid; place-items: center; font-size: 10px; margin-top: 1px; color: var(--text3); }
+  .panel-note { font-size: 11px; line-height: 1.45; color: var(--text3); padding: 0 2px; }
+  .toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: #f3f3f5; color: #161618; border-radius: 8px; padding: 10px 14px; font-size: 12px; box-shadow: 0 10px 28px rgba(0,0,0,.4); display: none; z-index: 5; }
+  .toast.show { display: block; }
+  @media (max-width: 1240px) { .app { grid-template-columns: 154px minmax(260px, 1fr) 440px; } }
+</style>
+</head>
+<body>
+<div class="demo-bar">
+  <div class="demo-id"><span class="demo-kicker">Прототип E · демо-данные</span><strong>OpenSpec life line</strong></div>
+  <div class="demo-states" role="group" aria-label="Состояния демо">
+    <button data-set="explore" aria-pressed="false">Explore</button>
+    <button data-set="planning" aria-pressed="false">План</button>
+    <button data-set="reviewing" aria-pressed="false">Ревью</button>
+    <button data-set="findings" aria-pressed="false">FINDINGS</button>
+    <button data-set="ready" aria-pressed="false">PASS</button>
+    <button data-set="applying" aria-pressed="false">Реализация</button>
+    <button data-set="complete" aria-pressed="false">Готово</button>
+    <button data-set="unavailable" aria-pressed="false">Ревью недоступно</button>
+  </div>
+</div>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand"><span class="brand-mark">D</span><span>deepseek</span></div>
+    <button class="new-session">＋ Новая сессия</button>
+    <div class="side-label">Сессии</div>
+    <ul class="side-list">
+      <li class="side-item active"><span class="side-dot"></span>rework-hindsight</li>
+      <li class="side-item"><span class="side-dot"></span>Telegram bridge</li>
+      <li class="side-item"><span class="side-dot"></span>Release notes</li>
+    </ul>
+    <div class="side-foot">dsh-setup · рабочий каталог</div>
+  </aside>
+  <main class="main">
+    <header class="topbar"><span class="top-title">rework-hindsight-cluster-memory</span><span class="tab active">Chat</span><span class="tab">Trajectory</span></header>
+    <section class="chat" id="chat" aria-live="polite"></section>
+    <div class="lifecycle-wrap" id="lifecycle-wrap"></div>
+    <footer class="composer">
+      <div class="composer-box"><textarea id="composer" rows="1" aria-label="Сообщение">Подготовь изменение rework-hindsight-cluster-memory.</textarea><button class="send" id="send" aria-label="Отправить">↑</button></div>
+      <div class="composer-hint" id="hint">План откроется в панели OpenSpec только после PASS.</div>
+      <div class="timeline-foot" aria-hidden="true"><span>Таймлайн сессии</span><span class="timeline-meta"><span>1 turns · 50 steps</span><span>279 tok/s</span></span></div>
+    </footer>
+  </main>
+  <aside class="rightbar" aria-label="Панель OpenSpec">
+    <div class="panel-head"><div class="panel-title">OpenSpec <span class="mini">Changes / change</span></div><button class="panel-close" aria-label="Закрыть панель">×</button></div>
+    <div class="panel-body" id="panel"></div>
+  </aside>
+</div>
+<div class="toast" id="toast" role="status"></div>
+
+<script>
+  const name = 'rework-hindsight-cluster-memory';
+  const buttons = [...document.querySelectorAll('[data-set]')];
+  const chat = document.getElementById('chat');
+  const panel = document.getElementById('panel');
+  const lifecycleWrap = document.getElementById('lifecycle-wrap');
+  const composer = document.getElementById('composer');
+  const send = document.getElementById('send');
+  const hint = document.getElementById('hint');
+  const toast = document.getElementById('toast');
+  let current = 'explore';
+  let activeTab = 'proposal';
+  let draftMessages = [];
+  let toastTimer;
+
+  const phases = ['Разбор', 'План', 'Ревью', 'Реализация', 'Проверка', 'Готово'];
+
+  function notify(text) { toast.textContent = text; toast.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => toast.classList.remove('show'), 2600); }
+  function pill(kind, text) { return `<span class="pill ${kind}">${text}</span>`; }
+  function user(text) { return `<div class="msg-user">${text}</div>`; }
+  function assistant(html, label = 'DeepSeek') { return `<div class="msg-assistant"><div class="assistant-head"><span class="spark">✧</span><span>${label}</span></div>${html}</div>`; }
+
+  function chatFor(state) {
+    if (state === 'explore') return user('/openspec-explore Переделать общую память Hindsight для кластера из 1–3 ПК.') + assistant('<p class="card-copy">Разбираю задачу и границы. Изменение ещё не создано: сначала поймём, что именно нужно, а затем соберём полный план. Жизненный цикл OpenSpec виден внизу чата.</p>');
+    if (state === 'planning') return user('Создавай изменение') + assistant('<p class="card-copy">Собираю полный план: proposal, design, delta-спецификации и tasks. Пока не показываю его и не начинаю реализацию.</p>');
+    if (state === 'reviewing') return user('Создавай изменение') + assistant('<p class="card-copy">Полный план собран. Запускаю независимое ревью — до PASS план скрыт, Apply закрыт.</p>');
+    if (state === 'findings') return user('Создавай изменение') + assistant('<div class="banner bad"><strong>Ревьюер вернул замечания.</strong> План остаётся закрыт. Подробности и исправления — в панели OpenSpec справа.</div>');
+    if (state === 'ready') return user('Создавай изменение') + assistant('<div class="banner good"><strong>PASS получен.</strong> План проверен и открыт в панели OpenSpec справа; можно начинать реализацию.</div>');
+    if (state === 'applying') return user('Создавай изменение') + assistant('<p class="card-copy">Идёт реализация: 4 из 12 задач. План проверен, допуск открыт; дальше — проверка результата.</p>');
+    if (state === 'complete') return user('Создавай изменение') + assistant('<div class="banner good"><strong>Всё проверено.</strong> Задачи и проверки завершены; изменение готово к сдаче.</div>');
+    if (state === 'cancelled') return user('Создавай изменение') + assistant('<div class="banner warn"><strong>Ревью отменено.</strong> План остался черновиком и не показан как готовый.</div>');
+    if (state === 'unavailable') return user('Создавай изменение') + assistant('<div class="banner warn"><strong>Ревью не завершено.</strong> Независимый ревьюер недоступен, поэтому план не показан и реализация закрыта. Можно обсудить черновик.</div>');
+    if (state === 'draft') {
+      const extra = draftMessages.map((item) => item.role === 'user' ? user(item.text) : assistant(`<div class="draft-reply">${item.text}</div>`, 'DeepSeek · обсуждение черновика')).join('');
+      return `<div class="banner warn"><strong>Черновик · ревью не завершено.</strong> Обсуждаем решения; это не допуск к показу плана или реализации.</div>` + user('Создавай изменение') + assistant('<p class="card-copy">Могу обсудить черновик. Полный план и Apply остаются закрыты до PASS.</p>') + extra;
+    }
+    return '';
+  }
+
+  function docBody(tab, state) {
+    if (tab === 'proposal') return '<h4>Proposal · Why</h4><p>Изменение вводит общую память Hindsight на 1–3 ПК, выбирает одного лидера и автоматически домерживает знания после возврата старого лидера.</p><ul><li>Не хранит секреты в плане и записях ревью.</li><li>Не отменяет ручное подтверждение опасных операций.</li></ul>';
+    if (tab === 'design') return '<h4>Design · D1–D3</h4><p>Лидерство подтверждается кворумом, публикация памяти идёт в Git, а Telegram Hub принимает команды только от подтверждённого лидера.</p><ul><li>Возврат старого лидера не требует ручного перезапуска.</li><li>Ревью фиксирует коммит и входы плана.</li></ul>';
+    if (tab === 'specs') return '<h4>Delta specs · 4</h4><p>Затронуты <code>hindsight-memory</code>, <code>telegram-bridge</code>, <code>cluster-capability-failover</code> и <code>portable-setup</code>. Каждая спецификация содержит сценарии отказа и восстановления.</p>';
+    const done = state === 'complete' ? 12 : state === 'applying' ? 4 : 0;
+    return `<h4>Tasks · ${done} / 12</h4><p>Три lane с независимыми путями; финальная группа проверяет conformance, полный gate, integration review, GIF и PR.</p><ul><li>Lane 1 — ядро памяти и лидерства.</li><li>Lane 2 — Telegram и восстановление.</li><li>Lane 3 — setup и наблюдаемость.</li></ul>`;
+  }
+
+  function stepItem(cls, mark, title, sub) {
+    return `<li class="step ${cls}"><span class="mark">${mark}</span><div><strong>${title}</strong><span class="sub">${sub}</span></div></li>`;
+  }
+
+  function panelFor(state) {
+    if (state === 'explore') {
+      return `<div class="empty-panel"><h3>Изменение ещё не создано</h3><p style="margin:0">OpenSpec проведёт работу по этапам. Сейчас идёт разбор задачи; план появится только после того, как вы согласитесь его собрать.</p><ol class="phase-list"><li><span class="num">1</span><span><b>Разбор.</b> Понять задачу, границы и желаемый результат.</span></li><li><span class="num">2</span><span><b>План.</b> Собрать proposal, design, спецификации и tasks целиком.</span></li><li><span class="num">3</span><span><b>Ревью.</b> Независимый ревьюер проверяет план до показа и реализации.</span></li><li><span class="num">4</span><span><b>Реализация.</b> Выполнить задачи по lane.</span></li><li><span class="num">5</span><span><b>Проверка.</b> Lane review, conformance и integration review.</span></li><li><span class="num">6</span><span><b>Готово.</b> Открыть PR и передать результат владельцу.</span></li></ol></div>`;
+    }
+    const ready = ['ready', 'applying', 'complete'].includes(state);
+    const phase = state === 'complete' ? pill('green', 'Complete') : state === 'applying' ? pill('blue', 'Applying') : state === 'ready' ? pill('green', 'Ready to apply') : pill('amber', 'Planning');
+    const reviewBadge = state === 'ready' || state === 'applying' || state === 'complete' ? pill('green', 'Spec review: PASS') : state === 'reviewing' ? pill('blue', 'Spec review: идёт') : state === 'findings' ? pill('red', 'Spec review: FINDINGS') : state === 'planning' ? pill('blue', 'Spec review: ждёт план') : pill('amber', 'Spec review: не завершено');
+    const tasks = state === 'applying' ? '4 / 12 tasks' : state === 'complete' ? '12 / 12 tasks' : '0 / 12 tasks';
+    const head = `<div class="change-head"><h2>${name}</h2><p>Общая память Hindsight, лидерство на 1–3 ПК и автоматическое домерживание знаний.</p><div class="meta-row">${phase}${reviewBadge}<span class="panel-note">${tasks}</span></div></div>`;
+    let body = '';
+    if (ready) {
+      const gateTitle = state === 'complete' ? 'Всё готово' : state === 'applying' ? 'Реализация идёт' : 'Допуск открыт';
+      const gateCopy = state === 'complete' ? 'Все задачи и проверки завершены. Изменение готово к сдаче.' : state === 'applying' ? 'PASS актуален. Реализация идёт по задачам; проверка результата впереди.' : 'PASS актуален для закоммиченного плана. План открыт, Apply активен.';
+      const actions = state === 'complete' ? '<button class="btn" data-action="archive">Archive</button><button class="btn" disabled>Apply</button>' : `<button class="btn primary" data-action="apply">${state === 'applying' ? 'Продолжить Apply' : 'Apply'}</button><button class="btn" disabled>Archive</button>`;
+      body = `<div class="gate"><div class="gate-head"><div><h3>${gateTitle}</h3><p>${gateCopy}</p></div>${pill('green', 'PASS')}</div>${state === 'applying' ? '<div style="padding:0 14px 12px"><div class="task-progress" aria-hidden="true"><span></span></div></div>' : ''}<div class="gate-actions">${actions}</div></div>
+        <div class="doc-tabs" role="tablist">${['proposal','design','specs','tasks'].map((tab) => `<button class="doc-tab ${activeTab === tab ? 'active' : ''}" data-tab="${tab}" role="tab" aria-selected="${activeTab === tab}">${tab}</button>`).join('')}</div>
+        <div class="doc-body">${docBody(activeTab, state)}</div>`;
+    } else {
+      const actions = state === 'reviewing' ? '<button class="btn ghost" data-action="cancel">Отменить</button>' : state === 'findings' ? '<button class="btn primary" data-action="repair">Исправить и повторить</button>' : (state === 'unavailable' || state === 'draft') ? '<button class="btn primary" data-action="draft">Обсудить черновик</button><button class="btn ghost" data-action="restart">Проверить снова</button>' : state === 'cancelled' ? '<button class="btn primary" data-action="restart">Запустить снова</button>' : '';
+      const findings = state === 'findings' ? '<ul class="findings"><li class="finding"><strong>Не описан возврат старого лидера</strong>После возврата лидер должен переподключиться к данным без ручного перезапуска.</li><li class="finding"><strong>Telegram Hub не различает отправителя</strong>Команды принимаются только от подтверждённого лидера; проверки отправителя нет.</li></ul>' : '';
+      const planStep = state === 'planning' ? stepItem('active', '●', 'Полный план', 'собираем proposal, design, 4 specs, tasks') : stepItem('done', '✓', 'Полный план', 'proposal, design, 4 specs, tasks');
+      const reviewStep = state === 'reviewing' ? stepItem('active', '<span class="spinner"></span>', 'Независимое ревью', 'Codex проверяет закоммиченный план') : state === 'findings' ? stepItem('bad', '!', 'Независимое ревью', 'FINDINGS · 2 замечания') : (state === 'unavailable' || state === 'draft') ? stepItem('warn', '!', 'Независимое ревью', 'ревью не завершено') : state === 'cancelled' ? stepItem('warn', '!', 'Независимое ревью', 'отменено') : stepItem('', '2', 'Независимое ревью', 'ожидает полный план');
+      const gateStep = stepItem('', '3', 'Показ плана и Apply', state === 'planning' ? 'закрыто до PASS' : 'закрыто до актуального PASS');
+      body = `<div class="gate"><div class="gate-head"><div><h3>${state === 'planning' ? 'Собираем полный план' : 'Допуск к плану и Apply'}</h3><p>${state === 'planning' ? 'Пока план не собран целиком, ревью не запускается.' : state === 'reviewing' ? 'Codex проверяет полный план. Пока PASS нет, план и Apply закрыты.' : state === 'findings' ? 'Найдены блокирующие замечания. План закрыт; исправьте и повторите ревью.' : (state === 'unavailable' || state === 'draft') ? 'Независимый ревьюер недоступен. PASS не записан; можно обсуждать только черновик.' : 'Ревью отменено. План остался черновиком.'}</p></div>${state === 'planning' ? pill('blue', 'План') : state === 'reviewing' ? pill('blue', 'Идёт') : state === 'findings' ? pill('red', 'FINDINGS') : pill('amber', 'Закрыт')}</div><ol class="steps">${planStep}${reviewStep}${gateStep}</ol>${findings}<div class="gate-actions">${actions}<button class="btn" disabled>Apply</button></div></div>
+        <div class="locked-preview"><div class="lock-title">▣ Содержимое плана закрыто</div><p class="lock-copy">Proposal, design, delta specs и tasks станут доступны только после PASS. Черновик не выдаётся за готовый план.</p><div class="blur-lines" aria-hidden="true"><div class="blur-line"></div><div class="blur-line"></div><div class="blur-line"></div><div class="blur-line"></div></div></div>`;
+    }
+    return head + body + '<div class="panel-note">Жизненный цикл и панель показывают состояние одного Host-допуска. Archive по-прежнему требует завершённых задач.</div>';
+  }
+
+  function phaseStatus(state, phase) {
+    if (statusMap[state]?.[phase]) return statusMap[state][phase];
+    return 'pending';
+  }
+
+  const statusMap = {
+    explore: { 'Разбор': 'active' },
+    planning: { 'Разбор': 'done', 'План': 'active' },
+    reviewing: { 'Разбор': 'done', 'План': 'done', 'Ревью': 'active' },
+    findings: { 'Разбор': 'done', 'План': 'done', 'Ревью': 'bad' },
+    ready: { 'Разбор': 'done', 'План': 'done', 'Ревью': 'done', 'Реализация': 'active' },
+    applying: { 'Разбор': 'done', 'План': 'done', 'Ревью': 'done', 'Реализация': 'active' },
+    complete: { 'Разбор': 'done', 'План': 'done', 'Ревью': 'done', 'Реализация': 'done', 'Проверка': 'done', 'Готово': 'done' },
+    unavailable: { 'Разбор': 'done', 'План': 'done', 'Ревью': 'warn' },
+    draft: { 'Разбор': 'done', 'План': 'done', 'Ревью': 'warn' },
+    cancelled: { 'Разбор': 'done', 'План': 'done', 'Ревью': 'warn' },
+  };
+
+  function marks(state) {
+    return statusMap[state] ?? statusMap.explore;
+  }
+
+  function lifecycleFor(state) {
+    const map = marks(state);
+    const context = state === 'explore' ? 'новое изменение' : name;
+    const steps = phases.map((phase, index) => {
+      const status = map[phase] ?? 'pending';
+      const mark = status === 'done' ? '✓' : status === 'active' ? (phase === 'Ревью' ? '<span class="spinner"></span>' : '●') : status === 'bad' || status === 'warn' ? '!' : String(index + 1);
+      const chip = `<span class="gstep ${status}"><span class="mark">${mark}</span>${phase}</span>`;
+      return chip + (index < phases.length - 1 ? '<span class="gstep-arrow">→</span>' : '');
+    }).join('');
+    let status = '', actions = '';
+    if (state === 'explore') {
+      status = '<strong>Сейчас: разбираем задачу и границы.</strong> Дальше — полный план; изменение ещё не создано.';
+    } else if (state === 'planning') {
+      status = '<strong>Сейчас: собираем полный план.</strong> Дальше — независимое ревью; до PASS план не показывается.';
+    } else if (state === 'reviewing') {
+      status = '<strong>Ревью идёт:</strong> Codex проверяет полный план. Допуск и Apply закрыты до PASS.';
+      actions = '<button class="btn ghost" data-action="cancel">Отменить</button>';
+    } else if (state === 'findings') {
+      status = '<strong>2 замечания.</strong> План остаётся закрыт; исправьте причины и повторите ревью.';
+      actions = '<button class="btn" data-action="focus">Показать замечания</button><button class="btn primary" data-action="repair">Исправить и повторить</button>';
+    } else if (state === 'ready') {
+      status = '<strong>PASS получен.</strong> План проверен; можно открыть его и начинать реализацию.';
+      actions = '<button class="btn primary" data-action="focus">Открыть план</button>';
+    } else if (state === 'applying') {
+      status = '<strong>Идёт реализация: 4 из 12 задач.</strong> Дальше — проверка результата.';
+      actions = '<button class="btn ghost" data-action="focus">Открыть задачи</button>';
+    } else if (state === 'complete') {
+      status = '<strong>Готово.</strong> Все задачи и проверки завершены; изменение можно сдавать.';
+      actions = '<button class="btn ghost" data-action="focus">Открыть план</button>';
+    } else if (state === 'unavailable') {
+      status = '<strong>Ревью не завершено:</strong> независимый ревьюер недоступен. План и реализация закрыты; можно обсудить черновик.';
+      actions = '<button class="btn primary" data-action="draft">Обсудить черновик</button><button class="btn ghost" data-action="restart">Проверить снова</button>';
+    } else if (state === 'draft') {
+      status = '<strong>Обсуждаем черновик.</strong> Это не допуск к показу плана или реализации; Apply закрыт.';
+      actions = '<button class="btn ghost" data-action="restart">Проверить снова</button>';
+    } else if (state === 'cancelled') {
+      status = '<strong>Ревью отменено.</strong> План остался черновиком; показ и применение закрыты.';
+      actions = '<button class="btn primary" data-action="restart">Запустить ревью снова</button>';
+    }
+    const cls = state === 'ready' || state === 'complete' ? 'pass' : state === 'findings' ? 'bad' : state === 'unavailable' || state === 'draft' || state === 'cancelled' ? 'warn' : '';
+    let badge = '';
+    if (state === 'reviewing') badge = pill('blue', 'Идёт ревью');
+    if (state === 'findings') badge = pill('red', 'FINDINGS');
+    if (state === 'ready' || state === 'applying') badge = pill('green', 'PASS');
+    if (state === 'complete') badge = pill('green', 'Готово');
+    if (state === 'unavailable' || state === 'draft' || state === 'cancelled') badge = pill('amber', state === 'cancelled' ? 'Отменено' : 'Ревью не завершено');
+    return `<div class="lifecycle ${cls}">
+      <div class="lifecycle-head"><div class="lifecycle-left"><span class="os-badge">◇ OpenSpec</span><span class="lifecycle-context">${context}</span></div>${badge}</div>
+      <div class="lifecycle-steps">${steps}</div>
+      <div class="lifecycle-status"><p class="lifecycle-status-text">${status}</p><div class="lifecycle-actions">${actions}</div></div>
+    </div>`;
+  }
+
+  function render(state) {
+    current = state;
+    chat.innerHTML = chatFor(state);
+    panel.innerHTML = panelFor(state);
+    lifecycleWrap.innerHTML = lifecycleFor(state);
+    buttons.forEach((button) => button.setAttribute('aria-pressed', String(button.dataset.set === state || (state === 'cancelled' && button.dataset.set === 'reviewing') || (state === 'draft' && button.dataset.set === 'unavailable'))));
+    const editable = state === 'explore' || state === 'draft';
+    composer.disabled = !editable; send.disabled = !editable;
+    if (state === 'explore') composer.value = '';
+    else if (state === 'draft') composer.value = draftMessages.length ? '' : 'Что изменится в Telegram, если лидер недоступен?';
+    else composer.value = '';
+    hint.textContent = state === 'explore' ? 'Можно ответить или сказать «создавай» — соберём полный план.' : state === 'draft' ? 'Обсуждение черновика не является допуском плана или реализации.' : state === 'complete' ? 'Изменение готово; можно открыть панель OpenSpec.' : 'План откроется в панели OpenSpec только после PASS.';
+  }
+
+  function sendDraft() {
+    const text = composer.value.trim();
+    if (!text || current !== 'draft') return;
+    draftMessages.push({ role: 'user', text });
+    draftMessages.push({ role: 'assistant', text: 'В черновике Telegram Hub принимает команды только от подтверждённого лидера. Если лидер недоступен, бот отвечает, что ревью ещё не завершено, и не запускает изменение. Это обсуждение черновика, а не утверждённый план.' });
+    composer.value = '';
+    render('draft');
+    chat.scrollTop = chat.scrollHeight;
+  }
+
+  composer.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      if (current === 'explore') render('planning');
+      else if (current === 'draft') sendDraft();
+    }
+  });
+  send.addEventListener('click', () => { if (current === 'explore') render('planning'); else if (current === 'draft') sendDraft(); });
+  buttons.forEach((button) => button.addEventListener('click', () => { activeTab = 'proposal'; render(button.dataset.set); }));
+
+  function handleActionClick(event) {
+    const tab = event.target.closest('[data-tab]')?.dataset.tab;
+    if (tab && ['ready', 'applying', 'complete'].includes(current)) { activeTab = tab; render(current); return; }
+    const action = event.target.closest('[data-action]')?.dataset.action;
+    if (!action) return;
+    if (action === 'cancel') render('cancelled');
+    if (action === 'repair' || action === 'restart') render('reviewing');
+    if (action === 'draft') render('draft');
+    if (action === 'focus') {
+      document.querySelector('.panel-body')?.scrollTo({ top: 0, behavior: 'smooth' });
+      notify(current === 'complete' ? 'Открыт готовый план' : current === 'applying' ? 'Открыты задачи реализации' : 'Открыт проверенный план');
+    }
+    if (action === 'apply') notify('Черновик команды подготовлен: /openspec-apply-change ' + name);
+    if (action === 'archive') notify('Archive откроется после завершения проверок');
+  }
+  panel.addEventListener('click', handleActionClick);
+  lifecycleWrap.addEventListener('click', handleActionClick);
+  render('explore');
+</script>
+</body>
+</html>

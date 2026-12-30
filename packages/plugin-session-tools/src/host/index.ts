@@ -3,6 +3,8 @@ import { join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { type AutomationPolicyRuntime, installAutomationPolicy } from './automation-policy.js'
 import { SessionSpawnAuthority } from './grant-authority.js'
+import { type ConnectionLike, registerOwnerAccessRoutes } from './owner-access.js'
+import { OwnerConsentService, type UserQuestionsLike } from './owner-consent.js'
 import {
   registerRootSessionTools,
   type SessionControllerLike,
@@ -78,6 +80,7 @@ export function apply(rawCtx: Context, rawConfig?: unknown): void {
     (nonEmptyString(process.env.DSH_INSTANCE_ID) ? process.env.DSH_INSTANCE_ID.trim() : 'default')
   const authority = new SessionSpawnAuthority({
     statePath: join(stateDir, 'policies.json'),
+    managedChildrenPath: join(stateDir, 'managed-children.json'),
     profileId,
     instanceId,
   })
@@ -89,6 +92,11 @@ export function apply(rawCtx: Context, rawConfig?: unknown): void {
     sessionQuery: () => ctx.get('sessionQuery') as SessionQueryLike | undefined,
     remoteTransport: () =>
       ctx.get('remoteRootSessionTransport') as RemoteRootSessionTransport | undefined,
+  })
+  const ownerConsent = new OwnerConsentService({
+    authority,
+    host,
+    userQuestions: () => ctx.get('userQuestions') as UserQuestionsLike | undefined,
   })
   ctx.provide?.('sessionSpawnAuthority', authority)
   ctx.provide?.('sessionToolsHost', host)
@@ -124,16 +132,32 @@ export function apply(rawCtx: Context, rawConfig?: unknown): void {
         }
       | undefined
     if (tools === undefined || typeof tools.register !== 'function') return
-    owner.effect?.(() => registerRootSessionTools(tools as never, host), 'root session tools')
+    owner.effect?.(
+      () => registerRootSessionTools(tools as never, host, { ownerConsent }),
+      'root session tools',
+    )
   }
   if (typeof ctx.inject === 'function') ctx.inject(['tools'], registerTools)
   else registerTools(ctx)
+
+  const setupOwnerAccessRoutes = (owner: HostContextLike): void => {
+    if (disposed) return
+    const connection = owner.get('connection') as ConnectionLike | undefined
+    if (connection?.fetch === undefined || typeof connection.fetch.register !== 'function') return
+    owner.effect?.(
+      () => registerOwnerAccessRoutes(connection, ownerConsent),
+      'session tools owner access routes',
+    )
+  }
+  if (typeof ctx.inject === 'function') ctx.inject(['connection'], setupOwnerAccessRoutes)
+  else setupOwnerAccessRoutes(ctx)
 
   ctx.effect?.(
     () => () => {
       disposed = true
       automation?.dispose()
       automation = undefined
+      ownerConsent.dispose()
       authority.dispose()
     },
     'session tools lifecycle',

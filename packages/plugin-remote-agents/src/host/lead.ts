@@ -160,9 +160,7 @@ export interface BoardReplicatedCommand {
 }
 
 export type LeadReplicatedCommand =
-  | ClusterReplicatedCommand
-  | LeadBindReplicatedCommand
-  | BoardReplicatedCommand
+  ClusterReplicatedCommand | LeadBindReplicatedCommand | BoardReplicatedCommand
 
 /** Canonical owner-proof binding for binding or replacing the lead session. */
 export function leadBindProofBinding(

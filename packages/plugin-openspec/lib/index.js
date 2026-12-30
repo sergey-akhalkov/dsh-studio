@@ -1,16 +1,19 @@
 import { createHash } from 'node:crypto';
 import { realpathSync, statSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join, resolve } from 'node:path';
 import { assertReportedCapability, capabilitySpecVersion, limitConcurrency, listWorkspaceCapabilityRows, readCapabilityOverview, readWorkspaceCapability, readWorkspaceCapabilityExtra, readWorkspaceCapabilityHeader, readWorkspaceChange, readWorkspaceChangeBodies, readWorkspaceChangeCommit, readWorkspaceChangeDeltas, readWorkspaceChangeExtra, readWorkspaceChangeHeader, readWorkspaceChangeTasks, UnreportedItemError, unreportedArchivedChangeMessage, unreportedChangeMessage, } from './change-detail.js';
 import { archiveWorkspaceChange, changePhase, enrichActiveChanges, enrichArchivedChanges, listWorkspaceCapabilities, listWorkspaceChanges, NO_LOCAL_ROOT_MESSAGE, readActiveWorkspaceRows, readWorkspaceChangeRows, scanArchiveProducers, } from './change-list.js';
 import { currentOpenSpecCli, invalidateOpenSpecCli, withOpenSpecCli } from './cli-context.js';
 import { loadExploreContextGuidance } from './explore-guidance.js';
-import { buildReviewerSettingsView, REVIEWER_PROVIDERS, REVIEWER_TOOLS } from './reviewers.js';
+import { readIntegrationAdmission, resolveEffectiveReviewState, } from './review-admission.js';
+import { createFileOverlayStorage, ReviewGate } from './review-gate.js';
+import { buildReviewerSettingsView, normalizeReviewerPreferences, REVIEWER_PROVIDERS, REVIEWER_TOOLS, } from './reviewers.js';
 import { buildOpenSpecRulebook } from './rulebook.js';
 import { OpenSpecRuntimeError, OpenSpecRuntimeManager } from './runtime.js';
 import { registerOpenSpecSkills } from './skills.js';
 import { observeWorkflowAvailability } from './workflows.js';
-import { WorkspaceReads } from './workspace-reads.js';
+import { readStable, WorkspaceReads, } from './workspace-reads.js';
 /**
  * OpenSpec plugin: manages a verified standalone OpenSpec CLI in a private
  * cache and exposes its selected executable to the retained right-sidebar panel
@@ -59,7 +62,141 @@ export function apply(ctx, config = {}) {
         }
     }
     registerRulebookRoute(ctx, runtime, guidance, () => config.reviewers);
-    registerChangeRoute(ctx, runtime);
+    const reviewGate = new ReviewGate({
+        workspaceOf: (sessionId) => {
+            const agents = ctx.get('agents');
+            const workingDirectory = ctx.get('workingDirectory');
+            try {
+                const session = agents?.get?.(sessionId)?.session;
+                return session === undefined ? undefined : workingDirectory?.get?.(session);
+            }
+            catch {
+                return undefined;
+            }
+        },
+        isReviewerCallable: (sessionId, tool) => {
+            try {
+                const agents = ctx.get('agents');
+                const agent = agents?.get?.(sessionId);
+                const tools = ctx.get('tools');
+                return agent !== undefined && tools?.get?.(tool, agent) !== undefined;
+            }
+            catch {
+                return false;
+            }
+        },
+        reviewerPreference: () => {
+            try {
+                return normalizeReviewerPreferences(config.reviewers).spec;
+            }
+            catch {
+                return 'codex';
+            }
+        },
+        overlayStorage: createFileOverlayStorage(join(runtime.config?.cacheDir ?? join(tmpdir(), 'dsh-openspec-cache'), 'review-overlays.json')),
+    });
+    registerChangeRoute(ctx, runtime, (name, archivedName, workspace) => reviewGate.archiveChange(name, archivedName, workspace), reviewGate);
+    const agentsService = () => ctx.get('agents');
+    const rebuildExisting = () => {
+        try {
+            const agents = agentsService()?.list?.();
+            if (agents !== undefined)
+                reviewGate.rebuildFromAgents(agents);
+        }
+        catch {
+            // Session discovery is best-effort; new agents still rebuild on creation.
+        }
+    };
+    rebuildExisting();
+    const injectable = ctx;
+    if (typeof injectable.inject === 'function')
+        injectable.inject(['agents'], rebuildExisting);
+    const on = ctx.on?.bind(ctx);
+    if (on !== undefined) {
+        const disposers = [];
+        const listen = (event, listener) => {
+            const dispose = on(event, listener);
+            if (typeof dispose === 'function')
+                disposers.push(dispose);
+        };
+        listen('agent/pre-step', async (...args) => {
+            const [payload, next] = args;
+            reviewGate.observePreStep(payload);
+            return next();
+        });
+        listen('agent/created', async (...args) => {
+            const [payload] = args;
+            if (payload.agent.session?.header?.origin !== 'subagent') {
+                reviewGate.rebuildFromSession(payload.agent);
+            }
+        });
+        listen('agent/disposed', (...args) => {
+            const [payload] = args;
+            reviewGate.forgetAgent(payload.agent.id);
+        });
+        listen('subagent/start', (...args) => {
+            const [info] = args;
+            let label;
+            let name;
+            try {
+                const agents = agentsService();
+                for (const raw of agents?.get?.(info.id)?.session?.snapshotEvents?.() ?? []) {
+                    const event = raw;
+                    if (event.type === 'subagent/descriptor' && typeof event.data?.label === 'string') {
+                        label = event.data.label;
+                    }
+                }
+                for (const raw of agents?.get?.(info.parentSessionId)?.session?.snapshotEvents?.() ?? []) {
+                    const event = raw;
+                    if (event.type === 'subagent/catalog' && event.data?.childId === info.id) {
+                        if (typeof event.data.label === 'string')
+                            label = event.data.label;
+                        if (typeof event.data.name === 'string')
+                            name = event.data.name;
+                    }
+                }
+            }
+            catch {
+                // Label matching falls back to provider identity when session facts are unreadable.
+            }
+            reviewGate.observeSubagentStart({
+                ...info,
+                ...(label === undefined ? {} : { label }),
+                ...(name === undefined ? {} : { name }),
+            });
+        });
+        listen('subagent/end', async (...args) => {
+            const [info] = args;
+            await reviewGate.observeSubagentEnd(info);
+        });
+        listen('tools/pre-execute', async (...args) => {
+            const [exec, next] = args;
+            return reviewGate.preTool(exec, next);
+        });
+        listen('tools/result', async (...args) => {
+            const [exec, result] = args;
+            await reviewGate.observeToolResult(exec, result);
+        });
+        listen('llm/stream', (...args) => {
+            const [options, next] = args;
+            return reviewGate.stream(options, next);
+        });
+        listen('agent/turn-stopping', async (...args) => {
+            const [payload] = args;
+            await reviewGate.onTurnStopping(payload.agent);
+        });
+        ctx.effect(() => () => {
+            for (const dispose of disposers.splice(0)) {
+                try {
+                    dispose();
+                }
+                catch {
+                    // An already detached listener is harmless during unload.
+                }
+            }
+        });
+    }
+    ctx.effect(() => () => reviewGate.dispose());
     ctx.effect(() => {
         const stopSkills = runtime.onChange(() => {
             const selection = runtime.selectionNow();
@@ -249,7 +386,58 @@ export function workspaceIdentity(workspace) {
  * local `openspec/` root before any shared read can answer. A session that is
  * not live, and a workspace whose root is missing, never reach shared data.
  */
-function readWorkspaceOf(services, request) {
+function readWorkspaceOf(services, request, allowWorkspaceParam = false) {
+    const params = new URL(request.url).searchParams;
+    const sessionId = params.get('session');
+    if (allowWorkspaceParam && (sessionId === null || sessionId === '')) {
+        const explicit = params.get('workspace');
+        if (explicit !== null && explicit.trim() !== '') {
+            if (!isAbsolute(explicit)) {
+                return {
+                    response: jsonResponse(400, {
+                        error: 'The workspace path must be absolute.',
+                        code: 'workspace',
+                    }),
+                };
+            }
+            const workspace = canonicalWorkspace(explicit);
+            let live = false;
+            try {
+                for (const agent of services.agents.list?.() ?? []) {
+                    if (agent.session === undefined)
+                        continue;
+                    try {
+                        if (canonicalWorkspace(services.workingDirectory.get(agent.session)) === workspace) {
+                            live = true;
+                            break;
+                        }
+                    }
+                    catch {
+                        // Ignore a session whose workspace cannot be resolved.
+                    }
+                }
+            }
+            catch {
+                live = false;
+            }
+            if (!live) {
+                return {
+                    response: jsonResponse(403, {
+                        error: 'The workspace is not open in a live session of this host.',
+                        code: 'workspace',
+                    }),
+                };
+            }
+            try {
+                if (statSync(join(workspace, 'openspec')).isDirectory())
+                    return { workspace };
+            }
+            catch {
+                // Fall through to the no-root refusal.
+            }
+            return { response: jsonResponse(500, { error: NO_LOCAL_ROOT_MESSAGE, code: 'root' }) };
+        }
+    }
     const resolved = sessionWorkspace(services, request);
     if ('response' in resolved)
         return resolved;
@@ -296,7 +484,25 @@ function workspaceProducers(reads, workspace, fresh = false) {
  * version is older than the current one already has a post-write read in hand:
  * it joins that version instead of starting another CLI run.
  */
-function routeRead(reads, workspace, request, name, run, keep = []) {
+function routeRead(reads, workspace, request, name, run, keep = [], bypassCache = false) {
+    if (bypassCache) {
+        const params = new URL(request.url).searchParams;
+        const fresh = params.get('fresh') === '1';
+        const observe = params.get('observe');
+        let freshRun = false;
+        if (fresh && observe !== null) {
+            if (reads.applyObservation(workspace, observe)) {
+                reads.invalidate(workspace, keep);
+                freshRun = true;
+            }
+        }
+        else {
+            freshRun = forcedReadReconciles(reads, workspace, request);
+            if (freshRun)
+                reads.invalidate(workspace, keep);
+        }
+        return readStable(reads, workspace, run, freshRun);
+    }
     const params = new URL(request.url).searchParams;
     const fresh = params.get('fresh') === '1';
     const observe = params.get('observe');
@@ -398,11 +604,57 @@ function readResponse(workspace, version) {
  * registration is an effect, so disposal removes the routes with the context
  * that owns them.
  */
-function registerRoutes(ctx, runtime) {
+function registerRoutes(ctx, runtime, onArchived, reviewGate) {
     const services = changeRouteServices(ctx);
     if (services === undefined)
         return;
     const reads = new WorkspaceReads();
+    const requestSession = (request) => new URL(request.url).searchParams.get('session');
+    const hostReviewerAvailable = () => {
+        try {
+            const registry = ctx.get('tools');
+            if (registry?.get === undefined)
+                return false;
+            return Object.values(REVIEWER_TOOLS).some((tool) => registry.get?.(tool) !== undefined);
+        }
+        catch {
+            return false;
+        }
+    };
+    const reviewOf = (workspace, request) => {
+        const sessionId = requestSession(request);
+        if (reviewGate === undefined)
+            return undefined;
+        if (sessionId === null || sessionId === '') {
+            return async (_workspace, change, archived) => {
+                if (archived)
+                    return undefined;
+                const canonical = await reviewGate.admission(workspace, change);
+                return {
+                    canonical,
+                    effective: canonical.state,
+                    callableReviewer: null,
+                    sessionAvailable: false,
+                    hostAvailable: hostReviewerAvailable(),
+                };
+            };
+        }
+        return async (_workspace, change, archived) => {
+            if (archived)
+                return undefined;
+            const canonical = await reviewGate.admission(workspace, change);
+            const overlay = reviewGate.reviewOverlay(sessionId, change, canonical);
+            const callable = reviewGate.callableReviewer(sessionId);
+            return {
+                canonical,
+                ...(overlay === undefined ? {} : { overlay }),
+                effective: resolveEffectiveReviewState(canonical.state, overlay),
+                callableReviewer: callable,
+                sessionAvailable: callable !== null,
+                hostAvailable: hostReviewerAvailable(),
+            };
+        };
+    };
     // One overview fallback at a time per capability; the bounded wrapper keeps an
     // inventory with many purpose-less specs from spawning one CLI per row at once.
     // A successful overview is cached by the spec file's own version, outside the
@@ -445,14 +697,108 @@ function registerRoutes(ctx, runtime) {
     const routeHandlers = [
         {
             path: CHANGES_ROUTE,
-            methods: ['GET'],
+            methods: ['GET', 'POST'],
             requestBody: 'buffered',
             async fetch(request) {
-                const resolved = readWorkspaceOf(services, request);
+                const resolved = readWorkspaceOf(services, request, request.method === 'GET');
                 if ('response' in resolved)
                     return resolved.response;
                 const workspace = resolved.workspace;
+                if (request.method === 'POST') {
+                    if (reviewGate === undefined) {
+                        return jsonResponse(503, { error: 'Review gate is unavailable.' });
+                    }
+                    let body;
+                    try {
+                        body = await request.json();
+                    }
+                    catch {
+                        return jsonResponse(400, { error: 'A review action body is required.' });
+                    }
+                    if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+                        return jsonResponse(400, { error: 'A review action body is required.' });
+                    }
+                    const record = body;
+                    const name = typeof record.name === 'string' ? record.name : '';
+                    const action = record.action;
+                    if (!/^[a-z0-9][a-z0-9-]*$/u.test(name)) {
+                        return jsonResponse(400, { error: 'A change name is required.' });
+                    }
+                    if (action !== 'cancel-review' &&
+                        action !== 'discuss-draft' &&
+                        action !== 'retry-review') {
+                        return jsonResponse(400, { error: 'The requested review action is not known.' });
+                    }
+                    const sessionId = requestSession(request);
+                    if (sessionId === null || sessionId === '') {
+                        return jsonResponse(400, { error: 'A session id is required.' });
+                    }
+                    if (action === 'cancel-review') {
+                        const childId = reviewGate.activeReviewer(sessionId);
+                        if (childId !== undefined) {
+                            const child = services.agents.get(childId);
+                            try {
+                                child?.cancel?.({ kind: 'user' }, { keepInbox: true });
+                            }
+                            catch {
+                                // The reviewer child may already have settled.
+                            }
+                        }
+                    }
+                    const overlay = reviewGate.transition(sessionId, action, name);
+                    if (overlay === undefined) {
+                        return jsonResponse(409, { error: 'The review action is not available in this state.' });
+                    }
+                    return jsonResponse(200, { ok: true, overlay });
+                }
                 const params = new URL(request.url).searchParams;
+                if (params.get('life') === '1') {
+                    const sessionId = requestSession(request);
+                    if (sessionId === null || sessionId === '') {
+                        return jsonResponse(400, { error: 'A session id is required.' });
+                    }
+                    if (reviewGate === undefined) {
+                        return jsonResponse(503, { error: 'Review gate is unavailable.' });
+                    }
+                    try {
+                        const result = await readStable(reads, workspace, async (fresh) => {
+                            reviewGate.reconcileSession(sessionId, workspace);
+                            const state = reviewGate.sessionState(sessionId);
+                            let change;
+                            let integration;
+                            const boundChange = state.binding?.change;
+                            if (boundChange !== undefined) {
+                                const active = await workspaceActiveRows(reads, workspace, fresh);
+                                const row = active.value.find((entry) => entry.name === boundChange);
+                                if (row !== undefined) {
+                                    const [enriched] = await enrichActiveChanges(workspace, [row], {
+                                        reviewOf: reviewOf(workspace, request),
+                                    });
+                                    change = enriched;
+                                    integration = await readIntegrationAdmission(workspace, boundChange);
+                                }
+                            }
+                            return {
+                                specFlow: state.specFlow,
+                                ...(state.mode === undefined ? {} : { mode: state.mode }),
+                                ...(state.binding === undefined ? {} : { binding: state.binding }),
+                                ...(state.archivedChange === undefined
+                                    ? {}
+                                    : { archivedChange: state.archivedChange }),
+                                archived: state.archivedChange !== undefined && state.binding?.change === undefined,
+                                ...(change === undefined ? {} : { change }),
+                                ...(integration === undefined ? {} : { integration }),
+                            };
+                        }, params.get('fresh') === '1');
+                        return jsonResponse(200, {
+                            session: result.value,
+                            ...readResponse(workspace, result.version),
+                        });
+                    }
+                    catch (error) {
+                        return errorResponse(error, 'The OpenSpec life line could not be read.');
+                    }
+                }
                 const rowName = params.get('row');
                 if (rowName !== null) {
                     // One affected row after a save: the CLI-confirmed name gates the
@@ -463,12 +809,14 @@ function registerRoutes(ctx, runtime) {
                             const row = rows.value.find((entry) => entry.name === rowName);
                             if (row === undefined)
                                 return { row: null, removed: true };
-                            const [enriched] = await enrichActiveChanges(workspace, [row]);
+                            const [enriched] = await enrichActiveChanges(workspace, [row], {
+                                reviewOf: reviewOf(workspace, request),
+                            });
                             return { row: enriched ?? null };
                         }, 
                         // One active row's files changed; the archive tree and accepted
                         // capabilities did not, so those retained reads stay valid.
-                        ['producers', 'capabilities']);
+                        ['producers', 'capabilities'], reviewGate !== undefined);
                         return jsonResponse(200, {
                             ...result.value,
                             ...readResponse(workspace, result.version),
@@ -492,8 +840,12 @@ function registerRoutes(ctx, runtime) {
                         const result = await routeRead(reads, workspace, request, 'changes', async (fresh) => {
                             const rows = workspaceMembership(reads, workspace, fresh).then((read) => read.value);
                             const capabilities = workspaceCapabilities(reads, workspace, fresh).then((read) => read.value);
-                            return listWorkspaceChanges(workspace, { rows, capabilities });
-                        });
+                            return listWorkspaceChanges(workspace, {
+                                rows,
+                                capabilities,
+                                reviewOf: reviewOf(workspace, request),
+                            });
+                        }, [], reviewGate !== undefined);
                         return jsonResponse(200, {
                             ...result.value,
                             ...readResponse(workspace, result.version),
@@ -566,7 +918,9 @@ function registerRoutes(ctx, runtime) {
                         // and loaded by its own totals read after paint. The empty view's
                         // archive preview is another after-paint read, never a wait here.
                         const active = await workspaceActiveRows(reads, workspace, fresh);
-                        const changes = await enrichActiveChanges(workspace, active.value);
+                        const changes = await enrichActiveChanges(workspace, active.value, {
+                            reviewOf: reviewOf(workspace, request),
+                        });
                         const archivedKnown = reads.retained(workspace, 'rows');
                         const capabilitiesKnown = reads.retained(workspace, 'capabilities');
                         const archivedCount = archivedKnown?.value.archived.length;
@@ -585,7 +939,7 @@ function registerRoutes(ctx, runtime) {
                             },
                             pending,
                         };
-                    });
+                    }, [], reviewGate !== undefined && mode === 'active');
                     return jsonResponse(200, {
                         ...result.value,
                         ...readResponse(workspace, result.version),
@@ -601,7 +955,7 @@ function registerRoutes(ctx, runtime) {
             methods: ['GET'],
             requestBody: 'buffered',
             async fetch(request) {
-                const resolved = readWorkspaceOf(services, request);
+                const resolved = readWorkspaceOf(services, request, true);
                 if ('response' in resolved)
                     return resolved.response;
                 const workspace = resolved.workspace;
@@ -673,6 +1027,7 @@ function registerRoutes(ctx, runtime) {
                             return {
                                 change: await readWorkspaceChangeHeader(workspace, name, archived, {
                                     rows,
+                                    reviewOf: reviewOf(workspace, request),
                                     ...(requestedArtifact === null ? {} : { artifact: artifact ?? 'auto' }),
                                 }),
                                 // An artifact request marks a Host that reads parts on demand:
@@ -686,7 +1041,7 @@ function registerRoutes(ctx, runtime) {
                         }
                         const result = saveUpdate
                             ? await previewRead(reads, workspace, request, [], `change-header:${family}:${name}:${requestedArtifact ?? 'legacy'}`, name, archived, () => runFast(false))
-                            : await routeRead(reads, workspace, request, `change-header:${family}:${name}:${requestedArtifact ?? 'legacy'}`, runFast);
+                            : await routeRead(reads, workspace, request, `change-header:${family}:${name}:${requestedArtifact ?? 'legacy'}`, runFast, [], reviewGate !== undefined && !archived);
                         return jsonResponse(200, {
                             ...result.value,
                             ...readResponse(workspace, result.version),
@@ -725,12 +1080,15 @@ function registerRoutes(ctx, runtime) {
                                         ? unreportedArchivedChangeMessage(name)
                                         : unreportedChangeMessage(name));
                                 }
+                                const review = archived
+                                    ? undefined
+                                    : await reviewOf(workspace, request)?.(workspace, name, false);
                                 return {
                                     progress: {
                                         status: row.status,
                                         completedTasks: row.completedTasks,
                                         totalTasks: row.totalTasks,
-                                        phase: changePhase({ ...row, archived }),
+                                        phase: changePhase({ ...row, archived, reviewState: review?.canonical.state }),
                                     },
                                 };
                             }
@@ -760,7 +1118,7 @@ function registerRoutes(ctx, runtime) {
                         }
                         const result = saveUpdate
                             ? await previewRead(reads, workspace, request, [], `change-${part}:${family}:${name}`, name, archived, () => runPart(false))
-                            : await routeRead(reads, workspace, request, `change-${part}:${family}:${name}`, runPart);
+                            : await routeRead(reads, workspace, request, `change-${part}:${family}:${name}`, runPart, [], reviewGate !== undefined && !archived && part === 'progress');
                         return jsonResponse(200, {
                             ...result.value,
                             ...readResponse(workspace, result.version),
@@ -771,9 +1129,12 @@ function registerRoutes(ctx, runtime) {
                             ? await workspaceMembership(reads, workspace, fresh)
                             : await workspaceActiveMembership(reads, workspace, fresh);
                         return {
-                            change: await readWorkspaceChange(workspace, name, archived, { rows: rows.value }),
+                            change: await readWorkspaceChange(workspace, name, archived, {
+                                rows: rows.value,
+                                reviewOf: reviewOf(workspace, request),
+                            }),
                         };
-                    });
+                    }, [], reviewGate !== undefined && !archived);
                     return jsonResponse(200, {
                         ...result.value,
                         ...readResponse(workspace, result.version),
@@ -789,7 +1150,7 @@ function registerRoutes(ctx, runtime) {
             methods: ['GET'],
             requestBody: 'buffered',
             async fetch(request) {
-                const resolved = readWorkspaceOf(services, request);
+                const resolved = readWorkspaceOf(services, request, true);
                 if ('response' in resolved)
                     return resolved.response;
                 const workspace = resolved.workspace;
@@ -953,6 +1314,7 @@ function registerRoutes(ctx, runtime) {
                 catch {
                     archivedName = undefined;
                 }
+                onArchived?.(name, archivedName, workspace);
                 return jsonResponse(200, {
                     ok: true,
                     version: reads.versionOf(workspace),
@@ -1053,14 +1415,14 @@ export function registerRulebookRoute(ctx, runtime, guidance, reviewers = () => 
  * owns the registrations. A host without `inject` (or an older host without
  * `connection.fetch`) keeps the runtime manager and registers no routes.
  */
-export function registerChangeRoute(ctx, runtime) {
+export function registerChangeRoute(ctx, runtime, onArchived, reviewGate) {
     if (changeRouteServices(ctx) !== undefined) {
-        registerRoutes(ctx, runtime);
+        registerRoutes(ctx, runtime, onArchived, reviewGate);
         return;
     }
     if (typeof ctx.inject !== 'function')
         return;
     ctx.inject(['connection', 'agents', 'workingDirectory'], (serviceCtx) => {
-        registerRoutes(serviceCtx, runtime);
+        registerRoutes(serviceCtx, runtime, onArchived, reviewGate);
     });
 }

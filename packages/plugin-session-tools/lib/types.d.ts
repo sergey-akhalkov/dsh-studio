@@ -1,6 +1,38 @@
-export declare const ROOT_SESSION_OPERATIONS: readonly ["spawn", "prompt", "wait", "stop"];
+export declare const ROOT_SESSION_OPERATIONS: readonly ['spawn', 'prompt', 'wait', 'stop'];
 export type RootSessionOperation = (typeof ROOT_SESSION_OPERATIONS)[number];
 export declare const MAX_DELEGATION_DEPTH = 8;
+export declare const OWNER_CONSENT_QUESTION_ID = "root-session-spawn-consent";
+export declare const OWNER_CONSENT_APPROVE_LABEL = "Allow access";
+export declare const OWNER_CONSENT_REJECT_LABEL = "Deny";
+export declare const OWNER_ACCESS_PATH = "/api/plugins/dsh-studio-session-tools/owner-access";
+export declare const OWNER_ACCESS_REVOKE_PATH = "/api/plugins/dsh-studio-session-tools/owner-access/revoke";
+export declare const OWNER_CONSENT_CAMPAIGN = "owner-consent";
+export declare const OWNER_CONSENT_TTL_MS: number;
+export declare const OWNER_CONSENT_MAX_ACTIVE_CHILDREN = 2;
+export declare const OWNER_CONSENT_MAX_TOTAL_SPAWNS = 3;
+export declare const OWNER_CONSENT_MAX_SPAWNS_PER_MINUTE = 3;
+export interface OwnerAccessView {
+    readonly sessionId: string;
+    readonly expiresAt: number;
+    readonly remainingMs: number;
+    readonly totalSpawns: number;
+    readonly reservedSpawns: number;
+    readonly maxTotalSpawns: number;
+    readonly maxActiveChildren: number;
+    readonly allowedNodeIds: readonly string[];
+    readonly allowedWorkspaceIds: readonly string[];
+    readonly remainingDepth: number;
+    readonly nodeLabel?: string;
+    readonly workspaceTitle?: string;
+}
+export interface OwnerAccessResponse {
+    readonly ok: true;
+    readonly grant: OwnerAccessView | null;
+}
+export interface OwnerAccessRevokeResponse {
+    readonly ok: true;
+    readonly revoked: boolean;
+}
 export interface SpawnLimits {
     readonly operations: readonly RootSessionOperation[];
     readonly allowedNodeIds: readonly string[];

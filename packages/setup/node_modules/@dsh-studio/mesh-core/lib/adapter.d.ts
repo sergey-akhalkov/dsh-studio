@@ -2,17 +2,17 @@ import type { PolicyResult } from './policy.js';
 /** Protocol version advertised in status and encoded in RPC method names. */
 export declare const NODE_ADAPTER_VERSION = 1;
 /** Every operation the shared node adapter can expose. */
-export declare const NODE_ADAPTER_OPERATIONS: readonly ["status", "title", "list", "create", "prompt", "stop", "events"];
+export declare const NODE_ADAPTER_OPERATIONS: readonly ['status', 'title', 'list', 'create', 'prompt', 'stop', 'events'];
 export type NodeAdapterOperation = (typeof NODE_ADAPTER_OPERATIONS)[number];
 /** Versioned RPC method names accepted by `NodeAdapter.handle`. */
 export declare const NODE_ADAPTER_METHODS: {
-    readonly status: "node.v1.status";
-    readonly title: "node.v1.title";
-    readonly list: "node.v1.list";
-    readonly create: "node.v1.create";
-    readonly prompt: "node.v1.prompt";
-    readonly stop: "node.v1.stop";
-    readonly events: "node.v1.events";
+    readonly status: 'node.v1.status';
+    readonly title: 'node.v1.title';
+    readonly list: 'node.v1.list';
+    readonly create: 'node.v1.create';
+    readonly prompt: 'node.v1.prompt';
+    readonly stop: 'node.v1.stop';
+    readonly events: 'node.v1.events';
 };
 /** One text block as the Host session log carries it. */
 export interface AdapterTextBlock {

@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-session-tools",
-  "version": "11.0.0-rc123",
+  "version": "11.0.0-rc125",
   "description": "Owner-authorized root session spawning, lifecycle tools, and Automation policy binding",
   "license": "MIT",
   "type": "module",
@@ -11,6 +11,7 @@
       "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
     },
+    "./client": "./lib/client.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./cordis.fragment.yml": "./cordis.fragment.yml",
     "./package.json": "./package.json"
@@ -18,6 +19,7 @@
   "files": [
     "lib/index.js",
     "lib/index.d.ts",
+    "lib/client.js",
     "lib/*.js",
     "lib/*.d.ts",
     "cordis.patch.yml",
@@ -25,32 +27,47 @@
     "README.md"
   ],
   "engines": {
-    "dsh": ">=0.4.0-rc.1"
+    "dsh": ">=0.4.0-rc.2"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.3.0"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.3.0",
-    "@deepseek-ai/dsh-agent": "0.4.0-rc.1",
-    "@deepseek-ai/dsh-agent-loop": "0.4.0-rc.1",
-    "@deepseek-ai/dsh-llm": "0.4.0-rc.1",
-    "@deepseek-ai/dsh-schedule": "0.4.0-rc.1",
-    "@deepseek-ai/dsh-session": "0.4.0-rc.1",
-    "@deepseek-ai/dsh-session-data": "0.4.0-rc.1",
-    "@deepseek-ai/dsh-session-persistence": "0.4.0-rc.1",
-    "@deepseek-ai/dsh-session-projection": "0.4.0-rc.1",
-    "@deepseek-ai/dsh-session-store": "0.4.0-rc.1",
-    "@deepseek-ai/dsh-storage": "0.4.0-rc.1",
-    "@deepseek-ai/dsh-storage-domain": "0.4.0-rc.1",
-    "@deepseek-ai/dsh-system-prompt": "0.4.0-rc.1",
-    "@deepseek-ai/dsh-tool-registry-native": "0.4.0-rc.1",
-    "@deepseek-ai/dsh-tool-schedule": "0.4.0-rc.1",
-    "@deepseek-ai/dsh-tools": "0.4.0-rc.1"
+    "@deepseek-ai/dsh-agent": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-agent-loop": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-client-connection": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-approval": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-conversation": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-user-questions": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-llm": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-schedule": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-session": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-session-data": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-session-persistence": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-session-projection": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-session-store": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-storage": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-storage-domain": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-system-prompt": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-tool-registry-native": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-tool-schedule": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-tools": "0.4.0-rc.2",
+    "@deepseek-ai/dsh-user-questions": "0.4.0-rc.2"
   },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-approval",
+        "@deepseek-ai/dsh-client-ui-user-questions"
+      ],
+      "external": []
     }
   }
 }

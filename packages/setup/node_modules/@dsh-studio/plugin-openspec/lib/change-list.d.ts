@@ -1,3 +1,4 @@
+import type { CallableReviewer, CanonicalAdmission, CanonicalReviewState, EffectiveReviewState, SessionReviewOverlay } from './review-admission.js';
 import type { WorkspaceChangeRows } from './workspace-reads.js';
 /**
  * Read the workspace's OpenSpec changes through the documented CLI, then join
@@ -48,7 +49,20 @@ export interface WorkspaceChange extends WorkspaceChangeRow {
     readonly deltaCapabilities: readonly string[];
     readonly commit: CommitFact | null;
     readonly presence: ChangePresence;
+    /** Canonical admission and the requesting session's overlay; active rows only. */
+    readonly review?: ReviewView;
 }
+/** Admission facts one active change exposes to panel and life line consumers. */
+export interface ReviewView {
+    readonly canonical: CanonicalAdmission;
+    readonly overlay?: SessionReviewOverlay;
+    readonly effective: EffectiveReviewState;
+    readonly callableReviewer: CallableReviewer | null;
+    readonly sessionAvailable: boolean;
+    readonly hostAvailable: boolean;
+}
+/** Per-change admission reader supplied by the route from the requesting session. */
+export type ReviewReader = (workspace: string, change: string, archived: boolean) => Promise<ReviewView | undefined>;
 /** Totals the root header renders before any segment body loads. */
 export interface ChangeListCounts {
     readonly active: number;
@@ -70,6 +84,7 @@ export interface WorkspaceChangeList {
 export interface WorkspaceReadOptions {
     readonly rows?: WorkspaceChangeRows | Promise<WorkspaceChangeRows>;
     readonly capabilities?: readonly CapabilitySummary[] | Promise<readonly CapabilitySummary[]>;
+    readonly reviewOf?: ReviewReader;
 }
 /** One row of the capability inventory. */
 export interface CapabilitySummary {
@@ -201,6 +216,7 @@ export declare function changePhase(change: {
     readonly archived: boolean;
     readonly completedTasks: number;
     readonly totalTasks: number;
+    readonly reviewState?: CanonicalReviewState;
 }): ChangePhase;
 /**
  * The one-line change summary: the first paragraph of the proposal's `Why`,
@@ -278,7 +294,7 @@ export declare function readActiveWorkspaceRows(workspace: string): Promise<Work
  * @param workspace - absolute session working directory.
  * @param rows - the CLI's active rows.
  */
-export declare function enrichActiveChanges(workspace: string, rows: readonly WorkspaceChangeRow[]): Promise<WorkspaceChange[]>;
+export declare function enrichActiveChanges(workspace: string, rows: readonly WorkspaceChangeRow[], options?: Pick<WorkspaceReadOptions, 'reviewOf'>): Promise<WorkspaceChange[]>;
 /**
  * Enrich archived rows with their card facts and the batched commit history.
  * A limit enriches only the newest rows, which is all the empty Changes view

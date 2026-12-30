@@ -15,8 +15,7 @@ export type WorktreeSettingsOp = {
 }
 
 export type WorktreeSettingsBuild =
-  | { readonly ok: true; readonly ops: readonly WorktreeSettingsOp[] }
-  | { readonly ok: false }
+  { readonly ok: true; readonly ops: readonly WorktreeSettingsOp[] } | { readonly ok: false }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)

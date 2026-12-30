@@ -55,7 +55,7 @@
  * owner's stored login. A direct CLI run inherits its caller's environment.
  */
 /** Labels preflight requires and publication applies. */
-export declare const REQUIRED_LABELS: readonly ["retro", "retro:repeat", "retro:hot"];
+export declare const REQUIRED_LABELS: readonly ['retro', 'retro:repeat', 'retro:hot'];
 /** New issues allowed per window by default, including retries. */
 export declare const MAX_CREATES = 3;
 /** Consecutive fully observed windows that close an issue. */

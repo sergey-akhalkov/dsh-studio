@@ -1,10 +1,6 @@
 /** How a live Loader entry looked during plugin disposal. */
 export type DisposalKind =
-  | 'shutdown'
-  | 'replacement'
-  | 'row-disabled'
-  | 'bundle-removed'
-  | 'unknown'
+  'shutdown' | 'replacement' | 'row-disabled' | 'bundle-removed' | 'unknown'
 
 /** The subset of Cordis Loader Entry/Fiber state read during disposal. */
 export interface LoaderEntryLike {

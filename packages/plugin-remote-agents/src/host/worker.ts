@@ -128,12 +128,7 @@ export interface WorkerWorkspaceGit {
 }
 
 export type WorkerAttemptStatus =
-  | 'starting'
-  | 'running'
-  | 'waiting-human'
-  | 'stopping'
-  | 'done'
-  | 'stopped'
+  'starting' | 'running' | 'waiting-human' | 'stopping' | 'done' | 'stopped'
 
 export interface WorkerTaskRequest {
   readonly taskId: string
@@ -279,8 +274,7 @@ export type WorkerAdmissionResult =
   | ({ readonly accepted: false } & WorkerRefusal)
 
 export type WorkerFollowUpResult =
-  | { readonly ok: true; readonly attempt: WorkerAttempt }
-  | ({ readonly ok: false } & WorkerRefusal)
+  { readonly ok: true; readonly attempt: WorkerAttempt } | ({ readonly ok: false } & WorkerRefusal)
 
 export type WorkerFinishResult =
   | {

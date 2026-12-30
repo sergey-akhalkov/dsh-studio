@@ -145,7 +145,7 @@ describe('working-principles plugin', () => {
     expect(frontmatter(verifyAsset).name).toBe('verify-change')
   })
 
-  it('registers the short fallback contract as an always-on section', async () => {
+  it('registers the working-principles contract as an always-on section', async () => {
     const plugin = await loadPlugin()
     const { ctx, sections } = createContext()
     plugin.apply(ctx)
@@ -164,9 +164,13 @@ describe('working-principles plugin', () => {
     const size = Buffer.byteLength(rendered, 'utf8')
     expect(
       size,
-      `${'@dsh-studio/plugin-working-principles'} assembled section with footer is ${size} bytes; budget is 1600`,
-    ).toBeLessThanOrEqual(1600)
+      `${'@dsh-studio/plugin-working-principles'} assembled section with footer is ${size} bytes; budget is 2000`,
+    ).toBeLessThanOrEqual(2000)
     const text = collapse(section?.text ?? '')
+    expect(text).toContain('every workflow')
+    expect(text).toContain('ask_user_question')
+    expect(text).toContain('(Recommended)')
+    expect(text).toContain('not an answer or consent')
     expect(text).not.toContain(['workflows', '('].join(''))
     expect(text).not.toContain('job_output')
     expect(text).not.toContain('goal_creation_policy')

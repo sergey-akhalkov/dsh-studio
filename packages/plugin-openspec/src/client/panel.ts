@@ -6,6 +6,12 @@
 
 import type { RelativeTimeUnit } from '@deepseek-ai/dsh-client-ui-primitives'
 import * as primitives from '@deepseek-ai/dsh-client-ui-primitives'
+import type {
+  CallableReviewer,
+  CanonicalAdmission,
+  EffectiveReviewState,
+  SessionReviewOverlay,
+} from '../host/review-admission.ts'
 import type { ReviewerSettingsView } from '../host/reviewers.ts'
 
 /** Document-relative Host route for the change list (active rows + archive). */
@@ -51,13 +57,15 @@ export function applyDraft(name: string): string {
 }
 
 /** The repair a card status offers; a click only fills a draft. */
-export type RepairAction = 'finish-planning'
+export type RepairAction = 'finish-planning' | 'repair-findings'
 
 /** The composer draft for one status action; the user sends it. */
 export function repairDraft(action: RepairAction, name: string): string {
   switch (action) {
     case 'finish-planning':
       return `Finish the plan for the OpenSpec change ${name}: complete its design, delta specs and tasks so it is ready to apply.`
+    case 'repair-findings':
+      return `Repair the blocking spec-review findings for ${name} and re-run the independent spec review with the same reviewer.`
   }
 }
 
@@ -103,6 +111,38 @@ export interface ChangeRow {
   readonly deltaCapabilities?: readonly string[]
   readonly modified?: string | null
   readonly commit?: CommitFact | null
+  readonly review?: ReviewView
+}
+
+/** Admission facts the Host joins onto active changes for this session. */
+export interface ReviewView {
+  readonly canonical: CanonicalAdmission
+  readonly overlay?: SessionReviewOverlay
+  readonly effective: EffectiveReviewState
+  readonly callableReviewer: CallableReviewer | null
+  readonly sessionAvailable: boolean
+  readonly hostAvailable: boolean
+}
+
+/** One session's life-line snapshot from the existing changes route. */
+export interface LifeLineSession {
+  readonly specFlow: boolean
+  readonly mode?: 'explore' | 'plan'
+  readonly binding?: {
+    readonly change?: string
+    readonly pendingNewChange: boolean
+    readonly role: string
+  }
+  readonly archivedChange?: string
+  readonly archived: boolean
+  readonly change?: ChangeRow
+  readonly integration?: CanonicalAdmission
+}
+
+export interface LifeLineResponse {
+  readonly session: LifeLineSession
+  readonly workspace?: string
+  readonly version?: number
 }
 
 /** Totals for the root header, carried by the first change-list response. */
@@ -286,6 +326,7 @@ export interface ChangeDetail {
   readonly pending?: readonly string[]
   readonly workspace?: string
   readonly version?: number
+  readonly review?: ReviewView
 }
 
 /** The fast change response: the header and artifacts, with the rest pending. */
@@ -585,6 +626,10 @@ export function changeWatchPaths(
       changeArtifactPath(name, 'proposal'),
       changeArtifactPath(name, 'design'),
       changeArtifactPath(name, 'tasks'),
+      `openspec/changes/${name}/reviews/spec-review.md`,
+      `openspec/changes/${name}/reviews/integration-review.md`,
+      `openspec/changes/${name}/reviews`,
+      `openspec/changes/${name}/design/approved`,
       ...capabilities.map((capability) => deltaSpecPath(name, capability)),
       ...taskPaths,
     ]),
@@ -968,6 +1013,7 @@ function decodeChangeRow(value: unknown): ChangeRow | undefined {
   const totalTasks = integer(value.totalTasks) ?? 0
   const phase = decodePhase(value.phase)
   const deltaCapabilities = decodeDeltaCapabilities(value.deltaCapabilities)
+  const review = decodeReview(value.review)
   return {
     name: value.name,
     completedTasks,
@@ -985,6 +1031,50 @@ function decodeChangeRow(value: unknown): ChangeRow | undefined {
     ...(deltaCapabilities === undefined ? {} : { deltaCapabilities }),
     ...(value.modified === undefined ? {} : { modified: stringOrNull(value.modified) }),
     ...(value.commit === undefined ? {} : { commit: decodeCommit(value.commit) }),
+    ...(review === undefined ? {} : { review }),
+  }
+}
+
+function decodeReview(value: unknown): ReviewView | undefined {
+  if (!isRecord(value) || !isRecord(value.canonical)) return undefined
+  const canonicalState = value.canonical.state
+  if (
+    canonicalState !== 'incomplete' &&
+    canonicalState !== 'pending' &&
+    canonicalState !== 'findings' &&
+    canonicalState !== 'stale' &&
+    canonicalState !== 'pass'
+  )
+    return undefined
+  const overlay =
+    value.overlay === 'reviewing' ||
+    value.overlay === 'unavailable' ||
+    value.overlay === 'draft' ||
+    value.overlay === 'cancelled'
+      ? value.overlay
+      : undefined
+  const effective =
+    value.effective === 'incomplete' ||
+    value.effective === 'pending' ||
+    value.effective === 'findings' ||
+    value.effective === 'stale' ||
+    value.effective === 'pass' ||
+    value.effective === 'reviewing' ||
+    value.effective === 'unavailable' ||
+    value.effective === 'draft' ||
+    value.effective === 'cancelled'
+      ? value.effective
+      : canonicalState
+  const callable = isRecord(value.callableReviewer)
+    ? (value.callableReviewer as unknown as CallableReviewer)
+    : null
+  return {
+    canonical: value.canonical as unknown as CanonicalAdmission,
+    ...(overlay === undefined ? {} : { overlay }),
+    effective,
+    callableReviewer: callable,
+    sessionAvailable: value.sessionAvailable === true,
+    hostAvailable: value.hostAvailable === true,
   }
 }
 
@@ -1198,6 +1288,7 @@ function decodeChangeDetail(value: unknown): ChangeDetail | undefined {
   const phase = decodePhase(value.phase)
   const initial = decodeArtifactKind(value.initial)
   const taskFilePaths = decodeTaskFilePaths(value.taskFilePaths)
+  const review = decodeReview(value.review)
   return {
     name: value.name,
     status: typeof value.status === 'string' ? value.status : 'no-tasks',
@@ -1216,6 +1307,7 @@ function decodeChangeDetail(value: unknown): ChangeDetail | undefined {
     ...(value.archivedAt === undefined ? {} : { archivedAt: stringOrNull(value.archivedAt) }),
     ...(value.summary === undefined ? {} : { summary: summaryText(value.summary) }),
     ...(value.commit === undefined ? {} : { commit: decodeCommit(value.commit) }),
+    ...(review === undefined ? {} : { review }),
   }
 }
 
@@ -1512,6 +1604,15 @@ export function notifyRowChanged(
     sessionId,
     ...(workspace === undefined ? {} : { workspace }),
     name,
+  })
+}
+
+/** Tell mounted views of one session that canonical or overlay admission changed. */
+export function notifyAdmissionChanged(sessionId: string, workspace?: string): void {
+  notifyBinding({
+    kind: 'invalidated',
+    sessionId,
+    ...(workspace === undefined ? {} : { workspace }),
   })
 }
 
@@ -1896,6 +1997,61 @@ export async function requestChangeList(
     'The OpenSpec change list response was not understood.',
     decodeChangeList,
   )
+}
+
+/** Read the requesting session's OpenSpec flow, bound change, review and verification facts. */
+export async function requestLifeLine(
+  sessionId: string,
+  fresh: ReadFreshness = false,
+): Promise<LifeLineResponse> {
+  return request(
+    sessionId,
+    'changes',
+    '',
+    false,
+    `${CHANGES_PATH}?session=${encodeURIComponent(sessionId)}&life=1${freshness(sessionId, fresh)}`,
+    'The OpenSpec life line request failed',
+    'The OpenSpec life line response was not understood.',
+    (body) => {
+      if (!isRecord(body.session)) return undefined
+      const session = body.session as unknown as LifeLineSession
+      if (typeof session.specFlow !== 'boolean') return undefined
+      return {
+        session,
+        ...(typeof body.workspace === 'string' ? { workspace: body.workspace } : {}),
+        ...(typeof body.version === 'number' ? { version: body.version } : {}),
+      }
+    },
+    false,
+  )
+}
+
+/** Session review overlay actions offered by the panel and life line. */
+export type ReviewAction = 'cancel-review' | 'discuss-draft' | 'retry-review'
+
+/** Ask the Host to apply one session-scoped review overlay transition. */
+export async function requestReviewAction(
+  sessionId: string,
+  name: string,
+  action: ReviewAction,
+): Promise<SessionReviewOverlay | undefined> {
+  const response = await fetch(`${CHANGES_PATH}?session=${encodeURIComponent(sessionId)}`, {
+    method: 'POST',
+    headers: { accept: 'application/json', 'content-type': 'application/json' },
+    credentials: 'same-origin',
+    body: JSON.stringify({ name, action }),
+  })
+  const body = (await response.json().catch(() => undefined)) as
+    | { error?: unknown; overlay?: unknown }
+    | undefined
+  if (!response.ok) {
+    throw new Error(
+      typeof body?.error === 'string'
+        ? body.error
+        : `The OpenSpec review action failed (${String(response.status)}).`,
+    )
+  }
+  return typeof body?.overlay === 'string' ? (body.overlay as SessionReviewOverlay) : undefined
 }
 
 /** Read one segment total; each family is counted and fails on its own. */

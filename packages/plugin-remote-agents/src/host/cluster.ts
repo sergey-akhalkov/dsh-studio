@@ -380,9 +380,7 @@ export interface NodeRevokeCommand {
 }
 
 export type ClusterReplicatedCommand =
-  | ClusterGenesisCommand
-  | OwnerTrustReplicatedCommand
-  | NodeRevokeCommand
+  ClusterGenesisCommand | OwnerTrustReplicatedCommand | NodeRevokeCommand
 
 export type RoleChangeProofs = Partial<Record<MembershipChangeKind, OwnerProof>>
 

@@ -23,7 +23,9 @@ import {
 
 const OPERATION_SET = new Set<string>(ROOT_SESSION_OPERATIONS)
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/
+const LEGACY_SPAWNED_SESSION_ID_PATTERN = /^session-ts-[0-9a-f]{24}$/
 const STATE_VERSION = 1
+const PROVENANCE_STATE_VERSION = 1
 
 interface NormalizedLimits extends SpawnLimits {}
 
@@ -71,8 +73,24 @@ interface StoredPolicyFile {
   readonly policies: readonly PolicyRecord[]
 }
 
+interface PendingSpawnIntent {
+  readonly requestId: string
+  readonly callerSessionId: string
+  readonly nodeId: string
+  readonly workspaceId: string
+  readonly reservationSessionId: string
+  readonly createdAt: number
+}
+
+interface StoredProvenanceFile {
+  readonly version: 1
+  readonly children: readonly string[]
+  readonly pending: readonly PendingSpawnIntent[]
+}
+
 export interface SessionSpawnAuthorityOptions {
   readonly statePath?: string
+  readonly managedChildrenPath?: string
   readonly now?: () => number
   readonly profileId?: string
   readonly instanceId?: string
@@ -96,6 +114,34 @@ function nonNegativeInteger(value: unknown): value is number {
 
 function invalid(message: string): SessionToolsError {
   return new SessionToolsError('invalid-request', message)
+}
+
+function normalizePendingIntent(value: unknown): PendingSpawnIntent {
+  if (!isRecord(value)) throw invalid('stored spawn intent is invalid')
+  const requestId = value.requestId
+  const callerSessionId = value.callerSessionId
+  const nodeId = value.nodeId
+  const workspaceId = value.workspaceId
+  const reservationSessionId = value.reservationSessionId
+  if (!nonEmptyString(requestId)) throw invalid('stored spawn intent requestId is invalid')
+  if (!nonEmptyString(callerSessionId))
+    throw invalid('stored spawn intent callerSessionId is invalid')
+  if (!nonEmptyString(nodeId)) throw invalid('stored spawn intent nodeId is invalid')
+  if (!nonEmptyString(workspaceId)) throw invalid('stored spawn intent workspaceId is invalid')
+  if (!nonEmptyString(reservationSessionId)) {
+    throw invalid('stored spawn intent reservationSessionId is invalid')
+  }
+  if (!nonNegativeInteger(value.createdAt)) {
+    throw invalid('stored spawn intent createdAt is invalid')
+  }
+  return {
+    requestId: requestId.trim(),
+    callerSessionId: callerSessionId.trim(),
+    nodeId: nodeId.trim(),
+    workspaceId: workspaceId.trim(),
+    reservationSessionId: reservationSessionId.trim(),
+    createdAt: value.createdAt,
+  }
 }
 
 function stringList(value: unknown, label: string): string[] | undefined {
@@ -336,6 +382,7 @@ function normalizeStoredPolicy(value: unknown): PolicyRecord {
 export class SessionSpawnAuthority {
   private readonly now: () => number
   private readonly statePath?: string
+  private readonly managedChildrenPath?: string
   private readonly profileId: string
   private readonly instanceId: string
   private readonly grants = new Map<string, GrantRecord>()
@@ -348,13 +395,21 @@ export class SessionSpawnAuthority {
   private policyStoreError?: string
   private guardActive = false
   private guardVerifier: (() => boolean) | undefined
+  private managedChildrenError?: string
+  private readonly managedChildren = new Set<string>()
+  private readonly pendingIntents = new Map<string, PendingSpawnIntent>()
+  private provenanceStoreCorrupt = false
+  private disposed = false
 
   constructor(options: SessionSpawnAuthorityOptions = {}) {
     this.now = options.now ?? Date.now
     this.statePath = options.statePath === undefined ? undefined : resolve(options.statePath)
+    this.managedChildrenPath =
+      options.managedChildrenPath === undefined ? undefined : resolve(options.managedChildrenPath)
     this.profileId = nonEmptyString(options.profileId) ? options.profileId.trim() : 'default'
     this.instanceId = nonEmptyString(options.instanceId) ? options.instanceId.trim() : 'default'
     this.loadPolicies()
+    this.loadProvenance()
   }
 
   private assertPolicyStore(): void {
@@ -426,6 +481,77 @@ export class SessionSpawnAuthority {
         this.policies.clear()
         this.policyStoreError = 'policy-state-persist-failed'
       }
+    }
+  }
+
+  private persistProvenance(): void {
+    const path = this.managedChildrenPath
+    if (path === undefined) return
+    if (this.provenanceStoreCorrupt) {
+      this.managedChildrenError = 'managed-child-state-persist-failed'
+      throw new SessionToolsError(
+        'managed-child-state-persist-failed',
+        'managed-child provenance state is corrupt; repair it while the Host is stopped',
+      )
+    }
+    try {
+      mkdirSync(dirname(path), { recursive: true })
+      const temp = `${path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
+      const stored: StoredProvenanceFile = {
+        version: PROVENANCE_STATE_VERSION,
+        children: [...this.managedChildren],
+        pending: [...this.pendingIntents.values()],
+      }
+      writeFileSync(temp, `${JSON.stringify(stored)}\n`, 'utf8')
+      renameSync(temp, path)
+    } catch (error) {
+      this.managedChildrenError = 'managed-child-state-persist-failed'
+      throw new SessionToolsError(
+        'managed-child-state-persist-failed',
+        error instanceof Error
+          ? error.message
+          : 'managed-child provenance state could not be persisted',
+        { cause: error },
+      )
+    }
+  }
+
+  private loadProvenance(): void {
+    const path = this.managedChildrenPath
+    if (path === undefined || !existsSync(path)) return
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'))
+      if (
+        !isRecord(parsed) ||
+        parsed.version !== PROVENANCE_STATE_VERSION ||
+        !Array.isArray(parsed.children) ||
+        !Array.isArray(parsed.pending)
+      ) {
+        throw invalid('unsupported managed-child provenance state')
+      }
+      const children = new Set<string>()
+      for (const entry of parsed.children) {
+        if (!nonEmptyString(entry)) throw invalid('stored child session id is invalid')
+        const sessionId = entry.trim()
+        if (children.has(sessionId)) throw invalid('duplicate stored child session id')
+        children.add(sessionId)
+      }
+      const pending = new Map<string, PendingSpawnIntent>()
+      for (const entry of parsed.pending) {
+        const intent = normalizePendingIntent(entry)
+        if (pending.has(intent.requestId)) throw invalid('duplicate stored spawn intent')
+        pending.set(intent.requestId, intent)
+      }
+      this.managedChildren.clear()
+      for (const sessionId of children) this.managedChildren.add(sessionId)
+      this.pendingIntents.clear()
+      for (const [requestId, intent] of pending) this.pendingIntents.set(requestId, intent)
+      if (pending.size > 0) this.managedChildrenError = 'managed-child-state-pending'
+    } catch {
+      this.managedChildren.clear()
+      this.pendingIntents.clear()
+      this.provenanceStoreCorrupt = true
+      this.managedChildrenError = 'managed-child-state-corrupt'
     }
   }
 
@@ -579,6 +705,7 @@ export class SessionSpawnAuthority {
   }
 
   grant(input: OwnerGrantRequest): GrantView {
+    this.assertNotDisposed()
     const normalized = this.normalizedGrant(input)
     const grant: GrantRecord = {
       ...normalized,
@@ -592,6 +719,7 @@ export class SessionSpawnAuthority {
   }
 
   revoke(sessionId: string): boolean {
+    this.assertNotDisposed()
     const grant = this.grants.get(sessionId)
     if (grant === undefined) return false
     if (grant.revoked) return false
@@ -602,6 +730,36 @@ export class SessionSpawnAuthority {
   getGrant(sessionId: string): GrantView | undefined {
     const grant = this.grants.get(sessionId)
     return grant === undefined ? undefined : this.viewOf(grant)
+  }
+
+  getActiveGrant(sessionId: string): GrantView | undefined {
+    const grant = this.grants.get(sessionId)
+    if (grant === undefined || grant.revoked || grant.expiresAt <= this.now()) return undefined
+    return this.viewOf(grant)
+  }
+
+  hasActiveGrant(sessionId: string): boolean {
+    return this.getActiveGrant(sessionId) !== undefined
+  }
+
+  nowMs(): number {
+    return this.now()
+  }
+
+  isDisposed(): boolean {
+    return this.disposed
+  }
+
+  isManagedChild(sessionId: string): boolean {
+    return (
+      this.lineages.has(sessionId) ||
+      this.managedChildren.has(sessionId) ||
+      LEGACY_SPAWNED_SESSION_ID_PATTERN.test(sessionId)
+    )
+  }
+
+  managedChildStateError(): string | undefined {
+    return this.managedChildrenError
   }
 
   listGrants(): readonly GrantView[] {
@@ -652,6 +810,7 @@ export class SessionSpawnAuthority {
   }
 
   reserveSpawn(input: ReserveSpawnRequest): SpawnReservationResult {
+    this.assertNotDisposed()
     if (!isRecord(input)) throw invalid('spawn request must be an object')
     if (!nonEmptyString(input.callerSessionId)) throw invalid('callerSessionId is required')
     if (!nonEmptyString(input.requestId) || !REQUEST_ID_PATTERN.test(input.requestId)) {
@@ -736,6 +895,26 @@ export class SessionSpawnAuthority {
       )
       .digest('hex')
       .slice(0, 24)}`
+    if (this.pendingIntents.has(input.requestId)) {
+      throw new SessionToolsError(
+        'managed-child-state-pending',
+        'a previous spawn intent for this request is unresolved',
+      )
+    }
+    this.pendingIntents.set(input.requestId, {
+      requestId: input.requestId,
+      callerSessionId,
+      nodeId,
+      workspaceId,
+      reservationSessionId: sessionId,
+      createdAt: now,
+    })
+    try {
+      this.persistProvenance()
+    } catch (error) {
+      this.pendingIntents.delete(input.requestId)
+      throw error
+    }
     const record: SpawnRequestRecord = {
       requestId: input.requestId,
       fingerprint,
@@ -766,6 +945,7 @@ export class SessionSpawnAuthority {
   }
 
   completeSpawn(requestId: string, completion: CompleteSpawnRequest): SpawnOutcome {
+    this.assertNotDisposed()
     if (!nonEmptyString(requestId)) throw invalid('requestId is required')
     if (!isRecord(completion)) throw invalid('spawn completion must be an object')
     if (
@@ -802,6 +982,13 @@ export class SessionSpawnAuthority {
         createdAt: now,
       }
       this.lineages.set(sessionId, lineage)
+      this.managedChildren.add(sessionId)
+      this.pendingIntents.delete(requestId)
+      try {
+        this.persistProvenance()
+      } catch {
+        // The accepted child remains in memory; fail-closed state and the persisted intent survive restart.
+      }
       if (grant !== undefined) {
         let active = this.activeChildrenByCaller.get(record.callerSessionId)
         if (active === undefined) {
@@ -878,8 +1065,15 @@ export class SessionSpawnAuthority {
       }
       record.status = 'refused'
       record.outcome = outcome
+      this.pendingIntents.delete(requestId)
+      try {
+        this.persistProvenance()
+      } catch {
+        // Fail-closed state remains until the stale pending intent is repaired.
+      }
       return outcome
     }
+    this.managedChildrenError = 'managed-child-state-uncertain'
     const outcome: SpawnOutcome = {
       requestId,
       sessionId: completion.sessionId === undefined ? record.sessionId : completion.sessionId,
@@ -893,6 +1087,7 @@ export class SessionSpawnAuthority {
   }
 
   setGuardActive(active: boolean): void {
+    this.assertNotDisposed()
     if (active) {
       this.guardActive = true
       return
@@ -936,6 +1131,7 @@ export class SessionSpawnAuthority {
   }
 
   setPolicy(input: OwnerAutomationPolicyRequest): AutomationPolicyView {
+    this.assertNotDisposed()
     this.assertPolicyStore()
     if (!this.isGuardActive()) {
       throw new SessionToolsError(
@@ -965,6 +1161,7 @@ export class SessionSpawnAuthority {
   }
 
   approvePolicy(taskId: string): AutomationPolicyView {
+    this.assertNotDisposed()
     this.assertPolicyStore()
     if (!this.isGuardActive()) {
       throw new SessionToolsError(
@@ -998,6 +1195,7 @@ export class SessionSpawnAuthority {
   }
 
   suspendPolicy(taskId: string, reason?: string): AutomationPolicyView {
+    this.assertNotDisposed()
     this.assertPolicyStore()
     if (!nonEmptyString(taskId)) throw invalid('taskId is required')
     const policy = this.policies.get(taskId)
@@ -1018,6 +1216,7 @@ export class SessionSpawnAuthority {
   }
 
   clearPolicy(taskId: string): boolean {
+    this.assertNotDisposed()
     this.assertPolicyStore()
     const policy = this.policies.get(taskId)
     if (policy === undefined) return false
@@ -1044,6 +1243,7 @@ export class SessionSpawnAuthority {
   }
 
   attachAutomationGrant(request: AttachAutomationGrantRequest): GrantView | undefined {
+    this.assertNotDisposed()
     if (this.policyStoreError !== undefined) {
       throw new SessionToolsError(
         this.policyStoreError,
@@ -1104,11 +1304,23 @@ export class SessionSpawnAuthority {
   }
 
   dispose(): void {
+    this.disposed = true
     this.guardActive = false
     this.grants.clear()
     this.requests.clear()
     this.lineages.clear()
+    this.managedChildren.clear()
+    this.pendingIntents.clear()
     this.activeChildrenByCaller.clear()
     this.childVersions.clear()
+  }
+
+  private assertNotDisposed(): void {
+    if (this.disposed) {
+      throw new SessionToolsError(
+        'session-service-unavailable',
+        'the session spawn authority is disposed',
+      )
+    }
   }
 }

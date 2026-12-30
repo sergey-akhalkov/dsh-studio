@@ -3,7 +3,7 @@ import type { SkillProvider } from '@deepseek-ai/dsh-skill';
 import { type ProcessResult } from './process.js';
 import { type OpenSpecRuntimeManager, type RuntimeSelection } from './runtime.js';
 /** The six official upstream workflow skills this plugin exposes. */
-export declare const OPENSPEC_SKILL_NAMES: readonly ["openspec-explore", "openspec-propose", "openspec-apply-change", "openspec-update-change", "openspec-sync-specs", "openspec-archive-change"];
+export declare const OPENSPEC_SKILL_NAMES: readonly ['openspec-explore', 'openspec-propose', 'openspec-apply-change', 'openspec-update-change', 'openspec-sync-specs', 'openspec-archive-change'];
 type ProcessRunner = (executable: string, args: readonly string[], options: {
     cwd?: string;
     env?: NodeJS.ProcessEnv;

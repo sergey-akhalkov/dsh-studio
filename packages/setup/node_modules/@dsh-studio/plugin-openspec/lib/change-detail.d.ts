@@ -1,4 +1,4 @@
-import { type ArchiveProducer, type CapabilitySummary, type ChangePhase, type ChangePresence, type CommitFact, type WorkspaceChangeRow, type WorkspaceReadOptions } from './change-list.js';
+import { type ArchiveProducer, type CapabilitySummary, type ChangePhase, type ChangePresence, type CommitFact, type ReviewView, type WorkspaceChangeRow, type WorkspaceReadOptions } from './change-list.js';
 /**
  * Read one change's planning artifacts and the workspace's capability specs.
  *
@@ -71,6 +71,7 @@ export interface WorkspaceChangeDetail {
     readonly initial?: ChangeArtifactKind;
     /** Task files the local walk found; their bodies may still be deferred. */
     readonly taskFilePaths?: readonly string[];
+    readonly review?: ReviewView;
 }
 /** The header and file artifacts of one change, before its named CLI reads. */
 export type WorkspaceChangeHeader = Omit<WorkspaceChangeDetail, 'deltas' | 'taskFiles' | 'commit'> & {
