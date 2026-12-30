@@ -883,6 +883,54 @@ describe('OpenSpec life line component', () => {
     view.destroy()
   })
 
+  it('keeps session overlays and their actions visible when the plan becomes incomplete', async () => {
+    vi.useFakeTimers()
+    const { client } = await importClient()
+    const withOverlay = (overlay: string): Response =>
+      snapshot({
+        change: {
+          ...CHANGE_ROW,
+          review: {
+            canonical: { state: 'incomplete', reason: 'required artifact missing' },
+            overlay,
+            effective: overlay,
+          },
+        },
+      })
+    let current = withOverlay('reviewing')
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => current),
+    )
+    const view = mount(client.OpenSpecLifeLine, { sessionId: 's1', t } as never)
+    view.render()
+    await vi.advanceTimersByTimeAsync(0)
+    view.render()
+    expect(textOf(view.tree)).toContain('life.reviewingStatus')
+    expect(button(view.tree, 'review.cancel')).toBeDefined()
+
+    current = withOverlay('unavailable')
+    await vi.advanceTimersByTimeAsync(2500)
+    view.render()
+    expect(textOf(view.tree)).toContain('life.unavailableStatus')
+    expect(button(view.tree, 'review.draft')).toBeDefined()
+    expect(button(view.tree, 'review.retry')).toBeDefined()
+
+    current = withOverlay('draft')
+    await vi.advanceTimersByTimeAsync(2500)
+    view.render()
+    expect(textOf(view.tree)).toContain('life.draftStatus')
+    expect(button(view.tree, 'review.retry')).toBeDefined()
+
+    current = withOverlay('cancelled')
+    await vi.advanceTimersByTimeAsync(2500)
+    view.render()
+    expect(textOf(view.tree)).toContain('life.cancelledStatus')
+    expect(button(view.tree, 'life.restart')).toBeDefined()
+    expect(textOf(view.tree)).not.toContain('life.planStatus')
+    view.destroy()
+  })
+
   it('isolates two sessions and releases polling on unmount', async () => {
     vi.useFakeTimers()
     const { client } = await importClient()

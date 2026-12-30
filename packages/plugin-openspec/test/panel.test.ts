@@ -1492,6 +1492,104 @@ describe('spec-review gate in change detail and cards', () => {
     body.destroy()
   })
 
+  it('does not start a panel retry workflow or reload after the body unmounts', async () => {
+    let resolvePost: ((value: Response) => void) | undefined
+    const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolvePost = resolve
+        })
+      }
+      return Promise.resolve(
+        response({
+          change: {
+            ...FULL,
+            review: { ...PENDING_REVIEW, overlay: 'unavailable', effective: 'unavailable' },
+          },
+          workspace: 'w',
+          version: 0,
+        }),
+      )
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const startReview = vi.fn()
+    const tab = fakeTab(changeAddress('add-auth'))
+    const body = mount(
+      ChangeBody as never,
+      changeProps({
+        tab: tab.tab,
+        handoff: { draft: () => {}, open: () => {}, startReview },
+      }) as never,
+    )
+    body.render()
+    await settle()
+    body.render()
+    click(
+      buttonByText(ChangeView(viewProps(body.tree, ChangeView) as never), 'review.retry') as Found,
+    )
+    await settle()
+    expect(resolvePost).toBeDefined()
+    const callsAfterClick = fetchMock.mock.calls.length
+    body.destroy()
+    resolvePost?.(response({ ok: true, overlay: 'reviewing' }))
+    await settle()
+    expect(startReview).not.toHaveBeenCalled()
+    expect(fetchMock.mock.calls.length).toBe(callsAfterClick)
+  })
+
+  it('does not let a panel retry from a replaced session update it when the POST returns', async () => {
+    let resolvePost: ((value: Response) => void) | undefined
+    const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolvePost = resolve
+        })
+      }
+      return Promise.resolve(
+        response({
+          change: {
+            ...FULL,
+            review: { ...PENDING_REVIEW, overlay: 'unavailable', effective: 'unavailable' },
+          },
+          workspace: 'w',
+          version: 0,
+        }),
+      )
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const startReview = vi.fn()
+    const handoff = { draft: () => {}, open: () => {}, startReview }
+    const tabA = fakeTab(changeAddress('add-auth'))
+    const tabB = fakeTab(changeAddress('add-auth'))
+    const body = mount(
+      ChangeBody as never,
+      changeProps({ tab: tabA.tab, sessionId: 'A', handoff }) as never,
+    )
+    body.render()
+    await settle()
+    body.render()
+    click(
+      buttonByText(ChangeView(viewProps(body.tree, ChangeView) as never), 'review.retry') as Found,
+    )
+    await settle()
+    expect(resolvePost).toBeDefined()
+    body.render(changeProps({ tab: tabB.tab, sessionId: 'B', handoff }) as never)
+    body.render()
+    await settle()
+    body.render()
+    body.render(changeProps({ tab: tabA.tab, sessionId: 'A', handoff }) as never)
+    body.render()
+    await settle()
+    body.render()
+    const callsBeforePost = fetchMock.mock.calls.length
+    resolvePost?.(response({ ok: true, overlay: 'reviewing' }))
+    await settle()
+    body.render()
+    expect(startReview).not.toHaveBeenCalled()
+    expect(fetchMock.mock.calls.length).toBe(callsBeforePost)
+    body.destroy()
+  })
+
   it('offers draft discussion and retry when the session overlay is unavailable', () => {
     const actions: string[] = []
     const unavailableReview = {

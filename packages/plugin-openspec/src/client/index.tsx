@@ -3040,6 +3040,13 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
   selected.current = artifact ?? props.initialArtifact
   const sessionRef = useRef(sessionId)
   sessionRef.current = sessionId
+  const lifecycle = useRef(0)
+  useEffect(() => {
+    const generation = ++lifecycle.current
+    return () => {
+      if (lifecycle.current === generation) lifecycle.current += 1
+    }
+  }, [sessionId])
   const read = useChangeRead({
     sessionId,
     fast: (fresh, requested) =>
@@ -3199,9 +3206,13 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
             onRepairFindings={() => draft(repairDraft('repair-findings', change.name))}
             onReviewAction={(action) => {
               const origin = sessionId
+              const originGeneration = lifecycle.current
+              const stillCurrent = (): boolean =>
+                sessionRef.current === origin && lifecycle.current === originGeneration
               void requestReviewAction(sessionId, change.name, action).then(
                 () => {
-                  if (action === 'retry-review' && sessionRef.current === origin) {
+                  if (!stillCurrent()) return
+                  if (action === 'retry-review') {
                     if (props.handoff?.startReview !== undefined) {
                       props.handoff.startReview(origin, reviewPrompt(change.name))
                     } else {
@@ -5330,7 +5341,6 @@ function lifeState(session: {
   const review = session.change.review
   const canonical = review?.canonical.state ?? 'incomplete'
   const overlay = review?.overlay
-  if (canonical === 'incomplete') return 'planning'
   if (canonical === 'pass') {
     const complete =
       session.change.totalTasks > 0 && session.change.completedTasks >= session.change.totalTasks
@@ -5341,6 +5351,7 @@ function lifeState(session: {
   if (overlay === 'unavailable') return 'unavailable'
   if (overlay === 'draft') return 'draft'
   if (overlay === 'cancelled') return 'cancelled'
+  if (canonical === 'incomplete') return 'planning'
   if (canonical === 'findings') return 'findings'
   if (canonical === 'stale') return 'stale'
   return 'pending'
