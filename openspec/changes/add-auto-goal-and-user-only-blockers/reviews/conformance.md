@@ -12,6 +12,17 @@ Reviewed tree: `f9effa557` (branch `auto-goal-user-blockers`; implementation thr
 - `openspec validate add-auto-goal-and-user-only-blockers --strict` — valid.
 - `openspec list --specs` — lists active specs and does not include `goal-continuity`.
 
+## Full gate (task 3.6)
+
+Run on the pinned tree with `DSH_SKIP_UPDATE=1`:
+
+- `pnpm check` — passed: typecheck, lint, build, full Vitest (`289 passed | 1 skipped` files; `3777 passed | 5 skipped` tests).
+- `pnpm verify:changed` — passed on rerun: `verify:changed:static` and full affected suite (`289 passed | 1 skipped` files; `3777 passed | 5 skipped` tests). The first run hit an unrelated temp-directory cleanup race (`ENOTEMPTY`) in `packages/plugin-github-cli/test/index.test.ts`; the isolated test passed (`7/7`) and the full rerun passed.
+- `pnpm validate:repo` — 2153 files, 26 plugin packages, no problems.
+- `DSH_SKIP_UPDATE=1 pnpm build` — 26 packages, 10 client bundles; `git diff --exit-code` after build exited 0.
+- `pnpm gen:check` — 898 generated files match (26 plugins, 1 library).
+- `dsh.json` is unchanged (`runtime: 0.4.0-rc.1`, `enginesDsh: >=0.4.0-rc.1`); no existing DSH pin moved; the only added DSH manifest pins are test dependencies at `0.4.0-rc.1`.
+
 ## Delta requirements and scenarios
 
 ### `goal-loop`
