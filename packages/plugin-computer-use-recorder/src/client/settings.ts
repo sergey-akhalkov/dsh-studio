@@ -13,12 +13,7 @@ import {
 } from '../host/contracts.js'
 
 export type RecorderSettingsField =
-  | 'sizeMode'
-  | 'width'
-  | 'height'
-  | 'weight'
-  | 'frameRate'
-  | 'duration'
+  'sizeMode' | 'width' | 'height' | 'weight' | 'frameRate' | 'duration'
 
 export interface RecorderSettingsDraft {
   readonly sizeMode: OutputSizeMode

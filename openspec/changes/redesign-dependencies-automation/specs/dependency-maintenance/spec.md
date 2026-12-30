@@ -130,7 +130,7 @@ On plugin disable or removal the plugin SHALL pause or remove every task it owns
 
 ### Requirement: Weekly PR and replacement-issue outputs
 
-A scheduled run SHALL prepare real dependency-update pull requests with required code adaptation, lockfile and generated-output updates, and repository checks. In every maintenance run it SHALL conduct a dedicated replacement review of the repository's own code, not only dependency manifests, for concrete bespoke implementations replaceable by an external third-party library, framework, or tool; it SHALL consider only popular, widely adopted, actively maintained, and well-tested alternatives with current adoption and maintenance evidence. It SHALL file or update evidence-backed issues with the `dependencies` label proposing credible replacements and record the review conclusion when none is found, without opening an empty issue. It MUST NOT merge pull requests, publish releases, or create an empty update PR.
+A scheduled run SHALL prepare real dependency-update pull requests with required code adaptation, lockfile and generated-output updates, and repository checks. In every maintenance run it SHALL conduct a dedicated replacement review of the repository's own code, not only dependency manifests, for concrete bespoke implementations replaceable by an external third-party library, framework, or tool; it SHALL consider only mature, living alternatives with current dated evidence: development and releases within the last 12 months, active contributions from multiple people, recent issue/PR activity and responsiveness, documented APIs with tests and a release/security policy, and established real-world adoption. Stars alone are a weak signal and MUST NOT substitute for maintenance or adoption evidence; archived, dormant, unmaintained, single-maintainer hobby, or years-stale projects MUST NOT be proposed. It SHALL file or update evidence-backed issues with the `dependencies` label proposing credible replacements and record the review conclusion when none is found, without opening an empty issue. It MUST NOT merge pull requests, publish releases, or create an empty update PR.
 
 #### Scenario: Dependency update PR
 
@@ -139,8 +139,13 @@ A scheduled run SHALL prepare real dependency-update pull requests with required
 
 #### Scenario: Replacement issue
 
-- **WHEN** a concrete bespoke implementation has a popular, widely adopted, actively maintained, well-tested third-party alternative with evidence of coverage and remaining gaps
+- **WHEN** a concrete bespoke implementation has a mature, living third-party alternative with dated maintenance/adoption evidence, coverage, and remaining gaps
 - **THEN** the run files or updates an issue with the `dependencies` label in the affected repository
+
+#### Scenario: Dormant or stale alternative is rejected
+
+- **WHEN** a candidate is archived, dormant, unmaintained, single-maintainer with no active contributions, or has no development/releases within the last 12 months
+- **THEN** the run does not file a replacement issue for that candidate and records its rejection; it reports that no credible candidate exists only when no eligible alternative remains
 
 #### Scenario: Replacement review runs every time
 

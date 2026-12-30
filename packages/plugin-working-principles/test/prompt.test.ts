@@ -10,9 +10,31 @@ describe('working-principles fallback prompt', () => {
   it('defers to an active workflow and keeps only the short guardrails', () => {
     expect(contract).toContain('Active workflow guidance wins')
     expect(contract).toContain('ask before expanding scope')
-    expect(contract).toContain('material ambiguity')
+    expect(contract).toContain('unverifiable choice changing scope or acceptance')
     expect(contract).toContain('Evidence: executed command or checked artifact')
     expect(contract).toContain('Protect secrets and data')
+  })
+
+  it('states the universal decision-question rule and its precedence', () => {
+    expect(contract).toContain(
+      'Active workflow guidance wins; fallback, except the decision-question rule below applies in every workflow and governs presentation of allowed questions.',
+    )
+    expect(contract).toContain(
+      'an unverifiable choice changing scope or acceptance requires one focused question',
+    )
+    expect(contract).toContain(
+      'Use `ask_user_question` when callable; self-contained card (user-requested batches may carry several)',
+    )
+    expect(contract).toContain('list usually 2–3 verified options with benefit/cost')
+    expect(contract).toContain(
+      'if a recommendation is grounded, put it first with `(Recommended)` and rationale',
+    )
+    expect(contract).toContain('omit ungrounded options or recommendation and invent neither')
+    expect(contract).toContain('`multi_select` only for combinable choices; free text for unlisted')
+    expect(contract).toContain(
+      'Unsubmitted preselection, skip or `pending` is not an answer or consent',
+    )
+    expect(contract).toContain('Text fallback keeps the same structure; no new approvals')
   })
 
   it('defines a user-only blocker and non-blockers', () => {

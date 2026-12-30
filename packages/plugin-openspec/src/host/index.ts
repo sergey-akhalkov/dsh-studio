@@ -489,8 +489,7 @@ async function withRuntime(
 }
 
 type ResolvedWorkspace =
-  | { readonly workspace: string; readonly session: string }
-  | { readonly response: Response }
+  { readonly workspace: string; readonly session: string } | { readonly response: Response }
 
 /**
  * Resolve one live session id to its workspace. A returned `Response` is the

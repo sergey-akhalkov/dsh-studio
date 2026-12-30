@@ -62,10 +62,7 @@ export interface ExecutionRoute {
 }
 
 export type AttemptUsageKind =
-  | 'independent-delta'
-  | 'cumulative'
-  | 'already-represented'
-  | 'ambiguous'
+  'independent-delta' | 'cumulative' | 'already-represented' | 'ambiguous'
 
 /** One structured attempt-usage observation without any stream content. */
 export interface AttemptUsageObservation {

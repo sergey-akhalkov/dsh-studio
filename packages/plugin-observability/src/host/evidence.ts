@@ -173,8 +173,7 @@ export interface ProjectEvidenceRefusal {
 
 /** A successful collection or a refusal; a refusal reads no session population. */
 export type ProjectEvidenceResult =
-  | { readonly ok: true; readonly evidence: ProjectEvidence }
-  | ProjectEvidenceRefusal
+  { readonly ok: true; readonly evidence: ProjectEvidence } | ProjectEvidenceRefusal
 
 /** The call shape of the optional read-only integration service. */
 export interface ProjectEvidenceQuery {
