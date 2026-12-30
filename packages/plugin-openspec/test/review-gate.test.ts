@@ -2701,7 +2701,31 @@ it('runs the archive command full lifecycle through Host callbacks across two wo
     mergeCommit: wsA.commit,
   })
   expect((await harness.preTool('archive-a', 'edit', { file_path: specA })).kind).toBe('allow')
+  writeFileSync(join(wsA.changeDir, 'proposal.md'), '# Proposal\n\nChanged plan.\n')
+  const stale = await harness.preTool('archive-a', 'edit', { file_path: specA })
+  expect(stale.kind).toBe('deny')
+  expect(stale.reason).toContain('spec review')
+  git(wsA.root, 'add', '.')
+  git(wsA.root, 'commit', '-q', '-m', 'change plan')
+  const refreshedCommit = git(wsA.root, 'rev-parse', 'HEAD')
+  await writeReviewRecord(wsA.root, wsA.changeDir, refreshedCommit)
+  const mismatch = await harness.preTool('archive-a', 'edit', { file_path: specA })
+  expect(mismatch.kind).toBe('deny')
+  expect(mismatch.reason).toContain('plan changed after merge')
+  writeDelivery({
+    url: 'https://github.com/o/r/pull/1',
+    state: 'merged',
+    mergeCommit: refreshedCommit,
+  })
+  expect((await harness.preTool('archive-a', 'edit', { file_path: specA })).kind).toBe('allow')
   expect((await harness.preTool('apply-b', 'write', { file_path: specB })).kind).toBe('deny')
+  expect(
+    (
+      await harness.preTool('apply-b', 'write', {
+        file_path: join(wsB.changeDir, 'tasks.md'),
+      })
+    ).kind,
+  ).toBe('allow')
 
   await harness.emit(
     'tools/result',
@@ -2724,6 +2748,13 @@ it('runs the archive command full lifecycle through Host callbacks across two wo
   const reloaded = hostHarness(wsA.root, agents, workspaces)
   expect((await reloaded.preTool('archive-a', 'edit', { file_path: specA })).kind).toBe('allow')
   expect((await reloaded.preTool('apply-b', 'write', { file_path: specB })).kind).toBe('deny')
+  expect(
+    (
+      await reloaded.preTool('apply-b', 'edit', {
+        file_path: join(wsB.changeDir, 'tasks.md'),
+      })
+    ).kind,
+  ).toBe('allow')
   await reloaded.emit('agent/turn-stopping', { agent: b })
   expect(b.steerMessages).toHaveLength(2)
 

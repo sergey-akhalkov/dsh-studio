@@ -1807,8 +1807,18 @@ export function registerRulebookRoute(
   runtime: OpenSpecRuntimeManager,
   guidance: string,
   reviewers: () => unknown = () => ({}),
-  archiveGuidance: string | null = loadArchiveGuidance(),
+  archiveGuidance?: string | null,
 ): void {
+  let resolvedArchiveGuidance: string | null
+  if (archiveGuidance === undefined) {
+    try {
+      resolvedArchiveGuidance = loadArchiveGuidance()
+    } catch {
+      resolvedArchiveGuidance = null
+    }
+  } else {
+    resolvedArchiveGuidance = archiveGuidance
+  }
   const connection = ctx.get('connection') as
     | { readonly fetch?: { register(route: FetchRoute): () => void } }
     | undefined
@@ -1816,7 +1826,7 @@ export function registerRulebookRoute(
   if (registry === undefined || typeof registry.register !== 'function') {
     if (typeof ctx.inject !== 'function') return
     ctx.inject(['connection'], (serviceCtx) => {
-      registerRulebookRoute(serviceCtx, runtime, guidance, reviewers, archiveGuidance)
+      registerRulebookRoute(serviceCtx, runtime, guidance, reviewers, resolvedArchiveGuidance)
     })
     return
   }
@@ -1829,7 +1839,12 @@ export function registerRulebookRoute(
         const reviewerView = rulebookReviewerView(ctx, reviewers())
         return jsonResponse(
           200,
-          buildOpenSpecRulebook(guidance, runtime.status(), archiveGuidance, reviewerView),
+          buildOpenSpecRulebook(
+            guidance,
+            runtime.status(),
+            resolvedArchiveGuidance,
+            reviewerView,
+          ),
         )
       } catch (error: unknown) {
         return jsonResponse(503, {
