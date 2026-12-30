@@ -419,7 +419,7 @@ After restoring the winning snapshot, the active writer SHALL automatically merg
 
 ### Requirement: Complete transfer backup content
 
-Full backup SHALL include every transferable memory section with data, bank config, and history enabled: documents, facts, observations, entities, links, mental models, pages, directives, webhooks, bank configuration, audit and LLM history, and attachment bytes. Embeddings and database IDs are rebuilt on import; unfinished operations are not resumed. Backup content MUST preserve these sections without silently dropping them.
+Full backup SHALL include every transferable memory section with data, bank config, and history enabled: documents, facts, observations, entities, links, mental models, pages, directives, webhook definitions and delivery configuration, bank configuration, audit and LLM history, and attachment bytes. Embeddings and database IDs are rebuilt on import; unfinished operations are not resumed. No section may be silently dropped; webhook credential fields follow the protected-sidecar requirements.
 
 #### Scenario: Default full scope
 
@@ -445,6 +445,59 @@ Full backup SHALL include every transferable memory section with data, bank conf
 
 - **WHEN** any bank cannot be exported completely
 - **THEN** no complete generation is published in place of the previous valid one
+
+### Requirement: Webhook secret extraction before publication
+
+Before a transfer archive enters a generation, Git history, mirror, retained archive, log, or report, a fail-closed schema-aware sanitizer SHALL extract every webhook signing secret, target URL, and HTTP delivery config into the plugin-owned DSH credential sidecar keyed by opaque delivery refs. Git and snapshots and logs MUST retain only allowlisted non-sensitive webhook metadata; unknown webhook fields MUST block publication and secret values MUST NOT appear there.
+
+#### Scenario: Complete webhook export is split before Git
+
+- **WHEN** a bank contains an enabled webhook with a signing secret, HTTP headers/params, and a target URL
+- **THEN** non-sensitive webhook metadata is preserved in the generation manifest, sensitive delivery configuration is stored only in the DSH credential sidecar under an opaque delivery reference, and the sanitized transfer archive contains no webhook rows
+
+#### Scenario: Secret values are absent from shared and retained artifacts
+
+- **WHEN** the sanitized generation is inspected across its archive, manifest, Git objects and history, mirror, retained quarantine archive, logs, snapshots, and reports
+- **THEN** synthetic signing-secret, header, query-token, and URL-userinfo sentinel values are absent, and checksums and manifest validation cover only the sanitized archive
+
+#### Scenario: Unknown webhook field fails closed
+
+- **WHEN** a webhook record contains a field not classified by the sanitizer allowlist for the pinned Hindsight schema
+- **THEN** publication is blocked, the previous valid generation remains, and diagnostics name only the field path and webhook reference, never a value
+
+#### Scenario: Changed delivery configuration gets a new reference
+
+- **WHEN** a webhook URL, secret, or HTTP delivery configuration changes
+- **THEN** a new random delivery reference is stored, the new generation references it, and older referenced entries remain until no retained generation needs them
+
+#### Scenario: Sidecar never enters shared state
+
+- **WHEN** the protected sidecar record is compared with Git, Raft state, snapshots, join-admission files, logs, reports, archives, and UI payloads
+- **THEN** the record is absent from all of them and reaches trusted nodes only through the authenticated encrypted secret channel
+
+### Requirement: Restore with protected webhook delivery
+
+On restore, the plugin SHALL import the sanitized archive and reattach delivery fields only when a protected sidecar entry matches cluster, bank, webhook id and delivery reference. A match restores original config, events, and saved enabled state; a missing or mismatched entry SHALL register no live webhook, attempt no delivery, and leave it disabled with a missing-reference diagnostic. Core memory MAY open when required checks pass; later matching credentials or owner re-entry MAY enable it.
+
+#### Scenario: Matching sidecar restores the webhook
+
+- **WHEN** restore finds the protected sidecar entry matching the manifest webhook reference and ids
+- **THEN** the plugin registers the webhook through Hindsight with the original URL, signing secret, HTTP config, event types, and saved enabled state, and logs no secret value
+
+#### Scenario: Missing sidecar disables the webhook
+
+- **WHEN** the matching sidecar entry is absent during restore
+- **THEN** no live webhook is registered, no placeholder delivery is attempted, a missing-reference diagnostic is shown, and core memory may open when its required checks pass
+
+#### Scenario: Mismatched or stale sidecar is refused
+
+- **WHEN** a sidecar entry has a different cluster, bank, webhook id, or delivery reference
+- **THEN** it is not attached to the restored webhook, no delivery is attempted, and the webhook stays disabled with diagnostics
+
+#### Scenario: Later delivery or owner re-entry enables the saved webhook
+
+- **WHEN** matching delivery configuration is later delivered over the secret channel or entered by the owner without rewriting memory
+- **THEN** the plugin attaches it and applies the saved event types and enabled state, while a webhook saved as disabled stays disabled
 
 ### Requirement: Remote backup configuration and local mirrors
 
@@ -583,16 +636,16 @@ After fetch, if a local unpublished generation wins conflict against remote, the
 
 ### Requirement: Cluster-wide settings and credentials
 
-Global Hindsight settings, backup remote, schedule, timeout, and provider/model SHALL be configured once per cluster and delivered to new nodes through the cluster plugin settings service. Exportable Git and LLM credentials MUST be delivered through the separate secret channel into each node's protected local store; no secret enters Raft, Git, logs, or configs. Settings, secrets, runtime, and verified repository readiness are required before a node reports ready.
+Global Hindsight settings, remote, schedule, timeout, and provider/model SHALL be configured once per cluster and delivered to new nodes via cluster plugin settings. Exportable Git/LLM credentials and webhook sidecar entries MUST travel through the separate secret channel into each node's protected store; no secret enters Raft, Git, logs, or configs. Required settings, credentials, runtime, and verified repository readiness gate readiness; missing webhook secrets only disable webhooks.
 
 #### Scenario: New PC inherits Hindsight configuration
 
 - **WHEN** a new PC joins a configured cluster
-- **THEN** it receives current Hindsight settings and exportable credentials without manual retyping
+- **THEN** it receives current Hindsight settings, exportable LLM/Git credentials, and matching webhook delivery sidecar entries without manual retyping
 
 #### Scenario: Secret update propagates
 
-- **WHEN** the owner updates Git or LLM credentials
+- **WHEN** the owner updates Git/LLM credentials or a webhook delivery sidecar record
 - **THEN** trusted nodes receive the new revision and offline nodes catch up when they reconnect
 
 #### Scenario: Revoked node and rotation
@@ -609,6 +662,11 @@ Global Hindsight settings, backup remote, schedule, timeout, and provider/model 
 
 - **WHEN** a node lacks required settings, credentials, runtime, or repository state
 - **THEN** it is not reported ready for memory ownership
+
+#### Scenario: Missing webhook delivery secret degrades only webhooks
+
+- **WHEN** a node has required settings, LLM/Git credentials, runtime, and verified repository state but lacks a referenced webhook sidecar entry
+- **THEN** it may be ready for memory ownership while the affected webhook stays disabled with a missing-reference diagnostic and makes no delivery attempt
 
 ### Requirement: Hindsight settings contract
 
