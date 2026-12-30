@@ -139,7 +139,7 @@ importers:
         specifier: ~3.21.0
         version: 3.21.0
       '@dsh-studio/mesh-core':
-        specifier: 11.0.0-rc124
+        specifier: 11.0.0-rc125
         version: link:../mesh-core
     devDependencies:
       '@deepseek-ai/cordis':
@@ -393,7 +393,7 @@ importers:
   packages/plugin-remote-agents:
     dependencies:
       '@dsh-studio/mesh-core':
-        specifier: 11.0.0-rc124
+        specifier: 11.0.0-rc125
         version: link:../mesh-core
     devDependencies:
       '@deepseek-ai/cordis':
@@ -606,7 +606,7 @@ importers:
         specifier: ~3.21.0
         version: 3.21.0
       '@dsh-studio/mesh-core':
-        specifier: 11.0.0-rc124
+        specifier: 11.0.0-rc125
         version: link:../mesh-core
       ogg-opus-decoder:
         specifier: 1.7.5
