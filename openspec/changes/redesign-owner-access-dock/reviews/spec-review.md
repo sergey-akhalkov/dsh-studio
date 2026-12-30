@@ -1,5 +1,10 @@
 # Spec Review — redesign-owner-access-dock
 
+- **Reviewer**: Codex (`subagent_codex`), fresh independent read-only sessions
+- **Session**: `/root` subagent sessions (no UUID exposed)
+- **Reviewed Commit**: 76e6ed0b0e67f5d6442bfcb274c77734b7419b2a
+- **Verdict**: PASS
+- **Findings**: none (round 3; rounds 1–2 must-fix findings closed)
 - **Reviewer**: Codex (`subagent_codex`), independent read-only sessions; preferred reviewer Codex, actual reviewer Codex (no fallback).
 - **Session**: `/root` (fresh subagent sessions per round; no UUID exposed).
 - **Preferred output redaction**: source/tests/docs/prototypes only; no credentials, tokens, keys, cookies, or session dumps were in scope.
@@ -14,11 +19,11 @@
 
 ## Verdict
 
-**Verdict**: **PASS** (round 3, commit `76e6ed0b0e67f5d6442bfcb274c77734b7419b2a`).
+**Verdict**: **PASS** (round 3, commit 76e6ed0b0e67f5d6442bfcb274c77734b7419b2a).
 
 - **Reviewer**: Codex (`subagent_codex`), fresh independent read-only sessions
 - **Session**: `/root` subagent sessions (no UUID exposed)
-- **Reviewed Commit**: `76e6ed0b0e67f5d6442bfcb274c77734b7419b2a`
+- **Reviewed Commit**: 76e6ed0b0e67f5d6442bfcb274c77734b7419b2a
 - **Verdict**: PASS
 
 Planning checks performed by reviewers were static: proposal/design/tasks/delta spec, all three
