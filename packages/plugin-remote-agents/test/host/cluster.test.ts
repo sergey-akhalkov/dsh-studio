@@ -586,6 +586,12 @@ describe('cluster activation states and lifecycle', () => {
       previouslyConfigured: false,
     })
     await service.start()
+    await service.resetLocalCluster(LOCAL_OWNER_UI)
+    expect(readClusterSetupStatus(dir)).toEqual({
+      status: 'unconfigured',
+      previouslyConfigured: false,
+    })
+    expect(existsSync(clusterSetupStatusPath(dir))).toBe(true)
     await service.configureCluster(LOCAL_OWNER_UI, {})
     expect(readClusterSetupStatus(dir)).toEqual({
       status: 'configured',

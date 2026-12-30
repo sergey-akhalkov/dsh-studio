@@ -267,37 +267,40 @@ function copyObservation(value: unknown): PlacementSuppressionObservation | unde
   }
 }
 
-function readObservationsFile(
-  file: string,
-  warn: (message: string) => void,
+function mergeObservations(
+  ...groups: readonly (readonly PlacementSuppressionObservation[])[]
 ): PlacementSuppressionObservation[] {
-  if (!existsSync(file)) return []
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'))
-    if (
-      !isRecord(parsed) ||
-      parsed['version'] !== OBSERVATIONS_VERSION ||
-      !Array.isArray(parsed['observations'])
-    ) {
-      warn(`automation placement: suppression observation file at ${file} is invalid`)
-      return []
+  const merged: PlacementSuppressionObservation[] = []
+  const seen = new Set<string>()
+  for (const group of groups) {
+    for (const observation of group) {
+      if (seen.has(observation.id)) continue
+      seen.add(observation.id)
+      merged.push(observation)
     }
-    const result: PlacementSuppressionObservation[] = []
-    for (const raw of parsed['observations']) {
-      const copy = copyObservation(raw)
-      if (copy === undefined) {
-        warn(`automation placement: suppression observation file at ${file} is invalid`)
-        return []
-      }
-      result.push(copy)
-    }
-    return result
-  } catch (error: unknown) {
-    warn(
-      `automation placement: suppression observations are unreadable at ${file}: ${messageOf(error)}`,
-    )
-    return []
   }
+  return merged
+}
+
+function loadObservationsFile(file: string): PlacementSuppressionObservation[] {
+  if (!existsSync(file)) return []
+  const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'))
+  if (
+    !isRecord(parsed) ||
+    parsed['version'] !== OBSERVATIONS_VERSION ||
+    !Array.isArray(parsed['observations'])
+  ) {
+    throw new Error(`suppression observation file at ${file} is invalid`)
+  }
+  const result: PlacementSuppressionObservation[] = []
+  for (const raw of parsed['observations']) {
+    const copy = copyObservation(raw)
+    if (copy === undefined) {
+      throw new Error(`suppression observation file at ${file} is invalid`)
+    }
+    result.push(copy)
+  }
+  return result
 }
 
 function writeJsonAtomic(file: string, value: unknown): void {
@@ -662,9 +665,50 @@ export function createAutomationPlacement(
     }
   }
   const observationsPath = join(options.stateDir, OBSERVATIONS_FILE)
-  let observations = readObservationsFile(observationsPath, warn)
+  let observations: PlacementSuppressionObservation[] = []
+  let pendingObservations: PlacementSuppressionObservation[] = []
+  let observationsUnreadable = false
+  try {
+    observations = loadObservationsFile(observationsPath)
+  } catch (error: unknown) {
+    observationsUnreadable = true
+    warn(
+      `automation placement: suppression observations are unreadable at ${observationsPath}: ${messageOf(error)}`,
+    )
+  }
   const persistObservations = (next: readonly PlacementSuppressionObservation[]): void => {
     writeJsonAtomic(observationsPath, { version: OBSERVATIONS_VERSION, observations: next })
+  }
+  const knownObservations = (): PlacementSuppressionObservation[] =>
+    mergeObservations(observations, pendingObservations)
+  const tryReadObservations = (): boolean => {
+    if (!observationsUnreadable) return true
+    try {
+      observations = loadObservationsFile(observationsPath)
+      observationsUnreadable = false
+      return true
+    } catch (error: unknown) {
+      warn(
+        `automation placement: suppression observations are unreadable at ${observationsPath}: ${messageOf(error)}`,
+      )
+      return false
+    }
+  }
+  const appendAndPersist = (
+    created: readonly PlacementSuppressionObservation[],
+    action: 'record' | 'acknowledge',
+  ): void => {
+    const next = mergeObservations(observations, pendingObservations, created)
+    try {
+      persistObservations(next)
+      observations = next
+      pendingObservations = []
+    } catch (error: unknown) {
+      pendingObservations = mergeObservations(pendingObservations, created)
+      warn(
+        `automation placement: could not ${action} suppression observations: ${messageOf(error)}`,
+      )
+    }
   }
   const readActiveLeader = (): boolean => {
     try {
@@ -701,9 +745,11 @@ export function createAutomationPlacement(
         leadership: { ...snapshot },
         recordedAt,
       }))
-      const next = [...observations, ...created]
-      persistObservations(next)
-      observations = next
+      if (!tryReadObservations()) {
+        pendingObservations = mergeObservations(pendingObservations, created)
+        return
+      }
+      appendAndPersist(created, 'record')
     } catch (error: unknown) {
       warn(`automation placement: could not record suppression observations: ${messageOf(error)}`)
     }
@@ -828,19 +874,33 @@ export function createAutomationPlacement(
     },
 
     suppressionObservations() {
-      return observations.map((observation) => ({
+      if (observationsUnreadable) {
+        const readable = tryReadObservations()
+        if (readable && pendingObservations.length > 0) {
+          appendAndPersist([], 'record')
+        }
+      }
+      return knownObservations().map((observation) => ({
         ...observation,
         leadership: { ...observation.leadership },
       }))
     },
 
     async acknowledgeSuppressions(ids) {
+      if (!tryReadObservations()) {
+        warn(
+          'automation placement: cannot acknowledge suppression observations while the journal is unreadable',
+        )
+        return
+      }
       try {
         const remove = new Set(ids)
-        const remaining = observations.filter((observation) => !remove.has(observation.id))
-        if (remaining.length === observations.length) return
+        const current = knownObservations()
+        const remaining = current.filter((observation) => !remove.has(observation.id))
+        if (remaining.length === current.length && pendingObservations.length === 0) return
         persistObservations(remaining)
         observations = remaining
+        pendingObservations = []
       } catch (error: unknown) {
         warn(
           `automation placement: could not acknowledge suppression observations: ${messageOf(error)}`,

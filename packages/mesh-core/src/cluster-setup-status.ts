@@ -1,5 +1,5 @@
 /** Durable cluster setup status shared by consumers that must not activate Remote agents. */
-import { randomBytes } from 'node:crypto'
+import { createPrivateKey, createPublicKey, randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { isRecord } from './guards.js'
@@ -26,6 +26,8 @@ const SCHEMA = 1
 const STATUS_FILE = 'placement-setup.json'
 const CLUSTER_FILE = 'cluster.json'
 const IDENTITY_FILE = 'identity.json'
+const ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/
+const CLUSTER_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/
 
 type FileRead<T> =
   | { readonly kind: 'missing' }
@@ -35,7 +37,7 @@ type FileRead<T> =
 interface ClusterConfigState {
   readonly setupEnabled: boolean
   readonly clusterId: string
-  readonly nodeId?: string
+  readonly nodeId: string
 }
 
 interface IdentityState {
@@ -72,8 +74,14 @@ function readClusterConfig(stateDir: string): FileRead<ClusterConfigState> {
   if (
     value['schema'] !== SCHEMA ||
     typeof value['setupEnabled'] !== 'boolean' ||
-    !nonEmptyString(value['clusterId']) ||
-    (value['nodeId'] !== undefined && !nonEmptyString(value['nodeId']))
+    typeof value['clusterId'] !== 'string' ||
+    !CLUSTER_ID_PATTERN.test(value['clusterId']) ||
+    typeof value['nodeId'] !== 'string' ||
+    !ID_PATTERN.test(value['nodeId']) ||
+    !nonEmptyString(value['rpId']) ||
+    !nonEmptyString(value['origin']) ||
+    (value['role'] !== 'voter' && value['role'] !== 'worker' && value['role'] !== 'both') ||
+    (value['label'] !== undefined && typeof value['label'] !== 'string')
   ) {
     return { kind: 'invalid' }
   }
@@ -82,7 +90,7 @@ function readClusterConfig(stateDir: string): FileRead<ClusterConfigState> {
     value: {
       setupEnabled: value['setupEnabled'],
       clusterId: value['clusterId'],
-      ...(value['nodeId'] === undefined ? {} : { nodeId: value['nodeId'] }),
+      nodeId: value['nodeId'],
     },
   }
 }
@@ -93,10 +101,22 @@ function readIdentity(stateDir: string): FileRead<IdentityState> {
   const value = file.value
   if (
     value['schema'] !== SCHEMA ||
-    !nonEmptyString(value['nodeId']) ||
-    !nonEmptyString(value['publicKey']) ||
-    !nonEmptyString(value['privateKey'])
+    typeof value['nodeId'] !== 'string' ||
+    !ID_PATTERN.test(value['nodeId']) ||
+    typeof value['publicKey'] !== 'string' ||
+    value['publicKey'].trim() === '' ||
+    typeof value['privateKey'] !== 'string' ||
+    value['privateKey'] === ''
   ) {
+    return { kind: 'invalid' }
+  }
+  try {
+    const privateKey = createPrivateKey(value['privateKey'])
+    const derived = createPublicKey(privateKey).export({ format: 'der', type: 'spki' })
+    if (Buffer.from(derived).toString('base64') !== value['publicKey']) {
+      return { kind: 'invalid' }
+    }
+  } catch {
     return { kind: 'invalid' }
   }
   return { kind: 'valid', value: { nodeId: value['nodeId'] } }
@@ -113,6 +133,20 @@ function readStatusRecord(stateDir: string): FileRead<StatusRecord> {
     !nonEmptyString(value['updatedAt']) ||
     (value.clusterId !== undefined && !nonEmptyString(value.clusterId)) ||
     (value.removalId !== undefined && !nonEmptyString(value.removalId))
+  ) {
+    return { kind: 'invalid' }
+  }
+  if (value['status'] === 'configured') {
+    if (
+      value['clusterId'] === undefined ||
+      value['previouslyConfigured'] !== true ||
+      value['removalId'] !== undefined
+    ) {
+      return { kind: 'invalid' }
+    }
+  } else if (
+    value['previouslyConfigured'] === false &&
+    (value['clusterId'] !== undefined || value['removalId'] !== undefined)
   ) {
     return { kind: 'invalid' }
   }
@@ -168,7 +202,7 @@ export function readClusterSetupStatus(stateDir: string): ClusterSetupStatus {
           saved.previouslyConfigured,
         )
       }
-      if (cluster.value.nodeId !== undefined && cluster.value.nodeId !== identity.value.nodeId) {
+      if (cluster.value.nodeId !== identity.value.nodeId) {
         return unknown(
           'cluster configuration and node identity disagree',
           saved.previouslyConfigured,
@@ -180,38 +214,58 @@ export function readClusterSetupStatus(stateDir: string): ClusterSetupStatus {
         clusterId: saved.clusterId,
       }
     }
-    if (
-      cluster.kind === 'invalid' ||
-      (cluster.kind === 'valid' && cluster.value.setupEnabled === true)
-    ) {
+    if (cluster.kind === 'invalid' || identity.kind === 'invalid') {
       return unknown(
-        'cluster configuration conflicts with the recorded removed setup',
+        'removed cluster state is corrupt or unreadable',
         saved.previouslyConfigured || clusterPreviouslyConfigured,
       )
     }
+    if (!saved.previouslyConfigured) {
+      if (cluster.kind !== 'missing' || identity.kind !== 'missing') {
+        return unknown('removed status contradicts present cluster state', false)
+      }
+      return { status: 'unconfigured', previouslyConfigured: false }
+    }
+    if (cluster.kind === 'valid' && cluster.value.setupEnabled === true) {
+      return unknown('cluster configuration conflicts with the recorded removed setup', true)
+    }
+    if (
+      cluster.kind === 'valid' &&
+      saved.clusterId !== undefined &&
+      saved.clusterId !== cluster.value.clusterId
+    ) {
+      return unknown('removed status and cluster configuration disagree', true)
+    }
+    if (
+      cluster.kind === 'valid' &&
+      identity.kind === 'valid' &&
+      cluster.value.nodeId !== identity.value.nodeId
+    ) {
+      return unknown('cluster configuration and node identity disagree', true)
+    }
     return {
       status: 'unconfigured',
-      previouslyConfigured: saved.previouslyConfigured,
+      previouslyConfigured: true,
       ...(saved.clusterId === undefined ? {} : { clusterId: saved.clusterId }),
       ...(saved.removalId === undefined ? {} : { removalId: saved.removalId }),
     }
   }
 
+  if (cluster.kind === 'invalid') {
+    return unknown('cluster configuration is unreadable or invalid', false)
+  }
   if (identity.kind === 'invalid') {
     return unknown('node identity is unreadable or invalid', clusterPreviouslyConfigured)
   }
   if (cluster.kind === 'missing') {
     return { status: 'unconfigured', previouslyConfigured: false }
   }
-  if (cluster.kind === 'invalid') {
-    return unknown('cluster configuration is unreadable or invalid', false)
+  if (identity.kind === 'valid' && cluster.value.nodeId !== identity.value.nodeId) {
+    return unknown('cluster configuration and node identity disagree', true)
   }
   if (cluster.value.setupEnabled) {
     if (identity.kind !== 'valid') {
       return unknown('configured cluster is missing its node identity', true)
-    }
-    if (cluster.value.nodeId !== undefined && cluster.value.nodeId !== identity.value.nodeId) {
-      return unknown('cluster configuration and node identity disagree', true)
     }
     return {
       status: 'configured',
@@ -245,10 +299,27 @@ export function writeClusterSetupStatus(stateDir: string, value: ClusterSetupSta
   if (!nonEmptyString(updatedAt)) {
     throw new TypeError('updatedAt must be a non-empty string')
   }
+  const previouslyConfigured = value.previouslyConfigured ?? value.status === 'configured'
+  if (value.status === 'configured') {
+    if (value.clusterId === undefined) {
+      throw new TypeError('configured status requires clusterId')
+    }
+    if (previouslyConfigured !== true) {
+      throw new TypeError('configured status requires previouslyConfigured true')
+    }
+    if (value.removalId !== undefined) {
+      throw new TypeError('configured status cannot include removalId')
+    }
+  } else if (
+    !previouslyConfigured &&
+    (value.clusterId !== undefined || value.removalId !== undefined)
+  ) {
+    throw new TypeError('fresh unconfigured status cannot include clusterId or removalId')
+  }
   const record = {
     schema: SCHEMA,
     status: value.status,
-    previouslyConfigured: value.previouslyConfigured ?? value.status === 'configured',
+    previouslyConfigured,
     ...(value.clusterId === undefined ? {} : { clusterId: value.clusterId }),
     ...(value.removalId === undefined ? {} : { removalId: value.removalId }),
     updatedAt,
