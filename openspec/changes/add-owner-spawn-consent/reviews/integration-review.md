@@ -32,10 +32,21 @@ Commands on the reviewed lane tree before the `origin/main` sync:
 - The only first-merge conflicts were `packages/plugin-session-tools/package.json`, its generated setup vendor copy, and `pnpm-lock.yaml`; resolved by keeping the branch's client export/files/`dsh.client` and new devDependencies, updating version/engine/devDependency pins to merged `11.0.0-rc123` / `>=0.4.0-rc.2` / `0.4.0-rc.2`, taking main's lockfile base, running `pnpm install --no-frozen-lockfile`, and regenerating generated outputs (`scripts/build.ts`, `pnpm gen`). `dsh.json`/`install.ps1` now pin DSH `0.4.0-rc.2`.
 - Feature source, tests, and README under `packages/plugin-session-tools` and `packages/plugin-remote-agents/test/host/root-session-owner-consent-integration.test.ts` are unchanged since the lane-reviewed commits (`d5d4165b6` Host, `518fb698d` Client); the only manifest change is the merged version/engine/devDependency pin update. Generated outputs and declarations were rebuilt with TypeScript 7.1.2 and DSH rc2.
 - Targeted verification on the final merged tree: `DSH_SKIP_UPDATE=1 pnpm install --no-frozen-lockfile` exit 0; `node scripts/build.ts` exit 0 (27 packages, 11 client bundles, DSH `0.4.0-rc.2`); `pnpm gen` exit 0 (933 files); `DSH_SKIP_UPDATE=1 pnpm exec vitest run packages/plugin-session-tools/test packages/plugin-remote-agents/test/host/root-session-owner-consent-integration.test.ts packages/plugin-remote-agents/test/host/root-session-tools-integration.test.ts --testTimeout=90000 --hookTimeout=30000 --retry=0` → 10 files / 120 tests passed; `pnpm typecheck` exit 0.
+- The first full-gate run exposed two Biome format errors in `packages/plugin-session-tools/src/host/index.ts` and `src/host/owner-access.ts` (formatting only). Commit `ca8a7dc5b89be1a7afe023c0e6e02bc9eabbe2c3` ran `biome check --write` on those files, rebuilt `lib/index.js`, and refreshed its setup vendor copy; no behavior or Client bundle changed. The full gate was rerun after this commit and all checks passed.
 
 ## Full gate (task 3.4)
 
-Pending: syncing the latest `origin/main` first (task 3.7) and running the full gate on the merged pinned tree. This section will record exact commands and results.
+Run on final tree `ca8a7dc5b89be1a7afe023c0e6e02bc9eabbe2c3` with `DSH_SKIP_UPDATE=1`; DSH pin from `dsh.json`: runtime `0.4.0-rc.2`, `enginesDsh` `>=0.4.0-rc.2`; repository version `11.0.0-rc123`; TypeScript `7.1.2`. Each command ran against the merged final tree:
+
+| Command | Result | Observed output |
+| --- | --- | --- |
+| `pnpm check` | exit 0 | typecheck (tsc) passed; lint: 871 files checked, 0 errors; build: 27 packages, 11 client bundles on DSH `0.4.0-rc.2`; tests: 301 files passed / 1 skipped (302), 3863 tests passed / 5 skipped (3868). |
+| `pnpm gen:check` | exit 0 | `gen:check: 933 generated files match (27 plugin(s), 1 library(ies))`. |
+| `pnpm validate:repo` | exit 0 | `validate-repo: 2247 file(s) scanned, 27 plugin package(s), AGENTS.md 13275 bytes (budget 16000), no problems`. |
+| `pnpm verify:changed` | exit 0 | static checks + changed-module Vitest: 301 files passed / 1 skipped, 3863 tests passed / 5 skipped. |
+| `git diff --exit-code` | exit 0 | working tree clean after build/gen/checks; repeated after installer validation, still exit 0. |
+| `pnpm validate:composition` | exit 0 | `validate-composition: setup bundle composes on DSH pnpm dlx @deepseek-ai/dsh@0.4.0-rc.2`. |
+| `pnpm validate:installer` | exit 0 | `validate-installer: install.ps1 enables the setup on DSH 0.4.0-rc.2`; every installer check `ok`. The installed Desktop CLI on this machine is still `0.4.0-rc.1`, below the merged `>=0.4.0-rc.2` floor, so this run supplied a temporary DSH `0.4.0-rc.2` CLI through `DSH_CLI` (temporary CLI under workspace `.tmp`; no repository or live-profile files changed by the override). |
 
 ## Independent integration review (task 3.5)
 
@@ -43,7 +54,9 @@ Pending fresh read-only Codex integration review after the full gate, rendered e
 
 ## GIF pass (task 3.6)
 
-Pending sanitized final-tree GIF capture and inspection; recorded here and in `reviews/ui/README.md` after the integration review.
+- Captured and inspected the sanitized journey GIF from the final rc2 frames; recorded at `openspec/changes/add-owner-spawn-consent/reviews/ui/owner-consent-journey.gif` and in `reviews/ui/README.md`.
+- Properties: 1280×800, 5 frames, loop forever, 2200/1400/2200/2200/1600 ms, 245,960 bytes, SHA-256 `DB9CA6169A7D3D18DA3E932579E702A2877B082325A399EAD0CFC10B541D339D`. Sequence: pending warning card → active chip → details popover → revoke error with Retry → revoked (chip gone).
+- Inspection of alignment, spacing, typography, copy, feedback, waits, and recovery found no defects and no secrets/unrelated data; the error/Retry state is readable and does not falsely claim revocation. No code changed after the rendered pass, so no repeat gate/review was triggered by the GIF.
 
 ## PR handoff (task 3.7)
 

@@ -1,6 +1,6 @@
 # Rendered UI evidence — task 3.3
 
-- **Code commit**: `b07e5e437e10734240287c108e56e2f687fac388` (final tree after merging `origin/main` `eb78eab4d`; feature Client source is unchanged since `518fb698d8a2be503fa4fc4daffcd80ead720d78`, and generated setup vendor is refreshed at this commit).
+- **Code commit**: `ca8a7dc5b89be1a7afe023c0e6e02bc9eabbe2c3` (final tree after merging `origin/main` `eb78eab4d`; rendered frames were captured from the rc2 build at `b07e5e437`; the only later commit `ca8a7dc5b` formatted two Host files and rebuilt `lib/index.js`, with no Client source or bundle change since `518fb698d8a2be503fa4fc4daffcd80ead720d78`).
 - **Harness**: isolated `dsh --profile dev --no-open --port 0` on DSH `0.4.0-rc.2` (temporary CLI under the workspace `.tmp`), with a throwaway `DSH_HOME` under the workspace `.tmp/owner-consent-ui`, the built local `@dsh-studio/plugin-session-tools` package, and a temporary evidence-only plugin that calls the real `root_sessions_spawn` tool and real owner-access routes. The live DSH profile and machine home were not touched. The Preview Notice and sign-in overlays were dismissed before capture so frames show only the product surface.
 - **Browser**: Microsoft Edge headless (`--headless=new`), unique throwaway profile per capture, CDP screenshots at native viewport size. No credentials, auth token, cookies, live sessions, or machine paths appear in the captured frames.
 - **Flow exercised**: one live ordinary session with the real `root_sessions_spawn` tool and real Client bundle (English): pending card → `Reject` (`owner-consent-denied`, no session) → fresh trigger and `Allow access` (grant + real spawned child session, `outcome: accepted`) → chip → details popover → blocked polling (`Retry`) → blocked revoke (`Retry`) → confirmed revoke → fresh trigger and allow → shortened Host TTL expiry → fresh trigger and allow on mobile → fresh trigger and allow on light theme. No mock UI was substituted for the product components.
@@ -42,3 +42,11 @@ Compared with `design/approved/index.html` and its captures (`pending.png`, `all
 - **Frames not reproduced**: none of the required delta scenarios is missing rendered evidence; the prototype's illustrative chat/tool rows are not product UI required by the change.
 
 The temporary isolated host and headless browser processes were stopped after capture; only the sanitized PNG frames and this record are tracked.
+
+## GIF pass (task 3.6)
+
+- **Artifact**: `owner-consent-journey.gif` under this directory.
+- **Properties**: 1280×800, 5 frames, loop forever, frame durations 2200 / 1400 / 2200 / 2200 / 1600 ms (9.6 s total), 245,960 bytes, SHA-256 `DB9CA6169A7D3D18DA3E932579E702A2877B082325A399EAD0CFC10B541D339D`.
+- **Frame sequence (sanitized real rc2 UI frames)**: `pending-desktop-dark.png` (warning card with target/limits/actions) → `allowed-desktop-dark.png` (compact active chip with countdown and `Launches 1/3`) → `details-desktop-dark.png` (details popover with target, expiry, limits, descendant note, `Close`, `Revoke access`) → `revoke-error-desktop-dark.png` (chip and popover retained with `Could not revoke access.` and `Retry`) → `revoked-desktop-dark.png` (chip/popover gone after retry succeeded).
+- **Inspection**: frames are readable at 1280×800; alignment and spacing match the house composer dock; typography and copy are unchanged from the approved first-time journey; the warning, active, error/retry, and revoked feedback states are distinct; waits are long enough to read the card, details, and error; recovery shows the error kept in place rather than falsely claiming revocation; no clipping or overlap; no credentials, auth token, machine paths, live sessions, or unrelated application data appear.
+- **Findings**: none requiring repair. The GIF was assembled only from the already inspected final rc2 frames; no code changed after the rendered pass.
