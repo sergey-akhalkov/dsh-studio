@@ -9,6 +9,7 @@ import type { ExportConfig } from './export-config.js'
 import { resolveExportConfig } from './export-config.js'
 import { createExportScheduler } from './export-scheduler.js'
 
+export * from './effective-config.js'
 export type {
   ArchiveCounts,
   ArchiveScopeOptions,
@@ -100,10 +101,10 @@ export {
 } from './export-snapshot.js'
 export type { ArchiveEntries } from './export-zip.js'
 export { packArchive, unpackArchive } from './export-zip.js'
-export * from './runtime-manager.js'
-export * from './supervisor.js'
-export * from './effective-config.js'
 export * from './gateway.js'
+export * from './runtime-manager.js'
+export * from './snapshot-version.js'
+export * from './supervisor.js'
 
 /**
  * Hindsight memory plugin: delegates the whole memory lifecycle (seeding,
