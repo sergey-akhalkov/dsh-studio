@@ -137,7 +137,7 @@ export class MeshRuntime {
                 role: (this.raft.isLearner ? 'worker' : 'voter'),
             }),
             syncFromOwner: async (ownerNodeId) => await this.syncStateFromOwner(ownerNodeId),
-            replayToOwner: async (ownerNodeId, commands) => await this.replayJournalToOwner(ownerNodeId, commands),
+            replayToOwner: async (ownerNodeId, commands, reconciliationId) => await this.replayJournalToOwner(ownerNodeId, commands, reconciliationId),
             refreshIntervalMs: options.capabilityRefreshIntervalMs ?? 200,
             ...(options.logger === undefined ? {} : { logger: options.logger }),
         });
@@ -279,22 +279,30 @@ export class MeshRuntime {
         const value = response;
         if (value.nodeId !== ownerNodeId)
             return;
-        if (Array.isArray(value.journal)) {
-            const records = value.journal.filter((entry) => typeof entry === 'object' &&
+        const reconciliationId = typeof value.reconciliationId === 'string' && value.reconciliationId.length > 0
+            ? value.reconciliationId
+            : undefined;
+        if (Array.isArray(value.journal) || reconciliationId !== undefined) {
+            const records = (Array.isArray(value.journal) ? value.journal : []).filter((entry) => typeof entry === 'object' &&
                 entry !== null &&
                 typeof entry.id === 'string' &&
                 typeof entry.seq === 'number' &&
                 typeof entry.recordedAt === 'number' &&
                 typeof entry.command === 'object' &&
                 entry.command !== null);
-            this.journal.merge(records, this.raft.state);
+            this.journal.merge(records, this.raft.state, reconciliationId);
         }
         if (typeof value.recovery === 'object' && value.recovery !== null) {
             this.recovery.merge(value.recovery);
         }
     }
-    async replayJournalToOwner(ownerNodeId, commands) {
-        const response = await this.transport.request(ownerNodeId, 'hub.replayJournal', { nodeId: this.nodeId, commands }, { timeoutMs: 3000 });
+    async replayJournalToOwner(ownerNodeId, commands, reconciliationId) {
+        const recoveryId = reconciliationId ?? this.journal.reconciliationId;
+        const response = await this.transport.request(ownerNodeId, 'hub.replayJournal', {
+            nodeId: this.nodeId,
+            commands,
+            ...(recoveryId === undefined ? {} : { reconciliationId: recoveryId }),
+        }, { timeoutMs: 3000 });
         if (typeof response !== 'object' || response === null) {
             return { accepted: [], raftApplied: [] };
         }
@@ -322,9 +330,14 @@ export class MeshRuntime {
             typeof entry.recordedAt === 'number' &&
             typeof entry.command === 'object' &&
             entry.command !== null);
+        if (value.reconciliationId !== undefined &&
+            (typeof value.reconciliationId !== 'string' || value.reconciliationId === '')) {
+            throw new MeshRpcError('bad-request', 'journal replay reconciliation id is invalid');
+        }
+        const reconciliationId = typeof value.reconciliationId === 'string' ? value.reconciliationId : undefined;
         records.sort(compareJournalCommands);
         try {
-            return await this.capability.acceptReplay(records);
+            return await this.capability.acceptReplay(records, reconciliationId);
         }
         catch (error) {
             const code = typeof error === 'object' &&
@@ -343,6 +356,9 @@ export class MeshRuntime {
         return {
             nodeId: this.nodeId,
             ownership: this.capability.ownership(),
+            ...(this.journal.reconciliationId === undefined
+                ? {}
+                : { reconciliationId: this.journal.reconciliationId }),
             journal: this.journal.allCommands(),
             recovery: this.recovery.snapshot(),
         };
