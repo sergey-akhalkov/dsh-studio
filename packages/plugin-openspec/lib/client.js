@@ -5294,24 +5294,24 @@ window.__ModuleLoader__.load({
       }
       return void 0;
     }
-    function integrationTechnicalWarning(state, implementationMerged) {
+    function integrationTechnicalWarning(state, postMerge) {
       if (state === "pass") return void 0;
       if (state === "findings") {
         return {
-          statusKey: implementationMerged ? "life.integrationFindingsMergedStatus" : "life.integrationFindingsStatus",
+          statusKey: postMerge ? "life.integrationFindingsMergedStatus" : "life.integrationFindingsStatus",
           badgeKey: "review.findingsState",
           mark: "bad"
         };
       }
       if (state === "stale") {
         return {
-          statusKey: implementationMerged ? "life.integrationStaleMergedStatus" : "life.integrationStaleStatus",
+          statusKey: postMerge ? "life.integrationStaleMergedStatus" : "life.integrationStaleStatus",
           badgeKey: "life.badge.integrationStale",
           mark: "warn"
         };
       }
       return {
-        statusKey: implementationMerged ? "life.integrationPendingMergedStatus" : "life.integrationPendingStatus",
+        statusKey: postMerge ? "life.integrationPendingMergedStatus" : "life.integrationPendingStatus",
         badgeKey: "life.badge.integrationPending",
         mark: "warn"
       };
@@ -5345,7 +5345,10 @@ window.__ModuleLoader__.load({
           };
         }
         const reviewWarning2 = reviewTechnicalWarning(change?.review, includeIncomplete);
-        const integrationWarning2 = session.integration === void 0 ? void 0 : integrationTechnicalWarning(session.integration.state, false);
+        const integrationWarning2 = session.integration === void 0 ? void 0 : (
+          // Archived records no longer await a pre-merge action either.
+          integrationTechnicalWarning(session.integration.state, archived)
+        );
         const warningKeys2 = [
           ...reviewWarning2 === void 0 ? [] : [reviewWarning2.statusKey],
           ...integrationWarning2 === void 0 ? [] : [integrationWarning2.statusKey],

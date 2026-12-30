@@ -1420,7 +1420,7 @@ describe('OpenSpec life line component', () => {
     text = textOf(view.tree)
     expect(text).toContain('life.recordInvalidStatus')
     expect(text).toContain(invalidError)
-    expect(text).toContain('life.integrationStaleStatus')
+    expect(text).toContain('life.integrationStaleMergedStatus')
     expect(text).toContain('2 / 2')
     expect(text).not.toContain('life.doneDone')
     view.destroy()
@@ -1608,6 +1608,37 @@ describe('OpenSpec life line component', () => {
     )
     expect(textOf(openView.tree)).toContain('life.integrationFindingsStatus')
     openView.destroy()
+  })
+
+  it('uses archived-context integration warnings while keeping invalid records dominant', async () => {
+    for (const [integration, key] of [
+      ['stale', 'life.integrationStaleMergedStatus'],
+      ['findings', 'life.integrationFindingsMergedStatus'],
+      ['pending', 'life.integrationPendingMergedStatus'],
+    ] as const) {
+      const view = await renderMilestone(
+        milestoneSnapshot({
+          completed: 2,
+          total: 2,
+          archived: true,
+          change: true,
+          integration,
+          delivery: {
+            mode: 'invalid',
+            error: 'openspec/changes/add-auth/reviews/delivery.json: broken',
+          },
+        }),
+      )
+      const marks = lifeMarksOf(view.tree)
+      const text = textOf(view.tree)
+      expect(text).toContain(key)
+      expect(text).toContain('life.recordInvalidStatus')
+      expect(text).toContain('life.recordInvalidHint')
+      expect(text).not.toContain('life.doneDone')
+      expect(marks[0]).toBe('done')
+      expect(marks.slice(2)).toEqual(['future', 'future', 'future', 'future', 'future'])
+      view.destroy()
+    }
   })
 
   it('shows invalid-record diagnostics and legacy fallback without false Done-Done', async () => {

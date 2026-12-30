@@ -5611,12 +5611,12 @@ function reviewTechnicalWarning(
 
 function integrationTechnicalWarning(
   state: string | undefined,
-  implementationMerged: boolean,
+  postMerge: boolean,
 ): LifeWarning | undefined {
   if (state === 'pass') return undefined
   if (state === 'findings') {
     return {
-      statusKey: implementationMerged
+      statusKey: postMerge
         ? 'life.integrationFindingsMergedStatus'
         : 'life.integrationFindingsStatus',
       badgeKey: 'review.findingsState',
@@ -5625,17 +5625,13 @@ function integrationTechnicalWarning(
   }
   if (state === 'stale') {
     return {
-      statusKey: implementationMerged
-        ? 'life.integrationStaleMergedStatus'
-        : 'life.integrationStaleStatus',
+      statusKey: postMerge ? 'life.integrationStaleMergedStatus' : 'life.integrationStaleStatus',
       badgeKey: 'life.badge.integrationStale',
       mark: 'warn',
     }
   }
   return {
-    statusKey: implementationMerged
-      ? 'life.integrationPendingMergedStatus'
-      : 'life.integrationPendingStatus',
+    statusKey: postMerge ? 'life.integrationPendingMergedStatus' : 'life.integrationPendingStatus',
     badgeKey: 'life.badge.integrationPending',
     mark: 'warn',
   }
@@ -5677,7 +5673,8 @@ function milestoneLifeView(
     const integrationWarning =
       session.integration === undefined
         ? undefined
-        : integrationTechnicalWarning(session.integration.state, false)
+        : // Archived records no longer await a pre-merge action either.
+          integrationTechnicalWarning(session.integration.state, archived)
     const warningKeys = [
       ...(reviewWarning === undefined ? [] : [reviewWarning.statusKey]),
       ...(integrationWarning === undefined ? [] : [integrationWarning.statusKey]),
