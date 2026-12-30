@@ -454,7 +454,7 @@ integration tests; live evidence = `reviews/ui/captures/`.
 | Seven official phases show progress | Explore and Propose | `LL` first/direct-Propose tests assert all seven keys in order and state marks `[active,future×6]` then `[done,active,future×5]`; `PT` locale test asserts exact labels; live `planning.png`. |
 | | Review and findings | `LL` review/findings tests (`life.reviewingStatus`, `life.findingsStatus`, FINDINGS marks); live `reviewing.png`, `findings.png`. |
 | | PASS enables Apply | `LL` readiness test (Explore/Propose/Review done, Apply active, `life.readyStatus`); live `ready.png`. |
-| | Apply progress | `LL` Apply-progress test asserts `1 / 3` and Apply active; live `applying.png`. |
+| | Apply progress | `LL` Apply-progress test asserts `4 / 12` and Apply active; live `applying.png` shows `1 / 3` and Open plan/Open tasks. |
 | | Verify before Complete | `LL` verification test asserts Apply done, Verify active, Complete/Archive future, `life.verifyingStatus`; live `verification.png`. |
 | | Complete requires tasks and integration PASS | `LL` complete test asserts Verify done, Complete active, Archive future and `life.completeStatus`; `PT` complete copy/Archive; live `complete.png`/`complete-1080.png`. |
 | | Archive completes the final phase | `LL` archived test asserts all seven marks done and `life.archivedStatus`; live `archive.png` after clicking panel Archive; `AR` archive route tests. |

@@ -2,19 +2,16 @@
 
 - **Change**: `enforce-spec-review-admission`
 - **Latest completed review**: fresh read-only `subagent_codex` session
-  `integration-reviewer-admission-8` on `ca10d1ffeedd5e4ba27096f0775e594244c46449` (code
-  `3af467c7c6b1a3fa457042009ae95ef0e2349317`; merged tree with Planning tab-label fix):
-  **PASS**, reported below. Round 7 on `fb52e77e5` found Planning tab-label overflow (fixed in
-  `61f349bb0`); round 6 on `f2c90697e` had PASS; earlier visual findings were all fixed.
-- **Current tree**: merged `origin/main` (`1ddb3249c` / release rc123) at
-  `801cb00b9d5ebafe211a7a5a43224f43a754d5a6`, plus tab-label fix
-  `61f349bb07eb9369cbdf7362d9655ea6a7171e85` and outputs
-  `3af467c7c6b1a3fa457042009ae95ef0e2349317`; final review/sign-off docs on top. The merge resolved
-  the `delivery-guidance.md` conflict by combining main's latest review/finding and feasibility
-  rules with this change's plan/record/routing/unavailable clauses within **11233 ≤ 11264 bytes**;
-  generated/vendored outputs were refreshed (932 files, 27 plugins). Client code is unchanged from
-  `c379ba882` except the Planning tab-label fix `61f349bb0`; Planning captures were re-recorded,
-  and all other captures remain applicable.
+  `int-review-stages-final` on `2f0c7b2640534fe4da1c3725fefe55764225b832` (code
+  `324c50553fdba6216b5ecb30d2493de1763c1fc2`; final merged rc124 tree plus evidence/gate docs):
+  **PASS**, reported below. Round 8 on `ca10d1ffe` (code `3af467c7c`) had PASS for the original
+  admission/approved-E scope; round 9 covers the owner's official-stage and two-PR follow-up.
+- **Current tree**: fresh `origin/main` rc124 (`4cabd98a2ac6a3b11fae3e40e6b69bf073842aab`) merged at
+  `87e19df5e6c3d0120f4e3f212faf0f82ad26fb40`; source `81e0f36cc` plus guidance fixes `4e95f6195`
+  and `2a0d2ccd8`, formatter-only `324c50553` in `review-admission.ts`, outputs `aaa73df06`,
+  evidence/gate commit `2f0c7b264`. Guidance is **11263 ≤ 11264 bytes** with the plan-only and
+  separate implementation-PR gates; main-only OpenSpec changes were formatting in `src/host/index.ts`
+  and package version/dependency updates, with no client/guidance change.
 - **Implementation author**: `lead`. Prior integration rounds:
   `integration-reviewer-admission` (on `44f277355`), `integration-reviewer-admission-2` (on
   `2bbdbe112`), `integration-reviewer-admission-3` (on `6849c760a`, GAP for visual evidence only),
@@ -22,7 +19,8 @@
   `integration-reviewer-admission-5` (on `cc54b48a6`, one stale visual frame, corrected below),
   `integration-reviewer-admission-6` (on `f2c90697e`, PASS below),
   `integration-reviewer-admission-7` (on `fb52e77e5`, Planning tab overflow, fixed below),
-  `integration-reviewer-admission-8` (on `ca10d1ffe`, PASS below).
+  `integration-reviewer-admission-8` (on `ca10d1ffe`, PASS below),
+  `int-review-stages-final` (on `2f0c7b264`, PASS below).
 
 ## Functional closure
 
@@ -158,6 +156,28 @@ clean and working tree clean. It left tasks 4.5/4.7 to the delivery bookkeeping;
   results, attached final GIF and deferred findings; `gh pr view` reported `mergeable: MERGEABLE`
   (no merge conflicts; CI check pending at opening). No merge, auto-merge, sync or archive was
   performed.
+
+## Final round 9 — official stages and separate PRs PASS at `2f0c7b264`
+
+The fresh read-only integration reviewer checked the combined tree against both revised delta specs
+and the owner's instruction: all **10 requirements / 49 scenarios** in `openspec-life-line` and
+`openspec-delivery-flow` have `met` evidence; no proposal/design contradiction or regression of the
+previous admission/panel contract was found. It confirmed the exact seven official labels, order,
+locale/status keys and state transitions (Complete active before archive, Archive done only after
+archive, stale/missing integration PASS returns Verify) and no old phase keys. It verified both PR
+gates, change/review links, human merges, agent no-merge/no-auto-merge, the policy/runtime boundary
+and this change's explicit in-flight PR #106 migration; guidance remains 11263/11264 bytes. The
+working tree was clean, all 43 vendored OpenSpec files matched their package, `324c50553` was
+formatter-only, and rc124 did not change client/guidance. It reviewed all 17 PNGs and all 14 GIF
+frames (22.4 s), found no blocking visual defects or secrets, accepted the documented user-approved
+nomenclature deviation from E, and found the gate record consistent and honest about the Biome fix
+and rc.2 CLI shim.
+
+One non-blocking wording inaccuracy was noted: `conformance.md` attributed the `1 / 3` live Apply
+capture to the `LL` test, which actually asserts `4 / 12`. The row was corrected in the evidence
+commit to state both values and their sources; the Apply-progress requirement was already covered.
+**Verdict: PASS**. The reviewer did not rerun build/tests/live host; gate results were verified from
+the recorded run, and the live fixtures have no model credential.
 
 ## Scope and limits
 
