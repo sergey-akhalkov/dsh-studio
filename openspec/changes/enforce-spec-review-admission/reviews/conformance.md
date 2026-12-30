@@ -362,3 +362,6 @@ Comparison is recorded in `reviews/ui/comparison.md`. Summary:
 - Live/GIF audit, integration review and PR creation are separate tasks (4.5–4.7); live inspection
   remained blocked in this session (recorded in `reviews/ui/comparison.md`), so visual PASS is not
   claimed and the blocker remains open.
+- Final integration review on `6849c760a` (code `e78d3f759`) returned **GAP** solely for the
+  missing rendered/interaction/GIF evidence; all functional and documentary findings are closed
+  (`reviews/integration-review.md`). Tasks 4.3/4.5/4.6/4.7 remain open and no PR was opened.
