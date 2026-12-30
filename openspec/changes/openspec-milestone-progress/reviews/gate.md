@@ -1,8 +1,8 @@
 # Gate Record — Final Implementation Tree
 
 - **Change**: `openspec-milestone-progress`
-- **Reviewed tree**: `a34b4cecd466fad2631a1eaafcf7666e0a85d672` (implementation branch merged with
-  latest `origin/main`, plus integration review fixes for commit-only plan merge verification,
+- **Reviewed tree**: `02081ed8160a9fecd7fdc63355825e49b1a2f6d5` (implementation branch merged with
+  latest `origin/main` rc132–rc134, plus integration review fixes for commit-only plan merge verification,
   post-merge integration warning wording, archived invalid-record wording and archived-folder fact,
   exact-only repo guard matching for `reviews/delivery.json`, and merged-implementation phase
   gating)
@@ -12,7 +12,7 @@
 
 | Command | Result | Evidence |
 | --- | --- | --- |
-| `pnpm check` | PASS | `typecheck`, `lint`, `build`, `test` exit 0. 338 test files passed, 1 skipped (`windows-acceptance.test.ts`); 4284 tests passed, 5 skipped, 0 failed. |
+| `pnpm check` | PASS | `typecheck`, `lint`, `build`, `test` exit 0. 338 test files passed, 1 skipped (`windows-acceptance.test.ts`); 4286 tests passed, 5 skipped, 0 failed. |
 | `pnpm gen:check` | PASS | `gen:check: 998 generated files match (27 plugin(s), 1 library(ies))` |
 | `pnpm validate:repo` | PASS | `validate-repo: 2461 file(s) scanned, 27 plugin package(s), AGENTS.md 13275 bytes (budget 16000), no problems` |
 | `pnpm validate:composition` | PASS | All 17 checks ok; `validate-composition: setup bundle composes on DSH pnpm dlx @deepseek-ai/dsh@0.4.0-rc.2` |
@@ -43,6 +43,9 @@
   implementation PR merged with unchecked tasks; `a34b4cecd` keeps merged-implementation changes
   out of `ready-to-apply`/`applying` and adds direct phase tests (`planning` with unchecked tasks,
   `complete` only when all tasks are checked).
+- Before PR handoff, `origin/main` advanced to rc134 (Hindsight runtime fixes). The branch merged
+  latest `origin/main` cleanly in `02081ed81` and all gate commands in this record were rerun on
+  that merged tree; the fresh integration review is refreshed at the PR head.
 - Earlier pre-merge full runs hit one unrelated timing flake in
   `packages/plugin-telegram/test/mesh-emergency-hub.test.ts` (`not the active Hub; current owner is
   desk`); the file passed standalone and the final full `pnpm check` passed it.
