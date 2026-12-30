@@ -689,7 +689,11 @@ export class SessionSpawnAuthority {
         ? grant.spawnTimes.length
         : grant.spawnTimes.findIndex((time) => time > now - 60_000),
     )
-    if (input.activeChildren + this.reservedCount(callerSessionId) >= grant.maxActiveChildren) {
+    const activeChildren = Math.max(
+      input.activeChildren,
+      this.lineageChildren(callerSessionId).length,
+    )
+    if (activeChildren + this.reservedCount(callerSessionId) >= grant.maxActiveChildren) {
       throw new SessionToolsError('quota-exhausted', 'the active-children limit is exhausted')
     }
     if (grant.totalSpawns >= grant.maxTotalSpawns) {

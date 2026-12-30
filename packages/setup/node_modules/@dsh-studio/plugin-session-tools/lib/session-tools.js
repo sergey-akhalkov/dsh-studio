@@ -7,7 +7,6 @@ const DEFAULT_EVENT_LIMIT = 100;
 const MAX_EVENT_LIMIT = 500;
 const MAX_ANSWER_CHARS = 8_000;
 const MAX_EVENT_CHARS = 32 * 1024;
-const MAX_STRING_CHARS = 4_000;
 const DEFINITE_CREATE_REFUSALS = new Set([
     'workspace/not-found',
     'workspace-not-found',
@@ -89,74 +88,71 @@ function requestIdOrGenerated(value) {
     }
     return value;
 }
-function boundValue(value, state, depth = 0) {
-    const spend = (amount) => {
-        if (state.remaining < amount) {
-            state.truncated = true;
-            state.remaining = 0;
-            return false;
-        }
-        state.remaining -= amount;
-        return true;
-    };
-    if (typeof value === 'string') {
-        if (state.remaining <= 0)
-            return undefined;
-        const limit = Math.min(MAX_STRING_CHARS, state.remaining);
-        if (value.length > limit) {
-            state.truncated = true;
-            spend(limit);
-            return `${value.slice(0, limit)}…[truncated]`;
-        }
-        if (!spend(value.length))
-            return undefined;
-        return value;
-    }
-    if (value === null || typeof value === 'number' || typeof value === 'boolean') {
-        return spend(String(value).length) ? value : undefined;
-    }
-    if (depth >= 8) {
-        state.truncated = true;
-        return undefined;
-    }
-    if (Array.isArray(value)) {
-        const result = [];
-        for (const item of value) {
-            if (state.remaining <= 0) {
-                state.truncated = true;
-                break;
-            }
-            result.push(boundValue(item, state, depth + 1));
-        }
-        return result;
-    }
-    if (isRecord(value)) {
-        const result = {};
-        for (const [key, item] of Object.entries(value)) {
-            if (!spend(key.length))
-                break;
-            const bounded = boundValue(item, state, depth + 1);
-            if (bounded !== undefined)
-                result[key] = bounded;
-        }
-        return result;
-    }
-    return value;
-}
 function sanitizeEvent(event, state = { remaining: MAX_EVENT_CHARS, truncated: false }) {
     if (typeof event.seq !== 'number' || typeof event.type !== 'string')
         return undefined;
-    return {
+    const base = {
         seq: event.seq,
         type: event.type.slice(0, 128),
         ...(typeof event.time === 'number' ? { time: event.time } : {}),
-        ...('data' in event ? { data: boundValue(event.data, state) } : {}),
-        ...(event.surfaceOp === undefined ? {} : { surfaceOp: boundValue(event.surfaceOp, state) }),
-        ...(event.sourceEventSeqs === undefined
-            ? {}
-            : { sourceEventSeqs: boundValue(event.sourceEventSeqs, state) }),
         ...(event.ignorable === true ? { ignorable: true } : {}),
     };
+    if (state.remaining <= 0) {
+        state.truncated = true;
+        return undefined;
+    }
+    const full = {
+        ...base,
+        ...('data' in event ? { data: event.data } : {}),
+        ...(event.surfaceOp === undefined ? {} : { surfaceOp: event.surfaceOp }),
+        ...(event.sourceEventSeqs === undefined ? {} : { sourceEventSeqs: event.sourceEventSeqs }),
+    };
+    let serialized;
+    try {
+        serialized = JSON.stringify(full);
+    }
+    catch {
+        serialized = undefined;
+    }
+    if (serialized !== undefined && serialized.length <= state.remaining) {
+        state.remaining -= serialized.length;
+        return full;
+    }
+    state.truncated = true;
+    const baseText = JSON.stringify(base);
+    if (baseText.length > state.remaining)
+        return undefined;
+    let preview;
+    if ('data' in event) {
+        try {
+            preview = JSON.stringify(event.data);
+        }
+        catch {
+            preview = undefined;
+        }
+    }
+    if (preview === undefined) {
+        state.remaining -= baseText.length;
+        return base;
+    }
+    let keep = Math.max(0, state.remaining - baseText.length - 32);
+    while (keep > 0) {
+        const candidate = { ...base, data: preview.slice(0, keep) };
+        const candidateText = JSON.stringify(candidate);
+        if (candidateText.length <= state.remaining) {
+            state.remaining -= candidateText.length;
+            return candidate;
+        }
+        keep = Math.floor(keep / 2);
+    }
+    const minimal = { ...base, data: '' };
+    const minimalText = JSON.stringify(minimal);
+    if (minimalText.length <= state.remaining) {
+        state.remaining -= minimalText.length;
+        return minimal;
+    }
+    state.remaining -= baseText.length;
+    return base;
 }
 function assistantText(event) {
     if (event.type !== 'assistant/message' || !isRecord(event.data))

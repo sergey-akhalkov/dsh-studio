@@ -407,6 +407,58 @@ describe('SessionToolsHost', () => {
     expect(results.filter((result) => result.status === 'rejected')).toHaveLength(1)
     expect(h.authority.lineageChildren('caller')).toHaveLength(2)
 
+    const race = makeHarness({
+      overrides: { maxActiveChildren: 2, maxTotalSpawns: 5 },
+    })
+    await race.host.spawn('caller', { workspaceId: 'ws1', requestId: 'complete-race-a' })
+    const originalCreate = race.controller.create.getMockImplementation()
+    if (originalCreate === undefined) throw new Error('missing create implementation')
+    let releaseCreate: () => void = () => undefined
+    const createGate = new Promise<void>((resolve) => {
+      releaseCreate = resolve
+    })
+    let createEntered: () => void = () => undefined
+    const createStarted = new Promise<void>((resolve) => {
+      createEntered = resolve
+    })
+    race.controller.create.mockImplementationOnce(async (request: Record<string, unknown>) => {
+      createEntered()
+      await createGate
+      return await originalCreate(request)
+    })
+    const pendingCreate = race.host.spawn('caller', {
+      workspaceId: 'ws1',
+      requestId: 'complete-race-b',
+    })
+    await createStarted
+    let releaseList: () => void = () => undefined
+    const listGate = new Promise<void>((resolve) => {
+      releaseList = resolve
+    })
+    let listEntered: () => void = () => undefined
+    const listStarted = new Promise<void>((resolve) => {
+      listEntered = resolve
+    })
+    race.controller.list.mockImplementationOnce(async () => {
+      const items = [...race.sessionRecords.keys()].map((sessionId) => ({
+        sessionId,
+        running: false,
+      }))
+      listEntered()
+      await listGate
+      return { items }
+    })
+    const pendingThird = race.host.spawn('caller', {
+      workspaceId: 'ws1',
+      requestId: 'complete-race-c',
+    })
+    await listStarted
+    releaseCreate()
+    expect((await pendingCreate).outcome).toBe('accepted')
+    releaseList()
+    await expect(pendingThird).rejects.toMatchObject({ code: 'quota-exhausted' })
+    expect(race.authority.lineageChildren('caller')).toHaveLength(2)
+
     const transport: RemoteRootSessionTransport = {
       listTargets: vi.fn(async () => []),
       spawn: vi.fn(async () => {
@@ -689,6 +741,18 @@ describe('SessionToolsHost', () => {
     })
     expect(big.truncated).toBe(true)
     expect(JSON.stringify(big.events[0]).length).toBeLessThan(100_000)
+
+    await h.host.prompt('caller', { sessionId, text: 'empty', requestId: 'empty-event-1' })
+    h.setEvents(sessionId, [event(21, 'empty', { values: Array(100_000).fill('') })])
+    const emptyValues = await h.host.wait('caller', {
+      sessionId,
+      promptRequestId: 'empty-event-1',
+      afterSeq: 0,
+      timeoutMs: 1_000,
+      limit: 1,
+    })
+    expect(emptyValues.truncated).toBe(true)
+    expect(JSON.stringify(emptyValues.events[0]).length).toBeLessThan(40_000)
 
     await h.host.prompt('caller', { sessionId, text: 'seq', requestId: 'seq-1' })
     h.setEvents(sessionId, [

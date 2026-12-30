@@ -460,6 +460,38 @@ describe('SessionSpawnAuthority', () => {
     ).toBe('reserved')
   })
 
+  it('counts accepted lineage children even when the caller supplies a stale active count', () => {
+    const authority = new SessionSpawnAuthority({ now: () => 1_000 })
+    authority.grant(
+      limits({
+        maxActiveChildren: 2,
+        maxTotalSpawns: 5,
+        maxSpawnsPerMinute: 5,
+        expiresAt: 100_000,
+      }),
+    )
+    for (const requestId of ['child-a', 'child-b']) {
+      const reserved = authority.reserveSpawn({
+        callerSessionId: 's1',
+        requestId,
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        activeChildren: 0,
+      })
+      if (reserved.kind !== 'reserved') throw new Error('expected reservation')
+      authority.completeSpawn(requestId, { outcome: 'accepted' })
+    }
+    expect(() =>
+      authority.reserveSpawn({
+        callerSessionId: 's1',
+        requestId: 'child-c',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        activeChildren: 1,
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'quota-exhausted' }))
+  })
+
   it('persists policies, suspends them on startup, and requires an active guard', () => {
     const statePath = tempState()
     let now = 1_000
