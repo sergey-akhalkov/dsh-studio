@@ -5,10 +5,12 @@
 ### Requirement: Milestone phase follows delivery record
 
 With `reviews/delivery.json`, the active change phase SHALL be `ready-to-apply` only with a valid
-record whose plan PR is merged and current spec-review PASS, `applying` only under the same
-admission while tasks progress, and `complete` only when the implementation PR is merged and every
-task is checked. Invalid records, an open plan PR or non-PASS review MUST not show ready, applying
-or complete; a missing record keeps legacy derivation.
+record whose plan PR is merged and matches the current plan inputs, plus current spec-review PASS;
+`applying` only under the same admission while tasks progress. `complete` SHALL require a valid
+record with a merged implementation PR and every task checked and MUST NOT be revoked by later
+stale/findings spec or integration evidence. Invalid records, an open plan PR, a plan changed
+after its recorded merge or non-PASS review MUST not show ready or applying; a missing record
+keeps legacy derivation.
 
 #### Scenario: Plan PR open keeps planning
 
@@ -18,12 +20,20 @@ or complete; a missing record keeps legacy derivation.
 #### Scenario: Plan PR merged enables ready
 
 - **WHEN** a change has tasks, none done, canonical PASS and a valid record with `planPr` merged
+  whose merge commit matches the current plan inputs
 - **THEN** its phase is ready-to-apply and its Apply action can fill the draft
 
 #### Scenario: Applying after plan merge
 
-- **WHEN** a change has 4 of 12 tasks done, canonical PASS and a valid record with `planPr` merged
+- **WHEN** a change has 4 of 12 tasks done, canonical PASS and a valid record whose merged plan PR
+  matches the current plan inputs
 - **THEN** its phase is applying
+
+#### Scenario: Plan changed after merge keeps planning
+
+- **WHEN** the plan inputs changed after the recorded plan PR merge and spec review has fresh PASS
+- **THEN** its phase is not ready or applying, Apply is disabled with the updated-plan-PR reason and
+  the Host denies managed implementation writes until an updated/new plan PR is merged and recorded
 
 #### Scenario: Invalid record stays out of ready and complete
 
@@ -34,14 +44,20 @@ or complete; a missing record keeps legacy derivation.
 #### Scenario: Stale review after plan merge
 
 - **WHEN** a valid record has `planPr` merged and spec review is stale, findings or not PASS
-- **THEN** its phase is not ready, applying or complete and Apply is disabled with the spec-review
-  reason
+- **THEN** its phase is not ready or applying and Apply is disabled with the spec-review reason
 
 #### Scenario: Complete requires merged implementation and checked tasks
 
 - **WHEN** every task is checked but `implementationPr` is `open`, versus merged with every task checked
 - **THEN** the first is not complete and Archive is disabled with the unmerged implementation PR
   reason; the second is complete and Archive is available
+
+#### Scenario: Complete survives later technical warnings
+
+- **WHEN** the implementation PR is merged and every task is checked, and spec or integration review
+  later becomes stale or has findings
+- **THEN** the phase stays complete and Archive stays available, with the warning shown separately
+  in the life line; no milestone or Done-Done is revoked by the warning
 
 #### Scenario: Archived stays archived
 
@@ -55,17 +71,25 @@ or complete; a missing record keeps legacy derivation.
 
 ### Requirement: Milestone Apply and Archive actions follow record
 
-In milestone mode Apply SHALL require a valid record, a merged plan PR, an unmerged implementation
-PR, current canonical spec-review PASS and an incomplete change; otherwise it is disabled, inert
-and names the unmet reason. Archive SHALL require a valid record, a merged implementation PR and
-every task checked. The Host archive route MUST refuse invalid or unmerged-delivery records; a
-missing record keeps legacy archiving. Apply only fills the draft.
+In milestone mode Apply SHALL require a valid record, a merged plan PR whose merge commit matches
+the current plan inputs, an unmerged implementation PR, current canonical spec-review PASS and an
+incomplete change; otherwise it is disabled, inert and names the unmet reason. Archive SHALL
+require a valid record, a merged implementation PR and every task checked. The Host archive route
+MUST refuse invalid or unmerged-delivery records; a missing record keeps legacy archiving. Apply
+only fills the draft.
 
 #### Scenario: Apply disabled while plan PR open
 
 - **WHEN** the plan PR is open and the user activates Apply on the card or detail header
 - **THEN** no draft is filled, no message is sent, the control is disabled and its reason names the
   unmerged plan PR
+
+#### Scenario: Apply disabled when the merged plan is outdated
+
+- **WHEN** the record has a merged plan PR but the plan changed after that merge and spec review is
+  fresh PASS
+- **THEN** Apply is disabled and inert with the updated-plan-PR reason and the Host denies managed
+  implementation writes
 
 #### Scenario: Apply disabled on invalid record
 
@@ -81,8 +105,8 @@ missing record keeps legacy archiving. Apply only fills the draft.
 
 #### Scenario: Apply enabled after plan merge
 
-- **WHEN** the record is valid with merged plan PR, implementation PR not merged, canonical review
-  PASS and the change is not complete
+- **WHEN** the record is valid with merged plan PR matching current plan inputs, implementation PR
+  not merged, canonical review PASS and the change is not complete
 - **THEN** activating Apply fills `/openspec-apply-change <name>` without sending a message
 
 #### Scenario: Apply disabled on stale review
@@ -106,7 +130,7 @@ missing record keeps legacy archiving. Apply only fills the draft.
 #### Scenario: Archive enabled on milestone complete
 
 - **WHEN** the record is valid with merged implementation PR, every task is checked and the change
-  is active
+  is active, even if later technical warnings exist
 - **THEN** Archive is enabled and one click sends one archive request as before
 
 #### Scenario: Host archive keeps legacy without a record

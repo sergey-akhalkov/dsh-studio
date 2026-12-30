@@ -23,8 +23,16 @@ milestone is active.
 
 #### Scenario: Plan PR merge opens Apply
 
-- **WHEN** a valid record has `planPr` `merged` and no implementation PR
+- **WHEN** a valid record has `planPr` `merged` with a merge commit matching current plan inputs
+  and no implementation PR
 - **THEN** Review is done and Apply is active until an implementation PR is recorded
+
+#### Scenario: Plan edited after merge keeps Apply closed
+
+- **WHEN** the plan changes after `planPr.mergeCommit` and spec review has fresh PASS
+- **THEN** Propose and Review stay done, Apply stays active with an updated-plan warning, Apply
+  actions and Host implementation writes stay closed until an updated/new plan PR is merged and
+  recorded, then Apply opens
 
 #### Scenario: Implementation PR opens Verify
 
@@ -239,6 +247,25 @@ merged plan PR.
 - **WHEN** the plan PR is not merged or canonical spec review is not PASS
 - **THEN** Apply stays closed in the panel and Host even if a task count or an overlay suggests
   readiness
+
+### Requirement: Life line sits directly above Goal
+
+The life line SHALL register in `conversation.input.dock` with an `order` lower than Goal's `10`
+so it renders directly above Goal in the shared composer dock stack. It SHALL NOT change Goal,
+Todo or Timeline registrations, CSS or the existing dock styling; only OpenSpec's order entry
+changes from `30` to `5`.
+
+#### Scenario: Dock order with Goal active
+
+- **WHEN** an OpenSpec flow and an unfinished Goal are both visible in the same session
+- **THEN** the composer dock lists Todo (0), OpenSpec (5), Goal (10), Timeline (20) from top to
+  bottom and the OpenSpec life line appears directly above the Goal bar
+
+#### Scenario: Registration contract
+
+- **WHEN** the OpenSpec client registers its dock entry
+- **THEN** its slot name is `conversation.input.dock`, its id is unchanged and its order is `5`,
+  covered by the panel registration test
 
 ### Requirement: Done-Done is a separate outcome
 

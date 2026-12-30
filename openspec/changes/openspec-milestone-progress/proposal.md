@@ -15,9 +15,15 @@ its specs synced. `Done-Done` additionally requires the change to be released, s
 ## What Changes
 
 - Add an explicit, tracked delivery record at `openspec/changes/<name>/reviews/delivery.json`:
-  schema `1` with optional `planPr`/`implementationPr` (`url`, `state: open|merged`, optional hex
-  `mergeCommit` only when merged), optional `release` (`state: released`, optional `version`) and
-  optional boolean `sync`. Archive state is derived from the change folder, never stored.
+  schema `1` with optional `planPr`/`implementationPr` (`url`, `state: open|merged`, required hex
+  `mergeCommit` when merged and forbidden when open), optional `release` (`state: released`,
+  optional `version`) and optional boolean `sync`. Archive state is derived from the change folder,
+  never stored.
+- Bind a merged plan PR confirmation to the current plan inputs. The Host verifies that
+  `planPr.mergeCommit` contains the same plan-input digest as the working tree using the existing
+  allowlist and checkbox normalization. A plan edited after merge, even with a fresh spec-review
+  PASS, keeps Apply and managed implementation writes closed while `planPr.mergeCommit` names the
+  earlier plan; an updated or new plan PR must be merged and recorded before Apply resumes.
 - Reject an invalid record as a whole, including impossible sequences: `mergeCommit` on an open PR,
   `implementationPr` without a merged `planPr`, `release` or `sync: true` before implementation
   merge, duplicate PR URLs unless both are merged, unknown fields or malformed JSON. An invalid
@@ -44,8 +50,11 @@ its specs synced. `Done-Done` additionally requires the change to be released, s
   a release-pending status and no Done-Done.
 - Wire the milestones into the Host and panel admission:
   - in milestone mode, Apply and managed implementation mutations require a valid record with a
-    merged plan PR plus current canonical spec-review PASS;
-  - Apply is closed when the record is invalid, the plan PR is absent/open or review is not PASS;
+    merged plan PR whose merge commit matches current plan inputs, plus current canonical
+    spec-review PASS;
+  - Apply is closed when the record is invalid, the plan PR is absent/open, the plan changed after
+    the confirmed merge (including after a fresh PASS), the merge commit cannot be verified or
+    review is not PASS;
   - Archive and the Host archive route require a valid record with a merged implementation PR and
     every task checked;
   - a missing record preserves the legacy PASS-only Apply admission and task-complete Archive;
@@ -54,6 +63,9 @@ its specs synced. `Done-Done` additionally requires the change to be released, s
   and after owner confirmations. Tasks for this change carry their own record through plan PR open,
   plan merge (before Apply), implementation PR open, owner-confirmed implementation merge and a
   records-only completion handoff so the change reaches Complete.
+- Place the life line directly above Goal by changing its existing `conversation.input.dock`
+  registration `order` from `30` to `5` (Goal is `10`, Timeline `20`, Todo `0`); no CSS or shell
+  change.
 - The Goal/Timeline dock style alignment was delivered separately by merged PR #118
   (`align-openspec-lifeline-dock`) and is not duplicated here. This change refreshes its base onto
   that merged style and verifies final statuses and dock appearance together.

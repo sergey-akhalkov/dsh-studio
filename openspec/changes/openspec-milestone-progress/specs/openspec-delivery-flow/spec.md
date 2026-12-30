@@ -5,10 +5,10 @@
 ### Requirement: Delivery milestone record
 
 The workflow SHALL keep `openspec/changes/<name>/reviews/delivery.json`, schema `1`, holding only
-delivery facts: optional `planPr` and `implementationPr` (`url`, `state: open|merged`, optional hex
-`mergeCommit` only when merged), optional `release` (`state: released`, optional `version`) and
-optional boolean `sync`. Archive state derives from the change folder. `reviews/**` SHALL be
-excluded from plan and integration digests.
+delivery facts: optional `planPr` and `implementationPr` (`url`, `state: open|merged`, required
+hex `mergeCommit` when merged and forbidden when open), optional `release` (`state: released`,
+optional `version`) and optional boolean `sync`. Archive state derives from the change folder.
+`reviews/**` SHALL be excluded from plan and integration digests.
 
 #### Scenario: Plan PR record
 
@@ -18,7 +18,7 @@ excluded from plan and integration digests.
 #### Scenario: Merged PR record
 
 - **WHEN** a PR is confirmed merged
-- **THEN** its state is `merged` and its optional `mergeCommit` is a 7–40 character hexadecimal SHA
+- **THEN** its state is `merged` and its required `mergeCommit` is a 7–40 character hexadecimal SHA
 
 #### Scenario: Implementation PR record
 
@@ -63,6 +63,11 @@ SHALL show a correction diagnostic naming the file and reason.
 #### Scenario: Merge commit on open PR
 
 - **WHEN** `planPr` or `implementationPr` is `open` and carries `mergeCommit`
+- **THEN** the record is invalid
+
+#### Scenario: Missing merge commit on merged PR
+
+- **WHEN** `planPr` or `implementationPr` has `state: merged` and no `mergeCommit`
 - **THEN** the record is invalid
 
 #### Scenario: Release or sync before implementation merge
@@ -119,8 +124,16 @@ archive.
 
 - **WHEN** the owner confirms the plan PR merged
 - **THEN** on the implementation branch created from freshly fetched `origin/main` the agent updates
-  `planPr` to `merged` with the confirmed merge commit, commits and pushes it, and only then starts
-  Apply; before that confirmation Apply does not start
+  `planPr` to `merged` with `url` and the confirmed `mergeCommit`, commits and pushes it, and only
+  then starts Apply; before that confirmation Apply does not start
+
+#### Scenario: Plan edited after merge
+
+- **WHEN** plan inputs change after the recorded plan PR merge
+- **THEN** a fresh spec PASS alone does not enable Apply; the agent opens an updated or new
+  plan-only PR containing the changed plan, waits for the owner to merge it, records the updated
+  `planPr.url` and `mergeCommit` on the implementation branch by commit and push, and only then
+  resumes Apply; Review stays confirmed and Apply shows an updated-plan warning until then
 
 #### Scenario: Implementation PR opened
 
