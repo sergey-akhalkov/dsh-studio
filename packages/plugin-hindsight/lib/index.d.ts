@@ -12,6 +12,7 @@ export type { ExportCycleOptions, ExportCycleResult } from './export-cycle.js';
 export { runExportCycle } from './export-cycle.js';
 export type { ExportErrorCode } from './export-errors.js';
 export { ExportError, messageOf } from './export-errors.js';
+export * from './export-generations.js';
 export type { CommitOptions, GitBootstrapOptions, GitBootstrapResult, GitRunOptions, GitRunResult, PackOptions, PushOptions, PushResult, } from './export-git.js';
 export { bootstrapRepository, clearStaleIndexLock, commitSnapshot, currentBranch, EXPORT_GIT_IDENTITY, EXPORT_GITIGNORE, gitOutput, hasCommits, hasUnpushedCommits, LOOSE_OBJECT_LIMIT, MAX_PUSHABLE_BLOB_BYTES, packLooseObjects, pushSnapshot, rememberedExportRemote, STALE_INDEX_LOCK_MS, } from './export-git.js';
 export type { ExportScheduler, SchedulerOptions } from './export-scheduler.js';

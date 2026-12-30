@@ -78,7 +78,7 @@ export function createSnapshotMetadata(input) {
         ];
     const createdAt = input.createdAt ?? new Date().toISOString();
     const generationId = input.generationId ??
-        `snap-${sha256Text(`${input.writerNodeId}:${input.writerGeneration}:${clock.clock}:${input.contentHash}`).slice(0, 24)}`;
+        `snap-${sha256Text(`${input.writerNodeId}:${input.writerGeneration}:${clock.clock}:${input.contentHash}:${parentId ?? 'root'}`).slice(0, 24)}`;
     return {
         metadata: {
             schemaVersion: SNAPSHOT_METADATA_SCHEMA_VERSION,

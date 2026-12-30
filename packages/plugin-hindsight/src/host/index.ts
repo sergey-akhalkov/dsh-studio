@@ -54,6 +54,7 @@ export type { ExportCycleOptions, ExportCycleResult } from './export-cycle.js'
 export { runExportCycle } from './export-cycle.js'
 export type { ExportErrorCode } from './export-errors.js'
 export { ExportError, messageOf } from './export-errors.js'
+export * from './export-generations.js'
 export type {
   CommitOptions,
   GitBootstrapOptions,

@@ -147,7 +147,7 @@ export function createSnapshotMetadata(input: CreateSnapshotMetadataInput): {
   const generationId =
     input.generationId ??
     `snap-${sha256Text(
-      `${input.writerNodeId}:${input.writerGeneration}:${clock.clock}:${input.contentHash}`,
+      `${input.writerNodeId}:${input.writerGeneration}:${clock.clock}:${input.contentHash}:${parentId ?? 'root'}`,
     ).slice(0, 24)}`
   return {
     metadata: {
