@@ -369,6 +369,97 @@ describe('SessionSpawnAuthority', () => {
     expect(next.kind).toBe('reserved')
   })
 
+  it('enforces finite limits and isolates deterministic ids by caller and host namespace', () => {
+    const authority = new SessionSpawnAuthority({ now: () => 1_000 })
+    for (const field of [
+      'expiresAt',
+      'maxSpawnsPerMinute',
+      'allowedNodeIds',
+      'allowedWorkspaceIds',
+    ]) {
+      const request = { ...limits() } as Record<string, unknown>
+      delete request[field]
+      expect(() => authority.grant(request as never)).toThrowError(
+        expect.objectContaining({ code: 'invalid-request' }),
+      )
+    }
+    const first = new SessionSpawnAuthority({ now: () => 1_000 })
+    const second = new SessionSpawnAuthority({ now: () => 1_000 })
+    first.grant(limits({ sessionId: 'caller-a', profileId: 'profile-1', instanceId: 'instance-1' }))
+    second.grant(
+      limits({ sessionId: 'caller-b', profileId: 'profile-1', instanceId: 'instance-1' }),
+    )
+    const a = first.reserveSpawn({
+      callerSessionId: 'caller-a',
+      requestId: 'shared-request',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      activeChildren: 0,
+    })
+    const b = second.reserveSpawn({
+      callerSessionId: 'caller-b',
+      requestId: 'shared-request',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      activeChildren: 0,
+    })
+    if (a.kind !== 'reserved' || b.kind !== 'reserved') throw new Error('expected reservations')
+    expect(a.reservation.sessionId).not.toBe(b.reservation.sessionId)
+    expect(a.reservation.sessionId).toMatch(/^session-ts-[0-9a-f]{24}$/)
+    const replayAuthority = new SessionSpawnAuthority({ now: () => 2_000 })
+    replayAuthority.grant(
+      limits({ sessionId: 'caller-a', profileId: 'profile-1', instanceId: 'instance-1' }),
+    )
+    const replay = replayAuthority.reserveSpawn({
+      callerSessionId: 'caller-a',
+      requestId: 'shared-request',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      activeChildren: 0,
+    })
+    if (replay.kind !== 'reserved') throw new Error('expected reservation')
+    expect(replay.reservation.sessionId).toBe(a.reservation.sessionId)
+  })
+
+  it('enforces rate limits independently from active and total quotas', () => {
+    let now = 1_000
+    const authority = new SessionSpawnAuthority({ now: () => now })
+    authority.grant(
+      limits({
+        maxActiveChildren: 5,
+        maxTotalSpawns: 5,
+        maxSpawnsPerMinute: 1,
+        expiresAt: 100_000,
+      }),
+    )
+    authority.reserveSpawn({
+      callerSessionId: 's1',
+      requestId: 'rate-1',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      activeChildren: 0,
+    })
+    expect(() =>
+      authority.reserveSpawn({
+        callerSessionId: 's1',
+        requestId: 'rate-2',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        activeChildren: 0,
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'quota-exhausted' }))
+    now = 61_001
+    expect(
+      authority.reserveSpawn({
+        callerSessionId: 's1',
+        requestId: 'rate-2',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        activeChildren: 0,
+      }).kind,
+    ).toBe('reserved')
+  })
+
   it('persists policies, suspends them on startup, and requires an active guard', () => {
     const statePath = tempState()
     let now = 1_000
@@ -476,5 +567,95 @@ describe('SessionSpawnAuthority', () => {
         occurrenceKey: 'msg-3',
       }),
     ).toBeUndefined()
+  })
+
+  it('clamps automation child policy to the occurrence grant and revokes automation lineage on guard loss', () => {
+    let now = 1_000
+    const authority = new SessionSpawnAuthority({ now: () => now })
+    authority.setGuardActive(true)
+    const childPolicy: ChildSpawnPolicy = {
+      operations: ['spawn'],
+      allowedNodeIds: ['local'],
+      allowedWorkspaceIds: ['ws1'],
+      maxActiveChildren: 1,
+      maxTotalSpawns: 2,
+      maxSpawnsPerMinute: 1,
+      remainingDepth: 0,
+      expiresAt: 50_000,
+    }
+    authority.setPolicy(
+      policy({
+        remainingDepth: 1,
+        grantTtlMs: 100,
+        expiresAt: 100_000,
+        childPolicy,
+      }),
+    )
+    const parent = authority.attachAutomationGrant({
+      taskId: 'task-1',
+      sessionId: 'session-auto',
+      occurrenceKey: 'msg-1',
+    })
+    expect(parent).toMatchObject({ expiresAt: 1_100 })
+    expect(parent?.childPolicy?.expiresAt).toBe(1_100)
+    const reserved = authority.reserveSpawn({
+      callerSessionId: 'session-auto',
+      requestId: 'auto-child-1',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      activeChildren: 0,
+    })
+    if (reserved.kind !== 'reserved') throw new Error('expected reservation')
+    authority.completeSpawn('auto-child-1', { outcome: 'accepted' })
+    const childId = reserved.reservation.sessionId
+    expect(authority.getGrant(childId)?.expiresAt).toBe(1_100)
+    now = 1_200
+    expect(() =>
+      authority.reserveSpawn({
+        callerSessionId: childId,
+        requestId: 'auto-grandchild-1',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        activeChildren: 0,
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'grant-expired' }))
+
+    now = 1_000
+    authority.setPolicy(
+      policy({
+        remainingDepth: 1,
+        grantTtlMs: 10_000,
+        expiresAt: 100_000,
+        childPolicy: { ...childPolicy, expiresAt: 50_000 },
+      }),
+    )
+    authority.attachAutomationGrant({
+      taskId: 'task-1',
+      sessionId: 'session-auto-2',
+      occurrenceKey: 'msg-2',
+    })
+    const second = authority.reserveSpawn({
+      callerSessionId: 'session-auto-2',
+      requestId: 'auto-child-2',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      activeChildren: 0,
+    })
+    if (second.kind !== 'reserved') throw new Error('expected reservation')
+    authority.completeSpawn('auto-child-2', { outcome: 'accepted' })
+    const child2 = second.reservation.sessionId
+    expect(authority.getGrant(child2)).toBeDefined()
+    authority.setGuardActive(false)
+    expect(authority.getGrant('session-auto-2')?.revoked).toBe(true)
+    expect(authority.getGrant(child2)?.revoked).toBe(true)
+    expect(() =>
+      authority.reserveSpawn({
+        callerSessionId: 'session-auto-2',
+        requestId: 'auto-child-3',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        activeChildren: 0,
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'grant-revoked' }))
   })
 })

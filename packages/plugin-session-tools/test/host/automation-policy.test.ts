@@ -181,8 +181,16 @@ function makeHarness(
       tasks.set(id, task)
       return task
     },
-    session: (id: string, createdAt: number, workspaceId = 'ws1') => {
-      sessions.set(id, { header: { id, createdAt, cwd: '/work' }, events: [] })
+    session: (id: string, createdAt: number, workspaceId = 'ws1', agentPreset?: string) => {
+      sessions.set(id, {
+        header: {
+          id,
+          createdAt,
+          cwd: '/work',
+          ...(agentPreset === undefined ? {} : { agentPreset }),
+        },
+        events: [],
+      })
       workspaceBySession.set(id, workspaceId)
     },
     deliver: (taskId: string, sessionId: string, messageId: string, deliveredAt: string) => {
@@ -353,6 +361,100 @@ describe('Automation policy guard and pre-step binding', () => {
     await cancelled
     expect(Date.now() - started).toBeLessThan(500)
     expect(slow.authority.getGrant('s2')).toBeUndefined()
+  })
+
+  it('rechecks preset and approval after async reads, bounds reads by deadline, and stops on cancel', async () => {
+    const preset = makeHarness({ receiptTimeoutMs: 50 })
+    preset.session('preset-session', 1_200, 'ws1', 'other')
+    preset.task('task-p', { kind: 'new', create: { workspaceId: 'ws1', agentPreset: 'standard' } })
+    preset.authority.setPolicy(
+      policy('task-p', { kind: 'new', workspaceId: 'ws1', agentPreset: 'standard' }),
+    )
+    preset.deliver('task-p', 'preset-session', 'msg-p', '1970-01-01T00:00:01.100Z')
+    await preset.runtime.onPreStep(
+      { agent: { id: 'preset-session' }, messages: [message('msg-p', ['task-p'])] },
+      async () => ({ kind: 'enter', messages: [message('msg-p', ['task-p'])] }),
+    )
+    expect(preset.authority.getGrant('preset-session')).toBeUndefined()
+
+    const reapproved = makeHarness({ receiptTimeoutMs: 500 })
+    reapproved.session('s-reapprove', 1_500)
+    reapproved.task('task-r', { kind: 'new', create: { workspaceId: 'ws1' } })
+    reapproved.authority.setPolicy(policy('task-r', { kind: 'new', workspaceId: 'ws1' }))
+    reapproved.deliver('task-r', 's-reapprove', 'msg-r', '1970-01-01T00:00:01.100Z')
+    const originalBinding = reapproved.host.sessionBinding.bind(reapproved.host)
+    let releaseBinding: () => void = () => undefined
+    const bindingGate = new Promise<void>((resolve) => {
+      releaseBinding = resolve
+    })
+    let bindingEntered: () => void = () => undefined
+    const started = new Promise<void>((resolve) => {
+      bindingEntered = resolve
+    })
+    const spy = vi.spyOn(reapproved.host, 'sessionBinding').mockImplementationOnce(async (id) => {
+      bindingEntered()
+      await bindingGate
+      return await originalBinding(id)
+    })
+    const pending = reapproved.runtime.onPreStep(
+      { agent: { id: 's-reapprove' }, messages: [message('msg-r', ['task-r'])] },
+      async () => ({ kind: 'enter', messages: [message('msg-r', ['task-r'])] }),
+    )
+    await started
+    reapproved.setNow(2_000)
+    reapproved.authority.approvePolicy('task-r')
+    releaseBinding()
+    await pending
+    expect(reapproved.authority.getGrant('s-reapprove')).toBeUndefined()
+    spy.mockRestore()
+
+    const cancelled = makeHarness({ receiptTimeoutMs: 5_000 })
+    cancelled.session('s-cancel', 1_500)
+    cancelled.task('task-c', { kind: 'new', create: { workspaceId: 'ws1' } })
+    cancelled.authority.setPolicy(policy('task-c', { kind: 'new', workspaceId: 'ws1' }))
+    cancelled.deliver('task-c', 's-cancel', 'msg-c', '1970-01-01T00:00:01.100Z')
+    let cancelEntered: () => void = () => undefined
+    const cancelStarted = new Promise<void>((resolve) => {
+      cancelEntered = resolve
+    })
+    vi.spyOn(cancelled.host, 'sessionBinding').mockImplementationOnce(async () => {
+      cancelEntered()
+      return await new Promise<never>(() => undefined)
+    })
+    const abort = new AbortController()
+    const waiting = cancelled.runtime.onPreStep(
+      {
+        agent: { id: 's-cancel' },
+        messages: [message('msg-c', ['task-c'])],
+        signal: abort.signal,
+      },
+      async () => ({ kind: 'enter', messages: [message('msg-c', ['task-c'])] }),
+    )
+    await cancelStarted
+    abort.abort()
+    await waiting
+    expect(cancelled.authority.getGrant('s-cancel')).toBeUndefined()
+
+    const delayed = makeHarness({ receiptTimeoutMs: 10 })
+    delayed.session('s-slow', 1_500)
+    delayed.task('task-s', { kind: 'new', create: { workspaceId: 'ws1' } })
+    delayed.authority.setPolicy(policy('task-s', { kind: 'new', workspaceId: 'ws1' }))
+    delayed.deliver('task-s', 's-slow', 'msg-s', '1970-01-01T00:00:01.100Z')
+    let resolveView: (value: unknown) => void = () => undefined
+    vi.spyOn(delayed.schedule, 'view').mockImplementationOnce(
+      async () =>
+        await new Promise<unknown>((resolve) => {
+          resolveView = resolve
+        }),
+    )
+    const before = Date.now()
+    await delayed.runtime.onPreStep(
+      { agent: { id: 's-slow' }, messages: [message('msg-s', ['task-s'])] },
+      async () => ({ kind: 'enter', messages: [message('msg-s', ['task-s'])] }),
+    )
+    expect(Date.now() - before).toBeLessThan(200)
+    expect(delayed.authority.getGrant('s-slow')).toBeUndefined()
+    resolveView({ id: 'task-s', target: { kind: 'new', create: { workspaceId: 'ws1' } } })
   })
 
   it('binds a fresh new-target delivery only after receipt confirmation and rejects forged/user text', async () => {

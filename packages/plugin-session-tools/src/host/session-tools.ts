@@ -16,6 +16,17 @@ const DEFAULT_WAIT_MS = 30_000
 const MAX_WAIT_MS = 300_000
 const DEFAULT_EVENT_LIMIT = 100
 const MAX_EVENT_LIMIT = 500
+const MAX_ANSWER_CHARS = 8_000
+const MAX_EVENT_CHARS = 64 * 1024
+const MAX_STRING_CHARS = 4_000
+const DEFINITE_CREATE_REFUSALS = new Set([
+  'workspace/not-found',
+  'workspace-not-found',
+  'gateway/bad-request',
+  'invalid-request',
+  'agent-preset/conflict',
+  'session/conflict',
+])
 
 interface RawEvent {
   readonly seq?: unknown
@@ -166,13 +177,52 @@ function requestIdOrGenerated(value: unknown): string {
   return value
 }
 
-function sanitizeEvent(event: RawEvent): Record<string, unknown> | undefined {
+interface BoundState {
+  remaining: number
+  truncated: boolean
+}
+
+function boundValue(value: unknown, state: BoundState, depth = 0): unknown {
+  if (typeof value === 'string') {
+    if (state.remaining <= 0) {
+      state.truncated = true
+      return undefined
+    }
+    const limit = Math.min(MAX_STRING_CHARS, state.remaining)
+    if (value.length > limit) {
+      state.truncated = true
+      state.remaining -= limit
+      return `${value.slice(0, limit)}…[truncated]`
+    }
+    state.remaining -= value.length
+    return value
+  }
+  if (depth >= 8) {
+    state.truncated = true
+    return undefined
+  }
+  if (Array.isArray(value)) return value.map((item) => boundValue(item, state, depth + 1))
+  if (isRecord(value)) {
+    const result: Record<string, unknown> = {}
+    for (const [key, item] of Object.entries(value)) {
+      const bounded = boundValue(item, state, depth + 1)
+      if (bounded !== undefined) result[key] = bounded
+    }
+    return result
+  }
+  return value
+}
+
+function sanitizeEvent(
+  event: RawEvent,
+  state: BoundState = { remaining: MAX_EVENT_CHARS, truncated: false },
+): Record<string, unknown> | undefined {
   if (typeof event.seq !== 'number' || typeof event.type !== 'string') return undefined
   return {
     seq: event.seq,
     type: event.type,
     ...(typeof event.time === 'number' ? { time: event.time } : {}),
-    ...('data' in event ? { data: event.data } : {}),
+    ...('data' in event ? { data: boundValue(event.data, state) } : {}),
     ...(event.surfaceOp === undefined ? {} : { surfaceOp: event.surfaceOp }),
     ...(event.sourceEventSeqs === undefined ? {} : { sourceEventSeqs: event.sourceEventSeqs }),
     ...(event.ignorable === true ? { ignorable: true } : {}),
@@ -198,7 +248,8 @@ function completionEvidence(
   events: readonly RawEvent[],
   afterSeq: number,
   promptRequestId: string,
-): { readonly completed: boolean; readonly answer: string } {
+  maxMessages: number,
+): { readonly completed: boolean; readonly answer: string; readonly truncated: boolean } {
   const ordered = events
     .filter(
       (event): event is RawEvent & { readonly seq: number; readonly type: string } =>
@@ -239,13 +290,21 @@ function completionEvidence(
       break
     }
   }
-  if (endSeq === undefined || promptSeq === undefined) return { completed: false, answer: '' }
-  const answer = ordered
+  if (endSeq === undefined || promptSeq === undefined) {
+    return { completed: false, answer: '', truncated: false }
+  }
+  const texts = ordered
     .filter((event) => event.seq > promptSeq && event.seq < endSeq)
     .map((event) => assistantText(event))
     .filter((text): text is string => text !== undefined)
-    .join('\n\n')
-  return { completed: true, answer }
+  const boundedMessages = texts.slice(-maxMessages)
+  let truncated = boundedMessages.length < texts.length
+  let answer = boundedMessages.join('\n\n')
+  if (answer.length > MAX_ANSWER_CHARS) {
+    truncated = true
+    answer = `${answer.slice(0, MAX_ANSWER_CHARS)}…[truncated]`
+  }
+  return { completed: true, answer, truncated }
 }
 
 export class SessionToolsHost implements RootSessionToolsService {
@@ -316,19 +375,32 @@ export class SessionToolsHost implements RootSessionToolsService {
     )
     if (childIds.size === 0) return 0
     const controller = this.controller()
-    if (controller?.list === undefined) return childIds.size
-    try {
-      const listed = await controller.list({})
-      if (!Array.isArray(listed.items)) return childIds.size
-      return listed.items.filter(
-        (item) =>
-          typeof item.sessionId === 'string' &&
-          childIds.has(item.sessionId) &&
-          item.running === true,
-      ).length
-    } catch {
-      return childIds.size
+    const live = new Set<string>()
+    let observed = false
+    if (controller?.list !== undefined) {
+      try {
+        const listed = await controller.list({})
+        if (Array.isArray(listed.items)) {
+          observed = true
+          for (const item of listed.items) {
+            if (typeof item.sessionId === 'string') live.add(item.sessionId)
+          }
+        }
+      } catch {
+        observed = false
+      }
     }
+    const sessions = this.sessions()
+    if (sessions?.get !== undefined) {
+      observed = true
+      for (const sessionId of childIds) {
+        if (sessions.get(sessionId) !== undefined) live.add(sessionId)
+      }
+    }
+    if (!observed) return childIds.size
+    let active = 0
+    for (const sessionId of childIds) if (live.has(sessionId)) active += 1
+    return active
   }
 
   async sessionBinding(sessionId: string): Promise<
@@ -337,6 +409,7 @@ export class SessionToolsHost implements RootSessionToolsService {
         readonly createdAt: number
         readonly cwd?: string
         readonly workspaceId?: string
+        readonly agentPreset?: string
       }
     | undefined
   > {
@@ -353,6 +426,10 @@ export class SessionToolsHost implements RootSessionToolsService {
     }
     if (header === undefined || typeof header.createdAt !== 'number') return undefined
     const cwd = typeof header.cwd === 'string' ? header.cwd : undefined
+    const agentPreset =
+      typeof header.agentPreset === 'string' && header.agentPreset.trim() !== ''
+        ? header.agentPreset.trim()
+        : undefined
     let workspaceId: string | undefined
     try {
       workspaceId = this.workspaceRegistry()?.resolveBySession?.(sessionId)?.id
@@ -373,6 +450,7 @@ export class SessionToolsHost implements RootSessionToolsService {
       createdAt: header.createdAt,
       ...(cwd === undefined ? {} : { cwd }),
       ...(workspaceId === undefined ? {} : { workspaceId }),
+      ...(agentPreset === undefined ? {} : { agentPreset }),
     }
   }
 
@@ -552,11 +630,16 @@ export class SessionToolsHost implements RootSessionToolsService {
               : {
                   callerGrant: {
                     campaign: grant.campaign,
+                    taskId: grant.taskId,
                     remainingDepth: grant.remainingDepth,
                     operations: grant.operations,
                     allowedNodeIds: grant.allowedNodeIds,
                     allowedWorkspaceIds: grant.allowedWorkspaceIds,
+                    maxActiveChildren: grant.maxActiveChildren,
+                    maxTotalSpawns: grant.maxTotalSpawns,
+                    maxSpawnsPerMinute: grant.maxSpawnsPerMinute,
                     expiresAt: grant.expiresAt,
+                    foreignSessionIds: grant.foreignSessionIds,
                     childPolicy: grant.childPolicy,
                   },
                 }),
@@ -641,18 +724,40 @@ export class SessionToolsHost implements RootSessionToolsService {
         ...(agentPreset === undefined ? {} : { agentPreset }),
       })
     } catch (error) {
-      if (uncertain(error)) {
+      const code = codeOf(error, 'create-refused')
+      if (uncertain(error) || !DEFINITE_CREATE_REFUSALS.has(code)) {
         return this.authority.completeSpawn(input.requestId, {
           outcome: 'unknown',
-          code: 'delivery-unknown',
+          code: code === 'create-refused' ? 'delivery-unknown' : code,
+          message: messageOf(error, 'root session creation outcome is unknown'),
+        })
+      }
+      if (await this.sessionExists(reservation.sessionId)) {
+        return this.authority.completeSpawn(input.requestId, {
+          outcome: 'unknown',
+          code: 'create-unknown',
           message: messageOf(error, 'root session creation outcome is unknown'),
         })
       }
       return this.authority.completeSpawn(input.requestId, {
         outcome: 'refused',
-        code: codeOf(error, 'create-refused'),
+        code,
         message: messageOf(error, 'root session creation failed'),
       })
+    }
+  }
+
+  private async sessionExists(sessionId: string): Promise<boolean> {
+    if (this.sessions()?.get?.(sessionId) !== undefined) return true
+    const controller = this.controller()
+    if (controller?.list === undefined) return false
+    try {
+      const listed = await controller.list({})
+      return (
+        Array.isArray(listed.items) && listed.items.some((item) => item.sessionId === sessionId)
+      )
+    } catch {
+      return false
     }
   }
 
@@ -722,11 +827,15 @@ export class SessionToolsHost implements RootSessionToolsService {
       )
     }
     const events = await this.readEvents(sessionId)
-    const cursorBeforePrompt = events.reduce(
+    const currentCursor = events.reduce(
       (max, event) => (typeof event.seq === 'number' && event.seq > max ? event.seq : max),
       0,
     )
-    this.promptBaselines.set(`${sessionId}\u0000${requestId}`, cursorBeforePrompt)
+    const baselineKey = `${sessionId}\u0000${requestId}`
+    if (!this.promptBaselines.has(baselineKey)) {
+      this.promptBaselines.set(baselineKey, currentCursor)
+    }
+    const cursorBeforePrompt = this.promptBaselines.get(baselineKey) as number
     try {
       const result = await controller.prompt(
         {
@@ -894,12 +1003,17 @@ export class SessionToolsHost implements RootSessionToolsService {
     } catch (error) {
       if (uncertain(error)) {
         const events = await this.readEvents(sessionId)
+        const freshAll = events.filter(
+          (event): event is RawEvent & { readonly seq: number } =>
+            typeof event.seq === 'number' && event.seq > afterSeq,
+        )
         const fresh = events
           .filter(
             (event): event is RawEvent & { readonly seq: number } =>
               typeof event.seq === 'number' && event.seq > afterSeq,
           )
           .slice(0, limit)
+        const boundState: BoundState = { remaining: MAX_EVENT_CHARS, truncated: false }
         return {
           requestId: promptRequestId,
           sessionId,
@@ -913,10 +1027,10 @@ export class SessionToolsHost implements RootSessionToolsService {
           },
           answer: '',
           events: fresh
-            .map(sanitizeEvent)
+            .map((event) => sanitizeEvent(event, boundState))
             .filter((event): event is Record<string, unknown> => event !== undefined),
           cursor: fresh.at(-1)?.seq ?? afterSeq,
-          truncated: false,
+          truncated: freshAll.length > fresh.length || boundState.truncated,
         }
       }
       throw new SessionToolsError(
@@ -935,13 +1049,14 @@ export class SessionToolsHost implements RootSessionToolsService {
     const queue = Array.isArray(rawState?.queue) ? rawState.queue : []
     const queuedPrompt = queue.some((item) => isRecord(item) && item.rpcId === promptRequestId)
     const events = await this.readEvents(sessionId)
-    const evidence = completionEvidence(events, afterSeq, promptRequestId)
+    const evidence = completionEvidence(events, afterSeq, promptRequestId, maxMessages)
     const freshAll = events.filter(
       (event): event is RawEvent & { readonly seq: number } =>
         typeof event.seq === 'number' && event.seq > afterSeq,
     )
     const fresh = freshAll.slice(0, limit)
     const cursor = fresh.at(-1)?.seq ?? afterSeq
+    const boundState: BoundState = { remaining: MAX_EVENT_CHARS, truncated: false }
     const state = {
       active: rawState?.active === true,
       running: rawState?.running === true,
@@ -955,10 +1070,10 @@ export class SessionToolsHost implements RootSessionToolsService {
       state,
       answer: evidence.answer,
       events: fresh
-        .map((event) => sanitizeEvent(event))
+        .map((event) => sanitizeEvent(event, boundState))
         .filter((event): event is Record<string, unknown> => event !== undefined),
       cursor,
-      truncated: freshAll.length > fresh.length,
+      truncated: freshAll.length > fresh.length || evidence.truncated || boundState.truncated,
     }
     if (pendingInput.length > 0 || waitResult.reason === 'input-required') {
       return { ...base, reason: 'input-required' }

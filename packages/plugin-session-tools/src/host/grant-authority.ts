@@ -146,27 +146,26 @@ function normalizeLimits(
     )
   }
   const rate = value.maxSpawnsPerMinute
-  if (rate !== undefined && !positiveInteger(rate)) {
+  if (!positiveInteger(rate)) {
     throw invalid(`${label}.maxSpawnsPerMinute must be a positive integer`)
   }
   const expiresAt = value.expiresAt
-  if (
-    expiresAt !== undefined &&
-    (!positiveInteger(expiresAt) || (requireFutureExpiry && expiresAt <= now))
-  ) {
+  if (!positiveInteger(expiresAt) || (requireFutureExpiry && expiresAt <= now)) {
     throw invalid(`${label}.expiresAt must be a future epoch millisecond`)
   }
   const allowedNodeIds = stringList(value.allowedNodeIds, `${label}.allowedNodeIds`)
   const allowedWorkspaceIds = stringList(value.allowedWorkspaceIds, `${label}.allowedWorkspaceIds`)
+  if (allowedNodeIds === undefined) throw invalid(`${label}.allowedNodeIds is required`)
+  if (allowedWorkspaceIds === undefined) throw invalid(`${label}.allowedWorkspaceIds is required`)
   return {
     operations: operations(value.operations, `${label}.operations`),
-    ...(allowedNodeIds === undefined ? {} : { allowedNodeIds }),
-    ...(allowedWorkspaceIds === undefined ? {} : { allowedWorkspaceIds }),
+    allowedNodeIds,
+    allowedWorkspaceIds,
     maxActiveChildren,
     maxTotalSpawns,
-    ...(rate === undefined ? {} : { maxSpawnsPerMinute: rate }),
+    maxSpawnsPerMinute: rate,
     remainingDepth,
-    ...(expiresAt === undefined ? {} : { expiresAt }),
+    expiresAt,
   }
 }
 
@@ -177,33 +176,20 @@ function normalizeChildPolicy(
   now: number,
 ): NormalizedChildPolicy {
   if (!isRecord(value)) throw invalid(`${label} must be an object`)
-  const rawExpiry = value.expiresAt
-  // Inherit the parent's expiry when the child does not name an earlier one.
-  const candidate: Record<string, unknown> =
-    parent.expiresAt !== undefined && rawExpiry === undefined
-      ? { ...value, expiresAt: parent.expiresAt }
-      : value
-  const normalized = normalizeLimits(candidate, label, false, now)
+  const normalized = normalizeLimits(value, label, false, now)
   const expiry = normalized.expiresAt
-  if (expiry !== undefined && expiry <= now)
-    throw invalid(`${label}.expiresAt must be in the future`)
-  if (parent.expiresAt !== undefined && (expiry === undefined || expiry > parent.expiresAt)) {
+  if (expiry <= now) throw invalid(`${label}.expiresAt must be in the future`)
+  if (expiry > parent.expiresAt) {
     throw invalid(`${label}.expiresAt must not exceed the parent expiry`)
   }
   if (parent.remainingDepth === 0 || normalized.remainingDepth > parent.remainingDepth - 1) {
     throw invalid(`${label}.remainingDepth must be at most parent remainingDepth minus one`)
   }
-  if (parent.allowedNodeIds !== undefined) {
-    const child = normalized.allowedNodeIds
-    if (child === undefined || child.some((item) => !parent.allowedNodeIds?.includes(item))) {
-      throw invalid(`${label}.allowedNodeIds must be a subset of the parent scope`)
-    }
+  if (normalized.allowedNodeIds.some((item) => !parent.allowedNodeIds.includes(item))) {
+    throw invalid(`${label}.allowedNodeIds must be a subset of the parent scope`)
   }
-  if (parent.allowedWorkspaceIds !== undefined) {
-    const child = normalized.allowedWorkspaceIds
-    if (child === undefined || child.some((item) => !parent.allowedWorkspaceIds?.includes(item))) {
-      throw invalid(`${label}.allowedWorkspaceIds must be a subset of the parent scope`)
-    }
+  if (normalized.allowedWorkspaceIds.some((item) => !parent.allowedWorkspaceIds.includes(item))) {
+    throw invalid(`${label}.allowedWorkspaceIds must be a subset of the parent scope`)
   }
   if (normalized.operations.some((item) => !parent.operations.includes(item))) {
     throw invalid(`${label}.operations must be a subset of the parent operations`)
@@ -214,17 +200,13 @@ function normalizeChildPolicy(
   if (normalized.maxTotalSpawns > parent.maxTotalSpawns) {
     throw invalid(`${label}.maxTotalSpawns must not exceed the parent limit`)
   }
-  if (
-    parent.maxSpawnsPerMinute !== undefined &&
-    (normalized.maxSpawnsPerMinute === undefined ||
-      normalized.maxSpawnsPerMinute > parent.maxSpawnsPerMinute)
-  ) {
+  if (normalized.maxSpawnsPerMinute > parent.maxSpawnsPerMinute) {
     throw invalid(`${label}.maxSpawnsPerMinute must not exceed the parent rate limit`)
   }
   const childPolicy =
-    candidate.childPolicy === undefined
+    value.childPolicy === undefined
       ? undefined
-      : normalizeChildPolicy(candidate.childPolicy, `${label}.childPolicy`, normalized, now)
+      : normalizeChildPolicy(value.childPolicy, `${label}.childPolicy`, normalized, now)
   return { ...normalized, ...(childPolicy === undefined ? {} : { childPolicy }) }
 }
 
@@ -262,11 +244,20 @@ function cloneChildPolicy(policy: NormalizedChildPolicy): ChildSpawnPolicy {
   return {
     ...limits,
     operations: [...limits.operations],
-    ...(limits.allowedNodeIds === undefined ? {} : { allowedNodeIds: [...limits.allowedNodeIds] }),
-    ...(limits.allowedWorkspaceIds === undefined
-      ? {}
-      : { allowedWorkspaceIds: [...limits.allowedWorkspaceIds] }),
+    allowedNodeIds: [...limits.allowedNodeIds],
+    allowedWorkspaceIds: [...limits.allowedWorkspaceIds],
     ...(childPolicy === undefined ? {} : { childPolicy: cloneChildPolicy(childPolicy) }),
+  }
+}
+
+function clampChildPolicy(policy: NormalizedChildPolicy, maxExpiry: number): NormalizedChildPolicy {
+  const expiresAt = Math.min(policy.expiresAt, maxExpiry)
+  return {
+    ...cloneChildPolicy(policy),
+    expiresAt,
+    ...(policy.childPolicy === undefined
+      ? {}
+      : { childPolicy: clampChildPolicy(policy.childPolicy, expiresAt) }),
   }
 }
 
@@ -275,10 +266,8 @@ function grantView(grant: GrantRecord, reservedSpawns: number): GrantView {
   return {
     ...limits,
     operations: [...limits.operations],
-    ...(limits.allowedNodeIds === undefined ? {} : { allowedNodeIds: [...limits.allowedNodeIds] }),
-    ...(limits.allowedWorkspaceIds === undefined
-      ? {}
-      : { allowedWorkspaceIds: [...limits.allowedWorkspaceIds] }),
+    allowedNodeIds: [...limits.allowedNodeIds],
+    allowedWorkspaceIds: [...limits.allowedWorkspaceIds],
     foreignSessionIds: [...grant.foreignSessionIds],
     ...(childPolicy === undefined ? {} : { childPolicy: cloneChildPolicy(childPolicy) }),
     totalSpawns,
@@ -291,10 +280,8 @@ function policyView(policy: PolicyRecord): AutomationPolicyView {
   return {
     ...rest,
     operations: [...rest.operations],
-    ...(rest.allowedNodeIds === undefined ? {} : { allowedNodeIds: [...rest.allowedNodeIds] }),
-    ...(rest.allowedWorkspaceIds === undefined
-      ? {}
-      : { allowedWorkspaceIds: [...rest.allowedWorkspaceIds] }),
+    allowedNodeIds: [...rest.allowedNodeIds],
+    allowedWorkspaceIds: [...rest.allowedWorkspaceIds],
     ...(rest.targetPin.kind === 'new_once'
       ? { targetPin: { ...rest.targetPin } }
       : { targetPin: { ...rest.targetPin } }),
@@ -471,10 +458,77 @@ export class SessionSpawnAuthority {
     if (grant.revoked) {
       throw new SessionToolsError('grant-revoked', 'the calling session grant was revoked')
     }
-    if (grant.expiresAt !== undefined && grant.expiresAt <= this.now()) {
+    const now = this.now()
+    if (grant.expiresAt <= now) {
       throw new SessionToolsError('grant-expired', 'the calling session grant expired')
     }
+    if (grant.taskId !== undefined && (grant.source === 'automation' || grant.source === 'child')) {
+      if (!this.guardActive) {
+        throw new SessionToolsError(
+          'schedule-guard-unavailable',
+          'the Schedule guard is inactive; Automation grants are unavailable',
+        )
+      }
+      if (this.policyStoreError !== undefined) {
+        throw new SessionToolsError(
+          this.policyStoreError,
+          'owner Automation policy state is unavailable',
+        )
+      }
+      const policy = this.policies.get(grant.taskId)
+      if (policy === undefined || policy.suspended) {
+        throw new SessionToolsError(
+          'policy-suspended',
+          'the Automation policy for this grant is not active',
+        )
+      }
+      if (policy.expiresAt <= now) {
+        throw new SessionToolsError('grant-expired', 'the Automation policy expired')
+      }
+    }
     return grant
+  }
+
+  private revokeGrantsForTask(taskId: string): void {
+    const affected = new Set<string>()
+    for (const [sessionId, grant] of this.grants) {
+      if (grant.taskId === taskId && (grant.source === 'automation' || grant.source === 'child')) {
+        affected.add(sessionId)
+      }
+    }
+    let changed = true
+    while (changed) {
+      changed = false
+      for (const [sessionId, grant] of this.grants) {
+        if (
+          grant.parentSessionId !== undefined &&
+          affected.has(grant.parentSessionId) &&
+          !affected.has(sessionId)
+        ) {
+          affected.add(sessionId)
+          changed = true
+        }
+      }
+    }
+    for (const sessionId of affected) {
+      const grant = this.grants.get(sessionId)
+      if (grant !== undefined && !grant.revoked) {
+        this.grants.set(sessionId, { ...grant, revoked: true })
+      }
+    }
+  }
+
+  private revokeAllAutomationGrants(): void {
+    const tasks = new Set<string>()
+    for (const grant of this.grants.values()) {
+      if (
+        grant.taskId !== undefined &&
+        (grant.source === 'automation' || grant.source === 'child')
+      ) {
+        tasks.add(grant.taskId)
+      }
+    }
+    for (const taskId of tasks) this.revokeGrantsForTask(taskId)
   }
 
   private reservedCount(callerSessionId: string): number {
@@ -613,8 +667,8 @@ export class SessionSpawnAuthority {
       throw new SessionToolsError('operation-not-allowed', 'grant does not allow spawn operations')
     }
     if (
-      (grant.allowedNodeIds !== undefined && !grant.allowedNodeIds.includes(nodeId)) ||
-      (grant.allowedWorkspaceIds !== undefined && !grant.allowedWorkspaceIds.includes(workspaceId))
+      !grant.allowedNodeIds.includes(nodeId) ||
+      !grant.allowedWorkspaceIds.includes(workspaceId)
     ) {
       throw new SessionToolsError(
         'target-not-allowed',
@@ -634,14 +688,19 @@ export class SessionSpawnAuthority {
     if (grant.totalSpawns >= grant.maxTotalSpawns) {
       throw new SessionToolsError('quota-exhausted', 'the total-spawn limit is exhausted')
     }
-    if (
-      grant.maxSpawnsPerMinute !== undefined &&
-      grant.spawnTimes.length >= grant.maxSpawnsPerMinute
-    ) {
+    if (grant.spawnTimes.length >= grant.maxSpawnsPerMinute) {
       throw new SessionToolsError('quota-exhausted', 'the spawn rate limit is exhausted')
     }
     const sessionId = `session-ts-${createHash('sha256')
-      .update(`session-tools:${input.requestId}`)
+      .update(
+        JSON.stringify([
+          'session-tools',
+          grant.profileId,
+          grant.instanceId,
+          callerSessionId,
+          input.requestId,
+        ]),
+      )
       .digest('hex')
       .slice(0, 24)}`
     const record: SpawnRequestRecord = {
@@ -711,15 +770,21 @@ export class SessionSpawnAuthority {
       }
       this.lineages.set(sessionId, lineage)
       let childCanSpawn = false
+      const childPolicy =
+        record.childPolicy !== undefined && grant !== undefined
+          ? clampChildPolicy(record.childPolicy, grant.expiresAt)
+          : undefined
       if (
-        record.childPolicy !== undefined &&
+        childPolicy !== undefined &&
         grant !== undefined &&
         !grant.revoked &&
         grant.remainingDepth > 0 &&
-        (grant.expiresAt === undefined || grant.expiresAt > now)
+        grant.expiresAt > now &&
+        childPolicy.expiresAt > now &&
+        childPolicy.remainingDepth <= grant.remainingDepth - 1
       ) {
         if (record.nodeId === 'local' && !this.grants.has(sessionId)) {
-          const child = record.childPolicy
+          const child = childPolicy
           const childGrant: GrantRecord = {
             sessionId,
             profileId: grant.profileId,
@@ -790,6 +855,7 @@ export class SessionSpawnAuthority {
       return
     }
     this.guardActive = false
+    this.revokeAllAutomationGrants()
     if (this.policyStoreError !== undefined) return
     let changed = false
     const previous = new Map(this.policies)
@@ -842,6 +908,7 @@ export class SessionSpawnAuthority {
       else this.policies.set(record.taskId, previous)
       throw error
     }
+    this.revokeGrantsForTask(record.taskId)
     return policyView(record)
   }
 
@@ -859,7 +926,7 @@ export class SessionSpawnAuthority {
       throw new SessionToolsError('policy-not-found', `Automation policy ${taskId} does not exist`)
     }
     const now = this.now()
-    if (policy.expiresAt !== undefined && policy.expiresAt <= now) {
+    if (policy.expiresAt <= now) {
       throw new SessionToolsError('policy-expired', 'the Automation policy already expired')
     }
     const updated: PolicyRecord = {
@@ -891,6 +958,7 @@ export class SessionSpawnAuthority {
       ...(reason === undefined ? {} : { suspendedReason: reason }),
     }
     this.policies.set(taskId, updated)
+    this.revokeGrantsForTask(taskId)
     // Keep the in-memory suspension when a durable write fails: the guard must
     // stay fail-closed until the state is repaired or reloaded.
     this.persistPolicies()
@@ -908,6 +976,7 @@ export class SessionSpawnAuthority {
       this.policies.set(taskId, policy)
       throw error
     }
+    this.revokeGrantsForTask(taskId)
     return true
   }
 
@@ -949,11 +1018,12 @@ export class SessionSpawnAuthority {
       }
     }
     const now = this.now()
-    if (policy.expiresAt !== undefined && policy.expiresAt <= now) return undefined
+    if (policy.expiresAt <= now) return undefined
     const ttlExpiry = now + policy.grantTtlMs
-    const expiresAt =
-      policy.expiresAt === undefined ? ttlExpiry : Math.min(ttlExpiry, policy.expiresAt)
+    const expiresAt = Math.min(ttlExpiry, policy.expiresAt)
     if (expiresAt <= now) return undefined
+    const childPolicy =
+      policy.childPolicy === undefined ? undefined : clampChildPolicy(policy.childPolicy, expiresAt)
     const grant: GrantRecord = {
       sessionId: request.sessionId,
       profileId: 'default',
@@ -963,17 +1033,13 @@ export class SessionSpawnAuthority {
       foreignSessionIds: [],
       source: 'automation',
       occurrenceKey: request.occurrenceKey,
-      ...(policy.childPolicy === undefined ? {} : { childPolicy: policy.childPolicy }),
+      ...(childPolicy === undefined ? {} : { childPolicy }),
       operations: policy.operations,
-      ...(policy.allowedNodeIds === undefined ? {} : { allowedNodeIds: policy.allowedNodeIds }),
-      ...(policy.allowedWorkspaceIds === undefined
-        ? {}
-        : { allowedWorkspaceIds: policy.allowedWorkspaceIds }),
+      allowedNodeIds: policy.allowedNodeIds,
+      allowedWorkspaceIds: policy.allowedWorkspaceIds,
       maxActiveChildren: policy.maxActiveChildren,
       maxTotalSpawns: policy.maxTotalSpawns,
-      ...(policy.maxSpawnsPerMinute === undefined
-        ? {}
-        : { maxSpawnsPerMinute: policy.maxSpawnsPerMinute }),
+      maxSpawnsPerMinute: policy.maxSpawnsPerMinute,
       remainingDepth: policy.remainingDepth,
       expiresAt,
       revoked: false,

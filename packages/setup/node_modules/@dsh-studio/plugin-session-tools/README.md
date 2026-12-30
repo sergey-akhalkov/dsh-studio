@@ -15,8 +15,10 @@ is no Client UI or CLI surface in this change.
   derived only from an owner-configured child policy and never widens the parent.
 - `sessionToolsHost` (`SessionToolsHost`) exposes `list`, `spawn`, `prompt`, `wait`, `stop`, and
   `sessionBinding`. Local spawn uses `sessionController.create` with an existing registered
-  workspace and a deterministic session id; arbitrary `cwd`, workspace mutation, and subagent
-  parentage are refused. Remote targets require the optional `remoteRootSessionTransport` Host
+  workspace and a deterministic session id namespaced by profile, instance, caller, and request id;
+  arbitrary `cwd`, workspace mutation, and subagent parentage are refused. Managed children count
+  against the active quota until their sessions are gone. Remote targets require the optional
+  `remoteRootSessionTransport` Host
   service; when it is absent, remote calls fail with `remote-unavailable` and never create a local
   fallback session.
 
@@ -59,15 +61,18 @@ include: `unauthenticated`, `invalid-request`, `invalid-response`, `grant-requir
 `grant-revoked`, `grant-expired`, `operation-not-allowed`, `target-not-allowed`, `quota-exhausted`,
 `request-id-conflict`, `not-session-owner`, `workspace-not-found`, `session-service-unavailable`,
 `remote-unavailable`, `create-refused`, `prompt-refused`, `stop-refused`, `delivery-unknown`,
-`policy-not-found`, `policy-expired`, `policy-state-corrupt`, `policy-state-persist-failed`, and
-`schedule-guard-unavailable`. Prompt text, events, and credentials are not logged.
+`policy-not-found`, `policy-expired`, `policy-suspended`, `policy-state-corrupt`,
+`policy-state-persist-failed`, and `schedule-guard-unavailable`. Prompt text, events, and
+credentials are not logged.
 
 ## Fail-closed lifecycle and scope
 
 Host restart drops all grants, queued reservations, and lineage; persisted Automation policies
 start suspended. Plugin unload removes tools and the pre-step listener, restores the Schedule
 wrapper, clears in-memory grants, and persists suspension when possible; no grant path remains
-while unloaded. Owner reapproval requires the guard active in the current loaded interval and
+while unloaded. Suspending a policy or losing guard coverage also revokes its outstanding
+Automation and descendant grants. Owner reapproval requires the guard active in the current loaded
+interval and
 records a new approval time, so older queued deliveries stay ineligible. Owner-facing Client/CLI
 grant and policy controls are deferred to a separate UX change; Remote agents board behavior, lead
 binding, workspace rules, and native UI are unchanged.

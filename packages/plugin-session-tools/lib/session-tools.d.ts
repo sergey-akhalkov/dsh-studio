@@ -126,6 +126,7 @@ export declare class SessionToolsHost implements RootSessionToolsService {
         readonly createdAt: number;
         readonly cwd?: string;
         readonly workspaceId?: string;
+        readonly agentPreset?: string;
     } | undefined>;
     list(callerSessionId: string, input?: {
         readonly nodeId?: string;
@@ -137,6 +138,7 @@ export declare class SessionToolsHost implements RootSessionToolsService {
         readonly requestId?: string;
     }, signal?: AbortSignal): Promise<SpawnOutcome>;
     private spawnOnce;
+    private sessionExists;
     prompt(callerSessionId: string, input: {
         readonly nodeId?: string;
         readonly sessionId: string;

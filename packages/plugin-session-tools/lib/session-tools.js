@@ -5,6 +5,17 @@ const DEFAULT_WAIT_MS = 30_000;
 const MAX_WAIT_MS = 300_000;
 const DEFAULT_EVENT_LIMIT = 100;
 const MAX_EVENT_LIMIT = 500;
+const MAX_ANSWER_CHARS = 8_000;
+const MAX_EVENT_CHARS = 64 * 1024;
+const MAX_STRING_CHARS = 4_000;
+const DEFINITE_CREATE_REFUSALS = new Set([
+    'workspace/not-found',
+    'workspace-not-found',
+    'gateway/bad-request',
+    'invalid-request',
+    'agent-preset/conflict',
+    'session/conflict',
+]);
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -43,14 +54,46 @@ function requestIdOrGenerated(value) {
     }
     return value;
 }
-function sanitizeEvent(event) {
+function boundValue(value, state, depth = 0) {
+    if (typeof value === 'string') {
+        if (state.remaining <= 0) {
+            state.truncated = true;
+            return undefined;
+        }
+        const limit = Math.min(MAX_STRING_CHARS, state.remaining);
+        if (value.length > limit) {
+            state.truncated = true;
+            state.remaining -= limit;
+            return `${value.slice(0, limit)}…[truncated]`;
+        }
+        state.remaining -= value.length;
+        return value;
+    }
+    if (depth >= 8) {
+        state.truncated = true;
+        return undefined;
+    }
+    if (Array.isArray(value))
+        return value.map((item) => boundValue(item, state, depth + 1));
+    if (isRecord(value)) {
+        const result = {};
+        for (const [key, item] of Object.entries(value)) {
+            const bounded = boundValue(item, state, depth + 1);
+            if (bounded !== undefined)
+                result[key] = bounded;
+        }
+        return result;
+    }
+    return value;
+}
+function sanitizeEvent(event, state = { remaining: MAX_EVENT_CHARS, truncated: false }) {
     if (typeof event.seq !== 'number' || typeof event.type !== 'string')
         return undefined;
     return {
         seq: event.seq,
         type: event.type,
         ...(typeof event.time === 'number' ? { time: event.time } : {}),
-        ...('data' in event ? { data: event.data } : {}),
+        ...('data' in event ? { data: boundValue(event.data, state) } : {}),
         ...(event.surfaceOp === undefined ? {} : { surfaceOp: event.surfaceOp }),
         ...(event.sourceEventSeqs === undefined ? {} : { sourceEventSeqs: event.sourceEventSeqs }),
         ...(event.ignorable === true ? { ignorable: true } : {}),
@@ -69,7 +112,7 @@ function assistantText(event) {
         .trim();
     return text === '' ? undefined : text;
 }
-function completionEvidence(events, afterSeq, promptRequestId) {
+function completionEvidence(events, afterSeq, promptRequestId, maxMessages) {
     const ordered = events
         .filter((event) => typeof event.seq === 'number' && typeof event.type === 'string')
         .toSorted((left, right) => left.seq - right.seq);
@@ -103,14 +146,21 @@ function completionEvidence(events, afterSeq, promptRequestId) {
             break;
         }
     }
-    if (endSeq === undefined || promptSeq === undefined)
-        return { completed: false, answer: '' };
-    const answer = ordered
+    if (endSeq === undefined || promptSeq === undefined) {
+        return { completed: false, answer: '', truncated: false };
+    }
+    const texts = ordered
         .filter((event) => event.seq > promptSeq && event.seq < endSeq)
         .map((event) => assistantText(event))
-        .filter((text) => text !== undefined)
-        .join('\n\n');
-    return { completed: true, answer };
+        .filter((text) => text !== undefined);
+    const boundedMessages = texts.slice(-maxMessages);
+    let truncated = boundedMessages.length < texts.length;
+    let answer = boundedMessages.join('\n\n');
+    if (answer.length > MAX_ANSWER_CHARS) {
+        truncated = true;
+        answer = `${answer.slice(0, MAX_ANSWER_CHARS)}…[truncated]`;
+    }
+    return { completed: true, answer, truncated };
 }
 export class SessionToolsHost {
     authority;
@@ -166,19 +216,38 @@ export class SessionToolsHost {
         if (childIds.size === 0)
             return 0;
         const controller = this.controller();
-        if (controller?.list === undefined)
-            return childIds.size;
-        try {
-            const listed = await controller.list({});
-            if (!Array.isArray(listed.items))
-                return childIds.size;
-            return listed.items.filter((item) => typeof item.sessionId === 'string' &&
-                childIds.has(item.sessionId) &&
-                item.running === true).length;
+        const live = new Set();
+        let observed = false;
+        if (controller?.list !== undefined) {
+            try {
+                const listed = await controller.list({});
+                if (Array.isArray(listed.items)) {
+                    observed = true;
+                    for (const item of listed.items) {
+                        if (typeof item.sessionId === 'string')
+                            live.add(item.sessionId);
+                    }
+                }
+            }
+            catch {
+                observed = false;
+            }
         }
-        catch {
-            return childIds.size;
+        const sessions = this.sessions();
+        if (sessions?.get !== undefined) {
+            observed = true;
+            for (const sessionId of childIds) {
+                if (sessions.get(sessionId) !== undefined)
+                    live.add(sessionId);
+            }
         }
+        if (!observed)
+            return childIds.size;
+        let active = 0;
+        for (const sessionId of childIds)
+            if (live.has(sessionId))
+                active += 1;
+        return active;
     }
     async sessionBinding(sessionId) {
         let header;
@@ -196,6 +265,9 @@ export class SessionToolsHost {
         if (header === undefined || typeof header.createdAt !== 'number')
             return undefined;
         const cwd = typeof header.cwd === 'string' ? header.cwd : undefined;
+        const agentPreset = typeof header.agentPreset === 'string' && header.agentPreset.trim() !== ''
+            ? header.agentPreset.trim()
+            : undefined;
         let workspaceId;
         try {
             workspaceId = this.workspaceRegistry()?.resolveBySession?.(sessionId)?.id;
@@ -214,6 +286,7 @@ export class SessionToolsHost {
             createdAt: header.createdAt,
             ...(cwd === undefined ? {} : { cwd }),
             ...(workspaceId === undefined ? {} : { workspaceId }),
+            ...(agentPreset === undefined ? {} : { agentPreset }),
         };
     }
     async list(callerSessionId, input = {}) {
@@ -359,11 +432,16 @@ export class SessionToolsHost {
                         : {
                             callerGrant: {
                                 campaign: grant.campaign,
+                                taskId: grant.taskId,
                                 remainingDepth: grant.remainingDepth,
                                 operations: grant.operations,
                                 allowedNodeIds: grant.allowedNodeIds,
                                 allowedWorkspaceIds: grant.allowedWorkspaceIds,
+                                maxActiveChildren: grant.maxActiveChildren,
+                                maxTotalSpawns: grant.maxTotalSpawns,
+                                maxSpawnsPerMinute: grant.maxSpawnsPerMinute,
                                 expiresAt: grant.expiresAt,
+                                foreignSessionIds: grant.foreignSessionIds,
                                 childPolicy: grant.childPolicy,
                             },
                         }),
@@ -444,18 +522,40 @@ export class SessionToolsHost {
             });
         }
         catch (error) {
-            if (uncertain(error)) {
+            const code = codeOf(error, 'create-refused');
+            if (uncertain(error) || !DEFINITE_CREATE_REFUSALS.has(code)) {
                 return this.authority.completeSpawn(input.requestId, {
                     outcome: 'unknown',
-                    code: 'delivery-unknown',
+                    code: code === 'create-refused' ? 'delivery-unknown' : code,
+                    message: messageOf(error, 'root session creation outcome is unknown'),
+                });
+            }
+            if (await this.sessionExists(reservation.sessionId)) {
+                return this.authority.completeSpawn(input.requestId, {
+                    outcome: 'unknown',
+                    code: 'create-unknown',
                     message: messageOf(error, 'root session creation outcome is unknown'),
                 });
             }
             return this.authority.completeSpawn(input.requestId, {
                 outcome: 'refused',
-                code: codeOf(error, 'create-refused'),
+                code,
                 message: messageOf(error, 'root session creation failed'),
             });
+        }
+    }
+    async sessionExists(sessionId) {
+        if (this.sessions()?.get?.(sessionId) !== undefined)
+            return true;
+        const controller = this.controller();
+        if (controller?.list === undefined)
+            return false;
+        try {
+            const listed = await controller.list({});
+            return (Array.isArray(listed.items) && listed.items.some((item) => item.sessionId === sessionId));
+        }
+        catch {
+            return false;
         }
     }
     async prompt(callerSessionId, input, signal) {
@@ -508,8 +608,12 @@ export class SessionToolsHost {
             throw new SessionToolsError('session-service-unavailable', 'the session controller cannot prompt');
         }
         const events = await this.readEvents(sessionId);
-        const cursorBeforePrompt = events.reduce((max, event) => (typeof event.seq === 'number' && event.seq > max ? event.seq : max), 0);
-        this.promptBaselines.set(`${sessionId}\u0000${requestId}`, cursorBeforePrompt);
+        const currentCursor = events.reduce((max, event) => (typeof event.seq === 'number' && event.seq > max ? event.seq : max), 0);
+        const baselineKey = `${sessionId}\u0000${requestId}`;
+        if (!this.promptBaselines.has(baselineKey)) {
+            this.promptBaselines.set(baselineKey, currentCursor);
+        }
+        const cursorBeforePrompt = this.promptBaselines.get(baselineKey);
         try {
             const result = await controller.prompt({
                 requestId,
@@ -642,9 +746,11 @@ export class SessionToolsHost {
         catch (error) {
             if (uncertain(error)) {
                 const events = await this.readEvents(sessionId);
+                const freshAll = events.filter((event) => typeof event.seq === 'number' && event.seq > afterSeq);
                 const fresh = events
                     .filter((event) => typeof event.seq === 'number' && event.seq > afterSeq)
                     .slice(0, limit);
+                const boundState = { remaining: MAX_EVENT_CHARS, truncated: false };
                 return {
                     requestId: promptRequestId,
                     sessionId,
@@ -658,10 +764,10 @@ export class SessionToolsHost {
                     },
                     answer: '',
                     events: fresh
-                        .map(sanitizeEvent)
+                        .map((event) => sanitizeEvent(event, boundState))
                         .filter((event) => event !== undefined),
                     cursor: fresh.at(-1)?.seq ?? afterSeq,
-                    truncated: false,
+                    truncated: freshAll.length > fresh.length || boundState.truncated,
                 };
             }
             throw new SessionToolsError(codeOf(error, 'session-service-unavailable'), messageOf(error, 'session wait failed'), { cause: error });
@@ -673,10 +779,11 @@ export class SessionToolsHost {
         const queue = Array.isArray(rawState?.queue) ? rawState.queue : [];
         const queuedPrompt = queue.some((item) => isRecord(item) && item.rpcId === promptRequestId);
         const events = await this.readEvents(sessionId);
-        const evidence = completionEvidence(events, afterSeq, promptRequestId);
+        const evidence = completionEvidence(events, afterSeq, promptRequestId, maxMessages);
         const freshAll = events.filter((event) => typeof event.seq === 'number' && event.seq > afterSeq);
         const fresh = freshAll.slice(0, limit);
         const cursor = fresh.at(-1)?.seq ?? afterSeq;
+        const boundState = { remaining: MAX_EVENT_CHARS, truncated: false };
         const state = {
             active: rawState?.active === true,
             running: rawState?.running === true,
@@ -690,10 +797,10 @@ export class SessionToolsHost {
             state,
             answer: evidence.answer,
             events: fresh
-                .map((event) => sanitizeEvent(event))
+                .map((event) => sanitizeEvent(event, boundState))
                 .filter((event) => event !== undefined),
             cursor,
-            truncated: freshAll.length > fresh.length,
+            truncated: freshAll.length > fresh.length || evidence.truncated || boundState.truncated,
         };
         if (pendingInput.length > 0 || waitResult.reason === 'input-required') {
             return { ...base, reason: 'input-required' };

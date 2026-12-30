@@ -5,7 +5,7 @@ import {
   rootSessionToolDefinitions,
   SessionToolsHost,
 } from '../../src/host/session-tools.js'
-import { ROOT_SESSION_OPERATIONS } from '../../src/host/types.js'
+import { type OwnerGrantRequest, ROOT_SESSION_OPERATIONS } from '../../src/host/types.js'
 
 function event(seq: number, type: string, data: unknown) {
   return {
@@ -47,7 +47,7 @@ function turnEvents(requestId: string, text = 'Hello'): unknown[] {
   ]
 }
 
-function makeHarness(options: { grant?: boolean } = {}) {
+function makeHarness(options: { grant?: boolean; overrides?: Partial<OwnerGrantRequest> } = {}) {
   let clock = 1_000
   const authority = new SessionSpawnAuthority({ now: () => clock })
   let waitHandler: (request: Record<string, unknown>) => Promise<unknown> = async () => ({
@@ -139,6 +139,7 @@ function makeHarness(options: { grant?: boolean } = {}) {
       remainingDepth: 0,
       expiresAt: 100_000,
       campaign: 'test',
+      ...options.overrides,
     })
   }
   return {
@@ -303,6 +304,71 @@ describe('SessionToolsHost', () => {
     expect(h.authority.lineageOf(spawned.sessionId)).toBeDefined()
   })
 
+  it('retains an unknown reservation after a post-create error and rolls back only definite pre-create refusals', async () => {
+    const unknown = makeHarness({ overrides: { maxTotalSpawns: 1 } })
+    unknown.controller.create.mockImplementationOnce(async (request: Record<string, unknown>) => {
+      const sessionId = String(request.sessionId)
+      unknown.sessionRecords.set(sessionId, {
+        header: { id: sessionId, createdAt: 1_000, cwd: '/work' },
+        events: [],
+        workspaceId: 'ws1',
+      })
+      unknown.workspaceBySession.set(sessionId, 'ws1')
+      throw Object.assign(new Error('session was created but attach failed'), {
+        code: 'session/workspace-attach-failed',
+      })
+    })
+    const uncertain = await unknown.host.spawn('caller', {
+      workspaceId: 'ws1',
+      requestId: 'attach-failed',
+    })
+    expect(uncertain).toMatchObject({ outcome: 'unknown', code: 'session/workspace-attach-failed' })
+    expect(unknown.authority.getGrant('caller')).toMatchObject({
+      totalSpawns: 1,
+      reservedSpawns: 1,
+    })
+    await expect(
+      unknown.host.spawn('caller', { workspaceId: 'ws1', requestId: 'attach-failed-2' }),
+    ).rejects.toMatchObject({ code: 'quota-exhausted' })
+
+    const refused = makeHarness({ overrides: { maxTotalSpawns: 1 } })
+    refused.controller.create.mockRejectedValueOnce(
+      Object.assign(new Error('workspace not found'), { code: 'workspace/not-found' }),
+    )
+    const definite = await refused.host.spawn('caller', {
+      workspaceId: 'ws1',
+      requestId: 'pre-create-refusal',
+    })
+    expect(definite).toMatchObject({ outcome: 'refused', code: 'workspace/not-found' })
+    expect(refused.authority.getGrant('caller')).toMatchObject({
+      totalSpawns: 0,
+      reservedSpawns: 0,
+    })
+    expect(
+      (
+        await refused.host.spawn('caller', {
+          workspaceId: 'ws1',
+          requestId: 'pre-create-refusal-2',
+        })
+      ).outcome,
+    ).toBe('accepted')
+  })
+
+  it('counts existing managed idle children against the active quota', async () => {
+    const h = makeHarness({ overrides: { maxActiveChildren: 1, maxTotalSpawns: 3 } })
+    expect(
+      (
+        await h.host.spawn('caller', {
+          workspaceId: 'ws1',
+          requestId: 'idle-child-1',
+        })
+      ).outcome,
+    ).toBe('accepted')
+    await expect(
+      h.host.spawn('caller', { workspaceId: 'ws1', requestId: 'idle-child-2' }),
+    ).rejects.toMatchObject({ code: 'quota-exhausted' })
+  })
+
   it('refuses ungranted children, foreign sessions, and unknown workspaces', async () => {
     const h = makeHarness()
     await expect(
@@ -445,6 +511,78 @@ describe('SessionToolsHost', () => {
       code: 'delivery-unknown',
       cursorBeforePrompt: 0,
     })
+  })
+
+  it('bounds answer messages and event data and preserves the first prompt baseline on retry', async () => {
+    const h = makeHarness()
+    const spawned = await h.host.spawn('caller', { workspaceId: 'ws1', requestId: 'spawn-bounded' })
+    const sessionId = spawned.sessionId
+    await h.host.prompt('caller', { sessionId, text: 'work', requestId: 'bounded-1' })
+    const longFirst = 'A'.repeat(10_001)
+    const longSecond = 'B'.repeat(10_001)
+    h.setEvents(sessionId, [
+      event(1, 'turn/start', { turn: 1 }),
+      event(2, 'user/message', {
+        id: 'u1',
+        content: [{ type: 'text', text: 'work' }],
+        source: { kind: 'user', rpcId: 'bounded-1' },
+      }),
+      event(3, 'assistant/message', {
+        turn: 1,
+        step: 1,
+        message: { content: [{ type: 'text', text: longFirst }] },
+      }),
+      event(4, 'assistant/message', {
+        turn: 1,
+        step: 2,
+        message: { content: [{ type: 'text', text: longSecond }] },
+      }),
+      event(5, 'turn/end', { turn: 1, reason: { kind: 'stop' } }),
+    ])
+    const waited = await h.host.wait('caller', {
+      sessionId,
+      promptRequestId: 'bounded-1',
+      afterSeq: 0,
+      timeoutMs: 1_000,
+      maxMessages: 1,
+      limit: 1,
+    })
+    expect(waited.reason).toBe('completed')
+    expect(waited.answer.startsWith('B')).toBe(true)
+    expect(waited.answer.length).toBeLessThanOrEqual(8_100)
+    expect(waited.answer).not.toContain(longFirst)
+    expect(waited.events).toHaveLength(1)
+    expect(JSON.stringify(waited.events[0]).length).toBeLessThan(12_000)
+    expect(waited.truncated).toBe(true)
+
+    await h.host.prompt('caller', { sessionId, text: 'retry', requestId: 'retry-1' })
+    h.setEvents(sessionId, [
+      event(6, 'turn/start', { turn: 2 }),
+      event(7, 'user/message', {
+        id: 'u-retry',
+        content: [{ type: 'text', text: 'retry' }],
+        source: { kind: 'user', rpcId: 'retry-1' },
+      }),
+      event(8, 'assistant/message', {
+        turn: 2,
+        step: 1,
+        message: { content: [{ type: 'text', text: 'Retried answer' }] },
+      }),
+      event(9, 'turn/end', { turn: 2, reason: { kind: 'stop' } }),
+    ])
+    const first = await h.host.wait('caller', {
+      sessionId,
+      promptRequestId: 'retry-1',
+      timeoutMs: 1_000,
+    })
+    expect(first).toMatchObject({ reason: 'completed', answer: 'Retried answer' })
+    await h.host.prompt('caller', { sessionId, text: 'retry', requestId: 'retry-1' })
+    const second = await h.host.wait('caller', {
+      sessionId,
+      promptRequestId: 'retry-1',
+      timeoutMs: 1_000,
+    })
+    expect(second).toMatchObject({ reason: 'completed', answer: 'Retried answer' })
   })
 
   it('registers tools with caller context validation and rejects arbitrary cwd or grant arguments', async () => {

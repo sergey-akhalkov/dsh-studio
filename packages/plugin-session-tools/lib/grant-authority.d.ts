@@ -18,6 +18,8 @@ export declare class SessionSpawnAuthority {
     private loadPolicies;
     private normalizedGrant;
     private activeGrant;
+    private revokeGrantsForTask;
+    private revokeAllAutomationGrants;
     private reservedCount;
     private viewOf;
     grant(input: OwnerGrantRequest): GrantView;

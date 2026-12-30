@@ -3,13 +3,13 @@ export type RootSessionOperation = (typeof ROOT_SESSION_OPERATIONS)[number];
 export declare const MAX_DELEGATION_DEPTH = 8;
 export interface SpawnLimits {
     readonly operations: readonly RootSessionOperation[];
-    readonly allowedNodeIds?: readonly string[];
-    readonly allowedWorkspaceIds?: readonly string[];
+    readonly allowedNodeIds: readonly string[];
+    readonly allowedWorkspaceIds: readonly string[];
     readonly maxActiveChildren: number;
     readonly maxTotalSpawns: number;
-    readonly maxSpawnsPerMinute?: number;
+    readonly maxSpawnsPerMinute: number;
     readonly remainingDepth: number;
-    readonly expiresAt?: number;
+    readonly expiresAt: number;
 }
 export interface ChildSpawnPolicy extends SpawnLimits {
     readonly childPolicy?: ChildSpawnPolicy;
