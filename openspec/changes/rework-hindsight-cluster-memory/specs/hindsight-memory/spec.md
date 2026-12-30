@@ -116,7 +116,7 @@ Before publication, owner acceptance SHALL pass against the release candidate in
 #### Scenario: Live runtime and full archive round-trip
 
 - **WHEN** the isolated Windows acceptance runs with the managed latest stable compatible Hindsight runtime and a real LLM key
-- **THEN** a session retains and a fresh session recalls memory, the published full generation restores into an empty profile with data, bank configuration, history, pages, and attachment bytes verified, embeddings rebuild, unfinished operations are not replayed, and unique documents merge without a manual queue
+- **THEN** a session retains memory, a stopped/restarted Harness reopens the durable standalone store and a fresh session recalls it, and the published full generation restores into an empty profile with data, bank configuration, history, pages, and attachment bytes verified, embeddings rebuild, unfinished operations are not replayed, and unique documents merge without a manual queue
 
 #### Scenario: Missing live prerequisite blocks release
 
@@ -225,12 +225,27 @@ The plugin SHALL prepare a private versioned Hindsight runtime with its own `uv`
 
 ### Requirement: Runtime activation and health supervision
 
-The active memory writer SHALL launch Hindsight with an isolated per-activation home and data directory, `HINDSIGHT_API_HOST=127.0.0.1`, a private port, idle timeout disabled, and upstream daemon auto-update disabled. Health MUST require matching `/version` and healthy `/health` with a connected database; consecutive failures restart with backoff; provider credential or quota errors MUST NOT cause restart loops; foreign listeners MUST NOT be stopped.
+Cluster writers SHALL launch Hindsight in a fresh isolated per-activation home/data directory. Standalone SHALL use one durable local store and reopen it after crash, Harness restart, or reboot without a Git remote. Every mode MUST bind loopback on a private port, disable idle timeout/upstream auto-update, require matching `/version` and healthy `/health` with connected database, and restart its own process with backoff; provider errors MUST NOT loop and foreign listeners MUST stay untouched.
 
-#### Scenario: Activation binds loopback and isolates data
+#### Scenario: Cluster activation binds loopback and isolates data
 
-- **WHEN** a writer activates Hindsight
+- **WHEN** a cluster writer activates Hindsight
 - **THEN** the process uses a new isolated instance directory and listens only on `127.0.0.1`
+
+#### Scenario: Standalone memory survives restart and crash
+
+- **WHEN** a standalone PC retains memory, its Harness or Hindsight process stops abruptly or is restarted, and the PC starts again without a Git remote
+- **THEN** Hindsight reopens and verifies the same durable standalone store before opening the gateway, and a fresh session recalls the retained memory
+
+#### Scenario: Standalone store is corrupt or unreadable
+
+- **WHEN** the durable standalone store is corrupt, locked, or unreadable at startup
+- **THEN** memory reports unavailable with cause and recovery guidance and does not silently create an empty replacement
+
+#### Scenario: Cluster activation never opens standalone data
+
+- **WHEN** a PC with an existing standalone store is configured as a cluster node
+- **THEN** cluster activation uses only its isolated activation directory and remote generation, the standalone store is preserved untouched and never merged or opened, and no quorum loss opens it as fallback
 
 #### Scenario: Health failure triggers bounded restart
 
@@ -283,12 +298,12 @@ Only the active memory writer SHALL run Hindsight. Every PC SHALL run a stable l
 
 ### Requirement: Standalone and configured cluster modes
 
-When Remote Agents is absent, disabled, or unconfigured, memory MAY run as a standalone local writer on that PC without requiring a Git remote. Once a cluster is configured, every PC MUST use the shared cluster memory policy and MUST NOT create independent local memory on quorum loss. Standalone MUST NOT be a fallback; a fresh configured cluster needs explicit owner-authorized first initialization before normal serving.
+When Remote Agents is absent, disabled, or unconfigured, memory MAY run standalone on that PC against its durable local store without requiring a Git remote. Once a cluster is configured, every PC MUST use shared cluster memory policy, MUST NOT create independent local memory on quorum loss, and MUST NOT open or merge the standalone store. Standalone MUST NOT be a fallback; a fresh configured cluster requires explicit owner-authorized first initialization.
 
 #### Scenario: Fresh profile without Remote Agents
 
 - **WHEN** the setup runs without a configured Remote Agents cluster
-- **THEN** memory runs locally as a standalone writer
+- **THEN** memory initializes the dedicated standalone store once and runs locally as a standalone writer
 
 #### Scenario: Standalone without a backup remote
 
@@ -298,7 +313,12 @@ When Remote Agents is absent, disabled, or unconfigured, memory MAY run as a sta
 #### Scenario: Cluster is configured
 
 - **WHEN** the PC joins or configures a Remote Agents cluster
-- **THEN** memory switches to the cluster writer and gateway policy
+- **THEN** memory switches to the cluster writer and gateway policy, leaves the standalone store preserved but detached, and never merges or automatically reopens it
+
+#### Scenario: Standalone restart and fresh session recall
+
+- **WHEN** a standalone writer stops and starts again without a Git remote
+- **THEN** it reopens the same durable store, reports local memory ready only after verification, and a fresh session recalls previously retained information
 
 #### Scenario: Fresh configured cluster has no generation
 
@@ -604,6 +624,11 @@ Hindsight SHALL replicate non-secret settings in namespace `hindsight-memory` ve
 - **WHEN** an update has an invalid remote URL, invalid branch, unsupported schedule, or non-positive timeout
 - **THEN** no field of the effective settings changes and no new revision is recorded
 
+#### Scenario: Credential-bearing remote URL is rejected without exposure
+
+- **WHEN** a remote URL contains a password or other userinfo (except literal `ssh://git@`), query such as a token, or fragment
+- **THEN** validation rejects it before any owner request or storage, and no credential part appears in owner confirmation, settings, Raft state, snapshots, or logs
+
 #### Scenario: Secret field is submitted as setting
 
 - **WHEN** an update includes an API key, Git token, or credential record in the Hindsight settings object
@@ -611,7 +636,7 @@ Hindsight SHALL replicate non-secret settings in namespace `hindsight-memory` ve
 
 #### Scenario: Machine-local values remain outside cluster state
 
-- **WHEN** runtime paths, activation home, mirror path, or private port are reported for a node
+- **WHEN** runtime paths, cluster activation home, durable standalone store, mirror path, or private port are reported for a node
 - **THEN** they stay local and are not present in the replicated Hindsight settings object
 
 #### Scenario: Stale revision does not overwrite newer settings
@@ -655,12 +680,17 @@ The plugin SHALL register a DSH Settings section labeled “Hindsight memory” 
 
 ### Requirement: Three-step cluster memory wizard
 
-For a configured cluster, setup and reconfiguration SHALL use a three-step Repository → Credentials → Initialize/Save wizard over a separate draft. Remote URL MUST be `https://`, `ssh://`, or `git@host:path`; branch and schedule MUST validate. Inline errors MUST keep displayed input, Back and credential detours MUST retain the draft, Cancel MUST restore saved values unchanged, and Continue MUST require both credentials Configured.
+For a configured cluster, setup and reconfiguration SHALL use a three-step Repository → Credentials → Initialize/Save wizard over a separate draft. URL MUST be only `https://host[:port]/path`, `ssh://git@host[:port]/path`, or `git@host:path` without embedded credentials, query, or fragment; branch and schedule MUST validate. Errors MUST keep displayed input, Back and credential detours MUST retain the draft, Cancel MUST restore saved values, and Continue MUST require both credentials Configured.
 
 #### Scenario: Invalid repository values stay in step one
 
-- **WHEN** the owner continues with an empty URL, an `http://` or `file://` URL, a local path, an empty or invalid Git branch, or an unsupported schedule
+- **WHEN** the owner continues with an empty URL, `http://`, `file://`, embedded credentials, query/fragment, a local path, an empty or invalid Git branch, or an unsupported schedule
 - **THEN** an inline error names the cause, the wizard stays on Repository, and the displayed value is retained rather than reverting to an older value
+
+#### Scenario: Credential-bearing URL never creates owner confirmation
+
+- **WHEN** the Repository URL contains a password, other forbidden userinfo, a query token, or a fragment
+- **THEN** validation fails before any owner ceremony or save begins, and the credential-bearing value is absent from owner summaries, stored settings, Raft, and logs
 
 #### Scenario: Back retains the draft while Cancel restores saved values
 

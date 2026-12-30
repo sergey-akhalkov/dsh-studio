@@ -760,7 +760,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
       <div class="field full">
         <label for="repo-url">Repository URL</label>
         <input id="repo-url" class="${repoInvalid}" type="text" value="${esc(state.draft.repo)}" autocomplete="off" spellcheck="false" aria-invalid="${state.fieldErrorField === 'repo' ? 'true' : 'false'}">
-        ${repoError || '<span class="field-hint">Private GitHub or OneDev remote. Use https://, ssh://, or git@host:path. Credentials come from DSH Credentials or Git Credential Manager.</span>'}
+        ${repoError || '<span class="field-hint">Private GitHub or OneDev remote. Use https://, ssh://git@host:path, or git@host:path without embedded credentials. Credentials come from DSH Credentials or Git Credential Manager.</span>'}
       </div>
       <div class="field">
         <label for="branch">Branch</label>
@@ -933,7 +933,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
     } else if (step === 1) {
       const repoInvalid = state.fieldErrorField === 'repo' ? ' invalid' : '';
       const branchInvalid = state.fieldErrorField === 'branch' ? ' invalid' : '';
-      const repoError = state.fieldErrorField === 'repo' ? `<span class="field-error" role="alert">${esc(state.fieldError)}</span>` : '<span class="field-hint">Private GitHub or OneDev remote. Use https://, ssh://, or git@host:path. Credentials come from DSH Credentials or Git Credential Manager.</span>';
+      const repoError = state.fieldErrorField === 'repo' ? `<span class="field-error" role="alert">${esc(state.fieldError)}</span>` : '<span class="field-hint">Private GitHub or OneDev remote. Use https://, ssh://git@host:path, or git@host:path without embedded credentials. Credentials come from DSH Credentials or Git Credential Manager.</span>';
       const branchError = state.fieldErrorField === 'branch' ? `<span class="field-error" role="alert">${esc(state.fieldError)}</span>` : '';
       const scheduleError = state.fieldErrorField === 'schedule' ? `<span class="field-error" role="alert">${esc(state.fieldError)}</span>` : '';
       panel = `<div class="wizard-panel">
@@ -1324,13 +1324,22 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
   }
 
   function isValidRemoteUrl(value) {
-    if (/^git@[^:\s]+:[^\s]+$/.test(value)) return true;
-    if (!/^(https:\/\/|ssh:\/\/)/.test(value)) return false;
+    if (/[\s\x00-\x1f\x7f]/.test(value) || value.includes('?') || value.includes('#')) return false;
+    if (/^git@[A-Za-z0-9.-]+:[A-Za-z0-9._~\/-]+$/.test(value)) return true;
+    if (value.startsWith('https://')) {
+      if (value.includes('@')) return false;
+      try {
+        const url = new URL(value);
+        return url.protocol === 'https:' && url.username === '' && url.password === '' && url.search === '' && url.hash === '' && url.hostname !== '' && url.pathname !== '' && url.pathname !== '/';
+      } catch {
+        return false;
+      }
+    }
+    if (!value.startsWith('ssh://git@')) return false;
+    if (value.slice('ssh://git@'.length).includes('@')) return false;
     try {
       const url = new URL(value);
-      if (!url.hostname || url.pathname === '/' || url.pathname === '') return false;
-      if (url.protocol === 'https:' && (url.username !== '' || url.password !== '')) return false;
-      return url.protocol === 'https:' || url.protocol === 'ssh:';
+      return url.protocol === 'ssh:' && url.username === 'git' && url.password === '' && url.search === '' && url.hash === '' && url.hostname !== '' && url.pathname !== '' && url.pathname !== '/';
     } catch {
       return false;
     }
@@ -1347,7 +1356,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
     const { repo, branch, schedule } = state.draft;
     if (repo.length === 0) return { field: 'repo', message: 'Enter a repository URL.' };
     if (!isValidRemoteUrl(repo)) {
-      return { field: 'repo', message: 'Use an https://, ssh://, or git@host:path repository URL. Local paths and file:// are not supported.' };
+      return { field: 'repo', message: 'Use an https://, ssh://, or git@host:path repository URL without embedded credentials, query, or fragment. Local paths and file:// are not supported.' };
     }
     if (branch.length === 0) return { field: 'branch', message: 'Enter a branch name.' };
     if (!isValidBranch(branch)) return { field: 'branch', message: 'Use a valid Git branch name without spaces, “..”, or a leading dash.' };
