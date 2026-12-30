@@ -2,13 +2,13 @@
 
 ## Purpose
 
-Defines how selected cluster capabilities, initially the Hindsight memory writer and the Telegram bridge Hub, remain available or yield authority across one-, two-, and three-voter clusters without changing Raft control-plane quorum.
+Defines how selected cluster capabilities, initially the Hindsight memory writer and the Telegram bridge Hub, remain available or yield authority across arbitrary voter counts without weakening Raft control-plane quorum.
 
 ## ADDED Requirements
 
-### Requirement: Voter-count capability ownership
+### Requirement: Capability ownership policy
 
-The cluster SHALL select capability ownership according to the configured voter count: a one-voter cluster operates on its single voter, a three-voter cluster requires a Raft majority, and a two-voter cluster may use timeout-based emergency ownership when its peer is absent. Worker-only nodes MUST NOT own a capability that requires voter authority.
+While a Raft majority exists, a capability owner SHALL follow the active Raft leader. A one-voter cluster SHALL operate directly. Each capability SHALL declare whether timeout-based emergency ownership is enabled and for which voter counts: Telegram Hub enables it for every count; Hindsight memory keeps direct one-voter operation, two-voter emergency, and strict Raft majority for three or more voters. Worker-only nodes MUST NOT own voter-authority capabilities.
 
 #### Scenario: Single voter operates alone
 
@@ -20,10 +20,15 @@ The cluster SHALL select capability ownership according to the configured voter 
 - **WHEN** a three-voter cluster has two reachable voters
 - **THEN** the Raft majority continues control-plane leadership and capability ownership follows the active Raft leader
 
-#### Scenario: Two-voter emergency ownership
+#### Scenario: Three-voter Telegram Hub uses emergency ownership
 
-- **WHEN** a two-voter cluster loses authenticated responses from the capability owner for longer than the configured timeout
-- **THEN** the remaining voter may activate the affected capability as an emergency owner
+- **WHEN** a three-or-more-voter Telegram bridge loses quorum and authenticated leader contact for longer than the configured timeout
+- **THEN** the available voter permitted by the Telegram Hub policy may activate emergency Hub ownership
+
+#### Scenario: Three-voter Hindsight memory keeps strict majority
+
+- **WHEN** a three-voter cluster has no Raft majority
+- **THEN** Hindsight memory does not activate emergency ownership without opt-in and waits for a Raft majority
 
 #### Scenario: Worker-only node cannot own a capability
 
@@ -32,26 +37,26 @@ The cluster SHALL select capability ownership according to the configured voter 
 
 ### Requirement: Timeout-based emergency activation
 
-In a two-voter cluster each voter SHALL measure authenticated contact with the other voter: a non-owner counts the owner's responses, the owner counts the other voter's responses; without any contact since startup the timeout starts at startup. After the configurable timeout (default five minutes) without contact, the surviving voter MAY activate emergency capability ownership. The timeout MUST NOT weaken Raft quorum, extend an active lease, or grant unrelated capabilities.
+Each multi-voter voter SHALL measure authenticated contact with the capability owner and peer voters, starting the timer at startup without contact. After the configurable timeout (default five minutes) a permitted voter MAY activate emergency ownership; the current Raft owner losing quorum stops control-plane authority immediately and waits the timeout. The timeout MUST NOT weaken Raft quorum or grant unrelated capabilities.
 
 #### Scenario: Absence timeout starts emergency activation
 
-- **WHEN** a two-voter cluster has no successful authenticated contact between its voters for longer than the timeout
-- **THEN** the remaining voter starts emergency capability preparation
+- **WHEN** a permitted multi-voter cluster has no successful authenticated contact between its voters or owner for longer than the timeout
+- **THEN** the available voter starts emergency capability preparation
 
 #### Scenario: Follower goes offline while the owner stays up
 
-- **WHEN** the follower of a two-voter cluster is unavailable and the current owner loses its Raft lease for longer than the timeout
-- **THEN** control-plane authority stops immediately and the surviving owner may activate emergency capability ownership only after the timeout
+- **WHEN** a follower is unavailable and the current owner loses its Raft lease for longer than the timeout
+- **THEN** control-plane authority stops immediately and the owner may activate emergency capability ownership only after the timeout
 
 #### Scenario: Cold start with one voter
 
-- **WHEN** one voter of a two-voter cluster starts with no authenticated peer contact
+- **WHEN** one voter of a permitted multi-voter cluster starts with no authenticated peer contact
 - **THEN** it waits the full timeout from startup before activating emergency capability ownership
 
 #### Scenario: Short outage stays normal
 
-- **WHEN** the owner responds again before the timeout expires
+- **WHEN** the owner or peers respond again before the timeout expires
 - **THEN** no emergency ownership is activated
 
 #### Scenario: Emergency owner still restores before serving
@@ -61,8 +66,18 @@ In a two-voter cluster each voter SHALL measure authenticated contact with the o
 
 #### Scenario: Emergency activation is capability-scoped
 
-- **WHEN** a node activates emergency memory ownership
+- **WHEN** a node activates emergency memory or Telegram Hub ownership
 - **THEN** it gains no authority to change membership, trust, owner devices, orchestration tasks, or lead sessions
+
+#### Scenario: Reachable voters select one emergency owner
+
+- **WHEN** several permitted voters in one connected reachable set have no Raft majority or owner contact after the timeout
+- **THEN** they select one emergency owner by deterministic fixed priority from the cluster roster with node-id tie-break, and lower-priority reachable voters yield before serving
+
+#### Scenario: Single available voter selects itself
+
+- **WHEN** only one permitted voter is available after the timeout
+- **THEN** it selects itself as emergency owner without waiting for an unreachable voter
 
 ### Requirement: Returning node checks for a newer owner
 
@@ -89,31 +104,36 @@ Emergency capability ownership SHALL remain separate from Raft active leadership
 
 #### Scenario: No quorum still blocks control-plane mutation
 
-- **WHEN** a two-voter cluster has an emergency memory writer but no voter majority
+- **WHEN** a cluster has an emergency capability owner but no voter majority
 - **THEN** membership, trust, owner-proof, and orchestration mutations remain refused
 
 #### Scenario: Quorum returns
 
-- **WHEN** both voters communicate again and Raft establishes an active leader
+- **WHEN** voters communicate again and Raft establishes an active leader
 - **THEN** control-plane authority returns to that leader and capability ownership follows the current owner rules
 
 ### Requirement: Partition divergence is explicit
 
-When two working voters cannot communicate, both MAY activate emergency ownership after the timeout because absence is indistinguishable from failure. The system MUST expose this state, MUST document the possibility of two memory writers or two Telegram Hubs, and MUST NOT claim single-owner safety for that case.
+Working voters that cannot communicate across partitions MAY each elect one emergency owner per connected component after the timeout. The system MUST expose this state, document concurrent owners, and MUST NOT claim single-owner safety. Returning yield resolves authority only after reconnection and does not prevent or undo operations during partition.
 
 #### Scenario: Symmetric partition
 
-- **WHEN** two voters are online but cannot reach each other for longer than the timeout
-- **THEN** both may report emergency ownership and the state is observable
+- **WHEN** working voters are online but cannot reach each other for longer than the timeout
+- **THEN** each isolated component may report one emergency owner and the state is observable
 
 #### Scenario: Reconnection resolves capability conflict
 
-- **WHEN** the two voters reconnect after emergency ownership on both sides
+- **WHEN** partitioned components reconnect after emergency ownership on each side
 - **THEN** memory follows the snapshot conflict rule and Telegram follows its durable journal reconciliation rule before one side yields
+
+#### Scenario: Returning yield does not undo concurrent effects
+
+- **WHEN** a former owner yields after reconnecting following a partition
+- **THEN** notifications or commands already executed during the partition remain external effects; duplicate notifications and conflicting state are reconciled by the capability rules and cannot be silently erased
 
 ### Requirement: Durable capability state before serving
 
-A capability using emergency ownership MUST durably record its local operations before exposing their effects, and MUST reconcile that record before yielding or resuming normal ownership. An operation with an unknown external outcome MUST NOT be repeated blindly during reconciliation.
+A capability using emergency ownership MUST durably record its local operations before exposing their effects, and MUST reconcile that record before yielding or resuming normal ownership. An operation with an unknown external outcome MUST NOT be repeated blindly during reconciliation unless the capability contract explicitly permits duplicates; target-owned commands MUST execute once and return their recorded outcome on replay.
 
 #### Scenario: Emergency owner crashes before reconciliation
 
@@ -125,31 +145,41 @@ A capability using emergency ownership MUST durably record its local operations 
 - **WHEN** a capability cannot durably stage its operations before serving
 - **THEN** it does not activate emergency ownership
 
+#### Scenario: Allowed notification retry
+
+- **WHEN** a Telegram notification has an unknown delivery outcome
+- **THEN** its stable journal item may be retried with a possible duplicate
+
+#### Scenario: Command replay returns recorded outcome
+
+- **WHEN** a target-owned command is delivered again after a leader change
+- **THEN** its executor returns the recorded outcome without executing the command a second time
+
 ### Requirement: Membership changes and voter count
 
-Voter membership changes MUST use the existing joint-consensus rules and MUST NOT be inferred from temporary absence or sleep. Adding, removing, or replacing voters MUST be coordinated while the required old and new majorities are reachable; the active voter count determines which ownership mode applies after the change commits.
+Voter membership changes MUST use the existing joint-consensus rules and MUST NOT be inferred from temporary absence or sleep. Adding, removing, or replacing voters MUST be coordinated while the required old and new majorities are reachable; the committed configuration and each capability's declared voter policy determine which ownership mode applies after the change commits.
 
 #### Scenario: One voter grows to two
 
 - **WHEN** a one-voter cluster adds a second voter
-- **THEN** the change requires the existing voter and the new voter, and the resulting two-voter cluster uses the two-voter timeout rule
+- **THEN** the change requires the existing voter and the new voter, and the resulting two-voter cluster uses the timeout rule where the capability enables it
 
 #### Scenario: Two voters grow to three
 
 - **WHEN** a two-voter cluster adds a third voter
-- **THEN** both existing voters must participate, and the resulting three-voter cluster uses strict majority ownership
+- **THEN** both existing voters must participate, and after commit each capability uses its declared three-voter policy
 
 #### Scenario: Three voters shrink to two
 
 - **WHEN** a three-voter cluster removes an unavailable third voter
-- **THEN** both remaining voters must participate, and the resulting two-voter cluster uses the timeout rule
+- **THEN** both remaining voters must participate, and the resulting two-voter cluster uses the timeout rule where the capability enables it
 
 #### Scenario: Sleeping PC does not remove a voter
 
 - **WHEN** a voter is temporarily offline or asleep
 - **THEN** its voter membership is not automatically removed
 
-#### Scenario: Disabling emergency mode for three voters
+#### Scenario: Worker-only node cannot activate emergency ownership
 
-- **WHEN** the cluster has three voters
-- **THEN** a node without a voter majority does not activate emergency capability ownership
+- **WHEN** a worker-only node is isolated from all voters
+- **THEN** it does not activate emergency capability ownership

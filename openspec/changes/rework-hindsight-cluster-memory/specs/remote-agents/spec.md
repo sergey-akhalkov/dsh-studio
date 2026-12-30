@@ -26,6 +26,35 @@ Remote Agents SHALL expose a narrow cluster service to other plugins with curren
 - **WHEN** a plugin uses the cluster service
 - **THEN** it receives no owner-device private key, signing capability, or cluster administrative authority
 
+### Requirement: Capability owner discovery and emergency selection
+
+The cluster service SHALL expose current capability owner and ownership epoch and route capability calls to the normal or emergency owner. Without quorum, reachable permitted voters SHALL exchange authenticated candidates and select one emergency owner per connected component by fixed roster priority; a single available voter selects itself. A returning node MUST resolve the owner before serving.
+
+#### Scenario: Normal quorum routes to the Raft leader
+
+- **WHEN** a Raft majority exists
+- **THEN** capability calls route to the active Raft leader as the normal owner
+
+#### Scenario: Connected voters select one emergency owner
+
+- **WHEN** several permitted voters are reachable without quorum after the configured timeout
+- **THEN** they select one emergency owner by fixed roster priority with node-id tie-break and route calls to it
+
+#### Scenario: Single available voter selects itself
+
+- **WHEN** only one permitted voter is reachable after the timeout
+- **THEN** it selects itself as emergency owner
+
+#### Scenario: Partition components disclose separate owners
+
+- **WHEN** trusted voters cannot reach each other across a network partition
+- **THEN** each connected component may expose its own emergency owner and the service reports that limitation
+
+#### Scenario: Unpaired peer cannot claim ownership
+
+- **WHEN** an unpaired, revoked, or identity-mismatched peer announces ownership or calls a capability method
+- **THEN** the service rejects it before changing owner state or routing the call
+
 ### Requirement: Owner approval broker for plugin capabilities
 
 Remote Agents SHALL expose an owner-approval broker for allowlisted plugin actions using enrolled owner devices and the existing system-browser WebAuthn ceremony. It MUST bind each single-use proof to cluster, action, target node, canonical payload hash, settings revision or operation nonce, and expiry. Plugins receive only ceremony handles and status and no signing capability; proof consumption MUST be durable and atomic with the authorized operation.

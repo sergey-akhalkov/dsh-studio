@@ -4,7 +4,7 @@
 
 ### Requirement: Telegram bridge compatibility through shared core
 
-The Telegram bridge SHALL use the shared mesh transport, leadership and node adapter while retaining its Hub state machine, topics, outbox and Telegram enrollment policy. Raft leader election and lease fencing stay unchanged for control-plane operations; two-voter emergency Hub ownership is the limited capability exception, and the shared core MUST NOT require Telegram credentials.
+The Telegram bridge SHALL use the shared mesh transport, leadership and node adapter while retaining its Hub state machine, topics, outbox and enrollment policy. Raft leader election and lease fencing stay unchanged for control-plane operations. Capability-scoped emergency Hub ownership after timeout at any voter count is the limited exception and grants no Raft authority; shared core MUST NOT require Telegram credentials.
 
 #### Scenario: Existing Telegram mesh behavior
 
@@ -18,5 +18,10 @@ The Telegram bridge SHALL use the shared mesh transport, leadership and node ada
 
 #### Scenario: Emergency Hub capability exception
 
-- **WHEN** a two-voter Telegram bridge activates an emergency Hub without a Raft majority
+- **WHEN** a Telegram bridge activates an emergency Hub without a Raft majority at any voter count
 - **THEN** shared-core quorum and lease fencing remain strict for control-plane operations and only the Telegram Hub capability uses the emergency ownership policy
+
+#### Scenario: Raft control-plane fencing stays strict
+
+- **WHEN** an emergency Hub owner attempts a membership, trust, owner-proof, or orchestration mutation without a Raft majority
+- **THEN** shared-core rejects the mutation
