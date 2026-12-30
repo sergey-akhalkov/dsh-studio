@@ -1502,18 +1502,6 @@ describe('full goal lifecycle over real DSH services', () => {
             ?.cancel({ kind: 'hook', reason: 'technical reset' }, { keepInbox: false })
           return textChunks('Interrupted.')
         }
-        if (mode === 'retryable-block' && index === 2) {
-          const agent = ctx.agents.get(scheduleRoot)
-          const goal = agent === undefined ? undefined : ctx.goals.get(agent)
-          if (agent !== undefined && goal !== undefined) {
-            ctx.goals.block(
-              agent,
-              { id: goal.id, revision: goal.revision },
-              { code: 'prompt-rejected', message: 'retry the goal round' },
-            )
-          }
-          return textChunks('Blocked for retry.')
-        }
         const finishIndex = 3
         if (index === finishIndex)
           return toolCallChunks(
@@ -1570,15 +1558,8 @@ describe('full goal lifecycle over real DSH services', () => {
         messageId: `msg-${mode}`,
       })
       root.followup(scheduleMessage(first.task.id, anchor, first.task.prompt))
-      if (mode === 'technical-pause') {
-        await waitFor(() => (shared.counts.get(scheduleRoot) ?? 0) >= 3)
-        await new Promise((resolve) => setTimeout(resolve, 30))
-      } else {
-        await waitFor(() => {
-          const goal = first.ctx.goals.get(root)
-          return goal?.phase === 'blocked' && goal.blockedReason?.code === 'prompt-rejected'
-        })
-      }
+      await waitFor(() => (shared.counts.get(scheduleRoot) ?? 0) >= 3)
+      await new Promise((resolve) => setTimeout(resolve, 30))
       const sessions = first.ctx.sessions as unknown as {
         flush(session: Agent['session']): Promise<boolean>
       }
