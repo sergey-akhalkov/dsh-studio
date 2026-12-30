@@ -163,9 +163,9 @@ $RegistryBundles = @('@deepseek-ai/dsh-subagent-codex')
 # commit, so a pin bump reinstalls; the package name comes from the profile
 # after the install, never from the spec.
 $GitBundles = @(
-  'github:alchaincyf/huashu-design#937113133ae446a69ea19d4ceed6cbd2ed3c7735',
+  'github:alchaincyf/huashu-design#186aea4961e30b8104580717fddaa034828336b8',
   'github:QingYunA/answer-me-with-html#0cb929d89232ab64a70c96620410f026a43b087a',
-  'github:chromoany/dsh-notify-me#7c76c685f199935f6740e4923e992036bc34a37c'
+  'github:chromoany/dsh-notify-me#d3f472ce0d35c4079846c3903223d7136f411237'
 )
 # END REPOSITORY METADATA
 
