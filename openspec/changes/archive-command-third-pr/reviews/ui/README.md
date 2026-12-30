@@ -1,0 +1,21 @@
+# Rendered Archive lifecycle evidence
+
+- **Change**: `archive-command-third-pr`
+- **UI source reviewed**: commit `6ffbbb9d1` (built from `4ae970567`; lanes PASS at `da300d475` and `3395b0ab9`).
+- **Scenario**: active change `archive-command-third-pr` with pending tasks (4/6, 66%) offers Apply and Archive; complete card `polish-openspec-change-cards` disables only Apply; activating Archive inserts `/openspec-archive-change archive-command-third-pr` into the composer without submitting; archived card `2026-11-11-archive-command-third-pr` is read-only with no Apply/Archive actions; the life line shows the neutral Done-Done copy for an archived schema-1 record from the historical two-PR cycle (merged plan PR, merged implementation PR, confirmed release, `sync: true`, archived folder; no third-PR field).
+- **Viewport**: 692px width (the right-sidebar width used in the previous OpenSpec evidence), 620px or per-state height as noted below.
+- **Themes**: dark (all states) and light (active, drafted and Done-Done).
+- **Method**: `archive-lifecycle.html` embeds the exact current `PANEL_CSS` template from `packages/plugin-openspec/src/client/index.tsx`, the installed host design tokens, `:focus-visible` rule and shipped `Button.module.css` rules (the same token/Button baseline as the previous `polish-openspec-change-cards` fixture), and DOM matching the current `RootView`, active/archived `ChangeCard` and `OpenSpecLifeLine` markup. The composer shell shows the literal draft produced by `archiveDraft(name)`; activation only switches the fixture to the drafted state, with no request or project write. The fixture uses synthetic data only (no session ids, tokens or workspace paths). Screenshots were captured with Microsoft Edge 159 headless at explicit window sizes; the live owner profile was not modified or restarted.
+- **Files**:
+  - `archive-lifecycle.html` — sanitized interactive fixture (`?state=active|drafted|archived|done&theme=dark|light`); clicking any enabled Archive action shows the drafted composer state.
+  - `active-pending-dark.png`, `active-pending-light.png` — 692×620; pending card + complete card + empty composer.
+  - `drafted-composer-dark.png`, `drafted-composer-light.png` — 692×620; literal `/openspec-archive-change archive-command-third-pr` composer draft, not submitted.
+  - `archived-readonly-dark.png` — 692×300; Archive segment card with no actions.
+  - `done-done-neutral-dark.png`, `done-done-neutral-light.png` — 692×560; archived card + life line showing `Done-Done: implementation is merged, release is confirmed, specs synced and the change archived.` without a PR count.
+
+## Comparison with the approved prototype
+
+- Reviewed `design/approved/index.html` and supporting screenshots `design/approved/states/panel-archive-action.png` and `panel-draft.png`.
+- **Aligned behavior and copy**: the panel offers Archive on an active change without mutating the project; the click produces the literal `/openspec-archive-change <name>` composer draft without submitting; a complete change keeps only the archive draft action; archived changes are read-only with no action; Done-Done uses the neutral confirmed-facts sentence from the approved prototype, so a historical two-PR schema-1 record stays truthful; no new palette, colors or spacing tokens were invented (all fixture styling uses the existing host tokens and `PANEL_CSS`).
+- **Accepted visual differences**: the approved prototype is an illustrative Russian desktop composition with custom prototype chrome, a rounded card and a demo composer; the shipped plugin is the native English OpenSpec right-sidebar panel using the existing compact change cards, native Button variants and the real OpenSpec life line. The prototype's illustrative `Archive…` label maps to the native `Archive` action that fills the draft immediately; the native panel has no separate confirmation modal because nothing is submitted.
+- **Gaps fixed during capture**: the first archived capture still rendered an inactive composer placeholder and an active-only caption beneath the read-only Archive segment; the fixture now omits the composer there so no implied action appears. Final captures were inspected for clipping, truncation and action visibility; pending, complete, archived and Done-Done states render without overflow at 692px in both themes.
