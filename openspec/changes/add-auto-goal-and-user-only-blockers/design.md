@@ -10,7 +10,8 @@ Verified contracts in the installed target:
 - `@deepseek-ai/dsh-goal-round-driver` starts a round only when the agent is idle and the current goal is `active` and `armed`. A completed turn does not itself mean the task is complete.
 - `session/event` delivers a committed `user/message`. A direct human message carries `source.kind === 'user'`; goal rounds, notices, subagent traffic, runtime context, and skill invocations carry other sources or are filtered by the root-session check. Native slash commands append `command/run` and `command/done`, not `user/message`.
 - `@deepseek-ai/dsh-session-store` refuses `session.append()` while another append is being published (`publicationEntry()` sets `appending` around the observer call). A Goal Service mutation inside a `session/event` listener therefore throws instead of committing.
-- `@deepseek-ai/dsh-agent-loop` invokes the `agent/pre-step` waterfall after claiming the step messages and before the model request, outside that append publication. The payload includes the claimed `messages`, exact `agent`, turn, step, and abort signal.
+- `@deepseek-ai/dsh-agent-loop` runs `agent/pre-step` before `step/start` and before `user/message` is appended. A downstream listener can reject the step or remove the direct message; those cases publish no `user/message` and never reach a model request. An accepted step appends `user/message` and then calls `llm.stream(request)`.
+- `@deepseek-ai/dsh-llm` exposes the `llm/stream` waterfall at request dispatch; a loop-built `GenerateOptions` carries `sessionId`, and the waterfall wraps the adapter call after the step's `user/message` append. `plugin-loop-guard` already uses this hook pattern.
 - `plugin-goal-loop` already has an `onSessionEvent` listener for goal-round diagnostics and a tool pre-execute gate for `update_goal` with `action: "blocked"` that can commit a user-only stop as `validated-stop` before the model tool runs.
 
 No new goal service, round driver, durable schema, or upstream DSH change is required.
@@ -19,7 +20,7 @@ No new goal service, round driver, durable schema, or upstream DSH change is req
 
 **Goals:**
 
-- Deterministically ensure a direct root user message leaves an active, armed native goal when no explicit owner control forbids it.
+- Deterministically ensure a published direct root user message leaves an active, armed native goal when no explicit owner control forbids it.
 - Preserve the user's original objective while allowing the current agent to reconcile genuine scope changes in the same turn.
 - Enforce one meaning of "blocker" across goal validation, always-active guidance, OpenSpec guidance, and active prompt assets.
 - Prevent an agent tool call from reopening a validated user-only stop without a direct human message that actually resolves the dependency.
@@ -35,27 +36,32 @@ No new goal service, round driver, durable schema, or upstream DSH change is req
 
 ## Decisions
 
-### D1. Extend `plugin-goal-loop` at `agent/pre-step`; do not mutate inside `session/event`
+### D1. Track published direct messages and mutate at the `llm/stream` boundary
 
-The direct-message hook is an `agent/pre-step` waterfall listener in `packages/plugin-goal-loop/src/host/index.ts`. It inspects the claimed messages, filters to a root agent's direct human message (`source.kind === 'user'`), re-reads the current goal, calls the public Goal Service when needed, and then calls `next()` without rejecting the step. It does not start a turn, call a model, or spawn a session. A Goal Service failure is caught and logged; the user's turn proceeds.
+The direct-message hook has two phases inside `packages/plugin-goal-loop/src/host/index.ts`:
 
-The existing `session/event` direct-message branch must not call Goal Service mutations. It currently attempts to resume a validated stop from that listener; that path is removed because the store rejects reentrant append and because a direct message alone does not prove a dependency resolved. Goal/round diagnostics can stay on `session/event`.
+1. The existing `session/event` listener observes a committed `user/message`. For a root agent with a direct human source (`source.kind === 'user'`), it records the bounded message text/id in process memory and performs no Goal Service mutation. It clears pending records on `turn/end` and on agent disposal. It also removes the current synchronous rescue of a validated stop from this listener.
+2. A new `llm/stream` waterfall listener sees the model request after the step's `user/message` is published. It resolves `options.sessionId` to the exact live root agent, checks pending direct messages, re-reads the current goal and owner controls, applies the state policy, clears the pending records, and calls `next()`. A Goal Service failure is caught and logged; the request still proceeds.
+
+This triggers only for an actually published direct message and mutates before the model request is dispatched. A rejected step, a removed direct message, a failing downstream pre-step listener, and an abort before request publication never publish `user/message` and therefore never create or arm a goal. The `llm/stream` boundary is outside session event publication, so it cannot hit the store's reentrant-append fence. Multiple messages or a retried pre-step see the current goal on each pass; the pending buffer is cleared after the first model-request consumption.
 
 Alternatives considered:
 
-- Calling `create`/`resume` synchronously inside `session/event` is incompatible with the real SessionStore publication fence.
+- Mutating inside `session/event` is incompatible with the real SessionStore publication fence.
+- Mutating before `next()` in `agent/pre-step` can arm a goal for a step that is later rejected, emptied, or fails before its message is published.
+- Mutating after awaiting `next()` in `agent/pre-step` still runs before `user/message` publication and depends on listener ordering; an outer listener can still reject the step.
+- `queueMicrotask` scheduled from `user/message` cannot guarantee creation before the model request is dispatched.
 - A separate plugin would duplicate the lifecycle, discovery, and owner-stop memory already owned by `goal-loop`.
-- `queueMicrotask` or a timer after the event would lose the guarantee that the goal exists before the next model step and would race with turn settlement.
 
-The host interface gains only the Goal Service methods needed for `create` and `edit`; existing `get`, `resume`, `block`, and `disarm` remain. The pre-step listener checks the abort signal, re-reads the exact current goal and activation before each mutation, and is idempotent if the same step is retried.
+The host interface gains only the Goal Service methods needed for `create` and `edit`; existing `get`, `resume`, `block`, and `disarm` remain.
 
 ### D2. Direct-message state policy
 
-For a root agent, only a claimed message with `source.kind === 'user'` is eligible. Normalize the message's text blocks. If there is no text but there are attachments, create a neutral objective that refers to the message and its attachments; the agent can refine it in the same turn.
+For a root agent, only a published direct human message with `source.kind === 'user'` is eligible. Normalize its text blocks; if multiple direct messages are pending, bound the combined initial text. If there is no text but there are attachments, create a neutral objective that refers to the message and its attachments; the agent can refine it in the same turn.
 
 | Current goal | Host action |
 | --- | --- |
-| None, cleared, or `complete` | `create` with the direct message as the initial objective; the new goal is active and armed |
+| None, cleared, or `complete` | `create` with the published direct message as the initial objective; the new goal is active and armed |
 | `active` and `armed` | No mutation; keep the objective and activation |
 | `active` and `disarmed` | `resume`; keep the objective |
 | `paused` | No mutation; an explicit owner pause outranks a later message |
@@ -63,7 +69,7 @@ For a root agent, only a claimed message with `source.kind === 'user'` is eligib
 | `blocked` with `round-limit` | Keep the policy limit; never present it as a user blocker |
 | Other technical block codes | Leave the existing retry or policy handling in place; do not create a second goal |
 
-A validated stop is cleared only by an explicit `/goal resume` command or an agent-initiated resume supported by a direct human message that actually resolves the dependency. A message such as "I still cannot log in" must not restart the loop.
+A validated stop is cleared only by an explicit `/goal resume` command or an agent-initiated resume supported by direct human messages of the current turn that actually resolve the dependency. A message such as "I still cannot log in" must not restart the loop.
 
 To enforce that boundary, the pre-execute gate also handles `update_goal` with `action: "resume"` when the current goal is blocked with `validated-stop`. It runs a fresh read-only validator with the exact goal, the stop reason/dependency, and the bounded direct human messages of the current turn. The validator allows resume only when those messages confirm the required user action is complete. A non-resolving message, missing evidence, or validator unavailability denies the tool call and leaves the goal waiting with the exact required action. The host hook itself never resumes `validated-stop`. The `/goal resume` command remains explicit owner control and bypasses the model-tool gate.
 
@@ -88,19 +94,24 @@ The installed `dsh-tool-goal` prompt describes a round threshold and broad block
 ### D5. One terminology across active guidance
 
 - `packages/plugin-working-principles/assets/working-principles/contract.md` gets a compact blocker definition, the direct-message goal rule, and the validated-stop resume confirmation rule. The raw contract currently measures 1,184 bytes and must stay at or below the 1,200-byte raw-contract test budget; the assembled always-on section including its footer must stay at or below 1,600 bytes, as checked by the existing skill-provider test. The edit compresses existing fallback prose rather than appending unbudgeted text, and tests cover both measured values.
+- `openspec/specs/working-contract-fallback/spec.md` is modified by this change to allow the compact goal-continuity and blocker rules required by `session-guidance`; active workflow guidance still wins for workflow procedure, and the fallback precedence and 1,600-byte budget remain.
 - `packages/plugin-openspec/assets/guidance/delivery-guidance.md` uses must-fix findings, findings, and failed repair rounds; a repeated finding class returns to design and involves the user only if the decision is genuinely user-only.
 - `packages/plugin-openspec/assets/guidance/explore-context.md` calls an unverified or unavailable mechanism a non-selectable or unverified variant with a named prerequisite, not a blocker.
-- `packages/plugin-openspec/assets/guidance/update-polish.md` and the rulebook wording use `unresolved` for a gap rather than `blocked` where no owner dependency exists.
-- `packages/plugin-refactoring`, `packages/plugin-exploratory-testing`, and `packages/plugin-issue-triage` prompt assets replace non-user blocker labels with precise work, finding, or defect terms.
+- `packages/plugin-openspec/assets/guidance/update-polish.md` and the rulebook wording use `unresolved` for a gap rather than `blocked` where no owner dependency exists. These rulebook `instructions` and `notes` are rendered in the Client settings page.
+- `packages/plugin-refactoring`, `packages/plugin-exploratory-testing`, and `packages/plugin-issue-triage` prompt assets replace non-user blocker labels with precise work, finding, or defect terms. Goal notices are also user-visible.
 - Reviewer prompts require "PASS or findings", not "PASS or BLOCKERS". Historical archives and existing review records stay unchanged.
 
-### D6. Full-lifecycle verification boundary
+### D6. Full-lifecycle verification boundary and visible evidence
 
-Unit tests in `packages/plugin-goal-loop/test/runtime.test.ts` use the existing fake Goal Service harness. They cover every state row, source filtering, root/subagent separation, message normalization, attachments-only input, failed mutations, owner pause/Stop preservation, validated-stop waiting, non-resolving resume denial, resolving confirmation, explicit `/goal resume`, unavailable validator behavior, and technical retry. A focused real-SessionStore/Cordis composition test verifies that the pre-step mutation happens outside event publication, the goal is present before the model request, and a turn settles with the goal active.
+Unit tests in `packages/plugin-goal-loop/test/runtime.test.ts` use the existing fake Goal Service harness. They cover every state row, source filtering, root/subagent separation, message normalization, attachments-only input, failed mutations, owner pause/Stop preservation, validated-stop waiting, non-resolving resume denial, resolving confirmation, explicit `/goal resume`, unavailable validator behavior, and technical retry.
 
-The full-lifecycle scenario is a bounded in-process Cordis Host test in `packages/plugin-goal-loop/test/full-lifecycle.integration.test.ts`. It composes the installed DSH `0.4.0-rc.1` packages `dsh-session-store`, `dsh-goal`, `dsh-goal-round-driver`, `dsh-agent-loop`, `dsh-tools`, and `plugin-goal-loop`; it substitutes only a deterministic LLM adapter, deterministic validator/subagent responses, and a test-owned SessionData store that survives Context recreation. It creates two root sessions and one subagent/side session over a temp workspace and a throwaway home, then drives: a direct message and a completed turn with unfinished work; one automatic next goal round; a technical failure and backoff rearm; concurrent session traffic; explicit pause; a validated user-only stop; a non-resolving direct message followed by an agent resume attempt; a resolving direct confirmation; a non-user block proposal; and one Host restart. Limits are 8 model requests per session, 4 goal rounds per goal, and a 30-second timeout; `afterEach` disposes all contexts and removes temp directories. Counters assert exactly one goal per expected session, exactly one next round after the completed turn, no cross-session mutation, no duplicate round, no resume on the non-resolving message, and no new driver. No child process or live profile is touched.
+A focused real-SessionStore/AgentLoop test in `packages/plugin-goal-loop/test/pre-step.integration.test.ts` uses a real agent loop and scripted LLM adapter to verify: a downstream pre-step reject, a removed direct message, a throwing listener, and an abort before request publication create no goal and start no automatic round; an accepted direct message publishes `user/message`, the `llm/stream` boundary creates the goal before the adapter request, and the turn settles with the goal active.
+
+The full-lifecycle scenario is a bounded in-process Cordis Host test in `packages/plugin-goal-loop/test/full-lifecycle.integration.test.ts`. It composes the installed DSH `0.4.0-rc.1` packages `dsh-session-store`, `dsh-goal`, `dsh-goal-round-driver`, `dsh-agent-loop`, `dsh-tools`, and `plugin-goal-loop`; it substitutes only a deterministic LLM adapter, deterministic validator/subagent responses, and a test-owned SessionData store that survives Context recreation. It creates two root sessions and one subagent/side session over a temp workspace and a throwaway home, then drives: a rejected/removed direct try that produces no goal; a published direct message and a completed turn with unfinished work; one automatic next goal round; a technical failure and backoff rearm; concurrent session traffic; explicit pause; a validated user-only stop; a non-resolving direct message followed by an agent resume attempt; a resolving direct confirmation; a non-user block proposal; and one Host restart. Limits are 8 model requests per session, 4 goal rounds per goal, and a 30-second timeout; `afterEach` disposes all contexts and removes temp directories. Counters assert exactly one goal per expected session, exactly one next round after the completed turn, no cross-session mutation, no duplicate round, no resume on the non-resolving message, and no new driver. No child process or live profile is touched.
 
 Prompt-content tests separately assert that validator instructions include the user-only definition and non-blocker examples. Runtime transition tests use controlled validator outcomes; the full-lifecycle scenario uses deterministic validator outcomes, not model judgment.
+
+Visible behavior: the rulebook instructions/notes are shown in the Client settings page and goal notices/status are shown in the session surface. The final GIF task therefore inspects the final tree, records and inspects a sanitized GIF of the changed visible rulebook or notice state, and attaches it to the PR; it may declare GIF not applicable only if the final review proves that the delivered UI/session-visible text did not change.
 
 ## Risks / Trade-offs
 
@@ -111,7 +122,8 @@ Prompt-content tests separately assert that validator instructions include the u
 - **Revision churn weakens periodic audit state** -> The host does not edit on every message; only the agent's semantic scope changes bump the revision. Frequent genuine scope changes remain an accepted edge.
 - **Native blocked phase and upstream prompt wording remain visible** -> The setup maps labels and enforces the validator; disabling `plugin-goal-loop` restores stock behavior, so the contract is documented as plugin-owned.
 - **False completion is not covered** -> The current gate audits blocked proposals and validated-stop resumes only. This change does not claim completion verification; it is a separate future change.
-- **Pre-step listener failure** -> The hook catches Goal Service errors and still calls `next()`, so the user's turn proceeds; a missing goal for that step is logged rather than crashing the session. The real-SessionStore test fails if the mutation reenters publication or the goal is absent before the model request.
+- **Accepted step aborts before model request** -> No `llm/stream` dispatch occurs, so pending direct-message evidence is cleared at turn end and no goal is created. If the `llm/stream` listener itself fails, it logs and still calls `next()`; the user's turn proceeds without a goal for that request.
+- **Rulebook text is visible** -> The change updates Client-visible rulebook strings, so the final tree requires a sanitized GIF evidence check rather than an automatic not-applicable waiver.
 
 ## Migration Plan
 

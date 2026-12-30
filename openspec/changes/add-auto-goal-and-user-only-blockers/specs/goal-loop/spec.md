@@ -37,12 +37,22 @@ For a root agent's direct human message (`source.kind === "user"`), the plugin S
 
 ### Requirement: Goal creation timing and reentrancy
 
-The plugin SHALL create or resume a goal at the `agent/pre-step` boundary after the direct user message is committed and before the next model step. It MUST NOT append goal state reentrantly while a `session/event` is being published.
+The plugin SHALL create or resume a goal only after a direct human `user/message` is published and before the corresponding model request is dispatched. The Goal Service mutation MUST occur outside session event publication. A rejected, removed, aborted, or failed pre-step MUST NOT create or arm a goal.
 
-#### Scenario: Goal exists before model step
+#### Scenario: Accepted message gets a goal before the request
 
-- **WHEN** a root agent's direct human message is claimed for a model step
-- **THEN** the plugin creates or arms the goal before the step's model request and still passes the step messages to later listeners
+- **WHEN** a root agent's direct human `user/message` is published and the step proceeds to a model request
+- **THEN** the plugin creates or arms the goal before the request is dispatched and the request continues
+
+#### Scenario: Downstream rejection creates no goal
+
+- **WHEN** a pre-step listener rejects the step or removes the direct message
+- **THEN** no goal is created or armed and no automatic round starts
+
+#### Scenario: Listener error or abort creates no goal
+
+- **WHEN** a pre-step listener throws or the turn aborts before a model request
+- **THEN** no goal is created or armed
 
 #### Scenario: No reentrant append
 
