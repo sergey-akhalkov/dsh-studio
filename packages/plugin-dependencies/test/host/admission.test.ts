@@ -701,6 +701,7 @@ function installGoalServices(
   const goals = new Map<object, Record<string, unknown>>()
   const events = new Map<string, unknown[]>()
   const created: Array<{ agent: unknown; objective: string }> = []
+  let createAttempts = 0
   const continuation = {
     present: true,
     recoverable: true,
@@ -710,6 +711,7 @@ function installGoalServices(
   const goalService = {
     get: (agent: unknown) => goals.get(agent as object),
     create: (agent: unknown, request: { objective: string }) => {
+      createAttempts += 1
       if (options.failCreate === true) throw new Error('goal create failed')
       const goal = {
         id: `goal-${String(created.length + 1)}`,
@@ -746,7 +748,15 @@ function installGoalServices(
       [Symbol.dispose]: () => undefined,
     }),
   })
-  return { agents, goals, events, created, continuation, ensureAgent }
+  return {
+    agents,
+    goals,
+    events,
+    created,
+    continuation,
+    ensureAgent,
+    createAttempts: () => createAttempts,
+  }
 }
 
 describe('automation task goals', () => {
@@ -773,7 +783,10 @@ describe('automation task goals', () => {
     expect(refusedServices.created).toEqual([])
 
     const failed = makeWorld()
-    installGoalServices(failed, { failCreate: true })
+    const failedServices = installGoalServices(failed, { failCreate: true })
+    failedServices.ensureAgent('sess-1')
+    const failedLogs: string[] = []
+    ;(failed as { options: HostOptions }).options.log = (line) => failedLogs.push(line)
     await failed.host.start()
     const binding = readBindings(failed.stateDir)[0]
     if (binding === undefined) throw new Error('binding missing')
@@ -786,6 +799,53 @@ describe('automation task goals', () => {
     const admitted = (await failed.host.admit('sess-1')) as Record<string, unknown>
     expect(admitted.admitted).toBe(true)
     expect(JSON.stringify(admitted)).toContain('Dependencies maintenance')
+    expect(failedServices.createAttempts()).toBe(1)
+    expect(failedLogs.some((line) => line.includes('could not create occurrence goal'))).toBe(true)
+  })
+
+  it('logs goal lookup failures and never reports admission skips as finish evidence', async () => {
+    for (const failure of ['missing-goals', 'missing-agent', 'throwing-agent'] as const) {
+      const world = makeWorld()
+      const services = installGoalServices(world)
+      const logs: string[] = []
+      ;(world as { options: HostOptions }).options.log = (line) => logs.push(line)
+      if (failure === 'missing-goals') {
+        world.fake.setService('goals', undefined)
+      } else if (failure === 'missing-agent') {
+        services.ensureAgent('sess-1')
+        world.fake.setService('agents', { get: () => undefined })
+      } else {
+        services.ensureAgent('sess-1')
+        world.fake.setService('agents', {
+          get: () => {
+            throw new Error('agent registry down')
+          },
+        })
+      }
+      await admitReadyWorld(world)
+      expect(logs.some((line) => line.includes('could not create occurrence goal'))).toBe(true)
+    }
+
+    for (const timing of ['late', 'early'] as const) {
+      const world = makeWorld()
+      await world.host.start()
+      const binding = readBindings(world.stateDir)[0]
+      if (binding === undefined) throw new Error('binding missing')
+      world.schedule.deliver(binding.taskId, {
+        scheduledAt: ANCHOR,
+        targetSessionId: 'sess-1',
+        messageId: 'msg-1',
+      })
+      world.now = timing === 'late' ? LATE : Date.parse(ANCHOR) - 60_000
+      const refused = (await world.host.admit('sess-1')) as Record<string, unknown>
+      expect(refused.admitted).toBe(false)
+      const finish = (await world.host.finish('sess-1', { outcome: 'completed' })) as Record<
+        string,
+        unknown
+      >
+      expect(finish).toMatchObject({ recorded: false, reason: 'no-started-occurrence' })
+      expect(finish.outcome).toBeUndefined()
+    }
   })
 
   it('leaves foreign or owner-controlled goals untouched and ships the deferred marker', async () => {
@@ -895,6 +955,16 @@ describe('automation task goals', () => {
     await goalChanged.host.goalChanged('sess-1', 'pause')
     expect(
       readJournal(goalChanged.stateDir).occurrences[`${REPO_A}|${ANCHOR}`]?.state,
+    ).toBe('unknown')
+
+    const reconciled = makeWorld()
+    const reconcileServices = installGoalServices(reconciled)
+    reconcileServices.ensureAgent('sess-1')
+    await admitReadyWorld(reconciled)
+    reconcileServices.continuation.recoverable = false
+    await reconciled.host.reconcile()
+    expect(
+      readJournal(reconciled.stateDir).occurrences[`${REPO_A}|${ANCHOR}`]?.state,
     ).toBe('unknown')
   })
 

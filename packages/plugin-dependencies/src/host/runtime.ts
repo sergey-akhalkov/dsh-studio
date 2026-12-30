@@ -742,12 +742,37 @@ export class DependenciesRuntime {
 
   private createOccurrenceGoal(sessionId: string, occurrence: Occurrence): void {
     const goals = this.serviceOf('goals')
-    if (typeof goals !== 'object' || goals === null) return
+    if (typeof goals !== 'object' || goals === null) {
+      this.log(`could not create occurrence goal for ${sessionId}: Goal Service unavailable`)
+      return
+    }
     const get = (goals as { get?: unknown }).get
     const create = (goals as { create?: unknown }).create
-    if (typeof get !== 'function' || typeof create !== 'function') return
-    const agent = this.liveAgent(sessionId)
-    if (agent === undefined) return
+    if (typeof get !== 'function' || typeof create !== 'function') {
+      this.log(`could not create occurrence goal for ${sessionId}: Goal Service is incomplete`)
+      return
+    }
+    const agents = this.serviceOf('agents')
+    if (typeof agents !== 'object' || agents === null) {
+      this.log(`could not create occurrence goal for ${sessionId}: Agent registry unavailable`)
+      return
+    }
+    const getAgent = (agents as { get?: unknown }).get
+    if (typeof getAgent !== 'function') {
+      this.log(`could not create occurrence goal for ${sessionId}: Agent lookup unavailable`)
+      return
+    }
+    let agent: unknown
+    try {
+      agent = getAgent.call(agents, sessionId)
+    } catch (error) {
+      this.log(`could not create occurrence goal for ${sessionId}: Agent lookup failed: ${errorText(error)}`)
+      return
+    }
+    if (agent === undefined) {
+      this.log(`could not create occurrence goal for ${sessionId}: exact live Agent unavailable`)
+      return
+    }
     try {
       const current = get.call(goals, agent)
       if (isRecord(current) && current.phase !== 'complete') return
@@ -1481,8 +1506,17 @@ export class DependenciesRuntime {
           this.log(`session live check failed for ${occurrence.sessionId}: ${errorText(error)}`)
         }
       }
-      if (!stale) continue
-      if (goalState?.recoverable === true) continue
+      if (stale) {
+        if (goalState?.recoverable === true) continue
+      } else {
+        if (!goalAware) continue
+        if (goalState?.recoverable === true) continue
+        const live =
+          occurrence.sessionId === undefined ? undefined : this.liveAgent(occurrence.sessionId)
+        const status =
+          isRecord(live) && typeof live.status === 'string' ? live.status : undefined
+        if (live !== undefined && status === 'running') continue
+      }
       occurrences[key] = {
         ...occurrence,
         state: 'unknown',
@@ -2013,6 +2047,9 @@ export class DependenciesRuntime {
             occurrenceKey: finished.occurrenceKey,
             state: finished.state,
           }
+        }
+        if (finished.state === 'skipped' && (finished.startedAt === undefined || finished.finishedAt === undefined)) {
+          return { recorded: false, reason: 'no-started-occurrence' }
         }
         return {
           recorded: false,
