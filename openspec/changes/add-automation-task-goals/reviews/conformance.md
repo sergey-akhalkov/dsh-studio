@@ -4,7 +4,7 @@
 - Final code commit under review: `48a34c87b` (generated output `159da6e0a`, review bookkeeping only after)
 - Gate: `node scripts/build.ts` → 27 packages, DSH 0.4.0-rc.1, 10 client bundles; `node scripts/generate.ts --check` → 928 generated files match; `tsc -p tsconfig.check.json --incremental false` → pass; `biome check .` → exit 0 (existing warnings/infos only, changed files clean); full affected suite via `node scripts/affected-tests.ts` → 297 files passed, 1 skipped; 3830 tests passed, 5 skipped; `node scripts/validate-repo.ts` → 2230 files, no problems.
 - Note: `pnpm build`/prebuild auto-updated the pinned DSH to rc.2 as a pre-hook side effect; that unrelated update was reverted, DSH remains `0.4.0-rc.1`, and the gate above was rerun without the auto-update hook.
-- Schedule boundary: production goal-loop and Dependencies communicate with the installed DSH SessionStore, AgentLoop, Goal Service, goal tools, goal-round driver, goal-loop plugin, and real Dependencies plugin entry. Schedule delivery inputs use the repository's `FakeSchedule` test double with the installed Schedule framing/contract; live ScheduleService was not mounted in the change's integration tests.
+- Schedule boundary: production goal-loop and Dependencies communicate with the installed DSH SessionStore, AgentLoop, Goal Service, goal tools, goal-round driver, goal-loop plugin, and real Dependencies plugin entry. `test/schedule-service.integration.test.ts` mounts the real installed `dsh-schedule` service and verifies actual target-new delivery (goal before model request) and existing-session reminder delivery (no hook goal). Dependencies lifecycle tests use the repository's `FakeSchedule` test double with the installed Schedule framing/contract so admission/history failures can be controlled deterministically; ScheduleService and Dependencies are not combined in one single test.
 
 ## `goal-loop` requirements
 
@@ -44,3 +44,58 @@
 - D5 standard goal-round completion only: pre-step authority test, full-lifecycle finish/replay/complete tests, no complete/clear shortcut source check.
 - D6 occurrence rules and isolation: duplicate guard across restart, evidence isolation, foreign goal matrix, owner controls.
 - D7 no UI prototype: no new interface control or screen; existing session goal state only. GIF applicability recorded separately in integration review.
+
+## Scenario matrix
+
+Evidence abbreviations: `runtime` = `packages/plugin-goal-loop/test/runtime.test.ts`; `prestep` = `packages/plugin-goal-loop/test/pre-step.integration.test.ts`; `schedule` = `packages/plugin-goal-loop/test/schedule-service.integration.test.ts`; `lifecycle` = `packages/plugin-goal-loop/test/full-lifecycle.integration.test.ts`; `admission` = `packages/plugin-dependencies/test/host/admission.test.ts`.
+
+| Scenario | Evidence type | Exact test/evidence |
+| --- | --- | --- |
+| Fresh target-new task creates a goal | unit + integration | runtime `creates one active armed goal...`; schedule `delivers a target-new automation task...`; prestep target-new test |
+| Reminder or reusable-session task gets no hook goal | unit + integration | runtime `excludes session/new_once targets...`; schedule existing-session reminder test; prestep non-new/rejected test |
+| Batch delivery gets no hook goal | unit | runtime exclusions batch case; parser negative framing test |
+| Unknown Schedule task is ignored | unit | runtime exclusions missing id/view failure |
+| Deferred bootstrap creates no hook goal | unit + integration | runtime deferred exclusion; lifecycle Dependencies bootstrap creates no hook goal before admission |
+| Accepted message gets a goal before the request | integration | prestep accepted schedule test; schedule actual target-new `observed[0]` active/armed; runtime before-consumption test |
+| Downstream rejection creates no goal | integration | prestep removed/rejected schedule test; runtime aborted/no-mutation test |
+| Listener error or abort creates no goal | integration + unit | prestep throwing/async-lookup-abort tests; runtime aborted test |
+| Existing active goal is preserved | unit | runtime scheduled state policy active-armed test |
+| Owner controls stay closed | unit | runtime paused/blocked tests; lifecycle restart owner-stop goal unchanged test |
+| Disarmed active goal is resumed | unit | runtime recoverable disarmed test; restored attach test |
+| Later delivery does not revive an owner-stopped active goal | unit + integration | runtime stopped active/disarmed test; lifecycle restart owner-stop later-delivery test |
+| Sessions stay independent | integration | prestep `keeps two root sessions isolated`; runtime direct multi-session test |
+| New occurrence does not extend an active goal | unit | runtime scheduled state policy existing active goal unchanged; duplicate/fresh identity parser tests |
+| Duplicate occurrence has no repeated work | unit + integration | runtime duplicate pre-step and history-failure reject tests; lifecycle persisted duplicate after restart |
+| Schedule message cannot confirm a user-only action | unit | runtime `keeps schedule triggers out of direct-human resume evidence` |
+| Direct human evidence stays authoritative | unit + integration | runtime direct-message hook/validator suite; prestep direct resume tests |
+| First schedule turn cannot complete the goal through the hook | integration | prestep first-turn `update_goal complete` authority rejection test |
+| Next standard goal round completes the recorded task | integration | prestep authority/next-round test; lifecycle Dependencies normal standard-round completion |
+| Technical stop and restart recover a scheduled goal | unit + integration | runtime technical-pause/retryable classifier tests; lifecycle technical pause recovery scenario |
+| Plugin row disabled | unit/source | goal-loop existing off-switch/unit coverage and plugin-row design; no new driver added (source inspection) |
+| Owner Stop survives restart | unit + integration | runtime classifier/restored attach owner-stop tests; lifecycle restart owner-stop test |
+| Explicit user resume clears owner-stop classification | unit | runtime classifier explicit resume test |
+| Technical pause recovers after restart | unit + integration | runtime technical-pause classifier/restored attach tests; lifecycle technical pause recovery |
+| Retryable block recovers after restart | unit | runtime `queue-failed`/`prompt-rejected` classifier tests; admission restart queue-failed synthetic scenario |
+| Successful admission creates one occurrence goal | integration | admission success/objective test; lifecycle admitted Dependencies standard round |
+| Refused admission creates no goal | unit | admission refusal/duplicate replay tests |
+| Foreign or owner-controlled goal is untouched | unit | admission parameterized active/paused/blocked/validated-stop matrix |
+| Goal objective names the admitted work | integration | admission objective assertions; lifecycle journal/finish asserts occurrence |
+| Bootstrap prompt reconciles to deferred marker | unit | admission bootstrap marker/prompt reconciliation test |
+| Goal service failure does not revoke admission | unit | admission missing-goals/missing-agent/throwing-agent/create-failure tests |
+| Replayed admission creates no goal or second start | unit | admission duplicate/replay refusal tests |
+| Normal turn end preserves an active occurrence | integration | lifecycle normal admitted standard-round test (journal started before finish) |
+| Technical stop preserves continuation | unit + integration | admission technical stop test; lifecycle technical pause recovery |
+| Technical pause and retryable block preserve continuation | unit + integration | lifecycle technical pause recovery; admission technical-pause/queue-failed synthetic state tests |
+| Validated stop waits without losing the occurrence | unit | admission validated-stop turn-end test |
+| Owner Stop or pause interrupts without a finish | unit + integration | admission owner abort/terminal tests; lifecycle owner Stop and interrupted replay test |
+| Owner Stop during initial admitted turn survives restart | integration | lifecycle restart owner-stop test (journal started before restart, production classifier interrupts) |
+| Completion without finish is interrupted | unit | admission goalChanged/terminal continuation false test |
+| Restart during admitted work resumes and finishes | unit + integration | admission restart recoverable test; lifecycle finish-replay crash test restarts and completes |
+| Restart after technical pause or retryable block resumes | unit | admission restart technical-pause/queue-failed cases |
+| No second admission on recovery | unit | admission duplicate replay/restart refusal assertions |
+| Restart after terminal owner stop stays interrupted | unit + integration | admission terminal restart case; lifecycle restart owner-stop test |
+| Recorded non-success outcome satisfies the occurrence goal | unit + integration | admission outcome matrix; lifecycle crash-replay failed outcome completes standard round |
+| Crash after persistence before tool result recovers | integration | lifecycle finish-result-block/restart/replay test; admission sequential replay test |
+| Interrupted occurrence is not finish evidence | integration + unit | lifecycle interrupted replay test; admission interrupted replay test |
+| Unsuccessful finish leaves work open | unit | admission invalid/no-started-occurrence tests |
+| Finish does not bypass goal authority | integration | prestep authority test; lifecycle finish + standard `update_goal complete` results |
