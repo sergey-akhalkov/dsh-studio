@@ -7,8 +7,8 @@ import { OwnerConsentService } from '../../src/host/owner-consent.js'
 import { rootSessionToolDefinitions, SessionToolsHost } from '../../src/host/session-tools.js'
 import {
   type OwnerGrantRequest,
-  ROOT_SESSION_OPERATIONS,
   type RemoteRootSessionTransport,
+  ROOT_SESSION_OPERATIONS,
 } from '../../src/host/types.js'
 
 interface Question {
@@ -37,7 +37,11 @@ interface AskRequest {
 }
 
 interface AskResult {
-  readonly answers: readonly { readonly id: string; readonly selected: readonly string[]; readonly custom?: string }[]
+  readonly answers: readonly {
+    readonly id: string
+    readonly selected: readonly string[]
+    readonly custom?: string
+  }[]
 }
 
 type AskHandler = (request: AskRequest) => Promise<AskResult>
@@ -54,14 +58,19 @@ function answerFor(request: AskRequest, label: string): AskResult {
 }
 
 function allow(request: AskRequest): Promise<AskResult> {
-  return Promise.resolve(answerFor(request, request.questions[0]?.intent?.approve ?? 'Allow access'))
+  return Promise.resolve(
+    answerFor(request, request.questions[0]?.intent?.approve ?? 'Allow access'),
+  )
 }
 
 function questionError(code: string): Error {
   return Object.assign(new Error(code), { name: 'UserQuestionError', code })
 }
 
-function grant(expiresAt = 10_000_000, overrides: Partial<OwnerGrantRequest> = {}): OwnerGrantRequest {
+function grant(
+  expiresAt = 10_000_000,
+  overrides: Partial<OwnerGrantRequest> = {},
+): OwnerGrantRequest {
   return {
     sessionId: 'caller',
     operations: [...ROOT_SESSION_OPERATIONS],
@@ -207,7 +216,9 @@ function makeHarness(
     authority,
     host,
     now: () => clock,
-    ...(options.withoutUserQuestions === true ? { userQuestions: () => undefined } : { userQuestions: () => questions }),
+    ...(options.withoutUserQuestions === true
+      ? { userQuestions: () => undefined }
+      : { userQuestions: () => questions }),
   })
   const spawnTool = rootSessionToolDefinitions(host, { ownerConsent: consent }).find(
     (definition) => definition.name === 'root_sessions_spawn',
@@ -217,10 +228,8 @@ function makeHarness(
     agent: { session: { id: sessionId } },
     ...extra,
   })
-  const spawn = (
-    args: Record<string, unknown>,
-    exec: Record<string, unknown> = execFor(),
-  ) => spawnTool.execute(args, exec)
+  const spawn = (args: Record<string, unknown>, exec: Record<string, unknown> = execFor()) =>
+    spawnTool.execute(args, exec)
   return {
     dir,
     managedChildrenPath,
@@ -273,9 +282,7 @@ describe('owner consent at spawn', () => {
     expect(question?.intent).not.toHaveProperty('remember')
     expect(question?.intent?.display?.question.en).toContain('Work')
     expect(question?.intent?.display?.question.ru).toContain('Work')
-    expect(question?.intent?.display?.question.en).not.toBe(
-      question?.intent?.display?.question.ru,
-    )
+    expect(question?.intent?.display?.question.en).not.toBe(question?.intent?.display?.question.ru)
     expect(question?.detail).toContain('Work')
     expect(question?.intent?.display?.detail?.en).toContain('10')
     expect(question?.intent?.display?.detail?.ru).toContain('10')
@@ -297,9 +304,7 @@ describe('owner consent at spawn', () => {
       expiresAt: 1_600_000,
     })
     expect(h.authority.getGrant('caller')?.childPolicy).toBeUndefined()
-    expect(h.createRequests).toEqual([
-      expect.objectContaining({ workspaceId: 'ws1' }),
-    ])
+    expect(h.createRequests).toEqual([expect.objectContaining({ workspaceId: 'ws1' })])
   })
 
   it('does not prompt when the session already has an active grant', async () => {
@@ -316,10 +321,17 @@ describe('owner consent at spawn', () => {
     [
       'custom text',
       (request: AskRequest) => ({
-        answers: [{ id: request.questions[0]?.id ?? '', selected: ['Allow access'], custom: 'now' }],
+        answers: [
+          { id: request.questions[0]?.id ?? '', selected: ['Allow access'], custom: 'now' },
+        ],
       }),
     ],
-    ['empty selection', (request: AskRequest) => ({ answers: [{ id: request.questions[0]?.id ?? '', selected: [] }] })],
+    [
+      'empty selection',
+      (request: AskRequest) => ({
+        answers: [{ id: request.questions[0]?.id ?? '', selected: [] }],
+      }),
+    ],
     ['wrong id', () => ({ answers: [{ id: 'other', selected: ['Allow access'] }] })],
     [
       'multiple answers',
@@ -330,7 +342,12 @@ describe('owner consent at spawn', () => {
         ],
       }),
     ],
-    ['allow and deny selected', (request: AskRequest) => ({ answers: [{ id: request.questions[0]?.id ?? '', selected: ['Allow access', 'Deny'] }] })],
+    [
+      'allow and deny selected',
+      (request: AskRequest) => ({
+        answers: [{ id: request.questions[0]?.id ?? '', selected: ['Allow access', 'Deny'] }],
+      }),
+    ],
     ['empty result', () => ({ answers: [] })],
   ])('denies a non-exact answer: %s', async (_name, answer) => {
     const h = makeHarness()
@@ -387,9 +404,9 @@ describe('owner consent at spawn', () => {
     })
     const first = h.spawn({ workspaceId: 'ws1', requestId: 'first' })
     await vi.waitFor(() => expect(h.ask).toHaveBeenCalledTimes(1))
-    await expect(
-      h.spawn({ workspaceId: 'ws1', requestId: 'second' }),
-    ).rejects.toMatchObject({ code: 'owner-consent-pending' })
+    await expect(h.spawn({ workspaceId: 'ws1', requestId: 'second' })).rejects.toMatchObject({
+      code: 'owner-consent-pending',
+    })
     expect(h.ask).toHaveBeenCalledTimes(1)
     release()
     await expect(first).resolves.toMatchObject({ outcome: 'accepted' })
@@ -404,9 +421,9 @@ describe('owner consent at spawn', () => {
     expect(local.ask).not.toHaveBeenCalled()
 
     const noRemote = makeHarness()
-    await expect(
-      noRemote.spawn({ nodeId: 'n2', workspaceId: 'ws1' }),
-    ).rejects.toMatchObject({ code: 'remote-unavailable' })
+    await expect(noRemote.spawn({ nodeId: 'n2', workspaceId: 'ws1' })).rejects.toMatchObject({
+      code: 'remote-unavailable',
+    })
     expect(noRemote.ask).not.toHaveBeenCalled()
 
     const unknownNode = makeHarness({
@@ -418,9 +435,9 @@ describe('owner consent at spawn', () => {
         },
       ],
     })
-    await expect(
-      unknownNode.spawn({ nodeId: 'n2', workspaceId: 'ws1' }),
-    ).rejects.toMatchObject({ code: 'unknown-node' })
+    await expect(unknownNode.spawn({ nodeId: 'n2', workspaceId: 'ws1' })).rejects.toMatchObject({
+      code: 'unknown-node',
+    })
     expect(unknownNode.ask).not.toHaveBeenCalled()
 
     const offline = makeHarness({
@@ -495,9 +512,7 @@ describe('owner consent at spawn', () => {
       )
       if (mode === 'revoked') h.authority.revoke('caller')
       else h.advance(61_000)
-      const result = await h.spawn(
-        { nodeId: 'n2', workspaceId: 'ws2' },
-      )
+      const result = await h.spawn({ nodeId: 'n2', workspaceId: 'ws2' })
       expect(result).toMatchObject({ outcome: 'accepted' })
       expect(h.ask).toHaveBeenCalledTimes(1)
       expect(h.authority.getGrant('caller')).toMatchObject({
@@ -541,9 +556,9 @@ describe('owner consent at spawn', () => {
     await expect(
       h.spawn({ workspaceId: 'ws1', grant: { maxTotalSpawns: 99 } }),
     ).rejects.toMatchObject({ code: 'invalid-request' })
-    await expect(
-      h.spawn({ workspaceId: 'ws1', approval: 'Allow access' }),
-    ).rejects.toMatchObject({ code: 'invalid-request' })
+    await expect(h.spawn({ workspaceId: 'ws1', approval: 'Allow access' })).rejects.toMatchObject({
+      code: 'invalid-request',
+    })
     expect(h.ask).not.toHaveBeenCalled()
     expect(h.authority.getGrant('caller')).toBeUndefined()
     expect(h.createRequests).toEqual([])
@@ -567,10 +582,7 @@ describe('owner consent managed-child boundaries', () => {
     reloaded.addSession('session-custom-child-1')
     reloaded.setAsk(allow)
     await expect(
-      reloaded.spawn(
-        { workspaceId: 'ws1' },
-        reloaded.execFor('session-custom-child-1'),
-      ),
+      reloaded.spawn({ workspaceId: 'ws1' }, reloaded.execFor('session-custom-child-1')),
     ).rejects.toMatchObject({ code: 'grant-required' })
     expect(reloaded.ask).not.toHaveBeenCalled()
     expect(reloaded.authority.getGrant('session-custom-child-1')).toBeUndefined()
@@ -592,10 +604,7 @@ describe('owner consent managed-child boundaries', () => {
     reloaded.addSession('session-target-child-9')
     reloaded.setAsk(allow)
     await expect(
-      reloaded.spawn(
-        { workspaceId: 'ws1' },
-        reloaded.execFor('session-target-child-9'),
-      ),
+      reloaded.spawn({ workspaceId: 'ws1' }, reloaded.execFor('session-target-child-9')),
     ).rejects.toMatchObject({ code: 'grant-required' })
     expect(reloaded.ask).not.toHaveBeenCalled()
   })
@@ -604,9 +613,9 @@ describe('owner consent managed-child boundaries', () => {
     const h = makeHarness()
     const legacyId = `session-ts-${'a'.repeat(24)}`
     h.addSession(legacyId)
-    await expect(
-      h.spawn({ workspaceId: 'ws1' }, h.execFor(legacyId)),
-    ).rejects.toMatchObject({ code: 'grant-required' })
+    await expect(h.spawn({ workspaceId: 'ws1' }, h.execFor(legacyId))).rejects.toMatchObject({
+      code: 'grant-required',
+    })
     h.addSession('subagent-session', {
       header: { origin: 'subagent', delegationDepth: 1 },
     })
@@ -614,9 +623,9 @@ describe('owner consent managed-child boundaries', () => {
       h.spawn({ workspaceId: 'ws1' }, h.execFor('subagent-session')),
     ).rejects.toMatchObject({ code: 'grant-required' })
     h.addSession('deep-session', { header: { delegationDepth: 1 } })
-    await expect(
-      h.spawn({ workspaceId: 'ws1' }, h.execFor('deep-session')),
-    ).rejects.toMatchObject({ code: 'grant-required' })
+    await expect(h.spawn({ workspaceId: 'ws1' }, h.execFor('deep-session'))).rejects.toMatchObject({
+      code: 'grant-required',
+    })
     expect(h.ask).not.toHaveBeenCalled()
   })
 

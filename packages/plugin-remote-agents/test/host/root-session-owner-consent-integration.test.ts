@@ -6,9 +6,9 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import type { OwnerDeviceRegistration } from '@dsh-studio/mesh-core'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { SessionSpawnAuthority } from '../../../plugin-session-tools/src/host/grant-authority.js'
-import type { ConnectionFetchRouteLike } from '../../../plugin-session-tools/src/host/owner-access.js'
+import type { SessionSpawnAuthority } from '../../../plugin-session-tools/src/host/grant-authority.js'
 import * as SessionToolsPlugin from '../../../plugin-session-tools/src/host/index.js'
+import type { ConnectionFetchRouteLike } from '../../../plugin-session-tools/src/host/owner-access.js'
 import {
   OWNER_ACCESS_PATH,
   OWNER_ACCESS_REVOKE_PATH,
@@ -130,10 +130,11 @@ function makeNodeServices(
     sessionOptions: { workspaceId?: string; header?: Record<string, unknown> } = {},
   ): void => {
     const workspaceId = sessionOptions.workspaceId ?? 'ws1'
+    clock += 1
     records.set(sessionId, {
       header: {
         id: sessionId,
-        createdAt: (clock += 1),
+        createdAt: clock,
         cwd: workspaceId === 'ws1' ? '/work' : '/other',
         ...sessionOptions.header,
       },
@@ -177,48 +178,50 @@ function makeNodeServices(
         ...(request.agentPreset === undefined ? {} : { agentPreset: request.agentPreset }),
       }
     }),
-    prompt: vi.fn(async (request: { sessionId: string; requestId: string; content: { text?: string }[] }) => {
-      const record = records.get(request.sessionId)
-      if (record === undefined) throw new Error('missing session')
-      const seq = record.events.length + 1
-      turnNumber += 1
-      const text = request.content.map((part) => part.text ?? '').join('')
-      record.events.push(
-        { seq, type: 'turn/start', time: 1_000 + seq, data: { turn: turnNumber } },
-        {
-          seq: seq + 1,
-          type: 'user/message',
-          time: 1_001 + seq,
-          data: {
-            id: `user-${request.requestId}`,
-            role: 'user',
-            content: [{ type: 'text', text }],
-            source: { kind: 'user', rpcId: request.requestId },
-          },
-        },
-        {
-          seq: seq + 2,
-          type: 'assistant/message',
-          time: 1_002 + seq,
-          data: {
-            turn: turnNumber,
-            step: 1,
-            message: {
-              id: `assistant-${request.sessionId}-${seq}`,
-              role: 'assistant',
-              content: [{ type: 'text', text: `answer from ${nodeId}` }],
+    prompt: vi.fn(
+      async (request: { sessionId: string; requestId: string; content: { text?: string }[] }) => {
+        const record = records.get(request.sessionId)
+        if (record === undefined) throw new Error('missing session')
+        const seq = record.events.length + 1
+        turnNumber += 1
+        const text = request.content.map((part) => part.text ?? '').join('')
+        record.events.push(
+          { seq, type: 'turn/start', time: 1_000 + seq, data: { turn: turnNumber } },
+          {
+            seq: seq + 1,
+            type: 'user/message',
+            time: 1_001 + seq,
+            data: {
+              id: `user-${request.requestId}`,
+              role: 'user',
+              content: [{ type: 'text', text }],
+              source: { kind: 'user', rpcId: request.requestId },
             },
           },
-        },
-        {
-          seq: seq + 3,
-          type: 'turn/end',
-          time: 1_003 + seq,
-          data: { turn: turnNumber, reason: { kind: 'stop' } },
-        },
-      )
-      return { accepted: true }
-    }),
+          {
+            seq: seq + 2,
+            type: 'assistant/message',
+            time: 1_002 + seq,
+            data: {
+              turn: turnNumber,
+              step: 1,
+              message: {
+                id: `assistant-${request.sessionId}-${seq}`,
+                role: 'assistant',
+                content: [{ type: 'text', text: `answer from ${nodeId}` }],
+              },
+            },
+          },
+          {
+            seq: seq + 3,
+            type: 'turn/end',
+            time: 1_003 + seq,
+            data: { turn: turnNumber, reason: { kind: 'stop' } },
+          },
+        )
+        return { accepted: true }
+      },
+    ),
     wait: vi.fn(async (request: { sessionId: string }) => {
       const record = records.get(request.sessionId)
       const cursor = record?.events.at(-1)?.seq ?? 0
@@ -409,11 +412,7 @@ async function startPair() {
   const root = tempDir()
   const pskPath = join(root, 'psk.bin')
   writeFileSync(pskPath, randomBytes(32))
-  const [port1, port2, ownerPort] = await Promise.all([
-    freeTcpPort(),
-    freeTcpPort(),
-    freeTcpPort(),
-  ])
+  const [port1, port2, ownerPort] = await Promise.all([freeTcpPort(), freeTcpPort(), freeTcpPort()])
   const ownerOrigin = `http://localhost:${String(ownerPort)}`
   const [ctx1, ctx2] = [new Context(), new Context()]
   contexts.push(ctx1, ctx2)
@@ -421,19 +420,18 @@ async function startPair() {
   let localChild = 0
   let remoteChild = 0
   const services1 = makeNodeServices('profile-1', 'n1', {
-    actualIdFor: () => `session-custom-local-${(localChild += 1)}`,
+    actualIdFor: () => {
+      localChild += 1
+      return `session-custom-local-${localChild}`
+    },
   })
   const services2 = makeNodeServices('profile-2', 'n2', {
-    actualIdFor: () => `session-custom-remote-${(remoteChild += 1)}`,
+    actualIdFor: () => {
+      remoteChild += 1
+      return `session-custom-remote-${remoteChild}`
+    },
   })
-  for (const caller of [
-    'caller-1',
-    'caller-2',
-    'caller-3',
-    'caller-4',
-    'caller-5',
-    'caller-7',
-  ]) {
+  for (const caller of ['caller-1', 'caller-2', 'caller-3', 'caller-4', 'caller-5', 'caller-7']) {
     services1.addSession(caller)
   }
   const stateDir1 = join(root, 'session-tools-n1')
@@ -550,25 +548,23 @@ async function startPair() {
   if (configured2.status !== 200) {
     throw new Error(`host2 configure failed: ${JSON.stringify(configured2)}`)
   }
-  await waitUntil(
-    async () => {
-      const [state1, state2] = await Promise.all([
-        callConnectionRoute(connection1, ROUTES.state),
-        callConnectionRoute(connection2, ROUTES.state),
-      ])
-      const cluster1 = state1.json.cluster as Record<string, unknown> | undefined
-      const cluster2 = state2.json.cluster as Record<string, unknown> | undefined
-      const admin1 = state1.json.admin as { owners?: unknown[] } | undefined
-      const admin2 = state2.json.admin as { owners?: unknown[] } | undefined
-      return (
-        cluster1?.activeLeader === true &&
-        cluster1?.leaderId === 'n1' &&
-        cluster2?.leaderId === 'n1' &&
-        (admin1?.owners?.length ?? 0) > 0 &&
-        (admin2?.owners?.length ?? 0) > 0
-      )
-    },
-  )
+  await waitUntil(async () => {
+    const [state1, state2] = await Promise.all([
+      callConnectionRoute(connection1, ROUTES.state),
+      callConnectionRoute(connection2, ROUTES.state),
+    ])
+    const cluster1 = state1.json.cluster as Record<string, unknown> | undefined
+    const cluster2 = state2.json.cluster as Record<string, unknown> | undefined
+    const admin1 = state1.json.admin as { owners?: unknown[] } | undefined
+    const admin2 = state2.json.admin as { owners?: unknown[] } | undefined
+    return (
+      cluster1?.activeLeader === true &&
+      cluster1?.leaderId === 'n1' &&
+      cluster2?.leaderId === 'n1' &&
+      (admin1?.owners?.length ?? 0) > 0 &&
+      (admin2?.owners?.length ?? 0) > 0
+    )
+  })
   return {
     ctx1,
     ctx2,
@@ -591,10 +587,7 @@ async function startPair() {
   }
 }
 
-function ownerAccessRoute(
-  connection: ConnectionStub,
-  path: string,
-): ConnectionFetchRouteLike {
+function ownerAccessRoute(connection: ConnectionStub, path: string): ConnectionFetchRouteLike {
   const route = connection.routes.get(path)
   if (route === undefined) throw new Error(`missing route ${path}`)
   return route

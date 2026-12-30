@@ -48,7 +48,7 @@ function limits(overrides: Partial<OwnerGrantRequest> = {}): OwnerGrantRequest {
 function makeDirectHarness() {
   const dir = mkdtempSync(join(tmpdir(), 'owner-access-'))
   dirs.push(dir)
-  let clock = 1_000_000
+  const clock = 1_000_000
   const authority = new SessionSpawnAuthority({
     now: () => clock,
     managedChildrenPath: join(dir, 'managed-children.json'),
@@ -94,10 +94,7 @@ function makeDirectHarness() {
     }),
   })
   const approve = async (sessionId: string) => {
-    await consent.spawnFromTool(
-      { agent: { session: { id: sessionId } } },
-      { workspaceId: 'ws1' },
-    )
+    await consent.spawnFromTool({ agent: { session: { id: sessionId } } }, { workspaceId: 'ws1' })
   }
   return { authority, consent, approve, clock: () => clock }
 }
@@ -122,7 +119,10 @@ function makeFakeConnection() {
   }
 }
 
-function routeFor(routes: readonly ConnectionFetchRouteLike[], path: string): ConnectionFetchRouteLike {
+function routeFor(
+  routes: readonly ConnectionFetchRouteLike[],
+  path: string,
+): ConnectionFetchRouteLike {
   const route = routes.find((candidate) => candidate.path === path)
   if (route === undefined) throw new Error(`missing route ${path}`)
   return route
@@ -154,9 +154,7 @@ describe('owner-access routes', () => {
     const fake = makeFakeConnection()
     registerOwnerAccessRoutes(fake.connection, h.consent)
     const route = routeFor(fake.routes, OWNER_ACCESS_PATH)
-    const response = await route.fetch(
-      jsonRequest(`${OWNER_ACCESS_PATH}?sessionId=session-a`),
-    )
+    const response = await route.fetch(jsonRequest(`${OWNER_ACCESS_PATH}?sessionId=session-a`))
     expect(response.status).toBe(200)
     expect(response.headers.get('content-type')).toContain('application/json')
     expect(response.headers.get('cache-control')).toBe('no-store')
@@ -309,23 +307,15 @@ describe('owner-access routes', () => {
     const postRoute = routeFor(fake.routes, OWNER_ACCESS_REVOKE_PATH)
 
     expect((await getRoute.fetch(jsonRequest(OWNER_ACCESS_PATH))).status).toBe(400)
+    expect((await getRoute.fetch(jsonRequest(`${OWNER_ACCESS_PATH}?sessionId=`))).status).toBe(400)
     expect(
-      (await getRoute.fetch(jsonRequest(`${OWNER_ACCESS_PATH}?sessionId=`))).status,
-    ).toBe(400)
-    expect(
-      (
-        await getRoute.fetch(
-          jsonRequest(`${OWNER_ACCESS_PATH}?sessionId=a&sessionId=session-a`),
-        )
-      ).status,
+      (await getRoute.fetch(jsonRequest(`${OWNER_ACCESS_PATH}?sessionId=a&sessionId=session-a`)))
+        .status,
     ).toBe(400)
     const viewSpy = vi.spyOn(h.consent, 'view')
     expect(
-      (
-        await getRoute.fetch(
-          jsonRequest(`${OWNER_ACCESS_PATH}?sessionId=session-a&extra=1`),
-        )
-      ).status,
+      (await getRoute.fetch(jsonRequest(`${OWNER_ACCESS_PATH}?sessionId=session-a&extra=1`)))
+        .status,
     ).toBe(400)
     expect(viewSpy).not.toHaveBeenCalled()
     viewSpy.mockRestore()
@@ -393,7 +383,10 @@ describe('owner-access real DSH admission contract', () => {
       /* @vite-ignore */ connectionModule
     )) as {
       readonly ConnectionAuthentication: new (ctx: unknown) => unknown
-      readonly HostConnectionService: new (ctx: unknown, trustedHosts: readonly string[]) => {
+      readonly HostConnectionService: new (
+        ctx: unknown,
+        trustedHosts: readonly string[],
+      ) => {
         readonly authentication: {
           register(provider: unknown): unknown
         }
@@ -433,9 +426,7 @@ describe('owner-access real DSH admission contract', () => {
             ? request.headers
             : (request.headers as Record<string, string | undefined>)
         const credential =
-          headers instanceof Headers
-            ? headers.get('x-test-auth')
-            : headers['x-test-auth']
+          headers instanceof Headers ? headers.get('x-test-auth') : headers['x-test-auth']
         if (credential === 'owner') return owner
         if (credential === 'non-owner') return nonOwner
         if (credential === 'disposed') return disposed
@@ -518,19 +509,16 @@ describe('owner-access real DSH admission contract', () => {
     expect(unsupported.status).toBe(404)
     expect(authority.getActiveGrant('session-b')).toBeDefined()
 
-    const revokeRequest = new Request(
-      `http://127.0.0.1:1234${OWNER_ACCESS_REVOKE_PATH}`,
-      {
-        method: 'POST',
-        headers: {
-          host: '127.0.0.1:1234',
-          origin: 'http://127.0.0.1:1234',
-          'content-type': 'application/json',
-          'x-test-auth': 'owner',
-        },
-        body: JSON.stringify({ sessionId: 'session-b' }),
+    const revokeRequest = new Request(`http://127.0.0.1:1234${OWNER_ACCESS_REVOKE_PATH}`, {
+      method: 'POST',
+      headers: {
+        host: '127.0.0.1:1234',
+        origin: 'http://127.0.0.1:1234',
+        'content-type': 'application/json',
+        'x-test-auth': 'owner',
       },
-    )
+      body: JSON.stringify({ sessionId: 'session-b' }),
+    })
     const revokeResponse = await shared.fetch(revokeRequest, ownerAdmission.peer)
     expect(revokeResponse.status).toBe(200)
     expect((await revokeResponse.json()) as OwnerAccessRevokeResponse).toEqual({

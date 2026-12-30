@@ -18,7 +18,7 @@ interface ConnectionService {
         headers: IncomingMessage['headers'];
     }): 401 | 403 | undefined;
 }
-interface HostContext extends Context {
+interface HostContext extends Omit<Context, 'connection'> {
     connection: ConnectionService;
 }
 /** Row configuration. The restart action is opt-in until its live UAC check passes. */
