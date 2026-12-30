@@ -27,7 +27,7 @@
     "dsh-studio-answer-page": true,
     "dsh-studio-computer-use-recorder": true,
     "dsh-studio-coordinator": true,
-    "dsh-studio-dependencies": false,
+    "dsh-studio-dependencies": true,
     "dsh-studio-exploratory-testing": false,
     "dsh-studio-github-cli": true,
     "dsh-studio-goal-loop": true,
