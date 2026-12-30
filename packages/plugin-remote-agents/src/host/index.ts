@@ -371,6 +371,16 @@ export async function apply(rawCtx: Context, rawConfig?: unknown): Promise<void>
     installAutomationPlacement(ctx as unknown as PlacementHost, {
       stateDir: config.stateDir,
       isActiveLeader: () => runtime.leaseStatus().active === true,
+      getLeadershipSnapshot: () => {
+        const lease = runtime.leaseStatus()
+        return {
+          activeLeader: lease.active,
+          quorum: lease.quorum,
+          leaderNodeId: lease.leaderNodeId,
+          term: lease.term,
+          epoch: lease.epoch,
+        }
+      },
       warn: (message) => logger.warn?.(message),
     })
   } catch (error) {
