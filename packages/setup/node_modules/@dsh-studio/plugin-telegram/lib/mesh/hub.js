@@ -20,6 +20,13 @@ export class LeaderFencedError extends Error {
         this.name = 'LeaderFencedError';
     }
 }
+/** Raised when a topic creation previously had an unknown outcome and must not be retried blindly. */
+export class TopicCreationPendingError extends Error {
+    constructor(message = 'the topic creation outcome is unknown; reconciliation is required before retrying') {
+        super(message);
+        this.name = 'TopicCreationPendingError';
+    }
+}
 const MAX_FILE_SHARE_CHUNKS = 200;
 const MAX_FILE_SHARE_RAW_CHUNK = 512 * 1024;
 const PENDING_FILE_SHARE_TTL_MS = 5 * 60_000;
@@ -89,6 +96,10 @@ export class Hub {
     silentBacklogPruned = false;
     topicTitlesRefreshing = false;
     lastTopicTitleRefreshAt = 0;
+    currentLeaseToken;
+    conflictUntil;
+    lastConflictAt;
+    lastRecoveryError;
     constructor(options) {
         this.options = options;
         this.now = options.now ?? Date.now;
@@ -103,6 +114,46 @@ export class Hub {
     }
     active() {
         return this.options.leadership.isActiveLeader();
+    }
+    retryUnknownOutbox() {
+        return this.options.leadership.retryUnknownOutbox?.() === true;
+    }
+    recordRecoveryError(error) {
+        this.lastRecoveryError = shortError(error);
+        this.options.logger?.warn(`telegram mesh hub recovery: ${this.lastRecoveryError}`);
+    }
+    currentLease() {
+        return this.options.leadership.activeLease();
+    }
+    trackLeaseChange() {
+        const lease = this.active() ? this.currentLease() : undefined;
+        const token = lease === undefined ? undefined : `${lease.term}:${lease.epoch}`;
+        if (token === this.currentLeaseToken)
+            return;
+        this.currentLeaseToken = token;
+        if (this.pendingFileShares.size > 0)
+            this.pendingFileShares.clear();
+    }
+    /** Observable Telegram conflict backoff state. */
+    conflictState() {
+        const now = this.now();
+        return {
+            active: this.conflictUntil !== undefined && now < this.conflictUntil,
+            ...(this.lastConflictAt === undefined ? {} : { lastConflictAt: this.lastConflictAt }),
+            ...(this.conflictUntil === undefined ? {} : { retryAt: this.conflictUntil }),
+        };
+    }
+    /** Diagnostics including emergency mode, ownership and recovery state. */
+    status() {
+        return {
+            nodeId: this.options.nodeId,
+            active: this.active(),
+            emergency: this.options.leadership.emergency?.() === true,
+            ownerNodeId: this.options.leadership.ownerNodeId?.() ?? this.options.nodeId,
+            returning: this.options.leadership.returning?.() === true,
+            conflict: this.conflictState(),
+            ...(this.lastRecoveryError === undefined ? {} : { recoveryError: this.lastRecoveryError }),
+        };
     }
     assertActive() {
         if (!this.active())
@@ -153,6 +204,10 @@ export class Hub {
                 await this.sleep(120);
                 continue;
             }
+            if (this.conflictUntil !== undefined && this.now() < this.conflictUntil) {
+                await this.sleep(Math.min(1000, Math.max(10, this.conflictUntil - this.now())));
+                continue;
+            }
             const controller = new AbortController();
             this.activePolls.add(controller);
             const leaseWatch = setInterval(() => {
@@ -167,6 +222,7 @@ export class Hub {
                 const updates = await this.options.telegram.getUpdates(offset, this.pollTimeoutSec, controller.signal);
                 if (updates.length === 0) {
                     backoff = 0;
+                    this.conflictUntil = undefined;
                     continue;
                 }
                 if (this.assertActive() !== pollLease)
@@ -174,6 +230,7 @@ export class Hub {
                 const nextOffset = Math.max(...updates.map((update) => update.update_id)) + 1;
                 await this.propose({ type: 'tg.receive', updates, nextOffset });
                 backoff = 0;
+                this.conflictUntil = undefined;
             }
             catch (error) {
                 if (error instanceof LeaderFencedError || !this.active()) {
@@ -194,6 +251,8 @@ export class Hub {
                 else if (error instanceof TelegramError && error.code === 'conflict') {
                     this.options.logger?.warn('telegram mesh hub: another consumer polls this bot; waiting');
                     backoff = Math.max(2_000, backoff * 2 || 2_000);
+                    this.lastConflictAt = this.now();
+                    this.conflictUntil = this.now() + backoff;
                 }
                 else {
                     backoff = Math.min(10_000, backoff === 0 ? 500 : backoff * 2);
@@ -209,6 +268,7 @@ export class Hub {
     async workLoop() {
         while (this.running && !this.stopping) {
             let worked = false;
+            this.trackLeaseChange();
             if (this.pendingFileShares.size > 0)
                 this.prunePendingFileShares();
             try {
@@ -260,14 +320,26 @@ export class Hub {
         if (this.recoveredToken === token)
             return;
         this.pendingFileShares.clear();
+        this.trackLeaseChange();
+        const retryUnknown = this.retryUnknownOutbox();
+        const staleSending = this.state.outbox.filter((item) => item.status === 'sending' &&
+            (item.claimedBy !== this.options.nodeId ||
+                item.claimedTerm !== lease.term ||
+                item.claimedEpoch !== lease.epoch));
         await this.propose({
             type: 'outbox.recover',
             nodeId: this.options.nodeId,
             term: lease.term,
             epoch: lease.epoch,
+            ...(retryUnknown ? { retryUnknown: true } : {}),
         });
+        if (!retryUnknown) {
+            for (const item of staleSending)
+                this.recordOutboxSettlement(item, 'unknown', undefined, lease);
+        }
         this.recoveredToken = token;
         this.retries.clear();
+        this.options.leadership.onLeaseRecovered?.();
     }
     async ensureBotIdentity() {
         if (this.botCheckedTerm === this.term && this.botId !== undefined) {
@@ -367,7 +439,28 @@ export class Hub {
     async enqueue(items) {
         if (items.length === 0)
             return;
+        this.recordOutboxParts(items);
         await this.propose({ type: 'outbox.enqueue', items });
+    }
+    recordOutboxParts(items) {
+        const recovery = this.options.recovery;
+        if (recovery === undefined)
+            return;
+        for (const item of items) {
+            if (item.eventId === undefined || item.partId === undefined)
+                continue;
+            try {
+                recovery.recordPart({
+                    partId: item.partId,
+                    eventId: item.eventId,
+                    state: 'pending',
+                    updatedAt: this.now(),
+                });
+            }
+            catch (error) {
+                this.recordRecoveryError(error);
+            }
+        }
     }
     allowTurnEnd(kind, key) {
         const marks = kind === 'accepted' ? this.acceptedTurnEnds : this.notifiedTurnEnds;
@@ -449,6 +542,8 @@ export class Hub {
             ...(options.replyMarkup === undefined ? {} : { replyMarkup: options.replyMarkup }),
             ...(options.interactionKey === undefined ? {} : { interactionKey: options.interactionKey }),
             ...(options.format === undefined ? {} : { format: options.format }),
+            ...(options.eventId === undefined ? {} : { eventId: options.eventId }),
+            ...(options.partId === undefined ? {} : { partId: options.partId }),
         };
     }
     async enqueueMessage(id, text, options = {}) {
@@ -509,7 +604,12 @@ export class Hub {
         }
     }
     topicByThread(threadId) {
-        return Object.values(this.state.topics).find((topic) => topic.threadId === threadId);
+        return Object.values(this.state.topics).find((topic) => topic.threadId === threadId && topic.state !== 'superseded');
+    }
+    threadOf(topic) {
+        if (topic.threadId === undefined)
+            throw new Error(`topic ${topic.nodeId}:${topic.sessionId} is not bound to a thread`);
+        return topic.threadId;
     }
     async pinTopicMessage(topic, messageId) {
         const telegram = this.options.telegram;
@@ -578,6 +678,9 @@ export class Hub {
             }
             return existing;
         }
+        if (existing !== undefined && (existing.state === 'creating' || existing.state === 'unknown')) {
+            throw new TopicCreationPendingError(`topic creation for ${nodeId}:${sessionId} has an unknown outcome; not retrying blindly`);
+        }
         const pending = this.topicCreations.get(key);
         if (pending !== undefined)
             return await pending;
@@ -585,7 +688,41 @@ export class Hub {
             this.assertActive();
             const displayTitle = sessionDisplayTitle(sessionId, title);
             const labelTitle = topicName(nodeId, displayTitle);
-            const created = await this.gated(() => this.options.telegram.createForumTopic(this.options.chatId, labelTitle));
+            const marker = {
+                nodeId,
+                sessionId,
+                title: displayTitle,
+                createdAt: this.now(),
+                state: 'creating',
+                creationRequestId: `${this.options.nodeId}:${nodeId}:${sessionId}:${randomUUID()}`,
+            };
+            await this.propose({ type: 'topic.bind', topic: marker });
+            const afterMarker = this.state.topics[key];
+            if (afterMarker?.threadId !== undefined)
+                return afterMarker;
+            let created;
+            try {
+                created = await this.gated(() => this.options.telegram.createForumTopic(this.options.chatId, labelTitle));
+            }
+            catch (error) {
+                if (error instanceof LeaderFencedError)
+                    throw error;
+                const unknown = error instanceof TelegramError && error.code === 'unknown-creation';
+                if (unknown) {
+                    await this.propose({
+                        type: 'topic.bind',
+                        topic: { ...marker, state: 'unknown' },
+                    }).catch((persistError) => {
+                        this.options.logger?.warn(`telegram mesh hub: could not persist unknown topic creation: ${shortError(persistError)}`);
+                    });
+                }
+                else {
+                    await this.propose({ type: 'topic.abandon', nodeId, sessionId }).catch((persistError) => {
+                        this.options.logger?.warn(`telegram mesh hub: could not clear failed topic creation: ${shortError(persistError)}`);
+                    });
+                }
+                throw error;
+            }
             this.assertActive();
             const topic = {
                 nodeId,
@@ -593,9 +730,11 @@ export class Hub {
                 threadId: created.message_thread_id,
                 title: displayTitle,
                 createdAt: this.now(),
+                state: 'active',
             };
             await this.propose({ type: 'topic.bind', topic });
-            return topic;
+            const resolved = this.state.topics[key];
+            return resolved?.threadId !== undefined ? resolved : topic;
         })();
         this.topicCreations.set(key, creation);
         try {
@@ -764,6 +903,12 @@ export class Hub {
                 return await this.handleReply(update, typed.callRef, typed.copyId, typed.text);
             case 'general-text':
                 return await this.handleGeneralText(update, typed.text);
+            case 'superseded': {
+                await this.enqueueMessage(`superseded:${update.update_id}`, typed.authoritativeThreadId === undefined
+                    ? '⚠️ This topic was superseded during partition reconciliation and is no longer authoritative. No prompt was admitted.'
+                    : `⚠️ This topic was superseded during partition reconciliation. Continue in the authoritative topic (thread ${typed.authoritativeThreadId}); no prompt was admitted here.`, { priority: 0, threadId: typed.threadId, purpose: 'notice' });
+                return;
+            }
         }
     }
     async handleStart(update) {
@@ -1097,7 +1242,7 @@ export class Hub {
             }
             const existingTopic = this.state.topics[topicKey(from, sessionId)];
             let threadId;
-            if (existingTopic !== undefined) {
+            if (existingTopic?.threadId !== undefined) {
                 threadId = existingTopic.threadId;
             }
             else {
@@ -1114,7 +1259,7 @@ export class Hub {
                     throw new MeshRpcError('bad-request', 'file sharing requires a live root session on its machine');
                 }
                 const topic = await this.ensureTopic(from, sessionId, row.title);
-                threadId = topic.threadId;
+                threadId = this.threadOf(topic);
             }
             share = {
                 sessionId,
@@ -1497,7 +1642,30 @@ export class Hub {
         const event = this.state.pendingEvents[0];
         if (event === undefined)
             return false;
+        const recovery = this.options.recovery;
+        if (recovery !== undefined) {
+            try {
+                if (recovery.isResolved(event.id)) {
+                    await this.propose({ type: 'events.consume', ids: [event.id] });
+                    return true;
+                }
+            }
+            catch (error) {
+                this.recordRecoveryError(error);
+            }
+        }
         await this.deliverEvent(event);
+        const hasQueuedWork = this.state.outbox.some((item) => item.eventId === event.id);
+        if (recovery !== undefined && !hasQueuedWork) {
+            try {
+                recovery.recordEventReceipt(event.id, 'terminal', {
+                    ownerNodeId: this.options.nodeId,
+                });
+            }
+            catch (error) {
+                this.recordRecoveryError(error);
+            }
+        }
         await this.propose({ type: 'events.consume', ids: [event.id] });
         return true;
     }
@@ -1507,11 +1675,16 @@ export class Hub {
         const topic = await this.ensureTopic(event.nodeId, event.sessionId, event.title);
         const assistantEventId = `${event.nodeId}:${event.sessionId}:seq:${seq}:assistant`;
         const parts = splitFormattedHtml(formatTelegramHtml(text), MAX_TEXT);
-        await this.enqueue(parts.map((part, index) => this.messageItem(`message:${assistantEventId}:${index}`, part, {
-            threadId: topic.threadId,
-            priority: 2,
-            format: 'html',
-        })));
+        await this.enqueue(parts.map((part, index) => {
+            const partId = `message:${assistantEventId}:${index}`;
+            return this.messageItem(partId, part, {
+                threadId: this.threadOf(topic),
+                priority: 2,
+                format: 'html',
+                eventId: event.id,
+                partId,
+            });
+        }));
     }
     async syncQuietTopicTitle(event) {
         const existing = this.state.topics[topicKey(event.nodeId, event.sessionId)];
@@ -1533,9 +1706,14 @@ export class Hub {
             }
             case 'session-archived': {
                 const topic = this.state.topics[topicKey(event.nodeId, event.sessionId)];
-                if (topic !== undefined)
+                if (topic?.threadId !== undefined)
                     await this.enqueue([
-                        this.messageItem(`archived:${event.id}`, '📦 Session archived on its machine. New messages will not be admitted.', { threadId: topic.threadId, priority: 1 }),
+                        this.messageItem(`archived:${event.id}`, '📦 Session archived on its machine. New messages will not be admitted.', {
+                            threadId: this.threadOf(topic),
+                            priority: 1,
+                            eventId: event.id,
+                            partId: `archived:${event.id}`,
+                        }),
                     ]);
                 return;
             }
@@ -1560,9 +1738,11 @@ export class Hub {
                 const text = trimFormattedHtml(formatOwnerQuote(event.text ?? ''), MAX_TEXT, '…');
                 await this.enqueue([
                     this.messageItem(`prompt:${event.id}`, text, {
-                        threadId: topic.threadId,
+                        threadId: this.threadOf(topic),
                         priority: 2,
                         format: 'html',
+                        eventId: event.id,
+                        partId: `prompt:${event.id}`,
                     }),
                 ]);
                 return;
@@ -1580,7 +1760,12 @@ export class Hub {
                 };
                 await this.propose({ type: 'attention.add', item: attention });
                 await this.enqueue([
-                    this.messageItem(`error:${event.id}`, text, { threadId: topic.threadId, priority: 1 }),
+                    this.messageItem(`error:${event.id}`, text, {
+                        threadId: this.threadOf(topic),
+                        priority: 1,
+                        eventId: event.id,
+                        partId: `error:${event.id}`,
+                    }),
                 ]);
                 await this.settleOwnerPrompt(`${event.nodeId}:${event.sessionId}`, OWNER_PROMPT_FAILED_REACTION);
                 return;
@@ -1605,8 +1790,10 @@ export class Hub {
                     return;
                 await this.enqueue([
                     this.messageItem(`done:${event.id}`, SILENT_TURN_TEXT, {
-                        threadId: topic.threadId,
+                        threadId: this.threadOf(topic),
                         priority: 1,
+                        eventId: event.id,
+                        partId: `done:${event.id}`,
                     }),
                 ]);
                 return;
@@ -1667,6 +1854,7 @@ export class Hub {
                     status: 'unknown',
                     error: 'the original card message id is unknown',
                 });
+                this.recordOutboxSettlement(item, 'unknown', undefined, lease);
                 if (item.purpose === 'card-outcome' && key !== undefined && key.threadId !== undefined) {
                     await this.enqueueMessage(`outcome-notice:${key.callRef}:${key.state}`, `ℹ️ ${key.outcomeText ?? 'Request closed.'}`, { threadId: key.threadId, priority: 0, purpose: 'notice' });
                 }
@@ -1723,6 +1911,7 @@ export class Hub {
                         status: 'sent',
                         messageId: message.message_id,
                     });
+                    this.recordOutboxSettlement(item, 'sent', message.message_id, lease);
                     if (item.id.startsWith('prompt:') && item.threadId !== undefined) {
                         const topic = this.topicByThread(item.threadId);
                         if (topic !== undefined)
@@ -1736,6 +1925,7 @@ export class Hub {
                         ...(markup === undefined ? {} : { replyMarkup: markup }),
                     }));
                     await this.propose({ type: 'outbox.settle', id: item.id, status: 'sent' });
+                    this.recordOutboxSettlement(item, 'sent', undefined, lease);
                 }
             }
             catch (error) {
@@ -1751,12 +1941,33 @@ export class Hub {
                 }
                 else if (error instanceof TelegramError &&
                     ['network', 'server', 'aborted', 'timeout'].includes(error.code)) {
-                    await this.propose({
-                        type: 'outbox.settle',
-                        id: item.id,
-                        status: 'unknown',
-                        error: shortError(error),
-                    });
+                    if (this.retryUnknownOutbox()) {
+                        await this.propose({
+                            type: 'attention.add',
+                            item: {
+                                id: `delivery:${item.id}`,
+                                kind: 'unknown',
+                                nodeId: this.options.nodeId,
+                                text: 'Delivery outcome unknown; retry scheduled (duplicate possible)',
+                                createdAt: this.now(),
+                            },
+                        });
+                        await this.propose({
+                            type: 'outbox.settle',
+                            id: item.id,
+                            status: 'pending',
+                            notBefore: this.now() + Math.min(30_000, 250 * 2 ** Math.min(item.attempts, 7)),
+                        });
+                    }
+                    else {
+                        await this.propose({
+                            type: 'outbox.settle',
+                            id: item.id,
+                            status: 'unknown',
+                            error: shortError(error),
+                        });
+                        this.recordOutboxSettlement(item, 'unknown', undefined, lease);
+                    }
                 }
                 else {
                     await this.propose({
@@ -1765,11 +1976,65 @@ export class Hub {
                         status: 'failed',
                         error: shortError(error),
                     });
+                    this.recordOutboxSettlement(item, 'failed', undefined, lease);
                 }
             }
             return true;
         }
         return false;
+    }
+    recordOutboxSettlement(item, status, messageId, lease) {
+        const recovery = this.options.recovery;
+        if (recovery === undefined || item.eventId === undefined)
+            return;
+        const partId = item.partId ?? item.id;
+        const partState = status === 'sent'
+            ? 'sent'
+            : status === 'failed'
+                ? 'failed'
+                : 'unknown';
+        const outcome = status === 'sent'
+            ? 'delivered'
+            : status === 'failed'
+                ? 'failed'
+                : 'terminal';
+        try {
+            recovery.recordPart({
+                partId,
+                eventId: item.eventId,
+                state: partState,
+                updatedAt: this.now(),
+                ...(messageId === undefined ? {} : { messageId }),
+            });
+            recovery.recordReceipt({
+                receiptId: `receipt:${partId}`,
+                eventId: item.eventId,
+                partId,
+                ownerNodeId: this.options.nodeId,
+                outcome,
+                confirmedAt: this.now(),
+                ...(messageId === undefined ? {} : { messageId }),
+                ...(lease === undefined ? {} : { term: lease.term, epoch: lease.epoch }),
+            });
+            const remaining = this.state.outbox.some((entry) => entry.eventId === item.eventId);
+            if (remaining)
+                return;
+            const parts = recovery.partsForEvent(item.eventId);
+            const missingPart = parts.some((part) => !recovery.hasReceipt(`receipt:${part.partId}`));
+            if (missingPart)
+                return;
+            recovery.recordReceipt({
+                receiptId: `receipt:${item.eventId}`,
+                eventId: item.eventId,
+                ownerNodeId: this.options.nodeId,
+                outcome,
+                confirmedAt: this.now(),
+                ...(lease === undefined ? {} : { term: lease.term, epoch: lease.epoch }),
+            });
+        }
+        catch (error) {
+            this.recordRecoveryError(error);
+        }
     }
     async interactionView(interaction) {
         return {
@@ -1778,10 +2043,47 @@ export class Hub {
             ...(interaction.decision === undefined ? {} : { decision: interaction.decision }),
         };
     }
+    /**
+     * Offers durable event copies from the recovery store to the active Hub.
+     * Only locally persisted copies are admitted; resolved events are skipped.
+     */
+    async ingestRecoveredEvents(events) {
+        if (!this.active() || events.length === 0)
+            return [];
+        const recovery = this.options.recovery;
+        if (recovery === undefined)
+            return [];
+        const known = new Set([
+            ...this.state.seenEventIds,
+            ...this.state.pendingEvents.map((event) => event.id),
+        ]);
+        const kept = [];
+        const turnSeen = new Set();
+        for (const event of events) {
+            if (typeof event.id !== 'string' || event.id === '' || known.has(event.id))
+                continue;
+            if (!recovery.hasEvent(event.id) || recovery.isResolved(event.id))
+                continue;
+            if (event.kind === 'turn-end' && event.notify !== false) {
+                const key = `${event.nodeId}:${event.sessionId}`;
+                if (turnSeen.has(key))
+                    continue;
+                turnSeen.add(key);
+                if (!this.allowTurnEnd('accepted', key))
+                    continue;
+            }
+            known.add(event.id);
+            kept.push(event);
+        }
+        if (kept.length === 0)
+            return [];
+        await this.propose({ type: 'events.ingest', events: kept });
+        return kept.map((event) => event.id);
+    }
     /** RPC dispatch for connector-to-Hub calls; every call is authenticated by the transport's `from` id. */
     async handleRpc(from, method, params) {
         if (!this.active())
-            throw new MeshRpcError('not-leader', `not the active Hub; current leader is ${this.options.nodeId}`);
+            throw new MeshRpcError('not-leader', `not the active Hub; current owner is ${this.options.leadership.ownerNodeId?.() ?? 'unknown'}`);
         this.assertActive();
         const p = (params ?? {});
         switch (method) {
@@ -1792,6 +2094,14 @@ export class Hub {
                 for (const event of events) {
                     if (event.nodeId !== from)
                         throw new MeshRpcError('forbidden', 'event nodeId does not match authenticated peer');
+                }
+                if (this.options.recovery !== undefined) {
+                    try {
+                        this.options.recovery.mergeEvents(events, from, from);
+                    }
+                    catch (error) {
+                        this.recordRecoveryError(error);
+                    }
                 }
                 const turnSeen = new Set();
                 const kept = events.filter((event) => {
@@ -1809,7 +2119,15 @@ export class Hub {
                 return { accepted: events.map((event) => event.id) };
             }
             case 'hub.fileShare':
-                return await this.receiveFileShare(from, p);
+                try {
+                    return await this.receiveFileShare(from, p);
+                }
+                catch (error) {
+                    if (error instanceof LeaderFencedError) {
+                        throw new MeshRpcError('not-leader', error.message);
+                    }
+                    throw error;
+                }
             case 'hub.heartbeat':
                 return { ok: true, nodeId: this.options.nodeId, term: this.term };
             case 'hub.typing': {
@@ -1818,11 +2136,13 @@ export class Hub {
                 if (typeof p.sessionId !== 'string' || p.sessionId.length === 0)
                     return { shown: false };
                 const topic = this.state.topics[topicKey(from, p.sessionId)];
+                if (topic?.threadId === undefined)
+                    return { shown: false };
                 const telegram = this.options.telegram;
                 const sendChatAction = telegram.sendChatAction;
-                if (topic === undefined || sendChatAction === undefined)
+                if (sendChatAction === undefined)
                     return { shown: false };
-                const shown = await this.gated(() => sendChatAction.call(telegram, this.options.chatId, topic.threadId));
+                const shown = await this.gated(() => sendChatAction.call(telegram, this.options.chatId, this.threadOf(topic)));
                 return { shown };
             }
             case 'hub.interactionReport': {
@@ -1837,7 +2157,7 @@ export class Hub {
                     await this.propose({
                         type: 'interaction.report',
                         report,
-                        threadId: topic.threadId,
+                        threadId: this.threadOf(topic),
                         ...(title === undefined ? {} : { title }),
                     });
                 }

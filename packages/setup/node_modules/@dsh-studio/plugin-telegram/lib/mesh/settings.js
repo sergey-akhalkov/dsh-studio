@@ -55,6 +55,7 @@ export function resolveMeshConfig(value, nodeId) {
         ['pollTimeoutSec', 'pollTimeoutSec'],
         ['questionTtlMs', 'questionTtlMs'],
         ['approvalWaitMs', 'approvalWaitMs'],
+        ['failoverTimeoutMs', 'failoverTimeoutMs'],
     ];
     const timings = {};
     for (const [key, label] of optional) {

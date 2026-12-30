@@ -241,6 +241,7 @@ async function verifyCandidateOnTemporaryDatabase(context) {
         HINDSIGHT_DATA_DIR: context.tempDatabaseDirectory,
         HINDSIGHT_API_RUN_MIGRATIONS_ON_STARTUP: 'true',
         HINDSIGHT_API_WORKER_ENABLED: 'false',
+        PYTHONDONTWRITEBYTECODE: '1',
     };
     const child = spawn(apiExecutable, ['--host', '127.0.0.1', '--port', String(port)], {
         cwd: context.directory,
@@ -481,7 +482,15 @@ export class RuntimeManager {
             throw new RuntimeError('install-failed', `managed Python install failed: ${python.stderr || python.stdout}`);
         }
         const venvDir = join(stageDir, 'venv');
-        const venv = await this.runner.run(uv.path, ['venv', venvDir, '--python', pythonVersion, '--python-preference', 'only-managed'], { cwd: stageDir, env: uvEnv });
+        const venv = await this.runner.run(uv.path, [
+            'venv',
+            venvDir,
+            '--python',
+            pythonVersion,
+            '--python-preference',
+            'only-managed',
+            '--relocatable',
+        ], { cwd: stageDir, env: uvEnv });
         if (venv.code !== 0) {
             throw new RuntimeError('install-failed', `isolated runtime environment failed: ${venv.stderr || venv.stdout}`);
         }
