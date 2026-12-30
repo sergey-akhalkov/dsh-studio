@@ -11,6 +11,7 @@
       "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
     },
+    "./client": "./lib/client.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./cordis.fragment.yml": "./cordis.fragment.yml",
     "./package.json": "./package.json"
@@ -18,6 +19,7 @@
   "files": [
     "lib/index.js",
     "lib/index.d.ts",
+    "lib/client.js",
     "lib/*.js",
     "lib/*.d.ts",
     "cordis.patch.yml",
@@ -56,6 +58,16 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-approval",
+        "@deepseek-ai/dsh-client-ui-user-questions"
+      ],
+      "external": []
     }
   }
 }
