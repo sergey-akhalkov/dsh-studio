@@ -71,6 +71,7 @@ describe('always-on change-delegation pointer budget', () => {
     expect(delivery).toContain('not-required')
     expect(delivery).not.toContain('human-owned')
     expect(delivery).not.toContain('records-only')
+    expect(delivery).not.toContain('Apply/Archive')
     expect(delivery).toContain('Done-Done')
     expect(explore).toContain('Capture hands off to Propose')
     expect(explore).toContain('references/create-change.md')

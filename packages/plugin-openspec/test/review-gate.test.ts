@@ -255,7 +255,11 @@ function hostAgent(
   }
 }
 
-function hostHarness(workspace: string, agents: Map<string, HostAgent>) {
+function hostHarness(
+  workspace: string,
+  agents: Map<string, HostAgent>,
+  workspaces?: ReadonlyMap<string, string>,
+) {
   const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>()
   const cleanups: Array<() => void> = []
   const routes: unknown[] = []
@@ -271,7 +275,19 @@ function hostHarness(workspace: string, agents: Map<string, HostAgent>) {
           ? {}
           : undefined,
     },
-    workingDirectory: { get: () => workspace },
+    workingDirectory: {
+      get: (session: unknown) => {
+        if (workspaces !== undefined) {
+          for (const [id, agent] of agents) {
+            if (agent.session === session) {
+              const mapped = workspaces.get(id)
+              if (mapped !== undefined) return mapped
+            }
+          }
+        }
+        return workspace
+      },
+    },
     connection: {
       fetch: {
         register: (route: unknown) => {
@@ -371,12 +387,12 @@ function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim()
 }
 
-function realWorkspace(): { root: string; changeDir: string; commit: string } {
+function realWorkspace(changeName = 'change-a'): { root: string; changeDir: string; commit: string } {
   const root = makeRoot()
   git(root, 'init', '-q')
   git(root, 'config', 'user.email', 'test@example.invalid')
   git(root, 'config', 'user.name', 'Test')
-  const changeDir = join(root, 'openspec', 'changes', 'change-a')
+  const changeDir = join(root, 'openspec', 'changes', changeName)
   mkdirSync(join(changeDir, 'specs', 'cap'), { recursive: true })
   writeFileSync(join(changeDir, '.openspec.yaml'), 'schema: spec-driven\n')
   writeFileSync(join(changeDir, 'proposal.md'), '# Proposal\n\nPlan for change-a.\n')
@@ -2603,4 +2619,158 @@ it('binds /openspec-archive-change per workspace across a two-session load witho
   expect(restored.binding('archive-a')).toBeUndefined()
   expect(restored.archivedChange('archive-a')).toBeUndefined()
   restored.dispose()
+})
+
+it('runs the archive command full lifecycle through Host callbacks across two workspaces and a reload', async () => {
+  const wsA = realWorkspace('change-a')
+  const wsB = realWorkspace('change-b')
+  await writeReviewRecord(wsA.root, wsA.changeDir, wsA.commit)
+  const deliveryPath = join(wsA.changeDir, 'reviews', 'delivery.json')
+  const writeDelivery = (planPr: Record<string, unknown>) => {
+    writeFileSync(deliveryPath, JSON.stringify({ schema: 1, planPr }))
+  }
+  writeDelivery({ url: 'https://github.com/o/r/pull/1', state: 'open' })
+
+  // Standalone archive skill intent is recognized without any user command text.
+  const intentGate = new ReviewGate({ workspaceOf: () => wsA.root })
+  intentGate.observeText('skill-only', '/openspec-explore')
+  expect(intentGate.mode('skill-only')).toBe('explore')
+  intentGate.observeToolIntent('skill-only', 'skill', { name: 'openspec-archive-change' })
+  expect(intentGate.mode('skill-only')).toBe('plan')
+  expect(intentGate.specFlow('skill-only')).toBe(true)
+  expect(intentGate.binding('skill-only')).toBeUndefined()
+  intentGate.dispose()
+
+  const agents = new Map<string, HostAgent>()
+  const a = hostAgent('archive-a', { createdAt: 1 })
+  const b = hostAgent('apply-b', { createdAt: 1 })
+  agents.set('archive-a', a)
+  agents.set('apply-b', b)
+  const workspaces = new Map([
+    ['archive-a', wsA.root],
+    ['apply-b', wsB.root],
+  ])
+  const harness = hostHarness(wsA.root, agents, workspaces)
+  await harness.preStep(a, '/openspec-archive-change change-a')
+  await harness.preStep(b, '/openspec-apply-change change-b')
+
+  expect(
+    emittedText(
+      await collect(
+        harness.stream('archive-a', async function* () {
+          yield* textChunks('archive pass')
+        }),
+      ),
+    ),
+  ).toBe('archive pass')
+  expect(
+    emittedText(
+      await collect(
+        harness.stream('apply-b', async function* () {
+          yield* textChunks('pending b plan')
+        }),
+      ),
+    ),
+  ).not.toContain('pending b plan')
+
+  const specA = join(wsA.root, 'openspec', 'specs', 'cap', 'spec.md')
+  const specB = join(wsB.root, 'openspec', 'specs', 'cap', 'spec.md')
+  const openDenied = await harness.preTool('archive-a', 'write', { file_path: specA })
+  expect(openDenied.kind).toBe('deny')
+  expect(openDenied.reason).toContain('merged plan PR')
+  expect(
+    (
+      await harness.preTool('archive-a', 'write', {
+        file_path: deliveryPath,
+      })
+    ).kind,
+  ).toBe('allow')
+
+  writeDelivery({
+    url: 'https://github.com/o/r/pull/1',
+    state: 'merged',
+    mergeCommit: 'deadbeef',
+  })
+  const unverified = await harness.preTool('archive-a', 'edit', { file_path: specA })
+  expect(unverified.kind).toBe('deny')
+  expect(unverified.reason).toContain('verified plan PR merge commit')
+
+  writeDelivery({
+    url: 'https://github.com/o/r/pull/1',
+    state: 'merged',
+    mergeCommit: wsA.commit,
+  })
+  expect((await harness.preTool('archive-a', 'edit', { file_path: specA })).kind).toBe('allow')
+  expect((await harness.preTool('apply-b', 'write', { file_path: specB })).kind).toBe('deny')
+
+  await harness.emit(
+    'tools/result',
+    { agent: { id: 'archive-a' }, name: 'edit', arguments: { file_path: specA } },
+    { isError: false },
+  )
+  await harness.emit('agent/turn-stopping', { agent: a })
+  expect(a.steerMessages).toHaveLength(0)
+  await harness.emit('agent/turn-stopping', { agent: b })
+  expect(b.steerMessages).toHaveLength(1)
+
+  // Disposing one session forgets only that session; the other keeps its gate.
+  await harness.emit('agent/disposed', { agent: b })
+  await harness.emit('agent/turn-stopping', { agent: b })
+  expect(b.steerMessages).toHaveLength(1)
+  expect((await harness.preTool('archive-a', 'edit', { file_path: specA })).kind).toBe('allow')
+  harness.unload()
+
+  // A new Host generation restores both sessions from their durable logs.
+  const reloaded = hostHarness(wsA.root, agents, workspaces)
+  expect((await reloaded.preTool('archive-a', 'edit', { file_path: specA })).kind).toBe('allow')
+  expect((await reloaded.preTool('apply-b', 'write', { file_path: specB })).kind).toBe('deny')
+  await reloaded.emit('agent/turn-stopping', { agent: b })
+  expect(b.steerMessages).toHaveLength(2)
+
+  mkdirSync(join(wsA.root, 'openspec', 'changes', 'archive'), { recursive: true })
+  renameSync(
+    wsA.changeDir,
+    join(wsA.root, 'openspec', 'changes', 'archive', '2026-12-31-change-a'),
+  )
+  expect(
+    emittedText(
+      await collect(
+        reloaded.stream('archive-a', async function* () {
+          yield* textChunks('after archive move')
+        }),
+      ),
+    ),
+  ).toBe('after archive move')
+  await reloaded.emit('agent/turn-stopping', { agent: a })
+  expect(a.steerMessages).toHaveLength(0)
+  expect((await reloaded.preTool('apply-b', 'write', { file_path: specB })).kind).toBe('deny')
+  reloaded.unload()
+
+  // An archived folder on a branch or gone from main never binds as completion.
+  const fresh = hostAgent('fresh-archive', { createdAt: 1 })
+  agents.set('fresh-archive', fresh)
+  const restarted = hostHarness(wsA.root, agents, workspaces)
+  expect(
+    emittedText(
+      await collect(
+        restarted.stream('archive-a', async function* () {
+          yield* textChunks('after restart')
+        }),
+      ),
+    ),
+  ).toBe('after restart')
+  await restarted.preStep(fresh, '/openspec-archive-change change-a')
+  expect(
+    emittedText(
+      await collect(
+        restarted.stream('fresh-archive', async function* () {
+          yield* textChunks('still active only')
+        }),
+      ),
+    ),
+  ).toBe('still active only')
+  expect((await restarted.preTool('apply-b', 'write', { file_path: specB })).kind).toBe('deny')
+  await restarted.emit('agent/turn-stopping', { agent: fresh })
+  expect(fresh.steerMessages).toHaveLength(0)
+  restarted.unload()
 })

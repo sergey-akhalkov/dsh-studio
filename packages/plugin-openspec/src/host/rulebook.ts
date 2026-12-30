@@ -29,16 +29,18 @@ export interface OpenSpecRulebook {
 
 /**
  * The single read-only description of every business rule the plugin applies
- * to each OpenSpec workflow. Explore, propose, update and apply use the
- * official skills with plugin-owned guidance appended at load time; archive
- * uses the official skill unchanged.
+ * to each OpenSpec workflow. Every workflow uses its official skill with the
+ * matching plugin-owned guidance appended at load time.
  */
 export function buildOpenSpecRulebook(
   guidance: string,
   runtime: RuntimeStatus | undefined,
-  archiveGuidance: string,
+  archiveGuidance: string | null,
   reviewers?: ReviewerSettingsView,
 ): OpenSpecRulebook {
+  if (archiveGuidance === null || archiveGuidance.trim() === '') {
+    throw new Error('The OpenSpec archive guidance asset is unavailable.')
+  }
   return {
     ...(reviewers === undefined ? {} : { reviewers }),
     runtime:
@@ -81,7 +83,7 @@ export function buildOpenSpecRulebook(
         draft: '/openspec-propose ',
         custom: true,
         instructions:
-          "The official openspec-propose skill is loaded with the plugin-owned delivery guidance: fresh main before any code work, scope and consent, complete plan before any handoff or implementation, no plan handoff without current independent spec-review PASS, reviewer-neutral route and fallback with unavailable draft-discussion rule, verified feasibility of options and prototypes before user handoff, recorded journey and three-variant selection, Don't Make Me Think and pixel-perfect product consistency, recording the tracked approved prototype reference before spec review, model spec review before human handoff with independent feasibility checks against real contracts and allowed scope and verification of the tracked approved prototype reference and the recorded journey with variant-selection evidence, executable tasks with bounded post-GREEN simplification before lane review, a change-scoped seam pass before conformance, lane reviews, conformance and the full gate, integration review with final rendered/interaction comparison against the approved prototype and UI and journey audit in integration review, GIF-stage UX/UI audit, repair and re-record, and the PR task including updating the branch from the current target branch and verifying no merge conflicts. The PR flow opens a plan-only PR after current spec-review PASS with only the plan, requires human owner merge before Apply, and starts Apply from the refreshed target in a new branch; agents never merge any PR. Each PR is opened for the human owner and is never merged by an agent. The explicit delivery record reviews/delivery.json schema 1 is written, committed and pushed at each handoff: planPr open after the plan PR opens; planPr merged with the verified mergeCommit on the refreshed implementation branch after owner-confirmed merge and before Apply; implementationPr open after the implementation PR opens; implementationPr is recorded merged with the verified mergeCommit, release and sync true in the third (archive) PR prepared by `/openspec-archive-change <name>` after owner merge and release verification, and the owner merges that PR; never infer confirmed facts from branch/tasks/version/git, no not-required release, and no agent merge, auto-merge, release or direct push. Missing records keep legacy progress; invalid records show file/reason correction, grant no milestone after Explore, close Apply/Archive and never Done-Done. Host Apply requires a merged plan PR whose mergeCommit matches current plan inputs, plus current spec-review PASS; a plan edited after merge stays closed even with fresh PASS until an updated/new plan PR is merged and recorded. Confirmed PR milestones and Done-Done survive later warnings. Done-Done requires archive in main, all tasks checked, release released and sync true.",
+          "The official openspec-propose skill is loaded with the plugin-owned delivery guidance: fresh main before any code work, scope and consent, complete plan before any handoff or implementation, no plan handoff without current independent spec-review PASS, reviewer-neutral route and fallback with unavailable draft-discussion rule, verified feasibility of options and prototypes before user handoff, recorded journey and three-variant selection, Don't Make Me Think and pixel-perfect product consistency, recording the tracked approved prototype reference before spec review, model spec review before human handoff with independent feasibility checks against real contracts and allowed scope and verification of the tracked approved prototype reference and the recorded journey with variant-selection evidence, executable tasks with bounded post-GREEN simplification before lane review, a change-scoped seam pass before conformance, lane reviews, conformance and the full gate, integration review with final rendered/interaction comparison against the approved prototype and UI and journey audit in integration review, GIF-stage UX/UI audit, repair and re-record, and the PR task including updating the branch from the current target branch and verifying no merge conflicts. The PR flow opens a plan-only PR after current spec-review PASS with only the plan, requires human owner merge before Apply, and starts Apply from the refreshed target in a new branch; agents never merge any PR. Each PR is opened for the human owner and is never merged by an agent. The explicit delivery record reviews/delivery.json schema 1 is written, committed and pushed at each handoff: planPr open after the plan PR opens; planPr merged with the verified mergeCommit on the refreshed implementation branch after owner-confirmed merge and before Apply; implementationPr open after the implementation PR opens; implementationPr is recorded merged with the verified mergeCommit, release and sync true in the third (archive) PR prepared by `/openspec-archive-change <name>` after owner merge and release verification, and the owner merges that PR; never infer confirmed facts from branch/tasks/version/git, no not-required release, and no agent merge, auto-merge, release or direct push. Missing records keep legacy progress; invalid records show file/reason correction, grant no milestone after Explore, block managed Apply writes and never Done-Done. Host Apply requires a merged plan PR whose mergeCommit matches current plan inputs, plus current spec-review PASS; a plan edited after merge stays closed even with fresh PASS until an updated/new plan PR is merged and recorded. Confirmed PR milestones and Done-Done survive later warnings. Done-Done requires archive in main, all tasks checked, release released and sync true.",
         notes: [
           'Official skills are materialized from the selected managed OpenSpec CLI into the plugin cache and refreshed automatically when the runtime selection changes.',
           'Spec, lane and integration reviewers follow the configured reviewer tools and fallback order in the generated routing block.',
@@ -133,9 +135,7 @@ export function buildOpenSpecRulebook(
         draft: '/openspec-archive-change <name>',
         custom: true,
         instructions:
-          archiveGuidance.trim() === ''
-            ? 'The archive guidance asset is unavailable; the official openspec-archive-change skill is delivered without plugin-owned guidance.'
-            : archiveGuidance.trim(),
+          archiveGuidance.trim(),
         notes: [
           'The archive completion guidance is appended to the delivered openspec-archive-change skill body at load time; cached upstream SKILL.md and workspace files are never modified.',
           'Preflight verifies the merged implementation, confirmed release and evidence-backed closeout tasks; it stops on any gap without changing main.',

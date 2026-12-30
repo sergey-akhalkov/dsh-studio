@@ -116,7 +116,7 @@ export function apply(ctx: Context, config: OpenSpecPluginConfig = {}): void {
       }`,
     )
   }
-  let archiveGuidance = ''
+  let archiveGuidance: string | null = null
   try {
     archiveGuidance = loadArchiveGuidance()
   } catch (error: unknown) {
@@ -1807,7 +1807,7 @@ export function registerRulebookRoute(
   runtime: OpenSpecRuntimeManager,
   guidance: string,
   reviewers: () => unknown = () => ({}),
-  archiveGuidance = '',
+  archiveGuidance: string | null = loadArchiveGuidance(),
 ): void {
   const connection = ctx.get('connection') as
     | { readonly fetch?: { register(route: FetchRoute): () => void } }
@@ -1825,11 +1825,20 @@ export function registerRulebookRoute(
     methods: ['GET'],
     requestBody: 'buffered',
     async fetch() {
-      const reviewerView = rulebookReviewerView(ctx, reviewers())
-      return jsonResponse(
-        200,
-        buildOpenSpecRulebook(guidance, runtime.status(), archiveGuidance, reviewerView),
-      )
+      try {
+        const reviewerView = rulebookReviewerView(ctx, reviewers())
+        return jsonResponse(
+          200,
+          buildOpenSpecRulebook(guidance, runtime.status(), archiveGuidance, reviewerView),
+        )
+      } catch (error: unknown) {
+        return jsonResponse(503, {
+          error:
+            error instanceof Error
+              ? error.message
+              : 'The OpenSpec archive guidance asset is unavailable.',
+        })
+      }
     },
   }
   const register = (): (() => void) => registry.register(route)

@@ -99,6 +99,7 @@ describe('OpenSpec rulebook', () => {
     expect(propose?.instructions).toContain('third (archive) PR')
     expect(propose?.instructions).not.toContain('records-only')
     expect(propose?.instructions).not.toContain('human-owned')
+    expect(propose?.instructions).not.toContain('Apply/Archive')
     expect(propose?.instructions).toContain('Done-Done requires archive in main')
     expect(propose?.notes.join('\n')).toContain('delivery record reviews/delivery.json')
     expect(propose?.notes.join('\n')).toContain(
@@ -154,6 +155,7 @@ describe('OpenSpec rulebook', () => {
     expect(apply?.instructions).toContain('third archive PR')
     expect(apply?.instructions).not.toContain('records-only')
     expect(apply?.instructions).not.toContain('human-owned')
+    expect(apply?.instructions).not.toContain('Apply/Archive')
     expect(apply?.instructions).toContain('never accept not-required release')
     expect(apply?.instructions).toContain('Done-Done requires archive in main')
     for (const workflow of [propose, apply]) {
@@ -540,5 +542,46 @@ describe('OpenSpec rulebook', () => {
         '',
       ),
     ).not.toThrow()
+  })
+
+  it('reports unavailable archive guidance as an error instead of a fallback', async () => {
+    expect(() => buildOpenSpecRulebook('## Policy\nManaged guidance.', status, null)).toThrow(
+      /archive guidance/u,
+    )
+    expect(() => buildOpenSpecRulebook('## Policy\nManaged guidance.', status, '  ')).toThrow(
+      /archive guidance/u,
+    )
+    const routes = new Map<string, { fetch(request: Request): Promise<Response> }>()
+    const runtime = {
+      acquire: vi.fn(),
+      refresh: vi.fn(),
+      status: () => status,
+      onChange: () => () => {},
+    }
+    const ctx = {
+      get(name: string) {
+        if (name !== 'connection') return undefined
+        return {
+          fetch: {
+            register(route: { path: string }) {
+              routes.set(route.path, route as never)
+              return () => routes.delete(route.path)
+            },
+          },
+        }
+      },
+      effect(callback: () => () => void) {
+        return callback()
+      },
+    }
+    registerRulebookRoute(ctx as never, runtime as never, '## Policy\nManaged guidance.', () => ({}), null)
+    const route = routes.get(RULES_ROUTE)
+    if (route === undefined) throw new Error('rulebook route was not registered')
+    const response = await route.fetch(new Request(`http://localhost${RULES_ROUTE}`))
+    expect(response.status).toBe(503)
+    const body = (await response.json()) as { error: string }
+    expect(body.error).toContain('archive guidance')
+    expect(runtime.acquire).not.toHaveBeenCalled()
+    expect(runtime.refresh).not.toHaveBeenCalled()
   })
 })

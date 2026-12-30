@@ -51,7 +51,7 @@ Copy approved prototype, required local assets and state captures to tracked `op
 
 ### Delivery record
 
-`openspec/changes/<name>/reviews/delivery.json` schema 1 records confirmed facts: `planPr`/`implementationPr` (`url`, `state: open|merged`, 7–40 hex `mergeCommit` only when merged), `release: {state: "released", version?}`, `sync`; archive derives from folder. Invalid (bad JSON/schema/fields, impossible PR order/mergeCommit, `not-required`, premature release/`sync:true`, equal PR URLs unless both merged) grants no milestone after Explore, names file/reason, closes Apply/Archive; missing = legacy; neither Done-Done. `reviews/**` never stales reviews.
+`openspec/changes/<name>/reviews/delivery.json` schema 1 records confirmed facts: `planPr`/`implementationPr` (`url`, `state: open|merged`, 7–40 hex `mergeCommit` only when merged), `release: {state: "released", version?}`, `sync`; archive derives from folder. Invalid (bad JSON/schema/fields, impossible PR order/mergeCommit, `not-required`, premature release/`sync:true`, equal PR URLs unless both merged) grants no milestone after Explore, names file/reason, blocks managed Apply writes; missing = legacy; neither Done-Done. `reviews/**` never stales reviews.
 
 Host matches plan digest at `planPr.mergeCommit` to current plan inputs; mismatch/unverified keeps Apply and managed writes closed even after fresh PASS until an updated/new plan PR is merged and recorded. Confirmed milestones/Done-Done survive later warnings; warnings/actions stay visible.
 
