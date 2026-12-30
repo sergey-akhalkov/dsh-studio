@@ -3541,6 +3541,13 @@ window.__ModuleLoader__.load({
       selected.current = artifact ?? props.initialArtifact;
       const sessionRef = (0, import_react.useRef)(sessionId);
       sessionRef.current = sessionId;
+      const lifecycle = (0, import_react.useRef)(0);
+      (0, import_react.useEffect)(() => {
+        const generation = ++lifecycle.current;
+        return () => {
+          if (lifecycle.current === generation) lifecycle.current += 1;
+        };
+      }, [sessionId]);
       const read = useChangeRead({
         sessionId,
         fast: (fresh, requested) => requestChangeFast(sessionId, name, archived, fresh, requested ?? selected.current ?? "auto"),
@@ -3671,9 +3678,12 @@ window.__ModuleLoader__.load({
               onRepairFindings: () => draft(repairDraft("repair-findings", change.name)),
               onReviewAction: (action) => {
                 const origin = sessionId;
+                const originGeneration = lifecycle.current;
+                const stillCurrent = () => sessionRef.current === origin && lifecycle.current === originGeneration;
                 void requestReviewAction(sessionId, change.name, action).then(
                   () => {
-                    if (action === "retry-review" && sessionRef.current === origin) {
+                    if (!stillCurrent()) return;
+                    if (action === "retry-review") {
                       if (props.handoff?.startReview !== void 0) {
                         props.handoff.startReview(origin, reviewPrompt(change.name));
                       } else {
@@ -5094,7 +5104,6 @@ window.__ModuleLoader__.load({
       const review = session.change.review;
       const canonical = review?.canonical.state ?? "incomplete";
       const overlay = review?.overlay;
-      if (canonical === "incomplete") return "planning";
       if (canonical === "pass") {
         const complete = session.change.totalTasks > 0 && session.change.completedTasks >= session.change.totalTasks;
         if (!complete) return "implementation";
@@ -5104,6 +5113,7 @@ window.__ModuleLoader__.load({
       if (overlay === "unavailable") return "unavailable";
       if (overlay === "draft") return "draft";
       if (overlay === "cancelled") return "cancelled";
+      if (canonical === "incomplete") return "planning";
       if (canonical === "findings") return "findings";
       if (canonical === "stale") return "stale";
       return "pending";
