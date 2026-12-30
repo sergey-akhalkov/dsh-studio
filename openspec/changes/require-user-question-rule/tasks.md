@@ -12,7 +12,7 @@
 `packages/plugin-working-principles/package.json`,
 `packages/plugin-working-principles/locale/en.json`
 
-- [ ] 1.1 Add failing assertions in `prompt.test.ts`, `budget.test.ts`, and `skill-provider.test.ts`
+- [x] 1.1 Add failing assertions in `prompt.test.ts`, `budget.test.ts`, and `skill-provider.test.ts`
   for the explicit precedence line, universal scope, one focused question when an unverifiable
   choice changes scope or acceptance, user-requested batch wording, options with benefit/cost,
   conditional grounded `(Recommended)` recommendation and rationale, known options without a
@@ -23,7 +23,7 @@
   opt-out behavior. Run
   `pnpm exec vitest run packages/plugin-working-principles/test/prompt.test.ts packages/plugin-working-principles/test/budget.test.ts packages/plugin-working-principles/test/skill-provider.test.ts`
   and expect RED.
-- [ ] 1.2 Replace the first line and question line in `assets/working-principles/contract.md` with
+- [x] 1.2 Replace the first line and question line in `assets/working-principles/contract.md` with
   the precedence line and universal bullet, and update the plugin descriptions in `package.json`
   and `locale/en.json`; rerun the same three suites until GREEN and keep the measured rendered
   section within the owner-approved 2,000-byte/500-token budget. After GREEN, run a bounded
