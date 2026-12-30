@@ -110,7 +110,7 @@ function Copy-VerifiedDirectory(
   if (-not (Test-Path -LiteralPath $Source -PathType Container)) {
     throw "legacy source is not a directory: $Source"
   }
-  $sourceRoot = (Resolve-Path -LiteralPath $Source).Path.TrimEnd('\', '/')
+  $sourceRoot = (Resolve-Path -LiteralPath $Source).ProviderPath.TrimEnd('\', '/')
   $entries = @(Get-ChildItem -LiteralPath $sourceRoot -Recurse -File -Force -ErrorAction Stop)
   foreach ($file in $entries) {
     $relative = $file.FullName.Substring($sourceRoot.Length).TrimStart('\', '/').Replace('\', '/')
@@ -213,7 +213,7 @@ function Get-DirectoryFileCount([string]$Path) {
 
 function Test-FullyQualifiedPath([string]$Path) {
   if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
-  if ($Path -notmatch '^(?:[A-Za-z]:[\\/]|\\\\(?:\?[\\/])?[^\\/]+[\\/][^\\/]+)') {
+  if ($Path -notmatch '^(?:[A-Za-z]:[\\/]|(?:\\\\|//)(?:\?[\\/])?[^\\/]+[\\/][^\\/]+)') {
     return $false
   }
   try {
@@ -269,7 +269,7 @@ function Resolve-LegacyDatabases([string]$HindsightHome, [string]$PgHome, [objec
   if ((Get-DirectoryFileCount $instanceDir) -gt 0) {
     $required += [pscustomobject]@{
       Name = $name
-      Source = (Resolve-Path -LiteralPath $instanceDir).Path
+      Source = (Resolve-Path -LiteralPath $instanceDir).ProviderPath
       Label = 'pg0-instances/' + $name
       Required = $true
     }
@@ -344,12 +344,12 @@ function Resolve-LegacyDatabases([string]$HindsightHome, [string]$PgHome, [objec
   if (Test-Path -LiteralPath $instancesDir -PathType Container) {
     foreach ($item in @(Get-ChildItem -LiteralPath $instancesDir -Force | Where-Object { $_.Name -like 'hindsight-embed*' })) {
       $source = if ($item.PSIsContainer) { $item.FullName } else { $item.FullName }
-      $key = (Resolve-Path -LiteralPath $source).Path.ToLowerInvariant()
+      $key = (Resolve-Path -LiteralPath $source).ProviderPath.ToLowerInvariant()
       if (-not $seen.ContainsKey($key)) {
         $seen[$key] = $true
         $all.Add([pscustomobject]@{
           Name = $item.Name
-          Source = (Resolve-Path -LiteralPath $source).Path
+          Source = (Resolve-Path -LiteralPath $source).ProviderPath
           Label = 'pg0-instances/' + $item.Name
           Required = $false
           IsFile = -not $item.PSIsContainer
@@ -402,7 +402,7 @@ function Backup-LegacyHindsight(
     Copy-VerifiedFile $configPath (Join-Path (Join-Path $BackupDir 'dsh-home') 'hindsight-export.json') 'dsh-home' 'dsh-home/hindsight-export.json' $files
     $exportDir = Read-LegacyExportDirectory $configPath
     if ($exportDir -and (Test-Path -LiteralPath $exportDir -PathType Container)) {
-      $resolvedExport = (Resolve-Path -LiteralPath $exportDir).Path.TrimEnd('\', '/')
+      $resolvedExport = (Resolve-Path -LiteralPath $exportDir).ProviderPath.TrimEnd('\', '/')
       $backupPrefix = $BackupDir.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
       if (
         -not $resolvedExport.Equals($BackupDir.TrimEnd('\', '/'), [StringComparison]::OrdinalIgnoreCase) -and
@@ -455,40 +455,105 @@ function Get-NewPluginDataRoots([string]$DshHome) {
   return @($roots | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
 }
 
+function Resolve-ComparablePath([string]$Path, [int]$Depth = 0) {
+  if ([string]::IsNullOrWhiteSpace($Path) -or $Depth -gt 32) { return $null }
+  try {
+    $full = [System.IO.Path]::GetFullPath($Path)
+  } catch {
+    return $null
+  }
+  $root = [System.IO.Path]::GetPathRoot($full)
+  if ([string]::IsNullOrWhiteSpace($root)) { return $null }
+  $remainder = $full.Substring($root.Length)
+  $segments = @($remainder.Split([char[]]@('\', '/'), [System.StringSplitOptions]::RemoveEmptyEntries))
+  $current = $root
+  for ($i = 0; $i -lt $segments.Count; $i++) {
+    if ($current.EndsWith('\') -or $current.EndsWith('/')) {
+      $candidate = $current + $segments[$i]
+    } else {
+      $candidate = $current + [System.IO.Path]::DirectorySeparatorChar + $segments[$i]
+    }
+    $item = Get-Item -LiteralPath $candidate -Force -ErrorAction SilentlyContinue
+    if ($null -eq $item) {
+      $result = $candidate
+      for ($j = $i + 1; $j -lt $segments.Count; $j++) {
+        $result = $result + [System.IO.Path]::DirectorySeparatorChar + $segments[$j]
+      }
+      return $result
+    }
+    $attributesProperty = $item.PSObject.Properties['Attributes']
+    $isLink =
+      $null -ne $attributesProperty -and
+      (($attributesProperty.Value -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+    if ($isLink) {
+      $targetProperty = $item.PSObject.Properties['Target']
+      $target = ''
+      if ($null -ne $targetProperty) {
+        foreach ($value in @($targetProperty.Value)) {
+          if (-not [string]::IsNullOrWhiteSpace([string]$value)) {
+            $target = [string]$value
+            break
+          }
+        }
+      }
+      if ([string]::IsNullOrWhiteSpace($target)) { return $null }
+      if ($target.StartsWith('\??\')) { $target = $target.Substring(4) }
+      try {
+        $targetFull = if ([System.IO.Path]::IsPathRooted($target)) {
+          [System.IO.Path]::GetFullPath($target)
+        } else {
+          [System.IO.Path]::GetFullPath((Join-Path $current $target))
+        }
+      } catch {
+        return $null
+      }
+      if ($null -eq (Get-Item -LiteralPath $targetFull -Force -ErrorAction SilentlyContinue)) {
+        return $null
+      }
+      $suffix = ''
+      for ($j = $i + 1; $j -lt $segments.Count; $j++) {
+        $suffix = $suffix + [System.IO.Path]::DirectorySeparatorChar + $segments[$j]
+      }
+      return (Resolve-ComparablePath ($targetFull + $suffix) ($Depth + 1))
+    }
+    $current = $candidate
+  }
+  return $current
+}
+
 function Test-PathUnderRoot([string]$Path, [string]$Root) {
   if ([string]::IsNullOrWhiteSpace($Path) -or [string]::IsNullOrWhiteSpace($Root)) { return $false }
-  try {
-    $fullPath = [System.IO.Path]::GetFullPath($Path)
-    $fullRoot = [System.IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
-  } catch {
-    return $false
-  }
+  # Resolve links so a new runtime merely aliased under a legacy root is not treated as legacy-owned.
+  $fullPath = Resolve-ComparablePath $Path
+  $fullRoot = Resolve-ComparablePath $Root
+  if ([string]::IsNullOrWhiteSpace($fullPath) -or [string]::IsNullOrWhiteSpace($fullRoot)) { return $false }
+  $fullPath = $fullPath.TrimEnd('\', '/')
+  $fullRoot = $fullRoot.TrimEnd('\', '/')
   if ($fullPath.Equals($fullRoot, [StringComparison]::OrdinalIgnoreCase)) { return $true }
   $prefix = $fullRoot + [System.IO.Path]::DirectorySeparatorChar
   return $fullPath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
 }
 
-function Test-ProcessReferencesRoot([string]$Executable, [string]$CommandLine, [string]$Root) {
-  if (Test-PathUnderRoot $Executable $Root) { return $true }
-  if (-not [string]::IsNullOrWhiteSpace($CommandLine)) {
-    try {
-      $fullRoot = [System.IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
-    } catch {
-      return $false
-    }
-    if ($CommandLine.IndexOf($fullRoot + [System.IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-      return $true
-    }
-    if ($CommandLine.IndexOf(($fullRoot + '/'), [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-      return $true
-    }
+function Test-CommandLineReferencesRoot([string]$CommandLine, [string]$Root) {
+  if ([string]::IsNullOrWhiteSpace($CommandLine) -or [string]::IsNullOrWhiteSpace($Root)) { return $false }
+  try {
+    $fullRoot = [System.IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
+  } catch {
+    return $false
+  }
+  if ($CommandLine.IndexOf($fullRoot + [System.IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+    return $true
+  }
+  if ($CommandLine.IndexOf(($fullRoot + '/'), [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+    return $true
   }
   return $false
 }
 
 function Test-ProcessUnderNewRuntime([string]$Executable, [string]$CommandLine, [string[]]$NewRoots) {
   foreach ($root in $NewRoots) {
-    if (Test-ProcessReferencesRoot $Executable $CommandLine $root) { return $true }
+    if (Test-PathUnderRoot $Executable $root) { return $true }
+    if (Test-CommandLineReferencesRoot $CommandLine $root) { return $true }
   }
   return $false
 }
@@ -611,7 +676,7 @@ function Get-LegacyHindsightProcesses([string]$DshHome, [string]$HindsightHome, 
     if (Test-ProcessUnderNewRuntime $candidate.ExecutablePath $candidate.CommandLine $newRoots) { continue }
     $owned = $false
     foreach ($root in $installRoots) {
-      if (Test-ProcessReferencesRoot $candidate.ExecutablePath $candidate.CommandLine $root) {
+      if (Test-PathUnderRoot $candidate.ExecutablePath $root) {
         $owned = $true
         break
       }
