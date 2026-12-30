@@ -439,7 +439,7 @@ Full backup SHALL include every transferable memory section with data, bank conf
 #### Scenario: Unfinished operation is restored as history
 
 - **WHEN** an operation was pending or processing at export time
-- **THEN** its operation row and safe redacted summary are retained in history but it is not resumed, executed, or allowed to schedule delivery automatically
+- **THEN** its original status and safe redacted summary are retained in the plugin-owned operation-history artifact and durable local history store, Hindsight import receives no live queue row for it, and it is not resumed, executed, or allowed to schedule delivery automatically
 
 #### Scenario: One bank export fails
 
@@ -502,7 +502,41 @@ Every transfer export SHALL recursively sanitize async-operation payloads, resul
 #### Scenario: Restored operation history remains inert and secret-free
 
 - **WHEN** a sanitized archive containing completed, pending, or processing webhook operation history is restored
-- **THEN** the history rows and safe summaries are present, old and new delivery credentials are absent, unfinished operations remain historical and start no delivery attempt, and only current webhooks with a matching delivery sidecar may be registered
+- **THEN** finished rows remain Hindsight history, original pending/processing statuses and safe summaries are present in the plugin history store, Hindsight has no restored live queue row, old and new delivery credentials are absent, unfinished operations start no delivery attempt, and only current webhooks with a matching delivery sidecar may be registered
+
+### Requirement: Inert operation history preservation
+
+The plugin SHALL preserve every pending or processing operation that Hindsight import would omit in a non-secret plugin-owned `operation-history.json` generation artifact with original status, ids, timestamps, attempts, and safe summary. Restore SHALL load it atomically into a durable local history store, create no Hindsight queue row, worker task, retry, or delivery, and retain original statuses and summaries across process/Harness/PC restarts and repeated export/restore without duplicates.
+
+#### Scenario: In-flight operations are split before import
+
+- **WHEN** the export contains pending or processing webhook operations that Hindsight import would filter out
+- **THEN** those rows are removed from the sanitized Hindsight archive, preserved with original status and safe redacted summary in the plugin operation-history artifact, and finished operations remain in Hindsight history
+
+#### Scenario: Restore never enqueues converted history
+
+- **WHEN** the sanitized generation is restored
+- **THEN** the plugin history store contains the converted records with original statuses and summaries, Hindsight has no restored queue row for those operation ids, and no worker task, retry, or delivery is created
+
+#### Scenario: Converted history survives process and PC restarts
+
+- **WHEN** Harness, the plugin process, or the PC restarts after restoring in-flight history
+- **THEN** the durable local history store returns the same original statuses and summaries and still starts no execution or delivery
+
+#### Scenario: Repeated export and restore remain idempotent
+
+- **WHEN** the restored profile is exported and imported again
+- **THEN** converted history entries remain present with the same original statuses and summaries, are deduplicated by operation id instead of duplicated, and no restored live operation appears in Hindsight's queue
+
+#### Scenario: Missing or corrupt history artifact blocks activation
+
+- **WHEN** the operation-history artifact is missing, fails checksum, or cannot be loaded atomically
+- **THEN** restore fails before memory opens, the previous valid generation remains the recovery source, and no partial history is written
+
+#### Scenario: Finished operation history stays native
+
+- **WHEN** completed, failed, or otherwise terminal webhook operations are exported and restored
+- **THEN** their safe history remains in the Hindsight archive and restored history, payload credentials are stripped or redacted, and they are not duplicated into the converted in-flight store
 
 ### Requirement: Restore with protected webhook delivery
 
