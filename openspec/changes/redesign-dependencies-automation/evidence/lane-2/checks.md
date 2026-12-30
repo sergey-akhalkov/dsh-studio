@@ -1,0 +1,102 @@
+# Lane 2 checks
+
+All commands ran in the `redesign-deps-lane-2` worktree with Node 24 on `PATH`. No secrets, tokens,
+or absolute machine paths are recorded here.
+
+## RED (tests added before implementation)
+
+```text
+pnpm exec vitest run packages/plugin-dependencies/test/host
+```
+
+- 9 test files failed, 3 passed (12 files); 3 tests failed, 21 passed (24 tests).
+- The new Host suites failed because the new Host modules and exports did not exist yet (missing
+  `config`, `schedule-rule`, `state`, `repositories`, `prompts`, `placement`, `runtime`, `tools`,
+  and `status-route`), and the old Host still exposed the removed inventory/list surface.
+- After the RED run the obsolete Host modules (`check.ts`, `inventory.ts`, `inventory.generated.ts`,
+  `presence.ts`, `routes.ts`, `sources.ts`, `version.ts`) and old Host tests/fixtures
+  (`check-inventory.test.ts`, `check.test.ts`, `fixture.ts`, `managed-runtime.test.ts`,
+  `presence.test.ts`, `routes.test.ts`) were removed and replaced by the new Host modules/tests.
+
+## GREEN (Host suites)
+
+```text
+pnpm exec vitest run packages/plugin-dependencies/test/host
+```
+
+- 7 test files passed, 82 tests passed (0 failed).
+
+Covered scenarios:
+
+- `schedule-rule.test.ts`: weekly/biweekly/monthly Schedule timing (native weekly rule, anchored
+  RRULEs), first future occurrence, anchored parity, month rollover, DST transitions for
+  Europe/Berlin and America/New_York, bounded occurrence history, expected-occurrence validation,
+  schedule revision stability.
+- `config.test.ts`: defaults, `DSH_HOME` and absolute overrides, volatile field unwrapping,
+  validation, exported volatile `Config` schema, default `<DSH_HOME>/dependencies` state directory.
+- `status.test.ts`: local Workspace Git resolution, `mainDirectory` with path fallback, remote
+  Workspace exclusion, non-Git disabled/not selected, canonical id deduplication, first-run default
+  selection, explicit selection, unreadable Git runner, status payload/route, journal escalations,
+  weekly/biweekly/monthly `nextRunAt` in local time, all placement modes and confirmation binding
+  including a later removal cycle.
+- `lifecycle.test.ts`: configured cluster leader-only creation through `createLeaderTask` with
+  `new` target/local Workspace id, bootstrap-only task prompt and 120-char title bound, fresh
+  standalone ordinary Schedule tasks, configured-without-placement blocking, unknown status
+  blocking, removed-cluster confirmation required/confirmed/later cycle, ordinary creation after
+  confirmation, restart reuse without duplicates, frequency/prompt/workspace updates and missing
+  task recreation, deselect task deletion + mark clear while preserving user tasks, placement loss
+  pause/resume, explicit selection not auto-enabling new Workspaces, live
+  `loader/volatile-update` reconciliation, disable pause, bundle-removal delete/clear preserving
+  user tasks/data and unregistering tools, replacement/shutdown untouched.
+- `admission.test.ts`: tool schemas, bootstrap-only task prompt, valid in-window admission ignoring
+  model-supplied values and recording `started` before instructions, 15-minute boundary and late
+  delivery after restart, manual-run refusal (`not-scheduled-occurrence`), missing session/no
+  history/history error/ambiguity refusals without instructions, replay and existing-escalation
+  refusals, cluster leader-only/active-leader authorization, blocked modes vs confirmed standalone,
+  finish outcomes with filtered string links, idempotent finish, other-session isolation, interrupted
+  outcome through `turn/end` and `sessionEnded`, cross-PC best-effort local starts.
+- `incidents.test.ts`: standalone proven miss with durable pending escalation reachable through
+  status/incidents without maintenance, host-offline and insufficient-evidence paths, production
+  Host-start evidence for running/offline/unknown, cluster no-local-evidence and suppression
+  observation causes, acknowledgment, repeated-observation convergence, isolated node/leader
+  change/quorum-restored local evidence without auto-escalation, owner confirmation and
+  non-confirmable states, incidents list/instructions/record/dismiss, URL preservation, single
+  record updates, no maintenance start, any-session availability.
+- `host-cleanup.test.ts`: exact new Host source/test file sets, absent obsolete files, no old
+  inventory/list/sidebar/handoff identifiers, Host entry exports `name`, `inject`, `Config`,
+  `apply`.
+
+## GREEN (unchanged client and asset suites)
+
+```text
+pnpm exec vitest run packages/plugin-dependencies/test/client packages/plugin-dependencies/test/assets
+```
+
+- 5 test files passed, 41 tests passed (0 failed). No client or asset files were edited.
+
+## Static checks
+
+```text
+pnpm exec tsc --noEmit --composite false --declaration false --declarationMap false -p packages/plugin-dependencies/tsconfig.json
+```
+
+- Exit 0.
+
+```text
+pnpm exec tsc -p tsconfig.check.json --noEmit
+```
+
+- Exit 0 (repo-wide typecheck including package sources and tests).
+
+```text
+pnpm exec biome check packages/plugin-dependencies/src/host packages/plugin-dependencies/test/host
+```
+
+- Exit 0.
+
+## Notes
+
+- `packages/mesh-core/lib/**` already present in this worktree (built by Lane 1) was used as a
+  local prerequisite and was not modified or committed by Lane 2.
+- Generated `lib/**`, manifests, client, assets, locale, scripts, and planning artifacts were not
+  edited. See `notes.md` for evidence-seam documentation and minimal ambiguity resolutions.
