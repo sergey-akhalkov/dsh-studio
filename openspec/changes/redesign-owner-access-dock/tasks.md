@@ -52,13 +52,13 @@
 - [x] 2.1 Seam pass — run a bounded pass over the diff to remove duplicate or redundant CSS/rules;
   record the result in
   `openspec/changes/redesign-owner-access-dock/reviews/integration-review.md`.
-- [ ] 2.2 Rendered evidence — capture the redesigned dock in the live DSH session (collapsed and
+- [x] 2.2 Rendered evidence — capture the redesigned dock in the live DSH session (collapsed and
   expanded including spawned-session links, plus stale/revoke feedback) next to Goal/OpenSpec dock
   rows, and required narrow-width evidence (≤390px viewport in a local fixture with DSH composer
   variables if live narrow capture is unavailable); verify two-column desktop and single-column
   narrow details grid; record commit, viewport, alignment, legibility, and comparison in
   `openspec/changes/redesign-owner-access-dock/reviews/ui/README.md`; fix visible gaps.
-- [ ] 2.3 Conformance — map the proposal goals, design decisions D1–D6, and every approved
+- [x] 2.3 Conformance — map the proposal goals, design decisions D1–D6, and every approved
   variant C state to code, tests, and evidence in
   `openspec/changes/redesign-owner-access-dock/reviews/conformance.md`; fix gaps before the gate.
 - [x] 2.4 Full gate — run `DSH_SKIP_UPDATE=1 pnpm check`, `DSH_SKIP_UPDATE=1 pnpm gen:check`,

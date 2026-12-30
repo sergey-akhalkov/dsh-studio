@@ -104,3 +104,29 @@ Run on code tree `4fa920181989e619226784b46de0d5ae4cb28137` with `DSH_SKIP_UPDAT
 - Confirmed sound by reviewer: approved prototype identical to variant C; runtime bundle matches
   lane-reviewed hash; vendored copies match; spec/lane records, delivery planPr merge, gate logs,
   GIF parameters/hash and tree cleanliness; no new runtime-code defect found.
+
+### Round 1 findings closure — live rollout verification (task 2.2)
+
+- **Release**: interim RC `v11.0.0-rc137` published from tag `2f05282fc` after the owner approved
+  the Hindsight interim trailer (`Hindsight-Interim-Release: owner-requested`); CI/release/index
+  green (market index lists `11.0.0-rc137`); `pnpm dogfood` passed against a copy of the desktop
+  profile.
+- **Rollout**: desktop profile backed up to `.tmp/profile-backup-rc137-20261230-233452`; released
+  `@dsh-studio/setup` `11.0.0-rc137` applied in-process via `plugin_manager` `install_bundle`
+  (released commit spec); live profile package version `11.0.0-rc137`, live client bundle hash
+  equals tested build (`7525809588C6DAFA209FCD70BA1C0485D62C11782292EF62B3527076A93BFC76`), host
+  `owner-consent.js` includes `spawnedSessions`.
+- **Live DSH Desktop verification** (`reviews/ui/live/README.md`): real `root_sessions_spawn`
+  request `live-rc137-verification-2026-12-30` accepted by the live Host and created
+  `session-ts-ad089e6b6ed0ab252b4e6ccb`; cropped live frames show dock collapsed aligned with
+  Goal/OpenSpec rows (`live-collapsed.png`), `Details` click expanding inline details with
+  `Spawned sessions → New session · 6ccb` (`live-expanded.png`), real click on the link navigating
+  to the spawned session (`live-session-link-opened.png`), `Revoke access` click showing
+  `Revoking…` with disabled controls (`live-revoking.png`), and dock absent after confirmed
+  revocation (`live-revoked.png`). Network-fault stale/revoke-error feedback and narrow layout
+  remain covered by the interactive production-CSS fixture and unit tests (faults were not
+  injected into the live Host).
+- Round 1 must-fix #2 (interactive fixture/GIF journey) and #3 (fixture DOM parity) were fixed
+  before rollout; must-fix #1 (live evidence) is now addressed by the frames/record above.
+  Conformance gap row replaced with live closure; tasks 2.2/2.3 checked; final PASS pending fresh
+  round-2 independent review.

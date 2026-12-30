@@ -16,14 +16,16 @@
   click handlers: Details/Collapse toggle, Revoke access, Retry (poll and revoke), spawned-session
   link activation, and Escape+focus handling; network faults are simulated in the fixture (poll
   failure, first revoke attempt fails then a Retry succeeds).
-- **Live DSH limitation (owner-approved sequencing)**: the live DSH Desktop profile was **not**
-  modified or rolled out in this pre-release tree; live rollout capture (real
-  `uiWorkspace.openSession` navigation, real Host `spawnedSessions`) is deferred until after the
-  implementation PR is merged and the release is rolled out. The owner explicitly chose this
-  order on 2026-12-30 ("Сначала merge implementation PR и релиз, live-проверка после rollout").
-  Task 2.2 remains open for that live capture; this fixture is the pre-release production-CSS
-  rendered evidence. No live sessions, credentials, tokens, or machine paths appear in frames;
-  demonstration session data is synthetic.
+- **Live DSH capture completed (owner-approved sequencing)**: after implementation PR #124 merged,
+  interim RC `v11.0.0-rc137` was released and rolled out in-process to the desktop profile.
+  `reviews/ui/live/README.md` and the cropped frames under `reviews/ui/live/` record the real DSH
+  Desktop session: active grant dock aligned with Goal/OpenSpec rows (`live-collapsed.png`),
+  expanded inline details with real spawned-session link `New session · 6ccb`
+  (`live-expanded.png`), real navigation through `uiWorkspace.openSession`
+  (`live-session-link-opened.png`), in-flight revoke (`live-revoking.png`), and confirmed revoked
+  dock hidden (`live-revoked.png`). Network-fault error/Retry states were not fault-injected into
+  the live Host and remain covered by the interactive production-CSS fixture below and unit tests.
+  No credentials, tokens, or unrelated session content appear in tracked frames.
 - **Browser**: Microsoft Edge headless via CDP, one throwaway profile under `.tmp`, emulated
   viewport (1440×900 desktop, 390×844 narrow with device-metrics override), `deviceScaleFactor: 1`,
   no browser chrome.
