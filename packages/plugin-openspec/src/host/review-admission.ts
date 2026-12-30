@@ -645,6 +645,16 @@ async function archivedImplementationMatches(
     }
     return false
   }
+  const untracked = await runGit(['ls-files', '--others', '--exclude-standard', '-z'], workspace)
+  if (untracked === null) return null
+  for (const entry of String(untracked)
+    .split('\0')
+    .filter((path) => path !== '')) {
+    const path = normalizePath(entry)
+    if (!isImplementationInputPath(path)) continue
+    if (path === archiveRel || path.startsWith(`${archiveRel}/`)) continue
+    return false
+  }
   return true
 }
 

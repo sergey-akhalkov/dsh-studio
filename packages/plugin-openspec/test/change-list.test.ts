@@ -1661,7 +1661,7 @@ describe('change list route', () => {
     expect(body.session.integration?.state).toBe('findings')
   })
 
-  it('keeps archived integration stale when implementation inputs changed after its reviewed commit', async () => {
+  it('keeps archived integration stale for untracked implementation inputs after its reviewed commit', async () => {
     const cwd = workspace(true)
     const folder = writeChange(
       cwd,
@@ -1701,7 +1701,7 @@ describe('change list route', () => {
     )
     const committed: Record<string, string> = {
       'proposal.md': '# Why\n\nDone.\n',
-      'design.md': '# Design\n\nOriginal at review.\n',
+      'design.md': '# Design\n\nChanged after review.\n',
       'tasks.md': '- [x] one\n',
       'specs/cap/spec.md': '# Delta\n',
     }
@@ -1720,7 +1720,7 @@ describe('change list route', () => {
           return
         }
         if (git[0] === 'ls-files') {
-          callback(null, '')
+          callback(null, git[1] === '--others' ? 'src/untracked-implementation.ts\0' : '')
           return
         }
         if (git[0] === 'rev-parse') {
