@@ -244,7 +244,7 @@ The journal SHALL key an occurrence by the logical repository task and scheduled
 
 ### Requirement: Single start per occurrence
 
-A second admission for the same started or completed occurrence MUST be refused. An interrupted started occurrence SHALL stay outcome-unknown and MUST NOT be rerun as catch-up.
+The plugin SHALL guarantee at most one admitted start per occurrence within one PC's local journal. Across PCs the guarantee is best-effort: placement cannot stop an already started step or revoke a losing leader, so two PCs may start the same occurrence after a leader change or partition. Each local start SHALL be recorded; duplicate external effects are reconciled through publication keys and forge search without a cluster-wide single-start claim.
 
 #### Scenario: Duplicate or replayed admission
 
@@ -254,7 +254,12 @@ A second admission for the same started or completed occurrence MUST be refused.
 #### Scenario: Interrupted run is outcome-unknown
 
 - **WHEN** a session stops after admission was recorded as started but before `dependencies_finish` records an outcome
-- **THEN** the occurrence stays outcome-unknown and is not rerun as a catch-up
+- **THEN** the local occurrence stays outcome-unknown and is not rerun as a catch-up on that PC
+
+#### Scenario: Cross-PC concurrent start is best-effort
+
+- **WHEN** a leader loses authority after starting and another PC admits the same occurrence
+- **THEN** both local journals record their own starts and later publication uses stable keys and forge reconciliation without claiming a single cluster-wide start
 
 ### Requirement: Acceptance window
 
@@ -270,35 +275,68 @@ A scheduled occurrence SHALL be admitted only within a bounded window after its 
 - **WHEN** an owner triggers Run now outside an admissible scheduled occurrence window
 - **THEN** the delivery is refused and recorded skipped without starting maintenance
 
-### Requirement: Positive miss evidence
+### Requirement: Standalone missed occurrences
 
-Only positive evidence SHALL prove a missed occurrence for escalation: a structured suppression observation for that logical task occurrence showing no active leader or no quorum, or the active leader's own journal showing its acceptance window passed without a start. Normal follower suppression with an active leader MUST NOT be treated as a missed occurrence or an operational bug.
+In fresh or owner-confirmed standalone mode this PC is the sole executor, so a due occurrence is a proven local miss when the Host was running and its acceptance window passed without an admission start. That miss SHALL queue bug escalation. When the Host was not running for the whole window it SHALL be recorded skipped with reason `host-offline` and no bug escalation; when runtime evidence is insufficient it SHALL be recorded unknown without automatic escalation.
 
-#### Scenario: No active leader or quorum
+#### Scenario: Standalone Host running without a start
 
-- **WHEN** a suppression observation for the task occurrence records that no active leader or no quorum prevented execution
-- **THEN** the journal records a proven missed occurrence with the observed reason
+- **WHEN** standalone mode is active, the Host is running, and a scheduled occurrence passes its acceptance window without an admission start
+- **THEN** the journal records a proven missed occurrence and queues bug escalation reachable without a later maintenance run
 
-#### Scenario: Active leader failed to start
+#### Scenario: Standalone Host was offline
 
-- **WHEN** this PC was the active leader at the scheduled instant and its acceptance window passed without an admission start
-- **THEN** the journal records a proven missed occurrence and queues escalation
+- **WHEN** the sole standalone Host was not running for the whole acceptance window
+- **THEN** the occurrence is recorded skipped with reason `host-offline` and no plugin bug escalation is queued
 
-#### Scenario: Normal follower suppression
+#### Scenario: Standalone runtime evidence insufficient
 
-- **WHEN** a follower suppresses its leader-only reminder while the observation shows an active leader exists
-- **THEN** the journal records ordinary suppression and does not classify it as a missed occurrence or an operational bug
+- **WHEN** the journal cannot establish whether the standalone Host was running during the window
+- **THEN** the occurrence is recorded unknown and not escalated automatically
+
+### Requirement: Cluster local miss evidence
+
+In a configured cluster local observations MUST NOT automatically prove a global miss: no-leader/no-quorum suppression, a PC's window passing without a local start, and follower suppression are local evidence only. They SHALL be recorded as local suppression or unknown with the observed cause, retained and visible, and SHALL NOT queue an automatic bug claiming a global miss.
+
+#### Scenario: No active leader or no quorum observed locally
+
+- **WHEN** a node observes no active leader or no quorum for a task occurrence
+- **THEN** the journal records local non-execution as unknown with the observed cause and queues no automatic bug escalation
+
+#### Scenario: Isolated node while another PC executes
+
+- **WHEN** a partitioned node observes no quorum while the majority-side leader executes the occurrence
+- **THEN** the isolated node records local unknown evidence and does not report a global miss or create a bug
+
+#### Scenario: Leader changes before the window ends
+
+- **WHEN** PC A observed leadership at the scheduled instant, lost it, and PC B started before the window ended
+- **THEN** PC A's missing local start is not treated as a proven miss and no automatic bug is queued
+
+#### Scenario: Quorum restored inside the window
+
+- **WHEN** quorum was lost at the scheduled instant and restored within the acceptance window so a new leader starts maintenance
+- **THEN** the occurrence is admitted once by the new leader and earlier local no-quorum observations do not create automatic escalations
+
+### Requirement: Owner-confirmed cluster miss
+
+The owner MAY review retained local observations and confirm a missed cluster occurrence through `dependencies_incidents`. A confirmed occurrence SHALL enter the durable escalation queue keyed by the incident key.
+
+#### Scenario: Owner confirms a cluster miss
+
+- **WHEN** the owner reviews retained local observations and confirms through `dependencies_incidents` that a cluster occurrence was missed
+- **THEN** the occurrence enters the durable escalation queue keyed by the incident key
 
 ### Requirement: Unknown miss evidence
 
-Absence of a local result, an unreadable external result, or every machine being off SHALL NOT prove a global miss. Those cases SHALL be recorded as unknown with the best available reason, retained and visible, and MUST NOT be escalated as a proven miss.
+In a configured cluster, absence of a local result, an unreadable external result, or every machine being off SHALL NOT prove a global miss. Those cases SHALL be recorded as unknown with the best available reason, retained and visible, and MUST NOT be escalated automatically as a proven miss.
 
 #### Scenario: Absence of local evidence
 
 - **WHEN** a local occurrence deadline passed with no local result and no positive miss observation exists
 - **THEN** the journal records the outcome as unknown and does not escalate it as a proven miss
 
-#### Scenario: All Hosts were off
+#### Scenario: All cluster Hosts were off
 
 - **WHEN** every machine was unavailable at the scheduled time and no observation exists
 - **THEN** the journal records the reason as unknown instead of inventing a no-quorum cause
