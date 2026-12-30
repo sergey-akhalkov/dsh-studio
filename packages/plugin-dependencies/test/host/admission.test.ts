@@ -918,7 +918,14 @@ describe('automation task goals', () => {
         events: [
           {
             type: 'goal/change',
-            data: { operation: 'create', goal: { id: 'g', objective, phase: 'active' } },
+            data: {
+              operation: 'create',
+              goal: { id: 'g', revision: 1, objective, phase: 'active' },
+            },
+          },
+          {
+            type: 'user/message',
+            data: { source: { kind: 'goal', goalId: 'g', revision: 1, round: 1 } },
           },
           {
             type: 'turn/end',
@@ -926,7 +933,10 @@ describe('automation task goals', () => {
           },
           {
             type: 'goal/change',
-            data: { operation: 'pause', goal: { id: 'g', objective, phase: 'paused' } },
+            data: {
+              operation: 'pause',
+              goal: { id: 'g', revision: 2, objective, phase: 'paused' },
+            },
           },
         ],
         recovered: true,

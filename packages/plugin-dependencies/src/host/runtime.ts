@@ -433,29 +433,50 @@ interface OccurrenceGoalState {
 
 /** Durable goal continuation classification over persisted session events. */
 export function classifyPersistedGoalEvents(events: readonly unknown[]): OccurrenceGoalState {
-  let goal: { objective?: string; phase?: string; blockedCode?: string } | undefined
+  let goal:
+    | { id?: string; revision?: number; objective?: string; phase?: string; blockedCode?: string }
+    | undefined
   let ownerStopped = false
   let ownerPaused = false
   let technicalPause = false
-  let lastTurnTechnical = false
+  let goalRound: { goalId?: string; revision?: number } | undefined
+  let technicalRoundGoal: { goalId?: string; revision?: number } | undefined
   for (const raw of events) {
     if (!isRecord(raw)) continue
     const type = raw.type
     const data = isRecord(raw.data) ? raw.data : {}
+    if (type === 'turn/start') {
+      goalRound = undefined
+      continue
+    }
+    if (type === 'user/message') {
+      const source = isRecord(data.source) ? data.source : undefined
+      if (source?.kind === 'goal') {
+        goalRound = {
+          ...(typeof source.goalId === 'string' ? { goalId: source.goalId } : {}),
+          ...(typeof source.revision === 'number' ? { revision: source.revision } : {}),
+        }
+      }
+      continue
+    }
     if (type === 'goal/change') {
       const operation = typeof data.operation === 'string' ? data.operation : undefined
+      const previous = goal
       if (operation === 'clear') {
         goal = undefined
         ownerStopped = false
         ownerPaused = false
         technicalPause = false
-        lastTurnTechnical = false
+        goalRound = undefined
+        technicalRoundGoal = undefined
         continue
       }
       const next = isRecord(data.goal) ? data.goal : undefined
       if (next !== undefined) {
         const blocked = isRecord(next.blockedReason) ? next.blockedReason : undefined
         goal = {
+          ...(typeof next.id === 'string' ? { id: next.id } : {}),
+          ...(typeof next.revision === 'number' ? { revision: next.revision } : {}),
           ...(typeof next.objective === 'string' ? { objective: next.objective } : {}),
           ...(typeof next.phase === 'string' ? { phase: next.phase } : {}),
           ...(typeof blocked?.code === 'string' ? { blockedCode: blocked.code } : {}),
@@ -465,27 +486,42 @@ export function classifyPersistedGoalEvents(events: readonly unknown[]): Occurre
         ownerStopped = false
         ownerPaused = false
         technicalPause = false
-        lastTurnTechnical = false
+        goalRound = undefined
+        technicalRoundGoal = undefined
       } else if (operation === 'pause') {
+        const matchingRound =
+          technicalRoundGoal?.goalId !== undefined &&
+          technicalRoundGoal.goalId === previous?.id &&
+          technicalRoundGoal.revision === previous?.revision
         if (ownerStopped) technicalPause = false
-        else if (lastTurnTechnical) technicalPause = true
+        else if (matchingRound) technicalPause = true
         else ownerPaused = true
+        technicalRoundGoal = undefined
       }
       continue
     }
     if (type === 'turn/end') {
       const reason = isRecord(data.reason) ? data.reason : undefined
       const cause = isRecord(reason?.reason) ? reason.reason : undefined
-      if (reason?.kind === 'completed') lastTurnTechnical = false
+      if (reason?.kind === 'completed') goalRound = undefined
       else if (reason?.kind === 'aborted' && cause?.kind === 'user') {
         ownerStopped = true
         ownerPaused = false
         technicalPause = false
-        lastTurnTechnical = false
+        goalRound = undefined
+        technicalRoundGoal = undefined
       } else if (reason?.kind === 'aborted' && cause?.kind === 'disposed') {
-        lastTurnTechnical = false
+        goalRound = undefined
       } else {
-        lastTurnTechnical = true
+        if (
+          goalRound?.goalId !== undefined &&
+          goalRound.revision !== undefined &&
+          goal?.id === goalRound.goalId &&
+          goal.revision === goalRound.revision
+        ) {
+          technicalRoundGoal = goalRound
+        }
+        goalRound = undefined
       }
     }
   }
