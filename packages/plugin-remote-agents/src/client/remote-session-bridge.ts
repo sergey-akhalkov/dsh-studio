@@ -85,7 +85,7 @@ function validReplaceOp(value: unknown): boolean {
   )
 }
 
-/** Validate the DSH 0.4.0-rc.1 wire envelope before the stock matchers see it. */
+/** Validate the DSH 0.4.0-rc.2 wire envelope before the stock matchers see it. */
 function assertNativeEvent(value: unknown): asserts value is HistoryEvent {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     throw new NativeEventError('session event must be an object')

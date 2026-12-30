@@ -2,7 +2,7 @@
 // biome-ignore-all lint/suspicious/noExplicitAny: loose service shapes cross the client slot boundary
 /**
  * Wires the adapted stock Workspaces browser into `sidebar.workspaces` while
- * remote-agents is configured and the installed DSH matches the pinned contract.
+ * remote-agents is configured and the installed DSH meets the minimum version with a matching contract.
  */
 
 import type { Translate } from '../locale.js'

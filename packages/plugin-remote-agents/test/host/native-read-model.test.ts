@@ -70,7 +70,7 @@ function host(events: readonly AdapterSessionEvent[]) {
 }
 
 describe('native Host read model contract', () => {
-  it('preserves the complete DSH 0.4.0-rc.1 event envelope without synthesizing fields', async () => {
+  it('preserves the complete DSH 0.4.0-rc.2 event envelope without synthesizing fields', async () => {
     const h = host(NATIVE_CONVERSATION_FIXTURE as unknown as AdapterSessionEvent[])
     const opened = await h.model.openSession('native-1')
     expect(opened.history).toEqual(NATIVE_CONVERSATION_FIXTURE)

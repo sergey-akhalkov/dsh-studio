@@ -7,7 +7,7 @@ import {
 } from '../../src/client/native-workspaces/compat.js'
 import {
   contractFingerprint,
-  PINNED_DSH_VERSION,
+  MINIMUM_DSH_VERSION,
   REQUIRED_CONTRACT,
 } from '../../src/client/native-workspaces/contract.js'
 import {
@@ -18,6 +18,11 @@ import {
 } from '../../src/client/native-workspaces/pin.js'
 
 const root = new URL('../../src/client/native-workspaces/', import.meta.url)
+const repoDsh = JSON.parse(
+  readFileSync(new URL('../../../../dsh.json', import.meta.url), 'utf8'),
+) as {
+  runtime: string
+}
 const manifest = JSON.parse(readFileSync(new URL(VENDOR_MANIFEST, root), 'utf8')) as {
   package: string
   version: string
@@ -59,9 +64,9 @@ const compatibleProbe = () => ({
 })
 
 describe('native Workspaces version and contract guard', () => {
-  it('pins the vendored source to DSH 0.4.0-rc.1 with matching fingerprints', () => {
-    expect(UPSTREAM_VERSION).toBe('0.4.0-rc.1')
-    expect(manifest.version).toBe(PINNED_DSH_VERSION)
+  it('records the vendored source baseline and matching fingerprints', () => {
+    expect(UPSTREAM_VERSION).toBe('0.4.0-rc.2')
+    expect(manifest.version).toBe(UPSTREAM_VERSION)
     const manifestBytes = readFileSync(new URL(VENDOR_MANIFEST, root))
     expect(createHash('sha256').update(manifestBytes).digest('hex')).toBe(SOURCE_FINGERPRINT)
     expect(contractFingerprint(REQUIRED_CONTRACT)).toBe(CONTRACT_FINGERPRINT)
@@ -86,21 +91,30 @@ describe('native Workspaces version and contract guard', () => {
     )
   })
 
-  it('accepts the pinned contract and fails closed on version or shape mismatch', () => {
-    expect(installedDshVersion({ __DSH_BOOT__: { release: { version: '0.4.0-rc.1' } } })).toBe(
-      '0.4.0-rc.1',
-    )
+  it('accepts the supported contract and fails closed on version or shape mismatch', () => {
+    expect(installedDshVersion({ __DSH_BOOT__: { release: { version: '1.2.3' } } })).toBe('1.2.3')
     expect(installedDshVersion({})).toBeUndefined()
     expect(
-      checkNativeWorkspacesCompat(compatibleProbe(), { version: PINNED_DSH_VERSION }),
+      checkNativeWorkspacesCompat(compatibleProbe(), { version: MINIMUM_DSH_VERSION }),
     ).toMatchObject({
       compatible: true,
       reasons: [],
       contractFingerprint: CONTRACT_FINGERPRINT,
     })
-    const wrongVersion = checkNativeWorkspacesCompat(compatibleProbe(), { version: '0.5.0' })
-    expect(wrongVersion.compatible).toBe(false)
-    expect(wrongVersion.reasons).toContain('dsh-version:0.5.0')
+    for (const version of ['0.4.0-rc.2', '0.4.0-rc.3', '0.4.0', '0.4.1-alpha.1', '0.5.0']) {
+      expect(checkNativeWorkspacesCompat(compatibleProbe(), { version }), version).toMatchObject({
+        compatible: true,
+        reasons: [],
+      })
+    }
+    expect(
+      checkNativeWorkspacesCompat(compatibleProbe(), { version: repoDsh.runtime }),
+    ).toMatchObject({ compatible: true, reasons: [] })
+    for (const version of ['0.4.0-rc.1', '0.3.0', 'not-a-version']) {
+      const older = checkNativeWorkspacesCompat(compatibleProbe(), { version })
+      expect(older.compatible, version).toBe(false)
+      expect(older.reasons, version).toContain(`dsh-version:${version}`)
+    }
     const unknownVersion = checkNativeWorkspacesCompat(compatibleProbe())
     expect(unknownVersion.compatible).toBe(false)
     expect(unknownVersion.reasons).toContain('dsh-version:unknown')
