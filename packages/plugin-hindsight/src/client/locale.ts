@@ -108,6 +108,8 @@ export const EN: Readonly<Record<string, string>> = {
   'Masked input is never shown after saving.': 'Masked input is never shown after saving.',
   'Standalone local settings do not require owner approval.':
     'Standalone local settings do not require owner approval.',
+  'Saving or replacing a cluster credential requires owner approval.':
+    'Saving or replacing a cluster credential requires owner approval.',
   Unavailable: 'Unavailable',
   Checking: 'Checking',
   Ready: 'Ready',
@@ -222,6 +224,8 @@ export const RU: Readonly<Record<string, string>> = {
     'Введённое значение не показывается после сохранения.',
   'Standalone local settings do not require owner approval.':
     'Локальным настройкам не требуется подтверждение владельца.',
+  'Saving or replacing a cluster credential requires owner approval.':
+    'Сохранение или замена кластерных учётных данных требует одобрения владельца.',
   Unavailable: 'Недоступно',
   Checking: 'Проверка',
   Ready: 'Готово',

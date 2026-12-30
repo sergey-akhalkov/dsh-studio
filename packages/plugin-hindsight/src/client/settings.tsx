@@ -386,8 +386,12 @@ function CredentialDialog(props: {
           {t('Read-only')}:{' '}
           {state.status.readOnlyReason ?? t('Only the owner can change cluster memory settings.')}
         </p>
-      ) : (
+      ) : state.status?.policy === 'standalone' ? (
         <p className="hs-muted">{t('Standalone local settings do not require owner approval.')}</p>
+      ) : (
+        <p className="hs-muted">
+          {t('Saving or replacing a cluster credential requires owner approval.')}
+        </p>
       )}
     </ModalSurface>
   )
@@ -999,6 +1003,12 @@ export function HindsightSettingsView(props: HindsightSettingsViewProps): ReactN
   const credentials = state.credentials ?? state.status?.credentials
   const busy = state.wizardBusy || state.recoveryBusy !== undefined
   const modalOpen = state.credentialDialogOpen || state.owner !== undefined
+  const notice =
+    state.wizardOpen &&
+    state.notice?.kind === 'error' &&
+    state.wizardError?.message === state.notice.text
+      ? undefined
+      : state.notice
   return (
     <div className="hs-settings">
       <style>{CSS}</style>
@@ -1007,15 +1017,15 @@ export function HindsightSettingsView(props: HindsightSettingsViewProps): ReactN
         {...(modalOpen ? { inert: true, 'aria-hidden': true } : {})}
       >
         <div className="hs-sr" role="status" aria-live="polite">
-          {state.notice?.text ?? ''}
+          {notice?.text ?? ''}
         </div>
         <h2>{t('Hindsight memory settings')}</h2>
-        {state.notice !== undefined ? (
+        {notice !== undefined ? (
           <div
-            className={`hs-notice ${state.notice.kind === 'ok' ? 'ok' : state.notice.kind === 'error' ? 'error' : ''}`}
-            role={state.notice.kind === 'error' ? 'alert' : undefined}
+            className={`hs-notice ${notice.kind === 'ok' ? 'ok' : notice.kind === 'error' ? 'error' : ''}`}
+            role={notice.kind === 'error' ? 'alert' : undefined}
           >
-            {state.notice.text}
+            {notice.text}
           </div>
         ) : null}
         {state.status === undefined ? (

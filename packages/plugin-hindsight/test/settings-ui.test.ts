@@ -644,6 +644,41 @@ describe('Hindsight Settings client section', () => {
     expect(h.statusSource.checkCalls).toBe(1)
   })
 
+  it('states the owner boundary for cluster credentials and renders a wizard error once', async () => {
+    const cluster = makeUiHarness()
+    await cluster.store.refresh()
+    cluster.store.openCredentialDialog()
+    let view = render(cluster.store)
+    expect(view.text()).toContain(
+      'Saving or replacing a cluster credential requires owner approval.',
+    )
+    expect(view.text()).not.toContain('Standalone local settings do not require owner approval.')
+    await cluster.store.closeCredentialDialog()
+
+    const standalone = makeUiHarness({ standalone: true })
+    await standalone.store.refresh()
+    standalone.store.openCredentialDialog()
+    view = render(standalone.store)
+    expect(view.text()).toContain('Standalone local settings do not require owner approval.')
+    expect(view.text()).not.toContain(
+      'Saving or replacing a cluster credential requires owner approval.',
+    )
+
+    const base = cluster.store.getSnapshot()
+    const message = 'Settings could not be saved. Your draft was kept.'
+    const tree = expand(
+      HindsightSettingsView({
+        state: {
+          ...base,
+          wizardOpen: true,
+          wizardError: { code: 'failed', message },
+          notice: { kind: 'error', text: message },
+        },
+      }),
+    )
+    expect(textOf(tree).split(message)).toHaveLength(2)
+  })
+
   it('has accessible dialogs, labels, live regions, keyboard/focus helpers, narrow layout and reduced motion contracts', () => {
     for (const focusClass of [
       ':focus-visible',

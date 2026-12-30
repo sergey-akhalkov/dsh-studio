@@ -288,6 +288,7 @@ window.__ModuleLoader__.load({
       "Enter a credential": "Enter a credential",
       "Masked input is never shown after saving.": "Masked input is never shown after saving.",
       "Standalone local settings do not require owner approval.": "Standalone local settings do not require owner approval.",
+      "Saving or replacing a cluster credential requires owner approval.": "Saving or replacing a cluster credential requires owner approval.",
       Unavailable: "Unavailable",
       Checking: "Checking",
       Ready: "Ready",
@@ -387,6 +388,7 @@ window.__ModuleLoader__.load({
       "Enter a credential": "\u0412\u0432\u0435\u0434\u0438\u0442\u0435 \u0443\u0447\u0451\u0442\u043D\u044B\u0435 \u0434\u0430\u043D\u043D\u044B\u0435",
       "Masked input is never shown after saving.": "\u0412\u0432\u0435\u0434\u0451\u043D\u043D\u043E\u0435 \u0437\u043D\u0430\u0447\u0435\u043D\u0438\u0435 \u043D\u0435 \u043F\u043E\u043A\u0430\u0437\u044B\u0432\u0430\u0435\u0442\u0441\u044F \u043F\u043E\u0441\u043B\u0435 \u0441\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u0438\u044F.",
       "Standalone local settings do not require owner approval.": "\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u043C \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0430\u043C \u043D\u0435 \u0442\u0440\u0435\u0431\u0443\u0435\u0442\u0441\u044F \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u0435 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430.",
+      "Saving or replacing a cluster credential requires owner approval.": "\u0421\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u0438\u0435 \u0438\u043B\u0438 \u0437\u0430\u043C\u0435\u043D\u0430 \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u043D\u044B\u0445 \u0443\u0447\u0451\u0442\u043D\u044B\u0445 \u0434\u0430\u043D\u043D\u044B\u0445 \u0442\u0440\u0435\u0431\u0443\u0435\u0442 \u043E\u0434\u043E\u0431\u0440\u0435\u043D\u0438\u044F \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430.",
       Unavailable: "\u041D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E",
       Checking: "\u041F\u0440\u043E\u0432\u0435\u0440\u043A\u0430",
       Ready: "\u0413\u043E\u0442\u043E\u0432\u043E"
@@ -1087,7 +1089,7 @@ window.__ModuleLoader__.load({
               ":",
               " ",
               state.status.readOnlyReason ?? t("Only the owner can change cluster memory settings.")
-            ] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "hs-muted", children: t("Standalone local settings do not require owner approval.") })
+            ] }) : state.status?.policy === "standalone" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "hs-muted", children: t("Standalone local settings do not require owner approval.") }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "hs-muted", children: t("Saving or replacing a cluster credential requires owner approval.") })
           ]
         }
       );
@@ -1588,6 +1590,7 @@ window.__ModuleLoader__.load({
       const credentials = state.credentials ?? state.status?.credentials;
       const busy = state.wizardBusy || state.recoveryBusy !== void 0;
       const modalOpen = state.credentialDialogOpen || state.owner !== void 0;
+      const notice = state.wizardOpen && state.notice?.kind === "error" && state.wizardError?.message === state.notice.text ? void 0 : state.notice;
       return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "hs-settings", children: [
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("style", { children: CSS }),
         /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
@@ -1596,14 +1599,14 @@ window.__ModuleLoader__.load({
             className: "hs-settings-main",
             ...modalOpen ? { inert: true, "aria-hidden": true } : {},
             children: [
-              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "hs-sr", role: "status", "aria-live": "polite", children: state.notice?.text ?? "" }),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "hs-sr", role: "status", "aria-live": "polite", children: notice?.text ?? "" }),
               /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", { children: t("Hindsight memory settings") }),
-              state.notice !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              notice !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
                 "div",
                 {
-                  className: `hs-notice ${state.notice.kind === "ok" ? "ok" : state.notice.kind === "error" ? "error" : ""}`,
-                  role: state.notice.kind === "error" ? "alert" : void 0,
-                  children: state.notice.text
+                  className: `hs-notice ${notice.kind === "ok" ? "ok" : notice.kind === "error" ? "error" : ""}`,
+                  role: notice.kind === "error" ? "alert" : void 0,
+                  children: notice.text
                 }
               ) : null,
               state.status === void 0 ? state.statusLoading || state.statusError === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "hs-card", role: "status", "aria-live": "polite", children: [
