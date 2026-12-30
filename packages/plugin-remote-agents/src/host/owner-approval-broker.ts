@@ -256,7 +256,7 @@ export class OwnerApprovalBroker {
       throw new ClusterError('proof-replayed', 'owner approval was already consumed')
     }
     if (
-      this.inFlight.has(requestId) ||
+      this.inFlight.has(`request:${requestId}`) ||
       (linkedProofId !== undefined && this.inFlight.has(linkedProofId))
     ) {
       throw new ClusterError('owner-approval-pending', 'owner approval is being applied')
@@ -329,6 +329,12 @@ export class OwnerApprovalBroker {
       throw new ClusterError('invalid-proof', 'owner verification returned no proof')
     }
     const now = this.now()
+    if (this.consumed.has(proof.proofId) || this.consumed.has(`request:${requestId}`)) {
+      throw new ClusterError('proof-replayed', 'owner proof was already consumed')
+    }
+    if (this.inFlight.has(proof.proofId) || this.inFlight.has(`request:${requestId}`)) {
+      throw new ClusterError('owner-approval-pending', 'owner approval is being applied')
+    }
     if (now > record.expiresAt || now > proof.expiresAt) {
       record.state = 'expired'
       record.proof = undefined
@@ -338,14 +344,6 @@ export class OwnerApprovalBroker {
     this.verifyProof(proof, currentBinding, now)
     if (proof.credentialId !== record.device.credentialId) {
       throw new ClusterError('unknown-owner-device', 'owner device is not trusted')
-    }
-    if (
-      this.consumed.has(proof.proofId) ||
-      this.consumed.has(`request:${requestId}`) ||
-      this.inFlight.has(proof.proofId) ||
-      this.inFlight.has(`request:${requestId}`)
-    ) {
-      throw new ClusterError('proof-replayed', 'owner proof was already consumed')
     }
     const deferredConsume = record.binding.action === 'hindsight.settings.update'
     this.retainInFlight(proof.proofId)

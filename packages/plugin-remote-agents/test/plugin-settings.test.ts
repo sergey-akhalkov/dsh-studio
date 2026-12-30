@@ -747,6 +747,11 @@ describe('ClusterPluginService settings API', () => {
     await Promise.resolve()
     expect(pending).toHaveLength(1)
     now = entry.expiresAt + 1000
+    const reauthorize = vi.fn()
+    await expect(
+      broker.authorize(handle.requestId, approvalInput, reauthorize),
+    ).rejects.toMatchObject({ code: 'owner-approval-pending' })
+    expect(reauthorize).not.toHaveBeenCalled()
     expect(() => broker.cancelApproval(handle.requestId)).toThrow(
       expect.objectContaining({ code: 'owner-approval-pending' }),
     )
