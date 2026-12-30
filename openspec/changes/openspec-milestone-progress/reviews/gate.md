@@ -1,10 +1,10 @@
 # Gate Record — Final Implementation Tree
 
 - **Change**: `openspec-milestone-progress`
-- **Reviewed tree**: `cdae14eff6dbff381398a186a9c07a407b4554c8` (implementation branch merged with
+- **Reviewed tree**: `691e0726d5069d9802004dd9beb177bdb4def249` (implementation branch merged with
   latest `origin/main`, plus integration review fixes for commit-only plan merge verification,
-  post-merge integration warning wording, and archived invalid-record wording and archived-folder
-  fact)
+  post-merge integration warning wording, archived invalid-record wording and archived-folder fact,
+  and exact-only repo guard matching for `reviews/delivery.json`)
 - **Result**: PASS
 
 ## Commands and results
@@ -35,7 +35,10 @@
   precedence and no false Done-Done. Round 3 found the invalid archived state did not visibly show
   the archived-folder fact; `cdae14eff` adds the `life.recordArchivedHint` warning (with the
   archive path) and tests that non-archived invalid records do not show it. All gate commands in
-  this record were rerun on the final tree.
+  this record were rerun on the final tree. Round 4 found the repo guard exception also admitted
+  suffixed JSON names such as `reviews/delivery.json-approval.json`; `691e0726d` matches only the
+  exact `reviews/delivery.json` token (including trailing sentence punctuation) and adds suffixed
+  rejection tests.
 - Earlier pre-merge full runs hit one unrelated timing flake in
   `packages/plugin-telegram/test/mesh-emergency-hub.test.ts` (`not the active Hub; current owner is
   desk`); the file passed standalone and the final full `pnpm check` passed it.
