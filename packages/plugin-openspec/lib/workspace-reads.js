@@ -37,6 +37,11 @@ export class WorkspaceReads {
     retainedVersion(workspace, name) {
         return this.state(workspace).retained.get(name)?.version;
     }
+    /** Whether a retained read was carried across an invalidation instead of re-read. */
+    isKept(workspace, name) {
+        const state = this.state(workspace);
+        return state.kept.has(name) && state.retained.get(name)?.version === state.version;
+    }
     /** One retained current value, for a route that only needs a known total. */
     retained(workspace, name) {
         const state = this.state(workspace);
@@ -83,6 +88,7 @@ export class WorkspaceReads {
                 state.running.get(name)?.token === token) {
                 state.running.delete(name);
                 state.retained.set(name, { version, value });
+                state.kept.delete(name);
                 if (LAST_CONFIRMED_READS.has(name)) {
                     state.lastSuccess.set(name, value);
                     if (name === 'rows') {
@@ -178,8 +184,11 @@ export class WorkspaceReads {
         });
         state.version += 1;
         state.retained.clear();
-        for (const entry of kept)
+        state.kept.clear();
+        for (const entry of kept) {
             state.retained.set(entry.name, { version: state.version, value: entry.value });
+            state.kept.add(entry.name);
+        }
         return state.version;
     }
     /** A runtime selection change: invalidate every workspace's retained and in-flight reads. */
@@ -219,6 +228,7 @@ export class WorkspaceReads {
             running: new Map(),
             previewRunning: new Map(),
             lastSuccess: new Map(),
+            kept: new Set(),
             recentTokens: [],
             appliedParts: new Map(),
         };

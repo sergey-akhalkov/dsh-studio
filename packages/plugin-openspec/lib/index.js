@@ -3,7 +3,7 @@ import { realpathSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { assertReportedCapability, capabilitySpecVersion, limitConcurrency, listWorkspaceCapabilityRows, readCapabilityOverview, readWorkspaceCapability, readWorkspaceCapabilityExtra, readWorkspaceCapabilityHeader, readWorkspaceChange, readWorkspaceChangeBodies, readWorkspaceChangeCommit, readWorkspaceChangeDeltas, readWorkspaceChangeExtra, readWorkspaceChangeHeader, readWorkspaceChangeTasks, UnreportedItemError, unreportedArchivedChangeMessage, unreportedChangeMessage, } from './change-detail.js';
-import { archiveWorkspaceChange, changePhase, enrichActiveChanges, enrichArchivedChanges, listWorkspaceCapabilities, listWorkspaceChanges, NO_LOCAL_ROOT_MESSAGE, readActiveWorkspaceRows, readWorkspaceChangeRows, scanArchiveProducers, } from './change-list.js';
+import { changePhase, enrichActiveChanges, enrichArchivedChanges, listWorkspaceCapabilities, listWorkspaceChanges, NO_LOCAL_ROOT_MESSAGE, readActiveWorkspaceRows, readWorkspaceChangeRows, scanArchiveProducers, } from './change-list.js';
 import { currentOpenSpecCli, invalidateOpenSpecCli, withOpenSpecCli } from './cli-context.js';
 import { readDeliveryFact } from './delivery-record.js';
 import { loadExploreContextGuidance } from './explore-guidance.js';
@@ -12,7 +12,7 @@ import { createFileOverlayStorage, ReviewGate } from './review-gate.js';
 import { buildReviewerSettingsView, normalizeReviewerPreferences, REVIEWER_PROVIDERS, REVIEWER_TOOLS, } from './reviewers.js';
 import { buildOpenSpecRulebook } from './rulebook.js';
 import { OpenSpecRuntimeError, OpenSpecRuntimeManager } from './runtime.js';
-import { registerOpenSpecSkills } from './skills.js';
+import { loadArchiveGuidance, registerOpenSpecSkills } from './skills.js';
 import { observeWorkflowAvailability } from './workflows.js';
 import { readStable, WorkspaceReads, } from './workspace-reads.js';
 /**
@@ -54,6 +54,13 @@ export function apply(ctx, config = {}) {
     catch (error) {
         log(`OpenSpec Explore context guidance was not registered: ${error instanceof Error ? error.message : String(error)}`);
     }
+    let archiveGuidance = null;
+    try {
+        archiveGuidance = loadArchiveGuidance();
+    }
+    catch (error) {
+        log(`OpenSpec archive guidance was not registered: ${error instanceof Error ? error.message : String(error)}`);
+    }
     if (typeof ctx.provide === 'function') {
         try {
             ctx.provide('openspecRuntime', { status: () => runtime.status() });
@@ -62,7 +69,7 @@ export function apply(ctx, config = {}) {
             // Another generation already owns the optional observation service.
         }
     }
-    registerRulebookRoute(ctx, runtime, guidance, () => config.reviewers);
+    registerRulebookRoute(ctx, runtime, guidance, () => config.reviewers, archiveGuidance);
     const reviewGate = new ReviewGate({
         workspaceOf: (sessionId) => {
             const agents = ctx.get('agents');
@@ -96,7 +103,7 @@ export function apply(ctx, config = {}) {
         },
         overlayStorage: createFileOverlayStorage(join(runtime.config?.cacheDir ?? join(tmpdir(), 'dsh-openspec-cache'), 'review-overlays.json')),
     });
-    registerChangeRoute(ctx, runtime, (name, archivedName, workspace) => reviewGate.archiveChange(name, archivedName, workspace), reviewGate);
+    registerChangeRoute(ctx, runtime, reviewGate);
     const agentsService = () => ctx.get('agents');
     const rebuildExisting = () => {
         try {
@@ -236,12 +243,6 @@ export const RULES_ROUTE = '/api/plugins/dsh-studio-openspec/rules';
 export const CHANGE_DETAIL_ROUTE = '/api/plugins/dsh-studio-openspec/change';
 /** The capability inventory, or one capability's spec body when `id` is given. */
 export const SPECS_ROUTE = '/api/plugins/dsh-studio-openspec/specs';
-/**
- * The one authorized write: archive a completed change after the user clicked
- * `Archive`. The click is the confirmation; the body names the live session and
- * the change, never a path.
- */
-export const ARCHIVE_ROUTE = '/api/plugins/dsh-studio-openspec/archive';
 /** The artifact kinds a change detail can carry before its other bodies arrive. */
 const CHANGE_ARTIFACTS = ['proposal', 'design', 'specs', 'tasks'];
 /** Whether a request's artifact selector names one real artifact. */
@@ -271,9 +272,6 @@ function changeRouteServices(ctx) {
 }
 function jsonResponse(status, body) {
     return Response.json(body, { status });
-}
-function isRecord(value) {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 /** The readable 500 body a failed read returns. */
 function errorResponse(error, fallback) {
@@ -360,10 +358,6 @@ function liveWorkspace(services, sessionId) {
 }
 function sessionWorkspace(services, request) {
     return liveWorkspace(services, new URL(request.url).searchParams.get('session'));
-}
-/** A bounded one-line reason, never the whole request body. */
-function boundedReason(text) {
-    return text.length > 500 ? `${text.slice(0, 499)}…` : text;
 }
 /** Canonical path of one confirmed workspace; aliases of one directory share reads. */
 export function canonicalWorkspace(workspace) {
@@ -593,19 +587,18 @@ function readResponse(workspace, version) {
     return { workspace: workspaceIdentity(workspace), version };
 }
 /**
- * Register the workspace-scoped OpenSpec routes on the Host's fetch registry:
- * the change list (now carrying artifact presence), one change's
- * artifacts, the capability inventory or one spec body, and the one authorized
- * write — archiving a completed change after its user-clicked authorization.
+ * Register the workspace-scoped read-only OpenSpec routes on the Host's fetch
+ * registry: the change list (now carrying artifact presence), one change's
+ * artifacts, and the capability inventory or one spec body.
  * Every request carries a session id and at most an item name; the workspace
  * comes from that live session, never from the request. The carrier admits each
  * request (origin/cookie fence) before dispatching to these handlers. A
  * repeated read inside the snapshot window is answered from the last successful
- * response; `fresh=1` bypasses it, and a completed archive drops it. Each
+ * response; `fresh=1` bypasses it. Each
  * registration is an effect, so disposal removes the routes with the context
  * that owns them.
  */
-function registerRoutes(ctx, runtime, onArchived, reviewGate) {
+function registerRoutes(ctx, runtime, reviewGate) {
     const services = changeRouteServices(ctx);
     if (services === undefined)
         return;
@@ -837,8 +830,13 @@ function registerRoutes(ctx, runtime, onArchived, reviewGate) {
                         const result = await routeRead(reads, workspace, request, `row:${rowName}`, async (fresh) => {
                             const rows = await workspaceActiveRows(reads, workspace, fresh);
                             const row = rows.value.find((entry) => entry.name === rowName);
-                            if (row === undefined)
+                            if (row === undefined) {
+                                if (reads.isKept(workspace, 'producers') ||
+                                    reads.isKept(workspace, 'capabilities')) {
+                                    reads.invalidate(workspace);
+                                }
                                 return { row: null, removed: true };
+                            }
                             const [enriched] = await enrichActiveChanges(workspace, [row], {
                                 reviewOf: reviewOf(workspace, request),
                             });
@@ -1262,115 +1260,6 @@ function registerRoutes(ctx, runtime, onArchived, reviewGate) {
                 }
             },
         },
-        {
-            path: ARCHIVE_ROUTE,
-            methods: ['POST'],
-            requestBody: 'buffered',
-            async fetch(request) {
-                let body;
-                try {
-                    body = await request.json();
-                }
-                catch {
-                    return jsonResponse(400, { error: 'The archive request body must be JSON.' });
-                }
-                const sessionId = isRecord(body) && typeof body.session === 'string' ? body.session : '';
-                const name = isRecord(body) && typeof body.name === 'string' ? body.name.trim() : '';
-                // The card's own workspace identity, when the client sends one. It is
-                // compared before the membership read, the gate and the CLI, so a card
-                // painted for a root the session has since left cannot archive a
-                // same-named change in the new one.
-                const claimed = isRecord(body) && typeof body.workspace === 'string' ? body.workspace : undefined;
-                if (sessionId === '' || name === '') {
-                    return jsonResponse(400, { error: 'A session id and a change name are required.' });
-                }
-                const resolved = liveWorkspace(services, sessionId);
-                if ('response' in resolved)
-                    return resolved.response;
-                const workspace = canonicalWorkspace(resolved.workspace);
-                if (claimed !== undefined && claimed !== workspaceIdentity(workspace)) {
-                    return jsonResponse(409, {
-                        error: boundedReason('The change belongs to a workspace this session has left; the list was refreshed.'),
-                        code: 'workspace',
-                    });
-                }
-                // The archive decision needs the CLI's own membership and counts, not the
-                // card facts, and it must observe the CLI now: a read started before the
-                // click can still finish with the state the user saw, so joining it would
-                // archive on a stale completion. The decision therefore reads directly
-                // and never joins the shared reads.
-                let listed;
-                try {
-                    listed = await readWorkspaceChangeRows(workspace);
-                }
-                catch (error) {
-                    if (error instanceof Error && error.message === NO_LOCAL_ROOT_MESSAGE) {
-                        return jsonResponse(500, { error: error.message, code: 'root' });
-                    }
-                    return errorResponse(error, 'The change list could not be read.');
-                }
-                const change = listed.changes.find((row) => row.name === name);
-                if (change === undefined) {
-                    return jsonResponse(409, {
-                        error: boundedReason(`The change "${name}" is not an active change in this workspace.`),
-                        code: 'absent',
-                    });
-                }
-                const delivery = await readDeliveryFact(workspace, name);
-                if (delivery.mode === 'invalid') {
-                    return jsonResponse(409, {
-                        error: boundedReason(`The delivery record is invalid: ${delivery.error}`),
-                        code: 'delivery',
-                    });
-                }
-                if (delivery.mode === 'record' && delivery.record.implementationPr?.state !== 'merged') {
-                    return jsonResponse(409, {
-                        error: boundedReason(`The implementation PR for "${name}" is not merged; record its merged state before archiving.`),
-                        code: 'delivery',
-                    });
-                }
-                if (change.totalTasks === 0 || change.completedTasks !== change.totalTasks) {
-                    return jsonResponse(409, {
-                        error: boundedReason(`The change "${name}" is not complete (${String(change.completedTasks)}/${String(change.totalTasks)} tasks done); every task must be complete before it can be archived.`),
-                    });
-                }
-                // The archive family before the CLI call distinguishes the newly added
-                // row from a pre-existing archive with the same base name.
-                const archivedBefore = new Set(listed.archived.map((row) => row.name));
-                try {
-                    await archiveWorkspaceChange(workspace, name);
-                }
-                catch (error) {
-                    return jsonResponse(409, {
-                        error: boundedReason(error instanceof Error ? error.message : String(error)),
-                    });
-                }
-                // Every session of this workspace must see the row leave Changes and
-                // enter Archive: the write advances the shared version and drops the
-                // data read before it. The real version is reported to the client so it
-                // never has to invent one (which would make every reply look obsolete).
-                reads.invalidate(workspace);
-                // The CLI renames the directory `<date>-<name>`; report the newly added
-                // row so the client can open the real archived tab. A failed confirmation
-                // read, or no identifiable new row, succeeds without an address: a
-                // fabricated name is not a valid archived address.
-                let archivedName;
-                try {
-                    archivedName = (await workspaceMembership(reads, workspace, true)).value.archived
-                        .filter((row) => !archivedBefore.has(row.name))
-                        .find((row) => row.name.replace(/^\d{4}-\d{2}-\d{2}-/u, '') === name)?.name;
-                }
-                catch {
-                    archivedName = undefined;
-                }
-                onArchived?.(name, archivedName, workspace);
-                return jsonResponse(200, {
-                    ok: true,
-                    version: reads.versionOf(workspace),
-                    ...(archivedName === undefined ? {} : { name: archivedName }),
-                });
-            },
-        },
     ];
     const routes = routeHandlers.map((route) => ({
         ...route,
@@ -1429,14 +1318,26 @@ function rulebookReviewerView(ctx, preferences) {
         return unavailable();
     }
 }
-export function registerRulebookRoute(ctx, runtime, guidance, reviewers = () => ({})) {
+export function registerRulebookRoute(ctx, runtime, guidance, reviewers = () => ({}), archiveGuidance) {
+    let resolvedArchiveGuidance;
+    if (archiveGuidance === undefined) {
+        try {
+            resolvedArchiveGuidance = loadArchiveGuidance();
+        }
+        catch {
+            resolvedArchiveGuidance = null;
+        }
+    }
+    else {
+        resolvedArchiveGuidance = archiveGuidance;
+    }
     const connection = ctx.get('connection');
     const registry = connection?.fetch;
     if (registry === undefined || typeof registry.register !== 'function') {
         if (typeof ctx.inject !== 'function')
             return;
         ctx.inject(['connection'], (serviceCtx) => {
-            registerRulebookRoute(serviceCtx, runtime, guidance, reviewers);
+            registerRulebookRoute(serviceCtx, runtime, guidance, reviewers, resolvedArchiveGuidance);
         });
         return;
     }
@@ -1445,8 +1346,17 @@ export function registerRulebookRoute(ctx, runtime, guidance, reviewers = () => 
         methods: ['GET'],
         requestBody: 'buffered',
         async fetch() {
-            const reviewerView = rulebookReviewerView(ctx, reviewers());
-            return jsonResponse(200, buildOpenSpecRulebook(guidance, runtime.status(), reviewerView));
+            try {
+                const reviewerView = rulebookReviewerView(ctx, reviewers());
+                return jsonResponse(200, buildOpenSpecRulebook(guidance, runtime.status(), resolvedArchiveGuidance, reviewerView));
+            }
+            catch (error) {
+                return jsonResponse(503, {
+                    error: error instanceof Error
+                        ? error.message
+                        : 'The OpenSpec archive guidance asset is unavailable.',
+                });
+            }
         },
     };
     const register = () => registry.register(route);
@@ -1464,14 +1374,14 @@ export function registerRulebookRoute(ctx, runtime, guidance, reviewers = () => 
  * owns the registrations. A host without `inject` (or an older host without
  * `connection.fetch`) keeps the runtime manager and registers no routes.
  */
-export function registerChangeRoute(ctx, runtime, onArchived, reviewGate) {
+export function registerChangeRoute(ctx, runtime, reviewGate) {
     if (changeRouteServices(ctx) !== undefined) {
-        registerRoutes(ctx, runtime, onArchived, reviewGate);
+        registerRoutes(ctx, runtime, reviewGate);
         return;
     }
     if (typeof ctx.inject !== 'function')
         return;
     ctx.inject(['connection', 'agents', 'workingDirectory'], (serviceCtx) => {
-        registerRoutes(serviceCtx, runtime, onArchived, reviewGate);
+        registerRoutes(serviceCtx, runtime, reviewGate);
     });
 }
