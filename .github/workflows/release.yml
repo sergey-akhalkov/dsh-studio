@@ -206,6 +206,9 @@ jobs:
           git fetch --tags --force
           git fetch --force origin main:refs/remotes/origin/main
 
+      - name: Require Hindsight acceptance pass before release
+        run: node scripts/check-hindsight-acceptance.ts
+
       - name: Classify the pushed commit or validate the recovery stage
         id: check
         env:
