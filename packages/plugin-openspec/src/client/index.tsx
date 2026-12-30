@@ -5390,6 +5390,7 @@ export function OpenSpecLifeLine(props: OpenSpecLifeLineProps): ReactNode {
   const [error, setError] = useState(false)
   const lastAdmission = useRef<string | undefined>(undefined)
   const loadSequence = useRef(0)
+  const lifecycle = useRef(0)
   const publish = (
     originSession: string,
     next: Awaited<ReturnType<typeof requestLifeLine>>,
@@ -5406,6 +5407,7 @@ export function OpenSpecLifeLine(props: OpenSpecLifeLineProps): ReactNode {
   }
   useEffect(() => {
     let disposed = false
+    const generation = ++lifecycle.current
     lastAdmission.current = undefined
     loadSequence.current += 1
     setSnapshotState(undefined)
@@ -5414,10 +5416,12 @@ export function OpenSpecLifeLine(props: OpenSpecLifeLineProps): ReactNode {
       const seq = ++loadSequence.current
       try {
         const next = await requestLifeLine(sessionId, true)
-        if (disposed || seq !== loadSequence.current) return
+        if (disposed || lifecycle.current !== generation || seq !== loadSequence.current) return
         publish(sessionId, next)
       } catch {
-        if (!disposed && seq === loadSequence.current) setError(true)
+        if (!disposed && lifecycle.current === generation && seq === loadSequence.current) {
+          setError(true)
+        }
       }
     }
     void load()
@@ -5426,6 +5430,7 @@ export function OpenSpecLifeLine(props: OpenSpecLifeLineProps): ReactNode {
     }, 2500)
     return () => {
       disposed = true
+      lifecycle.current += 1
       loadSequence.current += 1
       clearInterval(timer)
     }
@@ -5448,21 +5453,24 @@ export function OpenSpecLifeLine(props: OpenSpecLifeLineProps): ReactNode {
     if (name === undefined) return
     const originSession = sessionId
     const originName = name
+    const originGeneration = lifecycle.current
+    const current = (): boolean =>
+      sessionRef.current === originSession && lifecycle.current === originGeneration
     void requestReviewAction(sessionId, name, action).then(
       () => {
-        if (sessionRef.current !== originSession) return
+        if (!current()) return
         if (action === 'retry-review') startReview(originSession, originName)
         const seq = ++loadSequence.current
         requestLifeLine(sessionId, true).then(
           (next) => {
-            if (seq !== loadSequence.current) return
+            if (!current() || seq !== loadSequence.current) return
             publish(originSession, next)
           },
           () => {},
         )
       },
       () => {
-        if (sessionRef.current === originSession) setError(true)
+        if (current()) setError(true)
       },
     )
   }

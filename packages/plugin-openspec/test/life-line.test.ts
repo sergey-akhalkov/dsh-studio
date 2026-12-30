@@ -500,7 +500,7 @@ describe('OpenSpec life line component', () => {
     let resolvePost: ((response: Response) => void) | undefined
     vi.stubGlobal(
       'fetch',
-      vi.fn((url: string, init?: RequestInit) => {
+      vi.fn((_url: string, init?: RequestInit) => {
         if (init?.method === 'POST') {
           return new Promise<Response>((resolve) => {
             resolvePost = resolve
@@ -595,6 +595,99 @@ describe('OpenSpec life line component', () => {
     view.render()
     expect(textOf(view.tree)).toContain('life.exploreStatus')
     expect(textOf(view.tree)).not.toContain('life.applyingStatus')
+    view.destroy()
+  })
+
+  it('does not start a review or fetch after an unmounted retry POST resolves', async () => {
+    vi.useFakeTimers()
+    const { client } = await importClient()
+    const current = snapshot({
+      change: {
+        ...CHANGE_ROW,
+        review: { ...PENDING_REVIEW, overlay: 'unavailable', effective: 'unavailable' },
+      },
+    })
+    let resolvePost: ((response: Response) => void) | undefined
+    const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolvePost = resolve
+        })
+      }
+      return Promise.resolve(current)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const startReview = vi.fn()
+    const view = mount(client.OpenSpecLifeLine, {
+      sessionId: 's1',
+      t,
+      handoff: { draft: () => {}, open: () => {}, startReview },
+    } as never)
+    view.render()
+    await vi.advanceTimersByTimeAsync(0)
+    view.render()
+    click(button(view.tree, 'review.retry'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(resolvePost).toBeDefined()
+    const callsAfterClick = fetchMock.mock.calls.length
+    view.destroy()
+    resolvePost?.(jsonResponse({ ok: true, overlay: 'reviewing' }))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(startReview).not.toHaveBeenCalled()
+    expect(fetchMock.mock.calls.length).toBe(callsAfterClick)
+  })
+
+  it('does not let a retry started in a replaced session update it when the POST returns', async () => {
+    vi.useFakeTimers()
+    const { client } = await importClient()
+    const unavailable = snapshot({
+      change: {
+        ...CHANGE_ROW,
+        review: { ...PENDING_REVIEW, overlay: 'unavailable', effective: 'unavailable' },
+      },
+    })
+    let resolvePost: ((response: Response) => void) | undefined
+    let aGets = 0
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolvePost = resolve
+        })
+      }
+      if (String(url).includes('session=B')) return Promise.resolve(snapshot({ mode: 'explore' }))
+      aGets += 1
+      return Promise.resolve(unavailable)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const startReview = vi.fn()
+    const handoff = { draft: () => {}, open: () => {}, startReview }
+    const view = mount(client.OpenSpecLifeLine, { sessionId: 'A', t, handoff } as never)
+    view.render()
+    await vi.advanceTimersByTimeAsync(0)
+    view.render()
+    click(button(view.tree, 'review.retry'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(resolvePost).toBeDefined()
+
+    view.render({ sessionId: 'B', t, handoff } as never)
+    view.render()
+    await vi.advanceTimersByTimeAsync(0)
+    view.render()
+    expect(textOf(view.tree)).toContain('life.exploreStatus')
+    view.render({ sessionId: 'A', t, handoff } as never)
+    view.render()
+    await vi.advanceTimersByTimeAsync(0)
+    view.render()
+    expect(textOf(view.tree)).toContain('life.unavailableStatus')
+    expect(aGets).toBe(2)
+    const callsBeforePost = fetchMock.mock.calls.length
+    resolvePost?.(jsonResponse({ ok: true, overlay: 'reviewing' }))
+    await vi.advanceTimersByTimeAsync(0)
+    view.render()
+    expect(startReview).not.toHaveBeenCalled()
+    expect(fetchMock.mock.calls.length).toBe(callsBeforePost)
+    expect(aGets).toBe(2)
+    expect(textOf(view.tree)).toContain('life.unavailableStatus')
     view.destroy()
   })
 
@@ -900,7 +993,7 @@ function integrationWorkspace(): { root: string; changeDir: string; commit: stri
 }
 
 function writeIntegration(
-  root: string,
+  _root: string,
   changeDir: string,
   commit: string,
   verdict: 'PASS' | 'FINDINGS' = 'PASS',

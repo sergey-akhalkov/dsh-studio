@@ -1388,7 +1388,7 @@ describe('spec-review gate in change detail and cards', () => {
 
   it('repaints an open change and unlocks Apply after an admission invalidation', async () => {
     let pass = false
-    const fetchMock = vi.fn(async () =>
+    const fetchMock = vi.fn(async (_url: string) =>
       response({
         change: { ...FULL, review: pass ? PASS_REVIEW : PENDING_REVIEW },
         workspace: 'w',

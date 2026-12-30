@@ -245,7 +245,7 @@ function hostAgent(
 }
 
 function hostHarness(workspace: string, agents: Map<string, HostAgent>) {
-  const listeners = new Map<string, Array<(...args: never[]) => unknown>>()
+  const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>()
   const cleanups: Array<() => void> = []
   const routes: unknown[] = []
   const services: Record<string, unknown> = {
@@ -272,7 +272,7 @@ function hostHarness(workspace: string, agents: Map<string, HostAgent>) {
   }
   const ctx = {
     get: (name: string) => services[name],
-    on: (event: string, listener: (...args: never[]) => unknown) => {
+    on: (event: string, listener: (...args: unknown[]) => unknown) => {
       const list = listeners.get(event) ?? []
       list.push(listener)
       listeners.set(event, list)
@@ -1074,14 +1074,14 @@ describe('controlled publication, overlays and reviewer fallback', () => {
         ),
       ),
     ).toContain('Ревью не завершено')
-    const steerAfter = vi.fn()
-    await gate.onTurnStopping({ id: 's', steerAfter })
-    expect(steerAfter).not.toHaveBeenCalled()
+    const steerUnavailable = vi.fn()
+    await gate.onTurnStopping({ id: 's', steer: steerUnavailable })
+    expect(steerUnavailable).not.toHaveBeenCalled()
 
     claudeCallable = true
     expect((await gate.stateFor('s')).overlay).toBe('unavailable')
-    await gate.onTurnStopping({ id: 's', steerAfter })
-    expect(steerAfter).not.toHaveBeenCalled()
+    await gate.onTurnStopping({ id: 's', steer: steerUnavailable })
+    expect(steerUnavailable).not.toHaveBeenCalled()
     expect(gate.transition('s', 'retry-review')).toBe('reviewing')
   })
 
