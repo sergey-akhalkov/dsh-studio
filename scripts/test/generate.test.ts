@@ -311,10 +311,10 @@ describe('adapter rows', () => {
 describe('preset rows', () => {
   it('generates the Harness preset declaration without duplicating its packages', () => {
     const preset = {
-      id: 'preset-goal-reviewer',
+      id: 'preset-goal-validator',
       name: '@deepseek-ai/dsh-agent-preset',
       config: {
-        id: 'goal-reviewer',
+        id: 'goal-validator',
         plugins: [{ id: 'tool-fs', name: '@deepseek-ai/dsh-tool-fs' }],
       },
     }
@@ -325,7 +325,7 @@ describe('preset rows', () => {
       VERSIONS,
     )
     const patch = files.get(SETUP_PATCH_FILE)?.toString() ?? ''
-    expect(patch).toContain('preset-goal-reviewer')
+    expect(patch).toContain('preset-goal-validator')
     expect(patch).toContain('@deepseek-ai/dsh-agent-preset')
     expect(patch).toContain('@deepseek-ai/dsh-tool-fs')
     const manifest = JSON.parse(files.get(SETUP_MANIFEST_FILE)?.toString() ?? '{}') as {

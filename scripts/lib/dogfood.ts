@@ -43,7 +43,7 @@ export const RETIRED_OWNER_ROWS: ReadonlySet<string> = new Set([
   // The pre-rebrand id of dsh-studio-goal-continuity: accepted as retired, but
   // its owner config is never migrated; the manual retarget is not automated.
   'dsh-setup-goal-continuity',
-  // The two goal supervisor plugins were replaced by the native goal driver and goal-loop.
+  // The removed goal-continuity and goal-controller rows were replaced by the native goal driver and goal-loop.
   'dsh-studio-goal-continuity',
   'dsh-studio-goal-controller',
   'preset-goal-reviewer',

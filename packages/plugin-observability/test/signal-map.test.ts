@@ -84,7 +84,7 @@ function stubContext(captured: CapturedRegistry, pending: Array<() => unknown>):
     on: () => () => {},
     inject: () => () => {},
     // Optional-service access: a plugin that registers its tool through `ctx.get('tools')`
-    // (as goal-continuity does) still contributes it to the captured registry.
+    // still contributes it to the captured registry.
     get: (name: string) =>
       name === 'tools'
         ? {

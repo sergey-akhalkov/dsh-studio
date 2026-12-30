@@ -402,7 +402,7 @@ describe('session retrospective window selection', () => {
           record: record('root', root),
           snapshot: snapshot('root', [
             userMessage('owner words', CUTOFF - 3 * HOUR),
-            userMessage('injected notice', CUTOFF - 2 * HOUR, 'goal-continuity'),
+            userMessage('injected notice', CUTOFF - 2 * HOUR, 'goal-loop'),
             turnEnd(CUTOFF - 1 * HOUR),
           ]),
         },

@@ -389,8 +389,8 @@ describe('row goals and eligibility', () => {
     const rows = parseRows({
       rows: [
         {
-          id: 'goal-continuity',
-          label: 'Goal continuity',
+          id: 'goal-loop',
+          label: 'Goal loop',
           kind: 'signal',
           match: [{ tool: 'update_goal' }],
           eligible: [
