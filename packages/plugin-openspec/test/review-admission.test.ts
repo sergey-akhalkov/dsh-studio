@@ -68,6 +68,12 @@ describe('plan input digest', () => {
     const lineEndings = new Map(base)
     lineEndings.set('tasks.md', '- [ ] 1.1 Do work\r\n')
     expect(hashPlanInputs(lineEndings)).not.toBe(digest)
+
+    const invalidLow = new Map<string, Uint8Array | string>(base)
+    invalidLow.set('tasks.md', new Uint8Array([...Buffer.from('- [ ] 1.1 X\n'), 0x80, 0x0a]))
+    const invalidHigh = new Map(invalidLow)
+    invalidHigh.set('tasks.md', new Uint8Array([...Buffer.from('- [ ] 1.1 X\n'), 0x81, 0x0a]))
+    expect(hashPlanInputs(invalidLow)).not.toBe(hashPlanInputs(invalidHigh))
   })
 
   it('reports incomplete plans, supports skip_specs and ignores untracked approved files', async () => {
@@ -98,6 +104,10 @@ describe('plan input digest', () => {
     writeFileSync(join(untracked, 'design', 'approved', 'scratch.html'), 'untracked\n')
     const withScratch = await collectPlanInputs(untracked, { trackedApproved: tracked })
     expect([...withScratch.files.keys()]).toEqual([...clean.files.keys()])
+
+    const gitError = await collectPlanInputs(untracked)
+    expect(gitError.complete).toBe(false)
+    expect(gitError.missing).toContain('design/approved tracked-file list unavailable')
   })
 })
 

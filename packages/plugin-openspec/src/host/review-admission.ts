@@ -82,9 +82,38 @@ export function isPlanInputPath(path: string): boolean {
   )
 }
 
-/** Task checkboxes are bookkeeping; every other byte of tasks.md is plan text. */
-export function normalizeTasksContent(content: string): string {
-  return content.replace(/^([ \t]*[-*][ \t]+)\[[ xX]\](?=[ \t])/gmu, '$1[ ]')
+/** Normalize only task checkbox bytes; every other byte, including invalid UTF-8, stays intact. */
+function normalizeTaskBytes(input: Uint8Array): Uint8Array {
+  const bytes = Buffer.from(input)
+  let start = 0
+  while (start < bytes.length) {
+    let end = start
+    while (end < bytes.length && bytes[end] !== 0x0a && bytes[end] !== 0x0d) end++
+    let index = start
+    while (index < end && (bytes[index] === 0x20 || bytes[index] === 0x09)) index++
+    if (index < end && (bytes[index] === 0x2d || bytes[index] === 0x2a)) {
+      index++
+      let hasSpace = false
+      while (index < end && (bytes[index] === 0x20 || bytes[index] === 0x09)) {
+        hasSpace = true
+        index++
+      }
+      if (
+        hasSpace &&
+        index + 3 < end &&
+        bytes[index] === 0x5b &&
+        (bytes[index + 1] === 0x20 || bytes[index + 1] === 0x78 || bytes[index + 1] === 0x58) &&
+        bytes[index + 2] === 0x5d &&
+        (bytes[index + 3] === 0x20 || bytes[index + 3] === 0x09)
+      ) {
+        bytes[index + 1] = 0x20
+      }
+    }
+    if (end < bytes.length && bytes[end] === 0x0d) end++
+    if (end < bytes.length && bytes[end] === 0x0a) end++
+    start = end
+  }
+  return bytes
 }
 
 export function hashPlanInputs(files: ReadonlyMap<string, Uint8Array | string>): string {
@@ -94,12 +123,8 @@ export function hashPlanInputs(files: ReadonlyMap<string, Uint8Array | string>):
     .filter(([path]) => isPlanInputPath(path))
     .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
   for (const [path, value] of entries) {
-    const bytes =
-      typeof value === 'string'
-        ? Buffer.from(path === 'tasks.md' ? normalizeTasksContent(value) : value, 'utf8')
-        : path === 'tasks.md'
-          ? Buffer.from(normalizeTasksContent(Buffer.from(value).toString('utf8')), 'utf8')
-          : Buffer.from(value)
+    const raw = typeof value === 'string' ? Buffer.from(value, 'utf8') : Buffer.from(value)
+    const bytes = path === 'tasks.md' ? normalizeTaskBytes(raw) : raw
     hash.update(path)
     hash.update('\0')
     hash.update(String(bytes.length))
@@ -190,9 +215,18 @@ export async function collectPlanInputs(
     const value = await readOptional(join(changeDir, path))
     if (value !== undefined) files.set(path, value)
   }
-  const trackedApproved = new Set(
-    options.trackedApproved ?? (await gitTrackedApproved(changeDir)) ?? [],
-  )
+  let trackedApproved: Set<string>
+  if (options.trackedApproved !== undefined) {
+    trackedApproved = new Set(options.trackedApproved)
+  } else {
+    const tracked = await gitTrackedApproved(changeDir)
+    if (tracked === null) {
+      missing.push('design/approved tracked-file list unavailable')
+      trackedApproved = new Set()
+    } else {
+      trackedApproved = new Set(tracked)
+    }
+  }
   const approved = (await listFiles(changeDir, 'design/approved', () => true)).filter((path) =>
     trackedApproved.has(path),
   )
