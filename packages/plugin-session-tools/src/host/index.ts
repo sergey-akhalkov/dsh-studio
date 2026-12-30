@@ -3,10 +3,7 @@ import { join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { type AutomationPolicyRuntime, installAutomationPolicy } from './automation-policy.js'
 import { SessionSpawnAuthority } from './grant-authority.js'
-import {
-  type ConnectionLike,
-  registerOwnerAccessRoutes,
-} from './owner-access.js'
+import { type ConnectionLike, registerOwnerAccessRoutes } from './owner-access.js'
 import { OwnerConsentService, type UserQuestionsLike } from './owner-consent.js'
 import {
   registerRootSessionTools,

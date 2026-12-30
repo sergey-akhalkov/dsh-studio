@@ -39,7 +39,9 @@ function sessionIdOf(value: unknown): string | undefined {
   return trimmed
 }
 
-export function ownerAccessRoutes(consent: OwnerConsentService): readonly ConnectionFetchRouteLike[] {
+export function ownerAccessRoutes(
+  consent: OwnerConsentService,
+): readonly ConnectionFetchRouteLike[] {
   return [
     {
       path: OWNER_ACCESS_PATH,

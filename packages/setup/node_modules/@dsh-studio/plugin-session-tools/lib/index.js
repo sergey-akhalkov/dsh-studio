@@ -2,7 +2,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { installAutomationPolicy } from './automation-policy.js';
 import { SessionSpawnAuthority } from './grant-authority.js';
-import { registerOwnerAccessRoutes, } from './owner-access.js';
+import { registerOwnerAccessRoutes } from './owner-access.js';
 import { OwnerConsentService } from './owner-consent.js';
 import { registerRootSessionTools, SessionToolsHost, } from './session-tools.js';
 export const name = '@dsh-studio/plugin-session-tools';
