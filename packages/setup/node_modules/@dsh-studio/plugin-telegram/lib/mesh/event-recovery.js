@@ -203,17 +203,22 @@ export class EventRecoveryStore {
         return new Map(map);
     }
     adopt(events, parts, receipts, completedEvents) {
+        // Snapshot inputs first: callers may pass the live maps/sets stored on this instance.
+        const eventEntries = [...events.entries()];
+        const partEntries = [...parts.entries()];
+        const receiptEntries = [...receipts.entries()];
+        const completedIds = [...completedEvents];
         this.events.clear();
-        for (const [id, record] of events)
+        for (const [id, record] of eventEntries)
             this.events.set(id, record);
         this.parts.clear();
-        for (const [id, part] of parts)
+        for (const [id, part] of partEntries)
             this.parts.set(id, part);
         this.receipts.clear();
-        for (const [id, receipt] of receipts)
+        for (const [id, receipt] of receiptEntries)
             this.receipts.set(id, receipt);
         this.completedEvents.clear();
-        for (const id of completedEvents)
+        for (const id of completedIds)
             this.completedEvents.add(id);
     }
     resolvedByMaps(eventId, parts, receipts, completedEvents) {

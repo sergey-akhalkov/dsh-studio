@@ -1,4 +1,5 @@
 /** Durable emergency Hub journal: staged Hub commands over locally applied Raft state. */
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { applyHubCommand } from './model.js';
@@ -20,11 +21,12 @@ const defaultFs = {
 export function compareJournalCommands(left, right) {
     return left.id.localeCompare(right.id) || left.seq - right.seq;
 }
-function documentFrom(nodeId, nextSeq, commands, state) {
+function documentFrom(nodeId, nextSeq, commands, state, reconciliationId) {
     return {
         schema: 1,
         nodeId,
         nextSeq,
+        ...(reconciliationId === undefined ? {} : { reconciliationId }),
         confirmedOffset: state.telegramFetchOffset ?? 0,
         state,
         updates: state.pendingUpdates,
@@ -79,6 +81,7 @@ export class EmergencyJournal {
     writeFailures = 0;
     tempCounter = 0;
     materialized;
+    activeReconciliationId;
     constructor(options) {
         this.nodeId = options.nodeId;
         this.now = options.now ?? Date.now;
@@ -105,11 +108,17 @@ export class EmergencyJournal {
                 throw new Error('emergency journal commands are missing');
             if (!doc.commands.every(validCommandRecord))
                 throw new Error('emergency journal contains an invalid command record');
+            if (doc.reconciliationId !== undefined &&
+                (typeof doc.reconciliationId !== 'string' || doc.reconciliationId === ''))
+                throw new Error('emergency journal reconciliation id is invalid');
             this.records = [...doc.commands];
             const highestSeq = this.records.reduce((max, record) => Math.max(max, record.seq), 0);
             this.nextSeq = Math.max(doc.nextSeq, highestSeq + 1);
             if (typeof doc.state === 'object' && doc.state !== null)
                 this.materialized = doc.state;
+            if (this.pendingCount > 0 && typeof doc.reconciliationId === 'string') {
+                this.activeReconciliationId = doc.reconciliationId;
+            }
             this.revision += 1;
         }
         catch (error) {
@@ -128,6 +137,30 @@ export class EmergencyJournal {
     }
     get totalCount() {
         return this.records.length;
+    }
+    get reconciliationId() {
+        return this.activeReconciliationId;
+    }
+    /** Persists one recovery identity before any candidate is committed to Raft. */
+    ensureReconciliationId(baseState) {
+        if (!this.healthy)
+            throw new EmergencyJournalError('durable-state-unavailable', `emergency journal is unavailable: ${this.loadError ?? 'load failed'}`);
+        if (this.activeReconciliationId !== undefined)
+            return this.activeReconciliationId;
+        const id = `${this.nodeId}:${randomUUID()}`;
+        const state = this.materialize(this.records, baseState);
+        const document = documentFrom(this.nodeId, this.nextSeq, this.records, state, id);
+        try {
+            this.atomicPersist(document);
+        }
+        catch (error) {
+            this.writeFailures += 1;
+            this.lastWriteError = error instanceof Error ? error.message : 'unknown write error';
+            throw new EmergencyJournalError('durable-write-failed', `emergency journal write failed: ${this.lastWriteError}`, { cause: error });
+        }
+        this.activeReconciliationId = id;
+        this.materialized = state;
+        return id;
     }
     pendingCommands() {
         return this.records
@@ -197,7 +230,7 @@ export class EmergencyJournal {
         const candidateRecords = [...this.records, record];
         const candidateNextSeq = Math.max(this.nextSeq, seq + 1);
         const candidateState = this.materialize(candidateRecords, baseState);
-        const document = documentFrom(this.nodeId, candidateNextSeq, candidateRecords, candidateState);
+        const document = documentFrom(this.nodeId, candidateNextSeq, candidateRecords, candidateState, this.activeReconciliationId);
         try {
             this.atomicPersist(document);
         }
@@ -247,7 +280,9 @@ export class EmergencyJournal {
         const candidateRecords = [...existingRecords, ...additions];
         const candidateNextSeq = Math.max(this.nextSeq, ...additions.map((record) => record.seq + 1));
         const candidateState = this.materialize(candidateRecords, baseState);
-        const document = documentFrom(this.nodeId, candidateNextSeq, candidateRecords, candidateState);
+        const remainingPending = candidateRecords.some((record) => record.status !== 'confirmed');
+        const nextReconciliationId = remainingPending ? this.activeReconciliationId : undefined;
+        const document = documentFrom(this.nodeId, candidateNextSeq, candidateRecords, candidateState, nextReconciliationId);
         try {
             this.atomicPersist(document);
         }
@@ -258,6 +293,7 @@ export class EmergencyJournal {
         }
         this.records = candidateRecords;
         this.nextSeq = candidateNextSeq;
+        this.activeReconciliationId = nextReconciliationId;
         this.revision += 1;
         this.materialized = candidateState;
         return additions.length;
@@ -276,7 +312,9 @@ export class EmergencyJournal {
         if (!changed)
             return 0;
         const candidateState = this.materialize(candidateRecords, baseState);
-        const document = documentFrom(this.nodeId, this.nextSeq, candidateRecords, candidateState);
+        const remainingPending = candidateRecords.some((record) => record.status !== 'confirmed');
+        const nextReconciliationId = remainingPending ? this.activeReconciliationId : undefined;
+        const document = documentFrom(this.nodeId, this.nextSeq, candidateRecords, candidateState, nextReconciliationId);
         try {
             this.atomicPersist(document);
         }
@@ -286,6 +324,7 @@ export class EmergencyJournal {
             throw new EmergencyJournalError('durable-write-failed', `emergency journal write failed: ${this.lastWriteError}`, { cause: error });
         }
         this.records = candidateRecords;
+        this.activeReconciliationId = nextReconciliationId;
         this.revision += 1;
         this.materialized = candidateState;
         return 1;
@@ -307,7 +346,9 @@ export class EmergencyJournal {
         if (!changed)
             return 0;
         const candidateState = this.materialize(candidateRecords, baseState);
-        const document = documentFrom(this.nodeId, this.nextSeq, candidateRecords, candidateState);
+        const remainingPending = candidateRecords.some((record) => record.status !== 'confirmed');
+        const nextReconciliationId = remainingPending ? this.activeReconciliationId : undefined;
+        const document = documentFrom(this.nodeId, this.nextSeq, candidateRecords, candidateState, nextReconciliationId);
         try {
             this.atomicPersist(document);
         }
@@ -317,6 +358,7 @@ export class EmergencyJournal {
             throw new EmergencyJournalError('durable-write-failed', `emergency journal write failed: ${this.lastWriteError}`, { cause: error });
         }
         this.records = candidateRecords;
+        this.activeReconciliationId = nextReconciliationId;
         this.revision += 1;
         this.materialized = candidateState;
         return 1;
