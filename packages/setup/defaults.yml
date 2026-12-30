@@ -148,9 +148,9 @@
         trigger: memory is searched, captured, or exported
         goal: past decisions are recalled before the code is re-derived
         match:
-          - tool: hindsight_search_knowledge_pages
-          - tool: hindsight_list_knowledge_pages
-          - tool: hindsight_read_knowledge_page
+          - tool: hindsight_search_pages
+          - tool: hindsight_list_pages
+          - tool: hindsight_read_page
           - tool: hindsight_reflect
           - tool: hindsight_capture_initiative
           - tool: hindsight_ingest_document

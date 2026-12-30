@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-computer-use-recorder",
-  "version": "11.0.0-rc123",
+  "version": "11.0.0-rc124",
   "description": "Windows-only Computer Use recorder: captures the DSH Desktop window natively through Windows Graphics Capture and saves a smooth, size-bounded GIF",
   "license": "MIT",
   "icon": "./icon.svg",
@@ -39,7 +39,7 @@
     "dsh": ">=0.4.0-rc.2"
   },
   "dependencies": {
-    "@deepseek-ai/schemastery": "~3.18.5"
+    "@deepseek-ai/schemastery": "~3.21.0"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.3.0"

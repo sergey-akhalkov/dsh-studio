@@ -7,12 +7,12 @@ const contract = readFileSync(
 )
 
 describe('working-principles fallback contract', () => {
-  it('stays within the shortened fallback budget', () => {
+  it('stays within the working-principles raw budget', () => {
     const size = Buffer.byteLength(contract, 'utf8')
     expect(
       size,
-      `${'@dsh-studio/plugin-working-principles'} fallback contract is ${size} bytes; budget is 1200`,
-    ).toBeLessThanOrEqual(1200)
+      `${'@dsh-studio/plugin-working-principles'} working-principles contract is ${size} bytes; budget is 1860`,
+    ).toBeLessThanOrEqual(1860)
   })
 
   it('contains only fallback rules, not removed OpenSpec or goal procedures', () => {

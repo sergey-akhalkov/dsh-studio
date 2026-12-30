@@ -113,10 +113,7 @@ export interface PlacementLeadershipSnapshot {
 }
 
 export type SuppressionCause =
-  | 'non-leader-active-leader'
-  | 'no-active-leader'
-  | 'no-quorum'
-  | 'unknown'
+  'non-leader-active-leader' | 'no-active-leader' | 'no-quorum' | 'unknown'
 
 export interface PlacementSuppressionObservation {
   readonly id: string
