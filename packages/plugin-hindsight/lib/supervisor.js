@@ -266,6 +266,8 @@ export class HindsightSupervisor {
     portOccupied;
     healthFailureThreshold;
     healthIntervalMs;
+    startupTimeoutMs;
+    startupPollIntervalMs;
     restartBaseDelayMs;
     restartMaxDelayMs;
     mode;
@@ -295,6 +297,8 @@ export class HindsightSupervisor {
         this.portOccupied = options.portOccupied ?? defaultPortOccupied;
         this.healthFailureThreshold = Math.max(1, options.healthFailureThreshold ?? 3);
         this.healthIntervalMs = options.healthIntervalMs ?? 30_000;
+        this.startupTimeoutMs = Math.max(1, options.startupTimeoutMs ?? 60_000);
+        this.startupPollIntervalMs = Math.max(1, options.startupPollIntervalMs ?? 250);
         this.restartBaseDelayMs = Math.max(1, options.restartBaseDelayMs ?? 1_000);
         this.restartMaxDelayMs = Math.max(this.restartBaseDelayMs, options.restartMaxDelayMs ?? 60_000);
     }
@@ -482,37 +486,56 @@ export class HindsightSupervisor {
             // A failed probe leaves the normal health path to report unreachable.
         }
         this.launchProcess(layout);
-        await this.verifyHealthOrFail();
+        await this.verifyStartupHealthOrFail(layout);
     }
-    async verifyHealthOrFail() {
+    async verifyStartupHealthOrFail(layout) {
         const check = this.options.healthCheck ??
             ((baseUrl) => defaultHealthCheck(baseUrl, this.options.runtimeVersion));
-        let result;
-        try {
-            result = await check(this.baseUrl(), { layout: this.layoutValue });
-        }
-        catch (error) {
-            result = {
-                healthy: false,
-                reason: error instanceof Error ? error.message : 'health check failed',
-            };
-        }
-        if (result.healthy) {
-            this.state = 'ready';
-            this.reason = undefined;
-            this.consecutiveFailures = 0;
-            this.restartAttempts = 0;
-            this.version = result.version;
-            if (this.healthIntervalMs > 0) {
-                this.clearHealthTimer();
-                this.healthTimer = setInterval(() => {
-                    void this.checkHealth();
-                }, this.healthIntervalMs);
-                this.healthTimer.unref();
+        const deadline = Date.now() + this.startupTimeoutMs;
+        let last = {
+            healthy: false,
+            reason: 'Hindsight did not become healthy before the startup deadline',
+        };
+        for (;;) {
+            if (this.stopping || this.child === undefined)
+                return false;
+            let result;
+            try {
+                result = await check(this.baseUrl(), { layout });
             }
-            return;
+            catch (error) {
+                result = {
+                    healthy: false,
+                    reason: error instanceof Error ? error.message : 'health check failed',
+                };
+            }
+            if (result.healthy) {
+                this.state = 'ready';
+                this.reason = undefined;
+                this.consecutiveFailures = 0;
+                this.restartAttempts = 0;
+                this.version = result.version;
+                if (this.healthIntervalMs > 0) {
+                    this.clearHealthTimer();
+                    this.healthTimer = setInterval(() => {
+                        void this.checkHealth();
+                    }, this.healthIntervalMs);
+                    this.healthTimer.unref();
+                }
+                return true;
+            }
+            if (result.problem !== undefined) {
+                this.handleUnhealthy(result);
+                return false;
+            }
+            last = result;
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) {
+                this.handleUnhealthy(last);
+                return false;
+            }
+            await new Promise((resolve) => setTimeout(resolve, Math.min(this.startupPollIntervalMs, remaining)));
         }
-        this.handleUnhealthy(result);
     }
     handleUnhealthy(result) {
         if (result.problem !== undefined) {
@@ -619,34 +642,7 @@ export class HindsightSupervisor {
             // Probe failure is handled by endpoint health below.
         }
         this.launchProcess(layout);
-        const check = this.options.healthCheck ??
-            ((baseUrl) => defaultHealthCheck(baseUrl, this.options.runtimeVersion));
-        let result;
-        try {
-            result = await check(this.baseUrl(), { layout });
-        }
-        catch (error) {
-            result = {
-                healthy: false,
-                reason: error instanceof Error ? error.message : 'health check failed',
-            };
-        }
-        if (result.healthy) {
-            this.state = 'ready';
-            this.version = result.version;
-            this.consecutiveFailures = 0;
-            this.restartAttempts = 0;
-            if (this.healthIntervalMs > 0) {
-                this.clearHealthTimer();
-                this.healthTimer = setInterval(() => {
-                    void this.checkHealth();
-                }, this.healthIntervalMs);
-                this.healthTimer.unref();
-            }
-            return true;
-        }
-        this.handleUnhealthy(result);
-        return false;
+        return await this.verifyStartupHealthOrFail(layout);
     }
     /** Stop only the plugin-owned process and timers; stores are left on disk. */
     async stop() {

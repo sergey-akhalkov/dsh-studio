@@ -9,6 +9,9 @@ export declare const FULL_TRANSFER_SCOPE: Readonly<{
     includeHistory: true;
     includeAttachments: true;
 }>;
+export declare const WEBHOOK_RESULT_KEYS: Set<string>;
+export declare const OPERATION_RESULT_KEYS: Set<string>;
+export declare const ERROR_JSON_KEYS: Set<string>;
 export type SanitizerErrorCode = 'invalid-backup' | 'unknown-webhook-field' | 'invalid-webhook-field' | 'unknown-http-config-field' | 'unknown-operation-field' | 'unknown-operation-type' | 'unknown-operation-status' | 'invalid-operation-field' | 'unclassified-sentinel-hit' | 'binary-sentinel-hit' | 'sidecar-unavailable';
 export declare class SanitizerError extends Error {
     readonly code: SanitizerErrorCode;

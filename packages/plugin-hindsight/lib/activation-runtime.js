@@ -5,6 +5,19 @@ import { HindsightSupervisor } from './supervisor.js';
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
+function containsExpected(expected, actual) {
+    if (isRecord(expected)) {
+        if (!isRecord(actual))
+            return false;
+        return Object.entries(expected).every(([key, value]) => containsExpected(value, actual[key]));
+    }
+    if (Array.isArray(expected)) {
+        if (!Array.isArray(actual) || expected.length !== actual.length)
+            return false;
+        return expected.every((value, index) => containsExpected(value, actual[index]));
+    }
+    return expected === actual;
+}
 async function responseJson(response) {
     try {
         const parsed = (await response.json());
@@ -109,27 +122,17 @@ export class HostHindsightActivationRuntime {
         throw new Error('Hindsight import timed out');
     }
     async importBank(input) {
-        // Hindsight import creates the target bank but operation rows require an existing bank row.
-        const listed = await fetch(`${this.apiUrl}/v1/default/banks?limit=1&offset=0`, {
-            headers: { accept: 'application/json' },
+        // Keep one restore anchor for the whole closed session so every bank import
+        // has a valid source bank even after the first import creates target banks.
+        const anchor = '__dsh_hindsight_restore_anchor__';
+        const anchorResponse = await fetch(`${this.apiUrl}/v1/default/banks/${encodeURIComponent(anchor)}`, {
+            method: 'PUT',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify({ name: 'Restore anchor' }),
             signal: AbortSignal.timeout(15_000),
         });
-        let empty = false;
-        if (listed.ok) {
-            const parsed = await responseJson(listed);
-            empty = !Array.isArray(parsed.banks) || parsed.banks.length === 0;
-        }
-        const anchor = '__dsh_hindsight_restore_anchor__';
-        if (empty) {
-            const created = await fetch(`${this.apiUrl}/v1/default/banks/${encodeURIComponent(anchor)}`, {
-                method: 'PUT',
-                headers: { 'content-type': 'application/json', accept: 'application/json' },
-                body: JSON.stringify({ name: 'Restore anchor' }),
-                signal: AbortSignal.timeout(15_000),
-            });
-            if (!created.ok && created.status !== 409) {
-                throw new Error(`Hindsight restore anchor could not be created (HTTP ${created.status})`);
-            }
+        if (!anchorResponse.ok && anchorResponse.status !== 409) {
+            throw new Error(`Hindsight restore anchor could not be ensured (HTTP ${anchorResponse.status})`);
         }
         const form = new FormData();
         form.append('file', new Blob([input.archive], { type: 'application/zip' }), `${input.bankId}-restore.zip`);
@@ -149,12 +152,6 @@ export class HostHindsightActivationRuntime {
             throw new Error(`Hindsight restore import answered HTTP ${response.status}`);
         }
         this.importMetadataByBank.set(input.bankId, await this.waitForImport(anchor, await responseJson(response)));
-        if (empty) {
-            await fetch(`${this.apiUrl}/v1/default/banks/${encodeURIComponent(anchor)}`, {
-                method: 'DELETE',
-                signal: AbortSignal.timeout(15_000),
-            }).catch(() => undefined);
-        }
     }
     async verifyComposition(expected) {
         const errors = [];
@@ -176,8 +173,29 @@ export class HostHindsightActivationRuntime {
                     continue;
                 }
                 const config = await fetch(`${this.apiUrl}/v1/default/banks/${encodeURIComponent(bank.bankId)}/config`, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(15_000) });
-                if (!config.ok)
+                if (!config.ok) {
                     errors.push(`bank ${bank.bankId} configuration is unavailable`);
+                }
+                else {
+                    const configBody = await responseJson(config);
+                    const resolvedConfig = isRecord(configBody.config) ? configBody.config : undefined;
+                    const overrides = isRecord(configBody.overrides) ? configBody.overrides : undefined;
+                    if (resolvedConfig === undefined && overrides === undefined) {
+                        errors.push(`bank ${bank.bankId} configuration response is empty or unclassified`);
+                    }
+                    else {
+                        for (const [key, value] of Object.entries(bank.configuration)) {
+                            const actual = overrides !== undefined && key in overrides
+                                ? overrides[key]
+                                : resolvedConfig !== undefined && key in resolvedConfig
+                                    ? resolvedConfig[key]
+                                    : undefined;
+                            if (!containsExpected(value, actual)) {
+                                errors.push(`bank ${bank.bankId} configuration field ${key} does not match`);
+                            }
+                        }
+                    }
+                }
                 if (bank.documents > 0) {
                     const documents = await fetch(`${this.apiUrl}/v1/default/banks/${encodeURIComponent(bank.bankId)}/documents?limit=1`, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(15_000) });
                     if (!documents.ok)
@@ -213,6 +231,64 @@ export class HostHindsightActivationRuntime {
                         errors.push(`bank ${bank.bankId} history import could not be verified`);
                     }
                 }
+                for (const historyCheck of [
+                    {
+                        label: 'audit log',
+                        suffix: 'audit-logs',
+                        count: bank.history.auditLogCount,
+                        ids: bank.history.auditLogIds,
+                    },
+                    {
+                        label: 'LLM request history',
+                        suffix: 'llm-requests',
+                        count: bank.history.llmRequestCount,
+                        ids: bank.history.llmRequestIds,
+                    },
+                ]) {
+                    if (!bank.includesHistory && historyCheck.count === 0)
+                        continue;
+                    try {
+                        const items = [];
+                        let total;
+                        for (let offset = 0; offset < 10_000;) {
+                            const historyResponse = await fetch(`${this.apiUrl}/v1/default/banks/${encodeURIComponent(bank.bankId)}/${historyCheck.suffix}?limit=100&offset=${offset}`, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(15_000) });
+                            if (!historyResponse.ok) {
+                                throw new Error(`HTTP ${historyResponse.status}`);
+                            }
+                            const historyBody = await responseJson(historyResponse);
+                            if (!Array.isArray(historyBody.items)) {
+                                throw new Error('response has no item array');
+                            }
+                            if (typeof historyBody.total === 'number')
+                                total = historyBody.total;
+                            items.push(...historyBody.items);
+                            if (historyBody.items.length === 0)
+                                break;
+                            offset += historyBody.items.length;
+                            if (total !== undefined && items.length >= total)
+                                break;
+                        }
+                        if (total === undefined)
+                            total = items.length;
+                        if (total !== historyCheck.count || items.length !== historyCheck.count) {
+                            errors.push(`bank ${bank.bankId} ${historyCheck.label} count does not match the verified generation`);
+                        }
+                        else if (historyCheck.ids.length > 0) {
+                            const actualIds = items
+                                .map((item) => isRecord(item) && typeof item.id === 'string' ? item.id : undefined)
+                                .filter((id) => id !== undefined)
+                                .sort();
+                            const expectedIds = [...historyCheck.ids].sort();
+                            if (actualIds.length !== expectedIds.length ||
+                                actualIds.some((id, index) => id !== expectedIds[index])) {
+                                errors.push(`bank ${bank.bankId} ${historyCheck.label} entries do not match the verified generation`);
+                            }
+                        }
+                    }
+                    catch (error) {
+                        errors.push(`bank ${bank.bankId} ${historyCheck.label} could not be verified: ${error instanceof Error ? error.message : 'unavailable'}`);
+                    }
+                }
             }
         }
         catch (error) {
@@ -235,5 +311,7 @@ export class HostHindsightActivationRuntime {
         this.exportPushEnabled = false;
         await this.supervisor?.stop();
         this.supervisor = undefined;
+        this.importMetadataByBank.clear();
+        await fetch(`${this.apiUrl}/v1/default/banks/${encodeURIComponent('__dsh_hindsight_restore_anchor__')}`, { method: 'DELETE', signal: AbortSignal.timeout(15_000) }).catch(() => undefined);
     }
 }

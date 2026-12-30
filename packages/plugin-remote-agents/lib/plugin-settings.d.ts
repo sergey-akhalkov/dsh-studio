@@ -36,5 +36,5 @@ export declare function isPluginSettingsNamespace(value: unknown): value is stri
 export declare function validatePluginSettingsUpdate(namespace: string, schemaVersion: number, value: unknown, expectedRevision?: number): void;
 export declare function pluginSettingsProofBinding(clusterId: string, subject: PluginSettingsUpdateSubject, actorNodeId: string): OwnerProofBinding;
 /** Binding for the initialization proof's authorized settings transition. */
-export declare function pluginInitializationSettingsProofBinding(clusterId: string, subject: PluginSettingsUpdateSubject, actorNodeId: string, nonce: string): OwnerProofBinding;
+export declare function pluginInitializationSettingsProofBinding(clusterId: string, subject: PluginSettingsUpdateSubject, actorNodeId: string): OwnerProofBinding;
 export declare function applyPluginSettingsCommand<T extends PluginSettingsCarrier>(state: T, _entry: Pick<LogEntry, 'index' | 'term' | 'command'>, commandInput: unknown, config: OwnerAuthorityConfig, verifier: OwnerProofVerifier): Promise<T>;

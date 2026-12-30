@@ -460,15 +460,9 @@ export class ClusterPluginService {
     const initializationProof =
       typeof proof === 'object' &&
       proof !== null &&
-      (proof as { action?: unknown }).action === 'hindsight.initialize' &&
-      typeof (proof as { nonce?: unknown }).nonce === 'string'
+      (proof as { action?: unknown }).action === 'hindsight.initialize'
     const binding = initializationProof
-      ? pluginInitializationSettingsProofBinding(
-          base.clusterId,
-          subject,
-          base.nodeId,
-          (proof as { nonce: string }).nonce,
-        )
+      ? pluginInitializationSettingsProofBinding(base.clusterId, subject, base.nodeId)
       : pluginSettingsProofBinding(base.clusterId, subject, base.nodeId)
     if (
       typeof proof !== 'object' ||

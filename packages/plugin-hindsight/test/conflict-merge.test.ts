@@ -275,4 +275,79 @@ describe('automatic unique-document conflict merge', () => {
     expect(form).toBeInstanceOf(FormData)
     expect((form as FormData).get('file')).toBeInstanceOf(Blob)
   })
+
+  it('waits for an accepted merge operation to complete and propagates a failed operation', async () => {
+    const fetchMock = vi.fn(async (input: string | URL | Request, _init?: RequestInit) => {
+      const url = new URL(String(input))
+      if (url.pathname.endsWith('/transfer/import')) {
+        return new Response(JSON.stringify({ operation_id: 'op-merge-1' }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.pathname.endsWith('/operations/op-merge-1')) {
+        return new Response(
+          JSON.stringify({
+            status: 'completed',
+            result_metadata: { documents_imported: 1 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response('{}', { status: 404 })
+    })
+    const api = createHttpDocumentMergeApi(
+      'http://127.0.0.1:8888',
+      fetchMock as unknown as typeof fetch,
+    )
+    const completed = await api.importDocuments({
+      bankId: 'bank-1',
+      archive: encoder.encode('zip-bytes'),
+      documentConflict: 'skip',
+    })
+    expect(completed.documentsImported).toBe(1)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(new URL(String(fetchMock.mock.calls[1]?.[0])).pathname).toBe(
+      '/v1/default/banks/bank-1/operations/op-merge-1',
+    )
+
+    const failedFetch = vi.fn(async (input: string | URL | Request) => {
+      const url = new URL(String(input))
+      if (url.pathname.endsWith('/transfer/import')) {
+        return new Response(JSON.stringify({ operation_id: 'op-merge-2' }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify({ status: 'failed', error: 'boom' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    })
+    const failedApi = createHttpDocumentMergeApi(
+      'http://127.0.0.1:8888',
+      failedFetch as unknown as typeof fetch,
+    )
+    await expect(
+      failedApi.importDocuments({
+        bankId: 'bank-1',
+        archive: encoder.encode('zip-bytes'),
+        documentConflict: 'skip',
+      }),
+    ).rejects.toThrow('Hindsight document merge operation failed')
+
+    const winner = documentsArchive('bank-1', [{ id: 'doc-1', original_text: 'winner' }])
+    const loser = documentsArchive('bank-1', [
+      { id: 'doc-1', original_text: 'winner' },
+      { id: 'doc-2', original_text: 'unique' },
+    ])
+    const result = await reconcileConflictMerge({
+      bankId: 'bank-1',
+      loser,
+      winner,
+      api: failedApi,
+    })
+    expect(result.status).toBe('failed')
+    expect(result.importedDocuments).toBe(0)
+  })
 })

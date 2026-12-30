@@ -645,7 +645,7 @@ export class OwnerApprovalBroker {
     }
 }
 export function ownerApprovalBinding(clusterId, input) {
-    if (input.action === 'hindsight.settings.update') {
+    if (input.action === 'hindsight.settings.update' || input.action === 'hindsight.initialize') {
         return {
             action: input.action,
             targetNode: input.targetNode,

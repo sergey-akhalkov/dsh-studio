@@ -228,10 +228,14 @@ export async function reconcileConflictMerge(
       archive: archiveBytes,
       documentConflict: 'skip',
     })
-    const imported =
-      typeof response.documentsImported === 'number' && Number.isFinite(response.documentsImported)
-        ? response.documentsImported
-        : filtered.documentIds.length
+    if (
+      typeof response.documentsImported !== 'number' ||
+      !Number.isFinite(response.documentsImported) ||
+      response.documentsImported < 0
+    ) {
+      throw new Error('Hindsight merge operation did not report the imported document count')
+    }
+    const imported = response.documentsImported
     options.log?.(
       `automatic conflict merge for bank ${options.bankId}: ${imported} unique document(s)`,
     )
@@ -295,11 +299,51 @@ export function createHttpDocumentMergeApi(
         // A successful import with no JSON body still imports the unique documents.
       }
       const record = isRecord(parsed) ? parsed : {}
-      const result = isRecord(record.result_metadata) ? record.result_metadata : record
-      const imported = result.documents_imported
-      return {
-        ...record,
-        ...(typeof imported === 'number' ? { documentsImported: imported } : {}),
+      const operationId =
+        typeof record.operation_id === 'string' && record.operation_id !== ''
+          ? record.operation_id
+          : undefined
+      if (operationId === undefined) {
+        const result = isRecord(record.result_metadata) ? record.result_metadata : record
+        const imported = result.documents_imported
+        return {
+          ...record,
+          ...(typeof imported === 'number' ? { documentsImported: imported } : {}),
+        }
+      }
+      const deadline = Date.now() + 120_000
+      for (;;) {
+        const statusResponse = await fetchImpl(
+          `${base}/v1/default/banks/${encodeURIComponent(input.bankId)}/operations/${encodeURIComponent(operationId)}`,
+          {
+            headers: { accept: 'application/json' },
+            signal: AbortSignal.timeout(15_000),
+          },
+        )
+        if (!statusResponse.ok) {
+          throw new Error(
+            `Hindsight document merge operation status answered HTTP ${statusResponse.status}`,
+          )
+        }
+        const parsedStatus: unknown = await statusResponse.json().catch(() => ({}))
+        const statusRecord = isRecord(parsedStatus) ? parsedStatus : {}
+        if (statusRecord.status === 'completed') {
+          const result = isRecord(statusRecord.result_metadata)
+            ? statusRecord.result_metadata
+            : statusRecord
+          const imported = result.documents_imported
+          return {
+            ...record,
+            ...(typeof imported === 'number' ? { documentsImported: imported } : {}),
+          }
+        }
+        if (statusRecord.status === 'failed' || statusRecord.status === 'cancelled') {
+          throw new Error(`Hindsight document merge operation ${String(statusRecord.status)}`)
+        }
+        if (Date.now() >= deadline) {
+          throw new Error('Hindsight document merge operation timed out')
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 250))
       }
     },
   }

@@ -26,6 +26,7 @@ import {
   initialPluginSettingsState,
   type PluginSettingsReplicatedCommand,
   type PluginSettingsUpdateSubject,
+  pluginInitializationSettingsProofBinding,
   pluginSettingsProofBinding,
   validatePluginSettingsUpdate,
 } from '../src/host/plugin-settings.js'
@@ -619,6 +620,141 @@ describe('ClusterPluginService settings API', () => {
       code: 'proof-replayed',
     })
     expect(replay).not.toHaveBeenCalled()
+  })
+
+  it('accepts an initialization approval proof through the real broker, settings service and reducer', async () => {
+    const now = 1000
+    let state = makeState()
+    const requests = new Map<
+      string,
+      { request: OwnerAssertionRequest; expiresAt: number; view: OwnerVerificationRequestView }
+    >()
+    let sequence = 0
+    const ceremony = {
+      beginAssertion(input: OwnerAssertionRequest): OwnerVerificationHandle {
+        const requestId = `initialize-request-${++sequence}`
+        const expiresAt = now + (input.ttlMs ?? 120000)
+        requests.set(requestId, {
+          request: input,
+          expiresAt,
+          view: { requestId, kind: 'assertion', state: 'pending', expiresAt },
+        })
+        return { requestId, url: `https://dsh.local/owner?request=${requestId}`, expiresAt }
+      },
+      getRequest(requestId: string): OwnerVerificationRequestView | undefined {
+        return requests.get(requestId)?.view
+      },
+      failRequest(requestId: string, code: string, message?: string): OwnerVerificationRequestView {
+        const entry = requests.get(requestId)
+        if (entry === undefined) throw new Error('unknown request')
+        entry.view = {
+          ...entry.view,
+          state: 'failed',
+          error: { code, message: message ?? code },
+        }
+        return entry.view
+      },
+      verify: verifier.verify,
+    }
+    const approve = (requestId: string) => {
+      const entry = requests.get(requestId)
+      if (entry === undefined) throw new Error('unknown request')
+      const unsigned: OwnerProof = {
+        version: 1,
+        proofId: `initialize-proof-${requestId}`,
+        nonce: `verification-nonce-${requestId}`,
+        credentialId: entry.request.device.credentialId,
+        ...entry.request.binding,
+        issuedAt: now,
+        expiresAt: entry.expiresAt,
+        userVerified: true,
+        signature: 'pending',
+      }
+      entry.view = {
+        ...entry.view,
+        state: 'completed',
+        proof: {
+          ...unsigned,
+          signature: owner.sign(canonicalOwnerProofMessage(unsigned)),
+        },
+      }
+    }
+    const propose = vi.fn(async (raw: unknown) => {
+      const command = raw as PluginSettingsReplicatedCommand
+      state = await applyPluginSettingsCommand(
+        state,
+        { index: state.ownerTrust.revision + 1, term: 1, command },
+        command,
+        CONFIG,
+        verifier,
+      )
+    })
+    const host: ClusterPluginServiceHost = {
+      status: () => ({
+        configured: true,
+        running: true,
+        nodeId: 'pc-1',
+        clusterId: CLUSTER,
+        role: 'voter',
+        leaderId: 'pc-1',
+        activeLeader: true,
+        term: 1,
+        commitIndex: 1,
+        quorum: 1,
+        voters: ['pc-1'],
+        workers: [],
+        lease: null,
+      }),
+      authorizePeer: () => undefined,
+      requestPeer: async () => {
+        throw new Error('unexpected peer call')
+      },
+      registerInbound: () => () => undefined,
+      pluginSettingsState: () => state.pluginSettings,
+      propose,
+      now: () => now,
+    }
+    const service = new ClusterPluginService({ host, pollIntervalMs: 0 })
+    const broker = new OwnerApprovalBroker({
+      verification: ceremony as unknown as Pick<
+        OwnerVerificationService,
+        'beginAssertion' | 'getRequest' | 'failRequest' | 'verify'
+      >,
+      owners: () => ({ clusterId: CLUSTER, owners: state.ownerTrust.ownerDevices }),
+      now: () => now,
+    })
+    service.setSettingsProofLifecycle({
+      begin: (proof) => broker.beginSettingsProof(proof),
+      finish: (proof, committed) => broker.finishSettingsProof(proof, committed),
+    })
+    const subject = VALID_SUBJECT
+    const binding = pluginInitializationSettingsProofBinding(CLUSTER, subject, 'pc-1')
+    const approvalInput = {
+      action: 'hindsight.initialize',
+      targetNode: 'pc-1',
+      payloadHash: binding.payloadHash,
+      revision: 0,
+      nonce: 'workflow-initialize-nonce',
+      context: { title: 'Initialize Hindsight cluster memory' },
+    }
+    const handle = broker.beginApproval(approvalInput)
+    approve(handle.requestId)
+    const committed = await broker.authorize(handle.requestId, approvalInput, async (proof) => {
+      return await service.setPluginSettings({
+        namespace: subject.namespace,
+        schemaVersion: subject.schemaVersion,
+        value: subject.value,
+        expectedRevision: 0,
+        proof,
+      })
+    })
+    expect(committed).toMatchObject({
+      revision: 1,
+      proofId: `initialize-proof-${handle.requestId}`,
+      value: subject.value,
+    })
+    expect(propose).toHaveBeenCalledTimes(1)
+    expect(state.ownerTrust.consumedProofIds).toContain(`initialize-proof-${handle.requestId}`)
   })
 
   it('refuses a settings proof revoked by the shared approval revocation checker', async () => {

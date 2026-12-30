@@ -23,7 +23,7 @@ function send(response: import('node:http').ServerResponse, status: number, body
 }
 
 describe('Host Hindsight activation runtime', () => {
-  it('verifies imported counts per bank and every promised section before readiness', async () => {
+  it('verifies anchor retention, per-bank counts, configuration and both history sections', async () => {
     const metadataByBank = new Map<string, Record<string, unknown>>([
       [
         'bank-1',
@@ -53,52 +53,102 @@ describe('Host Hindsight activation runtime', () => {
         },
       ],
     ])
+    const banks = new Set(['existing'])
+    const configs = new Map<string, Record<string, unknown>>([
+      ['bank-1', { name: 'Bank One', mission: 'Remember' }],
+      ['bank-2', { name: 'Bank Two' }],
+    ])
+    const auditByBank = new Map<string, Array<Record<string, unknown>>>([
+      ['bank-1', [{ id: 'audit-1' }, { id: 'audit-2' }]],
+    ])
+    const llmByBank = new Map<string, Array<Record<string, unknown>>>([
+      ['bank-1', [{ id: 'llm-1' }]],
+    ])
     const operations = new Map<string, string>()
     let sequence = 0
     const server = createServer((request, response) => {
       request.resume()
       const url = new URL(request.url ?? '/', 'http://127.0.0.1')
+      const parts = url.pathname.split('/').filter((part) => part !== '')
       if (request.method === 'GET' && url.pathname === '/v1/default/banks') {
-        if (url.searchParams.get('limit') === '1') {
-          send(response, 200, { banks: [{ bank_id: 'existing' }] })
-        } else {
-          send(response, 200, { banks: [{ bank_id: 'bank-1' }, { bank_id: 'bank-2' }] })
+        send(response, 200, {
+          banks: [...banks].map((bankId) => ({ bank_id: bankId })),
+        })
+        return
+      }
+      if (
+        parts[0] === 'v1' &&
+        parts[1] === 'default' &&
+        parts[2] === 'banks' &&
+        parts[3] !== undefined
+      ) {
+        const bankId = decodeURIComponent(parts[3])
+        if (request.method === 'PUT' && parts.length === 4) {
+          if (banks.has(bankId)) {
+            send(response, 409, { detail: 'already exists' })
+          } else {
+            banks.add(bankId)
+            send(response, 200, { bank_id: bankId })
+          }
+          return
         }
-        return
-      }
-      if (
-        request.method === 'POST' &&
-        url.pathname === '/v1/default/banks/__dsh_hindsight_restore_anchor__/transfer/import'
-      ) {
-        sequence += 1
-        const operationId = `op-${sequence}`
-        const target = url.searchParams.get('target_bank_id') ?? ''
-        operations.set(operationId, target)
-        const body = Buffer.from(JSON.stringify({ operation_id: operationId }))
-        response.writeHead(200, { 'content-type': 'application/json' })
-        response.end(body)
-        return
-      }
-      if (
-        request.method === 'GET' &&
-        url.pathname.startsWith('/v1/default/banks/__dsh_hindsight_restore_anchor__/operations/')
-      ) {
-        const operationId = url.pathname.split('/').at(-1) ?? ''
-        const bankId = operations.get(operationId) ?? ''
-        const metadata = metadataByBank.get(bankId) ?? {}
-        const body = Buffer.from(JSON.stringify({ status: 'completed', result_metadata: metadata }))
-        response.writeHead(200, { 'content-type': 'application/json' })
-        response.end(body)
-        return
-      }
-      if (
-        request.method === 'GET' &&
-        (url.pathname.endsWith('/config') || url.pathname.endsWith('/documents'))
-      ) {
-        const body = Buffer.from(JSON.stringify({ ok: true }))
-        response.writeHead(200, { 'content-type': 'application/json' })
-        response.end(body)
-        return
+        if (request.method === 'DELETE' && parts.length === 4) {
+          banks.delete(bankId)
+          send(response, 200, { deleted: true })
+          return
+        }
+        if (request.method === 'POST' && parts[4] === 'transfer' && parts[5] === 'import') {
+          if (!banks.has(bankId)) {
+            send(response, 404, { detail: 'bank not found' })
+            return
+          }
+          const target = url.searchParams.get('target_bank_id') ?? ''
+          banks.add(target)
+          sequence += 1
+          const operationId = `op-${sequence}`
+          operations.set(operationId, target)
+          send(response, 200, { operation_id: operationId })
+          return
+        }
+        if (request.method === 'GET' && parts[4] === 'operations' && parts[5] !== undefined) {
+          const bankIdForOperation = operations.get(decodeURIComponent(parts[5])) ?? ''
+          send(response, 200, {
+            status: 'completed',
+            result_metadata: metadataByBank.get(bankIdForOperation) ?? {},
+          })
+          return
+        }
+        if (request.method === 'GET' && parts[4] === 'config' && parts.length === 5) {
+          const config = configs.get(bankId) ?? {}
+          send(response, 200, { config, overrides: config })
+          return
+        }
+        if (request.method === 'GET' && parts[4] === 'documents') {
+          send(response, 200, { items: [] })
+          return
+        }
+        if (request.method === 'GET' && parts[4] === 'audit-logs') {
+          const items = auditByBank.get(bankId) ?? []
+          send(response, 200, {
+            bank_id: bankId,
+            total: items.length,
+            limit: 100,
+            offset: 0,
+            items,
+          })
+          return
+        }
+        if (request.method === 'GET' && parts[4] === 'llm-requests') {
+          const items = llmByBank.get(bankId) ?? []
+          send(response, 200, {
+            bank_id: bankId,
+            total: items.length,
+            limit: 100,
+            offset: 0,
+            items,
+          })
+          return
+        }
       }
       response.writeHead(404, { 'content-type': 'application/json' })
       response.end(Buffer.from('{"detail":"not found"}'))
@@ -130,6 +180,13 @@ describe('Host Hindsight activation runtime', () => {
             attachments: 0,
             finishedOperations: 0,
             includesHistory: true,
+            configuration: { name: 'Bank One', mission: 'Remember' },
+            history: {
+              auditLogCount: 2,
+              llmRequestCount: 1,
+              auditLogIds: ['audit-1', 'audit-2'],
+              llmRequestIds: ['llm-1'],
+            },
           },
           {
             bankId: 'bank-2',
@@ -142,6 +199,13 @@ describe('Host Hindsight activation runtime', () => {
             attachments: 1,
             finishedOperations: 4,
             includesHistory: false,
+            configuration: { name: 'Bank Two' },
+            history: {
+              auditLogCount: 0,
+              llmRequestCount: 0,
+              auditLogIds: [],
+              llmRequestIds: [],
+            },
           },
         ],
       }
@@ -165,6 +229,23 @@ describe('Host Hindsight activation runtime', () => {
       expect(missingHistory.errors?.join('\n')).toContain(
         'bank bank-2 history import could not be verified',
       )
+      const savedConfig = configs.get('bank-1') ?? {}
+      configs.set('bank-1', {})
+      const lostConfig = await runtime.verifyComposition(expected)
+      expect(lostConfig.ok).toBe(false)
+      expect(lostConfig.errors?.join('\n')).toContain(
+        'bank bank-1 configuration field name does not match',
+      )
+      configs.set('bank-1', savedConfig)
+      const savedAudit = auditByBank.get('bank-1') ?? []
+      auditByBank.set('bank-1', [])
+      const lostAudit = await runtime.verifyComposition(expected)
+      expect(lostAudit.ok).toBe(false)
+      expect(lostAudit.errors?.join('\n')).toContain(
+        'bank bank-1 audit log count does not match the verified generation',
+      )
+      auditByBank.set('bank-1', savedAudit)
+      expect(await runtime.verifyComposition(expected)).toEqual({ ok: true })
     } finally {
       await new Promise<void>((resolvePromise) => server.close(() => resolvePromise()))
     }

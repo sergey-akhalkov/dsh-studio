@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   type ArchiveEntries,
+  buildGeneration,
   OPERATION_HISTORY_ARTIFACT_FILE,
   type OperationHistoryArtifact,
   parseOperationHistoryArtifact,
@@ -11,6 +12,7 @@ import {
   SanitizerError,
   sanitizeTransferBackup,
   TransferClient,
+  validateGenerationForPublication,
   WEBHOOK_DELIVERY_RECORD_KEY,
   type WebhookCredentialRecord,
   type WebhookCredentialStoreLike,
@@ -735,5 +737,74 @@ describe('complete transfer backup and fail-closed sanitizer', () => {
         sidecar: sidecar().sidecar,
       }),
     ).rejects.toMatchObject({ code: 'unknown-operation-field' })
+  })
+
+  it('collects secrets from non-webhook operation payloads and keeps them out of the generation guard path', async () => {
+    const h = sidecar()
+    const payloadSecret = 'sentinel-retain-task-secret'
+    const payloadUrl =
+      'https://owner:sentinel-retain-password@hooks.example.test/hook?token=sentinel-retain-query'
+    const payloadToken = 'sentinel-retain-api-token'
+    const result = await sanitizeTransferBackup({
+      entries: fullArchive({
+        webhooks: [],
+        operations: [
+          operationRow('completed', {
+            operation_id: 'op-retain',
+            operation_type: 'retain',
+            task_payload: {
+              type: 'retain',
+              content: 'ordinary memory content',
+              secret: payloadSecret,
+              nested: JSON.stringify({
+                url: payloadUrl,
+                api_token: payloadToken,
+              }),
+            },
+            error_message: `retain failed with ${payloadSecret} and ${payloadUrl}`,
+            result_metadata: { message: `result copy ${payloadSecret}` },
+          }),
+        ],
+      }),
+      bankId: 'bank-1',
+      clusterId: 'home',
+      sidecar: h.sidecar,
+    })
+    const output = [...result.entries.values()].map((bytes) => allText(bytes)).join('\n')
+    for (const secret of [payloadSecret, payloadUrl, payloadToken, 'sentinel-retain-password']) {
+      expect(output).not.toContain(secret)
+    }
+    expect(output).toContain(REDACTION_MARKER)
+    const registry = (await h.sidecar.readPayload()).redactionRegistry
+    expect(registry).toEqual(
+      expect.arrayContaining([
+        payloadSecret,
+        payloadUrl,
+        payloadToken,
+        'sentinel-retain-password',
+        'sentinel-retain-query',
+      ]),
+    )
+    const built = buildGeneration({
+      banks: [{ bankId: 'bank-1', sanitized: result }],
+      writerNodeId: 'pc-1',
+      writerGeneration: 1,
+    })
+    expect(() =>
+      validateGenerationForPublication(built.files, { sentinels: registry }),
+    ).not.toThrow()
+    const tampered = new Map(built.files)
+    const operationsPath = [...tampered.keys()].find((path) =>
+      path.endsWith('/data/async_operations.json'),
+    )
+    if (operationsPath === undefined) throw new Error('missing sanitized operations path')
+    const rows = JSON.parse(new TextDecoder().decode(tampered.get(operationsPath))) as Array<
+      Record<string, unknown>
+    >
+    rows[0] = { ...rows[0], result_metadata: { message: payloadSecret } }
+    tampered.set(operationsPath, encoder.encode(JSON.stringify(rows)))
+    expect(() => validateGenerationForPublication(tampered, { sentinels: registry })).toThrowError(
+      expect.objectContaining({ code: 'sentinel-hit' }),
+    )
   })
 })

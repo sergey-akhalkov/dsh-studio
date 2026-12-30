@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -26,6 +27,8 @@ import {
   type HindsightOwnerApprovalRequest,
   inject,
   name,
+  RuntimeError,
+  type RuntimeManager,
 } from '../lib/index.js'
 import { FakeOwnerBroker, VALID_SETTINGS } from './settings-harness.js'
 
@@ -33,6 +36,7 @@ const tempDirs: string[] = []
 const originalConfig = process.env.HINDSIGHT_CONFIG
 
 afterEach(() => {
+  vi.useRealTimers()
   for (const directory of tempDirs.splice(0)) rmSync(directory, { recursive: true, force: true })
   if (originalConfig === undefined) delete process.env.HINDSIGHT_CONFIG
   else process.env.HINDSIGHT_CONFIG = originalConfig
@@ -496,6 +500,7 @@ describe('plugin-hindsight Host entry', () => {
     try {
       const raw = controller as unknown as {
         gatewayAdmitted: boolean
+        lastActivatedOwnerKey?: string
         gatewayOwnership(): unknown
         runtimeEnvironment(): Promise<Record<string, string | undefined>>
         credentialValue(kind: 'llm' | 'git'): Promise<string | undefined>
@@ -531,6 +536,7 @@ describe('plugin-hindsight Host entry', () => {
         error: { code: 'owner-unavailable' },
       })
       raw.gatewayAdmitted = true
+      raw.lastActivatedOwnerKey = 'pc-1:2'
       expect(raw.gatewayOwnership()).toEqual({
         writerNodeId: 'pc-1',
         generation: 2,
@@ -687,6 +693,381 @@ describe('plugin-hindsight Host entry', () => {
       await controller.dispose()
       for (const dispose of disposers) dispose()
       expect(cluster.unsubscribe).toHaveBeenCalled()
+    }
+  })
+
+  it('keeps one backup schedule across lifecycle ticks and fires each period', async () => {
+    const root = tempDir()
+    const cluster = fakeCluster()
+    const { ctx, disposers } = fakeContext({ remoteAgentsCluster: cluster.service })
+    const controller = new HindsightHostController(ctx, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_116,
+      autoStartRuntime: false,
+    })
+    await controller.prepare()
+    vi.useFakeTimers()
+    try {
+      const raw = controller as unknown as {
+        startBackupTimer(settings: typeof VALID_SETTINGS): void
+        runBackup(): Promise<unknown>
+        backupTimer?: ReturnType<typeof setInterval>
+      }
+      const runBackup = vi.fn(async () => ({ ok: true }))
+      raw.runBackup = runBackup
+      for (let index = 0; index < 10; index += 1) raw.startBackupTimer(VALID_SETTINGS)
+      const timer = raw.backupTimer
+      expect(timer).toBeDefined()
+      await vi.advanceTimersByTimeAsync(15 * 60_000)
+      expect(runBackup).toHaveBeenCalledTimes(1)
+      expect(raw.backupTimer).toBe(timer)
+      await vi.advanceTimersByTimeAsync(15 * 60_000)
+      expect(runBackup).toHaveBeenCalledTimes(2)
+    } finally {
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
+    }
+  })
+
+  it('selects and backs up a new runtime candidate, refuses failed activation, and rolls back after standalone start failure', async () => {
+    const root = tempDir()
+    const calls: string[] = []
+    let failActivation = false
+    const fakeManager = {
+      currentGeneration: () => 'a',
+      stageCandidate: async () => {
+        calls.push('stage')
+        return { id: 'b', directory: join(root, 'runtime', 'runtimes', 'b'), manifest: {} }
+      },
+      verifyGeneration: async (id: string) => {
+        calls.push(`verify:${id}`)
+        return { id, directory: join(root, 'runtime', 'runtimes', id), manifest: {} }
+      },
+      activateGeneration: async (
+        id: string,
+        options: { dataDir: string; mayMigrateSchema?: boolean },
+      ) => {
+        calls.push(`activate:${id}:${String(options.mayMigrateSchema)}`)
+        if (failActivation) throw new RuntimeError('checksum-mismatch', 'candidate checksum')
+        return {
+          generation: { id, directory: join(root, 'runtime', 'runtimes', id), manifest: {} },
+          previousGeneration: 'a',
+          backup: {
+            schemaVersion: 1,
+            backupId: 'backup-1',
+            runtimeGeneration: 'a',
+            dataDir: options.dataDir,
+            createdAt: '2026-12-30T10:00:00.000Z',
+            dataChecksum: 'synthetic',
+          },
+        }
+      },
+      rollback: async (backupId?: string) => {
+        calls.push(`rollback:${backupId}`)
+        return { backup: {}, generation: 'a' }
+      },
+    }
+    const { ctx, disposers } = fakeContext()
+    const controller = new HindsightHostController(ctx, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_117,
+      autoStartRuntime: false,
+    })
+    await controller.prepare()
+    try {
+      const raw = controller as unknown as {
+        runtimeManager?: RuntimeManager
+        ensureRuntimeDirectory(mode: 'standalone' | 'cluster'): Promise<string>
+        startStandaloneRuntime(): Promise<void>
+        supervisor?: unknown
+        runtimeReady: boolean
+        lastRuntimeBackupId?: string
+      }
+      raw.runtimeManager = fakeManager as unknown as RuntimeManager
+      const directory = await raw.ensureRuntimeDirectory('standalone')
+      expect(directory.endsWith(join('runtimes', 'b'))).toBe(true)
+      expect(calls).toEqual(['stage', 'activate:b:true'])
+      expect(raw.lastRuntimeBackupId).toBe('backup-1')
+
+      failActivation = true
+      calls.length = 0
+      await expect(raw.ensureRuntimeDirectory('standalone')).rejects.toMatchObject({
+        code: 'checksum-mismatch',
+      })
+      calls.length = 0
+      await raw.startStandaloneRuntime()
+      expect(calls).not.toContain('rollback:backup-1')
+      expect(raw.supervisor).toBeUndefined()
+      expect(raw.runtimeReady).toBe(false)
+
+      failActivation = false
+      calls.length = 0
+      const blocker = createServer((_request, response) => response.end('busy'))
+      await new Promise<void>((resolvePromise) => blocker.listen(0, '127.0.0.1', resolvePromise))
+      const address = blocker.address()
+      const port = typeof address === 'object' && address !== null ? address.port : 0
+      try {
+        const occupying = new HindsightHostController(ctx, {
+          dataDir: root,
+          gatewayPort: 0,
+          hindsightPort: port,
+          autoStartRuntime: false,
+        })
+        await occupying.prepare()
+        const occupyingRaw = occupying as unknown as typeof raw
+        occupyingRaw.runtimeManager = fakeManager as unknown as RuntimeManager
+        try {
+          await occupyingRaw.startStandaloneRuntime()
+          expect(calls).toContain('rollback:backup-1')
+          expect(occupyingRaw.supervisor).toBeUndefined()
+          expect(occupyingRaw.runtimeReady).toBe(false)
+          expect(occupyingRaw.lastRuntimeBackupId).toBeUndefined()
+        } finally {
+          await occupying.dispose()
+        }
+      } finally {
+        await new Promise<void>((resolvePromise) => blocker.close(() => resolvePromise()))
+      }
+    } finally {
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
+    }
+  })
+
+  it('admits only the activated owner generation and accepts delivered mesh credentials', async () => {
+    const root = tempDir()
+    const cluster = fakeCluster({ settings: VALID_SETTINGS })
+    cluster.state.owners = {
+      'memory-writer': { ownerNodeId: 'pc-1', generation: 7, mode: 'normal' },
+    }
+    const { ctx, disposers, credentials } = fakeContext({
+      remoteAgentsCluster: cluster.service,
+    })
+    const controller = new HindsightHostController(ctx, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_118,
+      autoStartRuntime: false,
+    })
+    await controller.prepare()
+    try {
+      const raw = controller as unknown as {
+        gatewayAdmitted: boolean
+        lastActivatedOwnerKey?: string
+        activationResult?: unknown
+        activationAdapter?: { close(): Promise<void> }
+        ensureRuntimeDirectory(mode: 'standalone' | 'cluster'): Promise<string>
+        gatewayOwnership(): unknown
+        activationReadiness(): Promise<{
+          llm: boolean
+          git: boolean
+          repository: boolean
+          runtime: boolean
+        }>
+        activateClusterIfPossible(force?: boolean): Promise<{ status: string; code?: string }>
+      }
+      raw.gatewayAdmitted = true
+      raw.lastActivatedOwnerKey = 'pc-1:6'
+      expect(raw.gatewayOwnership()).toBeNull()
+      raw.lastActivatedOwnerKey = 'pc-1:7'
+      expect(raw.gatewayOwnership()).toEqual({
+        writerNodeId: 'pc-1',
+        generation: 7,
+        localIsWriter: true,
+      })
+
+      credentials.records.set(secretCredentialKey('hindsight-memory/llm-api-key'), {
+        kind: 'api-key',
+        key: 'sentinel-delivered-llm',
+      })
+      credentials.records.set(secretCredentialKey('hindsight-memory/git-access-token'), {
+        kind: 'api-key',
+        key: 'sentinel-delivered-git',
+      })
+      expect(await raw.activationReadiness()).toEqual({
+        llm: true,
+        git: true,
+        repository: true,
+        runtime: true,
+      })
+
+      const close = vi.fn(async () => undefined)
+      raw.activationAdapter = { close }
+      raw.activationResult = { status: 'ready' }
+      raw.lastActivatedOwnerKey = 'pc-1:6'
+      raw.gatewayAdmitted = true
+      raw.ensureRuntimeDirectory = async () => {
+        throw new RuntimeError('checksum-mismatch', 'fresh generation failed verification')
+      }
+      const result = await raw.activateClusterIfPossible()
+      expect(result).toMatchObject({ status: 'blocked', code: 'runtime-unavailable' })
+      expect(close).toHaveBeenCalledTimes(1)
+      expect(raw.lastActivatedOwnerKey).toBeUndefined()
+      expect(raw.gatewayAdmitted).toBe(false)
+      expect(raw.gatewayOwnership()).toBeNull()
+    } finally {
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
+    }
+  })
+
+  it('reports a healthy remote follower ready and preserves the restored generation timestamp', async () => {
+    const root = tempDir()
+    const cluster = fakeCluster({ settings: VALID_SETTINGS })
+    cluster.state.owners = {
+      'memory-writer': { ownerNodeId: 'pc-2', generation: 4, mode: 'normal' },
+    }
+    const secrets = new FakeSecrets()
+    secrets.addDescriptor('hindsight-memory/llm-api-key', true)
+    secrets.addDescriptor('hindsight-memory/git-access-token', true)
+    const { ctx, disposers } = fakeContext({
+      remoteAgentsCluster: cluster.service,
+      remoteAgentsSecrets: secrets,
+    })
+    const controller = new HindsightHostController(ctx, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_119,
+      autoStartRuntime: false,
+    })
+    await controller.prepare()
+    try {
+      const raw = controller as unknown as {
+        noteActivatedManifest(manifest: unknown): void
+        lastPublished?: { completedAt: string }
+      }
+      const createdAt = '2020-01-02T03:04:05.000Z'
+      raw.noteActivatedManifest({
+        snapshot: { generationId: 'old-generation', createdAt },
+      })
+      expect(raw.lastPublished?.completedAt).toBe(createdAt)
+      const status = await controller.workflow.getStatus()
+      expect(status).toMatchObject({
+        policy: 'cluster',
+        state: 'ready',
+        ready: true,
+        health: 'healthy',
+        writer: { nodeId: 'pc-2', generation: 4 },
+        lastCompleteRemoteGeneration: {
+          generationId: 'old-generation',
+          completedAt: createdAt,
+        },
+      })
+      expect(status.lastCompleteRemoteGeneration?.ageMs).toBeGreaterThan(60_000)
+    } finally {
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
+    }
+  })
+
+  it('applies replicated settings changes, keeps serving on non-runtime changes, and restores the previous runtime on failed reconfiguration', async () => {
+    const root = tempDir()
+    const cluster = fakeCluster({ settings: VALID_SETTINGS })
+    cluster.state.owners = {
+      'memory-writer': { ownerNodeId: 'pc-1', generation: 1, mode: 'normal' },
+    }
+    const { ctx, disposers } = fakeContext({ remoteAgentsCluster: cluster.service })
+    const controller = new HindsightHostController(ctx, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_120,
+      autoStartRuntime: false,
+    })
+    await controller.prepare()
+    const settingsKey = (settings: typeof VALID_SETTINGS) =>
+      JSON.stringify({
+        remote: settings.remote,
+        llm: settings.llm,
+        enabled: settings.enabled,
+      })
+    try {
+      type Raw = {
+        runtimeReady: boolean
+        gatewayAdmitted: boolean
+        activationResult?: { status: string }
+        lastActivatedOwnerKey?: string
+        activationSettings?: typeof VALID_SETTINGS
+        activationSettingsKey?: string
+        lastAppliedSettingsKey?: string
+        fallbackSettings?: typeof VALID_SETTINGS
+        activationAdapter?: { close(): Promise<void> }
+        backupTimer?: ReturnType<typeof setInterval>
+        syncLifecycle(): Promise<void>
+        gatewayOwnership(): unknown
+        activateClusterIfPossible(
+          force?: boolean,
+          settingsOverride?: typeof VALID_SETTINGS,
+        ): Promise<{ status: string }>
+      }
+      const raw = controller as unknown as Raw
+      const close = vi.fn(async () => undefined)
+      raw.activationAdapter = { close }
+      raw.activationResult = { status: 'ready' }
+      raw.lastActivatedOwnerKey = 'pc-1:1'
+      raw.activationSettings = VALID_SETTINGS
+      raw.activationSettingsKey = settingsKey(VALID_SETTINGS)
+      raw.lastAppliedSettingsKey = settingsKey(VALID_SETTINGS)
+      raw.runtimeReady = true
+      raw.gatewayAdmitted = true
+
+      cluster.setSettings({
+        ...VALID_SETTINGS,
+        backup: { scheduleMinutes: 60 },
+      })
+      await raw.syncLifecycle()
+      expect(close).not.toHaveBeenCalled()
+      expect(raw.activationResult?.status).toBe('ready')
+      expect(raw.gatewayOwnership()).toEqual({
+        writerNodeId: 'pc-1',
+        generation: 1,
+        localIsWriter: true,
+      })
+
+      const activated: string[] = []
+      let desired = VALID_SETTINGS
+      raw.activateClusterIfPossible = async (
+        _force?: boolean,
+        settingsOverride?: typeof VALID_SETTINGS,
+      ) => {
+        const settings = settingsOverride ?? desired
+        activated.push(settings.llm.model)
+        if (settingsOverride === undefined) {
+          raw.activationResult = { status: 'blocked' }
+          raw.runtimeReady = false
+          raw.gatewayAdmitted = false
+          return { status: 'blocked' }
+        }
+        raw.activationResult = { status: 'ready' }
+        raw.activationSettings = settings
+        raw.activationSettingsKey = settingsKey(settings)
+        raw.lastActivatedOwnerKey = 'pc-1:1'
+        raw.runtimeReady = true
+        raw.gatewayAdmitted = true
+        return { status: 'ready' }
+      }
+      const changed = {
+        ...VALID_SETTINGS,
+        llm: { provider: 'deepseek', model: 'reconfigured-model' },
+      }
+      desired = changed
+      cluster.setSettings(changed)
+      await raw.syncLifecycle()
+      expect(close).toHaveBeenCalledTimes(1)
+      expect(activated).toEqual(['reconfigured-model', 'deepseek-chat'])
+      expect(raw.activationResult?.status).toBe('ready')
+      expect(raw.activationSettings).toEqual(VALID_SETTINGS)
+      expect(raw.activationSettingsKey).toBe(settingsKey(VALID_SETTINGS))
+      expect(raw.lastAppliedSettingsKey).toBe(settingsKey(changed))
+      expect(raw.gatewayOwnership()).toEqual({
+        writerNodeId: 'pc-1',
+        generation: 1,
+        localIsWriter: true,
+      })
+    } finally {
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
     }
   })
 })

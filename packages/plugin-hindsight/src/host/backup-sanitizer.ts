@@ -83,8 +83,42 @@ const KNOWN_OPERATION_TYPES = new Set([
 
 const OPERATION_STATUSES = new Set(['pending', 'processing', 'completed', 'failed', 'cancelled'])
 const LIVE_STATUSES = new Set(['pending', 'processing'])
-const WEBHOOK_RESULT_KEYS = new Set(['last_status_code', 'last_response_body', 'last_attempt_at'])
-const ERROR_JSON_KEYS = new Set([
+export const WEBHOOK_RESULT_KEYS = new Set([
+  'last_status_code',
+  'last_response_body',
+  'last_attempt_at',
+])
+export const OPERATION_RESULT_KEYS = new Set([
+  'documents_imported',
+  'facts_imported',
+  'observations_imported',
+  'mental_models_imported',
+  'knowledge_pages_imported',
+  'directives_imported',
+  'attachments_imported',
+  'operations_imported',
+  'history_rows_imported',
+  'processed',
+  'imported',
+  'skipped',
+  'failed',
+  'errors',
+  'warnings',
+  'message',
+  'detail',
+  'reason',
+  'code',
+  'status',
+  'success',
+  'count',
+  'counts',
+  'total',
+  'result',
+  'bank_id',
+  'operation_id',
+  'duration_ms',
+])
+export const ERROR_JSON_KEYS = new Set([
   'message',
   'error',
   'detail',
@@ -100,6 +134,13 @@ const ALLOWLISTED_REDACTION_FILES = new Set([
   'history/llm_requests.json',
   'mental_model_history.json',
 ])
+
+const SENSITIVE_KEY_PATTERN =
+  /(?:secret|token|password|passwd|authorization|api[_-]?key|credential|cookie)/iu
+
+function isSensitiveKey(key: string): boolean {
+  return key === 'url' || key === 'secret' || SENSITIVE_KEY_PATTERN.test(key)
+}
 
 export type SanitizerErrorCode =
   | 'invalid-backup'
@@ -224,7 +265,15 @@ function addValue(target: Set<string>, value: unknown): void {
 function extractUrlsFromText(text: string, target: Set<string>): void {
   for (const match of text.matchAll(/https?:\/\/[^\s"'<>]+/giu)) {
     const url = match[0]?.replace(/[),.;]+$/u, '')
-    if (url !== undefined) addValue(target, url)
+    if (url === undefined) continue
+    for (const value of deliverySensitiveValues(url, null, {
+      method: 'POST',
+      timeout_seconds: 30,
+      headers: {},
+      params: {},
+    })) {
+      addValue(target, value)
+    }
   }
 }
 
@@ -348,7 +397,7 @@ function walkSensitive(
   const output: Record<string, unknown> = {}
   for (const [key, entry] of Object.entries(value)) {
     const childPath = `${path}.${key}`
-    if (key === 'url' || key === 'secret') {
+    if (isSensitiveKey(key)) {
       addValue(sensitive, entry)
       if (strip) continue
     }
@@ -366,19 +415,6 @@ function walkSensitive(
     output[key] = walkSensitive(entry, childPath, sensitive, opaqueRef, strip)
   }
   return output
-}
-
-function sanitizeNestedValue(
-  raw: unknown,
-  path: string,
-  sensitive: Set<string>,
-  opaqueRef: string,
-): unknown {
-  const parsed = parseMaybeJson(raw)
-  if (parsed !== raw && (isRecord(parsed) || Array.isArray(parsed))) {
-    return JSON.stringify(walkSensitive(parsed, path, sensitive, opaqueRef, true))
-  }
-  return walkSensitive(parsed, path, sensitive, opaqueRef, true)
 }
 
 function sanitizeStrictJson(
@@ -712,7 +748,13 @@ function parseAsyncOperations(
             sensitive,
             operationId,
           )
-        : { webhookId: null, eventId: null }
+        : (() => {
+            const parsed = parseMaybeJson(raw.task_payload)
+            if (parsed !== undefined && parsed !== null) {
+              walkSensitive(parsed, `${path}.task_payload`, sensitive, operationId, false)
+            }
+            return { webhookId: null, eventId: null }
+          })()
     const errorMessage =
       raw.error_message === undefined || raw.error_message === null
         ? undefined
@@ -729,11 +771,13 @@ function parseAsyncOperations(
               WEBHOOK_RESULT_KEYS,
               'webhook result metadata',
             )
-          : sanitizeNestedValue(
+          : sanitizeStrictJson(
               raw.result_metadata,
               `${path}.result_metadata`,
               sensitive,
               operationId,
+              OPERATION_RESULT_KEYS,
+              'operation result metadata',
             )
     if (errorMessage !== undefined) {
       // Text errors are redacted later against the complete active+retired registry.

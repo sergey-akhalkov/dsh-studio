@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { OPERATION_HISTORY_ARTIFACT_FILE, parseOperationHistoryArtifact, } from './backup-sanitizer.js';
+import { ERROR_JSON_KEYS, OPERATION_HISTORY_ARTIFACT_FILE, OPERATION_RESULT_KEYS, parseOperationHistoryArtifact, WEBHOOK_RESULT_KEYS, } from './backup-sanitizer.js';
 import { bankFolderName } from './export-archive.js';
 import { packArchive } from './export-zip.js';
 import { compareSnapshotFreshness, createSnapshotMetadata, retainLosingSnapshot, snapshotChecksums, } from './snapshot-version.js';
@@ -52,7 +52,6 @@ const WEBHOOK_MANIFEST_KEYS = new Set([
     'updatedAt',
     'deliveryRef',
 ]);
-const WEBHOOK_RESULT_KEYS = new Set(['last_status_code', 'last_response_body', 'last_attempt_at']);
 export class GenerationError extends Error {
     code;
     path;
@@ -267,6 +266,37 @@ function parseJsonEncoded(value) {
         return value;
     }
 }
+function validateClassifiedJson(value, path, allowedKeys, what) {
+    if (Array.isArray(value)) {
+        for (const [index, entry] of value.entries()) {
+            validateClassifiedJson(entry, `${path}[${index}]`, allowedKeys, what);
+        }
+        return;
+    }
+    if (!isRecord(value))
+        return;
+    for (const [key, entry] of Object.entries(value)) {
+        const fieldPath = `${path}.${key}`;
+        if (!allowedKeys.has(key)) {
+            throw new GenerationError('unknown-operation-field', `${fieldPath} is not a classified ${what} field`, { path: fieldPath });
+        }
+        if (typeof entry === 'string') {
+            const nested = parseJsonEncoded(entry);
+            if (nested !== entry) {
+                if (key === 'last_response_body') {
+                    validateClassifiedJson(nested, fieldPath, ERROR_JSON_KEYS, 'operation error');
+                }
+                else {
+                    validateClassifiedJson(nested, fieldPath, allowedKeys, what);
+                }
+            }
+            continue;
+        }
+        if (Array.isArray(entry) || isRecord(entry)) {
+            validateClassifiedJson(entry, fieldPath, allowedKeys, what);
+        }
+    }
+}
 function findSentinelInBytes(bytes, sentinels) {
     for (const sentinel of sentinels) {
         if (sentinel === '')
@@ -413,11 +443,7 @@ export function validateGenerationForPublication(files, options = {}) {
                     const resultValue = parseJsonEncoded(row.result_metadata);
                     if (row.operation_type === 'webhook_delivery') {
                         if (isRecord(resultValue)) {
-                            for (const key of Object.keys(resultValue)) {
-                                if (!WEBHOOK_RESULT_KEYS.has(key)) {
-                                    throw new GenerationError('unknown-operation-field', `${rowPath}.result_metadata.${key} is not a classified webhook result field`, { path: `${rowPath}.result_metadata.${key}` });
-                                }
-                            }
+                            validateClassifiedJson(resultValue, `${rowPath}.result_metadata`, WEBHOOK_RESULT_KEYS, 'webhook result');
                         }
                         else if (Array.isArray(resultValue)) {
                             throw new GenerationError('unknown-operation-field', `${rowPath}.result_metadata is an unclassified array`, { path: `${rowPath}.result_metadata` });
@@ -429,8 +455,18 @@ export function validateGenerationForPublication(files, options = {}) {
                             });
                         }
                     }
+                    else if (resultValue !== undefined && resultValue !== null) {
+                        if (!isRecord(resultValue) && !Array.isArray(resultValue)) {
+                            throw new GenerationError('unknown-operation-field', `${rowPath}.result_metadata is not classified operation result JSON`, { path: `${rowPath}.result_metadata` });
+                        }
+                        validateClassifiedJson(resultValue, `${rowPath}.result_metadata`, OPERATION_RESULT_KEYS, 'operation result metadata');
+                    }
                     if (typeof row.error_message === 'string') {
-                        const errorDelivery = containsForbiddenDeliveryKeys(parseJsonEncoded(row.error_message), `${rowPath}.error_message`);
+                        const parsedError = parseJsonEncoded(row.error_message);
+                        if (isRecord(parsedError) || Array.isArray(parsedError)) {
+                            validateClassifiedJson(parsedError, `${rowPath}.error_message`, ERROR_JSON_KEYS, 'operation error');
+                        }
+                        const errorDelivery = containsForbiddenDeliveryKeys(parsedError, `${rowPath}.error_message`);
                         if (errorDelivery !== undefined) {
                             throw new GenerationError('webhook-delivery-field', `delivery field is present at ${errorDelivery}`, { path: errorDelivery });
                         }
@@ -657,7 +693,7 @@ async function updateLocalRefs(repoDir, branch, commit) {
         }
     }
 }
-async function pushNonForce(repoDir, branch, expectedHead, commit, extraEnv = {}) {
+async function pushNonForce(repoDir, branch, expectedHead, commit, extraEnv = {}, assertWriter) {
     const env = { GIT_DIR: repoDir, ...extraEnv };
     // Explicit expected-head check; the non-force push below is the final race guard.
     const listed = await git(['ls-remote', '--heads', 'origin', `refs/heads/${branch}`], { env });
@@ -674,6 +710,16 @@ async function pushNonForce(repoDir, branch, expectedHead, commit, extraEnv = {}
     }
     if (expectedHead !== null && commit === expectedHead) {
         return { pushed: true, rejected: false };
+    }
+    try {
+        assertWriter?.();
+    }
+    catch (error) {
+        return {
+            pushed: false,
+            rejected: false,
+            reason: error instanceof Error ? error.message : 'writer ownership changed',
+        };
     }
     const pushed = await git(['push', '--porcelain', 'origin', `${commit}:refs/heads/${branch}`], {
         env,
@@ -890,8 +936,7 @@ export class GenerationPublisher {
             const commit = await commitGenerationTree(this.options.repoDir, build.files, remoteHead, `hindsight generation ${build.manifest.snapshot.generationId}`);
             let pushed;
             try {
-                this.options.assertWriter?.();
-                pushed = await pushNonForce(this.options.repoDir, this.options.branch, remoteHead, commit, this.options.gitEnv);
+                pushed = await pushNonForce(this.options.repoDir, this.options.branch, remoteHead, commit, this.options.gitEnv, this.options.assertWriter);
             }
             catch (error) {
                 pushed = {

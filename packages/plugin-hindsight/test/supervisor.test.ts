@@ -144,6 +144,8 @@ describe('Hindsight supervisor', () => {
       healthFailureThreshold: 1,
       restartBaseDelayMs: 100,
       restartMaxDelayMs: 250,
+      startupTimeoutMs: 5,
+      startupPollIntervalMs: 1,
     })
     let healthyNow = true
     h.health.mockImplementation(async () =>
@@ -162,16 +164,42 @@ describe('Hindsight supervisor', () => {
     expect(h.processes).toHaveLength(1)
     await vi.advanceTimersByTimeAsync(1)
     expect(h.processes).toHaveLength(2)
+    await vi.advanceTimersByTimeAsync(5)
     expect(h.supervisor.status().state).toBe('restarting')
     expect(h.supervisor.status().nextRestartAt).toBe(Date.now() + 200)
     await vi.advanceTimersByTimeAsync(200)
     expect(h.processes).toHaveLength(3)
+    await vi.advanceTimersByTimeAsync(5)
     expect(h.supervisor.status().nextRestartAt).toBe(Date.now() + 250)
     healthyNow = true
     await vi.advanceTimersByTimeAsync(250)
     expect(h.processes).toHaveLength(4)
     expect(h.supervisor.status().state).toBe('ready')
     expect(h.supervisor.status().restartAttempts).toBe(0)
+  })
+
+  it('waits for a live newly launched process to become healthy before restarting or killing it', async () => {
+    vi.useFakeTimers()
+    const root = tempDir()
+    const h = createSupervisor(root, {
+      startupTimeoutMs: 50,
+      startupPollIntervalMs: 10,
+      restartBaseDelayMs: 5,
+    })
+    let checks = 0
+    h.health.mockImplementation(async () => {
+      checks += 1
+      return checks < 3 ? { healthy: false, reason: 'API is still warming up' } : healthy
+    })
+    const starting = h.supervisor.start()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(h.processes).toHaveLength(1)
+    expect(h.supervisor.status().state).toBe('starting')
+    expect(h.processes[0]?.kills).toHaveLength(0)
+    await vi.advanceTimersByTimeAsync(20)
+    expect(await starting).toMatchObject({ state: 'ready' })
+    expect(h.processes).toHaveLength(1)
+    expect(h.processes[0]?.kills).toHaveLength(0)
   })
 
   it('classifies provider credential and quota failures without a restart loop', async () => {

@@ -13,11 +13,14 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
+  ERROR_JSON_KEYS,
   type GenerationWebhookMetadata,
   OPERATION_HISTORY_ARTIFACT_FILE,
+  OPERATION_RESULT_KEYS,
   type OperationHistoryArtifact,
   parseOperationHistoryArtifact,
   type SanitizedTransferBackup,
+  WEBHOOK_RESULT_KEYS,
 } from './backup-sanitizer.js'
 import { bankFolderName } from './export-archive.js'
 import { packArchive } from './export-zip.js'
@@ -78,7 +81,6 @@ const WEBHOOK_MANIFEST_KEYS = new Set([
   'updatedAt',
   'deliveryRef',
 ])
-const WEBHOOK_RESULT_KEYS = new Set(['last_status_code', 'last_response_body', 'last_attempt_at'])
 
 export type GenerationErrorCode =
   | 'invalid-generation'
@@ -379,6 +381,45 @@ function parseJsonEncoded(value: unknown): unknown {
   }
 }
 
+function validateClassifiedJson(
+  value: unknown,
+  path: string,
+  allowedKeys: ReadonlySet<string>,
+  what: string,
+): void {
+  if (Array.isArray(value)) {
+    for (const [index, entry] of value.entries()) {
+      validateClassifiedJson(entry, `${path}[${index}]`, allowedKeys, what)
+    }
+    return
+  }
+  if (!isRecord(value)) return
+  for (const [key, entry] of Object.entries(value)) {
+    const fieldPath = `${path}.${key}`
+    if (!allowedKeys.has(key)) {
+      throw new GenerationError(
+        'unknown-operation-field',
+        `${fieldPath} is not a classified ${what} field`,
+        { path: fieldPath },
+      )
+    }
+    if (typeof entry === 'string') {
+      const nested = parseJsonEncoded(entry)
+      if (nested !== entry) {
+        if (key === 'last_response_body') {
+          validateClassifiedJson(nested, fieldPath, ERROR_JSON_KEYS, 'operation error')
+        } else {
+          validateClassifiedJson(nested, fieldPath, allowedKeys, what)
+        }
+      }
+      continue
+    }
+    if (Array.isArray(entry) || isRecord(entry)) {
+      validateClassifiedJson(entry, fieldPath, allowedKeys, what)
+    }
+  }
+}
+
 function findSentinelInBytes(bytes: Uint8Array, sentinels: readonly string[]): string | undefined {
   for (const sentinel of sentinels) {
     if (sentinel === '') continue
@@ -558,15 +599,12 @@ export function validateGenerationForPublication(
           const resultValue = parseJsonEncoded(row.result_metadata)
           if (row.operation_type === 'webhook_delivery') {
             if (isRecord(resultValue)) {
-              for (const key of Object.keys(resultValue)) {
-                if (!WEBHOOK_RESULT_KEYS.has(key)) {
-                  throw new GenerationError(
-                    'unknown-operation-field',
-                    `${rowPath}.result_metadata.${key} is not a classified webhook result field`,
-                    { path: `${rowPath}.result_metadata.${key}` },
-                  )
-                }
-              }
+              validateClassifiedJson(
+                resultValue,
+                `${rowPath}.result_metadata`,
+                WEBHOOK_RESULT_KEYS,
+                'webhook result',
+              )
             } else if (Array.isArray(resultValue)) {
               throw new GenerationError(
                 'unknown-operation-field',
@@ -587,10 +625,33 @@ export function validateGenerationForPublication(
                 },
               )
             }
+          } else if (resultValue !== undefined && resultValue !== null) {
+            if (!isRecord(resultValue) && !Array.isArray(resultValue)) {
+              throw new GenerationError(
+                'unknown-operation-field',
+                `${rowPath}.result_metadata is not classified operation result JSON`,
+                { path: `${rowPath}.result_metadata` },
+              )
+            }
+            validateClassifiedJson(
+              resultValue,
+              `${rowPath}.result_metadata`,
+              OPERATION_RESULT_KEYS,
+              'operation result metadata',
+            )
           }
           if (typeof row.error_message === 'string') {
+            const parsedError = parseJsonEncoded(row.error_message)
+            if (isRecord(parsedError) || Array.isArray(parsedError)) {
+              validateClassifiedJson(
+                parsedError,
+                `${rowPath}.error_message`,
+                ERROR_JSON_KEYS,
+                'operation error',
+              )
+            }
             const errorDelivery = containsForbiddenDeliveryKeys(
-              parseJsonEncoded(row.error_message),
+              parsedError,
               `${rowPath}.error_message`,
             )
             if (errorDelivery !== undefined) {
@@ -899,6 +960,7 @@ async function pushNonForce(
   expectedHead: string | null,
   commit: string,
   extraEnv: NodeJS.ProcessEnv = {},
+  assertWriter?: () => void,
 ): Promise<{ pushed: boolean; rejected: boolean; reason?: string }> {
   const env = { GIT_DIR: repoDir, ...extraEnv }
   // Explicit expected-head check; the non-force push below is the final race guard.
@@ -917,6 +979,15 @@ async function pushNonForce(
   }
   if (expectedHead !== null && commit === expectedHead) {
     return { pushed: true, rejected: false }
+  }
+  try {
+    assertWriter?.()
+  } catch (error) {
+    return {
+      pushed: false,
+      rejected: false,
+      reason: error instanceof Error ? error.message : 'writer ownership changed',
+    }
   }
   const pushed = await git(['push', '--porcelain', 'origin', `${commit}:refs/heads/${branch}`], {
     env,
@@ -1213,13 +1284,13 @@ export class GenerationPublisher {
       )
       let pushed: { pushed: boolean; rejected: boolean; reason?: string }
       try {
-        this.options.assertWriter?.()
         pushed = await pushNonForce(
           this.options.repoDir,
           this.options.branch,
           remoteHead,
           commit,
           this.options.gitEnv,
+          this.options.assertWriter,
         )
       } catch (error) {
         pushed = {

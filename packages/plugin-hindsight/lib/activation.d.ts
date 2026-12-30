@@ -55,6 +55,13 @@ export interface ExpectedBankComposition {
     readonly attachments: number;
     readonly finishedOperations: number;
     readonly includesHistory: boolean;
+    readonly configuration: Readonly<Record<string, unknown>>;
+    readonly history: {
+        readonly auditLogCount: number;
+        readonly llmRequestCount: number;
+        readonly auditLogIds: readonly string[];
+        readonly llmRequestIds: readonly string[];
+    };
 }
 export interface ExpectedComposition {
     readonly banks: readonly ExpectedBankComposition[];

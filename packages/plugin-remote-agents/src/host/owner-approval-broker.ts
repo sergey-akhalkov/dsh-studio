@@ -816,7 +816,7 @@ export function ownerApprovalBinding(
   clusterId: string,
   input: OwnerApprovalRequestInput,
 ): OwnerProofBinding {
-  if (input.action === 'hindsight.settings.update') {
+  if (input.action === 'hindsight.settings.update' || input.action === 'hindsight.initialize') {
     return {
       action: input.action,
       targetNode: input.targetNode,

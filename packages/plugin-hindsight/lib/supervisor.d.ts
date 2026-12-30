@@ -55,6 +55,9 @@ export interface HindsightSupervisorOptions {
     readonly portOccupied?: (host: string, port: number) => Promise<boolean>;
     readonly healthIntervalMs?: number;
     readonly healthFailureThreshold?: number;
+    /** Bounded readiness wait for a newly launched process before the first restart. */
+    readonly startupTimeoutMs?: number;
+    readonly startupPollIntervalMs?: number;
     readonly restartBaseDelayMs?: number;
     readonly restartMaxDelayMs?: number;
     readonly now?: () => Date;
@@ -96,6 +99,8 @@ export declare class HindsightSupervisor {
     private readonly portOccupied;
     private readonly healthFailureThreshold;
     private readonly healthIntervalMs;
+    private readonly startupTimeoutMs;
+    private readonly startupPollIntervalMs;
     private readonly restartBaseDelayMs;
     private readonly restartMaxDelayMs;
     private mode;
@@ -126,7 +131,7 @@ export declare class HindsightSupervisor {
     private stopOwnedProcess;
     private scheduleRestart;
     private restartAfterBackoff;
-    private verifyHealthOrFail;
+    private verifyStartupHealthOrFail;
     private handleUnhealthy;
     /** Run one health check against this supervisor's private loopback endpoint. */
     checkHealth(): Promise<HindsightSupervisorStatus>;

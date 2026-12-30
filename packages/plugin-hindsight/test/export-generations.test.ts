@@ -462,6 +462,31 @@ describe('immutable generation publication and mirrors', () => {
     expect(git(['--git-dir', remote, 'rev-parse', '--verify', 'refs/heads/main']).code).not.toBe(0)
   })
 
+  it('rechecks writer ownership after the remote-head lookup immediately before push', async () => {
+    const root = tempDir()
+    const remote = join(root, 'remote.git')
+    initRemote(remote)
+    const store = new MemoryCredentialStore()
+    const sidecar = new WebhookDeliverySidecar(store)
+    const generation = await makeBuild({ document: 'late fence memory', store, sidecar })
+    let checks = 0
+    const publisher = new GenerationPublisher({
+      repoDir: join(root, 'writer.git'),
+      stateDir: join(root, 'state'),
+      remote,
+      branch: 'main',
+      assertWriter: () => {
+        checks += 1
+        if (checks >= 2) throw new Error('ownership lost during ls-remote')
+      },
+    })
+    const deferred = await publisher.publish(generation)
+    expect(checks).toBe(2)
+    expect(deferred.status).toBe('deferred')
+    expect(deferred.reason).toContain('ownership lost during ls-remote')
+    expect(git(['--git-dir', remote, 'rev-parse', '--verify', 'refs/heads/main']).code).not.toBe(0)
+  })
+
   it('catches up a read-only follower mirror without publishing', async () => {
     const root = tempDir()
     const remote = join(root, 'remote.git')

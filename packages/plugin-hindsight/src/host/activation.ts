@@ -232,6 +232,13 @@ export interface ExpectedBankComposition {
   readonly attachments: number
   readonly finishedOperations: number
   readonly includesHistory: boolean
+  readonly configuration: Readonly<Record<string, unknown>>
+  readonly history: {
+    readonly auditLogCount: number
+    readonly llmRequestCount: number
+    readonly auditLogIds: readonly string[]
+    readonly llmRequestIds: readonly string[]
+  }
 }
 
 export interface ExpectedComposition {
@@ -369,6 +376,48 @@ function expectedComposition(
       const ops = JSON.parse(new TextDecoder().decode(opsBytes)) as unknown
       if (Array.isArray(ops)) finishedOperations = ops.length
     }
+    const historyRows = (path: string): unknown[] => {
+      const bytes = files.get(`banks/${bank.folder}/${path}`)
+      if (bytes === undefined) return []
+      const parsedHistory = JSON.parse(new TextDecoder().decode(bytes)) as unknown
+      if (Array.isArray(parsedHistory)) return parsedHistory
+      if (isRecord(parsedHistory)) {
+        for (const key of ['items', 'entries', 'rows', 'audit_log', 'llm_requests']) {
+          const value = parsedHistory[key]
+          if (Array.isArray(value)) return value
+        }
+      }
+      return []
+    }
+    const historyIds = (rows: readonly unknown[]): string[] =>
+      rows
+        .map((row) => (isRecord(row) && typeof row.id === 'string' ? row.id : undefined))
+        .filter((id): id is string => id !== undefined)
+    const auditRows = historyRows('history/audit_log.json')
+    const llmRows = historyRows('history/llm_requests.json')
+    const banksBytes = files.get(`banks/${bank.folder}/banks.json`)
+    const configuration: Record<string, unknown> = {}
+    if (banksBytes !== undefined) {
+      const parsedBanks = JSON.parse(new TextDecoder().decode(banksBytes)) as unknown
+      const bankRows = Array.isArray(parsedBanks)
+        ? parsedBanks
+        : isRecord(parsedBanks) && Array.isArray(parsedBanks.banks)
+          ? parsedBanks.banks
+          : []
+      const matching =
+        bankRows.find((row) => isRecord(row) && row.bank_id === bank.bankId) ??
+        bankRows.find((row) => isRecord(row))
+      if (isRecord(matching)) {
+        for (const [key, value] of Object.entries(matching)) {
+          if (key === 'bank_id' || key === 'created_at' || key === 'updated_at') continue
+          if (key === 'config' && isRecord(value)) {
+            Object.assign(configuration, value)
+            continue
+          }
+          configuration[key] = value
+        }
+      }
+    }
     banks.push({
       bankId: bank.bankId,
       documents: numberField(parsed, 'document_count'),
@@ -380,6 +429,13 @@ function expectedComposition(
       attachments: numberField(parsed, 'attachment_count'),
       finishedOperations,
       includesHistory: parsed.includes_history === true || typeof parsed.scope === 'object',
+      configuration,
+      history: {
+        auditLogCount: auditRows.length,
+        llmRequestCount: llmRows.length,
+        auditLogIds: historyIds(auditRows),
+        llmRequestIds: historyIds(llmRows),
+      },
     })
   }
   return { banks, inertOperations }

@@ -38,7 +38,6 @@ export declare class HindsightHostController {
     private workflowValue;
     private supervisor;
     private runtimeReady;
-    private repositoryReady;
     private gatewayAdmitted;
     private standaloneStarting;
     private activationResult;
@@ -47,6 +46,9 @@ export declare class HindsightHostController {
     private activating;
     private lastActivatedOwnerKey;
     private lastAppliedSettingsKey;
+    private activationSettings;
+    private activationSettingsKey;
+    private fallbackSettings;
     private lastPublished;
     private mirrorLastSyncedAt;
     private outageSince;
@@ -61,6 +63,7 @@ export declare class HindsightHostController {
     private lifecycleRunning;
     private runtimeManager;
     private backupTimer;
+    private backupTimerKey;
     private disposers;
     private readonly diagnostics;
     private readonly log;
@@ -82,6 +85,7 @@ export declare class HindsightHostController {
     private gatewayCallbacks;
     private credentialValue;
     private runtimeEnvironment;
+    private activationReadiness;
     private refreshDeliveredSidecars;
     private clusterDeps;
     private statusSnapshot;
@@ -90,12 +94,15 @@ export declare class HindsightHostController {
     private runBackup;
     private currentMirror;
     private currentOwner;
+    private clusterMemoryServing;
     private publishManifestWebhookSidecars;
     private setWebhookRefs;
     private ownershipCheck;
     private initializeCluster;
     private activateClusterIfPossible;
     private resolveCommonAncestor;
+    private noteActivatedManifest;
+    private stopBackupTimer;
     private startBackupTimer;
     /** Start the gateway, write effective config, and create workflow/routes. */
     prepare(): Promise<{
@@ -106,6 +113,7 @@ export declare class HindsightHostController {
     private startLifecycleTimers;
     private resetClusterRuntime;
     private isOwnerNode;
+    private applyEffectiveSettings;
     private handleSettingsChanged;
     private syncLifecycle;
     private runMaintenance;

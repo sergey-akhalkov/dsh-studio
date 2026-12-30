@@ -201,25 +201,16 @@ export function pluginInitializationSettingsProofBinding(
   clusterId: string,
   subject: PluginSettingsUpdateSubject,
   actorNodeId: string,
-  nonce: string,
 ): OwnerProofBinding {
-  const innerPayloadHash = ownerPayloadHash({
-    kind: 'hindsight.initialize',
-    clusterId,
-    targetNode: actorNodeId,
-    settings: subject.value,
-    expectedRevision: subject.expectedRevision,
-  })
   return {
     action: 'hindsight.initialize',
     targetNode: actorNodeId,
     payloadHash: ownerPayloadHash({
+      kind: 'hindsight.initialize',
       clusterId,
-      action: 'hindsight.initialize',
       targetNode: actorNodeId,
-      revision: subject.expectedRevision,
-      nonce,
-      payloadHash: innerPayloadHash,
+      settings: subject.value,
+      expectedRevision: subject.expectedRevision,
     }),
   }
 }
@@ -288,12 +279,7 @@ export async function applyPluginSettingsCommand<T extends PluginSettingsCarrier
   const proof = command.proof
   const binding =
     proof.action === 'hindsight.initialize'
-      ? pluginInitializationSettingsProofBinding(
-          config.clusterId,
-          subject,
-          command.actorNodeId,
-          proof.nonce,
-        )
+      ? pluginInitializationSettingsProofBinding(config.clusterId, subject, command.actorNodeId)
       : pluginSettingsProofBinding(config.clusterId, subject, command.actorNodeId)
   try {
     await verifyOwnerProofAtApply(proof, binding, state.ownerTrust, config, verifier)
