@@ -18,8 +18,11 @@ import {
 } from '@dsh-studio/mesh-core'
 import { registerRemoteAgentsRoutes } from './api.js'
 import { installAutomationPlacement, type PlacementHost } from './automation-placement.js'
+import { LOCAL_OWNER_UI } from './cluster.js'
 import { GitWorkspaceCheckout } from './git-workspace.js'
+import { OwnerApprovalBroker } from './owner-approval-broker.js'
 import { OwnerVerificationService } from './owner-verification.js'
+import { createDshSecretStore, type DshCredentialsServiceLike } from './plugin-secrets.js'
 import type { RemoteReadModelOptions } from './read-model.js'
 import type { RootSessionAuthorityPort, RootSessionHostPort } from './root-session-transport.js'
 import {
@@ -282,6 +285,9 @@ export async function apply(rawCtx: Context, rawConfig?: unknown): Promise<void>
       allowedWorkspaceRoots,
       allowedWorkspaceIds: config.workspaces.map((workspace) => workspace.id),
     },
+    secretStore: createDshSecretStore(
+      () => ctx.get('credentials') as DshCredentialsServiceLike | undefined,
+    ),
     verifier: ownerVerification,
     registrationVerifier: {
       verify: (registration, config) => ownerVerification.verifyRegistration(registration, config),
@@ -376,6 +382,29 @@ export async function apply(rawCtx: Context, rawConfig?: unknown): Promise<void>
     await ownerVerification.stop().catch(() => undefined)
     return
   }
+  const ownerApprovals = new OwnerApprovalBroker({
+    verification: ownerVerification,
+    owners: () => {
+      const status = runtime.cluster.adminStatus(LOCAL_OWNER_UI)
+      return {
+        ...(status.clusterId === undefined ? {} : { clusterId: status.clusterId }),
+        owners: status.owners,
+      }
+    },
+    statePath: join(config.stateDir, 'owner-approvals.json'),
+  })
+  runtime.plugins.setOwnerProofRevocationChecker((proofId) =>
+    ownerApprovals.isProofRevoked(proofId),
+  )
+  runtime.plugins.setSettingsProofLifecycle({
+    begin: (proof) => ownerApprovals.beginSettingsProof(proof),
+    finish: (proof, committed) => ownerApprovals.finishSettingsProof(proof, committed),
+  })
+  ctx.provide?.('remoteAgentsCluster' as never, runtime.plugins as never)
+  if (runtime.secrets !== undefined) {
+    ctx.provide?.('remoteAgentsSecrets' as never, runtime.secrets as never)
+  }
+  ctx.provide?.('remoteAgentsOwnerApprovals' as never, ownerApprovals as never)
   try {
     installAutomationPlacement(ctx as unknown as PlacementHost, {
       stateDir: config.stateDir,

@@ -48,17 +48,9 @@
     - id: dsh-studio-hindsight
       name: "@dsh-studio/plugin-hindsight"
       config:
-        serverMode: self-hosted
-        apiUrl: http://127.0.0.1:8888
-        autostart: true
-        export:
-          enabled: true
-          intervalMinutes: 5
-          autoCommit: true
-          autoPush: true
-          includeHistory: false
-          includeAttachments: false
-          importOnEmpty: false
+        autoStartRuntime: true
+        gatewayPort: 43110
+        hindsightPort: 43111
     - id: dsh-studio-huashu-design
       name: "@dsh-studio/plugin-huashu-design"
     - id: dsh-studio-issue-triage
@@ -164,17 +156,9 @@
     maxEncodeAttempts: 18
 - id: dsh-studio-hindsight
   config:
-    serverMode: self-hosted
-    apiUrl: http://127.0.0.1:8888
-    autostart: true
-    export:
-      enabled: true
-      intervalMinutes: 5
-      autoCommit: true
-      autoPush: true
-      includeHistory: false
-      includeAttachments: false
-      importOnEmpty: false
+    autoStartRuntime: true
+    gatewayPort: 43110
+    hindsightPort: 43111
 - id: dsh-studio-observability
   config:
     rows:

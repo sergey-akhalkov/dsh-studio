@@ -1,0 +1,265 @@
+{
+  "schemaVersion": 1,
+  "kind": "hindsight-windows-acceptance",
+  "startedAt": "2026-12-30T15:22:23.552Z",
+  "finishedAt": "2026-12-30T15:22:23.600Z",
+  "durationMs": 48,
+  "result": "blocked",
+  "commit": {
+    "head": "12d63b4d11f652676d7a396293d73fa551025047",
+    "branch": "rework-hindsight-cluster-memory",
+    "dirty": true
+  },
+  "os": {
+    "platform": "win32",
+    "type": "Windows_NT",
+    "release": "10.0.26300",
+    "arch": "x64"
+  },
+  "invocation": {
+    "live": true,
+    "profile": "acceptance",
+    "branch": "main",
+    "llmProvider": "deepseek",
+    "llmModel": "deepseek-chat",
+    "testRemoteKind": null,
+    "clusterPcCount": 0,
+    "report": "openspec/changes/rework-hindsight-cluster-memory/reviews/acceptance/hindsight-windows.json",
+    "dshHome": "fresh-temp"
+  },
+  "generations": [],
+  "restores": [],
+  "operationHistory": {
+    "statusCounts": {},
+    "entries": 0
+  },
+  "failover": {
+    "pcCount": 0,
+    "timeline": [],
+    "status": "pending"
+  },
+  "timeline": [],
+  "checks": [
+    {
+      "id": "platform-win32",
+      "area": "preflight",
+      "required": true,
+      "status": "passed"
+    },
+    {
+      "id": "live-mode",
+      "area": "preflight",
+      "required": true,
+      "status": "passed"
+    },
+    {
+      "id": "profile-valid",
+      "area": "preflight",
+      "required": true,
+      "status": "passed"
+    },
+    {
+      "id": "branch-valid",
+      "area": "preflight",
+      "required": true,
+      "status": "passed"
+    },
+    {
+      "id": "dsh-home-safety",
+      "area": "preflight",
+      "required": true,
+      "status": "passed",
+      "details": {
+        "location": "os-temp",
+        "existed": false,
+        "fresh": true
+      }
+    },
+    {
+      "id": "llm-key",
+      "area": "preflight",
+      "required": true,
+      "status": "blocked",
+      "reason": "no real LLM key found in HINDSIGHT_API_LLM_API_KEY, DEEPSEEK_API_KEY, HINDSIGHT_LLM_API_KEY, or the fresh DSH credential store"
+    },
+    {
+      "id": "test-remote-format",
+      "area": "preflight",
+      "required": true,
+      "status": "blocked",
+      "reason": "--test-remote is required"
+    },
+    {
+      "id": "cluster-pcs",
+      "area": "preflight",
+      "required": true,
+      "status": "blocked",
+      "reason": "--cluster-pcs is required"
+    },
+    {
+      "id": "dsh-cli",
+      "area": "preflight",
+      "required": true,
+      "status": "passed",
+      "details": {
+        "source": "installed"
+      }
+    },
+    {
+      "id": "git-available",
+      "area": "preflight",
+      "required": true,
+      "status": "passed"
+    },
+    {
+      "id": "candidate-build",
+      "area": "install",
+      "required": true,
+      "status": "blocked",
+      "reason": "preflight blocked the live acceptance run"
+    },
+    {
+      "id": "candidate-install",
+      "area": "install",
+      "required": true,
+      "status": "blocked",
+      "reason": "preflight blocked the live acceptance run"
+    },
+    {
+      "id": "runtime-staging",
+      "area": "runtime",
+      "required": true,
+      "status": "blocked",
+      "reason": "preflight blocked the live acceptance run"
+    },
+    {
+      "id": "standalone-retain",
+      "area": "standalone",
+      "required": true,
+      "status": "blocked",
+      "reason": "preflight blocked the live acceptance run"
+    },
+    {
+      "id": "standalone-restart-recall",
+      "area": "standalone",
+      "required": true,
+      "status": "blocked",
+      "reason": "preflight blocked the live acceptance run"
+    },
+    {
+      "id": "standalone-forced-stop-recall",
+      "area": "standalone",
+      "required": true,
+      "status": "blocked",
+      "reason": "preflight blocked the live acceptance run"
+    },
+    {
+      "id": "standalone-corrupt-locked-refusal",
+      "area": "standalone",
+      "required": true,
+      "status": "blocked",
+      "reason": "preflight blocked the live acceptance run"
+    },
+    {
+      "id": "cluster-isolation",
+      "area": "cluster",
+      "required": true,
+      "status": "blocked",
+      "reason": "preflight blocked the live acceptance run"
+    },
+    {
+      "id": "diagnose-gateway-writer",
+      "area": "gateway",
+      "required": true,
+      "status": "blocked",
+      "reason": "preflight blocked the live acceptance run"
+    },
+    {
+      "id": "row-disable",
+      "area": "row",
+      "required": true,
+      "status": "blocked",
+      "reason": "preflight blocked the live acceptance run"
+    },
+    {
+      "id": "webhook-delivery-rotate-delete",
+      "area": "webhook",
+      "required": true,
+      "status": "blocked",
+      "reason": "preflight blocked the live acceptance run"
+    },
+    {
+      "id": "pending-processing-webhook-ops",
+      "area": "webhook",
+      "required": true,
+      "status": "blocked",
+      "reason": "preflight blocked the live acceptance run"
+    },
+    {
+      "id": "full-generation-publish",
+      "area": "backup",
+      "required": true,
+      "status": "blocked",
+      "reason": "preflight blocked the live acceptance run"
+    },
+    {
+      "id": "sentinel-absence",
+      "area": "sanitization",
+      "required": true,
+      "status": "blocked",
+      "reason": "preflight blocked the live acceptance run"
+    },
+    {
+      "id": "restore-matching-sidecar",
+      "area": "restore",
+      "required": true,
+      "status": "blocked",
+      "reason": "preflight blocked the live acceptance run"
+    },
+    {
+      "id": "restore-missing-sidecar",
+      "area": "restore",
+      "required": true,
+      "status": "blocked",
+      "reason": "preflight blocked the live acceptance run"
+    },
+    {
+      "id": "restore-restart-idempotent",
+      "area": "restore",
+      "required": true,
+      "status": "blocked",
+      "reason": "preflight blocked the live acceptance run"
+    },
+    {
+      "id": "conflict-merge",
+      "area": "merge",
+      "required": true,
+      "status": "blocked",
+      "reason": "preflight blocked the live acceptance run"
+    },
+    {
+      "id": "settings-owner-flow",
+      "area": "settings",
+      "required": true,
+      "status": "blocked",
+      "reason": "preflight blocked the live acceptance run"
+    },
+    {
+      "id": "two-voter-failover-return",
+      "area": "failover",
+      "required": true,
+      "status": "blocked",
+      "reason": "preflight blocked the live acceptance run"
+    }
+  ],
+  "summary": {
+    "passed": 7,
+    "failed": 0,
+    "blocked": 23,
+    "total": 30
+  },
+  "limitations": [
+    "Owner-device WebAuthn approval is exercised through the plugin workflow approval port; an interactive browser ceremony is not automated.",
+    "Cross-PC two-voter orchestration requires a documented remote control channel for the supplied --cluster-pcs endpoints; when unavailable this check reports failed/blocked explicitly."
+  ]
+}

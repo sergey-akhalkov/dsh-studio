@@ -258,7 +258,10 @@ describe('shipped observability signal map', () => {
           expect(
             pluginCode('hindsight'),
             'plugin-hindsight must activate the native plugin',
-          ).toContain('applyHindsight(ctx)')
+          ).toContain("await import('@vectorize-io/hindsight-coding-agents/dsh')")
+          expect(pluginCode('hindsight'), 'plugin-hindsight must call official.apply').toContain(
+            'await official.apply(rawCtx)',
+          )
         }
       }
     }

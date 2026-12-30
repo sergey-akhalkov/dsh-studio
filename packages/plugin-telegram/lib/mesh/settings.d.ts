@@ -23,6 +23,8 @@ export interface MeshConfig {
     readonly pollTimeoutSec?: number;
     readonly questionTtlMs?: number;
     readonly approvalWaitMs?: number;
+    /** Timeout without an active quorum leader before emergency Hub ownership (default 300000 ms). */
+    readonly failoverTimeoutMs?: number;
 }
 export type MeshConfigResult = {
     readonly kind: 'valid';

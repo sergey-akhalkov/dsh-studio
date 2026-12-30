@@ -538,8 +538,11 @@ describe('automatic Telegram mesh join and failover', () => {
         }
       ).failFatal('storage', new Error('simulated file lock'))
       await waitFor(
-        () => member?.runtime !== previous && member?.runtime.raft.isActiveLeader() === true,
-        5000,
+        () =>
+          member?.runtime !== previous &&
+          member?.runtime.raft.isActiveLeader() === true &&
+          warnings.some((warning) => warning.includes('restarted after a Raft failure')),
+        10_000,
       )
       expect(previous.raft.isStopped).toBe(true)
       expect(member.runtime.voters).toEqual(['desk'])

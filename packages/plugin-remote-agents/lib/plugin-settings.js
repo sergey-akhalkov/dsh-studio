@@ -1,0 +1,233 @@
+import { consumeOwnerProof, isRecord, ownerPayloadHash, verifyOwnerProofAtApply, } from '@dsh-studio/mesh-core';
+import { ClusterError } from './cluster.js';
+const NAMESPACE_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const MAX_SETTINGS_BYTES = 256 * 1024;
+const MAX_DEPTH = 32;
+const SECRET_KEY_PATTERN = /(secret|password|passwd|token|apikey|privatekey|credential|cookie|authorization|bearer|accesskey)/;
+const LOCAL_KEY_PATTERN = /(path|dir|directory|port|socket|hostname|machineid|root)/;
+const ABSOLUTE_PATH_PATTERN = /^(?:[A-Za-z]:[\\/]|\\\\|\/|file:\/\/|~[\\/])/;
+const SECRET_VALUE_PATTERNS = [
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
+    /(?:^|\s)Bearer\s+[A-Za-z0-9._~+/=-]{8,}/i,
+    /\b(?:sk|pk)-[A-Za-z0-9_-]{8,}\b/,
+    /\bgh[pousr]_[A-Za-z0-9]{8,}\b/,
+    /\bgithub_pat_[A-Za-z0-9_]{8,}\b/,
+    /\bxox[baprs]-[A-Za-z0-9-]{8,}\b/,
+    /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/\s@]+:[^/\s@]*@/,
+];
+export function initialPluginSettingsState() {
+    return { schema: 1, entries: {} };
+}
+export function isPluginSettingsNamespace(value) {
+    return typeof value === 'string' && NAMESPACE_PATTERN.test(value);
+}
+function invalid(message) {
+    return new ClusterError('invalid-request', message);
+}
+function normalizedKey(key) {
+    return key.toLowerCase().replace(/[_-]/g, '');
+}
+function assertSafeString(value, path) {
+    if (ABSOLUTE_PATH_PATTERN.test(value)) {
+        throw invalid(`plugin setting ${path} must not contain a machine-local path`);
+    }
+    if (SECRET_VALUE_PATTERNS.some((pattern) => pattern.test(value))) {
+        throw invalid(`plugin setting ${path} must not contain credential material`);
+    }
+}
+function assertSafeValue(value, path, depth, seen) {
+    if (depth > MAX_DEPTH)
+        throw invalid(`plugin setting ${path} is nested too deeply`);
+    if (value === null || typeof value === 'boolean')
+        return;
+    if (typeof value === 'number') {
+        if (!Number.isFinite(value))
+            throw invalid(`plugin setting ${path} must be a finite JSON number`);
+        return;
+    }
+    if (typeof value === 'string') {
+        assertSafeString(value, path);
+        return;
+    }
+    if (typeof value !== 'object') {
+        throw invalid(`plugin setting ${path} is not a JSON value`);
+    }
+    if (seen.has(value))
+        throw invalid(`plugin setting ${path} contains a cycle`);
+    seen.add(value);
+    if (Array.isArray(value)) {
+        for (let index = 0; index < value.length; index += 1) {
+            assertSafeValue(value[index], `${path}[${index}]`, depth + 1, seen);
+        }
+        seen.delete(value);
+        return;
+    }
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) {
+        throw invalid(`plugin setting ${path} must be a plain JSON object`);
+    }
+    for (const [key, child] of Object.entries(value)) {
+        if (key.length === 0 || key.length > 128) {
+            throw invalid(`plugin setting ${path} contains an invalid field name`);
+        }
+        const fieldPath = `${path}.${key}`;
+        const normalized = normalizedKey(key);
+        if (SECRET_KEY_PATTERN.test(normalized)) {
+            throw invalid(`plugin setting ${fieldPath} is a credential field and cannot be replicated`);
+        }
+        if (LOCAL_KEY_PATTERN.test(normalized)) {
+            throw invalid(`plugin setting ${fieldPath} is machine-local and cannot be replicated`);
+        }
+        assertSafeValue(child, fieldPath, depth + 1, seen);
+    }
+    seen.delete(value);
+}
+export function validatePluginSettingsUpdate(namespace, schemaVersion, value, expectedRevision) {
+    if (!isPluginSettingsNamespace(namespace)) {
+        throw invalid('plugin settings namespace must use lowercase letters, digits and hyphens');
+    }
+    if (!Number.isSafeInteger(schemaVersion) || schemaVersion < 1) {
+        throw invalid('plugin settings schemaVersion must be a positive integer');
+    }
+    if (expectedRevision !== undefined &&
+        (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0)) {
+        throw invalid('plugin settings expectedRevision must be a non-negative integer');
+    }
+    if (!isRecord(value)) {
+        throw invalid('plugin settings value must be a complete JSON object');
+    }
+    try {
+        assertSafeValue(value, 'value', 0, new WeakSet());
+        const encoded = JSON.stringify(value);
+        if (encoded === undefined)
+            throw invalid('plugin settings value must be a JSON object');
+        if (Buffer.byteLength(encoded, 'utf8') > MAX_SETTINGS_BYTES) {
+            throw invalid('plugin settings value exceeds the maximum size');
+        }
+    }
+    catch (error) {
+        if (error instanceof ClusterError)
+            throw error;
+        throw invalid('plugin settings value must be serializable JSON');
+    }
+}
+function cloneJson(value) {
+    return JSON.parse(JSON.stringify(value));
+}
+export function pluginSettingsProofBinding(clusterId, subject, actorNodeId) {
+    return {
+        action: 'hindsight.settings.update',
+        targetNode: actorNodeId,
+        payloadHash: ownerPayloadHash({
+            clusterId,
+            kind: 'hindsight.settings.update',
+            actorNodeId,
+            namespace: subject.namespace,
+            schemaVersion: subject.schemaVersion,
+            value: subject.value,
+            expectedRevision: subject.expectedRevision,
+        }),
+    };
+}
+/** Binding for the initialization proof's authorized settings transition. */
+export function pluginInitializationSettingsProofBinding(clusterId, subject, actorNodeId) {
+    return {
+        action: 'hindsight.initialize',
+        targetNode: actorNodeId,
+        payloadHash: ownerPayloadHash({
+            kind: 'hindsight.initialize',
+            clusterId,
+            targetNode: actorNodeId,
+            namespace: subject.namespace,
+            schemaVersion: subject.schemaVersion,
+            settings: subject.value,
+            expectedRevision: subject.expectedRevision,
+        }),
+    };
+}
+function proofShape(value) {
+    return (isRecord(value) &&
+        value.version === 1 &&
+        typeof value.proofId === 'string' &&
+        typeof value.nonce === 'string' &&
+        typeof value.credentialId === 'string' &&
+        typeof value.action === 'string' &&
+        typeof value.targetNode === 'string' &&
+        typeof value.payloadHash === 'string' &&
+        typeof value.issuedAt === 'number' &&
+        typeof value.expiresAt === 'number' &&
+        typeof value.userVerified === 'boolean' &&
+        typeof value.signature === 'string');
+}
+export async function applyPluginSettingsCommand(state, _entry, commandInput, config, verifier) {
+    if (!isRecord(commandInput) || commandInput.type !== 'plugin.settings.update')
+        return state;
+    const command = commandInput;
+    if (typeof command.id !== 'string' ||
+        command.id.trim() === '' ||
+        command.clusterId !== config.clusterId ||
+        typeof command.actorNodeId !== 'string' ||
+        command.actorNodeId.trim() === '' ||
+        command.actorNodeId.length > 128 ||
+        typeof command.at !== 'number' ||
+        !Number.isFinite(command.at) ||
+        command.at < 0 ||
+        !proofShape(command.proof)) {
+        return state;
+    }
+    const subject = {
+        namespace: command.namespace,
+        schemaVersion: command.schemaVersion,
+        value: command.value,
+        expectedRevision: command.expectedRevision,
+    };
+    try {
+        validatePluginSettingsUpdate(subject.namespace, subject.schemaVersion, subject.value, subject.expectedRevision);
+    }
+    catch {
+        return state;
+    }
+    const settings = state.pluginSettings ?? initialPluginSettingsState();
+    const current = settings.entries[subject.namespace];
+    const currentRevision = current?.revision ?? 0;
+    if (subject.expectedRevision !== currentRevision)
+        return state;
+    const proof = command.proof;
+    if (proof.action === 'hindsight.initialize' &&
+        (subject.namespace !== 'hindsight-memory' || subject.schemaVersion !== 1)) {
+        return state;
+    }
+    const binding = proof.action === 'hindsight.initialize'
+        ? pluginInitializationSettingsProofBinding(config.clusterId, subject, command.actorNodeId)
+        : pluginSettingsProofBinding(config.clusterId, subject, command.actorNodeId);
+    try {
+        await verifyOwnerProofAtApply(proof, binding, state.ownerTrust, config, verifier);
+    }
+    catch {
+        return state;
+    }
+    let ownerTrust;
+    try {
+        ownerTrust = consumeOwnerProof(state.ownerTrust, proof.proofId);
+    }
+    catch {
+        return state;
+    }
+    const nextEntry = {
+        namespace: subject.namespace,
+        schemaVersion: subject.schemaVersion,
+        value: cloneJson(subject.value),
+        revision: currentRevision + 1,
+        updatedAt: command.at,
+        updatedBy: command.actorNodeId,
+        proofId: proof.proofId,
+    };
+    return {
+        ...state,
+        ownerTrust,
+        pluginSettings: {
+            schema: 1,
+            entries: { ...settings.entries, [subject.namespace]: nextEntry },
+        },
+    };
+}

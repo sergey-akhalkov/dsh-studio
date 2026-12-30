@@ -1,7 +1,7 @@
 {
   "name": "@dsh-studio/plugin-hindsight",
   "version": "11.0.0-rc126",
-  "description": "Hindsight long-term memory: the official native DSH plugin with a local-only default endpoint",
+  "description": "Hindsight long-term memory: the official native DSH plugin behind a private managed runtime and loopback gateway",
   "license": "MIT",
   "icon": "./icon.svg",
   "type": "module",
@@ -12,6 +12,7 @@
       "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
     },
+    "./client": "./lib/client.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./cordis.fragment.yml": "./cordis.fragment.yml",
     "./locale/*.json": "./locale/*.json",
@@ -19,6 +20,7 @@
     "./package.json": "./package.json"
   },
   "files": [
+    "README.md",
     "icon.svg",
     "locale/*.json",
     "lib/index.js",
@@ -45,6 +47,12 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [],
+      "external": []
     }
   }
 }

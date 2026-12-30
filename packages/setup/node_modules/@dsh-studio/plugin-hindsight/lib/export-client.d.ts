@@ -33,9 +33,11 @@ export declare class TransferClient {
     /** Every bank id the server lists, one page at a time. */
     listBanks(): Promise<string[]>;
     /** Submit a whole-bank export, wait for it, and download the archive. */
-    exportBank(bankId: string, options: {
-        includeHistory: boolean;
+    exportBank(bankId: string, options?: {
+        includeHistory?: boolean;
     }): Promise<BankTransferResult>;
+    /** Full backup scope: data (including attachment bytes), bank config and history. */
+    exportFullBank(bankId: string): Promise<BankTransferResult>;
     /**
      * Delete one terminal operation. The server treats the row as the archive's
      * only handle, so this is what drops the stored transfer ZIP. Only the

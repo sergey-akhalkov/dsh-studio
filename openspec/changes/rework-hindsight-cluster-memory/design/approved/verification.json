@@ -1,0 +1,100 @@
+[
+  {
+    "variant": "A",
+    "name": "ready screen, no overflow, desktop",
+    "ok": true
+  },
+  {
+    "variant": "A",
+    "name": "schedule, verify, backup, busy state",
+    "ok": true
+  },
+  {
+    "variant": "A",
+    "name": "first-run validation, credentials handoff, initialize flow",
+    "ok": true
+  },
+  {
+    "variant": "A",
+    "name": "remote outage retry and restore error recovery",
+    "ok": true
+  },
+  {
+    "variant": "A",
+    "name": "narrow viewport has no horizontal overflow",
+    "ok": true
+  },
+  {
+    "variant": "A",
+    "name": "browser runtime errors",
+    "ok": true,
+    "detail": []
+  },
+  {
+    "variant": "B",
+    "name": "ready screen, no overflow, desktop",
+    "ok": true
+  },
+  {
+    "variant": "B",
+    "name": "first-run validation, credentials, initialize flow",
+    "ok": true
+  },
+  {
+    "variant": "B",
+    "name": "outage retry, restore retry, verify flow",
+    "ok": true
+  },
+  {
+    "variant": "B",
+    "name": "narrow viewport has no horizontal overflow",
+    "ok": true
+  },
+  {
+    "variant": "B",
+    "name": "browser runtime errors",
+    "ok": true,
+    "detail": []
+  },
+  {
+    "variant": "C",
+    "name": "ready screen, no overflow, desktop",
+    "ok": true
+  },
+  {
+    "variant": "C",
+    "name": "first-run validation, repository rules and owner-confirmed initialization",
+    "ok": true
+  },
+  {
+    "variant": "C",
+    "name": "missing credentials, owner-approved write-only save and return to wizard",
+    "ok": true
+  },
+  {
+    "variant": "C",
+    "name": "reconfigure draft, Back, Cancel and owner-confirmed save",
+    "ok": true
+  },
+  {
+    "variant": "C",
+    "name": "owner verification expiry and retry path",
+    "ok": true
+  },
+  {
+    "variant": "C",
+    "name": "outage and restore error recovery",
+    "ok": true
+  },
+  {
+    "variant": "C",
+    "name": "narrow viewport has no horizontal overflow",
+    "ok": true
+  },
+  {
+    "variant": "C",
+    "name": "browser runtime errors",
+    "ok": true,
+    "detail": []
+  }
+]

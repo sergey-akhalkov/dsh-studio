@@ -86,6 +86,11 @@ export interface ClusterReplicationHost {
     readonly state: ClusterReplicatedState;
     propose(command: unknown): Promise<ProposalResult>;
     quorumConfirmedAt(maxStalenessMs: number): number | null;
+    leaderObservation?(maxStalenessMs?: number): {
+        readonly nodeId: string;
+        readonly term: number;
+        readonly epoch: number;
+    } | null;
 }
 export interface RemoteAgentsClusterOptions {
     /** Owner-protected state directory, for example `$DSH_HOME/remote-agents`. */

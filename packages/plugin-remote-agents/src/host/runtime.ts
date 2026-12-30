@@ -6,6 +6,7 @@
  * and lead binding. The lead service, worker supervisor and model-facing
  * orchestration tools share that combined state and the resulting lease.
  */
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -25,6 +26,7 @@ import {
   type RaftPeerEndpoint,
   type RequestVoteRequest,
   type TrustedNode,
+  verifyOwnerProofAtIngress,
 } from '@dsh-studio/mesh-core'
 import type { PlacementLeadershipSnapshot } from './automation-placement.js'
 import type { BoardCommand, BoardCommandResult, BoardState } from './board.js'
@@ -71,6 +73,8 @@ import {
   REMOTE_AGENTS_RPC_METHODS,
 } from './network.js'
 import { resolveOwnerOrigin } from './owner-verification.js'
+import { ClusterSecretProvisioner, type PluginSecretStore } from './plugin-secrets.js'
+import { type ClusterPluginHostStatus, ClusterPluginService } from './plugin-service.js'
 import {
   assertHostAddress,
   ReadModelError,
@@ -447,6 +451,7 @@ export interface RemoteAgentsHostOptions {
   readonly isRevokedNode?: (nodeId: string) => boolean
   readonly rootSessionServices?: RootSessionServices
   readonly logger?: { warn(message: string): void }
+  readonly secretStore?: PluginSecretStore
 }
 
 function stoppedStatus(nodeId: string | undefined): LeadReplicationStatus {
@@ -489,6 +494,8 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
   readonly onboarding: RemoteJoinCoordinator
   readonly workers: OrchestrationWorkers
   readonly interactions: PendingInteractionBridge
+  readonly plugins: ClusterPluginService
+  readonly secrets: ClusterSecretProvisioner | undefined
   private readonly sessionUi: RemoteSessionUiReader
   private readonly options: RemoteAgentsHostOptions
   private readonly managedNetworkEnabled: boolean
@@ -500,6 +507,10 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
   private workerFailureKey: string | undefined
   private workerActive = false
   private mesh: MeshTransport | undefined
+  private readonly pluginRpcInbound = new Map<
+    string,
+    (params: unknown, from: string) => Promise<unknown>
+  >()
   private discovery: MeshDiscovery | undefined
   private trustTimer: ReturnType<typeof setInterval> | undefined
   private trustCheckInFlight = false
@@ -630,6 +641,68 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
         stateMachine,
       },
     })
+    this.plugins = new ClusterPluginService({
+      host: {
+        status: () => this.pluginHostStatus(),
+        authorizePeer: (nodeId) => this.cluster.assertPeerAuthorized(nodeId),
+        requestPeer: (nodeId, method, params, timeoutMs) =>
+          this.requestPeer(nodeId, method, params, timeoutMs),
+        registerInbound: (method, handler) => this.registerPluginInbound(method, handler),
+        pluginSettingsState: () =>
+          (this.cluster.replicationHost?.state as LeadReplicatedState | undefined)?.pluginSettings,
+        propose: (command) => {
+          const host = this.cluster.replicationHost
+          if (host === undefined) {
+            return Promise.reject(
+              new ClusterError('leader-unavailable', 'cluster service is not running'),
+            )
+          }
+          return host.propose(command)
+        },
+        now: () => this.options.wallClock?.() ?? Date.now(),
+        verifyOwnerProofIngress: async (proof, binding) => {
+          const host = this.cluster.replicationHost
+          if (host === undefined) {
+            throw new ClusterError('not-configured', 'cluster service is not running')
+          }
+          try {
+            await verifyOwnerProofAtIngress(
+              proof,
+              binding,
+              host.state.ownerTrust,
+              {
+                clusterId: host.state.clusterId,
+                rpId: this.options.rpId,
+                origin: this.options.origin,
+              },
+              this.options.verifier,
+              this.options.wallClock?.() ?? Date.now(),
+            )
+          } catch (error) {
+            const code =
+              typeof error === 'object' && error !== null && 'code' in error
+                ? String((error as { code: unknown }).code)
+                : 'invalid-proof'
+            throw new ClusterError(
+              code,
+              error instanceof Error ? error.message : 'owner proof verification failed',
+            )
+          }
+        },
+        activeLeaderObservation: () => this.cluster.replicationHost?.leaderObservation?.() ?? null,
+        capabilityLastSeen: () => this.readCapabilityLastSeen(),
+        saveCapabilityLastSeen: (wallTime) => this.saveCapabilityLastSeen(wallTime),
+      },
+    })
+    this.secrets =
+      options.secretStore === undefined
+        ? undefined
+        : new ClusterSecretProvisioner({
+            cluster: this.plugins,
+            store: options.secretStore,
+            statePath: join(options.stateDir, 'plugin-secrets.json'),
+            now: options.wallClock ?? options.now ?? Date.now,
+          })
     this.onboarding = new RemoteJoinCoordinator({
       cluster: this.cluster,
       stateDir: options.stateDir,
@@ -711,10 +784,17 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
       await this.onboarding.reconcileAdmissions().catch(() => undefined)
     }
     this.startTrustWatch()
+    this.plugins.start()
+    this.plugins.startLiveCapabilityFailover({ intervalMs: 1000 })
+    this.secrets?.start()
     return status
   }
 
   async stop(): Promise<void> {
+    this.saveCapabilityLastSeen(this.options.wallClock?.() ?? Date.now())
+    this.plugins.stopLiveCapabilityFailover()
+    this.secrets?.stop()
+    this.plugins.stop()
     this.disposeTools()
     await this.onboarding.stopScan().catch(() => undefined)
     await this.onboarding.stopServer().catch(() => undefined)
@@ -1091,6 +1171,86 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
     }
   }
 
+  private pluginHostStatus(): ClusterPluginHostStatus {
+    const status = this.cluster.status()
+    const replication = this.cluster.replicationHost?.status()
+    const lease = replication?.lease ?? null
+    return {
+      configured: status.configured,
+      running: status.running,
+      nodeId: status.nodeId ?? null,
+      clusterId: status.clusterId ?? null,
+      role: status.activeRole ?? status.role ?? null,
+      leaderId: status.leaderId,
+      activeLeader: status.activeLeader,
+      term: status.term,
+      commitIndex: status.commitIndex,
+      quorum: status.quorum,
+      voters: [...status.voters],
+      workers: [...status.workers],
+      ...(replication?.jointWith === undefined ? {} : { jointWith: [...replication.jointWith] }),
+      lease:
+        lease === null ? null : { term: lease.term, epoch: lease.epoch, leaderId: lease.leaderId },
+    }
+  }
+
+  private readCapabilityLastSeen(): number | undefined {
+    const file = join(this.options.stateDir, 'capability-state.json')
+    if (!existsSync(file)) return undefined
+    try {
+      const parsed = JSON.parse(readFileSync(file, 'utf8')) as unknown
+      if (
+        typeof parsed === 'object' &&
+        parsed !== null &&
+        typeof (parsed as { lastSeenWall?: unknown }).lastSeenWall === 'number' &&
+        Number.isFinite((parsed as { lastSeenWall: number }).lastSeenWall)
+      ) {
+        return (parsed as { lastSeenWall: number }).lastSeenWall
+      }
+    } catch {
+      // A corrupt last-seen marker simply disables the returning-absence shortcut.
+    }
+    return undefined
+  }
+
+  private saveCapabilityLastSeen(wallTime: number): void {
+    try {
+      mkdirSync(this.options.stateDir, { recursive: true })
+      const file = join(this.options.stateDir, 'capability-state.json')
+      const temporary = `${file}.tmp`
+      writeFileSync(temporary, JSON.stringify({ schema: 1, lastSeenWall: wallTime }), 'utf8')
+      renameSync(temporary, file)
+    } catch {
+      // Persistence is best-effort; capability ownership still follows live Raft/mesh state.
+    }
+  }
+
+  private registerPluginInbound(
+    method: string,
+    handler: (params: unknown, from: string) => Promise<unknown>,
+  ): () => void {
+    this.pluginRpcInbound.set(method, handler)
+    const mesh = this.mesh
+    if (mesh !== undefined) this.installPluginRpcHandler(mesh, method)
+    return () => {
+      if (this.pluginRpcInbound.get(method) === handler) this.pluginRpcInbound.delete(method)
+    }
+  }
+
+  private installPluginRpcHandler(mesh: MeshTransport, method: string): void {
+    mesh.register(method, async (params, from) => {
+      const handler = this.pluginRpcInbound.get(method)
+      if (handler === undefined) {
+        throw new MeshRpcError('invalid-request', `plugin RPC ${method} is not registered`)
+      }
+      try {
+        return await handler(params, from)
+      } catch (error) {
+        throw meshRpcFailure(error)
+      }
+    })
+  }
+
   private createNetworkListener(context: ClusterRuntimeContext): ClusterServiceHandle {
     return {
       start: async () => {
@@ -1115,6 +1275,9 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
               )
         this.mesh = mesh
         this.registerRpcHandlers(mesh)
+        for (const method of this.pluginRpcInbound.keys()) {
+          this.installPluginRpcHandler(mesh, method)
+        }
         try {
           await mesh.start()
           if (this.managedNetworkEnabled) {

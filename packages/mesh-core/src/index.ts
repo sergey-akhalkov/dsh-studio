@@ -1,4 +1,5 @@
 export * from './adapter.js'
+export * from './capability-failover.js'
 export * from './cluster-setup-status.js'
 export * from './discovery.js'
 export * from './errors.js'
