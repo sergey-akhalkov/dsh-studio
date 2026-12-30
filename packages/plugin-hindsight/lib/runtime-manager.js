@@ -1,5 +1,5 @@
 /** Private, checksummed Hindsight runtime generations with staging and rollback. */
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, } from 'node:fs';
 import { createServer } from 'node:net';
@@ -224,6 +224,31 @@ async function freeLoopbackPort() {
     await new Promise((resolvePromise) => server.close(() => resolvePromise()));
     return port;
 }
+function removeTempDirectory(path) {
+    try {
+        rmSync(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    }
+    catch {
+        // A just-stopped embedded database can briefly hold a Windows handle; the
+        // verified candidate stays valid and a later pass can sweep the temp tree.
+    }
+}
+async function renameDirectoryWithRetry(from, to) {
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+        try {
+            renameSync(from, to);
+            return;
+        }
+        catch (error) {
+            const code = error.code;
+            if ((code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') && attempt < 19) {
+                await new Promise((resolvePromise) => setTimeout(resolvePromise, 250));
+                continue;
+            }
+            throw error;
+        }
+    }
+}
 /** Verify the staged candidate by opening a real temporary Hindsight DB and checking health/version. */
 async function verifyCandidateOnTemporaryDatabase(context) {
     const executableName = process.platform === 'win32' ? 'hindsight-api.exe' : 'hindsight-api';
@@ -309,8 +334,26 @@ async function verifyCandidateOnTemporaryDatabase(context) {
         throw new Error(`candidate API health check timed out: ${stderr || 'no diagnostics'}`);
     }
     finally {
-        if (exited === undefined)
-            child.kill();
+        if (exited === undefined) {
+            if (process.platform === 'win32' && child.pid !== undefined) {
+                spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+                    stdio: 'ignore',
+                    windowsHide: true,
+                });
+            }
+            else {
+                child.kill();
+            }
+            if (exited === undefined) {
+                await new Promise((resolvePromise) => {
+                    const timer = setTimeout(resolvePromise, 5_000);
+                    child.once('exit', () => {
+                        clearTimeout(timer);
+                        resolvePromise();
+                    });
+                });
+            }
+        }
     }
 }
 /**
@@ -577,10 +620,10 @@ export class RuntimeManager {
             if (existsSync(finalDir)) {
                 const existing = this.readManifest(finalDir);
                 this.verifyDirectory(finalDir, existing);
-                rmSync(stageDir, { recursive: true, force: true });
+                removeTempDirectory(stageDir);
                 return { id: existing.generation, directory: finalDir, manifest: existing };
             }
-            renameSync(stageDir, finalDir);
+            await renameDirectoryWithRetry(stageDir, finalDir);
             moved = true;
             return {
                 id: installed.manifest.generation,
@@ -590,13 +633,13 @@ export class RuntimeManager {
         }
         catch (error) {
             if (!moved)
-                rmSync(stageDir, { recursive: true, force: true });
+                removeTempDirectory(stageDir);
             if (error instanceof RuntimeError)
                 throw error;
             throw new RuntimeError('candidate-failed', `runtime candidate ${generation} failed verification: ${error instanceof Error ? error.message : 'unknown error'}`, { cause: error });
         }
         finally {
-            rmSync(tempDatabaseDir, { recursive: true, force: true });
+            removeTempDirectory(tempDatabaseDir);
         }
     }
     readManifest(generationDir) {

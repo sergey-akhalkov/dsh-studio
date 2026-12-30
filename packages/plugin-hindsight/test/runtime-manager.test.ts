@@ -1,4 +1,12 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  closeSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -162,6 +170,23 @@ describe('Hindsight runtime manager', () => {
     expect(verify.mock.calls[0]?.[0].env).toEqual({
       HINDSIGHT_API_LLM_API_KEY: 'sentinel-runtime-llm',
     })
+  })
+
+  it('keeps a verified candidate when temporary database cleanup is briefly blocked', async () => {
+    const root = tempDir()
+    let held: number | undefined
+    const { manager: runtime } = manager(root, {
+      verifyCandidate: async (context) => {
+        held = openSync(join(context.tempDatabaseDirectory, 'held.lock'), 'w')
+        writeFileSync(held, 'held by the just-stopped database process')
+      },
+    })
+    try {
+      const staged = await runtime.stageCandidate(A)
+      expect(staged.manifest.embed).toBe('1.0.0')
+    } finally {
+      if (held !== undefined) closeSync(held)
+    }
   })
 
   it('retains the previous working generation when a newer candidate fails verification', async () => {
