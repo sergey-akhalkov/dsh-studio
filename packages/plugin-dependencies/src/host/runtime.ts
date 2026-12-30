@@ -592,9 +592,7 @@ export class DependenciesRuntime {
         return {
           present: true,
           recoverable: classified.recoverable === true,
-          ...(typeof classified.objective === 'string'
-            ? { objective: classified.objective }
-            : {}),
+          ...(typeof classified.objective === 'string' ? { objective: classified.objective } : {}),
         }
       } finally {
         observation[Symbol.dispose]?.()
@@ -625,7 +623,9 @@ export class DependenciesRuntime {
             }
           }
         } catch (error) {
-          this.log(`goal continuation query failed for ${occurrence.sessionId}: ${errorText(error)}`)
+          this.log(
+            `goal continuation query failed for ${occurrence.sessionId}: ${errorText(error)}`,
+          )
         }
       }
       const persisted = await this.persistedGoalFor(occurrence.sessionId)
@@ -666,7 +666,9 @@ export class DependenciesRuntime {
     try {
       agent = getAgent.call(agents, sessionId)
     } catch (error) {
-      this.log(`could not create occurrence goal for ${sessionId}: Agent lookup failed: ${errorText(error)}`)
+      this.log(
+        `could not create occurrence goal for ${sessionId}: Agent lookup failed: ${errorText(error)}`,
+      )
       return
     }
     if (agent === undefined) {
@@ -1429,8 +1431,7 @@ export class DependenciesRuntime {
         if (!goalAware) continue
         const live =
           occurrence.sessionId === undefined ? undefined : this.liveAgent(occurrence.sessionId)
-        const status =
-          isRecord(live) && typeof live.status === 'string' ? live.status : undefined
+        const status = isRecord(live) && typeof live.status === 'string' ? live.status : undefined
         if (live !== undefined && status === 'running') continue
         if (!(await this.shouldInterruptOccurrence(occurrence, false))) continue
       }
@@ -1960,7 +1961,10 @@ export class DependenciesRuntime {
             state: finished.state,
           }
         }
-        if (finished.state === 'skipped' && (finished.startedAt === undefined || finished.finishedAt === undefined)) {
+        if (
+          finished.state === 'skipped' &&
+          (finished.startedAt === undefined || finished.finishedAt === undefined)
+        ) {
           return { recorded: false, reason: 'no-started-occurrence' }
         }
         return {
