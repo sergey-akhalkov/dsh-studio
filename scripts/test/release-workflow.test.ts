@@ -64,7 +64,7 @@ describe('release workflow', () => {
     expect(run).toContain('scripts/check-automated-release.ts')
     expect(run).toContain('scripts/release-recover.ts')
     expect(run).toContain('>> "$GITHUB_OUTPUT"')
-    const checkout = jobs.gate?.steps?.find((step) => step.uses === 'actions/checkout@v4')
+    const checkout = jobs.gate?.steps?.find((step) => step.uses === 'actions/checkout@v7')
     expect(checkout?.with?.['fetch-depth']).toBe(0)
     expect(runOf('gate', 'git fetch --tags')).not.toBe('')
     expect(jobs.gate?.outputs).toMatchObject({
@@ -81,8 +81,8 @@ describe('release workflow', () => {
 
   it('installs the pinned pnpm dependencies before the gate runs either release script', () => {
     const steps = jobs.gate?.steps ?? []
-    const pnpmIndex = steps.findIndex((step) => step.uses === 'pnpm/action-setup@v4')
-    const nodeIndex = steps.findIndex((step) => step.uses === 'actions/setup-node@v4')
+    const pnpmIndex = steps.findIndex((step) => step.uses === 'pnpm/action-setup@v6')
+    const nodeIndex = steps.findIndex((step) => step.uses === 'actions/setup-node@v7')
     const installIndex = steps.findIndex(
       (step) => step.run?.trim() === 'pnpm install --frozen-lockfile',
     )
@@ -134,7 +134,7 @@ describe('release workflow', () => {
     expect(jobs['close-issues']?.if).toContain("needs.gate.outputs.resume_stage == 'close-issues'")
     expect(jobs['close-issues']?.if).toContain("needs.gate.outputs.closeout_completed != 'true'")
     for (const job of ['publish', 'release', 'close-issues']) {
-      const checkout = jobs[job]?.steps?.find((step) => step.uses === 'actions/checkout@v4')
+      const checkout = jobs[job]?.steps?.find((step) => step.uses === 'actions/checkout@v7')
       expect(checkout?.with?.ref).toBe('${{ needs.gate.outputs.release_sha }}')
     }
   })
@@ -143,15 +143,15 @@ describe('release workflow', () => {
     const resolved =
       "${{ github.event_name == 'workflow_dispatch' && inputs.resume_sha != '' && inputs.resume_sha || github.sha }}"
     for (const job of ['versions', 'validate', 'gate']) {
-      const checkout = jobs[job]?.steps?.find((step) => step.uses === 'actions/checkout@v4')
+      const checkout = jobs[job]?.steps?.find((step) => step.uses === 'actions/checkout@v7')
       expect(checkout?.with?.ref).toBe(resolved)
     }
     for (const job of ['publish', 'release', 'close-issues']) {
-      const checkout = jobs[job]?.steps?.find((step) => step.uses === 'actions/checkout@v4')
+      const checkout = jobs[job]?.steps?.find((step) => step.uses === 'actions/checkout@v7')
       expect(checkout?.with?.ref).toBe('${{ needs.gate.outputs.release_sha }}')
     }
     const versionsCheckout = jobs.versions?.steps?.find(
-      (step) => step.uses === 'actions/checkout@v4',
+      (step) => step.uses === 'actions/checkout@v7',
     )
     expect(versionsCheckout?.with?.['fetch-depth']).toBe(0)
     expect(runOf('gate', 'git fetch --tags')).toMatch(/origin\s+main/u)
@@ -163,7 +163,7 @@ describe('release workflow', () => {
     expect(runOf('publish', 'pnpm build')).toBe('')
     expect(runOf('publish', 'git diff --exit-code')).toBe('')
     expect(runOf('publish', 'workflows:parity')).toBe('')
-    expect(jobs.publish?.steps?.some((step) => step.uses === 'actions/deploy-pages@v4')).toBe(true)
+    expect(jobs.publish?.steps?.some((step) => step.uses === 'actions/deploy-pages@v5')).toBe(true)
   })
 
   it('reuses the single Pages artifact, waits for visibility, and deploys last without artifact writes', () => {
@@ -176,10 +176,10 @@ describe('release workflow', () => {
     const steps = jobs.publish?.steps ?? []
     const indexOf = (predicate: (step: Step) => boolean): number => steps.findIndex(predicate)
     const selectIndex = indexOf((step) => step.run?.includes('pages-artifact.ts select') === true)
-    const uploadIndex = indexOf((step) => step.uses === 'actions/upload-pages-artifact@v3')
+    const uploadIndex = indexOf((step) => step.uses === 'actions/upload-pages-artifact@v5')
     const waitIndex = indexOf((step) => step.run?.includes('pages-artifact.ts wait') === true)
-    const configureIndex = indexOf((step) => step.uses === 'actions/configure-pages@v5')
-    const deployIndex = indexOf((step) => step.uses === 'actions/deploy-pages@v4')
+    const configureIndex = indexOf((step) => step.uses === 'actions/configure-pages@v6')
+    const deployIndex = indexOf((step) => step.uses === 'actions/deploy-pages@v5')
     expect(selectIndex).toBeGreaterThanOrEqual(0)
     expect(selectIndex).toBeLessThan(uploadIndex)
     expect(uploadIndex).toBeLessThan(waitIndex)
@@ -240,7 +240,7 @@ describe('release workflow', () => {
       statuses: 'write',
     })
     const checkout = jobs['close-issues']?.steps?.find(
-      (step) => step.uses === 'actions/checkout@v4',
+      (step) => step.uses === 'actions/checkout@v7',
     )
     expect(checkout?.with?.['fetch-depth']).toBe(0)
     const close = jobs['close-issues']?.steps?.find(

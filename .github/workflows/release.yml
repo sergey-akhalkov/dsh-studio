@@ -31,18 +31,18 @@ jobs:
       skip_tests: ${{ steps.policy.outputs.skip_tests }}
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.resume_sha != '' && inputs.resume_sha || github.sha }}
 
       - name: Install pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: 11.28.5
 
       - name: Install Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: pnpm
@@ -80,7 +80,7 @@ jobs:
         dsh: ${{ fromJSON(needs.versions.outputs.versions) }}
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.resume_sha != '' && inputs.resume_sha || github.sha }}
@@ -88,12 +88,12 @@ jobs:
       # 11.28.5: pnpm 11.9.0 can leave an install process alive after printing
       # "Done in ..." (pnpm#13617), which hung the installer exercise on CI.
       - name: Install pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: 11.28.5
 
       - name: Install Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: pnpm
@@ -182,18 +182,18 @@ jobs:
       closeout_completed: ${{ steps.check.outputs.closeout_completed }}
     steps:
       - name: Check out the pushed commit with its tags
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.resume_sha != '' && inputs.resume_sha || github.sha }}
 
       - name: Install pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: 11.28.5
 
       - name: Install Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: pnpm
@@ -234,18 +234,18 @@ jobs:
       id-token: write
     steps:
       - name: Check out the full history
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           ref: ${{ needs.gate.outputs.release_sha }}
 
       - name: Install pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: 11.28.5
 
       - name: Install Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: pnpm
@@ -270,7 +270,7 @@ jobs:
       - name: Upload Pages artifact
         id: upload
         if: steps.artifact.outputs.exists != 'true'
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: market
 
@@ -282,13 +282,13 @@ jobs:
         run: node scripts/pages-artifact.ts wait
 
       - name: Configure Pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@v6
 
       # Deployment is the last step: any earlier failure leaves the previously
       # published index in place.
       - name: Deploy to Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
 
   # The GitHub Release names the tag and its generated or tracked notes. It is created last,
   # so a failed gate or deployment publishes no Release; a rerun leaves an existing Release
@@ -306,7 +306,7 @@ jobs:
       contents: write
     steps:
       - name: Check out the release commit for the tracked release note
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.gate.outputs.release_sha }}
 
@@ -357,13 +357,13 @@ jobs:
     steps:
       # The window is previous tag .. tag, so the planner needs the tag history.
       - name: Check out the pushed commit with its tags
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           ref: ${{ needs.gate.outputs.release_sha }}
 
       - name: Install Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
 
