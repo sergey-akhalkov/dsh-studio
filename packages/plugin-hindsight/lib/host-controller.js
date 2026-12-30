@@ -1275,6 +1275,7 @@ export class HindsightHostController {
             };
         }
         await this.activationAdapter?.close();
+        this.activationServiceLast = undefined;
         const runtimeEnv = await this.runtimeEnvironment(settings);
         this.activationAdapter = new HostHindsightActivationRuntime({
             rootDir: this.dataRoot,
@@ -1313,6 +1314,7 @@ export class HindsightHostController {
             log: this.log,
         });
         const result = await bootstrap.bootstrap();
+        this.activationServiceLast = bootstrap.latestActivationService;
         if (result.activation !== undefined) {
             this.activationResult = result.activation;
             this.runtimeReady = result.status === 'ready';
@@ -1514,10 +1516,15 @@ export class HindsightHostController {
             return;
         this.stopBackupTimer();
         this.backupTimer = setInterval(() => {
-            void this.runBackup();
+            void this.runScheduledBackup();
         }, intervalMs);
         this.backupTimer.unref?.();
         this.backupTimerKey = key;
+    }
+    async runScheduledBackup() {
+        await this.withTransition(async () => {
+            await this.runBackup();
+        });
     }
     /** Start the gateway, write effective config, and create workflow/routes. */
     async prepare() {

@@ -765,6 +765,80 @@ describe('plugin-hindsight Host entry', () => {
     }
   })
 
+  it('serializes scheduled backup with runtime transitions and dispose', async () => {
+    const root = tempDir()
+    const cluster = fakeCluster({ settings: VALID_SETTINGS })
+    cluster.state.owners = {
+      'memory-writer': { ownerNodeId: 'pc-1', generation: 1, mode: 'normal' },
+    }
+    const { ctx, disposers } = fakeContext({ remoteAgentsCluster: cluster.service })
+    const controller = new HindsightHostController(ctx, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_125,
+      backupIntervalMs: 1000,
+      autoStartRuntime: false,
+    })
+    await controller.prepare()
+    vi.useFakeTimers()
+    try {
+      const raw = controller as unknown as {
+        startBackupTimer(settings: typeof VALID_SETTINGS): void
+        runBackup(): Promise<unknown>
+        syncLifecycle(): Promise<void>
+        activateClusterIfPossible(): Promise<unknown>
+        activationAdapter?: unknown
+        backupTimer?: unknown
+        runtimeReady: boolean
+        gatewayAdmitted: boolean
+      }
+      let releaseBackup!: () => void
+      let backupStarted!: () => void
+      const started = new Promise<void>((resolvePromise) => {
+        backupStarted = resolvePromise
+      })
+      const release = new Promise<void>((resolvePromise) => {
+        releaseBackup = resolvePromise
+      })
+      let backups = 0
+      raw.runBackup = async () => {
+        backups += 1
+        backupStarted()
+        await release
+        return { ok: true, remoteDurable: true }
+      }
+      const activate = vi.fn(async () => ({ status: 'ready' }))
+      raw.activateClusterIfPossible = activate
+      raw.startBackupTimer(VALID_SETTINGS)
+      await vi.advanceTimersByTimeAsync(1000)
+      await started
+      cluster.setSettings({
+        ...VALID_SETTINGS,
+        llm: { provider: 'deepseek', model: 'pending-change' },
+      })
+      const lifecycle = raw.syncLifecycle()
+      let disposeFinished = false
+      const disposing = controller.dispose().then(() => {
+        disposeFinished = true
+      })
+      await Promise.resolve()
+      expect(disposeFinished).toBe(false)
+      releaseBackup()
+      await Promise.all([lifecycle, disposing])
+      expect(backups).toBe(1)
+      expect(activate).not.toHaveBeenCalled()
+      expect(disposeFinished).toBe(true)
+      expect(raw.activationAdapter).toBeUndefined()
+      expect(raw.backupTimer).toBeUndefined()
+      expect(raw.runtimeReady).toBe(false)
+      expect(raw.gatewayAdmitted).toBe(false)
+    } finally {
+      vi.useRealTimers()
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
+    }
+  })
+
   it('selects and backs up a new runtime candidate, refuses failed activation, and rolls back after standalone start failure', async () => {
     const root = tempDir()
     const calls: string[] = []
@@ -1756,6 +1830,213 @@ describe('plugin-hindsight Host entry', () => {
         await controller.dispose()
         for (const dispose of disposers) dispose()
       }
+    }
+  })
+
+  it('keeps the bootstrap activation service for late webhook delivery without restarting memory', async () => {
+    const root = tempDir()
+    const cluster = fakeCluster({ settings: VALID_SETTINGS })
+    cluster.state.owners = {
+      'memory-writer': { ownerNodeId: 'pc-1', generation: 1, mode: 'normal' },
+    }
+    const { ctx, disposers, credentials } = fakeContext({
+      remoteAgentsCluster: cluster.service,
+    })
+    const controller = new HindsightHostController(ctx, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_126,
+      autoStartRuntime: false,
+    })
+    await controller.prepare()
+    credentials.records.set(secretCredentialKey('hindsight-memory/llm-api-key'), {
+      kind: 'api-key',
+      key: 'sentinel-llm',
+    })
+    credentials.records.set(secretCredentialKey('hindsight-memory/git-access-token'), {
+      kind: 'api-key',
+      key: 'sentinel-git',
+    })
+    const encoder = new TextEncoder()
+    const sidecarRecords = new Map<string, unknown>()
+    const buildSidecar = new WebhookDeliverySidecar({
+      async readRecord(key) {
+        return sidecarRecords.get(key) as never
+      },
+      async modifyRecord(key, mutate) {
+        const next = await mutate(sidecarRecords.get(key) as never)
+        if (next === undefined) sidecarRecords.delete(key)
+        else sidecarRecords.set(key, JSON.parse(JSON.stringify(next)) as unknown)
+        return next
+      },
+    })
+    const webhookRow = {
+      id: 'wh-1',
+      bank_id: 'bank-1',
+      url: 'https://hooks.example.test/hook?token=sentinel-webhook-query',
+      secret: 'sentinel-webhook-signing',
+      event_types: ['retain.completed'],
+      enabled: true,
+      http_config: {
+        method: 'POST',
+        timeout_seconds: 30,
+        headers: { Authorization: 'Bearer sentinel-webhook-auth' },
+        params: {},
+      },
+      created_at: '2026-12-30T09:00:00Z',
+      updated_at: '2026-12-30T09:05:00Z',
+    }
+    const archive = new Map<string, Uint8Array>([
+      [
+        'manifest.json',
+        encoder.encode(
+          JSON.stringify({
+            schema_version: 1,
+            source_bank_id: 'bank-1',
+            exported_at: '2026-12-30T10:00:00Z',
+            archive_type: 'bank',
+            document_count: 1,
+            fact_count: 0,
+            observation_count: 0,
+            mental_model_count: 0,
+            knowledge_page_count: 0,
+            directive_count: 0,
+            webhook_count: 1,
+            attachment_count: 0,
+            operation_count: 0,
+            includes_history: true,
+            scope: { data: true, bank_config: true, history: true },
+          }),
+        ),
+      ],
+      [
+        'documents/000000.json',
+        encoder.encode(JSON.stringify({ id: 'doc-1', original_text: 'memory' })),
+      ],
+      ['webhooks.json', encoder.encode(JSON.stringify([webhookRow]))],
+      ['banks.json', encoder.encode(JSON.stringify([{ bank_id: 'bank-1' }]))],
+      ['history/audit_log.json', encoder.encode('[]')],
+      ['history/llm_requests.json', encoder.encode('[]')],
+      ['data/async_operations.json', encoder.encode('[]')],
+    ])
+    const sanitized = await sanitizeTransferBackup({
+      entries: archive,
+      bankId: 'bank-1',
+      clusterId: 'home',
+      sidecar: buildSidecar,
+    })
+    const built = buildGeneration({
+      banks: [{ bankId: 'bank-1', sanitized }],
+      writerNodeId: 'pc-1',
+      writerGeneration: 1,
+    })
+    const webhookMeta = built.manifest.banks[0]?.webhooks[0]
+    if (webhookMeta === undefined) throw new Error('missing webhook metadata')
+    const createdWebhooks: string[] = []
+    const webhookApi = {
+      async createWebhook(bankId: string, _input: unknown) {
+        createdWebhooks.push(bankId)
+        return { id: 'api-wh-1' }
+      },
+      async updateWebhook() {
+        return { id: 'api-wh-1' }
+      },
+    }
+    const mirror = {
+      async sync() {
+        return { updated: true, commit: 'remote-commit', manifest: built.manifest }
+      },
+      async readCurrent() {
+        return { commit: 'remote-commit', files: built.files, manifest: built.manifest }
+      },
+    }
+    const publisher = {
+      async listPendingGenerations() {
+        return []
+      },
+      async publishStaged() {
+        return { status: 'unchanged', attempts: 1 }
+      },
+    }
+    const prototype = HostHindsightActivationRuntime.prototype as unknown as Record<string, unknown>
+    const original = {
+      startClosed: prototype.startClosed,
+      importBank: prototype.importBank,
+      finishRestore: prototype.finishRestore,
+      verifyComposition: prototype.verifyComposition,
+      openGateway: prototype.openGateway,
+      enableExportPush: prototype.enableExportPush,
+      close: prototype.close,
+    }
+    let importedBanks = 0
+    prototype.startClosed = async () => {}
+    prototype.importBank = async () => {
+      importedBanks += 1
+    }
+    prototype.finishRestore = async () => {}
+    prototype.verifyComposition = async () => ({ ok: true })
+    prototype.openGateway = async function (this: {
+      options?: { onGatewayOpened?: () => void }
+    }) {
+      this.options?.onGatewayOpened?.()
+    }
+    prototype.enableExportPush = async () => {}
+    prototype.close = async function (this: { options?: { onGatewayClosed?: () => void } }) {
+      this.options?.onGatewayClosed?.()
+    }
+    try {
+      const raw = controller as unknown as {
+        ensureRuntimeDirectory(): Promise<string>
+        clusterDeps(settings: typeof VALID_SETTINGS): Promise<unknown>
+        initializeCluster(
+          settings: typeof VALID_SETTINGS,
+          expectedRevision: number,
+          proof: unknown,
+        ): Promise<{ status: string; restored?: boolean }>
+        activationServiceLast?: { rehydrateWebhooks(): Promise<Array<{ status: string }>> }
+        sidecar: {
+          update(
+            mutate: (current: {
+              version: 1
+              deliveries: Record<string, unknown>
+              redactionRegistry: string[]
+            }) => unknown,
+          ): Promise<unknown>
+        }
+      }
+      raw.ensureRuntimeDirectory = async () => join(root, 'runtime', 'runtimes', 'fake')
+      raw.clusterDeps = async () => ({ mirror, publisher, webhookApi }) as never
+      const stale = { rehydrateWebhooks: async () => [] }
+      raw.activationServiceLast = stale
+      const result = await raw.initializeCluster(VALID_SETTINGS, 0, undefined)
+      expect(result.status, JSON.stringify(result)).toBe('ready')
+      expect(result.restored).toBe(true)
+      expect(raw.activationServiceLast).toBeDefined()
+      expect(raw.activationServiceLast).not.toBe(stale)
+      await raw.sidecar.update((current) => ({
+        version: 1,
+        deliveries: {
+          ...current.deliveries,
+          [webhookMeta.deliveryRef]: {
+            deliveryRef: webhookMeta.deliveryRef,
+            clusterId: 'home',
+            bankId: 'bank-1',
+            webhookId: webhookMeta.id,
+            url: webhookRow.url,
+            secret: webhookRow.secret,
+            httpConfig: webhookRow.http_config,
+          },
+        },
+        redactionRegistry: current.redactionRegistry,
+      }))
+      const diagnostics = await raw.activationServiceLast?.rehydrateWebhooks()
+      expect(diagnostics).toEqual([expect.objectContaining({ status: 'attached' })])
+      expect(createdWebhooks).toEqual(['bank-1'])
+      expect(importedBanks).toBe(1)
+    } finally {
+      Object.assign(prototype, original)
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
     }
   })
 

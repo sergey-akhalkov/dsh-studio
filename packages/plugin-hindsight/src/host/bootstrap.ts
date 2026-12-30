@@ -100,13 +100,19 @@ function blocked(
 
 export class HindsightBootstrapService {
   private readonly options: HindsightBootstrapOptions
+  private latestService: HindsightActivationService | undefined
 
   constructor(options: HindsightBootstrapOptions) {
     this.options = options
   }
 
+  /** Service used by the most recent activation inside this bootstrap instance. */
+  get latestActivationService(): HindsightActivationService | undefined {
+    return this.latestService
+  }
+
   private activationService(): HindsightActivationService {
-    return new HindsightActivationService({
+    const service = new HindsightActivationService({
       clusterId: this.options.clusterId,
       nodeId: this.options.nodeId,
       writerGeneration: this.options.writerGeneration,
@@ -133,6 +139,8 @@ export class HindsightBootstrapService {
         ? {}
         : { resolveCommonAncestor: this.options.resolveCommonAncestor }),
     })
+    this.latestService = service
+    return service
   }
 
   private mapActivationBlock(

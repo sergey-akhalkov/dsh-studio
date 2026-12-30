@@ -8,11 +8,16 @@ function blocked(code, reason, partial = {}) {
 }
 export class HindsightBootstrapService {
     options;
+    latestService;
     constructor(options) {
         this.options = options;
     }
+    /** Service used by the most recent activation inside this bootstrap instance. */
+    get latestActivationService() {
+        return this.latestService;
+    }
     activationService() {
-        return new HindsightActivationService({
+        const service = new HindsightActivationService({
             clusterId: this.options.clusterId,
             nodeId: this.options.nodeId,
             writerGeneration: this.options.writerGeneration,
@@ -39,6 +44,8 @@ export class HindsightBootstrapService {
                 ? {}
                 : { resolveCommonAncestor: this.options.resolveCommonAncestor }),
         });
+        this.latestService = service;
+        return service;
     }
     mapActivationBlock(result, partial = {}) {
         const code = (result.code ?? 'snapshot-missing');

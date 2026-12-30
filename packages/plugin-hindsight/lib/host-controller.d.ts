@@ -119,6 +119,7 @@ export declare class HindsightHostController {
     private noteActivatedManifest;
     private stopBackupTimer;
     private startBackupTimer;
+    private runScheduledBackup;
     /** Start the gateway, write effective config, and create workflow/routes. */
     prepare(): Promise<{
         gatewayUrl: string;

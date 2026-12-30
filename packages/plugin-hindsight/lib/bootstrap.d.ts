@@ -1,4 +1,4 @@
-import { type ActivationRequiredReadiness, type ActivationResult, type ActivationRuntime, type HindsightActivationOptions, type HindsightWebhookApi, type OperationHistoryStore } from './activation.js';
+import { type ActivationRequiredReadiness, type ActivationResult, type ActivationRuntime, type HindsightActivationOptions, HindsightActivationService, type HindsightWebhookApi, type OperationHistoryStore } from './activation.js';
 import { type FollowerMirror, type GenerationManifest, type GenerationPublisher } from './export-generations.js';
 import type { WebhookDeliverySidecar } from './webhook-delivery-sidecar.js';
 export type BootstrapTrigger = 'owner-explicit' | 'activation' | 'failover' | 'emergency' | 'restart' | 'automatic';
@@ -43,7 +43,10 @@ export interface HindsightBootstrapOptions {
 }
 export declare class HindsightBootstrapService {
     private readonly options;
+    private latestService;
     constructor(options: HindsightBootstrapOptions);
+    /** Service used by the most recent activation inside this bootstrap instance. */
+    get latestActivationService(): HindsightActivationService | undefined;
     private activationService;
     private mapActivationBlock;
     /**
