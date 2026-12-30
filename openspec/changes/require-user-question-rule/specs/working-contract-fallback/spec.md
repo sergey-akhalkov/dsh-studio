@@ -4,21 +4,22 @@
 
 ### Requirement: Universal decision-question rule
 
-The always-on section SHALL require decision questions to use `ask_user_question` when callable, with a self-contained card, verified realistic options and benefit/cost descriptions, a recommended first option with `(Recommended)` and rationale, no invented choices, and no consent from unsubmitted preselection, skip or pending; without the tool it SHALL require the same structure as text.
+The always-on section SHALL require decision questions to use `ask_user_question` when callable, with a self-contained card, one focused question, verified options and grounded recommendation only when supported, no invented choices, and no answer or consent from unsubmitted preselection, skip or pending; without the tool it SHALL require the same structure as text.
 
 #### Scenario: Decision uses native card
 
-- **WHEN** a user decision, preference or missing fact needs an answer and `ask_user_question` is callable
+- **WHEN** a decision question has real verified options and `ask_user_question` is callable
 - **THEN** the guidance requires calling the tool instead of writing the question as ordinary chat text
-- **AND** the card contains the question and recommendation rationale, usually 2–3 realistic verified options with each option's benefit and cost, the recommended option first with `(Recommended)`, `multi_select` only for combinable choices, and free text for an unlisted choice
+- **AND** the card is self-contained and asks one focused question (or a user-requested batch)
+- **AND** the card offers usually 2–3 verified options with each option's benefit and cost, puts a grounded recommendation first with `(Recommended)` and its rationale, uses `multi_select` only for combinable choices, and lets free text cover an unlisted answer
 
-#### Scenario: Unknown facts have no invented choices
+#### Scenario: Open-ended or ungrounded question
 
-- **WHEN** an option or recommendation depends on an unverified fact
-- **THEN** the guidance forbids inventing an option or recommendation
+- **WHEN** no verified options or grounded recommendation exist for a needed question
+- **THEN** the guidance allows asking through the card without options or recommendation instead of inventing them
 - **AND** it allows stating why only the user can choose
 
-#### Scenario: Preselection, skip and pending are not consent
+#### Scenario: Preselection, skip and pending are not answers
 
 - **WHEN** a recommended option starts preselected, the user skips a question, or the timed wait returns `pending`
 - **THEN** the guidance does not treat that state as an answer or consent
@@ -26,7 +27,7 @@ The always-on section SHALL require decision questions to use `ask_user_question
 #### Scenario: Tool is unavailable
 
 - **WHEN** `ask_user_question` cannot be called
-- **THEN** the guidance requires the same self-contained options, tradeoffs and recommendation as structured chat text
+- **THEN** the guidance requires the same self-contained question structure as chat text, without invented options or recommendation
 
 #### Scenario: No extra approvals
 
@@ -43,12 +44,12 @@ The always-on section SHALL require decision questions to use `ask_user_question
 
 ### Requirement: Fallback contract precedence and budget
 
-The bundle SHALL register one default-on section containing the universal decision-question rule and fallback guardrails. The question rule SHALL apply in every workflow; active workflow guidance SHALL otherwise win and remains authoritative on whether a question is allowed. The section MUST NOT include OpenSpec, Workflows, goal, checkpoint or interface rules, and its rendered text with footer MUST stay within 1,600 bytes and 400 estimated tokens.
+The bundle SHALL register one default-on section with the universal decision-question rule and fallback guardrails. The question rule SHALL apply in every workflow and govern presentation of any allowed question; active workflow guidance SHALL otherwise win and decide whether a question is allowed. The section MUST NOT include OpenSpec, Workflows, goal, checkpoint or interface rules, and its rendered text with footer MUST stay within 2,000 bytes and 500 estimated tokens.
 
 #### Scenario: OpenSpec workflow active
 
 - **WHEN** an OpenSpec skill is loaded
-- **THEN** its delivery guidance is authoritative except the universal decision-question rule still governs how a needed question is presented
+- **THEN** its delivery guidance is authoritative except the universal decision-question rule still governs the presentation of questions the workflow allows
 - **AND** the fallback guardrails add no OpenSpec procedure of their own
 
 #### Scenario: Session without an active workflow
@@ -73,7 +74,7 @@ The fallback SHALL require staying within the user's request and asking before s
 #### Scenario: Material ambiguity
 
 - **WHEN** a real choice changes scope or acceptance and cannot be verified from the workspace
-- **THEN** the fallback asks one question with verified options, each option's benefit and cost, and a recommended first option with a rationale
+- **THEN** the fallback asks one focused question and applies the universal decision-question rule, with verified options, benefit and cost, and a grounded recommendation when available
 
 #### Scenario: Claim without evidence
 

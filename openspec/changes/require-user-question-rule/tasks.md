@@ -13,20 +13,24 @@
 `packages/plugin-working-principles/locale/en.json`
 
 - [ ] 1.1 Add failing assertions in `prompt.test.ts`, `budget.test.ts`, and `skill-provider.test.ts`
-  for the universal question rule, its options with benefit/cost and `(Recommended)` rationale,
-  non-consent, no invented choices, text fallback, no extra approvals, universal precedence, the
-  raw 1,460-byte cap, the rendered 1,600-byte/400-token cap, and the updated opt-out behavior. Run
+  for the explicit precedence line, universal scope, one focused question or user-requested batch,
+  options with benefit/cost, grounded `(Recommended)` recommendation and rationale, `multi_select`
+  only for combinable choices, free text for unlisted choices, open-ended or ungrounded questions
+  without invented options or recommendation, pending/skip/preselection non-consent, text fallback,
+  no extra approvals, the raw 1,860-byte cap, the rendered 2,000-byte/500-token cap, and the updated
+  opt-out behavior. Run
   `pnpm exec vitest run packages/plugin-working-principles/test/prompt.test.ts packages/plugin-working-principles/test/budget.test.ts packages/plugin-working-principles/test/skill-provider.test.ts`
   and expect RED.
-- [ ] 1.2 Replace the question line in `assets/working-principles/contract.md` with the universal
-  bullet and update the plugin descriptions in `package.json` and `locale/en.json`; rerun the same
-  three suites until GREEN and keep the measured rendered section within budget. After GREEN, run a
-  bounded task-scoped simplification pass over the changed guidance, metadata and tests, keep
+- [ ] 1.2 Replace the first line and question line in `assets/working-principles/contract.md` with
+  the precedence line and universal bullet, and update the plugin descriptions in `package.json`
+  and `locale/en.json`; rerun the same three suites until GREEN and keep the measured rendered
+  section within the owner-approved 2,000-byte/500-token budget. After GREEN, run a bounded
+  task-scoped simplification pass over the changed guidance, metadata and tests, keep
   behavior/contracts/tests, and record the result or "no safe task-scoped simplification" in the
   task progress note without adding an artifact.
-- [ ] 1.3 Lane review — a fresh read-only reviewer checks tasks 1.1–1.2 against the delta spec and
-  design, confirms the universal rule wording, option trade-offs and recommendation marker, budget,
-  metadata and test evidence, and records PASS or blockers in
+- [ ] 1.3 Lane review — a fresh read-only reviewer checks tasks 1.1–1.2 against the delta specs and
+  design, confirms the precedence wording, universal rule conditions, marker, budget, metadata and
+  test evidence, and records PASS or blockers in
   `openspec/changes/require-user-question-rule/reviews/lane-1.md`.
 
 ## 2. Generated outputs, verification and delivery
@@ -53,11 +57,14 @@
   files; verify `pnpm build` leaves no diff; record exact results in
   `openspec/changes/require-user-question-rule/reviews/full-gate.md`.
 - [ ] 2.6 Integration review — a fresh read-only reviewer checks the combined tree and conformance
-  matrix against the delta spec, design, tests and final evidence, and records PASS or blockers in
+  matrix against the delta specs, design, tests and final evidence, and records PASS or blockers in
   `openspec/changes/require-user-question-rule/reviews/integration-review.md`.
-- [ ] 2.7 GIF evidence — this change has no visible runtime behavior; record that a GIF is not
-  applicable in `openspec/changes/require-user-question-rule/reviews/gif-evidence.md`.
+- [ ] 2.7 GIF evidence — this change has no UI code changes; the owner explicitly accepted the
+  existing DSH question card as the UX reference and waived new journey variants and GIF
+  (recorded in `design.md`). Record that a GIF is not applicable in
+  `openspec/changes/require-user-question-rule/reviews/gif-evidence.md`.
 - [ ] 2.8 PR — after owner authorization for publication, fetch the target branch, merge or rebase
-  it into the working branch, resolve conflicts, rerun affected checks and integration review when
-  the base changed, push and open the PR with the change link, review records and gate results;
-  confirm it is mergeable with no conflicts and leave merging to the owner.
+  it into the working branch, resolve conflicts, rerun the full gate and integration review (and
+  refresh the affected lane review) when code or the base changed, push and open the PR with the
+  change link, review records and gate results; confirm it is mergeable with no conflicts and leave
+  merging to the owner.

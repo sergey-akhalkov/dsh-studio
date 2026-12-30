@@ -9,9 +9,26 @@ Current verified state:
 - `@dsh-studio/plugin-working-principles` registers one default-on system-prompt section, `dsh-studio:working-principles`, at order 110. `alwaysOn: false` omits that section while keeping `verify-change`.
 - Its asset `assets/working-principles/contract.md` is 1,198 bytes; the footer adds 138 bytes, so the rendered section is 1,336 bytes against the documented 1,600-byte and 400-token limit.
 - The existing line `On material ambiguity ask one options question, recommended first, costs; verify facts.` is 89 bytes. The contract declares itself fallback-only; active workflow guidance wins.
-- DSH `ask_user_question` is available to root agents and accepts `question`, `header`, options with `label` and `description`, and `multi_select`. The Web card renders descriptions, free text and skip, parses `(Recommended)` and its Chinese equivalent, preselects a recommended first option, and requires submission. Timed waits use 300 seconds in setup and return `pending` on expiry.
-- The tool schema has no recommendation-detail field; the rationale must fit in `question`, and each option `description` is a one-sentence tradeoff.
 - `explore-context.md` and `delivery-guidance.md` reach different subsets of workflows. After the owner's choice, the Explore-only draft is replaced by this universal rule; neither file is changed here.
+
+### Platform evidence (DSH 0.4.0-rc.1)
+
+The mechanism is verified against the installed runtime packages, read without modifying them:
+
+- `@deepseek-ai/dsh-tool-ask-user@0.4.0-rc.1` `src/index.ts` and `src/timed.ts`: `ask_user_question` accepts `id`, `question`, `header`, `options[{label, description}]`, `multi_select` and `timeout`; the schema imposes no maximum option count. The description tells the model to put a recommended option first with `(Recommended)`, describes a skipped answer, and says a timed `pending` result is not an answer.
+- `@deepseek-ai/dsh-user-questions@0.4.0-rc.1` `src/types.ts`: single-select `custom` replaces the selected label; multi-select `custom` may supplement selections; a skipped item has empty `selected` and no `custom`. The service type has an optional `detail` field, but the tool schema does not expose it, so the recommendation rationale must fit in `question`.
+- `@deepseek-ai/dsh-client-ui-user-questions@0.4.0-rc.1` `src/client/QuestionComposer.tsx`: `parseRecommendedLabel` recognizes `(Recommended)` and `(推荐)`; `recommendedOptions` preselects the marked first single-select option or marked multi-select options; the Web card renders descriptions, accepts free text and skip, requires submission, and shows a timed countdown. Its README documents these states.
+- `packages/plugin-question-timeout/src/host/index.ts` derives the timed ask-user row; `packages/setup/defaults.yml` sets the foreground wait to 300 seconds.
+
+Unresolved assumption: live model compliance with prompt text cannot be proven by repository tests; a manual smoke check is still required. No missing platform capability was found.
+
+## Owner decisions
+
+Recorded from the session's DSH `ask_user_question` card answers on 2026-12-30:
+
+- **Scope:** the owner selected the option to replace the Explore-only draft with the general always-on `working-principles` contract.
+- **UX reference:** the owner selected the option to accept the existing DSH question card as the approved reference, with no new journey variants or GIF for this guidance-only change. The existing shipped card is the reference; no UI code changes.
+- **Budget:** the owner selected raising the working-principles rendered budget from 1,600 bytes and 400 estimated tokens to 2,000 bytes and 500 estimated tokens.
 
 ## Goals / Non-Goals
 
@@ -19,11 +36,11 @@ Current verified state:
 
 - Give the owner options, consequences and a grounded recommendation whenever a necessary question offers choices, in every workflow.
 - Deliver the rule through the existing always-on section, with one source of truth and no duplicated rules in individual workflows.
-- Keep the rule within the existing rendered budget.
+- Express precedence and open-ended cases explicitly in the delivered text and keep it within the owner-approved budget.
 
 **Non-Goals:**
 
-- No runtime enforcement, new tool, UI change or upstream DSH change.
+- No runtime enforcement, new tool, UI design change or upstream DSH change.
 - No new plugin or second always-on section.
 - No change to OpenSpec Explore, Propose, Update, Apply, Sync or Archive guidance.
 - No requirement to ask additional questions or obtain extra approvals for already-authorized work.
@@ -35,49 +52,53 @@ Current verified state:
 
 `plugin-working-principles` already delivers an always-on section to every session with the row active. Updating its question line costs no new wiring and reaches ordinary sessions and active workflows. A short rule in Explore only would leave the reported gap elsewhere; duplicating the rule across every workflow would drift; a new plugin or second section is unnecessary for one paragraph.
 
-The contract is explicitly a fallback today, so the universal clause must be named as such rather than silently hoping workflows read it. Active workflow guidance remains authoritative when it forbids asking the user; otherwise the rule governs any question that is actually needed.
+### D2. State precedence and open cases in the delivered text
 
-### D2. Separate the universal rule from fallback precedence
+The first line becomes:
 
-The contract starts with `Active workflow guidance wins; fallback.` The new bullet begins `Decision questions (all workflows)` and is referenced by the updated `working-contract-fallback` requirements as the universal exception to fallback precedence. The remaining scope, evidence, worktree, blocker, goal and Telegram rules stay fallback only.
+```text
+Active workflow guidance wins; fallback, except the decision-question rule below applies in every workflow and governs presentation when a question is allowed.
+```
 
-The `alwaysOn: false` requirement is updated to remove the whole section, including the universal rule, while preserving `verify-change`. The footer remains the suspension notice.
+The delivered bullet itself now states that the active workflow decides whether a question is allowed and that the universal rule governs presentation. The design does not rely on an unstated exception.
+
+When no verified options exist, the question is asked through the card without options; when no grounded recommendation exists, the recommendation is omitted and why the user must choose is stated. A free-text answer can cover an unlisted option. No option or recommendation is invented.
 
 ### D3. Define the rule contents and markers
 
 The replacement bullet is:
 
 ```text
-- Decision questions (all workflows): use `ask_user_question` when callable; self-contained card, usually 2–3 verified options with benefit/cost, recommended first `(Recommended)` with rationale; invent no choices or recommendation; unsubmitted preselection/skip/pending is not consent; same structure in text if unavailable; no new approvals.
+- Decision questions: use `ask_user_question` when callable; self-contained card, one focused question (or user-requested batch). For real options, list usually 2–3 verified options with benefit/cost, put a grounded recommendation first with `(Recommended)` and rationale, use `multi_select` only for combinable choices, and let free text cover unlisted choices; if options or a recommendation are not grounded, ask without them and invent neither. Unsubmitted preselection, skip or `pending` is not an answer or consent. Text fallback uses the same structure; no new approvals.
 ```
 
 - `(Recommended)` stays English because the installed Web client recognizes that marker and its Chinese equivalent, not a localized Russian marker.
 - Recommendation rationale lives in `question` because the installed tool schema exposes no separate detail field; each option description carries its benefit and cost.
-- The rule names native cards when callable and preserves the same content as text when unavailable.
+- `multi_select` is limited to combinable choices, one focused question is preserved unless the user asked for a batch, and `pending` is explicitly not an answer.
 - The final clause prevents the rule from turning already-authorized technical choices into approval gates.
 
-### D4. Fit the existing budget without changing the limit
+### D4. Use the owner-approved budget and update both budget specifications
 
-Replace the 89-byte question line with the 345-byte rule. The raw contract becomes 1,454 bytes; with the 138-byte footer the rendered section is 1,592 bytes (398 estimated tokens), within 1,600 bytes and 400 tokens.
+Replace the old first line (40 bytes) and question line (89 bytes) with the new precedence line and 580-byte rule. The raw contract becomes 1,808 bytes; with the 138-byte footer the rendered section is 1,946 bytes (486.5 estimated tokens), within the owner-approved 2,000 bytes and 500 tokens.
 
-- Keep the `session-guidance` and `working-contract-fallback` rendered budget unchanged.
-- Raise the raw-contract test cap in `budget.test.ts` from 1,200 to 1,460 bytes and keep the rendered 1,600-byte check in `skill-provider.test.ts`.
+- Update both `working-contract-fallback` and `session-guidance` requirements to document the 2,000-byte/500-token budget.
+- Raise the raw-contract test cap in `budget.test.ts` from 1,200 to 1,860 bytes and the rendered check in `skill-provider.test.ts` from 1,600 to 2,000 bytes.
 - Update `package.json` and `locale/en.json` descriptions to mention the universal decision-question rule alongside the fallback contract.
 - Regenerate the setup-vendored package with `pnpm gen`.
 
 ### D5. Verify the delivered text and budget
 
-Update `prompt.test.ts`, `budget.test.ts` and `skill-provider.test.ts` to assert the new wording, the universal scope, the non-consent and no-extra-approval clauses, the raw and rendered budgets, and the existing opt-out behavior. No runtime file changes are planned.
+Update `prompt.test.ts`, `budget.test.ts` and `skill-provider.test.ts` to assert the explicit precedence line, universal scope, options with benefit/cost and `(Recommended)` rationale, one focused question, `multi_select` restriction, open-ended/ungrounded questions without invented choices, non-consent, text fallback, no extra approvals, raw 1,860-byte cap, rendered 2,000-byte/500-token cap and opt-out behavior. No runtime source changes are planned.
 
 ## Risks / Trade-offs
 
 - **Prompt-only compliance** → The rule is explicit in the always-on section; a live session in ordinary work, Explore and another active workflow is still required. A stronger guarantee would need a DSH mechanism outside this change.
 - **Standalone OpenSpec or disabled general guidance** → A standalone `plugin-openspec` install without `plugin-working-principles`, `alwaysOn: false`, or `stop working principles` does not receive the rule. This is the cost of one centralized source; direct plugin packaging is unchanged.
-- **Tight budget** → Only 8 bytes remain under the rendered limit; any future edit must trim or justify a budget change. Tests report measured sizes.
+- **Budget growth** → The owner approved +400 bytes/+100 tokens per session; 1,946/2,000 bytes and 486.5/500 tokens leave limited headroom. Tests report measured sizes.
 - **Over-asking** → The rule applies only to decision questions that are needed and explicitly adds no approvals; it does not require confirming routine technical choices.
 - **Long cards** → Usually 2–3 options with one-sentence benefit/cost descriptions and a short rationale keep the card compact.
-- **Timed wait** → A 300-second timeout returns `pending`; the rule states it is not consent and the card stays answerable.
+- **Timed wait** → A 300-second timeout returns `pending`; the rule states it is not an answer or consent and the card stays answerable.
 
 ## Migration Plan
 
-No data or API migration. The updated asset ships in the plugin release and the setup-vendored copy is regenerated. Rollback restores the previous contract text only.
+No data or API migration. The updated asset ships in the plugin release and the setup-vendored copy is regenerated. Rollback restores the previous contract text and budget numbers only. The owner-approved UX reference exception and budget choice are recorded above; no prototype or GIF is produced for this change.
