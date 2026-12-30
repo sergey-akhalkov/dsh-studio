@@ -738,7 +738,7 @@ export class GoalLoopRuntime {
       existing.classified = true
       this.cancelClassification(existing)
       this.cancel(existing)
-      if (continuation.recoverable || !continuation.present) this.arm(agent, 0)
+      this.armContinuation(agent, existing, continuation)
       return
     }
     const state: Memory = {
@@ -770,7 +770,7 @@ export class GoalLoopRuntime {
     this.states.set(agent.id, state)
     if (continuation !== undefined) {
       this.applyContinuation(state, continuation)
-      if (continuation.recoverable || !continuation.present) this.arm(agent, 0)
+      this.armContinuation(agent, state, continuation)
       return
     }
     void this.initializeClassification(agent, state)
@@ -782,9 +782,18 @@ export class GoalLoopRuntime {
       return
     }
     state.technical = continuation.phase === 'paused' && continuation.recoverable
+    if (state.technical) state.failures = Math.max(1, state.failures)
     state.ownerStopped =
       continuation.reason === 'owner-stopped' || continuation.reason === 'owner-paused'
     state.technicalPauseExpected = false
+  }
+
+  private armContinuation(agent: Agent, state: Memory, continuation: GoalContinuationState): void {
+    if (!continuation.recoverable && continuation.present) return
+    this.arm(
+      agent,
+      continuation.reason === 'technical-pause' ? this.now() + delayFor(state.failures) : 0,
+    )
   }
 
   private cancelClassification(state: Memory): void {
@@ -802,8 +811,13 @@ export class GoalLoopRuntime {
       this.applyContinuation(state, classified)
       state.classified = true
       state.classificationFailures = 0
-      if (classified.recoverable || !classified.present) this.evaluate(agent)
-      else this.cancel(state)
+      if (!classified.recoverable && classified.present) {
+        this.cancel(state)
+      } else if (classified.reason === 'technical-pause') {
+        this.arm(agent, this.now() + delayFor(state.failures))
+      } else {
+        this.evaluate(agent)
+      }
     } catch (error) {
       if (this.stopped || state.disposed || this.states.get(agent.id) !== state) return
       state.classificationFailures += 1
@@ -908,6 +922,11 @@ export class GoalLoopRuntime {
     }
     this.resetGoalProgress(state, goal)
     if (goal.phase === 'paused' && !state.technical) return
+    if (goal.phase === 'paused' && state.failures === 0) {
+      state.failures = 1
+      this.arm(agent, this.now() + delayFor(1))
+      return
+    }
     if (goal.phase === 'blocked') {
       const code = goal.blockedReason?.code
       if (code === 'round-limit' || code === 'validated-stop') {
@@ -1504,8 +1523,7 @@ export class GoalLoopRuntime {
       )
         return
       const classified = classifyGoalContinuation(events)
-      const recoverable = classified.present ? classified.recoverable : !state.ownerStopped
-      if (!recoverable || stopped()) return
+      if (!classified.present || !classified.recoverable || stopped()) return
       this.host.goals.resume(agent, { id: goal.id, revision: goal.revision })
     } else if (goal === undefined || goal.phase === 'complete') {
       if (stopped()) return

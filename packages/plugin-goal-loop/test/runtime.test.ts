@@ -1677,7 +1677,9 @@ describe('scheduled automation goals', () => {
       },
     )
     technical.runtime.attach(technical.agent, classifyGoalContinuation(technical.events as never))
-    await technical.advance(0)
+    await technical.advance(4_999)
+    expect(technical.resumes).toEqual([])
+    await technical.advance(1)
     expect(technical.resumes).toHaveLength(1)
   })
 
@@ -1751,6 +1753,18 @@ describe('scheduled automation goals', () => {
 })
 
 describe('goal-loop durable guard regressions', () => {
+  it('does not resume through scheduled fallback when durable classification is absent', async () => {
+    const h = new Harness()
+    h.current = goal({ phase: 'active', activation: 'armed' })
+    await h.advance(0)
+    h.events.length = 0
+    h.current = goal({ phase: 'active', activation: 'disarmed' })
+    h.scheduleKinds.set('task-1', 'new')
+    h.schedule('m1', 'task-1', '2026-12-30T13:14:57.106Z', 'Do the work')
+    await h.modelAsync()
+    expect(h.resumes).toEqual([])
+  })
+
   it('fails closed when lookup fails and durable history is unavailable', async () => {
     const h = new Harness()
     await flush()
