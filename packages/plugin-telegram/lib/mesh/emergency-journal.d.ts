@@ -16,7 +16,9 @@ export interface EmergencyJournalCommand {
     readonly id: string;
     readonly seq: number;
     readonly recordedAt: number;
-    readonly status: 'staged' | 'confirmed';
+    /** `forwarded` is a durable copy on another owner; only `confirmed` is Raft-applied. */
+    readonly status: 'staged' | 'forwarded' | 'confirmed';
+    readonly forwardedTo?: string;
     readonly command: HubCommand;
 }
 export interface EmergencyJournalDocument {
@@ -101,6 +103,8 @@ export declare class EmergencyJournal {
     /** Adds remote journal records without overwriting local staged commands. */
     merge(incoming: readonly EmergencyJournalCommand[], baseState: HubState): number;
     markConfirmed(ids: readonly string[], baseState: HubState): number;
+    /** Records that another owner durably accepted this branch without re-confirming it in Raft. */
+    markForwarded(ids: readonly string[], ownerNodeId: string, baseState: HubState): number;
     private materialize;
     snapshot(baseState?: HubState): EmergencyJournalSnapshot;
     status(state?: HubState): EmergencyJournalStatus;

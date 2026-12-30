@@ -627,7 +627,10 @@ describe('Telegram emergency Hub durable journal', () => {
       replayToOwner: async (owner, commands) => {
         expect(owner).toBe('laptop')
         replayed.push(commands.map((record) => record.id))
-        return commands.map((record) => record.id)
+        return {
+          accepted: commands.map((record) => record.id),
+          raftApplied: [],
+        }
       },
       logger: fakeLogger(),
     })
@@ -659,6 +662,206 @@ describe('Telegram emergency Hub durable journal', () => {
         .slice(0, 2)
         .map((record) => record.id),
     )
+    expect(journal.pendingCount).toBe(2)
+    expect(
+      journal
+        .pendingCommands()
+        .every((record) => record.status === 'forwarded' && record.forwardedTo === 'laptop'),
+    ).toBe(true)
+    const kept = journal.stateFor(base.state)
+    expect(kept.boundChatId).toBe(-1001)
+    expect(kept.outbox.some((item) => item.id === 'remote-replay')).toBe(true)
+  })
+
+  it('keeps a forwarded branch until Raft confirmation and preserves it on both Hub handles', async () => {
+    const stateDirA = tempDir()
+    const stateDirB = tempDir()
+    const clockA = fakeClock()
+    const clockB = fakeClock()
+    const timeoutMs = 100
+    const journalA = new EmergencyJournal({ stateDir: stateDirA, nodeId: 'laptop' })
+    const journalB = new EmergencyJournal({ stateDir: stateDirB, nodeId: 'desk' })
+    const baseA = { state: emptyHubState() }
+    const baseB = { state: emptyHubState() }
+    journalB.setTopicPriority(() => 1)
+    journalB.stage({ type: 'hub.bind', chatId: -1001, ownerId: 7 }, baseB.state)
+    journalB.stage(
+      {
+        type: 'topic.bind',
+        topic: {
+          nodeId: 'desk',
+          sessionId: 's1',
+          threadId: 200,
+          title: 'Emergency topic',
+          createdAt: 1,
+          state: 'active',
+        },
+      },
+      baseB.state,
+    )
+    const managerA = new HubCapabilityManager({
+      localNodeId: 'laptop',
+      initialVoters: ['laptop', 'desk'],
+      timeoutMs,
+      stateDir: stateDirA,
+      journal: journalA,
+      baseState: () => baseA.state,
+      activeLeader: () => null,
+      refreshIntervalMs: 0,
+      nowMono: clockA.nowMono,
+      nowWall: clockA.nowWall,
+      logger: fakeLogger(),
+    })
+    clockA.advance(timeoutMs)
+    await managerA.refresh()
+    expect(managerA.ownership()).toMatchObject({
+      mode: 'emergency',
+      ownerNodeId: 'laptop',
+      localIsOwner: true,
+      servingAllowed: true,
+    })
+    let leaderB: { readonly nodeId: string; readonly term: number; readonly epoch: number } | null =
+      null
+    const proposals: HubCommand[] = []
+    const managerB = new HubCapabilityManager({
+      localNodeId: 'desk',
+      initialVoters: ['laptop', 'desk'],
+      timeoutMs,
+      stateDir: stateDirB,
+      journal: journalB,
+      baseState: () => baseB.state,
+      activeLeader: () => leaderB,
+      proposeRaft: async (command) => {
+        proposals.push(command)
+        baseB.state = applyHubCommand(baseB.state, command)
+      },
+      exchange: { exchange: async () => managerA.exchangePayload() },
+      refreshIntervalMs: 0,
+      nowMono: clockB.nowMono,
+      nowWall: clockB.nowWall,
+      replayToOwner: async (owner, records) => {
+        expect(owner).toBe('laptop')
+        return await managerA.acceptReplay(records)
+      },
+      logger: fakeLogger(),
+    })
+    clockB.advance(timeoutMs)
+    await managerB.refresh()
+    expect(managerB.ownership()).toMatchObject({
+      mode: 'emergency',
+      ownerNodeId: 'laptop',
+      localIsOwner: false,
+      servingAllowed: false,
+    })
+    expect(journalA.pendingCount).toBe(2)
+    expect(journalA.stateFor(baseA.state).topics[topicKey('desk', 's1')]?.threadId).toBe(200)
+    expect(journalB.pendingCount).toBe(2)
+    expect(
+      journalB
+        .pendingCommands()
+        .every((record) => record.status === 'forwarded' && record.forwardedTo === 'laptop'),
+    ).toBe(true)
+    const overlayB = journalB.stateFor(baseB.state)
+    expect(overlayB.boundChatId).toBe(-1001)
+    expect(overlayB.topics[topicKey('desk', 's1')]?.threadId).toBe(200)
+    expect(baseB.state.boundChatId).toBeUndefined()
+
+    // The receiver keeps the durable copy even if the sender disappears.
+    clockA.advance(timeoutMs)
+    await managerA.refresh()
+    expect(journalA.stateFor(baseA.state).topics[topicKey('desk', 's1')]?.threadId).toBe(200)
+
+    // Only Raft application confirms the forwarded branch; it is replayed before normal serving.
+    leaderB = { nodeId: 'desk', term: 5, epoch: 2 }
+    await managerB.refresh()
+    expect(proposals.map((command) => command.type)).toEqual(['hub.bind', 'topic.bind'])
+    expect(journalB.pendingCount).toBe(0)
+    expect(baseB.state.boundChatId).toBe(-1001)
+    expect(baseB.state.topics[topicKey('desk', 's1')]?.threadId).toBe(200)
+    expect(managerB.ownership()).toMatchObject({
+      mode: 'raft-leader',
+      localIsOwner: true,
+      servingAllowed: true,
+    })
+  })
+
+  it('blocks receiver I/O across foreign replay and keeps the barrier across error and re-transfer', async () => {
+    const stateDir = tempDir()
+    const clock = fakeClock()
+    const base = { state: emptyHubState() }
+    const journal = new EmergencyJournal({ stateDir, nodeId: 'laptop' })
+    let releaseFirst: (() => void) | undefined
+    let gateOpen = false
+    let failSecond = true
+    let proposeCount = 0
+    const manager = new HubCapabilityManager({
+      localNodeId: 'laptop',
+      initialVoters: ['laptop', 'desk'],
+      timeoutMs: 100,
+      stateDir,
+      journal,
+      baseState: () => base.state,
+      activeLeader: () => ({ nodeId: 'laptop', term: 4, epoch: 1 }),
+      proposeRaft: async (command) => {
+        proposeCount += 1
+        if (!gateOpen && proposeCount === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve
+          })
+        }
+        if (failSecond && proposeCount === 2) throw new Error('raft unavailable')
+        base.state = applyHubCommand(base.state, command)
+      },
+      refreshIntervalMs: 0,
+      nowMono: clock.nowMono,
+      nowWall: clock.nowWall,
+      logger: fakeLogger(),
+    })
+    await manager.refresh()
+    expect(manager.ownership()).toMatchObject({
+      mode: 'raft-leader',
+      localIsOwner: true,
+      servingAllowed: true,
+    })
+    const records = [
+      {
+        id: 'desk:000000000001',
+        seq: 1,
+        recordedAt: 1,
+        status: 'staged' as const,
+        command: { type: 'tg.receive' as const, updates: [{ update_id: 1 }], nextOffset: 2 },
+      },
+      {
+        id: 'desk:000000000002',
+        seq: 2,
+        recordedAt: 2,
+        status: 'staged' as const,
+        command: { type: 'tg.consume' as const, updateIds: [1] },
+      },
+    ]
+    const firstAttempt = manager.acceptReplay(records)
+    await waitFor(() => releaseFirst !== undefined)
+    expect(manager.leadership().isActiveLeader()).toBe(false)
+    expect(manager.ownership().servingAllowed).toBe(false)
+    await expect(
+      manager.proposer().propose({ type: 'hub.bind', chatId: -1, ownerId: 7 }),
+    ).rejects.toMatchObject({ code: 'not-leader' })
+    gateOpen = true
+    releaseFirst?.()
+    await expect(firstAttempt).rejects.toThrow('raft unavailable')
+    expect(manager.leadership().isActiveLeader()).toBe(false)
+    expect(manager.ownership().servingAllowed).toBe(false)
+    expect(journal.pendingCount).toBeGreaterThan(0)
+    expect(base.state.telegramFetchOffset).toBe(2)
+
+    failSecond = false
+    const retry = await manager.acceptReplay(records)
+    expect(retry.accepted).toEqual(records.map((record) => record.id))
+    expect(retry.raftApplied).toEqual(records.map((record) => record.id))
+    expect(manager.leadership().isActiveLeader()).toBe(true)
+    expect(manager.ownership().servingAllowed).toBe(true)
     expect(journal.pendingCount).toBe(0)
+    expect(base.state.telegramFetchOffset).toBe(2)
+    expect(base.state.pendingUpdates).toEqual([])
   })
 })

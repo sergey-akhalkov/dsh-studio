@@ -50,7 +50,7 @@ function validCommandRecord(value) {
         return false;
     if (typeof record.recordedAt !== 'number')
         return false;
-    if (record.status !== 'staged' && record.status !== 'confirmed')
+    if (record.status !== 'staged' && record.status !== 'forwarded' && record.status !== 'confirmed')
         return false;
     const command = record.command;
     if (typeof command !== 'object' || command === null)
@@ -124,13 +124,15 @@ export class EmergencyJournal {
         return this.healthy;
     }
     get pendingCount() {
-        return this.records.reduce((count, record) => count + (record.status === 'staged' ? 1 : 0), 0);
+        return this.records.reduce((count, record) => count + (record.status === 'confirmed' ? 0 : 1), 0);
     }
     get totalCount() {
         return this.records.length;
     }
     pendingCommands() {
-        return this.records.filter((record) => record.status === 'staged').sort(compareJournalCommands);
+        return this.records
+            .filter((record) => record.status !== 'confirmed')
+            .sort(compareJournalCommands);
     }
     allCommands() {
         return [...this.records].sort(compareJournalCommands);
@@ -156,8 +158,9 @@ export class EmergencyJournal {
         if (this.cachedBase === baseState && this.cachedRevision === this.revision && this.cachedState)
             return this.cachedState;
         let state = baseState.supersededTopics === undefined ? { ...baseState, supersededTopics: [] } : baseState;
-        for (const record of this.pendingCommands())
-            state = applyHubCommand(state, record.command);
+        for (const record of this.pendingCommands()) {
+            state = applyHubCommand(state, record.command, { provisional: true });
+        }
         this.cachedBase = baseState;
         this.cachedRevision = this.revision;
         this.cachedState = state;
@@ -214,6 +217,7 @@ export class EmergencyJournal {
         if (!this.healthy)
             throw new EmergencyJournalError('durable-state-unavailable', `emergency journal is unavailable: ${this.loadError ?? 'load failed'}`);
         const known = new Set(this.records.map((record) => record.id));
+        const incomingById = new Map(incoming.map((record) => [record.id, record]));
         const additions = [];
         for (const raw of incoming) {
             if (!validCommandRecord(raw) || known.has(raw.id))
@@ -221,9 +225,26 @@ export class EmergencyJournal {
             known.add(raw.id);
             additions.push({ ...raw, command: raw.command });
         }
-        if (additions.length === 0)
+        let changed = additions.length > 0;
+        const existingRecords = this.records.map((record) => {
+            const remote = incomingById.get(record.id);
+            if (remote === undefined)
+                return record;
+            if (remote.status === 'confirmed' && record.status !== 'confirmed') {
+                changed = true;
+                return { ...record, status: 'confirmed', forwardedTo: undefined };
+            }
+            if (record.status === 'staged' &&
+                remote.status === 'forwarded' &&
+                remote.forwardedTo !== undefined) {
+                changed = true;
+                return { ...record, status: 'forwarded', forwardedTo: remote.forwardedTo };
+            }
+            return record;
+        });
+        if (!changed)
             return 0;
-        const candidateRecords = [...this.records, ...additions];
+        const candidateRecords = [...existingRecords, ...additions];
         const candidateNextSeq = Math.max(this.nextSeq, ...additions.map((record) => record.seq + 1));
         const candidateState = this.materialize(candidateRecords, baseState);
         const document = documentFrom(this.nodeId, candidateNextSeq, candidateRecords, candidateState);
@@ -247,10 +268,41 @@ export class EmergencyJournal {
         const targets = new Set(ids);
         let changed = false;
         const candidateRecords = this.records.map((record) => {
-            if (record.status !== 'staged' || !targets.has(record.id))
+            if (record.status === 'confirmed' || !targets.has(record.id))
                 return record;
             changed = true;
-            return { ...record, status: 'confirmed' };
+            return { ...record, status: 'confirmed', forwardedTo: undefined };
+        });
+        if (!changed)
+            return 0;
+        const candidateState = this.materialize(candidateRecords, baseState);
+        const document = documentFrom(this.nodeId, this.nextSeq, candidateRecords, candidateState);
+        try {
+            this.atomicPersist(document);
+        }
+        catch (error) {
+            this.writeFailures += 1;
+            this.lastWriteError = error instanceof Error ? error.message : 'unknown write error';
+            throw new EmergencyJournalError('durable-write-failed', `emergency journal write failed: ${this.lastWriteError}`, { cause: error });
+        }
+        this.records = candidateRecords;
+        this.revision += 1;
+        this.materialized = candidateState;
+        return 1;
+    }
+    /** Records that another owner durably accepted this branch without re-confirming it in Raft. */
+    markForwarded(ids, ownerNodeId, baseState) {
+        if (!this.healthy)
+            throw new EmergencyJournalError('durable-state-unavailable', `emergency journal is unavailable: ${this.loadError ?? 'load failed'}`);
+        const targets = new Set(ids);
+        let changed = false;
+        const candidateRecords = this.records.map((record) => {
+            if (record.status === 'confirmed' || !targets.has(record.id))
+                return record;
+            if (record.forwardedTo === ownerNodeId)
+                return record;
+            changed = true;
+            return { ...record, status: 'forwarded', forwardedTo: ownerNodeId };
         });
         if (!changed)
             return 0;
@@ -272,9 +324,9 @@ export class EmergencyJournal {
     materialize(records, baseState) {
         let state = baseState.supersededTopics === undefined ? { ...baseState, supersededTopics: [] } : baseState;
         for (const record of [...records]
-            .filter((entry) => entry.status === 'staged')
+            .filter((entry) => entry.status !== 'confirmed')
             .sort(compareJournalCommands)) {
-            state = applyHubCommand(state, record.command);
+            state = applyHubCommand(state, record.command, { provisional: true });
         }
         return state;
     }

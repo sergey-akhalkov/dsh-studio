@@ -295,12 +295,17 @@ export class MeshRuntime {
     }
     async replayJournalToOwner(ownerNodeId, commands) {
         const response = await this.transport.request(ownerNodeId, 'hub.replayJournal', { nodeId: this.nodeId, commands }, { timeoutMs: 3000 });
-        if (typeof response !== 'object' || response === null)
-            return [];
-        const accepted = response.accepted;
-        return Array.isArray(accepted)
-            ? accepted.filter((entry) => typeof entry === 'string')
+        if (typeof response !== 'object' || response === null) {
+            return { accepted: [], raftApplied: [] };
+        }
+        const value = response;
+        const accepted = Array.isArray(value.accepted)
+            ? value.accepted.filter((entry) => typeof entry === 'string')
             : [];
+        const raftApplied = Array.isArray(value.raftApplied)
+            ? value.raftApplied.filter((entry) => typeof entry === 'string')
+            : [];
+        return { accepted, raftApplied };
     }
     async handleReplayJournalRpc(from, params) {
         const value = (params ?? {});
@@ -319,8 +324,7 @@ export class MeshRuntime {
             entry.command !== null);
         records.sort(compareJournalCommands);
         try {
-            const accepted = await this.capability.acceptReplay(records);
-            return { accepted };
+            return await this.capability.acceptReplay(records);
         }
         catch (error) {
             const code = typeof error === 'object' &&

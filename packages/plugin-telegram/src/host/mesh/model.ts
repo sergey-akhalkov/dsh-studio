@@ -240,14 +240,10 @@ function supersededDuplicate(
 }
 
 /**
- * Existing committed bindings win over emergency bindings. Between emergency
- * bindings, fixed roster priority then node id and journal sequence decide.
+ * Between emergency bindings, fixed roster priority then node id and journal
+ * sequence decide. Committed-before-current-reconciliation is checked first.
  */
 function compareTopicOrigin(left: HubTopic, right: HubTopic): number {
-  const leftCommitted = left.originNodeId === undefined
-  const rightCommitted = right.originNodeId === undefined
-  if (leftCommitted !== rightCommitted) return leftCommitted ? -1 : 1
-  if (leftCommitted && rightCommitted) return 0
   return (
     (left.originPriority ?? Number.MAX_SAFE_INTEGER) -
       (right.originPriority ?? Number.MAX_SAFE_INTEGER) ||
@@ -257,15 +253,149 @@ function compareTopicOrigin(left: HubTopic, right: HubTopic): number {
   )
 }
 
-function bindTopic(state: HubState, incoming: HubTopic): HubState {
+function isConfirmedBinding(topic: HubTopic | undefined): boolean {
+  return topic !== undefined && topic.committed !== false
+}
+
+function supersededAuthoritativeMap(state: HubState): Map<number, HubTopic> {
+  const map = new Map<number, HubTopic>()
+  for (const superseded of state.supersededTopics ?? []) {
+    if (superseded.threadId === undefined) continue
+    const authoritative = state.topics[topicKey(superseded.nodeId, superseded.sessionId)]
+    if (authoritative?.threadId !== undefined && authoritative.threadId !== superseded.threadId) {
+      map.set(superseded.threadId, authoritative)
+    }
+  }
+  return map
+}
+
+function migratedOutboxItem(item: StoredOutboxItem, threadId: number): StoredOutboxItem {
+  const convert = item.kind === 'edit'
+  return {
+    ...item,
+    threadId,
+    ...(convert ? { kind: 'send' as const, messageId: undefined } : {}),
+    ...(item.status === 'sending'
+      ? {
+          status: 'pending' as const,
+          claimedBy: undefined,
+          claimedTerm: undefined,
+          claimedEpoch: undefined,
+        }
+      : {}),
+  }
+}
+
+/**
+ * Retargets pending sends and turns pending edits into fresh sends in the
+ * authoritative topic. Older messages in superseded topics receive no traffic.
+ */
+function reconcileSupersededState(state: HubState): HubState {
+  const map = supersededAuthoritativeMap(state)
+  if (map.size === 0) return state
+  const originalInteractions = state.interactions
+  let interactions = originalInteractions
+  const migrated = new Set<string>()
+  for (const [key, interaction] of Object.entries(originalInteractions)) {
+    if (interaction.threadId === undefined) continue
+    const authoritative = map.get(interaction.threadId)
+    if (authoritative?.threadId === undefined) continue
+    migrated.add(key)
+    interactions = {
+      ...interactions,
+      [key]: {
+        ...interaction,
+        threadId: authoritative.threadId,
+        messageId: undefined,
+      },
+    }
+  }
+  let outbox = state.outbox.map((item) => {
+    if (item.allowSuperseded === true) return item
+    if (item.threadId !== undefined) {
+      const authoritative = map.get(item.threadId)
+      if (authoritative?.threadId !== undefined)
+        return migratedOutboxItem(item, authoritative.threadId)
+    }
+    if (item.interactionKey !== undefined) {
+      const interaction = originalInteractions[item.interactionKey]
+      if (interaction?.threadId !== undefined) {
+        const authoritative = map.get(interaction.threadId)
+        if (authoritative?.threadId !== undefined)
+          return migratedOutboxItem(item, authoritative.threadId)
+      }
+    }
+    return item
+  })
+  const pendingCardKeys = new Set(
+    outbox
+      .filter((item) => item.purpose === 'card' && item.interactionKey !== undefined)
+      .map((item) => item.interactionKey),
+  )
+  const completed = new Set(state.completedOutboxIds)
+  const additions: StoredOutboxItem[] = []
+  for (const key of migrated) {
+    const original = originalInteractions[key]
+    if (
+      original === undefined ||
+      original.state !== 'open' ||
+      original.messageId === undefined ||
+      pendingCardKeys.has(key) ||
+      state.boundChatId === undefined
+    )
+      continue
+    const updated = interactions[key]
+    if (updated?.threadId === undefined) continue
+    const card = renderInteractionCard(updated)
+    const id = `card:${updated.callRef}:reconciled:${updated.threadId}`
+    if (state.outbox.some((item) => item.id === id) || completed.has(id)) continue
+    additions.push({
+      id,
+      kind: 'send',
+      chatId: state.boundChatId,
+      threadId: updated.threadId,
+      text: card.text,
+      replyMarkup: card.replyMarkup,
+      purpose: 'card',
+      interactionKey: key,
+      priority: 0,
+      createdAt: updated.createdAt,
+      status: 'pending',
+      attempts: 0,
+    })
+  }
+  if (additions.length > 0) outbox = [...outbox, ...additions]
+  return { ...state, interactions, outbox }
+}
+
+function normalizeEnqueuedItem(state: HubState, item: StoredOutboxItem): StoredOutboxItem {
+  if (item.allowSuperseded === true) return item
+  const map = supersededAuthoritativeMap(state)
+  if (map.size === 0) return item
+  const byThread = item.threadId === undefined ? undefined : map.get(item.threadId)
+  const interaction =
+    item.interactionKey === undefined ? undefined : state.interactions[item.interactionKey]
+  const byInteraction =
+    interaction?.threadId === undefined ? undefined : map.get(interaction.threadId)
+  const authoritative = byThread ?? byInteraction
+  if (authoritative?.threadId === undefined) return item
+  return migratedOutboxItem(item, authoritative.threadId)
+}
+
+function bindTopic(state: HubState, incomingRaw: HubTopic, provisional: boolean): HubState {
+  const incoming: HubTopic = {
+    ...incomingRaw,
+    committed: provisional ? false : true,
+  }
   const key = topicKey(incoming.nodeId, incoming.sessionId)
   const current = state.topics[key]
   if (current === undefined) {
-    return { ...state, topics: { ...state.topics, [key]: incoming } }
+    const next = { ...state, topics: { ...state.topics, [key]: incoming } }
+    return incoming.threadId === undefined ? next : reconcileSupersededState(next)
   }
   if (current.threadId === undefined) {
     if (incoming.threadId !== undefined) {
-      return {
+      const next = {
         ...state,
         topics: { ...state.topics, [key]: incoming },
         ...(current.state === 'unknown' && incoming.state === undefined
@@ -278,6 +408,7 @@ function bindTopic(state: HubState, incoming: HubTopic): HubState {
             }
           : {}),
       }
+      return reconcileSupersededState(next)
     }
     if (incoming.threadId === undefined && incoming.state !== undefined) {
       return { ...state, topics: { ...state.topics, [key]: { ...current, ...incoming } } }
@@ -289,29 +420,62 @@ function bindTopic(state: HubState, incoming: HubTopic): HubState {
     return state
   }
   if (current.threadId === incoming.threadId) {
-    return { ...state, topics: { ...state.topics, [key]: { ...current, ...incoming } } }
+    const committed = isConfirmedBinding(current) || !provisional
+    const merged: HubTopic = {
+      ...current,
+      ...incoming,
+      committed,
+      ...(incoming.reconciliationId === undefined && current.reconciliationId !== undefined
+        ? { reconciliationId: current.reconciliationId }
+        : {}),
+    }
+    return { ...state, topics: { ...state.topics, [key]: merged } }
   }
-  if (compareTopicOrigin(incoming, current) < 0) {
-    return {
+  const currentConfirmed = isConfirmedBinding(current)
+  let incomingWins: boolean
+  if (provisional) {
+    incomingWins = !currentConfirmed && compareTopicOrigin(incoming, current) < 0
+  } else if (!currentConfirmed) {
+    incomingWins = true
+  } else if (
+    incoming.originNodeId !== undefined &&
+    incoming.reconciliationId !== undefined &&
+    current.reconciliationId === incoming.reconciliationId
+  ) {
+    incomingWins = compareTopicOrigin(incoming, current) < 0
+  } else {
+    incomingWins = false
+  }
+  if (incomingWins) {
+    const authoritative: HubTopic = {
+      ...incoming,
+      committed: !provisional,
+      supersededByThreadId: undefined,
+    }
+    const next = {
       ...state,
       topics: {
         ...state.topics,
-        [key]: {
-          ...incoming,
-          supersededByThreadId: undefined,
-        },
+        [key]: authoritative,
       },
-      supersededTopics: supersededDuplicate(state, current, incoming),
+      supersededTopics: supersededDuplicate(state, current, authoritative),
     }
+    return reconcileSupersededState(next)
   }
-  return {
+  const next = {
     ...state,
     supersededTopics: supersededDuplicate(state, incoming, current),
   }
+  return reconcileSupersededState(next)
 }
 
 /** Apply one committed command without side effects or wall-clock reads. */
-export function applyHubCommand(previous: HubState, command: HubCommand): HubState {
+export function applyHubCommand(
+  previous: HubState,
+  command: HubCommand,
+  options: { readonly provisional?: boolean } = {},
+): HubState {
+  const provisional = options.provisional === true
   let state: HubState =
     previous.supersededTopics === undefined ? { ...previous, supersededTopics: [] } : previous
   switch (command.type) {
@@ -368,7 +532,7 @@ export function applyHubCommand(previous: HubState, command: HubCommand): HubSta
     case 'hub.unbind':
       return { ...state, boundChatId: undefined, boundOwnerId: undefined }
     case 'topic.bind':
-      return bindTopic(state, command.topic)
+      return bindTopic(state, command.topic, provisional)
     case 'topic.patch': {
       const key = topicKey(command.nodeId, command.sessionId)
       const current = state.topics[key]
@@ -408,9 +572,53 @@ export function applyHubCommand(previous: HubState, command: HubCommand): HubSta
       for (const item of command.items) {
         if (ids.has(item.id) || completed.has(item.id) || state.boundChatId === undefined) continue
         ids.add(item.id)
-        additions.push({ ...item, chatId: state.boundChatId, status: 'pending', attempts: 0 })
+        additions.push(
+          normalizeEnqueuedItem(state, {
+            ...item,
+            chatId: state.boundChatId,
+            status: 'pending',
+            attempts: 0,
+          }),
+        )
       }
       return { ...state, outbox: [...state.outbox, ...additions] }
+    }
+    case 'outbox.retarget': {
+      const item = state.outbox.find((entry) => entry.id === command.id)
+      if (item === undefined) return state
+      const convert = command.convertToSend === true || item.kind === 'edit'
+      const updated: StoredOutboxItem = {
+        ...item,
+        threadId: command.threadId,
+        ...(convert ? { kind: 'send' as const, messageId: undefined } : {}),
+        ...(item.status === 'sending'
+          ? {
+              status: 'pending' as const,
+              claimedBy: undefined,
+              claimedTerm: undefined,
+              claimedEpoch: undefined,
+            }
+          : {}),
+      }
+      let interactions = state.interactions
+      if (item.interactionKey !== undefined) {
+        const current = interactions[item.interactionKey]
+        if (current !== undefined && (convert || current.threadId !== command.threadId)) {
+          interactions = {
+            ...interactions,
+            [item.interactionKey]: {
+              ...current,
+              threadId: command.threadId,
+              messageId: undefined,
+            },
+          }
+        }
+      }
+      return {
+        ...state,
+        outbox: state.outbox.map((entry) => (entry.id === item.id ? updated : entry)),
+        interactions,
+      }
     }
     case 'outbox.discard': {
       const ids = new Set(command.ids)

@@ -180,6 +180,55 @@ describe('Telegram emergency Hub capability ownership', () => {
     expect(invalid.kind).toBe('invalid')
   })
 
+  it('uses the verified inbound exchange payload for peer ownership and returning yield', async () => {
+    const clock = fakeClock(0, 10_000)
+    const network = makeNetwork()
+    network.offline.add('desk')
+    const synced: string[] = []
+    const node = makeNode({
+      node: 'desk',
+      voters: ['desk', 'laptop'],
+      timeoutMs: 1000,
+      clock,
+      network,
+      lastSeenWall: 0,
+      syncFromOwner: async (owner) => {
+        synced.push(owner)
+      },
+    })
+    const peerPayload = {
+      nodeId: 'laptop',
+      ownership: {
+        capability: TELEGRAM_HUB_CAPABILITY,
+        mode: 'emergency' as const,
+        ownerNodeId: 'laptop',
+        localIsOwner: true,
+        servingAllowed: true,
+        generation: 2,
+        term: null,
+        epoch: null,
+        emergency: true,
+        emergencyEligible: true,
+      },
+      activeLeader: { nodeId: 'laptop', term: 1, epoch: 1 },
+      returning: { required: false, checked: true },
+    }
+    const reply = node.manager.handleExchange('laptop', peerPayload)
+    expect(reply.nodeId).toBe('desk')
+    expect(reply.ownership?.ownerNodeId).not.toBe('laptop')
+    expect(reply.activeLeader).toBeNull()
+
+    await node.manager.refresh()
+    expect(synced).toEqual(['laptop'])
+    expect(node.manager.ownership()).toMatchObject({
+      mode: 'none',
+      ownerNodeId: 'laptop',
+      localIsOwner: false,
+      servingAllowed: false,
+      reason: 'yielded-to-current-owner',
+    })
+  })
+
   it('operates directly on one voter and then replays staged work into Raft leadership', async () => {
     const clock = fakeClock()
     let leader: ActiveQuorumLeader | null = null

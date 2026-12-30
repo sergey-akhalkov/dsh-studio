@@ -105,6 +105,7 @@ export class EventRecoveryStore {
     events = new Map();
     parts = new Map();
     receipts = new Map();
+    completedEvents = new Set();
     healthy = true;
     loadError;
     lastError;
@@ -141,12 +142,20 @@ export class EventRecoveryStore {
                 throw new Error('event recovery parts are invalid');
             if (!Array.isArray(parsed.receipts) || !parsed.receipts.every(validReceipt))
                 throw new Error('event recovery receipts are invalid');
+            if (parsed.completedEvents !== undefined &&
+                (!Array.isArray(parsed.completedEvents) ||
+                    !parsed.completedEvents.every((id) => typeof id === 'string')))
+                throw new Error('event recovery completed events are invalid');
             for (const record of parsed.events)
                 this.events.set(record.event.id, { ...record });
             for (const part of parsed.parts)
                 this.parts.set(part.partId, { ...part });
             for (const receipt of parsed.receipts)
                 this.receipts.set(receipt.receiptId, { ...receipt });
+            for (const id of parsed.completedEvents ?? []) {
+                this.completedEvents.add(id);
+            }
+            this.pruneCompleted(this.events, this.parts, this.receipts, this.completedEvents);
         }
         catch (error) {
             this.healthy = false;
@@ -158,7 +167,7 @@ export class EventRecoveryStore {
         this.lastError = message;
         this.onReport?.(message);
     }
-    persist(events, parts, receipts) {
+    persist(events, parts, receipts, completedEvents) {
         if (this.path === undefined)
             return;
         const directory = dirname(this.path);
@@ -173,6 +182,7 @@ export class EventRecoveryStore {
             events: [...events.values()],
             parts: [...parts.values()],
             receipts: [...receipts.values()],
+            completedEvents: [...completedEvents],
         };
         try {
             this.fs.writeFile(temporary, `${JSON.stringify(document, null, 2)}\n`);
@@ -192,6 +202,50 @@ export class EventRecoveryStore {
     cloneMap(map) {
         return new Map(map);
     }
+    adopt(events, parts, receipts, completedEvents) {
+        this.events.clear();
+        for (const [id, record] of events)
+            this.events.set(id, record);
+        this.parts.clear();
+        for (const [id, part] of parts)
+            this.parts.set(id, part);
+        this.receipts.clear();
+        for (const [id, receipt] of receipts)
+            this.receipts.set(id, receipt);
+        this.completedEvents.clear();
+        for (const id of completedEvents)
+            this.completedEvents.add(id);
+    }
+    resolvedByMaps(eventId, parts, receipts, completedEvents) {
+        if (completedEvents.has(eventId) || receipts.has(`receipt:${eventId}`))
+            return true;
+        for (const receipt of receipts.values()) {
+            if (receipt.eventId === eventId && receipt.partId === undefined)
+                return true;
+        }
+        const eventParts = [...parts.values()].filter((part) => part.eventId === eventId);
+        if (eventParts.length === 0)
+            return false;
+        return eventParts.every((part) => receipts.has(`receipt:${part.partId}`) ||
+            [...receipts.values()].some((receipt) => receipt.eventId === eventId && receipt.partId === part.partId));
+    }
+    pruneCompleted(events, parts, receipts, completedEvents) {
+        const candidates = new Set([...events.keys()]);
+        for (const part of parts.values())
+            candidates.add(part.eventId);
+        for (const receipt of receipts.values())
+            candidates.add(receipt.eventId);
+        for (const eventId of candidates) {
+            if (!this.resolvedByMaps(eventId, parts, receipts, completedEvents))
+                continue;
+            completedEvents.add(eventId);
+            events.delete(eventId);
+            for (const part of [...parts.values()]) {
+                if (part.eventId === eventId)
+                    parts.delete(part.partId);
+            }
+        }
+    }
     snapshot() {
         return {
             events: [...this.events.values()].map((record) => ({
@@ -200,6 +254,7 @@ export class EventRecoveryStore {
             })),
             parts: [...this.parts.values()].map((part) => ({ ...part })),
             receipts: [...this.receipts.values()].map((receipt) => ({ ...receipt })),
+            completedEvents: [...this.completedEvents],
         };
     }
     hasEvent(eventId) {
@@ -207,10 +262,21 @@ export class EventRecoveryStore {
     }
     addLocalEvent(event) {
         this.writable();
-        const existing = this.events.get(event.id);
+        const events = this.cloneMap(this.events);
+        const parts = this.cloneMap(this.parts);
+        const completed = new Set(this.completedEvents);
+        this.pruneCompleted(events, parts, this.receipts, completed);
+        const existing = events.get(event.id);
         if (existing !== undefined)
             return existing;
-        if (this.events.size >= this.maxEvents) {
+        if (completed.has(event.id)) {
+            return {
+                event: { ...event },
+                originNodeId: event.nodeId,
+                receivedFrom: event.nodeId,
+            };
+        }
+        if (events.size >= this.maxEvents) {
             this.overflowed = true;
             const message = `event recovery queue is full (${this.maxEvents} events, ${EVENT_RECOVERY_OVERFLOW_POLICY})`;
             this.report(message);
@@ -221,17 +287,21 @@ export class EventRecoveryStore {
             originNodeId: event.nodeId,
             receivedFrom: event.nodeId,
         };
-        const events = this.cloneMap(this.events);
         events.set(event.id, record);
-        this.persist(events, this.parts, this.receipts);
-        this.events.set(event.id, record);
+        this.persist(events, parts, this.receipts, completed);
+        this.adopt(events, parts, this.receipts, completed);
         return record;
     }
     mergeEvents(events, originNodeId, receivedFrom) {
         this.writable();
         const next = this.cloneMap(this.events);
+        const parts = this.cloneMap(this.parts);
+        const completed = new Set(this.completedEvents);
+        this.pruneCompleted(next, parts, this.receipts, completed);
         let added = 0;
         for (const event of events) {
+            if (completed.has(event.id))
+                continue;
             if (next.has(event.id))
                 continue;
             if (next.size >= this.maxEvents) {
@@ -249,16 +319,16 @@ export class EventRecoveryStore {
         }
         if (added === 0)
             return 0;
-        this.persist(next, this.parts, this.receipts);
-        this.events.clear();
-        for (const [id, record] of next)
-            this.events.set(id, record);
+        this.persist(next, parts, this.receipts, completed);
+        this.adopt(next, parts, this.receipts, completed);
         return added;
     }
     markAccepted(eventIds, hubNodeId) {
         this.writable();
         const at = this.now();
         const next = this.cloneMap(this.events);
+        const parts = this.cloneMap(this.parts);
+        const completed = new Set(this.completedEvents);
         let changed = false;
         for (const id of eventIds) {
             const record = next.get(id);
@@ -269,10 +339,9 @@ export class EventRecoveryStore {
         }
         if (!changed)
             return 0;
-        this.persist(next, this.parts, this.receipts);
-        this.events.clear();
-        for (const [id, record] of next)
-            this.events.set(id, record);
+        this.pruneCompleted(next, parts, this.receipts, completed);
+        this.persist(next, parts, this.receipts, completed);
+        this.adopt(next, parts, this.receipts, completed);
         return 1;
     }
     recordPart(part) {
@@ -286,8 +355,11 @@ export class EventRecoveryStore {
             return;
         const parts = this.cloneMap(this.parts);
         parts.set(part.partId, merged);
-        this.persist(this.events, parts, this.receipts);
-        this.parts.set(part.partId, merged);
+        const events = this.cloneMap(this.events);
+        const completed = new Set(this.completedEvents);
+        this.pruneCompleted(events, parts, this.receipts, completed);
+        this.persist(events, parts, this.receipts, completed);
+        this.adopt(events, parts, this.receipts, completed);
     }
     recordReceipt(receipt) {
         this.writable();
@@ -301,8 +373,12 @@ export class EventRecoveryStore {
             return;
         const receipts = this.cloneMap(this.receipts);
         receipts.set(receipt.receiptId, merged);
-        this.persist(this.events, this.parts, receipts);
-        this.receipts.set(receipt.receiptId, merged);
+        const events = this.cloneMap(this.events);
+        const parts = this.cloneMap(this.parts);
+        const completed = new Set(this.completedEvents);
+        this.pruneCompleted(events, parts, receipts, completed);
+        this.persist(events, parts, receipts, completed);
+        this.adopt(events, parts, receipts, completed);
     }
     recordEventReceipt(eventId, outcome, options = {}) {
         this.recordReceipt({
@@ -327,32 +403,15 @@ export class EventRecoveryStore {
         const events = this.cloneMap(this.events);
         const parts = this.cloneMap(this.parts);
         const receipts = this.cloneMap(this.receipts);
+        const completed = new Set(this.completedEvents);
         let changed = false;
-        for (const raw of snapshot.events) {
-            if (!validEventRecord(raw))
-                continue;
-            if (events.has(raw.event.id)) {
-                const current = events.get(raw.event.id);
-                if (current !== undefined &&
-                    raw.acceptedBy !== undefined &&
-                    current.acceptedBy === undefined) {
-                    events.set(raw.event.id, {
-                        ...current,
-                        acceptedBy: raw.acceptedBy,
-                        ...(raw.acceptedAt === undefined ? {} : { acceptedAt: raw.acceptedAt }),
-                    });
+        if (Array.isArray(snapshot.completedEvents)) {
+            for (const id of snapshot.completedEvents) {
+                if (typeof id === 'string' && !completed.has(id)) {
+                    completed.add(id);
                     changed = true;
                 }
-                continue;
             }
-            if (events.size >= this.maxEvents) {
-                this.overflowed = true;
-                const message = `event recovery queue is full (${this.maxEvents} events, ${EVENT_RECOVERY_OVERFLOW_POLICY})`;
-                this.report(message);
-                throw new RecoveryStoreError('queue-overflow', message);
-            }
-            events.set(raw.event.id, { ...raw, event: { ...raw.event } });
-            changed = true;
         }
         for (const raw of snapshot.parts) {
             if (!validPart(raw))
@@ -381,18 +440,46 @@ export class EventRecoveryStore {
                 changed = true;
             }
         }
+        const beforePrune = completed.size;
+        this.pruneCompleted(events, parts, receipts, completed);
+        if (completed.size !== beforePrune)
+            changed = true;
+        for (const raw of snapshot.events) {
+            if (!validEventRecord(raw))
+                continue;
+            const eventId = raw.event.id;
+            if (completed.has(eventId) || this.resolvedByMaps(eventId, parts, receipts, completed)) {
+                if (!completed.has(eventId))
+                    completed.add(eventId);
+                continue;
+            }
+            if (events.has(eventId)) {
+                const current = events.get(eventId);
+                if (current !== undefined &&
+                    raw.acceptedBy !== undefined &&
+                    current.acceptedBy === undefined) {
+                    events.set(eventId, {
+                        ...current,
+                        acceptedBy: raw.acceptedBy,
+                        ...(raw.acceptedAt === undefined ? {} : { acceptedAt: raw.acceptedAt }),
+                    });
+                    changed = true;
+                }
+                continue;
+            }
+            if (events.size >= this.maxEvents) {
+                this.overflowed = true;
+                const message = `event recovery queue is full (${this.maxEvents} events, ${EVENT_RECOVERY_OVERFLOW_POLICY})`;
+                this.report(message);
+                throw new RecoveryStoreError('queue-overflow', message);
+            }
+            events.set(eventId, { ...raw, event: { ...raw.event } });
+            changed = true;
+        }
         if (!changed)
             return 0;
-        this.persist(events, parts, receipts);
-        this.events.clear();
-        for (const [id, record] of events)
-            this.events.set(id, record);
-        this.parts.clear();
-        for (const [id, part] of parts)
-            this.parts.set(id, part);
-        this.receipts.clear();
-        for (const [id, receipt] of receipts)
-            this.receipts.set(id, receipt);
+        this.persist(events, parts, receipts, completed);
+        this.adopt(events, parts, receipts, completed);
         return 1;
     }
     partsForEvent(eventId) {
@@ -405,6 +492,8 @@ export class EventRecoveryStore {
         return this.receipts.has(receiptId);
     }
     isResolved(eventId) {
+        if (this.completedEvents.has(eventId))
+            return true;
         const eventReceipt = this.receipts.get(`receipt:${eventId}`);
         if (eventReceipt !== undefined)
             return true;

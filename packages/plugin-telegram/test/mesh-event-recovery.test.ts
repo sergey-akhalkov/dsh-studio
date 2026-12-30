@@ -335,16 +335,65 @@ describe('Connector event and delivery receipt recovery', () => {
     a.merge(snapshotB)
     const mergedSnapshot = a.snapshot()
     const ids = mergedSnapshot.events.map((record) => record.event.id).sort()
-    expect(ids).toEqual(['e1', 'e2', 'e3'])
-    expect(new Set(ids).size).toBe(3)
-    const part = mergedSnapshot.parts.find((entry) => entry.partId === 'p1')
-    expect(part).toMatchObject({ state: 'sent', messageId: 77 })
-    expect(mergedSnapshot.parts.filter((entry) => entry.partId === 'p1')).toHaveLength(1)
+    expect(ids).toEqual(['e2', 'e3'])
+    expect(new Set(ids).size).toBe(2)
+    expect(mergedSnapshot.completedEvents).toContain('e1')
+    expect(mergedSnapshot.parts.find((entry) => entry.partId === 'p1')).toBeUndefined()
+    expect(mergedSnapshot.parts.find((entry) => entry.partId === 'p2')).toMatchObject({
+      state: 'pending',
+    })
     expect(mergedSnapshot.receipts.find((entry) => entry.receiptId === 'r1')?.outcome).toBe(
       'delivered',
     )
-    expect(b.snapshot().events).toHaveLength(3)
-    expect(makeStore(dirA, 'desk').snapshot().events).toHaveLength(3)
+    expect(b.snapshot().events).toHaveLength(2)
+    expect(b.snapshot().completedEvents).toContain('e1')
+    expect(makeStore(dirA, 'desk').snapshot().events).toHaveLength(2)
+  })
+
+  it('releases completed payloads so capacity is reusable and merges cannot resurrect them', () => {
+    const dir = tempDir()
+    const store = makeStore(dir, 'desk', { maxEvents: 1 })
+    store.addLocalEvent(event('e1'))
+    const staleSnapshot = store.snapshot()
+    store.recordPart({ partId: 'p1', eventId: 'e1', state: 'sent', updatedAt: 1, messageId: 9 })
+    store.recordReceipt({
+      receiptId: 'receipt:p1',
+      eventId: 'e1',
+      partId: 'p1',
+      ownerNodeId: 'desk',
+      outcome: 'delivered',
+      confirmedAt: 2,
+      messageId: 9,
+    })
+    expect(store.status().eventCount).toBe(0)
+    expect(store.isResolved('e1')).toBe(true)
+    expect(store.deliverableEvents()).toEqual([])
+    expect(store.snapshot().events).toEqual([])
+    expect(store.snapshot().completedEvents).toContain('e1')
+
+    store.addLocalEvent(event('e2'))
+    expect(store.status().eventCount).toBe(1)
+    expect(store.deliverableEvents().map((item) => item.id)).toEqual(['e2'])
+    // An older peer copy still containing the completed event must not resurrect it.
+    store.merge(staleSnapshot)
+    expect(store.snapshot().events.map((record) => record.event.id)).toEqual(['e2'])
+    expect(store.isResolved('e1')).toBe(true)
+    expect(store.snapshot().completedEvents).toContain('e1')
+
+    const reloaded = makeStore(dir, 'desk', { maxEvents: 1 })
+    expect(reloaded.snapshot().events.map((record) => record.event.id)).toEqual(['e2'])
+    expect(reloaded.snapshot().completedEvents).toContain('e1')
+    reloaded.merge(staleSnapshot)
+    expect(reloaded.snapshot().events.map((record) => record.event.id)).toEqual(['e2'])
+    reloaded.recordReceipt({
+      receiptId: 'receipt:e2',
+      eventId: 'e2',
+      ownerNodeId: 'desk',
+      outcome: 'delivered',
+      confirmedAt: 3,
+    })
+    reloaded.addLocalEvent(event('e3'))
+    expect(reloaded.deliverableEvents().map((item) => item.id)).toEqual(['e3'])
   })
 
   it('reports queue-bound overflow and applies the declared reject-newest policy', () => {
