@@ -439,7 +439,7 @@ Full backup SHALL include every transferable memory section with data, bank conf
 #### Scenario: Unfinished operation is restored as history
 
 - **WHEN** an operation was pending or processing at export time
-- **THEN** its history is retained in the archive but it is not resumed automatically
+- **THEN** its operation row and safe redacted summary are retained in history but it is not resumed, executed, or allowed to schedule delivery automatically
 
 #### Scenario: One bank export fails
 
@@ -474,6 +474,35 @@ Before a transfer archive enters a generation, Git history, mirror, retained arc
 
 - **WHEN** the protected sidecar record is compared with Git, Raft state, snapshots, join-admission files, logs, reports, archives, and UI payloads
 - **THEN** the record is absent from all of them and reaches trusted nodes only through the authenticated encrypted secret channel
+
+### Requirement: Redaction of webhook copies in operation history
+
+Every transfer export SHALL recursively sanitize async-operation payloads, results, errors, and other JSON history for webhook credentials regardless of any current webhook row, including nested and JSON-encoded fields. Safe history MUST remain and unfinished operations MUST NOT resume. A local protected registry of current and retired webhook secret values MUST drive whole-archive sentinel checks, so export after delivery, rotation, or deletion succeeds with old and new secrets absent.
+
+#### Scenario: Delivery payload after webhook rotation or deletion
+
+- **WHEN** Hindsight stored a webhook delivery URL, secret, or HTTP config in an async-operation task payload and the webhook was then rotated or deleted before export
+- **THEN** the full export still succeeds, operation rows remain as safe inert history, current webhook state is represented only by its manifest metadata/ref or absence, and both old and new secret values are absent from archive, manifest, Git, mirror, quarantine, logs, and reports
+
+#### Scenario: Nested operation fields are sanitized recursively
+
+- **WHEN** a webhook-delivery task payload, result, or error contains nested objects, arrays, or JSON-encoded copies of the URL, secret, headers, or parameters
+- **THEN** those credential-bearing fields are removed or exact occurrences in safe text are replaced with an opaque marker while non-sensitive operation metadata is preserved
+
+#### Scenario: Unknown or unclassifiable operation data fails closed
+
+- **WHEN** a webhook-delivery operation contains an unknown task type, unclassified field, or binary hit that the sanitizer cannot classify safely
+- **THEN** publication is blocked, the previous valid generation stays current, and diagnostics name only the record/path and opaque reference, never a secret
+
+#### Scenario: Retired sentinels are still detected after rotation
+
+- **WHEN** a webhook secret, URL, or header value was replaced or removed
+- **THEN** its value stays only in the local protected redaction registry and still drives whole-archive checks, catching copies in other history/error fields while never entering UI, Raft, Git, delivery to other nodes, logs, or reports
+
+#### Scenario: Restored operation history remains inert and secret-free
+
+- **WHEN** a sanitized archive containing completed, pending, or processing webhook operation history is restored
+- **THEN** the history rows and safe summaries are present, old and new delivery credentials are absent, unfinished operations remain historical and start no delivery attempt, and only current webhooks with a matching delivery sidecar may be registered
 
 ### Requirement: Restore with protected webhook delivery
 
