@@ -1,0 +1,1037 @@
+import { randomUUID } from 'node:crypto';
+import { SessionToolsError } from './errors.js';
+const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+const DEFAULT_WAIT_MS = 30_000;
+const MAX_WAIT_MS = 300_000;
+const DEFAULT_EVENT_LIMIT = 100;
+const MAX_EVENT_LIMIT = 500;
+function isRecord(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+function nonEmptyString(value) {
+    return typeof value === 'string' && value.trim() !== '';
+}
+function positiveInteger(value) {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+function nonNegativeInteger(value) {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+function resolveService(source) {
+    return typeof source === 'function' ? source() : source;
+}
+function codeOf(error, fallback) {
+    if (isRecord(error) && typeof error.code === 'string' && error.code.length > 0)
+        return error.code;
+    return fallback;
+}
+function messageOf(error, fallback) {
+    if (error instanceof Error)
+        return error.message;
+    if (isRecord(error) && typeof error.message === 'string')
+        return error.message;
+    return fallback;
+}
+function uncertain(error) {
+    return error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
+}
+function requestIdOrGenerated(value) {
+    if (value === undefined)
+        return randomUUID();
+    if (!nonEmptyString(value) || !REQUEST_ID_PATTERN.test(value)) {
+        throw new SessionToolsError('invalid-request', 'requestId is invalid');
+    }
+    return value;
+}
+function sanitizeEvent(event) {
+    if (typeof event.seq !== 'number' || typeof event.type !== 'string')
+        return undefined;
+    return {
+        seq: event.seq,
+        type: event.type,
+        ...(typeof event.time === 'number' ? { time: event.time } : {}),
+        ...('data' in event ? { data: event.data } : {}),
+        ...(event.surfaceOp === undefined ? {} : { surfaceOp: event.surfaceOp }),
+        ...(event.sourceEventSeqs === undefined ? {} : { sourceEventSeqs: event.sourceEventSeqs }),
+        ...(event.ignorable === true ? { ignorable: true } : {}),
+    };
+}
+function assistantText(event) {
+    if (event.type !== 'assistant/message' || !isRecord(event.data))
+        return undefined;
+    const message = event.data.message;
+    if (!isRecord(message) || !Array.isArray(message.content))
+        return undefined;
+    const text = message.content
+        .filter((block) => isRecord(block) && block.type === 'text' && typeof block.text === 'string')
+        .map((block) => block.text)
+        .join('\n')
+        .trim();
+    return text === '' ? undefined : text;
+}
+function completionEvidence(events, afterSeq, promptRequestId) {
+    const ordered = events
+        .filter((event) => typeof event.seq === 'number' && typeof event.type === 'string')
+        .toSorted((left, right) => left.seq - right.seq);
+    let currentTurn;
+    let promptTurn;
+    let promptSeq;
+    let endSeq;
+    for (const event of ordered) {
+        const data = isRecord(event.data) ? event.data : undefined;
+        if (event.type === 'turn/start' && typeof data?.turn === 'number') {
+            currentTurn = data.turn;
+            continue;
+        }
+        if (promptTurn === undefined &&
+            event.seq > afterSeq &&
+            event.type === 'user/message' &&
+            isRecord(data?.source) &&
+            data.source.rpcId === promptRequestId &&
+            currentTurn !== undefined) {
+            promptTurn = currentTurn;
+            promptSeq = event.seq;
+            continue;
+        }
+        if (promptTurn !== undefined &&
+            promptSeq !== undefined &&
+            event.type === 'turn/end' &&
+            typeof data?.turn === 'number' &&
+            data.turn === promptTurn &&
+            event.seq > promptSeq) {
+            endSeq = event.seq;
+            break;
+        }
+    }
+    if (endSeq === undefined || promptSeq === undefined)
+        return { completed: false, answer: '' };
+    const answer = ordered
+        .filter((event) => event.seq > promptSeq && event.seq < endSeq)
+        .map((event) => assistantText(event))
+        .filter((text) => text !== undefined)
+        .join('\n\n');
+    return { completed: true, answer };
+}
+export class SessionToolsHost {
+    authority;
+    options;
+    promptBaselines = new Map();
+    spawnInFlight = new Map();
+    constructor(options) {
+        this.options = options;
+        this.authority = options.authority;
+    }
+    controller() {
+        return resolveService(this.options.controller);
+    }
+    workspaceRegistry() {
+        return resolveService(this.options.workspaceRegistry);
+    }
+    sessions() {
+        return resolveService(this.options.sessions);
+    }
+    sessionQuery() {
+        return resolveService(this.options.sessionQuery);
+    }
+    remoteTransport() {
+        return resolveService(this.options.remoteTransport);
+    }
+    localWorkspaces() {
+        return (this.workspaceRegistry()
+            ?.list?.()
+            .map((workspace) => ({
+            id: workspace.id,
+            ...(workspace.title === undefined ? {} : { title: workspace.title }),
+            ...(workspace.path === undefined ? {} : { path: workspace.path }),
+        })) ?? []);
+    }
+    async readEvents(sessionId) {
+        const live = this.sessions()?.get?.(sessionId);
+        if (live?.snapshotEvents !== undefined)
+            return live.snapshotEvents();
+        const query = this.sessionQuery();
+        if (query?.readSession !== undefined) {
+            try {
+                const snapshot = await query.readSession(sessionId);
+                return snapshot.events ?? [];
+            }
+            catch {
+                return [];
+            }
+        }
+        return [];
+    }
+    async activeChildren(callerSessionId) {
+        const childIds = new Set(this.authority.lineageChildren(callerSessionId).map((record) => record.sessionId));
+        if (childIds.size === 0)
+            return 0;
+        const controller = this.controller();
+        if (controller?.list === undefined)
+            return childIds.size;
+        try {
+            const listed = await controller.list({});
+            if (!Array.isArray(listed.items))
+                return childIds.size;
+            return listed.items.filter((item) => typeof item.sessionId === 'string' &&
+                childIds.has(item.sessionId) &&
+                item.running === true).length;
+        }
+        catch {
+            return childIds.size;
+        }
+    }
+    async sessionBinding(sessionId) {
+        let header;
+        const live = this.sessions()?.get?.(sessionId);
+        header = live?.header;
+        if (header === undefined || typeof header.createdAt !== 'number') {
+            try {
+                const snapshot = await this.sessionQuery()?.readSession?.(sessionId);
+                header = snapshot?.session ?? snapshot?.header;
+            }
+            catch {
+                return undefined;
+            }
+        }
+        if (header === undefined || typeof header.createdAt !== 'number')
+            return undefined;
+        const cwd = typeof header.cwd === 'string' ? header.cwd : undefined;
+        let workspaceId;
+        try {
+            workspaceId = this.workspaceRegistry()?.resolveBySession?.(sessionId)?.id;
+        }
+        catch {
+            workspaceId = undefined;
+        }
+        if (workspaceId === undefined && cwd !== undefined) {
+            workspaceId = this.localWorkspaces().find((workspace) => workspace.path !== undefined &&
+                (cwd === workspace.path ||
+                    cwd.startsWith(`${workspace.path}\\`) ||
+                    cwd.startsWith(`${workspace.path}/`)))?.id;
+        }
+        return {
+            sessionId,
+            createdAt: header.createdAt,
+            ...(cwd === undefined ? {} : { cwd }),
+            ...(workspaceId === undefined ? {} : { workspaceId }),
+        };
+    }
+    async list(callerSessionId, input = {}) {
+        if (!nonEmptyString(callerSessionId)) {
+            throw new SessionToolsError('unauthenticated', 'an authenticated caller session is required');
+        }
+        const nodeId = input.nodeId?.trim();
+        if (nodeId !== undefined && nodeId !== '' && nodeId !== 'local') {
+            const grant = this.authority.getGrant(callerSessionId);
+            if (grant?.allowedNodeIds !== undefined && !grant.allowedNodeIds.includes(nodeId)) {
+                throw new SessionToolsError('target-not-allowed', 'target PC is outside the caller grant scope');
+            }
+            const transport = this.remoteTransport();
+            if (transport === undefined) {
+                throw new SessionToolsError('remote-unavailable', 'Remote agents transport is unavailable');
+            }
+            const targets = await transport.listTargets();
+            return {
+                local: undefined,
+                remote: {
+                    available: true,
+                    targets: targets.filter((target) => target.nodeId === nodeId &&
+                        (grant?.allowedNodeIds === undefined || grant.allowedNodeIds.includes(target.nodeId))),
+                },
+            };
+        }
+        const grant = this.authority.getGrant(callerSessionId);
+        const lineage = this.authority.lineageChildren(callerSessionId).map((record) => ({ ...record }));
+        const localAllowed = grant?.allowedNodeIds === undefined || grant.allowedNodeIds.includes('local');
+        const local = {
+            nodeId: 'local',
+            workspaces: localAllowed
+                ? this.localWorkspaces().filter((workspace) => grant?.allowedWorkspaceIds === undefined ||
+                    grant.allowedWorkspaceIds.includes(workspace.id))
+                : [],
+            sessions: lineage,
+        };
+        const transport = this.remoteTransport();
+        if (transport === undefined) {
+            return {
+                local,
+                remote: { available: false, code: 'remote-unavailable', targets: [] },
+            };
+        }
+        try {
+            const targets = (await transport.listTargets()).filter((target) => (target.nodeId === 'local' ? localAllowed : true) &&
+                (grant?.allowedNodeIds === undefined || grant.allowedNodeIds.includes(target.nodeId)));
+            return {
+                local,
+                remote: { available: true, targets },
+            };
+        }
+        catch (error) {
+            return {
+                local,
+                remote: {
+                    available: true,
+                    targets: [],
+                    error: {
+                        code: codeOf(error, 'remote-unavailable'),
+                        message: messageOf(error, 'remote list failed'),
+                    },
+                },
+            };
+        }
+    }
+    async spawn(callerSessionId, input, signal) {
+        if (!nonEmptyString(callerSessionId)) {
+            throw new SessionToolsError('unauthenticated', 'an authenticated caller session is required');
+        }
+        if (!isRecord(input))
+            throw new SessionToolsError('invalid-request', 'spawn input is required');
+        if (!nonEmptyString(input.workspaceId)) {
+            throw new SessionToolsError('invalid-request', 'workspaceId is required');
+        }
+        if (input.agentPreset !== undefined && !nonEmptyString(input.agentPreset)) {
+            throw new SessionToolsError('invalid-request', 'agentPreset must be a non-empty string');
+        }
+        const nodeId = input.nodeId === undefined || input.nodeId === 'local' ? 'local' : input.nodeId;
+        if (!nonEmptyString(nodeId))
+            throw new SessionToolsError('invalid-request', 'nodeId is invalid');
+        const requestId = requestIdOrGenerated(input.requestId);
+        const inFlightKey = `${callerSessionId}\u0000${requestId}`;
+        const existing = this.spawnInFlight.get(inFlightKey);
+        if (existing !== undefined)
+            return await existing;
+        const run = this.spawnOnce(callerSessionId, {
+            nodeId,
+            workspaceId: input.workspaceId.trim(),
+            ...(input.agentPreset === undefined ? {} : { agentPreset: input.agentPreset.trim() }),
+            requestId,
+            ...(signal === undefined ? {} : { signal }),
+        });
+        this.spawnInFlight.set(inFlightKey, run);
+        try {
+            return await run;
+        }
+        finally {
+            if (this.spawnInFlight.get(inFlightKey) === run)
+                this.spawnInFlight.delete(inFlightKey);
+        }
+    }
+    async spawnOnce(callerSessionId, input) {
+        const remote = input.nodeId !== 'local';
+        const transport = remote ? this.remoteTransport() : undefined;
+        if (remote && transport === undefined) {
+            throw new SessionToolsError('remote-unavailable', 'Remote agents transport is unavailable');
+        }
+        const controller = this.controller();
+        if (!remote && controller?.create === undefined) {
+            throw new SessionToolsError('session-service-unavailable', 'the session controller cannot create sessions');
+        }
+        if (remote === false) {
+            const workspaces = this.localWorkspaces();
+            if (!workspaces.some((workspace) => workspace.id === input.workspaceId)) {
+                throw new SessionToolsError('workspace-not-found', 'the requested workspace is not registered on this Host');
+            }
+        }
+        const activeChildren = await this.activeChildren(callerSessionId);
+        const reserved = this.authority.reserveSpawn({
+            callerSessionId,
+            requestId: input.requestId,
+            nodeId: input.nodeId,
+            workspaceId: input.workspaceId,
+            ...(input.agentPreset === undefined ? {} : { agentPreset: input.agentPreset }),
+            activeChildren,
+        });
+        if (reserved.kind === 'replay')
+            return reserved.outcome;
+        const reservation = reserved.reservation;
+        if (remote) {
+            try {
+                const grant = this.authority.getGrant(callerSessionId);
+                const result = await transport?.spawn({
+                    nodeId: input.nodeId,
+                    workspaceId: input.workspaceId,
+                    ...(input.agentPreset === undefined ? {} : { agentPreset: input.agentPreset }),
+                    requestId: input.requestId,
+                    sessionId: reservation.sessionId,
+                    callerSessionId,
+                    ...(grant === undefined
+                        ? {}
+                        : {
+                            callerGrant: {
+                                campaign: grant.campaign,
+                                remainingDepth: grant.remainingDepth,
+                                operations: grant.operations,
+                                allowedNodeIds: grant.allowedNodeIds,
+                                allowedWorkspaceIds: grant.allowedWorkspaceIds,
+                                expiresAt: grant.expiresAt,
+                                childPolicy: grant.childPolicy,
+                            },
+                        }),
+                }, input.signal);
+                if (!isRecord(result) || typeof result.outcome !== 'string') {
+                    return this.authority.completeSpawn(input.requestId, {
+                        outcome: 'unknown',
+                        code: 'invalid-response',
+                        message: 'remote spawn returned no valid outcome',
+                    });
+                }
+                if (result.outcome === 'accepted') {
+                    const sessionId = nonEmptyString(result.sessionId)
+                        ? result.sessionId.trim()
+                        : reservation.sessionId;
+                    const agentPreset = nonEmptyString(result.agentPreset)
+                        ? result.agentPreset.trim()
+                        : input.agentPreset;
+                    return this.authority.completeSpawn(input.requestId, {
+                        outcome: 'accepted',
+                        sessionId,
+                        ...(agentPreset === undefined ? {} : { agentPreset }),
+                    });
+                }
+                if (result.outcome === 'refused') {
+                    return this.authority.completeSpawn(input.requestId, {
+                        outcome: 'refused',
+                        code: typeof result.code === 'string' ? result.code : 'create-refused',
+                        message: typeof result.message === 'string' ? result.message : 'remote spawn was refused',
+                    });
+                }
+                return this.authority.completeSpawn(input.requestId, {
+                    outcome: 'unknown',
+                    code: typeof result.code === 'string' ? result.code : 'delivery-unknown',
+                    message: typeof result.message === 'string' ? result.message : 'remote spawn outcome is unknown',
+                });
+            }
+            catch (error) {
+                if (uncertain(error)) {
+                    return this.authority.completeSpawn(input.requestId, {
+                        outcome: 'unknown',
+                        code: 'delivery-unknown',
+                        message: messageOf(error, 'remote spawn outcome is unknown'),
+                    });
+                }
+                return this.authority.completeSpawn(input.requestId, {
+                    outcome: 'refused',
+                    code: codeOf(error, 'create-refused'),
+                    message: messageOf(error, 'remote spawn refused'),
+                });
+            }
+        }
+        try {
+            const created = await controller?.create?.({
+                workspaceId: input.workspaceId,
+                sessionId: reservation.sessionId,
+                ...(input.agentPreset === undefined ? {} : { agentPreset: input.agentPreset }),
+            });
+            const sessionId = typeof created === 'string'
+                ? created
+                : isRecord(created) && nonEmptyString(created.sessionId)
+                    ? created.sessionId
+                    : undefined;
+            if (sessionId === undefined) {
+                return this.authority.completeSpawn(input.requestId, {
+                    outcome: 'unknown',
+                    code: 'invalid-response',
+                    message: 'session controller returned no session id',
+                });
+            }
+            const agentPreset = isRecord(created) && nonEmptyString(created.agentPreset)
+                ? created.agentPreset
+                : input.agentPreset;
+            return this.authority.completeSpawn(input.requestId, {
+                outcome: 'accepted',
+                sessionId,
+                ...(agentPreset === undefined ? {} : { agentPreset }),
+            });
+        }
+        catch (error) {
+            if (uncertain(error)) {
+                return this.authority.completeSpawn(input.requestId, {
+                    outcome: 'unknown',
+                    code: 'delivery-unknown',
+                    message: messageOf(error, 'root session creation outcome is unknown'),
+                });
+            }
+            return this.authority.completeSpawn(input.requestId, {
+                outcome: 'refused',
+                code: codeOf(error, 'create-refused'),
+                message: messageOf(error, 'root session creation failed'),
+            });
+        }
+    }
+    async prompt(callerSessionId, input, signal) {
+        if (!nonEmptyString(callerSessionId)) {
+            throw new SessionToolsError('unauthenticated', 'an authenticated caller session is required');
+        }
+        if (!isRecord(input) || !nonEmptyString(input.sessionId)) {
+            throw new SessionToolsError('invalid-request', 'sessionId is required');
+        }
+        if (!nonEmptyString(input.text))
+            throw new SessionToolsError('invalid-request', 'text is required');
+        const sessionId = input.sessionId.trim();
+        const requestId = requestIdOrGenerated(input.requestId);
+        const nodeId = input.nodeId === undefined || input.nodeId === 'local' ? 'local' : input.nodeId;
+        if (!nonEmptyString(nodeId))
+            throw new SessionToolsError('invalid-request', 'nodeId is invalid');
+        this.authority.authorizeSessionOperation(callerSessionId, 'prompt', sessionId);
+        if (nodeId !== 'local') {
+            const transport = this.remoteTransport();
+            if (transport === undefined) {
+                throw new SessionToolsError('remote-unavailable', 'Remote agents transport is unavailable');
+            }
+            const grant = this.authority.getGrant(callerSessionId);
+            const result = await transport.prompt({
+                nodeId,
+                sessionId,
+                text: input.text,
+                requestId,
+                callerSessionId,
+                ...(grant === undefined ? {} : { callerGrant: grant }),
+            }, signal);
+            if (!isRecord(result) || typeof result.outcome !== 'string') {
+                throw new SessionToolsError('invalid-response', 'remote prompt returned no valid outcome');
+            }
+            return {
+                requestId,
+                sessionId,
+                outcome: result.outcome === 'accepted' ||
+                    result.outcome === 'refused' ||
+                    result.outcome === 'unknown'
+                    ? result.outcome
+                    : 'unknown',
+                ...(typeof result.code === 'string' ? { code: result.code } : {}),
+                ...(typeof result.message === 'string' ? { message: result.message } : {}),
+                cursorBeforePrompt: typeof result.cursorBeforePrompt === 'number' ? result.cursorBeforePrompt : 0,
+            };
+        }
+        const controller = this.controller();
+        if (controller?.prompt === undefined) {
+            throw new SessionToolsError('session-service-unavailable', 'the session controller cannot prompt');
+        }
+        const events = await this.readEvents(sessionId);
+        const cursorBeforePrompt = events.reduce((max, event) => (typeof event.seq === 'number' && event.seq > max ? event.seq : max), 0);
+        this.promptBaselines.set(`${sessionId}\u0000${requestId}`, cursorBeforePrompt);
+        try {
+            const result = await controller.prompt({
+                requestId,
+                sessionId,
+                mode: 'queue',
+                content: [{ type: 'text', text: input.text }],
+            }, signal ?? AbortSignal.timeout(170_000));
+            if (result?.accepted !== true) {
+                return {
+                    requestId,
+                    sessionId,
+                    outcome: 'refused',
+                    code: 'prompt-refused',
+                    message: 'the session controller rejected the prompt',
+                    cursorBeforePrompt,
+                };
+            }
+            const sessions = this.sessions();
+            if (sessions?.flush !== undefined) {
+                const live = sessions.get?.(sessionId);
+                let flushed = false;
+                try {
+                    flushed = live !== undefined && (await sessions.flush(live));
+                }
+                catch {
+                    flushed = false;
+                }
+                if (!flushed) {
+                    return {
+                        requestId,
+                        sessionId,
+                        outcome: 'unknown',
+                        code: 'delivery-unknown',
+                        message: 'prompt durability was not confirmed',
+                        cursorBeforePrompt,
+                    };
+                }
+            }
+            return { requestId, sessionId, outcome: 'accepted', cursorBeforePrompt };
+        }
+        catch (error) {
+            if (uncertain(error)) {
+                return {
+                    requestId,
+                    sessionId,
+                    outcome: 'unknown',
+                    code: 'delivery-unknown',
+                    message: messageOf(error, 'prompt delivery outcome is unknown'),
+                    cursorBeforePrompt,
+                };
+            }
+            return {
+                requestId,
+                sessionId,
+                outcome: 'refused',
+                code: codeOf(error, 'prompt-refused'),
+                message: messageOf(error, 'prompt delivery was refused'),
+                cursorBeforePrompt,
+            };
+        }
+    }
+    async wait(callerSessionId, input, signal) {
+        if (!nonEmptyString(callerSessionId)) {
+            throw new SessionToolsError('unauthenticated', 'an authenticated caller session is required');
+        }
+        if (!isRecord(input) || !nonEmptyString(input.sessionId)) {
+            throw new SessionToolsError('invalid-request', 'sessionId is required');
+        }
+        if (!nonEmptyString(input.promptRequestId)) {
+            throw new SessionToolsError('invalid-request', 'promptRequestId is required');
+        }
+        const sessionId = input.sessionId.trim();
+        const promptRequestId = input.promptRequestId.trim();
+        const nodeId = input.nodeId === undefined || input.nodeId === 'local' ? 'local' : input.nodeId;
+        if (!nonEmptyString(nodeId))
+            throw new SessionToolsError('invalid-request', 'nodeId is invalid');
+        if (input.afterSeq !== undefined && !nonNegativeInteger(input.afterSeq)) {
+            throw new SessionToolsError('invalid-request', 'afterSeq must be a non-negative integer');
+        }
+        if (input.timeoutMs !== undefined &&
+            (!positiveInteger(input.timeoutMs) || input.timeoutMs > MAX_WAIT_MS)) {
+            throw new SessionToolsError('invalid-request', `timeoutMs must be a positive integer up to ${String(MAX_WAIT_MS)}`);
+        }
+        if (input.maxMessages !== undefined && !positiveInteger(input.maxMessages)) {
+            throw new SessionToolsError('invalid-request', 'maxMessages must be a positive integer');
+        }
+        if (input.limit !== undefined &&
+            (!positiveInteger(input.limit) || input.limit > MAX_EVENT_LIMIT)) {
+            throw new SessionToolsError('invalid-request', `limit must be a positive integer up to ${String(MAX_EVENT_LIMIT)}`);
+        }
+        const timeoutMs = input.timeoutMs ?? DEFAULT_WAIT_MS;
+        const maxMessages = input.maxMessages ?? 20;
+        const limit = input.limit ?? DEFAULT_EVENT_LIMIT;
+        this.authority.authorizeSessionOperation(callerSessionId, 'wait', sessionId);
+        if (nodeId !== 'local') {
+            const transport = this.remoteTransport();
+            if (transport === undefined) {
+                throw new SessionToolsError('remote-unavailable', 'Remote agents transport is unavailable');
+            }
+            const grant = this.authority.getGrant(callerSessionId);
+            const result = await transport.wait({
+                nodeId,
+                sessionId,
+                promptRequestId,
+                ...(input.afterSeq === undefined ? {} : { afterSeq: input.afterSeq }),
+                timeoutMs,
+                maxMessages,
+                limit,
+                callerSessionId,
+                ...(grant === undefined ? {} : { callerGrant: grant }),
+            }, signal);
+            if (!isRecord(result) ||
+                typeof result.reason !== 'string' ||
+                result.sessionId !== sessionId) {
+                throw new SessionToolsError('invalid-response', 'remote wait returned no valid result');
+            }
+            return result;
+        }
+        const controller = this.controller();
+        if (controller?.wait === undefined) {
+            throw new SessionToolsError('session-service-unavailable', 'the session controller cannot wait');
+        }
+        const afterSeq = input.afterSeq ?? this.promptBaselines.get(`${sessionId}\u0000${promptRequestId}`) ?? 0;
+        let waitResult;
+        try {
+            const timeoutSignal = AbortSignal.timeout(timeoutMs + 1_000);
+            const waitSignal = signal === undefined ? timeoutSignal : AbortSignal.any([signal, timeoutSignal]);
+            waitResult = await controller.wait({ sessionId, timeoutMs, afterSeq, maxMessages }, waitSignal);
+        }
+        catch (error) {
+            if (uncertain(error)) {
+                const events = await this.readEvents(sessionId);
+                const fresh = events
+                    .filter((event) => typeof event.seq === 'number' && event.seq > afterSeq)
+                    .slice(0, limit);
+                return {
+                    requestId: promptRequestId,
+                    sessionId,
+                    reason: 'timeout',
+                    state: {
+                        active: true,
+                        running: true,
+                        cursor: fresh.at(-1)?.seq ?? afterSeq,
+                        queuedPrompt: false,
+                        pendingInput: [],
+                    },
+                    answer: '',
+                    events: fresh
+                        .map(sanitizeEvent)
+                        .filter((event) => event !== undefined),
+                    cursor: fresh.at(-1)?.seq ?? afterSeq,
+                    truncated: false,
+                };
+            }
+            throw new SessionToolsError(codeOf(error, 'session-service-unavailable'), messageOf(error, 'session wait failed'), { cause: error });
+        }
+        const rawState = waitResult.state;
+        const pendingInput = Array.isArray(rawState?.pendingInput)
+            ? rawState.pendingInput.filter((item) => item === 'approval' || item === 'question' || item === 'other')
+            : [];
+        const queue = Array.isArray(rawState?.queue) ? rawState.queue : [];
+        const queuedPrompt = queue.some((item) => isRecord(item) && item.rpcId === promptRequestId);
+        const events = await this.readEvents(sessionId);
+        const evidence = completionEvidence(events, afterSeq, promptRequestId);
+        const freshAll = events.filter((event) => typeof event.seq === 'number' && event.seq > afterSeq);
+        const fresh = freshAll.slice(0, limit);
+        const cursor = fresh.at(-1)?.seq ?? afterSeq;
+        const state = {
+            active: rawState?.active === true,
+            running: rawState?.running === true,
+            cursor: typeof rawState?.cursor === 'number' ? rawState.cursor : cursor,
+            queuedPrompt,
+            pendingInput,
+        };
+        const base = {
+            requestId: promptRequestId,
+            sessionId,
+            state,
+            answer: evidence.answer,
+            events: fresh
+                .map((event) => sanitizeEvent(event))
+                .filter((event) => event !== undefined),
+            cursor,
+            truncated: freshAll.length > fresh.length,
+        };
+        if (pendingInput.length > 0 || waitResult.reason === 'input-required') {
+            return { ...base, reason: 'input-required' };
+        }
+        if (evidence.completed && !queuedPrompt) {
+            return { ...base, reason: 'completed' };
+        }
+        if (waitResult.reason === 'timeout') {
+            return { ...base, reason: 'timeout' };
+        }
+        return { ...base, reason: 'queued' };
+    }
+    async stop(callerSessionId, input, signal) {
+        if (!nonEmptyString(callerSessionId)) {
+            throw new SessionToolsError('unauthenticated', 'an authenticated caller session is required');
+        }
+        if (!isRecord(input) || !nonEmptyString(input.sessionId)) {
+            throw new SessionToolsError('invalid-request', 'sessionId is required');
+        }
+        const sessionId = input.sessionId.trim();
+        const requestId = input.requestId === undefined ? undefined : requestIdOrGenerated(input.requestId);
+        const nodeId = input.nodeId === undefined || input.nodeId === 'local' ? 'local' : input.nodeId;
+        if (!nonEmptyString(nodeId))
+            throw new SessionToolsError('invalid-request', 'nodeId is invalid');
+        this.authority.authorizeSessionOperation(callerSessionId, 'stop', sessionId);
+        if (nodeId !== 'local') {
+            const transport = this.remoteTransport();
+            if (transport === undefined) {
+                throw new SessionToolsError('remote-unavailable', 'Remote agents transport is unavailable');
+            }
+            const grant = this.authority.getGrant(callerSessionId);
+            const result = await transport.stop({
+                nodeId,
+                sessionId,
+                ...(requestId === undefined ? {} : { requestId }),
+                callerSessionId,
+                ...(grant === undefined ? {} : { callerGrant: grant }),
+            }, signal);
+            if (!isRecord(result) || typeof result.outcome !== 'string') {
+                throw new SessionToolsError('invalid-response', 'remote stop returned no valid outcome');
+            }
+            return {
+                sessionId,
+                ...(requestId === undefined ? {} : { requestId }),
+                outcome: result.outcome === 'accepted' ||
+                    result.outcome === 'refused' ||
+                    result.outcome === 'unknown'
+                    ? result.outcome
+                    : 'unknown',
+                ...(typeof result.code === 'string' ? { code: result.code } : {}),
+                ...(typeof result.message === 'string' ? { message: result.message } : {}),
+            };
+        }
+        const controller = this.controller();
+        if (controller?.cancel === undefined) {
+            throw new SessionToolsError('session-service-unavailable', 'the session controller cannot stop runs');
+        }
+        try {
+            const result = controller.cancel({ sessionId });
+            if (result?.accepted !== true) {
+                return {
+                    sessionId,
+                    ...(requestId === undefined ? {} : { requestId }),
+                    outcome: 'refused',
+                    code: 'stop-refused',
+                    message: 'the stop request was not accepted',
+                };
+            }
+            return {
+                sessionId,
+                ...(requestId === undefined ? {} : { requestId }),
+                outcome: 'accepted',
+            };
+        }
+        catch (error) {
+            if (uncertain(error)) {
+                return {
+                    sessionId,
+                    ...(requestId === undefined ? {} : { requestId }),
+                    outcome: 'unknown',
+                    code: 'delivery-unknown',
+                    message: messageOf(error, 'stop outcome is unknown'),
+                };
+            }
+            return {
+                sessionId,
+                ...(requestId === undefined ? {} : { requestId }),
+                outcome: 'refused',
+                code: codeOf(error, 'stop-refused'),
+                message: messageOf(error, 'stop request was refused'),
+            };
+        }
+    }
+}
+const JSON_OUTPUT = {
+    schema: { type: 'object', additionalProperties: true },
+    render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+};
+function callerFromExec(exec) {
+    if (!isRecord(exec)) {
+        throw new SessionToolsError('unauthenticated', 'an authenticated caller session is required');
+    }
+    if (nonEmptyString(exec.sessionId))
+        return exec.sessionId.trim();
+    const agent = exec.agent;
+    if (isRecord(agent) && isRecord(agent.session) && nonEmptyString(agent.session.id)) {
+        return agent.session.id.trim();
+    }
+    throw new SessionToolsError('unauthenticated', 'an authenticated caller session is required');
+}
+function argumentsRecord(value) {
+    if (!isRecord(value))
+        throw new SessionToolsError('invalid-request', 'arguments must be an object');
+    return value;
+}
+function rejectUnknown(record, allowed) {
+    const unknown = Object.keys(record).filter((key) => !allowed.includes(key));
+    if (unknown.length > 0) {
+        throw new SessionToolsError('invalid-request', `unknown argument(s): ${unknown.join(', ')}`);
+    }
+}
+function stringArg(record, name, required) {
+    const value = record[name];
+    if (value === undefined) {
+        if (required)
+            throw new SessionToolsError('invalid-request', `${name} is required`);
+        return undefined;
+    }
+    if (!nonEmptyString(value)) {
+        throw new SessionToolsError('invalid-request', `${name} must be a non-empty string`);
+    }
+    return value.trim();
+}
+function integerArg(record, name, minimum) {
+    const value = record[name];
+    if (value === undefined)
+        return undefined;
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < minimum) {
+        throw new SessionToolsError('invalid-request', `${name} must be an integer >= ${String(minimum)}`);
+    }
+    return value;
+}
+const NODE_ID = {
+    type: 'string',
+    description: 'Target paired PC id; omit or use local for this Host.',
+};
+export function rootSessionToolDefinitions(host) {
+    return [
+        {
+            name: 'root_sessions_list',
+            description: 'List this Host and available paired PCs with their registered workspaces and the sessions you spawned within your grant scope. Listing needs no spawn grant and never exposes credentials or grants as authority.',
+            parameters: {
+                type: 'object',
+                properties: { nodeId: NODE_ID },
+                additionalProperties: false,
+            },
+            output: JSON_OUTPUT,
+            execute: async (args, exec) => {
+                const caller = callerFromExec(exec);
+                const record = argumentsRecord(args);
+                rejectUnknown(record, ['nodeId']);
+                const nodeId = stringArg(record, 'nodeId', false);
+                return await host.list(caller, nodeId === undefined ? {} : { nodeId });
+            },
+        },
+        {
+            name: 'root_sessions_spawn',
+            description: 'Spawn an ordinary root session in an existing registered workspace on this Host or a paired PC. Requires an active owner-issued grant with spawn scope and quota. Arbitrary cwd, workspace registry mutation, and grant arguments are forbidden; the new session receives no spawn grant unless the owner grant has a child policy.',
+            parameters: {
+                type: 'object',
+                properties: {
+                    nodeId: NODE_ID,
+                    workspaceId: { type: 'string', description: 'Existing registered workspace id.' },
+                    agentPreset: { type: 'string', description: 'Optional agent preset id.' },
+                    requestId: {
+                        type: 'string',
+                        description: 'Optional stable request id for idempotent retry.',
+                    },
+                },
+                required: ['workspaceId'],
+                additionalProperties: false,
+            },
+            output: JSON_OUTPUT,
+            execute: async (args, exec) => {
+                const caller = callerFromExec(exec);
+                const record = argumentsRecord(args);
+                rejectUnknown(record, ['nodeId', 'workspaceId', 'agentPreset', 'requestId']);
+                const nodeId = stringArg(record, 'nodeId', false);
+                const workspaceId = stringArg(record, 'workspaceId', true);
+                const agentPreset = stringArg(record, 'agentPreset', false);
+                const requestId = stringArg(record, 'requestId', false);
+                return await host.spawn(caller, {
+                    ...(nodeId === undefined ? {} : { nodeId }),
+                    workspaceId,
+                    ...(agentPreset === undefined ? {} : { agentPreset }),
+                    ...(requestId === undefined ? {} : { requestId }),
+                }, exec.signal);
+            },
+        },
+        {
+            name: 'root_sessions_prompt',
+            description: 'Send a prompt with a stable request id to one of your spawned sessions or an owner-authorised existing session. Returns accepted, refused, or unknown delivery with the cursor before the prompt. It does not wait for the answer.',
+            parameters: {
+                type: 'object',
+                properties: {
+                    nodeId: NODE_ID,
+                    sessionId: { type: 'string', description: 'Target session id.' },
+                    text: { type: 'string', description: 'Prompt text.' },
+                    requestId: {
+                        type: 'string',
+                        description: 'Optional stable request id for idempotent retry.',
+                    },
+                },
+                required: ['sessionId', 'text'],
+                additionalProperties: false,
+            },
+            output: JSON_OUTPUT,
+            execute: async (args, exec) => {
+                const caller = callerFromExec(exec);
+                const record = argumentsRecord(args);
+                rejectUnknown(record, ['nodeId', 'sessionId', 'text', 'requestId']);
+                const nodeId = stringArg(record, 'nodeId', false);
+                const sessionId = stringArg(record, 'sessionId', true);
+                const text = stringArg(record, 'text', true);
+                const requestId = stringArg(record, 'requestId', false);
+                return await host.prompt(caller, {
+                    ...(nodeId === undefined ? {} : { nodeId }),
+                    sessionId,
+                    text,
+                    ...(requestId === undefined ? {} : { requestId }),
+                }, exec.signal);
+            },
+        },
+        {
+            name: 'root_sessions_wait',
+            description: 'Wait for a prompt request to complete and return bounded answer/events, pending-input state, and the next cursor. Completion requires the matching user message and its turn end; queued delivery or a cancelled earlier turn is not completion. A timeout does not stop the session and pending approvals/questions are never answered by this tool.',
+            parameters: {
+                type: 'object',
+                properties: {
+                    nodeId: NODE_ID,
+                    sessionId: { type: 'string', description: 'Target session id.' },
+                    promptRequestId: {
+                        type: 'string',
+                        description: 'Request id returned by root_sessions_prompt.',
+                    },
+                    afterSeq: {
+                        type: 'integer',
+                        description: 'Optional exclusive event cursor before the prompt.',
+                    },
+                    timeoutMs: {
+                        type: 'integer',
+                        description: `Wait deadline in milliseconds (default ${String(DEFAULT_WAIT_MS)}).`,
+                    },
+                    maxMessages: {
+                        type: 'integer',
+                        description: 'Optional bounded assistant message count.',
+                    },
+                    limit: {
+                        type: 'integer',
+                        description: `Optional bounded event count (default ${String(DEFAULT_EVENT_LIMIT)}).`,
+                    },
+                },
+                required: ['sessionId', 'promptRequestId'],
+                additionalProperties: false,
+            },
+            output: JSON_OUTPUT,
+            execute: async (args, exec) => {
+                const caller = callerFromExec(exec);
+                const record = argumentsRecord(args);
+                rejectUnknown(record, [
+                    'nodeId',
+                    'sessionId',
+                    'promptRequestId',
+                    'afterSeq',
+                    'timeoutMs',
+                    'maxMessages',
+                    'limit',
+                ]);
+                const nodeId = stringArg(record, 'nodeId', false);
+                const sessionId = stringArg(record, 'sessionId', true);
+                const promptRequestId = stringArg(record, 'promptRequestId', true);
+                const afterSeq = integerArg(record, 'afterSeq', 0);
+                const timeoutMs = integerArg(record, 'timeoutMs', 1);
+                const maxMessages = integerArg(record, 'maxMessages', 1);
+                const limit = integerArg(record, 'limit', 1);
+                return await host.wait(caller, {
+                    ...(nodeId === undefined ? {} : { nodeId }),
+                    sessionId,
+                    promptRequestId,
+                    ...(afterSeq === undefined ? {} : { afterSeq }),
+                    ...(timeoutMs === undefined ? {} : { timeoutMs }),
+                    ...(maxMessages === undefined ? {} : { maxMessages }),
+                    ...(limit === undefined ? {} : { limit }),
+                }, exec.signal);
+            },
+        },
+        {
+            name: 'root_sessions_stop',
+            description: 'Stop the current run of one of your spawned sessions or an owner-authorised existing session. This is separate from revoking a grant; stopping does not grant or remove spawn authority.',
+            parameters: {
+                type: 'object',
+                properties: {
+                    nodeId: NODE_ID,
+                    sessionId: { type: 'string', description: 'Target session id.' },
+                    requestId: {
+                        type: 'string',
+                        description: 'Optional stable request id for idempotent retry.',
+                    },
+                },
+                required: ['sessionId'],
+                additionalProperties: false,
+            },
+            output: JSON_OUTPUT,
+            execute: async (args, exec) => {
+                const caller = callerFromExec(exec);
+                const record = argumentsRecord(args);
+                rejectUnknown(record, ['nodeId', 'sessionId', 'requestId']);
+                const nodeId = stringArg(record, 'nodeId', false);
+                const sessionId = stringArg(record, 'sessionId', true);
+                const requestId = stringArg(record, 'requestId', false);
+                return await host.stop(caller, {
+                    ...(nodeId === undefined ? {} : { nodeId }),
+                    sessionId,
+                    ...(requestId === undefined ? {} : { requestId }),
+                }, exec.signal);
+            },
+        },
+    ];
+}
+export function registerRootSessionTools(registry, host) {
+    const disposers = [];
+    for (const definition of rootSessionToolDefinitions(host)) {
+        const result = registry.register(definition);
+        if (typeof result === 'function')
+            disposers.push(result);
+    }
+    return () => {
+        for (const dispose of disposers.splice(0))
+            dispose();
+    };
+}

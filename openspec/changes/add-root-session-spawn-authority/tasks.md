@@ -7,7 +7,7 @@ Tracked tasks are implementation work only; planning review is recorded separate
 
 ## 1. Always-enabled session tools and local authority (`packages/plugin-session-tools`)
 
-- [ ] 1.1 Create the Host-only package scaffold (`package.json`, `cordis.fragment.yml`, source entry,
+- [x] 1.1 Create the Host-only package scaffold (`package.json`, `cordis.fragment.yml`, source entry,
   and test setup) and implement `sessionSpawnAuthority` with owner-only grant, revoke, scope, quota,
   expiry, finite remaining-depth/child-policy reduction, durable owner-approval timestamp/recipient
   pin/suspension state, in-memory fail-closed grant state, and deterministic request-id reservation. Add
@@ -19,7 +19,7 @@ Tracked tasks are implementation work only; planning review is recorded separate
   Implement the service, run
   `DSH_SKIP_UPDATE=1 pnpm exec vitest run packages/plugin-session-tools/test/host/grant-authority.test.ts`
   (expected GREEN), then remove duplicate state/quota paths within scope and rerun.
-- [ ] 1.2 Implement `sessionToolsHost` and the model tools `root_sessions_list`,
+- [x] 1.2 Implement `sessionToolsHost` and the model tools `root_sessions_list`,
   `root_sessions_spawn`, `root_sessions_prompt`, `root_sessions_wait`, and `root_sessions_stop`
   with caller resolution from DSH execution context, registered local workspace creation through
   `sessionController.create`, no arbitrary `cwd` or registry mutation, prompt baseline cursor,
@@ -33,7 +33,7 @@ Tracked tasks are implementation work only; planning review is recorded separate
   cancelled while the submitted prompt stays queued (never completed or previous answer), and no
   approval/question decision (expected RED). Implement, run the Vitest file (expected GREEN), then
   simplify duplicate projection/error paths and rerun.
-- [ ] 1.3 Implement the pinned Schedule reminder parser and owner-policy binding in
+- [x] 1.3 Implement the pinned Schedule reminder parser and owner-policy binding in
   `src/host/automation-policy.ts`, the synchronous Host Schedule edit/delete guard (wrap the public
   Schedule service edit/delete entry point and restore it on dispose), and the `agent/pre-step`
   listener. The guard MUST durably suspend an affected owner policy before a target replacement or
@@ -72,7 +72,7 @@ Tracked tasks are implementation work only; planning review is recorded separate
   refusal, and the full-lifecycle multi-session load scenario from `proposal.md` (expected RED).
   Implement, run the Vitest file (expected GREEN), then remove duplicate parser/guard/listener
   paths within scope and rerun.
-- [ ] 1.4 Document the new Host services, model tools, grant/error codes, fail-closed restart/unload
+- [x] 1.4 Document the new Host services, model tools, grant/error codes, fail-closed restart/unload
   rules, owner-control boundary, and no-UI scope in
   `packages/plugin-session-tools/README.md`; run
   `DSH_SKIP_UPDATE=1 pnpm exec biome check --write packages/plugin-session-tools/README.md` and

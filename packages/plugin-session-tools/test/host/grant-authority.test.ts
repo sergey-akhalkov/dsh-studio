@@ -1,0 +1,480 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { SessionSpawnAuthority } from '../../src/host/grant-authority.js'
+import {
+  type ChildSpawnPolicy,
+  type OwnerAutomationPolicyRequest,
+  type OwnerGrantRequest,
+  ROOT_SESSION_OPERATIONS,
+} from '../../src/host/types.js'
+
+const dirs: string[] = []
+
+function tempState(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'session-tools-authority-'))
+  dirs.push(dir)
+  return join(dir, 'policies.json')
+}
+
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+function limits(overrides: Partial<OwnerGrantRequest> = {}): OwnerGrantRequest {
+  return {
+    sessionId: 's1',
+    operations: [...ROOT_SESSION_OPERATIONS],
+    allowedNodeIds: ['local'],
+    allowedWorkspaceIds: ['ws1'],
+    maxActiveChildren: 2,
+    maxTotalSpawns: 3,
+    maxSpawnsPerMinute: 3,
+    remainingDepth: 1,
+    expiresAt: 10_000,
+    campaign: 'campaign-1',
+    ...overrides,
+  }
+}
+
+function policy(
+  overrides: Partial<OwnerAutomationPolicyRequest> = {},
+): OwnerAutomationPolicyRequest {
+  return {
+    taskId: 'task-1',
+    targetPin: { kind: 'new', workspaceId: 'ws1', agentPreset: 'standard' },
+    operations: ['spawn', 'prompt', 'wait', 'stop'],
+    allowedNodeIds: ['local'],
+    allowedWorkspaceIds: ['ws1'],
+    maxActiveChildren: 2,
+    maxTotalSpawns: 5,
+    maxSpawnsPerMinute: 2,
+    remainingDepth: 0,
+    expiresAt: 200_000,
+    grantTtlMs: 30_000,
+    ...overrides,
+  }
+}
+
+describe('SessionSpawnAuthority', () => {
+  it('issues and revokes owner grants, records lineage, and refuses missing authority', () => {
+    const authority = new SessionSpawnAuthority({ now: () => 1_000 })
+    const grant = authority.grant(limits())
+    expect(grant).toMatchObject({
+      sessionId: 's1',
+      source: 'owner',
+      campaign: 'campaign-1',
+      totalSpawns: 0,
+      revoked: false,
+    })
+    const reserved = authority.reserveSpawn({
+      callerSessionId: 's1',
+      requestId: 'req-1',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      activeChildren: 0,
+    })
+    expect(reserved.kind).toBe('reserved')
+    if (reserved.kind !== 'reserved') return
+    expect(reserved.reservation.sessionId).toMatch(/^session-ts-/)
+    const accepted = authority.completeSpawn('req-1', { outcome: 'accepted' })
+    expect(accepted).toMatchObject({
+      requestId: 'req-1',
+      sessionId: reserved.reservation.sessionId,
+      outcome: 'accepted',
+      lineage: {
+        parentSessionId: 's1',
+        workspaceId: 'ws1',
+        campaign: 'campaign-1',
+      },
+    })
+    expect(authority.lineageOf(reserved.reservation.sessionId)).toMatchObject({
+      parentSessionId: 's1',
+    })
+    expect(authority.lineageChildren('s1')).toHaveLength(1)
+    expect(authority.revoke('s1')).toBe(true)
+    expect(authority.revoke('s1')).toBe(false)
+    expect(() =>
+      authority.reserveSpawn({
+        callerSessionId: 's1',
+        requestId: 'req-2',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        activeChildren: 0,
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'grant-revoked' }))
+    expect(() =>
+      authority.reserveSpawn({
+        callerSessionId: 's2',
+        requestId: 'req-3',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        activeChildren: 0,
+        grant: limits({ sessionId: 's2' }),
+      } as never),
+    ).toThrowError(expect.objectContaining({ code: 'grant-required' }))
+  })
+
+  it('requires owner-issued active grants, scope, operation, and expiry', () => {
+    let now = 1_000
+    const authority = new SessionSpawnAuthority({ now: () => now })
+    authority.grant(limits({ expiresAt: 2_000 }))
+    expect(() =>
+      authority.reserveSpawn({
+        callerSessionId: 's1',
+        requestId: 'bad-workspace',
+        nodeId: 'local',
+        workspaceId: 'ws2',
+        activeChildren: 0,
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'target-not-allowed' }))
+    expect(() =>
+      authority.reserveSpawn({
+        callerSessionId: 's1',
+        requestId: 'bad-node',
+        nodeId: 'pc-b',
+        workspaceId: 'ws1',
+        activeChildren: 0,
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'target-not-allowed' }))
+    now = 2_000
+    expect(() =>
+      authority.reserveSpawn({
+        callerSessionId: 's1',
+        requestId: 'expired',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        activeChildren: 0,
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'grant-expired' }))
+  })
+
+  it('reduces child depth, expiry, scope, operations, and quotas and stops at depth zero', () => {
+    const authority = new SessionSpawnAuthority({ now: () => 1_000 })
+    const childPolicy: ChildSpawnPolicy = {
+      operations: ['spawn'],
+      allowedNodeIds: ['local'],
+      allowedWorkspaceIds: ['ws1'],
+      maxActiveChildren: 1,
+      maxTotalSpawns: 2,
+      maxSpawnsPerMinute: 2,
+      remainingDepth: 0,
+      expiresAt: 9_000,
+    }
+    const parent = authority.grant(limits({ remainingDepth: 1, childPolicy }))
+    expect(parent.childPolicy?.remainingDepth).toBe(0)
+    const first = authority.reserveSpawn({
+      callerSessionId: 's1',
+      requestId: 'chain-1',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      activeChildren: 0,
+    })
+    if (first.kind !== 'reserved') throw new Error('expected reservation')
+    const childOutcome = authority.completeSpawn('chain-1', { outcome: 'accepted' })
+    const childId = first.reservation.sessionId
+    expect(childOutcome.childCanSpawn).toBe(true)
+    const childGrant = authority.getGrant(childId)
+    expect(childGrant).toMatchObject({
+      source: 'child',
+      remainingDepth: 0,
+      expiresAt: 9_000,
+      operations: ['spawn'],
+      parentSessionId: 's1',
+    })
+    const second = authority.reserveSpawn({
+      callerSessionId: childId,
+      requestId: 'chain-2',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      activeChildren: 0,
+    })
+    if (second.kind !== 'reserved') throw new Error('expected reservation')
+    const grandchild = authority.completeSpawn('chain-2', { outcome: 'accepted' })
+    expect(grandchild.childCanSpawn).toBe(false)
+    expect(authority.getGrant(second.reservation.sessionId)).toBeUndefined()
+    expect(() =>
+      authority.reserveSpawn({
+        callerSessionId: second.reservation.sessionId,
+        requestId: 'chain-3',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        activeChildren: 0,
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'grant-required' }))
+    expect(() => authority.grant(limits({ remainingDepth: 0, childPolicy }))).toThrowError(
+      expect.objectContaining({ code: 'invalid-request' }),
+    )
+    expect(() =>
+      authority.grant(
+        limits({
+          remainingDepth: 1,
+          childPolicy: { ...childPolicy, remainingDepth: 1 },
+        }),
+      ),
+    ).toThrowError(expect.objectContaining({ code: 'invalid-request' }))
+    expect(() =>
+      authority.grant(
+        limits({
+          remainingDepth: 1,
+          expiresAt: 5_000,
+          childPolicy: { ...childPolicy, expiresAt: 9_000 },
+        }),
+      ),
+    ).toThrowError(expect.objectContaining({ code: 'invalid-request' }))
+    expect(() =>
+      authority.grant(
+        limits({
+          remainingDepth: 1,
+          allowedWorkspaceIds: ['ws1'],
+          childPolicy: { ...childPolicy, allowedWorkspaceIds: ['ws2'] },
+        }),
+      ),
+    ).toThrowError(expect.objectContaining({ code: 'invalid-request' }))
+    expect(() =>
+      authority.grant(
+        limits({
+          remainingDepth: 1,
+          operations: ['spawn'],
+          childPolicy: { ...childPolicy, operations: ['prompt'] },
+        }),
+      ),
+    ).toThrowError(expect.objectContaining({ code: 'invalid-request' }))
+    expect(() =>
+      authority.grant(
+        limits({
+          remainingDepth: 1,
+          maxTotalSpawns: 1,
+          childPolicy: { ...childPolicy, maxTotalSpawns: 2 },
+        }),
+      ),
+    ).toThrowError(expect.objectContaining({ code: 'invalid-request' }))
+  })
+
+  it('enforces active, total, and rate quotas and idempotent unknown reservations', () => {
+    let now = 1_000
+    const authority = new SessionSpawnAuthority({ now: () => now })
+    authority.grant(limits({ maxActiveChildren: 1, maxTotalSpawns: 2, maxSpawnsPerMinute: 1 }))
+    const first = authority.reserveSpawn({
+      callerSessionId: 's1',
+      requestId: 'quota-1',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      activeChildren: 0,
+    })
+    expect(first.kind).toBe('reserved')
+    expect(() =>
+      authority.reserveSpawn({
+        callerSessionId: 's1',
+        requestId: 'quota-active',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        activeChildren: 1,
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'quota-exhausted' }))
+    expect(() =>
+      authority.reserveSpawn({
+        callerSessionId: 's1',
+        requestId: 'quota-rate',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        activeChildren: 0,
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'quota-exhausted' }))
+    const unknown = authority.completeSpawn('quota-1', { outcome: 'unknown' })
+    expect(unknown.outcome).toBe('unknown')
+    expect(authority.getGrant('s1')).toMatchObject({ totalSpawns: 1, reservedSpawns: 1 })
+    const replay = authority.reserveSpawn({
+      callerSessionId: 's1',
+      requestId: 'quota-1',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      activeChildren: 0,
+    })
+    expect(replay).toEqual({ kind: 'replay', outcome: unknown })
+    expect(() =>
+      authority.reserveSpawn({
+        callerSessionId: 's1',
+        requestId: 'quota-after-unknown',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        activeChildren: 0,
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'quota-exhausted' }))
+    now = 61_001
+    expect(() =>
+      authority.reserveSpawn({
+        callerSessionId: 's1',
+        requestId: 'quota-1',
+        nodeId: 'local',
+        workspaceId: 'ws2',
+        activeChildren: 0,
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'request-id-conflict' }))
+    const secondAuthority = new SessionSpawnAuthority({ now: () => 1_000 })
+    secondAuthority.grant(
+      limits({ maxActiveChildren: 3, maxTotalSpawns: 1, maxSpawnsPerMinute: 5 }),
+    )
+    secondAuthority.reserveSpawn({
+      callerSessionId: 's1',
+      requestId: 'total-1',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      activeChildren: 0,
+    })
+    secondAuthority.completeSpawn('total-1', { outcome: 'accepted' })
+    expect(() =>
+      secondAuthority.reserveSpawn({
+        callerSessionId: 's1',
+        requestId: 'total-2',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        activeChildren: 0,
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'quota-exhausted' }))
+  })
+
+  it('rolls back quota on definite refusal and keeps unknown reservations', () => {
+    const authority = new SessionSpawnAuthority({ now: () => 1_000 })
+    authority.grant(limits({ maxActiveChildren: 1, maxTotalSpawns: 1 }))
+    authority.reserveSpawn({
+      callerSessionId: 's1',
+      requestId: 'refused-1',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      activeChildren: 0,
+    })
+    authority.completeSpawn('refused-1', {
+      outcome: 'refused',
+      code: 'create-refused',
+      message: 'no',
+    })
+    expect(authority.getGrant('s1')).toMatchObject({ totalSpawns: 0 })
+    const retry = authority.reserveSpawn({
+      callerSessionId: 's1',
+      requestId: 'refused-1',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      activeChildren: 0,
+    })
+    expect(retry).toMatchObject({ kind: 'replay', outcome: { outcome: 'refused' } })
+    const next = authority.reserveSpawn({
+      callerSessionId: 's1',
+      requestId: 'allowed-2',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      activeChildren: 0,
+    })
+    expect(next.kind).toBe('reserved')
+  })
+
+  it('persists policies, suspends them on startup, and requires an active guard', () => {
+    const statePath = tempState()
+    let now = 1_000
+    const authority = new SessionSpawnAuthority({ statePath, now: () => now })
+    expect(() => authority.setPolicy(policy())).toThrowError(
+      expect.objectContaining({ code: 'schedule-guard-unavailable' }),
+    )
+    authority.setGuardActive(true)
+    expect(() =>
+      authority.setPolicy(
+        policy({
+          taskId: 'task-session',
+          targetPin: {
+            kind: 'session',
+            workspaceId: 'ws1',
+          } as never,
+        }),
+      ),
+    ).toThrowError(expect.objectContaining({ code: 'invalid-request' }))
+    const saved = authority.setPolicy(policy())
+    expect(saved).toMatchObject({ suspended: false, approvedAt: 1_000 })
+    expect(readFileSync(statePath, 'utf8')).toContain('task-1')
+    expect(() => authority.approvePolicy('missing')).toThrowError(
+      expect.objectContaining({ code: 'policy-not-found' }),
+    )
+    authority.suspendPolicy('task-1', 'test')
+    expect(authority.getPolicy('task-1')).toMatchObject({ suspended: true })
+    const active = authority.approvePolicy('task-1')
+    expect(active).toMatchObject({ suspended: false, approvedAt: 1_000 })
+    const restored = new SessionSpawnAuthority({ statePath, now: () => 2_000 })
+    expect(restored.getGrant('s1')).toBeUndefined()
+    expect(() =>
+      restored.reserveSpawn({
+        callerSessionId: 's1',
+        requestId: 'after-restart',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        activeChildren: 0,
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'grant-required' }))
+    expect(restored.getPolicy('task-1')).toMatchObject({
+      suspended: true,
+      approvedAt: 1_000,
+    })
+    expect(() => restored.approvePolicy('task-1')).toThrowError(
+      expect.objectContaining({ code: 'schedule-guard-unavailable' }),
+    )
+    restored.setGuardActive(true)
+    expect(restored.approvePolicy('task-1')).toMatchObject({
+      suspended: false,
+      approvedAt: 2_000,
+    })
+    now = 2_000
+    const second = new SessionSpawnAuthority({ statePath, now: () => 3_000 })
+    expect(second.getPolicy('task-1')?.suspended).toBe(true)
+  })
+
+  it('fails closed on corrupt policy state without overwriting it', () => {
+    const statePath = tempState()
+    writeFileSync(statePath, '{not-json', 'utf8')
+    const authority = new SessionSpawnAuthority({ statePath, now: () => 1_000 })
+    expect(authority.getPolicy('task-1')).toBeUndefined()
+    authority.setGuardActive(true)
+    expect(() => authority.setPolicy(policy())).toThrowError(
+      expect.objectContaining({ code: 'policy-state-corrupt' }),
+    )
+    expect(readFileSync(statePath, 'utf8')).toBe('{not-json')
+  })
+
+  it('binds automation grants to the approved policy occurrence and replaces old occurrences', () => {
+    const authority = new SessionSpawnAuthority({ now: () => 1_000 })
+    authority.setGuardActive(true)
+    authority.setPolicy(policy())
+    const first = authority.attachAutomationGrant({
+      taskId: 'task-1',
+      sessionId: 'session-auto',
+      occurrenceKey: 'msg-1',
+    })
+    expect(first).toMatchObject({
+      sessionId: 'session-auto',
+      source: 'automation',
+      taskId: 'task-1',
+      campaign: 'schedule:task-1',
+      occurrenceKey: 'msg-1',
+      expiresAt: 31_000,
+    })
+    authority.reserveSpawn({
+      callerSessionId: 'session-auto',
+      requestId: 'auto-spawn-1',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      activeChildren: 0,
+    })
+    const second = authority.attachAutomationGrant({
+      taskId: 'task-1',
+      sessionId: 'session-auto',
+      occurrenceKey: 'msg-2',
+    })
+    expect(second).toMatchObject({ occurrenceKey: 'msg-2', totalSpawns: 0 })
+    authority.suspendPolicy('task-1', 'retarget')
+    expect(
+      authority.attachAutomationGrant({
+        taskId: 'task-1',
+        sessionId: 'session-auto',
+        occurrenceKey: 'msg-3',
+      }),
+    ).toBeUndefined()
+  })
+})

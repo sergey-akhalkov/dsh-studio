@@ -1,0 +1,445 @@
+import { SessionToolsError } from './errors.js'
+import type { SessionSpawnAuthority } from './grant-authority.js'
+import type { SessionToolsHost } from './session-tools.js'
+import type { ScheduleTargetPin } from './types.js'
+
+const DEFAULT_RECEIPT_TIMEOUT_MS = 10_000
+const RECEIPT_POLL_MS = 25
+
+export interface ScheduleMessageLike {
+  readonly id?: unknown
+  readonly source?: { readonly kind?: unknown }
+  readonly content?: readonly { readonly type?: unknown; readonly text?: unknown }[]
+}
+
+export interface SchedulePreStepPayload {
+  readonly agent?: { readonly id?: unknown }
+  readonly messages: readonly ScheduleMessageLike[]
+  readonly signal?: AbortSignal
+}
+
+export type SchedulePreStepDecision =
+  | { readonly kind: 'reject' }
+  | { readonly kind: 'enter'; readonly messages: readonly ScheduleMessageLike[] }
+
+export interface AutomationScheduleServiceLike {
+  view(request: { readonly id: string }): Promise<unknown>
+  history?(request: { readonly id: string; readonly limit: number }): Promise<unknown>
+  edit?(request: unknown, ...args: unknown[]): Promise<unknown>
+  delete?(id: string, ...args: unknown[]): Promise<unknown>
+}
+
+export interface AutomationHostContextLike {
+  on?(
+    event: string,
+    listener: (...args: never[]) => unknown,
+    options?: { readonly prepend?: boolean },
+  ): (() => boolean) | undefined
+}
+
+export interface AutomationPolicyOptions {
+  readonly authority: SessionSpawnAuthority
+  readonly host: SessionToolsHost
+  readonly getSchedule: () => AutomationScheduleServiceLike | undefined
+  readonly receiptTimeoutMs?: number
+  readonly warn?: (message: string) => void
+}
+
+export interface AutomationPolicyRuntime {
+  readonly guardInstalled: boolean
+  readonly onPreStep: (
+    payload: SchedulePreStepPayload,
+    next: () => Promise<SchedulePreStepDecision>,
+  ) => Promise<SchedulePreStepDecision>
+  readonly notifyScheduleChanged: () => void
+  readonly dispose: () => void
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function nonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== ''
+}
+
+function parseJsonLine(lines: readonly string[], prefix: string): unknown {
+  const line = lines.find((candidate) => candidate.startsWith(prefix))
+  if (line === undefined) return undefined
+  try {
+    return JSON.parse(line.slice(prefix.length)) as unknown
+  } catch {
+    return undefined
+  }
+}
+
+/** Parse pinned DSH 0.4.0-rc.1 Schedule framing without using message text as authority. */
+export function scheduleMessageTaskIds(message: ScheduleMessageLike): readonly string[] {
+  if (!isRecord(message) || !isRecord(message.source) || message.source.kind !== 'schedule') {
+    return []
+  }
+  if (!Array.isArray(message.content)) return []
+  for (const block of message.content) {
+    if (!isRecord(block) || block.type !== 'text' || typeof block.text !== 'string') continue
+    const lines = block.text.split('\n')
+    if (lines.includes('[SCHEDULE REMINDER]')) {
+      const id = parseJsonLine(lines, 'schedule_id_json: ')
+      return nonEmptyString(id) ? [id.trim()] : []
+    }
+    if (lines.includes('[SCHEDULE REMINDER BATCH]')) {
+      const reminders = parseJsonLine(lines, 'reminders_json: ')
+      if (!Array.isArray(reminders)) return []
+      const ids: string[] = []
+      for (const reminder of reminders) {
+        if (isRecord(reminder) && nonEmptyString(reminder.schedule_id)) {
+          ids.push(reminder.schedule_id.trim())
+        }
+      }
+      return [...new Set(ids)]
+    }
+  }
+  return []
+}
+
+export function derivePolicyPin(view: unknown): ScheduleTargetPin | undefined {
+  if (!isRecord(view) || !isRecord(view.target)) return undefined
+  const target = view.target
+  const create = isRecord(target.create) ? target.create : undefined
+  if (
+    create === undefined ||
+    !nonEmptyString(create.workspaceId) ||
+    create.cwd !== undefined ||
+    (create.agentPreset !== undefined && !nonEmptyString(create.agentPreset))
+  ) {
+    return undefined
+  }
+  const workspaceId = create.workspaceId.trim()
+  const agentPreset = create.agentPreset === undefined ? undefined : create.agentPreset.trim()
+  if (target.kind === 'new') {
+    return {
+      kind: 'new',
+      workspaceId,
+      ...(agentPreset === undefined ? {} : { agentPreset }),
+    }
+  }
+  if (target.kind === 'new_once' && nonEmptyString(target.sessionId)) {
+    return {
+      kind: 'new_once',
+      workspaceId,
+      ...(agentPreset === undefined ? {} : { agentPreset }),
+      sessionId: target.sessionId.trim(),
+    }
+  }
+  return undefined
+}
+
+function samePreset(actual: unknown, expected: string | undefined): boolean {
+  if (actual === undefined) return expected === undefined
+  return typeof actual === 'string' && actual === expected
+}
+
+function matchesPin(target: unknown, pin: ScheduleTargetPin): boolean {
+  if (!isRecord(target)) return false
+  if (pin.kind === 'new') {
+    if (target.kind !== 'new' || !isRecord(target.create)) return false
+    return (
+      target.create.workspaceId === pin.workspaceId &&
+      target.create.cwd === undefined &&
+      samePreset(target.create.agentPreset, pin.agentPreset)
+    )
+  }
+  if (target.kind === 'session') {
+    return target.sessionId === pin.sessionId
+  }
+  if (target.kind !== 'new_once' || target.sessionId !== pin.sessionId) return false
+  if (!isRecord(target.create)) return false
+  return (
+    target.create.workspaceId === pin.workspaceId &&
+    target.create.cwd === undefined &&
+    samePreset(target.create.agentPreset, pin.agentPreset)
+  )
+}
+
+function receiptInHistory(
+  page: unknown,
+  messageId: string,
+  sessionId: string,
+): Record<string, unknown> | undefined {
+  if (!isRecord(page) || !Array.isArray(page.records)) return undefined
+  for (const record of page.records) {
+    if (
+      isRecord(record) &&
+      record.messageId === messageId &&
+      record.targetSessionId === sessionId &&
+      typeof record.deliveredAt === 'string'
+    ) {
+      return record
+    }
+  }
+  return undefined
+}
+
+function receiptInView(
+  view: Record<string, unknown>,
+  messageId: string,
+  sessionId: string,
+): Record<string, unknown> | undefined {
+  const receipt = view.lastDelivery
+  if (
+    isRecord(receipt) &&
+    receipt.messageId === messageId &&
+    receipt.targetSessionId === sessionId &&
+    typeof receipt.deliveredAt === 'string'
+  ) {
+    return receipt
+  }
+  return undefined
+}
+
+function replaceMethod(
+  service: object,
+  name: string,
+  wrapper: (original: (...args: unknown[]) => unknown) => (...args: unknown[]) => unknown,
+): (() => void) | undefined {
+  const record = service as Record<string, unknown>
+  const original = record[name]
+  if (typeof original !== 'function') return undefined
+  const ownBefore = Object.hasOwn(record, name)
+  const descriptor = ownBefore ? Object.getOwnPropertyDescriptor(record, name) : undefined
+  try {
+    const wrapped = wrapper((original as (...args: unknown[]) => unknown).bind(service))
+    record[name] = wrapped
+  } catch {
+    return undefined
+  }
+  return () => {
+    try {
+      if (ownBefore && descriptor !== undefined) Object.defineProperty(record, name, descriptor)
+      else delete record[name]
+    } catch {
+      // A failed restore leaves the policy guard fail-closed; reload creates a fresh service.
+    }
+  }
+}
+
+export function installAutomationPolicy(
+  ctx: AutomationHostContextLike,
+  options: AutomationPolicyOptions,
+): AutomationPolicyRuntime {
+  const authority = options.authority
+  const timeoutMs = options.receiptTimeoutMs ?? DEFAULT_RECEIPT_TIMEOUT_MS
+  const warn = options.warn ?? (() => undefined)
+  const waiters = new Set<() => void>()
+  const abortController = new AbortController()
+  let disposed = false
+  const restores: (() => void)[] = []
+
+  const schedule = options.getSchedule()
+  let guardInstalled = false
+  if (schedule !== undefined && typeof schedule.edit === 'function') {
+    const restoreEdit = replaceMethod(schedule, 'edit', (original) => async (request, ...args) => {
+      if (
+        isRecord(request) &&
+        nonEmptyString(request.id) &&
+        authority.getPolicy(request.id) !== undefined
+      ) {
+        const patch = isRecord(request.patch) ? request.patch : undefined
+        const targetChange =
+          patch !== undefined && Object.hasOwn(patch, 'target') && patch.target !== undefined
+        if (request.action === 'delete' || targetChange) {
+          authority.suspendPolicy(request.id, 'schedule-retarget')
+        }
+      }
+      return await original(request, ...args)
+    })
+    if (restoreEdit !== undefined) restores.push(restoreEdit)
+    const restoreDelete =
+      typeof schedule.delete === 'function'
+        ? replaceMethod(schedule, 'delete', (original) => async (id, ...args) => {
+            if (nonEmptyString(id) && authority.getPolicy(id) !== undefined) {
+              authority.suspendPolicy(id, 'schedule-delete')
+            }
+            return await original(id, ...args)
+          })
+        : undefined
+    if (restoreDelete !== undefined) restores.push(restoreDelete)
+    guardInstalled = restores.length > 0
+  }
+  authority.setGuardActive(guardInstalled)
+
+  const notifyScheduleChanged = (): void => {
+    for (const wake of [...waiters]) wake()
+  }
+
+  const waitForChange = (ms: number, signal: AbortSignal): Promise<void> =>
+    new Promise((resolve) => {
+      if (ms <= 0 || signal.aborted || disposed) {
+        resolve()
+        return
+      }
+      let settled = false
+      const finish = (): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        waiters.delete(finish)
+        signal.removeEventListener('abort', finish)
+        resolve()
+      }
+      const timer = setTimeout(finish, ms)
+      waiters.add(finish)
+      signal.addEventListener('abort', finish, { once: true })
+    })
+
+  const checkOnce = async (
+    candidate: {
+      readonly taskId: string
+      readonly messageId: string
+      readonly sessionId: string
+    },
+    deadline: number,
+    signal: AbortSignal,
+  ): Promise<'confirmed' | 'rejected' | 'unconfirmed'> => {
+    while (!disposed && !signal.aborted) {
+      const policy = authority.getPolicy(candidate.taskId)
+      if (policy === undefined || policy.suspended || !authority.isGuardActive()) {
+        return 'rejected'
+      }
+      const current = options.getSchedule()
+      if (current === undefined) return 'unconfirmed'
+      let view: unknown
+      try {
+        view = await current.view({ id: candidate.taskId })
+      } catch {
+        return 'unconfirmed'
+      }
+      if (!isRecord(view) || view.code === 'schedule_not_found') return 'rejected'
+      if (!matchesPin(view.target, policy.targetPin)) return 'rejected'
+      let receipt: Record<string, unknown> | undefined
+      if (typeof current.history === 'function') {
+        try {
+          receipt = receiptInHistory(
+            await current.history({ id: candidate.taskId, limit: 20 }),
+            candidate.messageId,
+            candidate.sessionId,
+          )
+        } catch {
+          receipt = undefined
+        }
+      }
+      receipt ??= receiptInView(view, candidate.messageId, candidate.sessionId)
+      if (receipt === undefined) {
+        const remaining = deadline - Date.now()
+        if (remaining <= 0) return 'unconfirmed'
+        await waitForChange(Math.min(remaining, RECEIPT_POLL_MS), signal)
+        continue
+      }
+      const deliveredAt = Date.parse(String(receipt.deliveredAt))
+      if (!Number.isFinite(deliveredAt) || deliveredAt <= policy.approvedAt) return 'rejected'
+      const binding = await options.host.sessionBinding(candidate.sessionId)
+      if (
+        binding === undefined ||
+        binding.workspaceId !== policy.targetPin.workspaceId ||
+        (policy.targetPin.kind === 'new_once' && binding.sessionId !== policy.targetPin.sessionId)
+      ) {
+        return 'rejected'
+      }
+      if (policy.targetPin.kind === 'new' && binding.createdAt <= policy.approvedAt) {
+        return 'rejected'
+      }
+      return 'confirmed'
+    }
+    return 'unconfirmed'
+  }
+
+  const onPreStep = async (
+    payload: SchedulePreStepPayload,
+    next: () => Promise<SchedulePreStepDecision>,
+  ): Promise<SchedulePreStepDecision> => {
+    const decision = await next()
+    if (disposed || decision.kind === 'reject') return decision
+    const agentId = payload.agent?.id
+    if (!nonEmptyString(agentId) || !Array.isArray(decision.messages)) return decision
+    const candidates = new Map<
+      string,
+      { readonly taskId: string; readonly messageId: string; readonly sessionId: string }
+    >()
+    for (const message of decision.messages) {
+      if (!isRecord(message) || !nonEmptyString(message.id)) continue
+      if (!isRecord(message.source) || message.source.kind !== 'schedule') continue
+      for (const taskId of scheduleMessageTaskIds(message)) {
+        if (authority.getPolicy(taskId) === undefined) continue
+        candidates.set(`${taskId}\u0000${message.id}`, {
+          taskId,
+          messageId: message.id.trim(),
+          sessionId: agentId.trim(),
+        })
+      }
+    }
+    if (candidates.size === 0) return decision
+    const deadline = Date.now() + timeoutMs
+    const signal =
+      payload.signal === undefined
+        ? abortController.signal
+        : AbortSignal.any([abortController.signal, payload.signal])
+    const evaluated = await Promise.all(
+      [...candidates.values()].map(async (candidate) => ({
+        candidate,
+        outcome: await checkOnce(candidate, deadline, signal),
+      })),
+    )
+    for (const { candidate, outcome } of evaluated) {
+      if (outcome !== 'confirmed' || disposed) continue
+      try {
+        authority.attachAutomationGrant({
+          taskId: candidate.taskId,
+          sessionId: candidate.sessionId,
+          occurrenceKey: candidate.messageId,
+        })
+      } catch (error) {
+        warn(
+          `automation policy: could not attach grant for ${candidate.taskId}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        )
+      }
+    }
+    return decision
+  }
+
+  const offPreStep = ctx.on?.(
+    'agent/pre-step',
+    ((payload: SchedulePreStepPayload, next: () => Promise<SchedulePreStepDecision>) =>
+      onPreStep(payload, next)) as (...args: never[]) => unknown,
+    { prepend: true },
+  )
+  const offChanged = ctx.on?.('schedule/changed', (() => notifyScheduleChanged()) as (
+    ...args: never[]
+  ) => unknown)
+
+  return {
+    guardInstalled,
+    onPreStep,
+    notifyScheduleChanged,
+    dispose: () => {
+      if (disposed) return
+      disposed = true
+      abortController.abort()
+      notifyScheduleChanged()
+      offPreStep?.()
+      offChanged?.()
+      authority.setGuardActive(false)
+      for (const restore of restores.splice(0).reverse()) restore()
+    },
+  }
+}
+
+/** Re-throw helper used by owner-facing wrappers to keep stable error codes. */
+export function ensureGuardInstalled(runtime: AutomationPolicyRuntime): void {
+  if (!runtime.guardInstalled) {
+    throw new SessionToolsError(
+      'schedule-guard-unavailable',
+      'the Schedule edit guard is not installed; Automation policies are inactive',
+    )
+  }
+}

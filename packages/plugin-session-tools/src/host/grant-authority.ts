@@ -1,0 +1,994 @@
+import { createHash, randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { SessionToolsError } from './errors.js'
+import {
+  type AttachAutomationGrantRequest,
+  type AutomationPolicyView,
+  type ChildSpawnPolicy,
+  type CompleteSpawnRequest,
+  type GrantView,
+  MAX_DELEGATION_DEPTH,
+  type OwnerAutomationPolicyRequest,
+  type OwnerGrantRequest,
+  type ReserveSpawnRequest,
+  ROOT_SESSION_OPERATIONS,
+  type RootSessionOperation,
+  type ScheduleTargetPin,
+  type SpawnLimits,
+  type SpawnLineageRecord,
+  type SpawnOutcome,
+  type SpawnReservationResult,
+} from './types.js'
+
+const OPERATION_SET = new Set<string>(ROOT_SESSION_OPERATIONS)
+const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/
+const STATE_VERSION = 1
+
+interface NormalizedLimits extends SpawnLimits {}
+
+interface NormalizedChildPolicy extends NormalizedLimits {
+  readonly childPolicy?: NormalizedChildPolicy
+}
+
+interface GrantRecord extends NormalizedLimits {
+  readonly sessionId: string
+  readonly profileId: string
+  readonly instanceId: string
+  readonly campaign?: string
+  readonly taskId?: string
+  readonly foreignSessionIds: readonly string[]
+  readonly childPolicy?: NormalizedChildPolicy
+  readonly source: 'owner' | 'automation' | 'child'
+  readonly occurrenceKey?: string
+  readonly parentSessionId?: string
+  readonly revoked: boolean
+  readonly createdAt: number
+  totalSpawns: number
+  readonly spawnTimes: number[]
+}
+
+interface PolicyRecord extends AutomationPolicyView {
+  readonly childPolicy?: NormalizedChildPolicy
+}
+
+interface SpawnRequestRecord {
+  readonly requestId: string
+  readonly fingerprint: string
+  readonly callerSessionId: string
+  readonly nodeId: string
+  readonly workspaceId: string
+  readonly agentPreset?: string
+  readonly sessionId: string
+  readonly reservedAt: number
+  readonly childPolicy?: NormalizedChildPolicy
+  status: 'reserved' | 'accepted' | 'refused' | 'unknown'
+  outcome?: SpawnOutcome
+}
+
+interface StoredPolicyFile {
+  readonly version: 1
+  readonly policies: readonly PolicyRecord[]
+}
+
+export interface SessionSpawnAuthorityOptions {
+  readonly statePath?: string
+  readonly now?: () => number
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function nonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== ''
+}
+
+function positiveInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+}
+
+function nonNegativeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+function invalid(message: string): SessionToolsError {
+  return new SessionToolsError('invalid-request', message)
+}
+
+function stringList(value: unknown, label: string): string[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || value.length === 0)
+    throw invalid(`${label} must be a non-empty array`)
+  const result: string[] = []
+  const seen = new Set<string>()
+  for (const item of value) {
+    if (!nonEmptyString(item)) throw invalid(`${label} must contain non-empty strings`)
+    const trimmed = item.trim()
+    if (seen.has(trimmed)) throw invalid(`${label} contains a duplicate`)
+    seen.add(trimmed)
+    result.push(trimmed)
+  }
+  return result
+}
+
+function operations(value: unknown, label: string): RootSessionOperation[] {
+  if (!Array.isArray(value) || value.length === 0)
+    throw invalid(`${label} must be a non-empty array`)
+  const result = new Set<RootSessionOperation>()
+  for (const item of value) {
+    if (typeof item !== 'string' || !OPERATION_SET.has(item)) {
+      throw invalid(`${label} contains an unsupported operation`)
+    }
+    result.add(item as RootSessionOperation)
+  }
+  return ROOT_SESSION_OPERATIONS.filter((item) => result.has(item))
+}
+
+function normalizeLimits(
+  value: Record<string, unknown>,
+  label: string,
+  requireFutureExpiry: boolean,
+  now: number,
+): NormalizedLimits {
+  const maxActiveChildren = value.maxActiveChildren
+  const maxTotalSpawns = value.maxTotalSpawns
+  const remainingDepth = value.remainingDepth
+  if (!positiveInteger(maxActiveChildren)) {
+    throw invalid(`${label}.maxActiveChildren must be a positive integer`)
+  }
+  if (!positiveInteger(maxTotalSpawns)) {
+    throw invalid(`${label}.maxTotalSpawns must be a positive integer`)
+  }
+  if (!nonNegativeInteger(remainingDepth) || remainingDepth > MAX_DELEGATION_DEPTH) {
+    throw invalid(
+      `${label}.remainingDepth must be an integer from 0 to ${String(MAX_DELEGATION_DEPTH)}`,
+    )
+  }
+  const rate = value.maxSpawnsPerMinute
+  if (rate !== undefined && !positiveInteger(rate)) {
+    throw invalid(`${label}.maxSpawnsPerMinute must be a positive integer`)
+  }
+  const expiresAt = value.expiresAt
+  if (
+    expiresAt !== undefined &&
+    (!positiveInteger(expiresAt) || (requireFutureExpiry && expiresAt <= now))
+  ) {
+    throw invalid(`${label}.expiresAt must be a future epoch millisecond`)
+  }
+  const allowedNodeIds = stringList(value.allowedNodeIds, `${label}.allowedNodeIds`)
+  const allowedWorkspaceIds = stringList(value.allowedWorkspaceIds, `${label}.allowedWorkspaceIds`)
+  return {
+    operations: operations(value.operations, `${label}.operations`),
+    ...(allowedNodeIds === undefined ? {} : { allowedNodeIds }),
+    ...(allowedWorkspaceIds === undefined ? {} : { allowedWorkspaceIds }),
+    maxActiveChildren,
+    maxTotalSpawns,
+    ...(rate === undefined ? {} : { maxSpawnsPerMinute: rate }),
+    remainingDepth,
+    ...(expiresAt === undefined ? {} : { expiresAt }),
+  }
+}
+
+function normalizeChildPolicy(
+  value: unknown,
+  label: string,
+  parent: NormalizedLimits,
+  now: number,
+): NormalizedChildPolicy {
+  if (!isRecord(value)) throw invalid(`${label} must be an object`)
+  const rawExpiry = value.expiresAt
+  // Inherit the parent's expiry when the child does not name an earlier one.
+  const candidate: Record<string, unknown> =
+    parent.expiresAt !== undefined && rawExpiry === undefined
+      ? { ...value, expiresAt: parent.expiresAt }
+      : value
+  const normalized = normalizeLimits(candidate, label, false, now)
+  const expiry = normalized.expiresAt
+  if (expiry !== undefined && expiry <= now)
+    throw invalid(`${label}.expiresAt must be in the future`)
+  if (parent.expiresAt !== undefined && (expiry === undefined || expiry > parent.expiresAt)) {
+    throw invalid(`${label}.expiresAt must not exceed the parent expiry`)
+  }
+  if (parent.remainingDepth === 0 || normalized.remainingDepth > parent.remainingDepth - 1) {
+    throw invalid(`${label}.remainingDepth must be at most parent remainingDepth minus one`)
+  }
+  if (parent.allowedNodeIds !== undefined) {
+    const child = normalized.allowedNodeIds
+    if (child === undefined || child.some((item) => !parent.allowedNodeIds?.includes(item))) {
+      throw invalid(`${label}.allowedNodeIds must be a subset of the parent scope`)
+    }
+  }
+  if (parent.allowedWorkspaceIds !== undefined) {
+    const child = normalized.allowedWorkspaceIds
+    if (child === undefined || child.some((item) => !parent.allowedWorkspaceIds?.includes(item))) {
+      throw invalid(`${label}.allowedWorkspaceIds must be a subset of the parent scope`)
+    }
+  }
+  if (normalized.operations.some((item) => !parent.operations.includes(item))) {
+    throw invalid(`${label}.operations must be a subset of the parent operations`)
+  }
+  if (normalized.maxActiveChildren > parent.maxActiveChildren) {
+    throw invalid(`${label}.maxActiveChildren must not exceed the parent limit`)
+  }
+  if (normalized.maxTotalSpawns > parent.maxTotalSpawns) {
+    throw invalid(`${label}.maxTotalSpawns must not exceed the parent limit`)
+  }
+  if (
+    parent.maxSpawnsPerMinute !== undefined &&
+    (normalized.maxSpawnsPerMinute === undefined ||
+      normalized.maxSpawnsPerMinute > parent.maxSpawnsPerMinute)
+  ) {
+    throw invalid(`${label}.maxSpawnsPerMinute must not exceed the parent rate limit`)
+  }
+  const childPolicy =
+    candidate.childPolicy === undefined
+      ? undefined
+      : normalizeChildPolicy(candidate.childPolicy, `${label}.childPolicy`, normalized, now)
+  return { ...normalized, ...(childPolicy === undefined ? {} : { childPolicy }) }
+}
+
+function normalizeTargetPin(value: unknown): ScheduleTargetPin {
+  if (!isRecord(value)) throw invalid('targetPin must be an object')
+  const kind = value.kind
+  if (kind !== 'new' && kind !== 'new_once') {
+    throw invalid('targetPin.kind must be new or new_once')
+  }
+  if (!nonEmptyString(value.workspaceId)) throw invalid('targetPin.workspaceId is required')
+  if (value.agentPreset !== undefined && !nonEmptyString(value.agentPreset)) {
+    throw invalid('targetPin.agentPreset must be a non-empty string')
+  }
+  const workspaceId = value.workspaceId.trim()
+  const agentPreset = value.agentPreset === undefined ? undefined : value.agentPreset.trim()
+  if (kind === 'new') {
+    return {
+      kind: 'new',
+      workspaceId,
+      ...(agentPreset === undefined ? {} : { agentPreset }),
+    }
+  }
+  if (!nonEmptyString(value.sessionId))
+    throw invalid('targetPin.sessionId is required for new_once')
+  return {
+    kind: 'new_once',
+    workspaceId,
+    ...(agentPreset === undefined ? {} : { agentPreset }),
+    sessionId: value.sessionId.trim(),
+  }
+}
+
+function cloneChildPolicy(policy: NormalizedChildPolicy): ChildSpawnPolicy {
+  const { childPolicy, ...limits } = policy
+  return {
+    ...limits,
+    operations: [...limits.operations],
+    ...(limits.allowedNodeIds === undefined ? {} : { allowedNodeIds: [...limits.allowedNodeIds] }),
+    ...(limits.allowedWorkspaceIds === undefined
+      ? {}
+      : { allowedWorkspaceIds: [...limits.allowedWorkspaceIds] }),
+    ...(childPolicy === undefined ? {} : { childPolicy: cloneChildPolicy(childPolicy) }),
+  }
+}
+
+function grantView(grant: GrantRecord, reservedSpawns: number): GrantView {
+  const { spawnTimes: _spawnTimes, totalSpawns, childPolicy, ...limits } = grant
+  return {
+    ...limits,
+    operations: [...limits.operations],
+    ...(limits.allowedNodeIds === undefined ? {} : { allowedNodeIds: [...limits.allowedNodeIds] }),
+    ...(limits.allowedWorkspaceIds === undefined
+      ? {}
+      : { allowedWorkspaceIds: [...limits.allowedWorkspaceIds] }),
+    foreignSessionIds: [...grant.foreignSessionIds],
+    ...(childPolicy === undefined ? {} : { childPolicy: cloneChildPolicy(childPolicy) }),
+    totalSpawns,
+    reservedSpawns,
+  }
+}
+
+function policyView(policy: PolicyRecord): AutomationPolicyView {
+  const { childPolicy, ...rest } = policy
+  return {
+    ...rest,
+    operations: [...rest.operations],
+    ...(rest.allowedNodeIds === undefined ? {} : { allowedNodeIds: [...rest.allowedNodeIds] }),
+    ...(rest.allowedWorkspaceIds === undefined
+      ? {}
+      : { allowedWorkspaceIds: [...rest.allowedWorkspaceIds] }),
+    ...(rest.targetPin.kind === 'new_once'
+      ? { targetPin: { ...rest.targetPin } }
+      : { targetPin: { ...rest.targetPin } }),
+    ...(childPolicy === undefined ? {} : { childPolicy: cloneChildPolicy(childPolicy) }),
+  }
+}
+
+function normalizePolicy(
+  value: unknown,
+  now: number,
+  requireFutureExpiry: boolean,
+): Omit<PolicyRecord, 'suspended' | 'approvedAt' | 'createdAt'> {
+  if (!isRecord(value)) throw invalid('automation policy must be an object')
+  if (!nonEmptyString(value.taskId)) throw invalid('taskId is required')
+  const targetPin = normalizeTargetPin(value.targetPin)
+  if (!positiveInteger(value.grantTtlMs)) throw invalid('grantTtlMs must be a positive integer')
+  const base = normalizeLimits(value, 'policy', requireFutureExpiry, now)
+  const childPolicy =
+    value.childPolicy === undefined
+      ? undefined
+      : normalizeChildPolicy(value.childPolicy, 'policy.childPolicy', base, now)
+  return {
+    taskId: value.taskId.trim(),
+    targetPin,
+    ...base,
+    grantTtlMs: value.grantTtlMs,
+    ...(childPolicy === undefined ? {} : { childPolicy }),
+  }
+}
+
+function normalizeStoredPolicy(value: unknown): PolicyRecord {
+  if (!isRecord(value)) throw invalid('stored policy must be an object')
+  if (typeof value.suspended !== 'boolean') throw invalid('stored policy suspense is invalid')
+  if (!nonNegativeInteger(value.approvedAt) || !nonNegativeInteger(value.createdAt)) {
+    throw invalid('stored policy timestamps are invalid')
+  }
+  if (value.suspendedReason !== undefined && typeof value.suspendedReason !== 'string') {
+    throw invalid('stored policy suspension reason is invalid')
+  }
+  const normalized = normalizePolicy(value, 0, false)
+  return {
+    ...normalized,
+    suspended: value.suspended,
+    ...(value.suspendedReason === undefined ? {} : { suspendedReason: value.suspendedReason }),
+    approvedAt: value.approvedAt,
+    createdAt: value.createdAt,
+  }
+}
+
+export class SessionSpawnAuthority {
+  private readonly now: () => number
+  private readonly statePath?: string
+  private readonly grants = new Map<string, GrantRecord>()
+  private readonly requests = new Map<string, SpawnRequestRecord>()
+  private readonly lineages = new Map<string, SpawnLineageRecord>()
+  private readonly policies = new Map<string, PolicyRecord>()
+  private policyStoreError?: string
+  private guardActive = false
+
+  constructor(options: SessionSpawnAuthorityOptions = {}) {
+    this.now = options.now ?? Date.now
+    this.statePath = options.statePath === undefined ? undefined : resolve(options.statePath)
+    this.loadPolicies()
+  }
+
+  private assertPolicyStore(): void {
+    if (this.policyStoreError !== undefined) {
+      throw new SessionToolsError(
+        this.policyStoreError,
+        'owner Automation policy state is unavailable',
+      )
+    }
+  }
+
+  private persistPolicies(): void {
+    if (this.statePath === undefined) return
+    try {
+      mkdirSync(dirname(this.statePath), { recursive: true })
+      const temp = `${this.statePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
+      const stored: StoredPolicyFile = {
+        version: STATE_VERSION,
+        policies: [...this.policies.values()].map((policy) => policyView(policy) as PolicyRecord),
+      }
+      writeFileSync(temp, `${JSON.stringify(stored)}\n`, 'utf8')
+      renameSync(temp, this.statePath)
+    } catch (error) {
+      throw new SessionToolsError(
+        'policy-state-persist-failed',
+        error instanceof Error ? error.message : 'policy state could not be persisted',
+        { cause: error },
+      )
+    }
+  }
+
+  private loadPolicies(): void {
+    if (this.statePath === undefined || !existsSync(this.statePath)) return
+    let loaded: PolicyRecord[]
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(this.statePath, 'utf8'))
+      if (
+        !isRecord(parsed) ||
+        parsed.version !== STATE_VERSION ||
+        !Array.isArray(parsed.policies)
+      ) {
+        throw invalid('unsupported policy state')
+      }
+      loaded = parsed.policies.map((entry) => normalizeStoredPolicy(entry))
+      const seen = new Set<string>()
+      for (const policy of loaded) {
+        if (seen.has(policy.taskId)) throw invalid('duplicate policy task id')
+        seen.add(policy.taskId)
+      }
+    } catch (error) {
+      this.policies.clear()
+      this.policyStoreError = 'policy-state-corrupt'
+      void error
+      return
+    }
+    let changed = false
+    for (const policy of loaded) {
+      const suspended = policy.suspended
+        ? policy
+        : ({ ...policy, suspended: true, suspendedReason: 'host-start' } satisfies PolicyRecord)
+      if (!suspended.suspended || suspended.suspendedReason !== policy.suspendedReason)
+        changed = true
+      this.policies.set(suspended.taskId, suspended)
+    }
+    if (changed) {
+      try {
+        this.persistPolicies()
+      } catch {
+        this.policies.clear()
+        this.policyStoreError = 'policy-state-persist-failed'
+      }
+    }
+  }
+
+  private normalizedGrant(
+    input: unknown,
+  ): Omit<GrantRecord, 'revoked' | 'createdAt' | 'totalSpawns' | 'spawnTimes'> {
+    if (!isRecord(input)) throw invalid('grant request must be an object')
+    if (!nonEmptyString(input.sessionId)) throw invalid('sessionId is required')
+    for (const field of ['profileId', 'instanceId', 'campaign'] as const) {
+      if (input[field] !== undefined && !nonEmptyString(input[field])) {
+        throw invalid(`${field} must be a non-empty string`)
+      }
+    }
+    const foreignSessionIds =
+      input.foreignSessionIds === undefined
+        ? []
+        : (stringList(input.foreignSessionIds, 'foreignSessionIds') ?? [])
+    const base = normalizeLimits(input, 'grant', true, this.now())
+    const childPolicy =
+      input.childPolicy === undefined
+        ? undefined
+        : normalizeChildPolicy(input.childPolicy, 'grant.childPolicy', base, this.now())
+    return {
+      sessionId: input.sessionId.trim(),
+      profileId: nonEmptyString(input.profileId) ? input.profileId.trim() : 'default',
+      instanceId: nonEmptyString(input.instanceId) ? input.instanceId.trim() : 'default',
+      ...(nonEmptyString(input.campaign) ? { campaign: input.campaign.trim() } : {}),
+      foreignSessionIds,
+      ...(childPolicy === undefined ? {} : { childPolicy }),
+      ...base,
+      source: 'owner',
+    }
+  }
+
+  private activeGrant(sessionId: string): GrantRecord {
+    const grant = this.grants.get(sessionId)
+    if (grant === undefined) {
+      throw new SessionToolsError('grant-required', 'the calling session has no root-session grant')
+    }
+    if (grant.revoked) {
+      throw new SessionToolsError('grant-revoked', 'the calling session grant was revoked')
+    }
+    if (grant.expiresAt !== undefined && grant.expiresAt <= this.now()) {
+      throw new SessionToolsError('grant-expired', 'the calling session grant expired')
+    }
+    return grant
+  }
+
+  private reservedCount(callerSessionId: string): number {
+    let count = 0
+    for (const request of this.requests.values()) {
+      if (
+        request.callerSessionId === callerSessionId &&
+        (request.status === 'reserved' || request.status === 'unknown')
+      ) {
+        count += 1
+      }
+    }
+    return count
+  }
+
+  private viewOf(grant: GrantRecord): GrantView {
+    return grantView(grant, this.reservedCount(grant.sessionId))
+  }
+
+  grant(input: OwnerGrantRequest): GrantView {
+    const normalized = this.normalizedGrant(input)
+    const grant: GrantRecord = {
+      ...normalized,
+      revoked: false,
+      createdAt: this.now(),
+      totalSpawns: 0,
+      spawnTimes: [],
+    }
+    this.grants.set(grant.sessionId, grant)
+    return this.viewOf(grant)
+  }
+
+  revoke(sessionId: string): boolean {
+    const grant = this.grants.get(sessionId)
+    if (grant === undefined) return false
+    if (grant.revoked) return false
+    this.grants.set(sessionId, { ...grant, revoked: true })
+    return true
+  }
+
+  getGrant(sessionId: string): GrantView | undefined {
+    const grant = this.grants.get(sessionId)
+    return grant === undefined ? undefined : this.viewOf(grant)
+  }
+
+  listGrants(): readonly GrantView[] {
+    return [...this.grants.values()].map((grant) => this.viewOf(grant))
+  }
+
+  lineageOf(sessionId: string): SpawnLineageRecord | undefined {
+    return this.lineages.get(sessionId)
+  }
+
+  lineageChildren(sessionId: string): readonly SpawnLineageRecord[] {
+    return [...this.lineages.values()].filter((record) => record.parentSessionId === sessionId)
+  }
+
+  private isDescendantOf(sessionId: string, ancestorId: string): boolean {
+    let current = sessionId
+    for (let depth = 0; depth <= MAX_DELEGATION_DEPTH + 1; depth += 1) {
+      const relation = this.lineages.get(current)
+      if (relation === undefined) return false
+      if (relation.parentSessionId === ancestorId) return true
+      current = relation.parentSessionId
+    }
+    return false
+  }
+
+  authorizeSessionOperation(
+    callerSessionId: string,
+    operation: Exclude<RootSessionOperation, 'spawn'>,
+    targetSessionId: string,
+  ): GrantView {
+    const grant = this.activeGrant(callerSessionId)
+    if (!grant.operations.includes(operation)) {
+      throw new SessionToolsError(
+        'operation-not-allowed',
+        `grant does not allow ${operation} operations`,
+      )
+    }
+    if (
+      !this.isDescendantOf(targetSessionId, callerSessionId) &&
+      !grant.foreignSessionIds.includes(targetSessionId)
+    ) {
+      throw new SessionToolsError(
+        'not-session-owner',
+        'the target session is outside the caller grant ownership and explicit session scope',
+      )
+    }
+    return this.viewOf(grant)
+  }
+
+  reserveSpawn(input: ReserveSpawnRequest): SpawnReservationResult {
+    if (!isRecord(input)) throw invalid('spawn request must be an object')
+    if (!nonEmptyString(input.callerSessionId)) throw invalid('callerSessionId is required')
+    if (!nonEmptyString(input.requestId) || !REQUEST_ID_PATTERN.test(input.requestId)) {
+      throw invalid('requestId is invalid')
+    }
+    if (!nonEmptyString(input.nodeId)) throw invalid('nodeId is required')
+    if (!nonEmptyString(input.workspaceId)) throw invalid('workspaceId is required')
+    if (input.agentPreset !== undefined && !nonEmptyString(input.agentPreset)) {
+      throw invalid('agentPreset must be a non-empty string')
+    }
+    if (!nonNegativeInteger(input.activeChildren)) {
+      throw invalid('activeChildren must be a non-negative integer')
+    }
+    const callerSessionId = input.callerSessionId.trim()
+    const nodeId = input.nodeId.trim()
+    const workspaceId = input.workspaceId.trim()
+    const agentPreset = input.agentPreset === undefined ? undefined : input.agentPreset.trim()
+    const fingerprint = JSON.stringify([callerSessionId, nodeId, workspaceId, agentPreset ?? null])
+    const existing = this.requests.get(input.requestId)
+    if (existing !== undefined) {
+      if (existing.fingerprint !== fingerprint) {
+        throw new SessionToolsError(
+          'request-id-conflict',
+          'requestId was already used for another spawn command',
+        )
+      }
+      if (existing.status === 'reserved') {
+        return {
+          kind: 'replay',
+          outcome: {
+            requestId: input.requestId,
+            sessionId: existing.sessionId,
+            outcome: 'unknown',
+            code: 'delivery-unknown',
+            message: 'the spawn request is still in flight',
+          },
+        }
+      }
+      return { kind: 'replay', outcome: existing.outcome as SpawnOutcome }
+    }
+    const grant = this.activeGrant(callerSessionId)
+    if (!grant.operations.includes('spawn')) {
+      throw new SessionToolsError('operation-not-allowed', 'grant does not allow spawn operations')
+    }
+    if (
+      (grant.allowedNodeIds !== undefined && !grant.allowedNodeIds.includes(nodeId)) ||
+      (grant.allowedWorkspaceIds !== undefined && !grant.allowedWorkspaceIds.includes(workspaceId))
+    ) {
+      throw new SessionToolsError(
+        'target-not-allowed',
+        'target PC or workspace is outside the grant scope',
+      )
+    }
+    const now = this.now()
+    grant.spawnTimes.splice(
+      0,
+      grant.spawnTimes.findIndex((time) => time > now - 60_000) === -1
+        ? grant.spawnTimes.length
+        : grant.spawnTimes.findIndex((time) => time > now - 60_000),
+    )
+    if (input.activeChildren + this.reservedCount(callerSessionId) >= grant.maxActiveChildren) {
+      throw new SessionToolsError('quota-exhausted', 'the active-children limit is exhausted')
+    }
+    if (grant.totalSpawns >= grant.maxTotalSpawns) {
+      throw new SessionToolsError('quota-exhausted', 'the total-spawn limit is exhausted')
+    }
+    if (
+      grant.maxSpawnsPerMinute !== undefined &&
+      grant.spawnTimes.length >= grant.maxSpawnsPerMinute
+    ) {
+      throw new SessionToolsError('quota-exhausted', 'the spawn rate limit is exhausted')
+    }
+    const sessionId = `session-ts-${createHash('sha256')
+      .update(`session-tools:${input.requestId}`)
+      .digest('hex')
+      .slice(0, 24)}`
+    const record: SpawnRequestRecord = {
+      requestId: input.requestId,
+      fingerprint,
+      callerSessionId,
+      nodeId,
+      workspaceId,
+      ...(agentPreset === undefined ? {} : { agentPreset }),
+      sessionId,
+      reservedAt: now,
+      ...(grant.childPolicy === undefined ? {} : { childPolicy: grant.childPolicy }),
+      status: 'reserved',
+    }
+    this.requests.set(input.requestId, record)
+    grant.totalSpawns += 1
+    grant.spawnTimes.push(now)
+    return {
+      kind: 'reserved',
+      reservation: {
+        requestId: input.requestId,
+        callerSessionId,
+        sessionId,
+        nodeId,
+        workspaceId,
+        ...(agentPreset === undefined ? {} : { agentPreset }),
+        activeChildren: input.activeChildren,
+      },
+    }
+  }
+
+  completeSpawn(requestId: string, completion: CompleteSpawnRequest): SpawnOutcome {
+    if (!nonEmptyString(requestId)) throw invalid('requestId is required')
+    if (!isRecord(completion)) throw invalid('spawn completion must be an object')
+    if (
+      completion.outcome !== 'accepted' &&
+      completion.outcome !== 'refused' &&
+      completion.outcome !== 'unknown'
+    ) {
+      throw invalid('spawn completion outcome is invalid')
+    }
+    const record = this.requests.get(requestId)
+    if (record === undefined) {
+      throw new SessionToolsError('invalid-request', 'spawn request was not reserved')
+    }
+    if (record.status !== 'reserved') {
+      if (record.outcome !== undefined) return record.outcome
+      throw new SessionToolsError('invalid-request', 'spawn request has no recorded outcome')
+    }
+    const grant = this.grants.get(record.callerSessionId)
+    if (completion.outcome === 'accepted') {
+      if (completion.sessionId !== undefined && !nonEmptyString(completion.sessionId)) {
+        throw invalid('accepted spawn sessionId must be a non-empty string')
+      }
+      const sessionId =
+        completion.sessionId === undefined ? record.sessionId : completion.sessionId.trim()
+      const now = this.now()
+      const lineage: SpawnLineageRecord = {
+        sessionId,
+        parentSessionId: record.callerSessionId,
+        nodeId: record.nodeId,
+        workspaceId: record.workspaceId,
+        ...(grant?.campaign === undefined ? {} : { campaign: grant.campaign }),
+        ...(grant?.taskId === undefined ? {} : { taskId: grant.taskId }),
+        requestId,
+        createdAt: now,
+      }
+      this.lineages.set(sessionId, lineage)
+      let childCanSpawn = false
+      if (
+        record.childPolicy !== undefined &&
+        grant !== undefined &&
+        !grant.revoked &&
+        grant.remainingDepth > 0 &&
+        (grant.expiresAt === undefined || grant.expiresAt > now)
+      ) {
+        if (record.nodeId === 'local' && !this.grants.has(sessionId)) {
+          const child = record.childPolicy
+          const childGrant: GrantRecord = {
+            sessionId,
+            profileId: grant.profileId,
+            instanceId: grant.instanceId,
+            ...(grant.campaign === undefined ? {} : { campaign: grant.campaign }),
+            ...(grant.taskId === undefined ? {} : { taskId: grant.taskId }),
+            foreignSessionIds: [],
+            parentSessionId: grant.sessionId,
+            source: 'child',
+            ...(child.childPolicy === undefined ? {} : { childPolicy: child.childPolicy }),
+            ...child,
+            revoked: false,
+            createdAt: now,
+            totalSpawns: 0,
+            spawnTimes: [],
+          }
+          this.grants.set(sessionId, childGrant)
+          childCanSpawn = true
+        } else if (record.nodeId !== 'local') {
+          // The owning target Host records the delegated child grant for a remote spawn.
+          childCanSpawn = true
+        }
+      }
+      const outcome: SpawnOutcome = {
+        requestId,
+        sessionId,
+        outcome: 'accepted',
+        ...(completion.agentPreset === undefined ? {} : { agentPreset: completion.agentPreset }),
+        lineage,
+        childCanSpawn,
+      }
+      record.status = 'accepted'
+      record.outcome = outcome
+      return outcome
+    }
+    if (completion.outcome === 'refused') {
+      if (grant !== undefined) {
+        if (grant.totalSpawns > 0) grant.totalSpawns -= 1
+        const index = grant.spawnTimes.lastIndexOf(record.reservedAt)
+        if (index >= 0) grant.spawnTimes.splice(index, 1)
+      }
+      const outcome: SpawnOutcome = {
+        requestId,
+        sessionId: record.sessionId,
+        outcome: 'refused',
+        code: completion.code ?? 'create-refused',
+        message: completion.message ?? 'root session creation was refused',
+      }
+      record.status = 'refused'
+      record.outcome = outcome
+      return outcome
+    }
+    const outcome: SpawnOutcome = {
+      requestId,
+      sessionId: completion.sessionId === undefined ? record.sessionId : completion.sessionId,
+      outcome: 'unknown',
+      code: completion.code ?? 'delivery-unknown',
+      message: completion.message ?? 'root session creation outcome is unknown',
+    }
+    record.status = 'unknown'
+    record.outcome = outcome
+    return outcome
+  }
+
+  setGuardActive(active: boolean): void {
+    if (active) {
+      this.guardActive = true
+      return
+    }
+    this.guardActive = false
+    if (this.policyStoreError !== undefined) return
+    let changed = false
+    const previous = new Map(this.policies)
+    for (const [taskId, policy] of this.policies) {
+      if (!policy.suspended) {
+        this.policies.set(taskId, {
+          ...policy,
+          suspended: true,
+          suspendedReason: 'guard-unavailable',
+        })
+        changed = true
+      }
+    }
+    if (!changed) return
+    try {
+      this.persistPolicies()
+    } catch {
+      this.policies.clear()
+      for (const [taskId, policy] of previous) this.policies.set(taskId, policy)
+      this.policyStoreError = 'policy-state-persist-failed'
+    }
+  }
+
+  isGuardActive(): boolean {
+    return this.guardActive
+  }
+
+  setPolicy(input: OwnerAutomationPolicyRequest): AutomationPolicyView {
+    this.assertPolicyStore()
+    if (!this.guardActive) {
+      throw new SessionToolsError(
+        'schedule-guard-unavailable',
+        'the Schedule edit guard is not installed; Automation policies are inactive',
+      )
+    }
+    const now = this.now()
+    const normalized = normalizePolicy(input, now, true)
+    const record: PolicyRecord = {
+      ...normalized,
+      suspended: false,
+      approvedAt: now,
+      createdAt: now,
+    }
+    const previous = this.policies.get(record.taskId)
+    this.policies.set(record.taskId, record)
+    try {
+      this.persistPolicies()
+    } catch (error) {
+      if (previous === undefined) this.policies.delete(record.taskId)
+      else this.policies.set(record.taskId, previous)
+      throw error
+    }
+    return policyView(record)
+  }
+
+  approvePolicy(taskId: string): AutomationPolicyView {
+    this.assertPolicyStore()
+    if (!this.guardActive) {
+      throw new SessionToolsError(
+        'schedule-guard-unavailable',
+        'the Schedule edit guard is not installed; Automation policies are inactive',
+      )
+    }
+    if (!nonEmptyString(taskId)) throw invalid('taskId is required')
+    const policy = this.policies.get(taskId)
+    if (policy === undefined) {
+      throw new SessionToolsError('policy-not-found', `Automation policy ${taskId} does not exist`)
+    }
+    const now = this.now()
+    if (policy.expiresAt !== undefined && policy.expiresAt <= now) {
+      throw new SessionToolsError('policy-expired', 'the Automation policy already expired')
+    }
+    const updated: PolicyRecord = {
+      ...policy,
+      suspended: false,
+      approvedAt: now,
+    }
+    delete (updated as { suspendedReason?: string }).suspendedReason
+    this.policies.set(taskId, updated)
+    try {
+      this.persistPolicies()
+    } catch (error) {
+      this.policies.set(taskId, policy)
+      throw error
+    }
+    return policyView(updated)
+  }
+
+  suspendPolicy(taskId: string, reason?: string): AutomationPolicyView {
+    this.assertPolicyStore()
+    if (!nonEmptyString(taskId)) throw invalid('taskId is required')
+    const policy = this.policies.get(taskId)
+    if (policy === undefined) {
+      throw new SessionToolsError('policy-not-found', `Automation policy ${taskId} does not exist`)
+    }
+    const updated: PolicyRecord = {
+      ...policy,
+      suspended: true,
+      ...(reason === undefined ? {} : { suspendedReason: reason }),
+    }
+    this.policies.set(taskId, updated)
+    // Keep the in-memory suspension when a durable write fails: the guard must
+    // stay fail-closed until the state is repaired or reloaded.
+    this.persistPolicies()
+    return policyView(updated)
+  }
+
+  clearPolicy(taskId: string): boolean {
+    this.assertPolicyStore()
+    const policy = this.policies.get(taskId)
+    if (policy === undefined) return false
+    this.policies.delete(taskId)
+    try {
+      this.persistPolicies()
+    } catch (error) {
+      this.policies.set(taskId, policy)
+      throw error
+    }
+    return true
+  }
+
+  getPolicy(taskId: string): AutomationPolicyView | undefined {
+    if (this.policyStoreError !== undefined) return undefined
+    const policy = this.policies.get(taskId)
+    return policy === undefined ? undefined : policyView(policy)
+  }
+
+  listPolicies(): readonly AutomationPolicyView[] {
+    if (this.policyStoreError !== undefined) return []
+    return [...this.policies.values()].map((policy) => policyView(policy))
+  }
+
+  attachAutomationGrant(request: AttachAutomationGrantRequest): GrantView | undefined {
+    if (this.policyStoreError !== undefined) {
+      throw new SessionToolsError(
+        this.policyStoreError,
+        'owner Automation policy state is unavailable',
+      )
+    }
+    if (!this.guardActive) return undefined
+    if (
+      !nonEmptyString(request.taskId) ||
+      !nonEmptyString(request.sessionId) ||
+      !nonEmptyString(request.occurrenceKey)
+    ) {
+      throw invalid('taskId, sessionId and occurrenceKey are required')
+    }
+    const policy = this.policies.get(request.taskId)
+    if (policy === undefined) return undefined
+    if (policy.suspended) return undefined
+    const existing = this.grants.get(request.sessionId)
+    if (existing !== undefined) {
+      if (existing.source === 'automation') {
+        if (existing.occurrenceKey === request.occurrenceKey) return this.viewOf(existing)
+      } else if (!existing.revoked) {
+        return this.viewOf(existing)
+      }
+    }
+    const now = this.now()
+    if (policy.expiresAt !== undefined && policy.expiresAt <= now) return undefined
+    const ttlExpiry = now + policy.grantTtlMs
+    const expiresAt =
+      policy.expiresAt === undefined ? ttlExpiry : Math.min(ttlExpiry, policy.expiresAt)
+    if (expiresAt <= now) return undefined
+    const grant: GrantRecord = {
+      sessionId: request.sessionId,
+      profileId: 'default',
+      instanceId: 'default',
+      campaign: `schedule:${policy.taskId}`,
+      taskId: policy.taskId,
+      foreignSessionIds: [],
+      source: 'automation',
+      occurrenceKey: request.occurrenceKey,
+      ...(policy.childPolicy === undefined ? {} : { childPolicy: policy.childPolicy }),
+      operations: policy.operations,
+      ...(policy.allowedNodeIds === undefined ? {} : { allowedNodeIds: policy.allowedNodeIds }),
+      ...(policy.allowedWorkspaceIds === undefined
+        ? {}
+        : { allowedWorkspaceIds: policy.allowedWorkspaceIds }),
+      maxActiveChildren: policy.maxActiveChildren,
+      maxTotalSpawns: policy.maxTotalSpawns,
+      ...(policy.maxSpawnsPerMinute === undefined
+        ? {}
+        : { maxSpawnsPerMinute: policy.maxSpawnsPerMinute }),
+      remainingDepth: policy.remainingDepth,
+      expiresAt,
+      revoked: false,
+      createdAt: now,
+      totalSpawns: 0,
+      spawnTimes: [],
+    }
+    this.grants.set(grant.sessionId, grant)
+    return this.viewOf(grant)
+  }
+
+  dispose(): void {
+    this.guardActive = false
+    this.grants.clear()
+    this.requests.clear()
+    this.lineages.clear()
+  }
+}
