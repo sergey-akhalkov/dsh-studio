@@ -44,6 +44,19 @@ interface Binding {
   interactive: boolean
 }
 
+interface PendingReview {
+  readonly change: string
+  readonly tool: string
+  readonly label?: string
+  readonly name?: string
+}
+
+interface CatalogEntry {
+  readonly childId: string
+  readonly label?: string
+  readonly name?: string
+}
+
 export interface GateChunk {
   readonly type: string
   readonly index?: number
@@ -72,6 +85,8 @@ export interface SubagentInfo {
   readonly id: string
   readonly parentSessionId: string
   readonly provider: string
+  readonly label?: string
+  readonly name?: string
 }
 
 export interface SubagentEndInfo extends SubagentInfo {
@@ -88,12 +103,22 @@ export interface ReviewGateOptions {
 
 const MANAGED_MUTATIONS = new Set(['write', 'edit', 'apply_patch'])
 const REVIEWER_TOOLS_SET = new Set(Object.values(REVIEWER_TOOLS))
-const EXPLORE_RE = /(?:^|\s)\/openspec-explore\b|\bopenspec-explore\b/iu
-const PROPOSE_RE = /(?:^|\s)\/openspec-propose\b|\bopenspec-propose\b/iu
-const NAMED_RE = /\/openspec-(?:update-change|apply-change)\s+([a-z0-9][a-z0-9-]*)/iu
+const EXPLORE_COMMAND_RE = /^\s*\/openspec-explore(?:\s|$)/imu
+const PROPOSE_COMMAND_RE = /^\s*\/openspec-propose(?:\s|$)/imu
+const NAMED_COMMAND_RE = /^\s*\/openspec-(?:update-change|apply-change)\s+([a-z0-9][a-z0-9-]*)/imu
 const NEW_CHANGE_RE = /\bopenspec\s+new\s+change(?:\s+([a-z0-9][a-z0-9-]*))?/iu
 const CHANGE_PATH_RE = /openspec[\\/]+changes[\\/]+([a-z0-9][a-z0-9-]*)(?:[\\/]|$)/iu
 const WORKTREE_RE = /[\\/]\.agents[\\/]+worktrees[\\/]+([^\\/]+)/iu
+const SPEC_REVIEW_INTENT_RE =
+  /\b(?:spec|lane|integration)[-\s]?review(?:er)?\b|\bindependent\s+(?:spec\s+)?review(?:er)?\b|\breviewer\b|ревью|вердикт|\bverdict\b/iu
+const FINDINGS_RE = /\bFINDINGS\b/u
+const SHELL_TOOL_RE = /^(?:bash|shell|exec|run_command|powershell|pwsh)$/iu
+const WORKFLOW_SKILLS = new Set([
+  'openspec-explore',
+  'openspec-propose',
+  'openspec-update-change',
+  'openspec-apply-change',
+])
 
 function contentText(content: unknown): string {
   if (typeof content === 'string') return content
@@ -121,23 +146,130 @@ function messageText(messages: unknown): string {
     .join('\n')
 }
 
-function toolPath(args: unknown): string | undefined {
-  if (typeof args === 'string') {
-    const patch = /^\*\*\* (?:Add|Update|Delete) File: (.+)$/mu.exec(args)
-    if (patch?.[1] !== undefined) return patch[1].trim()
+function asRecord(args: unknown): Record<string, unknown> | undefined {
+  let value = args
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!trimmed.startsWith('{')) return undefined
     try {
-      args = JSON.parse(args) as unknown
+      value = JSON.parse(trimmed) as unknown
     } catch {
       return undefined
     }
   }
-  if (typeof args !== 'object' || args === null || Array.isArray(args)) return undefined
-  const record = args as Record<string, unknown>
-  for (const key of ['file_path', 'filePath', 'path', 'target_file']) {
-    const value = record[key]
-    if (typeof value === 'string' && value.trim() !== '') return value
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined
+}
+
+function patchPaths(text: string): string[] {
+  const out: string[] = []
+  for (const match of text.matchAll(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/gmu)) {
+    if (match[1] !== undefined) out.push(match[1].trim())
   }
+  for (const match of text.matchAll(/^\*\*\* Move to: (.+)$/gmu)) {
+    if (match[1] !== undefined) out.push(match[1].trim())
+  }
+  return out
+}
+
+function toolPaths(name: string, args: unknown): string[] {
+  const paths = new Set<string>()
+  const collectText = (text: string): void => {
+    for (const path of patchPaths(text)) if (path !== '') paths.add(path)
+  }
+  if (typeof args === 'string') {
+    collectText(args)
+    if (paths.size === 0) {
+      const record = asRecord(args)
+      if (record !== undefined) return toolPaths(name, record)
+    }
+  } else {
+    const record = asRecord(args)
+    if (record !== undefined) {
+      for (const key of ['file_path', 'filePath', 'path', 'target_file']) {
+        const value = record[key]
+        if (typeof value === 'string' && value.trim() !== '') paths.add(value)
+      }
+      if (name === 'apply_patch' || paths.size === 0) {
+        for (const value of Object.values(record)) {
+          if (typeof value === 'string') collectText(value)
+        }
+      }
+    }
+  }
+  return [...paths]
+}
+
+function skillNameFromArgs(args: unknown): string | undefined {
+  const record = asRecord(args)
+  if (record !== undefined) {
+    for (const key of ['name', 'skill', 'skill_name', 'skillName']) {
+      const value = record[key]
+      if (typeof value === 'string' && WORKFLOW_SKILLS.has(value.trim())) return value.trim()
+    }
+  }
+  if (typeof args === 'string' && WORKFLOW_SKILLS.has(args.trim())) return args.trim()
   return undefined
+}
+
+function argumentText(args: unknown): string {
+  const record = asRecord(args)
+  if (record === undefined) return typeof args === 'string' ? args : toolArgumentText(args)
+  const fields: string[] = []
+  for (const key of ['description', 'label', 'name', 'prompt', 'task', 'message', 'command']) {
+    const value = record[key]
+    if (typeof value === 'string') fields.push(value)
+  }
+  return fields.length > 0 ? fields.join('\n') : toolArgumentText(args)
+}
+
+function reviewAttemptInfo(
+  tool: string,
+  args: unknown,
+): { readonly label?: string; readonly name?: string } | null {
+  if (!REVIEWER_TOOLS_SET.has(tool)) return null
+  const record = asRecord(args)
+  const labelValue = record?.description ?? record?.label
+  const nameValue = record?.name
+  const label = typeof labelValue === 'string' ? labelValue.trim() : undefined
+  const name = typeof nameValue === 'string' ? nameValue.trim() : undefined
+  const text = argumentText(args)
+  if (!SPEC_REVIEW_INTENT_RE.test(text) && !FINDINGS_RE.test(text)) return null
+  return {
+    ...(label === undefined || label === '' ? {} : { label }),
+    ...(name === undefined || name === '' ? {} : { name }),
+  }
+}
+
+function catalogEntries(agent: BridgeAgent): CatalogEntry[] {
+  const entries: CatalogEntry[] = []
+  for (const raw of agent.session?.snapshotEvents?.() ?? []) {
+    const event = raw as { type?: string; data?: Record<string, unknown> }
+    if (event.type !== 'subagent/catalog') continue
+    const data = event.data ?? {}
+    if (typeof data.childId !== 'string') continue
+    const label = typeof data.label === 'string' && data.label !== '' ? data.label : undefined
+    const name = typeof data.name === 'string' && data.name !== '' ? data.name : undefined
+    entries.push({ childId: data.childId, ...(label ? { label } : {}), ...(name ? { name } : {}) })
+  }
+  return entries
+}
+
+function childDescriptor(agent: BridgeAgent): {
+  readonly provider?: string
+  readonly label?: string
+} {
+  for (const raw of agent.session?.snapshotEvents?.() ?? []) {
+    const event = raw as { type?: string; data?: Record<string, unknown> }
+    if (event.type !== 'subagent/descriptor') continue
+    const data = event.data ?? {}
+    return {
+      ...(typeof data.provider === 'string' ? { provider: data.provider } : {}),
+      ...(typeof data.label === 'string' ? { label: data.label } : {}),
+    }
+  }
+  return {}
 }
 
 function toolArgumentText(args: unknown): string {
@@ -165,12 +297,14 @@ export class ReviewGate {
   readonly #bindings = new Map<string, Binding>()
   readonly #specFlow = new Set<string>()
   readonly #modes = new Map<string, Mode>()
-  readonly #pendingReviewer = new Map<string, { readonly change: string; readonly tool: string }>()
+  readonly #pendingReviewer = new Map<string, PendingReview>()
   readonly #activeReviewer = new Map<string, string>()
   readonly #reviewerParent = new Map<string, string>()
   readonly #reviewerTool = new Map<string, string>()
   readonly #reviewDone = new Set<string>()
   readonly #failedTools = new Map<string, Set<string>>()
+  readonly #seenChanges = new Set<string>()
+  readonly #archivedBySession = new Map<string, string>()
   readonly #workspaceOf?: (sessionId: string) => string | undefined
   readonly #changesOf: (workspace: string) => readonly string[]
   readonly #evaluateCanonical: (workspace: string, change: string) => Promise<CanonicalAdmission>
@@ -229,22 +363,56 @@ export class ReviewGate {
     return next
   }
 
+  private markSeen(sessionId: string, change: string): void {
+    this.#seenChanges.add(`${sessionId}\0${change}`)
+  }
+
+  private hasSeen(sessionId: string, change: string): boolean {
+    return this.#seenChanges.has(`${sessionId}\0${change}`)
+  }
+
+  private changeExists(workspace: string, change: string): boolean {
+    return existsSync(join(workspace, 'openspec', 'changes', change))
+  }
+
+  private clearSession(sessionId: string, change?: string): void {
+    const binding = this.#bindings.get(sessionId)
+    if (change !== undefined) this.#archivedBySession.set(sessionId, change)
+    this.#bindings.delete(sessionId)
+    this.#pendingReviewer.delete(sessionId)
+    this.#reviewDone.delete(sessionId)
+    this.#failedTools.delete(sessionId)
+    if (binding?.change !== undefined) {
+      this.overlays.clear(sessionId, binding.change)
+      this.#seenChanges.delete(`${sessionId}\0${binding.change}`)
+    }
+    const childId = this.#activeReviewer.get(sessionId)
+    if (childId !== undefined) this.#reviewerParent.delete(childId)
+    this.#activeReviewer.delete(sessionId)
+  }
+
+  archivedChange(sessionId: string): string | undefined {
+    return this.#archivedBySession.get(sessionId)
+  }
+
+  private authorPatch(sessionId: string): Partial<Binding> {
+    const existing = this.#bindings.get(sessionId)
+    return {
+      role: existing?.role ?? 'author',
+      interactive: existing?.interactive ?? true,
+    }
+  }
+
   private bindFromWorkspaceOrChanges(
     sessionId: string,
     workspace: string,
     text: string,
   ): Binding | undefined {
     if (this.#modes.get(sessionId) === 'explore') return undefined
+    const existing = this.#bindings.get(sessionId)
     const worktree = WORKTREE_RE.exec(workspace)?.[1]
     const active = this.#changesOf(workspace)
-    if (worktree !== undefined && active.includes(worktree)) {
-      return this.bind(sessionId, workspace, {
-        change: worktree,
-        pendingNewChange: false,
-        role: 'author',
-        interactive: true,
-      })
-    }
+    if (text.trim() === '') return undefined
     for (const change of active) {
       if (
         new RegExp(
@@ -252,13 +420,23 @@ export class ReviewGate {
           'iu',
         ).test(text)
       ) {
-        return this.bind(sessionId, workspace, {
+        const bound = this.bind(sessionId, workspace, {
           change,
           pendingNewChange: false,
-          role: 'author',
-          interactive: true,
+          ...this.authorPatch(sessionId),
         })
+        this.markSeen(sessionId, change)
+        return bound
       }
+    }
+    if (existing?.change === undefined && worktree !== undefined && active.includes(worktree)) {
+      const bound = this.bind(sessionId, workspace, {
+        change: worktree,
+        pendingNewChange: false,
+        ...this.authorPatch(sessionId),
+      })
+      this.markSeen(sessionId, worktree)
+      return bound
     }
     return undefined
   }
@@ -271,20 +449,22 @@ export class ReviewGate {
     this.bind(sessionId, workspace, {
       change: named,
       pendingNewChange: false,
-      role: 'author',
-      interactive: true,
+      ...this.authorPatch(sessionId),
     })
+    this.markSeen(sessionId, named)
+    this.#archivedBySession.delete(sessionId)
     return true
   }
 
   observeText(sessionId: string, text: string, workspace?: string): void {
     const resolved = this.ensureWorkspace(sessionId, workspace)
     if (resolved === undefined) return
-    const explore = EXPLORE_RE.test(text)
-    const propose = PROPOSE_RE.test(text)
-    const named = NAMED_RE.exec(text)?.[1]
-    const newChange = NEW_CHANGE_RE.exec(text)
-    if (explore && !propose && named === undefined && newChange === null) {
+    const existing = this.#bindings.get(sessionId)
+    if (existing !== undefined && !existing.interactive) return
+    const explore = EXPLORE_COMMAND_RE.test(text)
+    const propose = PROPOSE_COMMAND_RE.test(text)
+    const named = NAMED_COMMAND_RE.exec(text)?.[1]
+    if (explore && !propose && named === undefined) {
       this.#specFlow.add(sessionId)
       this.#modes.set(sessionId, 'explore')
       return
@@ -292,27 +472,8 @@ export class ReviewGate {
     if (propose) {
       this.#specFlow.add(sessionId)
       this.#modes.set(sessionId, 'plan')
-      this.bind(sessionId, resolved, { pendingNewChange: true, role: 'author', interactive: true })
-      return
-    }
-    if (newChange !== null) {
-      this.#specFlow.add(sessionId)
-      this.#modes.set(sessionId, 'plan')
-      const change = newChange[1]
-      if (change === undefined) {
-        this.bind(sessionId, resolved, {
-          pendingNewChange: true,
-          role: 'author',
-          interactive: true,
-        })
-      } else {
-        this.bind(sessionId, resolved, {
-          change,
-          pendingNewChange: false,
-          role: 'author',
-          interactive: true,
-        })
-      }
+      this.#archivedBySession.delete(sessionId)
+      this.bind(sessionId, resolved, { pendingNewChange: true, ...this.authorPatch(sessionId) })
       return
     }
     if (named !== undefined) {
@@ -335,54 +496,71 @@ export class ReviewGate {
   observeToolIntent(sessionId: string, name: string, args: unknown, workspace?: string): void {
     const resolved = this.ensureWorkspace(sessionId, workspace)
     if (resolved === undefined) return
-    const text = toolArgumentText(args)
-    if (EXPLORE_RE.test(text) && !PROPOSE_RE.test(text) && !NAMED_RE.test(text)) {
-      this.#specFlow.add(sessionId)
-      this.#modes.set(sessionId, 'explore')
-      return
+    const existing = this.#bindings.get(sessionId)
+    if (existing !== undefined && !existing.interactive) return
+    if (name === 'skill' || name === 'load_skill') {
+      const skill = skillNameFromArgs(args)
+      if (skill === 'openspec-explore') {
+        this.#specFlow.add(sessionId)
+        this.#modes.set(sessionId, 'explore')
+        return
+      }
+      if (skill === 'openspec-propose') {
+        this.#specFlow.add(sessionId)
+        this.#modes.set(sessionId, 'plan')
+        this.#archivedBySession.delete(sessionId)
+        this.bind(sessionId, resolved, { pendingNewChange: true, ...this.authorPatch(sessionId) })
+        return
+      }
+      if (skill === 'openspec-update-change' || skill === 'openspec-apply-change') {
+        this.#specFlow.add(sessionId)
+        this.#modes.set(sessionId, 'plan')
+      }
     }
-    if (PROPOSE_RE.test(text)) {
-      this.#specFlow.add(sessionId)
-      this.#modes.set(sessionId, 'plan')
-      this.bind(sessionId, resolved, { pendingNewChange: true, role: 'author', interactive: true })
+    if (SHELL_TOOL_RE.test(name)) {
+      const record = asRecord(args)
+      const command =
+        typeof record?.command === 'string'
+          ? record.command
+          : typeof args === 'string'
+            ? args
+            : argumentText(args)
+      const newChange = NEW_CHANGE_RE.exec(command)
+      if (newChange !== null) this.bindNewChange(sessionId, resolved, newChange[1])
     }
-    const newChange = NEW_CHANGE_RE.exec(text)
-    if (newChange !== null) {
-      this.#specFlow.add(sessionId)
-      this.#modes.set(sessionId, 'plan')
-      const change = newChange[1]
-      if (change === undefined) {
-        this.bind(sessionId, resolved, {
-          pendingNewChange: true,
-          role: 'author',
-          interactive: true,
-        })
-      } else {
+    const paths = toolPaths(name, args)
+    const planningWrite = MANAGED_MUTATIONS.has(name)
+    if (paths.length > 0 && (this.#modes.get(sessionId) !== 'explore' || planningWrite)) {
+      for (const path of paths) {
+        const change = CHANGE_PATH_RE.exec(path.replaceAll('\\', '/'))?.[1]
+        if (change === undefined) continue
+        this.#specFlow.add(sessionId)
+        this.#modes.set(sessionId, 'plan')
         this.bind(sessionId, resolved, {
           change,
           pendingNewChange: false,
-          role: 'author',
-          interactive: true,
+          ...this.authorPatch(sessionId),
         })
+        break
       }
     }
-    const named = NAMED_RE.exec(text)?.[1]
-    if (named !== undefined) this.bindNamedChange(sessionId, resolved, named)
-    const existing = this.#bindings.get(sessionId)
-    const path = toolPath(args)
-    const fromPath =
-      path === undefined ? undefined : CHANGE_PATH_RE.exec(path.replaceAll('\\', '/'))?.[1]
-    const planningWrite = MANAGED_MUTATIONS.has(name) || name === 'write' || name === 'edit'
-    if (fromPath !== undefined && (this.#modes.get(sessionId) !== 'explore' || planningWrite)) {
-      this.#specFlow.add(sessionId)
-      this.#modes.set(sessionId, 'plan')
-      this.bind(sessionId, resolved, {
-        change: fromPath,
-        pendingNewChange: false,
-        role: existing?.role ?? 'author',
-        interactive: existing?.interactive ?? true,
-      })
+  }
+
+  private bindNewChange(sessionId: string, workspace: string, change: string | undefined): void {
+    this.#specFlow.add(sessionId)
+    this.#modes.set(sessionId, 'plan')
+    this.#archivedBySession.delete(sessionId)
+    if (change === undefined) {
+      this.bind(sessionId, workspace, { pendingNewChange: true, ...this.authorPatch(sessionId) })
+      return
     }
+    const seen = this.changeExists(workspace, change)
+    this.bind(sessionId, workspace, {
+      change,
+      pendingNewChange: false,
+      ...this.authorPatch(sessionId),
+    })
+    if (seen) this.markSeen(sessionId, change)
   }
 
   async observeToolResult(
@@ -395,7 +573,10 @@ export class ReviewGate {
   ): Promise<void> {
     if (this.#disposed || typeof exec.agent?.id !== 'string' || exec.name === undefined) return
     const sessionId = exec.agent.id
-    if (REVIEWER_TOOLS_SET.has(exec.name)) {
+    if (
+      REVIEWER_TOOLS_SET.has(exec.name) &&
+      reviewAttemptInfo(exec.name, exec.arguments) !== null
+    ) {
       const binding = this.#bindings.get(sessionId)
       if (binding?.change === undefined || binding.role === 'reviewer') return
       if (result.isError === true) {
@@ -408,9 +589,12 @@ export class ReviewGate {
     }
     if (result.isError === true) return
     if (!MANAGED_MUTATIONS.has(exec.name)) return
-    const path = toolPath(exec.arguments)
-    if (path === undefined) return
-    const change = CHANGE_PATH_RE.exec(path.replaceAll('\\', '/'))?.[1]
+    const paths = toolPaths(exec.name, exec.arguments)
+    let change: string | undefined
+    for (const path of paths) {
+      change = CHANGE_PATH_RE.exec(path.replaceAll('\\', '/'))?.[1]
+      if (change !== undefined) break
+    }
     if (change === undefined) return
     const workspace = this.#bindings.get(sessionId)?.workspace ?? this.ensureWorkspace(sessionId)
     if (workspace === undefined) return
@@ -423,6 +607,7 @@ export class ReviewGate {
     })
     this.#modes.set(sessionId, 'plan')
     this.#specFlow.add(sessionId)
+    if (this.changeExists(workspace, change)) this.markSeen(sessionId, change)
   }
 
   observeSubagentStart(info: SubagentInfo): void {
@@ -430,10 +615,16 @@ export class ReviewGate {
     const parent = this.#bindings.get(info.parentSessionId)
     if (parent === undefined) return
     const pending = this.#pendingReviewer.get(info.parentSessionId)
+    const labelMatches =
+      pending?.label === undefined || info.label === undefined || pending.label === info.label
+    const nameMatches =
+      pending?.name === undefined || info.name === undefined || pending.name === info.name
     const reviewer =
       pending !== undefined &&
       parent.change !== undefined &&
-      providerMatchesTool(pending.tool, info.provider)
+      providerMatchesTool(pending.tool, info.provider) &&
+      labelMatches &&
+      nameMatches
     if (reviewer) this.#pendingReviewer.delete(info.parentSessionId)
     const role: Role = reviewer ? 'reviewer' : 'implementer'
     this.#bindings.set(info.id, {
@@ -470,7 +661,7 @@ export class ReviewGate {
   }
 
   private replaySession(agent: BridgeAgent): void {
-    const open = new Map<string, string>()
+    const open = new Map<string, { readonly name: string; readonly args: unknown }>()
     for (const raw of agent.session?.snapshotEvents?.() ?? []) {
       const event = raw as { type?: string; data?: Record<string, unknown> }
       if (event.type === 'user/message') {
@@ -480,7 +671,9 @@ export class ReviewGate {
         const data = event.data ?? {}
         if (typeof data.name === 'string') {
           this.observeToolIntent(agent.id, data.name, data.arguments)
-          if (typeof data.callId === 'string') open.set(data.callId, data.name)
+          if (typeof data.callId === 'string') {
+            open.set(data.callId, { name: data.name, args: data.arguments })
+          }
         }
       } else if (event.type === 'tool/result') {
         const data = event.data ?? {}
@@ -490,12 +683,16 @@ export class ReviewGate {
     }
     const binding = this.#bindings.get(agent.id)
     if (binding?.change === undefined) return
-    for (const name of open.values()) {
-      if (REVIEWER_TOOLS_SET.has(name)) {
-        this.#pendingReviewer.set(agent.id, { change: binding.change, tool: name })
-        this.overlays.transition(agent.id, binding.change, 'start-review')
-        break
-      }
+    for (const call of open.values()) {
+      const info = reviewAttemptInfo(call.name, call.args)
+      if (info === null) continue
+      this.#pendingReviewer.set(agent.id, {
+        change: binding.change,
+        tool: call.name,
+        ...info,
+      })
+      this.overlays.transition(agent.id, binding.change, 'start-review')
+      break
     }
   }
 
@@ -507,7 +704,16 @@ export class ReviewGate {
       const parent = this.#bindings.get(parentId)
       if (parent === undefined) return
       const pending = this.#pendingReviewer.get(parentId)
-      const reviewer = pending !== undefined && parent.change !== undefined
+      const descriptor = childDescriptor(agent)
+      const labelMatches =
+        pending?.label === undefined ||
+        descriptor.label === undefined ||
+        pending.label === descriptor.label
+      const reviewer =
+        pending !== undefined &&
+        parent.change !== undefined &&
+        providerMatchesTool(pending.tool, descriptor.provider ?? '') &&
+        labelMatches
       if (reviewer) this.#pendingReviewer.delete(parentId)
       this.#bindings.set(agent.id, {
         workspace: parent.workspace,
@@ -548,23 +754,28 @@ export class ReviewGate {
         interactive: false,
       })
     }
-    const latestChild = new Map<string, string>()
-    for (const child of children) {
-      const parentId = child.session?.header?.parentSession
-      if (parentId !== undefined) latestChild.set(parentId, child.id)
-    }
-    for (const [parentId, childId] of latestChild) {
-      const pending = this.#pendingReviewer.get(parentId)
-      const parent = this.#bindings.get(parentId)
-      const child = this.#bindings.get(childId)
-      if (pending === undefined || parent?.change === undefined || child === undefined) continue
-      this.#pendingReviewer.delete(parentId)
-      this.#bindings.set(childId, { ...child, role: 'reviewer' })
-      this.#activeReviewer.set(parentId, childId)
-      this.#reviewerParent.set(childId, parentId)
-      this.#reviewerTool.set(childId, pending.tool)
-      this.#specFlow.add(childId)
-      this.#modes.set(childId, 'plan')
+    for (const parent of topLevel) {
+      const pending = this.#pendingReviewer.get(parent.id)
+      const parentBinding = this.#bindings.get(parent.id)
+      if (pending === undefined || parentBinding?.change === undefined) continue
+      const entries = catalogEntries(parent)
+      const matches = entries.filter(
+        (entry) =>
+          (pending.name === undefined || entry.name === pending.name) &&
+          (pending.label === undefined || entry.label === pending.label) &&
+          (pending.name !== undefined || pending.label !== undefined),
+      )
+      const target = matches.length === 1 ? matches[0] : undefined
+      this.#pendingReviewer.delete(parent.id)
+      if (target === undefined) continue
+      const child = this.#bindings.get(target.childId)
+      if (child === undefined) continue
+      this.#bindings.set(target.childId, { ...child, role: 'reviewer' })
+      this.#activeReviewer.set(parent.id, target.childId)
+      this.#reviewerParent.set(target.childId, parent.id)
+      this.#reviewerTool.set(target.childId, pending.tool)
+      this.#specFlow.add(target.childId)
+      this.#modes.set(target.childId, 'plan')
     }
   }
 
@@ -611,7 +822,7 @@ export class ReviewGate {
       canonical.state !== 'incomplete' &&
       this.callableReviewer(sessionId) === null
     ) {
-      return 'unavailable'
+      return this.overlays.transition(sessionId, key, 'review-unavailable')
     }
     return undefined
   }
@@ -624,6 +835,14 @@ export class ReviewGate {
   }> {
     const binding = this.#bindings.get(sessionId)
     if (binding === undefined) return {}
+    if (binding.change !== undefined) {
+      if (this.changeExists(binding.workspace, binding.change)) {
+        this.markSeen(sessionId, binding.change)
+      } else if (this.hasSeen(sessionId, binding.change)) {
+        this.clearSession(sessionId, binding.change)
+        return {}
+      }
+    }
     const canonical: CanonicalAdmission =
       binding.change === undefined
         ? { state: 'incomplete', reason: 'change has not been created yet' }
@@ -733,6 +952,8 @@ export class ReviewGate {
     if (binding === undefined) return next()
     if (REVIEWER_TOOLS_SET.has(exec.name)) {
       if (binding.role === 'reviewer') return next()
+      const attempt = reviewAttemptInfo(exec.name, exec.arguments)
+      if (attempt === null) return next()
       if (binding.change === undefined) {
         return {
           kind: 'deny',
@@ -740,6 +961,7 @@ export class ReviewGate {
         }
       }
       const state = await this.stateFor(sessionId)
+      if (state.binding === undefined) return next()
       if (state.canonical?.state === 'pass') return next()
       if (state.canonical?.state === 'incomplete') {
         return { kind: 'deny', reason: `Spec review gate: ${GATE_NOTICES.incomplete}` }
@@ -754,14 +976,18 @@ export class ReviewGate {
           reason: `Spec review gate: review is not active (${state.overlay}); explicit retry is required before starting a reviewer.`,
         }
       }
-      if (this.#activeReviewer.has(sessionId)) {
+      if (this.#activeReviewer.has(sessionId) || this.#pendingReviewer.has(sessionId)) {
         return {
           kind: 'deny',
           reason: 'Spec review gate: independent review is already in progress.',
         }
       }
       const key = binding.change
-      this.#pendingReviewer.set(sessionId, { change: binding.change, tool: exec.name })
+      this.#pendingReviewer.set(sessionId, {
+        change: binding.change,
+        tool: exec.name,
+        ...attempt,
+      })
       this.overlays.transition(sessionId, key, 'start-review')
       this.#reviewDone.delete(sessionId)
       return next()
@@ -771,21 +997,24 @@ export class ReviewGate {
       return { kind: 'deny', reason: 'Spec-review gate: reviewer sessions are read-only.' }
     }
     const state = await this.stateFor(sessionId)
+    if (state.binding === undefined) return next()
     if (state.canonical?.state === 'pass') return next()
-    const path = toolPath(exec.arguments)
-    const normalized = path === undefined ? undefined : resolve(binding.workspace, path)
+    const paths = toolPaths(exec.name, exec.arguments)
     const changeDir =
       binding.change === undefined
         ? undefined
         : resolve(binding.workspace, 'openspec', 'changes', binding.change)
     const reviewsDir = resolve(binding.workspace, 'reviews')
-    const allowed =
-      normalized !== undefined &&
-      ((changeDir !== undefined &&
-        (normalized === changeDir || normalized.startsWith(`${changeDir}${sep}`))) ||
+    const allowed = (path: string): boolean => {
+      const normalized = resolve(binding.workspace, path)
+      return (
+        (changeDir !== undefined &&
+          (normalized === changeDir || normalized.startsWith(`${changeDir}${sep}`))) ||
         normalized === reviewsDir ||
-        normalized.startsWith(`${reviewsDir}${sep}`))
-    if (allowed) return next()
+        normalized.startsWith(`${reviewsDir}${sep}`)
+      )
+    }
+    if (paths.length > 0 && paths.every(allowed)) return next()
     return {
       kind: 'deny',
       reason: `Spec-review gate: spec review has not passed for ${binding.change ?? 'the pending change'}.`,
@@ -816,7 +1045,11 @@ export class ReviewGate {
   }
 
   async *stream<T extends GateChunk>(
-    options: { readonly sessionId?: unknown; readonly purpose?: unknown },
+    options: {
+      readonly sessionId?: unknown
+      readonly purpose?: unknown
+      readonly signal?: AbortSignal
+    },
     next: () => AsyncIterable<T>,
   ): AsyncIterable<T> {
     const sessionId = typeof options.sessionId === 'string' ? options.sessionId : undefined
@@ -831,13 +1064,21 @@ export class ReviewGate {
       yield* next()
       return
     }
+    if (options.signal?.aborted) return
     const chunks: T[] = []
     for await (const chunk of next()) {
-      if (this.#disposed) return
+      if (this.#disposed || options.signal?.aborted) return
       chunks.push(chunk)
     }
-    if (this.#disposed) return
+    if (this.#disposed || options.signal?.aborted) return
+    const finish = finishKind(chunks)
+    if (finish === 'aborted' || finish === 'error') {
+      if (options.signal?.aborted) return
+      yield* chunks.filter((chunk) => chunk.type === 'usage' || chunk.type === 'finish')
+      return
+    }
     const state = await this.stateFor(sessionId)
+    if (this.#disposed || options.signal?.aborted) return
     if (state.binding === undefined) {
       yield* chunks
       return
@@ -861,6 +1102,7 @@ export class ReviewGate {
   async onTurnStopping(agent: BridgeAgent): Promise<void> {
     if (this.#disposed || agent.id === undefined) return
     let state = await this.stateFor(agent.id)
+    if (this.#disposed) return
     if (state.binding === undefined || state.binding.interactive === false) return
     if (state.canonical?.state === 'pass') return
     if (state.overlay === 'reviewing') {
@@ -904,23 +1146,13 @@ export class ReviewGate {
     this.#reviewerTool.clear()
     this.#reviewDone.clear()
     this.#failedTools.clear()
+    this.#seenChanges.clear()
+    this.#archivedBySession.clear()
   }
 
   archiveChange(change: string): void {
-    const affected: string[] = []
     for (const [sessionId, binding] of [...this.#bindings.entries()]) {
-      if (binding.change === change) {
-        affected.push(sessionId)
-        this.#bindings.delete(sessionId)
-      }
-    }
-    for (const sessionId of affected) {
-      this.#pendingReviewer.delete(sessionId)
-      this.#reviewDone.delete(sessionId)
-      this.#failedTools.delete(sessionId)
-      const childId = this.#activeReviewer.get(sessionId)
-      if (childId !== undefined) this.#reviewerParent.delete(childId)
-      this.#activeReviewer.delete(sessionId)
+      if (binding.change === change) this.clearSession(sessionId, change)
     }
     this.overlays.clearChange(change)
   }
@@ -962,12 +1194,21 @@ function chunksText(chunks: readonly GateChunk[]): string {
     .join('')
 }
 
+function finishKind(chunks: readonly GateChunk[]): string | undefined {
+  for (const chunk of chunks) {
+    if (chunk.type !== 'finish') continue
+    const reason = chunk.reason as { readonly kind?: unknown } | undefined
+    if (typeof reason?.kind === 'string') return reason.kind
+  }
+  return undefined
+}
+
 function syntheticTextChunks(text: string): GateChunk[] {
   return [
     { type: 'block-start', index: 0, blockType: 'text' },
     { type: 'text-delta', index: 0, text },
     { type: 'block-end', index: 0, block: { type: 'text', text } },
-    { type: 'finish', reason: { kind: 'completed' } },
+    { type: 'finish', reason: { kind: 'stop' } },
   ]
 }
 

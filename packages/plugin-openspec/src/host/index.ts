@@ -166,7 +166,12 @@ export function apply(ctx: Context, config: OpenSpecPluginConfig = {}): void {
     }
   ).on?.bind(ctx)
   if (on !== undefined) {
-    on('agent/pre-step', async (...args: never[]) => {
+    const disposers: (() => void)[] = []
+    const listen = (event: string, listener: (...args: never[]) => unknown): void => {
+      const dispose = on(event, listener)
+      if (typeof dispose === 'function') disposers.push(dispose as () => void)
+    }
+    listen('agent/pre-step', async (...args: never[]) => {
       const [payload, next] = args as unknown as [
         { agent?: never; messages?: unknown },
         () => Promise<unknown>,
@@ -174,7 +179,7 @@ export function apply(ctx: Context, config: OpenSpecPluginConfig = {}): void {
       reviewGate.observePreStep(payload as never)
       return next()
     })
-    on('agent/created', async (...args: never[]) => {
+    listen('agent/created', async (...args: never[]) => {
       const [payload] = args as unknown as [
         { agent: { id: string; session?: { header?: { origin?: string } } } },
       ]
@@ -182,44 +187,85 @@ export function apply(ctx: Context, config: OpenSpecPluginConfig = {}): void {
         reviewGate.rebuildFromSession(payload.agent as never)
       }
     })
-    on('agent/disposed', (...args: never[]) => {
+    listen('agent/disposed', (...args: never[]) => {
       const [payload] = args as unknown as [{ agent: { id: string } }]
       reviewGate.forgetAgent(payload.agent.id)
     })
-    on('subagent/start', (...args: never[]) => {
+    listen('subagent/start', (...args: never[]) => {
       const [info] = args as unknown as [{ id: string; parentSessionId: string; provider: string }]
-      reviewGate.observeSubagentStart(info)
+      let label: string | undefined
+      let name: string | undefined
+      try {
+        const agents = agentsService() as
+          | {
+              get?(id: string):
+                | {
+                    session?: { snapshotEvents?: () => readonly unknown[] }
+                  }
+                | undefined
+            }
+          | undefined
+        for (const raw of agents?.get?.(info.id)?.session?.snapshotEvents?.() ?? []) {
+          const event = raw as { type?: string; data?: Record<string, unknown> }
+          if (event.type === 'subagent/descriptor' && typeof event.data?.label === 'string') {
+            label = event.data.label
+          }
+        }
+        for (const raw of agents?.get?.(info.parentSessionId)?.session?.snapshotEvents?.() ?? []) {
+          const event = raw as { type?: string; data?: Record<string, unknown> }
+          if (event.type === 'subagent/catalog' && event.data?.childId === info.id) {
+            if (typeof event.data.label === 'string') label = event.data.label
+            if (typeof event.data.name === 'string') name = event.data.name
+          }
+        }
+      } catch {
+        // Label matching falls back to provider identity when session facts are unreadable.
+      }
+      reviewGate.observeSubagentStart({
+        ...info,
+        ...(label === undefined ? {} : { label }),
+        ...(name === undefined ? {} : { name }),
+      })
     })
-    on('subagent/end', (...args: never[]) => {
+    listen('subagent/end', (...args: never[]) => {
       const [info] = args as unknown as [
         { id: string; parentSessionId: string; provider: string; stopReason?: string },
       ]
       void reviewGate.observeSubagentEnd(info)
     })
-    on('tools/pre-execute', async (...args: never[]) => {
+    listen('tools/pre-execute', async (...args: never[]) => {
       const [exec, next] = args as unknown as [
         { agent?: { id?: string }; name?: string; arguments?: unknown },
         () => Promise<{ kind: string; reason?: string }>,
       ]
       return reviewGate.preTool(exec, next) as never
     })
-    on('tools/result', (...args: never[]) => {
+    listen('tools/result', (...args: never[]) => {
       const [exec, result] = args as unknown as [
         { agent?: { id?: string }; name?: string; arguments?: unknown },
         { isError?: boolean },
       ]
       void reviewGate.observeToolResult(exec, result)
     })
-    on('llm/stream', (...args: never[]) => {
+    listen('llm/stream', (...args: never[]) => {
       const [options, next] = args as unknown as [
-        { sessionId?: unknown; purpose?: unknown },
+        { sessionId?: unknown; purpose?: unknown; signal?: AbortSignal },
         () => AsyncIterable<never>,
       ]
       return reviewGate.stream(options, next) as never
     })
-    on('agent/turn-stopping', async (...args: never[]) => {
+    listen('agent/turn-stopping', async (...args: never[]) => {
       const [payload] = args as unknown as [{ agent: never }]
       await reviewGate.onTurnStopping(payload.agent)
+    })
+    ctx.effect(() => () => {
+      for (const dispose of disposers.splice(0)) {
+        try {
+          dispose()
+        } catch {
+          // An already detached listener is harmless during unload.
+        }
+      }
     })
   }
   ctx.effect(() => () => reviewGate.dispose())
