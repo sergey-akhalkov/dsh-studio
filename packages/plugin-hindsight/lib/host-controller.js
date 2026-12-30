@@ -1265,6 +1265,30 @@ export class HindsightHostController {
         }
     }
     async initializeCluster(settings, expectedRevision, proof) {
+        let result;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+            result = await this.initializeClusterAttempt(settings, expectedRevision, proof);
+            if (result.status === 'ready' || !this.sameWriterGenerationChanged(result))
+                return result;
+        }
+        return (result ?? {
+            status: 'blocked',
+            code: 'runtime-unavailable',
+            reason: 'Host is stopping.',
+            created: false,
+            restored: false,
+        });
+    }
+    sameWriterGenerationChanged(result) {
+        if (result.status !== 'blocked')
+            return false;
+        const owner = this.currentOwner();
+        if (owner === null || owner.nodeId !== this.localNodeId() || !this.isOwnerNode())
+            return false;
+        return (result.code === 'ownership-lost' ||
+            /ownership generation changed|writer generation changed/u.test(result.reason ?? ''));
+    }
+    async initializeClusterAttempt(settings, expectedRevision, proof) {
         void expectedRevision;
         void proof;
         if (this.disposed) {

@@ -523,6 +523,70 @@ describe('plugin-hindsight Host entry', () => {
     }
   })
 
+  it('retries initialization when the local writer generation advances but stays on this node', async () => {
+    const root = tempDir()
+    const cluster = fakeCluster({ settings: VALID_SETTINGS })
+    cluster.state.owners = {
+      'memory-writer': { ownerNodeId: 'pc-1', generation: 1, mode: 'normal' },
+    }
+    const { ctx, disposers } = fakeContext({ remoteAgentsCluster: cluster.service })
+    const controller = new HindsightHostController(ctx, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_115,
+      autoStartRuntime: false,
+    })
+    await controller.prepare()
+    try {
+      const raw = controller as unknown as {
+        initializeCluster(
+          settings: typeof VALID_SETTINGS,
+          expectedRevision: number,
+          proof: unknown,
+        ): Promise<{ status: string; code?: string; reason?: string }>
+        initializeClusterAttempt(): Promise<{
+          status: string
+          code?: string
+          reason?: string
+        }>
+      }
+      const attempts: number[] = []
+      raw.initializeClusterAttempt = async () => {
+        const current = cluster.state.owners['memory-writer']?.generation ?? 0
+        attempts.push(current)
+        if (attempts.length === 1) {
+          cluster.state.owners = {
+            'memory-writer': { ownerNodeId: 'pc-1', generation: current + 1, mode: 'normal' },
+          }
+          return {
+            status: 'blocked',
+            code: 'publish-failed',
+            reason: 'memory writer ownership generation changed',
+          }
+        }
+        return { status: 'ready' }
+      }
+      const result = await raw.initializeCluster(VALID_SETTINGS, 0, undefined)
+      expect(result.status).toBe('ready')
+      expect(attempts).toEqual([1, 2])
+
+      attempts.length = 0
+      raw.initializeClusterAttempt = async () => {
+        attempts.push(cluster.state.owners['memory-writer']?.generation ?? 0)
+        cluster.state.owners = {
+          'memory-writer': { ownerNodeId: 'pc-2', generation: 3, mode: 'normal' },
+        }
+        return { status: 'blocked', code: 'ownership-lost' }
+      }
+      const moved = await raw.initializeCluster(VALID_SETTINGS, 0, undefined)
+      expect(moved).toMatchObject({ status: 'blocked', code: 'ownership-lost' })
+      expect(attempts).toHaveLength(1)
+    } finally {
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
+    }
+  })
+
   it('keeps cluster gateway ownership explicit, publishes credentials and consumes delivered sidecar secrets', async () => {
     const root = tempDir()
     const cluster = fakeCluster()

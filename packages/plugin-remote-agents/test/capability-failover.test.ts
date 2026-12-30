@@ -619,4 +619,28 @@ describe('capability failover policy', () => {
       ownerNodeId: 'n2',
     })
   })
+
+  it('derives the same normal ownership generation on every voter from leader term and epoch', () => {
+    const first = makeController({ node: 'n1', voters: ['n1', 'n2'] })
+    const second = makeController({ node: 'n2', voters: ['n1', 'n2'] })
+    second.controller.observeActiveLeader(null)
+    second.controller.evaluate()
+    second.controller.observeActiveLeader({ nodeId: 'n1', term: 1, epoch: 1 })
+    second.controller.evaluate()
+    second.controller.observeActiveLeader(null)
+    second.controller.evaluate()
+    first.controller.observeActiveLeader({ nodeId: 'n1', term: 2, epoch: 3 })
+    second.controller.observeActiveLeader({ nodeId: 'n1', term: 2, epoch: 3 })
+    const firstOwnership = first.controller.evaluate().capabilities[MEMORY_WRITER_CAPABILITY]
+    const secondOwnership = second.controller.evaluate().capabilities[MEMORY_WRITER_CAPABILITY]
+    expect(firstOwnership).toMatchObject({ mode: 'raft-leader', ownerNodeId: 'n1' })
+    expect(secondOwnership?.generation).toBe(firstOwnership?.generation)
+
+    first.controller.observeActiveLeader({ nodeId: 'n1', term: 2, epoch: 4 })
+    second.controller.observeActiveLeader({ nodeId: 'n1', term: 2, epoch: 4 })
+    const nextFirst = first.controller.evaluate().capabilities[MEMORY_WRITER_CAPABILITY]
+    const nextSecond = second.controller.evaluate().capabilities[MEMORY_WRITER_CAPABILITY]
+    expect(nextFirst?.generation).toBeGreaterThan(firstOwnership?.generation ?? 0)
+    expect(nextSecond?.generation).toBe(nextFirst?.generation)
+  })
 })

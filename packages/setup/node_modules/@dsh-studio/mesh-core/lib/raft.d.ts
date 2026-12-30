@@ -62,6 +62,8 @@ export interface AppendEntriesRequest {
      * it is advisory and never replaces Raft's own term/log checks.
      */
     readonly leaderActive?: boolean;
+    /** Leader lease epoch, carried with leaderActive so followers expose the same ownership epoch. */
+    readonly leaderEpoch?: number;
 }
 export interface AppendEntriesResponse {
     readonly term: number;
@@ -280,6 +282,12 @@ export declare class RaftNode<TState> {
      */
     propose(command: unknown): Promise<ProposalResult>;
     isActiveLeader(): boolean;
+    /** Active leader identity as observed locally (leader lease) or through quorum contact. */
+    leaderObservation(maxStalenessMs?: number): {
+        readonly nodeId: string;
+        readonly term: number;
+        readonly epoch: number;
+    } | null;
     /**
      * Wall-clock time at which this node last confirmed that the replicated
      * owner-trust state is current under an active quorum lease, or null when

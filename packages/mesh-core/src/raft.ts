@@ -164,6 +164,8 @@ export interface AppendEntriesRequest {
    * it is advisory and never replaces Raft's own term/log checks.
    */
   readonly leaderActive?: boolean
+  /** Leader lease epoch, carried with leaderActive so followers expose the same ownership epoch. */
+  readonly leaderEpoch?: number
 }
 
 export interface AppendEntriesResponse {
@@ -723,6 +725,9 @@ function validateAppendEntriesRequest(value: unknown): AppendEntriesRequest {
     leaderCommit,
     ...(snapshot === undefined ? {} : { snapshot }),
     ...(value.leaderActive === undefined ? {} : { leaderActive: value.leaderActive === true }),
+    ...(value.leaderEpoch === undefined || !isInteger(value.leaderEpoch) || value.leaderEpoch < 0
+      ? {}
+      : { leaderEpoch: value.leaderEpoch }),
   }
 }
 
@@ -816,6 +821,7 @@ export class RaftNode<TState> {
         readonly monoAt: number
         readonly wallAt: number
         readonly commit: number
+        readonly epoch: number
       }
     | undefined
   private readonly pending = new Map<number, PendingProposal>()
@@ -1174,6 +1180,33 @@ export class RaftNode<TState> {
 
   isActiveLeader(): boolean {
     return this.activeLease() !== null
+  }
+
+  /** Active leader identity as observed locally (leader lease) or through quorum contact. */
+  leaderObservation(
+    maxStalenessMs = 10_000,
+  ): { readonly nodeId: string; readonly term: number; readonly epoch: number } | null {
+    if (this.stopped) return null
+    const lease = this.activeLease()
+    if (lease !== null) return { nodeId: this.id, term: lease.term, epoch: lease.epoch }
+    if (this.roleValue === 'leader') return null
+    if (this.leaderIdValue === null) return null
+    if (this.quorumConfirmedAt(maxStalenessMs) === null) return null
+    const monoNow = this.clock.now()
+    const wallNow = this.wallClock()
+    const contact = this.lastActiveLeaderContact
+    const contactFresh =
+      contact !== undefined &&
+      contact.term === this.currentTerm &&
+      monoNow - contact.monoAt >= 0 &&
+      monoNow - contact.monoAt <= maxStalenessMs &&
+      wallNow - contact.wallAt >= 0 &&
+      wallNow - contact.wallAt <= maxStalenessMs
+    return {
+      nodeId: this.leaderIdValue,
+      term: this.currentTerm,
+      epoch: contactFresh ? contact.epoch : 0,
+    }
   }
 
   /**
@@ -1831,6 +1864,7 @@ export class RaftNode<TState> {
         monoAt: this.clock.now(),
         wallAt: this.wallClock(),
         commit: request.leaderCommit,
+        epoch: request.leaderEpoch ?? 0,
       }
     }
     if (logChanged) this.resetElectionTimer()
@@ -2800,6 +2834,7 @@ export class RaftNode<TState> {
         entries,
         leaderCommit: this.commitIndexValue,
         leaderActive: this.active,
+        ...(this.active ? { leaderEpoch: this.leaseEpoch } : {}),
         ...(snapshot === undefined ? {} : { snapshot }),
       }
       let response: AppendEntriesResponse

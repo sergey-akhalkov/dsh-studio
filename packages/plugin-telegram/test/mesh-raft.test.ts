@@ -241,6 +241,28 @@ const UNUSED_TRANSPORT: RaftTransport = {
 }
 
 describe('RaftNode', () => {
+  it('exposes the active leader lease epoch on every follower', async () => {
+    const cluster = new TestCluster(['n1', 'n2', 'n3'])
+    await cluster.startAll()
+    await cluster.clock.advance(400)
+    await cluster.clock.advance(300)
+    const leader = cluster.node('n1')
+    const lease = leader.activeLease()
+    expect(lease).toMatchObject({ leaderId: 'n1', term: 1, epoch: 1 })
+    for (const followerId of ['n2', 'n3']) {
+      expect(cluster.node(followerId).leaderObservation()).toEqual({
+        nodeId: 'n1',
+        term: lease?.term,
+        epoch: lease?.epoch,
+      })
+    }
+    expect(leader.leaderObservation()).toEqual({
+      nodeId: 'n1',
+      term: lease?.term,
+      epoch: lease?.epoch,
+    })
+  })
+
   it('elects one leader, applies in order on all nodes and resolves propose only after commit+apply', async () => {
     const cluster = new TestCluster(['n1', 'n2', 'n3'])
     await cluster.startAll()

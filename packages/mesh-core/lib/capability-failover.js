@@ -355,7 +355,14 @@ export class CapabilityFailoverController {
         const key = `${ownership.mode}:${ownership.ownerNodeId ?? ''}:${ownership.term ?? ''}:${ownership.epoch ?? ''}`;
         let generation = this.generations.get(capability) ?? 0;
         if (this.lastOwnershipKeys.get(capability) !== key) {
-            generation += 1;
+            if (ownership.mode === 'raft-leader' && ownership.term !== null) {
+                // Deterministic across voters observing the same replicated leader/term/epoch.
+                const normal = ownership.term * 1_000_000_000 + Math.max(0, ownership.epoch ?? 0) * 1_000_000;
+                generation = Math.max(normal, generation + 1);
+            }
+            else {
+                generation += 1;
+            }
             this.lastOwnershipKeys.set(capability, key);
             this.generations.set(capability, generation);
         }
