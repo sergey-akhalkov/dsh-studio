@@ -140,10 +140,15 @@ function fakeHost(
 
 function targetBridge(options: {
   readonly nodeId?: string
-  readonly workspaces?: readonly { readonly id: string; readonly title?: string }[]
+  readonly workspaces?: readonly {
+    readonly id: string
+    readonly title?: string
+    readonly path?: string
+  }[]
   readonly trusted?: ReadonlySet<string>
   readonly revoked?: ReadonlySet<string>
   readonly allowedWorkspaceIds?: () => readonly string[] | undefined
+  readonly allowedWorkspaceRoots?: () => readonly string[] | undefined
 }) {
   const nodeId = options.nodeId ?? 'n2'
   const workspaces = options.workspaces ?? [{ id: 'ws1', title: 'Work' }]
@@ -182,6 +187,9 @@ function targetBridge(options: {
     host: () => host,
     authority: () => authority,
     allowedWorkspaceIds: options.allowedWorkspaceIds ?? (() => undefined),
+    ...(options.allowedWorkspaceRoots === undefined
+      ? {}
+      : { allowedWorkspaceRoots: options.allowedWorkspaceRoots }),
     label: () => 'Target PC',
     now: () => NOW,
     ownerTrustView: () => ({
@@ -600,7 +608,67 @@ describe('root session remote transport', () => {
         callerGrant: forwardedGrant(),
       }),
     ).rejects.toMatchObject({ code: 'target-not-allowed' })
+    await expect(
+      caller.bridge.transport.wait({
+        nodeId: 'n2',
+        sessionId: 'session-ts-workspace-spawn',
+        promptRequestId: 'revoked-access-prompt',
+        callerSessionId: 's1',
+        callerGrant: forwardedGrant(),
+      }),
+    ).rejects.toMatchObject({ code: 'target-not-allowed' })
+    await expect(
+      caller.bridge.transport.stop({
+        nodeId: 'n2',
+        sessionId: 'session-ts-workspace-spawn',
+        requestId: 'revoked-access-stop',
+        callerSessionId: 's1',
+        callerGrant: forwardedGrant(),
+      }),
+    ).rejects.toMatchObject({ code: 'target-not-allowed' })
     expect(target.host.prompt).not.toHaveBeenCalled()
+    expect(target.host.wait).not.toHaveBeenCalled()
+    expect(target.host.stop).not.toHaveBeenCalled()
+  })
+
+  it('filters target workspaces by allowed workspace roots in addition to ids', async () => {
+    const target = targetBridge({
+      workspaces: [
+        { id: 'ws1', title: 'Work', path: '/work' },
+        { id: 'ws2', title: 'Other', path: '/other' },
+      ],
+      allowedWorkspaceIds: () => [],
+      allowedWorkspaceRoots: () => ['/work'],
+    })
+    const caller = callerBridge({ target })
+    const targets = await caller.bridge.transport.listTargets()
+    expect(targets).toEqual([
+      {
+        nodeId: 'n2',
+        label: 'Target PC',
+        reachable: true,
+        workspaces: [{ id: 'ws1', title: 'Work', path: '/work' }],
+      },
+    ])
+    await expect(
+      caller.bridge.transport.spawn({
+        nodeId: 'n2',
+        workspaceId: 'ws2',
+        requestId: 'root-disallowed',
+        callerSessionId: 's1',
+        callerGrant: forwardedGrant(),
+      }),
+    ).rejects.toMatchObject({ code: 'workspace-not-found' })
+    expect(target.host.spawn).not.toHaveBeenCalled()
+    await expect(
+      caller.bridge.transport.spawn({
+        nodeId: 'n2',
+        workspaceId: 'ws1',
+        requestId: 'root-allowed',
+        callerSessionId: 's1',
+        callerGrant: forwardedGrant(),
+      }),
+    ).resolves.toMatchObject({ outcome: 'accepted' })
   })
 })
 
@@ -750,6 +818,31 @@ describe('remote owner grant management', () => {
       code: 'proof-replayed',
     })
     expect(h.authority.grant).toHaveBeenCalledTimes(1)
+  })
+
+  it('rejects an expired owner proof and fails closed when proof state cannot persist', async () => {
+    const h = makeOwnerBridge()
+    const command = { kind: 'revoke', sessionId: 'expired-session' }
+    const expired = h.signCommand(command, 'expired-proof-1', {
+      issuedAt: NOW - 10_000,
+      expiresAt: NOW - 1,
+    })
+    await expect(h.bridge.applyOwnerCommand(command, expired)).rejects.toMatchObject({
+      code: 'proof-expired',
+    })
+    expect(h.authority.revoke).not.toHaveBeenCalled()
+
+    const blocker = join(tempDir(), 'blocked-parent')
+    writeFileSync(blocker, 'not a directory', 'utf8')
+    const blocked = makeOwnerBridge({ proofStatePath: join(blocker, 'owner-proofs.json') })
+    const blockedCommand = { kind: 'grant', request: { sessionId: 'blocked-persist' } }
+    await expect(
+      blocked.bridge.applyOwnerCommand(
+        blockedCommand,
+        blocked.signCommand(blockedCommand, 'blocked-proof-1'),
+      ),
+    ).rejects.toMatchObject({ code: 'owner-proof-state-persist-failed' })
+    expect(blocked.authority.grant).not.toHaveBeenCalled()
   })
 
   it('refuses altered, stale, untrusted, revoked-owner, peer, and missing proof without mutation', async () => {

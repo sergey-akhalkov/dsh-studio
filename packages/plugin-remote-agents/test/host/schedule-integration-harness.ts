@@ -4,6 +4,7 @@ import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import LlmRuntime, {
+  createUserMessage,
   type GenerateOptions,
   LlmAdapter,
   type StreamChunk,
@@ -62,9 +63,21 @@ export async function cleanupScheduleHarness(): Promise<void> {
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 }
 
-class TestAdapter extends LlmAdapter {
+export class TestAdapter extends LlmAdapter {
   readonly requests: GenerateOptions[] = []
   private readonly holds: { promise: Promise<void>; release: () => void }[] = []
+  private readonly sessionScripts = new Map<string, StreamChunk[][]>()
+  private readonly nextScripts: StreamChunk[][] = []
+
+  scriptFor(sessionId: string, chunks: readonly StreamChunk[]): void {
+    const queue = this.sessionScripts.get(sessionId) ?? []
+    queue.push([...chunks])
+    this.sessionScripts.set(sessionId, queue)
+  }
+
+  scriptNext(chunks: readonly StreamChunk[]): void {
+    this.nextScripts.push([...chunks])
+  }
 
   holdNext(): () => void {
     let release: () => void = () => undefined
@@ -83,6 +96,14 @@ class TestAdapter extends LlmAdapter {
     this.requests.push(options)
     const hold = this.holds.shift()
     if (hold !== undefined) await hold.promise
+    const sessionId = options.sessionId === undefined ? undefined : String(options.sessionId)
+    const script =
+      (sessionId === undefined ? undefined : this.sessionScripts.get(sessionId)?.shift()) ??
+      this.nextScripts.shift()
+    if (script !== undefined) {
+      for (const chunk of script) yield chunk
+      return
+    }
     yield { type: 'block-start', index: 0, blockType: 'text' }
     yield { type: 'text-delta', index: 0, text: 'OK' }
     yield { type: 'block-end', index: 0, block: { type: 'text', text: 'OK' } }
@@ -117,9 +138,18 @@ class MemorySessionDataService extends SessionDataService {
   }
 }
 
+export interface StorageSnapshot {
+  readonly units: Record<
+    string,
+    { tables: Record<string, Record<string, unknown>>; global: unknown }
+  >
+}
+
 class MemoryStorageBackend implements StorageBackend {
   private readonly units = new Map<string, MemoryStorageUnit>()
   private closed = false
+
+  constructor(private readonly snapshot?: StorageSnapshot) {}
 
   readonly kv = {
     open: async (descriptor: KvUnitDescriptor): Promise<KvUnit> => {
@@ -127,7 +157,13 @@ class MemoryStorageBackend implements StorageBackend {
       if (this.units.has(descriptor.name)) {
         throw new Error(`unit '${descriptor.name}' is already open`)
       }
-      const unit = new MemoryStorageUnit(descriptor, () => this.units.delete(descriptor.name))
+      const stored = this.snapshot?.units[descriptor.name]
+      const unit = new MemoryStorageUnit(
+        descriptor,
+        () => this.units.delete(descriptor.name),
+        stored,
+        this.snapshot,
+      )
       this.units.set(descriptor.name, unit)
       return unit
     },
@@ -143,12 +179,29 @@ class MemoryStorageUnit implements KvUnit {
   private tables: Record<string, Record<string, unknown>>
   private global: unknown = null
   private closed = false
+  private readonly descriptorName: string
 
   constructor(
     descriptor: KvUnitDescriptor,
     private readonly onClose: () => void,
+    stored?: { tables: Record<string, Record<string, unknown>>; global: unknown },
+    private readonly snapshot?: StorageSnapshot,
   ) {
-    this.tables = Object.fromEntries(descriptor.tables.map((table) => [table, {}]))
+    this.descriptorName = descriptor.name
+    this.tables =
+      stored === undefined
+        ? Object.fromEntries(descriptor.tables.map((table) => [table, {}]))
+        : structuredClone(stored.tables)
+    this.global = stored === undefined ? null : structuredClone(stored.global)
+    this.persist()
+  }
+
+  private persist(): void {
+    if (this.snapshot === undefined) return
+    this.snapshot.units[this.descriptorName] = {
+      tables: structuredClone(this.tables),
+      global: structuredClone(this.global),
+    }
   }
 
   async loadAll() {
@@ -157,24 +210,32 @@ class MemoryStorageUnit implements KvUnit {
   }
 
   async putRecord(table: string, key: string, value: unknown): Promise<void> {
+    if (this.closed) throw new Error('memory storage unit is closed')
     let records = this.tables[table]
     if (records === undefined) {
       records = {}
       this.tables[table] = records
     }
     records[key] = structuredClone(value)
+    this.persist()
   }
 
   async deleteRecord(table: string, key: string): Promise<void> {
+    if (this.closed) throw new Error('memory storage unit is closed')
     delete this.tables[table]?.[key]
+    this.persist()
   }
 
   async deleteRecords(table: string, keys: readonly string[]): Promise<void> {
+    if (this.closed) throw new Error('memory storage unit is closed')
     for (const key of keys) delete this.tables[table]?.[key]
+    this.persist()
   }
 
   async setGlobal(value: unknown): Promise<void> {
+    if (this.closed) throw new Error('memory storage unit is closed')
     this.global = structuredClone(value)
+    this.persist()
   }
 
   async close(): Promise<void> {
@@ -187,6 +248,7 @@ class MemoryStorageUnit implements KvUnit {
 export function policy(
   taskId: string,
   pin: OwnerAutomationPolicyRequest['targetPin'],
+  overrides: Partial<OwnerAutomationPolicyRequest> = {},
 ): OwnerAutomationPolicyRequest {
   return {
     taskId,
@@ -200,6 +262,7 @@ export function policy(
     remainingDepth: 0,
     expiresAt: Date.now() + 600_000,
     grantTtlMs: 60_000,
+    ...overrides,
   }
 }
 
@@ -238,7 +301,11 @@ export function installPolicyRuntime(ctx: Context, statePath: string, receiptTim
   return { authority, host, runtime }
 }
 
-export async function mountHost(stateDir: string, receiptTimeoutMs = 1_000) {
+export interface MountDshBaseOptions {
+  readonly storageSnapshot?: StorageSnapshot
+}
+
+export async function mountDshBase(_stateDir: string, options: MountDshBaseOptions = {}) {
   const ctx = new Context()
   contexts.push(ctx)
   await ctx.plugin(LlmRuntime)
@@ -274,7 +341,7 @@ export async function mountHost(stateDir: string, receiptTimeoutMs = 1_000) {
     name: 'test-memory-storage',
     inject: ['storage'],
     apply(pluginCtx: Context) {
-      const backend = new MemoryStorageBackend()
+      const backend = new MemoryStorageBackend(options.storageSnapshot)
       const unregister = pluginCtx.storage.backend.register('memory', backend)
       pluginCtx.effect(() => async () => {
         unregister()
@@ -304,6 +371,14 @@ export async function mountHost(stateDir: string, receiptTimeoutMs = 1_000) {
     archivedSessionIds: [] as string[],
   })
   const controller = {
+    async list() {
+      return {
+        items: ctx.agents.list().map((agent) => ({
+          sessionId: agent.id,
+          running: agent.status === 'running',
+        })),
+      }
+    },
     async create(request: {
       readonly sessionId: string
       readonly workspaceId?: string
@@ -317,6 +392,72 @@ export async function mountHost(stateDir: string, receiptTimeoutMs = 1_000) {
       return {
         sessionId: request.sessionId,
         ...(request.agentPreset === undefined ? {} : { agentPreset: request.agentPreset }),
+      }
+    },
+    async prompt(
+      request: {
+        readonly requestId: string
+        readonly sessionId: string
+        readonly mode: 'queue'
+        readonly content: readonly { readonly type: 'text'; readonly text: string }[]
+      },
+      _signal: AbortSignal,
+    ) {
+      const agent = ctx.agents.get(request.sessionId as SessionId)
+      if (agent === undefined) throw new Error('missing session')
+      agent.followup(
+        createUserMessage({
+          content: request.content.map((part) => ({ type: 'text' as const, text: part.text })),
+          source: { kind: 'user', rpcId: request.requestId } as never,
+        }),
+      )
+      return { accepted: true }
+    },
+    cancel(request: { readonly sessionId: string }) {
+      const agent = ctx.agents.get(request.sessionId as SessionId)
+      if (agent !== undefined) agent.cancel({ kind: 'user' })
+      return { accepted: true }
+    },
+    async wait(
+      request: {
+        readonly sessionId: string
+        readonly timeoutMs?: number
+        readonly afterSeq?: number
+        readonly maxMessages?: number
+      },
+      signal: AbortSignal,
+    ) {
+      const agent = ctx.agents.get(request.sessionId as SessionId)
+      if (agent !== undefined && agent.status === 'running') {
+        let releaseTimeout: () => void = () => undefined
+        const timeout = new Promise<void>((resolve) => {
+          releaseTimeout = resolve
+        })
+        const timer = setTimeout(releaseTimeout, request.timeoutMs ?? 1_000)
+        const aborted = new Promise<void>((resolve) => {
+          if (signal.aborted) resolve()
+          else signal.addEventListener('abort', () => resolve(), { once: true })
+        })
+        await Promise.race([agent.whenIdle().catch(() => undefined), timeout, aborted])
+        clearTimeout(timer)
+      }
+      const sessions = ctx.get('sessions') as
+        | {
+            get?: (sessionId: string) => {
+              snapshotEvents?: () => readonly Record<string, unknown>[]
+            }
+          }
+        | undefined
+      const events = sessions?.get?.(request.sessionId)?.snapshotEvents?.() ?? []
+      const cursor = events.reduce(
+        (max, event) => (typeof event.seq === 'number' && event.seq > max ? event.seq : max),
+        0,
+      )
+      const running = agent?.status === 'running'
+      return {
+        reason: running ? 'timeout' : 'idle',
+        state: { active: true, running, cursor, queue: [], pendingInput: [] },
+        output: { records: [], truncated: false },
       }
     },
     async resolveAgent(sessionId: string) {
@@ -344,8 +485,6 @@ export async function mountHost(stateDir: string, receiptTimeoutMs = 1_000) {
   await ctx.plugin(ToolSchedule)
   await waitUntil(() => captured.has('schedule_edit'))
 
-  const statePath = join(stateDir, 'policies.json')
-  const { authority, host, runtime } = installPolicyRuntime(ctx, statePath, receiptTimeoutMs)
   const schedule = ctx.get('schedule') as unknown as {
     create(request: Record<string, unknown>): Promise<{ id: string }>
     view(request: { id: string }): Promise<Record<string, unknown>>
@@ -356,13 +495,16 @@ export async function mountHost(stateDir: string, receiptTimeoutMs = 1_000) {
     adapter,
     workspace,
     holdFlush,
-    authority,
-    host,
-    runtime,
     schedule,
     scheduleEdit: captured.get('schedule_edit') as CapturedTool,
-    statePath,
   }
+}
+
+export async function mountHost(stateDir: string, receiptTimeoutMs = 1_000) {
+  const base = await mountDshBase(stateDir)
+  const statePath = join(stateDir, 'policies.json')
+  const { authority, host, runtime } = installPolicyRuntime(base.ctx, statePath, receiptTimeoutMs)
+  return { ...base, authority, host, runtime, statePath }
 }
 
 export async function invokeScheduleEdit(

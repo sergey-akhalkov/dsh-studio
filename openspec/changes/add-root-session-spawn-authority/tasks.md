@@ -33,7 +33,7 @@ Tracked tasks are implementation work only; planning review is recorded separate
   cancelled while the submitted prompt stays queued (never completed or previous answer), and no
   approval/question decision (expected RED). Implement, run the Vitest file (expected GREEN), then
   simplify duplicate projection/error paths and rerun.
-- [ ] 1.3 Implement the pinned Schedule reminder parser and owner-policy binding in
+- [x] 1.3 Implement the pinned Schedule reminder parser and owner-policy binding in
   `src/host/automation-policy.ts`, the synchronous Host Schedule edit/delete guard (wrap the public
   Schedule service edit/delete entry point and restore it on dispose), and the `agent/pre-step`
   listener. The guard MUST durably suspend an affected owner policy before a target replacement or
@@ -105,7 +105,7 @@ Tracked tasks are implementation work only; planning review is recorded separate
   (expected RED); implement, run the same Vitest file plus
   `packages/plugin-remote-agents/test/host/api.test.ts` (expected GREEN), then remove duplicate
   proof/routing paths and rerun.
-- [ ] 2.3 Add cross-plugin integration tests in
+- [x] 2.3 Add cross-plugin integration tests in
   `packages/plugin-remote-agents/test/host/root-session-tools-integration.test.ts` that load both
   plugins, exercise local-only with Remote agents disabled, remote granted spawn/prompt/wait/stop
   across two Hosts, ungranted child refusal, a depth-limited cross-PC chain whose forwarded child
