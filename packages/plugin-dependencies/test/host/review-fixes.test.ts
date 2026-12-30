@@ -634,7 +634,10 @@ describe('Lane 2 review fixes', () => {
     ).toBeTypeOf('string')
 
     world.now = IN_WINDOW + 60_000
-    const restarted = createDependenciesHost(world.fake.ctx, world.config, world.options)
+    const restarted = createDependenciesHost(world.fake.ctx, world.config, {
+      ...world.options,
+      hostProcessId: 'next-host-process',
+    })
     await restarted.start()
     const occurrence = readJournal(world.stateDir).occurrences[KEY]
     expect(occurrence).toMatchObject({ state: 'unknown', reason: 'interrupted' })

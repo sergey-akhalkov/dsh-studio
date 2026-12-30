@@ -44,8 +44,34 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+function readProperty(target: object, key: string): unknown {
+  try {
+    return (target as Record<string, unknown>)[key]
+  } catch {
+    return undefined
+  }
+}
+
+function getService(scope: HostContextLike, name: string): unknown {
+  try {
+    return scope.get(name)
+  } catch {
+    return undefined
+  }
+}
+
+function readFiberEntry(scope: HostContextLike): LoaderEntryLike | undefined {
+  try {
+    const fiber = readProperty(scope, 'fiber')
+    if (!isRecord(fiber)) return undefined
+    return fiber.entry as LoaderEntryLike | undefined
+  } catch {
+    return undefined
+  }
+}
+
 function registerStatusRoute(scope: HostContextLike, runtime: DependenciesRuntime): boolean {
-  const connection = scope.get('connection') as ConnectionLike | undefined
+  const connection = getService(scope, 'connection') as ConnectionLike | undefined
   const registry = connection?.fetch
   if (registry === undefined || typeof registry.register !== 'function') return false
   const route = createStatusRoute(runtime)
@@ -55,13 +81,14 @@ function registerStatusRoute(scope: HostContextLike, runtime: DependenciesRuntim
       if (typeof dispose === 'function') dispose()
     }
   }
-  if (typeof scope.effect === 'function') scope.effect(register)
+  const effect = readProperty(scope, 'effect')
+  if (typeof effect === 'function') effect.call(scope, register)
   else register()
   return true
 }
 
 function registerToolsOn(scope: HostContextLike, runtime: DependenciesRuntime): void {
-  const tools = scope.get('tools') as ToolRegistryLike | undefined
+  const tools = getService(scope, 'tools') as ToolRegistryLike | undefined
   if (tools === undefined || typeof tools.register !== 'function') return
   const register = (): (() => void) => {
     const disposers = createDependenciesTools(runtime).map((tool) => tools.register?.(tool))
@@ -71,7 +98,8 @@ function registerToolsOn(scope: HostContextLike, runtime: DependenciesRuntime): 
       }
     }
   }
-  if (typeof scope.effect === 'function') scope.effect(register)
+  const effect = readProperty(scope, 'effect')
+  if (typeof effect === 'function') effect.call(scope, register)
   else register()
 }
 
@@ -92,25 +120,42 @@ export function apply(ctx: Context, rawConfig: unknown = {}, options: HostOption
     }
   }
 
-  if (!registerStatusRoute(hostCtx, runtime) && typeof hostCtx.inject === 'function') {
-    hostCtx.inject(['connection'], (scope) => {
-      registerStatusRoute(scope, runtime)
-    })
+  const inject = readProperty(hostCtx, 'inject')
+  const injectService =
+    typeof inject === 'function'
+      ? (inject as (
+          names: readonly string[],
+          callback: (scope: HostContextLike) => void,
+        ) => unknown)
+      : undefined
+  if (!registerStatusRoute(hostCtx, runtime) && injectService !== undefined) {
+    try {
+      injectService.call(hostCtx, ['connection'], (scope) => {
+        registerStatusRoute(scope, runtime)
+      })
+    } catch (error) {
+      log(`connection injection failed: ${String(error)}`)
+    }
   }
-  if (typeof hostCtx.inject === 'function') {
-    hostCtx.inject(['tools'], (scope) => {
-      registerToolsOn(scope, runtime)
-    })
+  if (injectService !== undefined) {
+    try {
+      injectService.call(hostCtx, ['tools'], (scope) => {
+        registerToolsOn(scope, runtime)
+      })
+    } catch (error) {
+      log(`tool injection failed: ${String(error)}`)
+    }
   } else {
     registerToolsOn(hostCtx, runtime)
   }
 
-  const entry = hostCtx.fiber?.entry as LoaderEntryLike | undefined
-  if (typeof hostCtx.effect !== 'function') {
+  const entry = readFiberEntry(hostCtx)
+  const effect = readProperty(hostCtx, 'effect')
+  if (typeof effect !== 'function') {
     void runtime.start().catch((error: unknown) => log(`startup failed: ${String(error)}`))
     return
   }
-  hostCtx.effect(() => {
+  ;(effect as (callback: () => (() => unknown) | void) => unknown).call(hostCtx, () => {
     void runtime.start().catch((error: unknown) => log(`startup failed: ${String(error)}`))
     let disposed = false
     let tickInFlight: Promise<void> | undefined
@@ -139,12 +184,26 @@ export function apply(ctx: Context, rawConfig: unknown = {}, options: HostOption
     const intervalMs = options.reconcileIntervalMs ?? 60_000
     let stopTimer: (() => void) | undefined
     if (intervalMs > 0) {
-      if (typeof hostCtx.setInterval === 'function') {
-        const dispose = hostCtx.setInterval(() => {
-          runTick()
-        }, intervalMs)
-        if (typeof dispose === 'function') stopTimer = dispose as () => void
-      } else {
+      let timerStarted = false
+      const setIntervalMethod = readProperty(hostCtx, 'setInterval')
+      if (typeof setIntervalMethod === 'function') {
+        try {
+          const dispose = setIntervalMethod.call(
+            hostCtx,
+            () => {
+              runTick()
+            },
+            intervalMs,
+          )
+          if (typeof dispose === 'function') {
+            stopTimer = dispose as () => void
+            timerStarted = true
+          }
+        } catch (error) {
+          log(`Host timer service unavailable; using global timer: ${String(error)}`)
+        }
+      }
+      if (!timerStarted) {
         const handle = globalThis.setInterval(() => {
           runTick()
         }, intervalMs)
@@ -153,7 +212,7 @@ export function apply(ctx: Context, rawConfig: unknown = {}, options: HostOption
       }
     }
 
-    const on = hostCtx.on
+    const on = readProperty(hostCtx, 'on')
     const offs: Array<() => void> = []
     if (typeof on === 'function') {
       for (const event of [
@@ -163,20 +222,28 @@ export function apply(ctx: Context, rawConfig: unknown = {}, options: HostOption
         'plugin-manager/changed',
         'hmr/reload',
       ]) {
-        const off = on.call(hostCtx, event, () => {
-          runTick()
-        })
-        if (typeof off === 'function') offs.push(off as () => void)
+        try {
+          const off = on.call(hostCtx, event, () => {
+            runTick()
+          })
+          if (typeof off === 'function') offs.push(off as () => void)
+        } catch (error) {
+          log(`event subscription ${event} failed: ${String(error)}`)
+        }
       }
-      const offSession = on.call(hostCtx, 'session/event', (session: unknown, event: unknown) => {
-        if (!isRecord(event) || event.type !== 'turn/end') return
-        const id = isRecord(session) && typeof session.id === 'string' ? session.id : undefined
-        if (id === undefined) return
-        void runtime
-          .sessionEnded(id)
-          .catch((error: unknown) => log(`session end handling failed: ${String(error)}`))
-      })
-      if (typeof offSession === 'function') offs.push(offSession as () => void)
+      try {
+        const offSession = on.call(hostCtx, 'session/event', (session: unknown, event: unknown) => {
+          if (!isRecord(event) || event.type !== 'turn/end') return
+          const id = isRecord(session) && typeof session.id === 'string' ? session.id : undefined
+          if (id === undefined) return
+          void runtime
+            .sessionEnded(id)
+            .catch((error: unknown) => log(`session end handling failed: ${String(error)}`))
+        })
+        if (typeof offSession === 'function') offs.push(offSession as () => void)
+      } catch (error) {
+        log(`session event subscription failed: ${String(error)}`)
+      }
     }
     return async () => {
       disposed = true

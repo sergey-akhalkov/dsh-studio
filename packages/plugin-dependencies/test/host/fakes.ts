@@ -441,7 +441,10 @@ export interface FakeHost {
   readonly tools: Map<string, ToolDefinition>
   readonly listeners: Map<string, Set<(...args: any[]) => unknown>>
   readonly timers: FakeTimer[]
-  setService(name: 'schedule' | 'automationPlacement' | 'workspaceRegistry', value: unknown): void
+  setService(
+    name: 'schedule' | 'automationPlacement' | 'workspaceRegistry' | 'agents' | 'sessions',
+    value: unknown,
+  ): void
   emit(event: string, ...args: unknown[]): void
   fireTimers(): void
   activeTimerCount(): number
@@ -458,12 +461,16 @@ export function createFakeContext(
     readonly connection?: boolean
     readonly tools?: boolean
     readonly entry?: LoaderEntryLike
+    readonly agents?: unknown
+    readonly sessions?: unknown
   } = {},
 ): FakeHost {
   const services: Record<string, unknown> = {
     schedule: options.schedule,
     automationPlacement: options.placement,
     workspaceRegistry: options.workspaceRegistry,
+    ...(options.agents === undefined ? {} : { agents: options.agents }),
+    ...(options.sessions === undefined ? {} : { sessions: options.sessions }),
   }
   const routes: FetchRouteLike[] = []
   const tools = new Map<string, ToolDefinition>()
