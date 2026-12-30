@@ -306,8 +306,7 @@ export interface RaftLegacyPersistedState {
 }
 
 export type RaftPersistedState<TState = unknown> =
-  | RaftPersistedStateV2<TState>
-  | RaftLegacyPersistedState
+  RaftPersistedStateV2<TState> | RaftLegacyPersistedState
 
 export interface RaftStorage<TState = unknown> {
   load(): RaftPersistedState<TState> | null | Promise<RaftPersistedState<TState> | null>

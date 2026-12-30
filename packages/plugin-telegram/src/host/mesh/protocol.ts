@@ -27,12 +27,7 @@ export interface MeshSessionRow {
 
 /** Durable event emitted by a machine for the Hub. */
 export type ConnectorEventKind =
-  | 'assistant'
-  | 'prompt'
-  | 'error'
-  | 'turn-end'
-  | 'session-created'
-  | 'session-archived'
+  'assistant' | 'prompt' | 'error' | 'turn-end' | 'session-created' | 'session-archived'
 
 /** One connector-originated event; `id` is stable across retries and failover. */
 export interface ConnectorEvent {
@@ -173,8 +168,7 @@ export interface ConnectorStopResult {
 
 /** Result of a connector-side question answer. */
 export type ConnectorQuestionResult =
-  | { readonly accepted: true }
-  | { readonly accepted: false; readonly notice: string }
+  { readonly accepted: true } | { readonly accepted: false; readonly notice: string }
 
 /** RPC methods served by a Connector on every machine. */
 export const CONNECTOR_METHODS = [

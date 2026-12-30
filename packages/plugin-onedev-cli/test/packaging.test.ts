@@ -46,7 +46,7 @@ describe('onedev-cli package', () => {
       external: [],
     })
     expect(manifest.scripts).toBeUndefined()
-    expect(manifest.dependencies?.['@deepseek-ai/schemastery']).toBe('~3.18.5')
+    expect(manifest.dependencies?.['@deepseek-ai/schemastery']).toBe('~3.21.0')
     expect(manifest.files).toContain('lib/client.js')
     expect(manifest.files).toContain('assets/onedev-cli/SKILL.md')
     expect(manifest.files).toContain('cordis.fragment.yml')

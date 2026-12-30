@@ -36,7 +36,7 @@
     "@deepseek-ai/cordis": "~4.3.0"
   },
   "dependencies": {
-    "@deepseek-ai/schemastery": "~3.18.5",
+    "@deepseek-ai/schemastery": "~3.21.0",
     "@dsh-studio/mesh-core": "11.0.0-rc123"
   },
   "devDependencies": {

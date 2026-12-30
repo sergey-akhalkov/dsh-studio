@@ -2,14 +2,7 @@
 import { isRecord } from '@dsh-studio/mesh-core'
 
 export type TaskStatus =
-  | 'blocked'
-  | 'accepted'
-  | 'assigned'
-  | 'running'
-  | 'waiting-human'
-  | 'done'
-  | 'stopped'
-  | 'unknown'
+  'blocked' | 'accepted' | 'assigned' | 'running' | 'waiting-human' | 'done' | 'stopped' | 'unknown'
 
 export interface LeadBinding {
   readonly nodeId: string
