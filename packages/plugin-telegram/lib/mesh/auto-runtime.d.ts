@@ -10,6 +10,7 @@ export interface AutoMeshTiming {
     readonly handoffDelayMs?: number;
     readonly rpcTimeoutMs?: number;
     readonly pollTimeoutSec?: number;
+    readonly failoverTimeoutMs?: number;
 }
 export interface AutoMeshDeps {
     readonly controller?: MeshRuntimeOptions['controller'];

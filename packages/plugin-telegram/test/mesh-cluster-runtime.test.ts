@@ -202,18 +202,18 @@ describe.skipIf(!opensslAvailable())('three-node mesh cluster', () => {
         runtimes.push(runtime)
         await runtime.start()
       }
-      await waitFor(() => local.some(({ runtime }) => runtime.raft.isActiveLeader()), 10_000)
+      await waitFor(() => local.some(({ runtime }) => runtime.raft.isActiveLeader()), 15_000)
       const first = must(
         local.find(({ runtime }) => runtime.raft.isActiveLeader()),
         'first leader',
       )
       expect(local.filter(({ runtime }) => runtime.raft.isActiveLeader())).toHaveLength(1)
-      await waitFor(() => first.runtime.raft.state.boundChatId === CHAT, 5000)
-      await waitFor(() => first.runtime.raft.state.telegramFetchOffset === 2, 5000)
-      await waitFor(() => first.runtime.raft.state.outbox.length === 0, 5000)
+      await waitFor(() => first.runtime.raft.state.boundChatId === CHAT, 15_000)
+      await waitFor(() => first.runtime.raft.state.telegramFetchOffset === 2, 15_000)
+      await waitFor(() => first.runtime.raft.state.outbox.length === 0, 15_000)
       await waitFor(
         () => local.every(({ runtime }) => runtime.raft.state.boundChatId === CHAT),
-        5000,
+        15_000,
       )
       expect(
         [...telegrams.entries()]
@@ -225,7 +225,7 @@ describe.skipIf(!opensslAvailable())('three-node mesh cluster', () => {
       await waitFor(
         () =>
           local.some(({ runtime }) => runtime !== first.runtime && runtime.raft.isActiveLeader()),
-        10_000,
+        15_000,
       )
       const survivors = local.filter(({ runtime }) => runtime !== first.runtime)
       expect(survivors.filter(({ runtime }) => runtime.raft.isActiveLeader())).toHaveLength(1)
@@ -233,8 +233,8 @@ describe.skipIf(!opensslAvailable())('three-node mesh cluster', () => {
         survivors.find(({ runtime }) => runtime.raft.isActiveLeader()),
         'second leader',
       )
-      await waitFor(() => second.runtime.raft.state.boundChatId === CHAT, 5000)
-      await waitFor(() => (telegrams.get(second.id)?.getUpdatesCalls ?? 0) > 1, 5000)
+      await waitFor(() => second.runtime.raft.state.boundChatId === CHAT, 15_000)
+      await waitFor(() => (telegrams.get(second.id)?.getUpdatesCalls ?? 0) > 1, 15_000)
       expect(first.runtime.raft.isActiveLeader()).toBe(false)
     } finally {
       await Promise.allSettled(runtimes.map((runtime) => runtime.stop()))

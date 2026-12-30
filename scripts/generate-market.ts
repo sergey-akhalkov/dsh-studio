@@ -10,6 +10,7 @@ import {
 } from 'node:fs'
 import { extname, join, relative, resolve } from 'node:path'
 import { parseMarketIndex } from '@deepseek-ai/dsh-plugin-market-index'
+import { verifyHindsightAcceptance } from './check-hindsight-acceptance.ts'
 import {
   buildMarketIndex,
   buildMarketPlugin,
@@ -116,6 +117,13 @@ function assertSafeOutput(outputDir: string): void {
 }
 
 function main(): number {
+  const acceptance = verifyHindsightAcceptance()
+  if (!acceptance.ok) {
+    console.error(
+      `generate-market: BLOCKED ${acceptance.reason ?? 'Hindsight acceptance is not verified'}`,
+    )
+    return 1
+  }
   const versions = readDshVersions()
   const outputDir = parseOutputDir()
   assertSafeOutput(outputDir)

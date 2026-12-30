@@ -141,6 +141,7 @@ function applyRuntime(ctx, config) {
             pollTimeoutSec: resolvedConfig.pollTimeoutSec,
             questionTtlMs: resolvedConfig.questionTtlMs,
             approvalWaitMs: resolvedConfig.approvalWaitMs,
+            failoverTimeoutMs: meshConfig.config.failoverTimeoutMs ?? resolvedConfig.failoverTimeoutMs,
             logger: logger,
         });
         wireMeshRuntime(runtime);
@@ -181,6 +182,9 @@ function applyRuntime(ctx, config) {
             stateDir,
             persistedConfig: readPersistedClusterConfig(stateDir, nodeId),
             ...(credentials.seed === undefined ? {} : { seed: credentials.seed }),
+            ...(credentials.failoverTimeoutMs === undefined
+                ? {}
+                : { timing: { failoverTimeoutMs: credentials.failoverTimeoutMs } }),
             deps: meshDeps,
         });
         wireMeshRuntime(member.runtime);
@@ -194,6 +198,7 @@ function applyRuntime(ctx, config) {
             ownerId: resolvedConfig.ownerId,
             chatId: resolvedConfig.chatId,
             meshPort,
+            failoverTimeoutMs: resolvedConfig.failoverTimeoutMs,
         });
         ctx.effect(() => {
             void member.start().catch((error) => {

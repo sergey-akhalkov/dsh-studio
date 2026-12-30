@@ -1,6 +1,9 @@
 import { type MeshPeerEndpoint, type MeshPskConfig, type MeshTlsConfig, MeshTransport, type RaftClusterConfig, RaftNode, type RaftPeerEndpoint } from '@dsh-studio/mesh-core';
 import type { BridgeLogger, SessionControllerLike, SessionsLike, SessionTitleLike } from '../surfaces.js';
+import { HubCapabilityManager } from './capability.js';
 import { Connector } from './connector.js';
+import { EmergencyJournal } from './emergency-journal.js';
+import { EventRecoveryReplicator, EventRecoveryStore } from './event-recovery.js';
 import { Hub, type HubTelegram } from './hub.js';
 import { type HubState } from './protocol.js';
 import { type MeshConfig } from './settings.js';
@@ -43,6 +46,10 @@ export interface MeshRuntimeOptions {
     readonly pollTimeoutSec?: number;
     readonly questionTtlMs?: number;
     readonly approvalWaitMs?: number;
+    readonly failoverTimeoutMs?: number;
+    readonly capabilityRefreshIntervalMs?: number;
+    readonly recoveryMaxEvents?: number;
+    readonly recoverySyncIntervalMs?: number;
     readonly logger?: BridgeLogger;
 }
 /** Owns transport, Raft, Connector and Hub for one process. */
@@ -52,10 +59,17 @@ export declare class MeshRuntime {
     readonly hub: Hub;
     readonly raft: RaftNode<HubState>;
     readonly transport: MeshTransport;
-    private readonly hubMachine;
+    readonly journal: EmergencyJournal;
+    readonly capability: HubCapabilityManager;
+    readonly recovery: EventRecoveryStore;
+    private readonly recoveryReplicator;
     private readonly stateDir;
+    private readonly leaseDurationMs;
+    private readonly logger;
+    private readonly recoverySyncIntervalMs;
     private readonly onConfigChange;
     private tickTimer;
+    private recoveryTimer;
     private started;
     private stopped;
     constructor(options: MeshRuntimeOptions);
@@ -63,7 +77,31 @@ export declare class MeshRuntime {
     private applyClusterConfig;
     private handleConnectorRpc;
     private callConnector;
+    private observeRaftLeader;
+    private syncStateFromOwner;
+    private replayJournalToOwner;
+    private handleReplayJournalRpc;
+    private handleStateSyncRpc;
+    private handleRecoveryExchange;
+    /** Copy events/receipts to available peers, then offer durable copies to the active Hub. */
+    syncRecoveryOnce(): Promise<void>;
     private callHub;
+    /** Public RPC entry used by Connector services and tests; routes hub.* to the capability owner. */
+    callHubRpc<T>(method: string, params: unknown, options?: {
+        readonly timeoutMs?: number;
+        readonly signal?: AbortSignal;
+    }): Promise<T>;
+    /** Capability ownership, partition disclosure, Telegram conflict and recovery status. */
+    emergencyStatus(): {
+        readonly capability: ReturnType<HubCapabilityManager['status']>;
+        readonly hub: ReturnType<Hub['status']>;
+        readonly recovery: ReturnType<EventRecoveryStore['status']> & {
+            readonly replication: ReturnType<EventRecoveryReplicator['status']>;
+        };
+        readonly connector: ReturnType<Connector['recoveryStatus']>;
+        readonly disclosure: string;
+    };
+    private optionsLoggerWarn;
     /** Start listening before Raft starts sending; begin connector ticks and the Hub loops. */
     start(): Promise<void>;
     /** Stop all loops, fence Telegram, then close Raft and the TLS listener. */

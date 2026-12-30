@@ -9,6 +9,7 @@ import { assistantTextMessageOf, assistantTextMessageOfTurn, isRootSession, open
 import { ConnectorInteractions } from './connector-interactions.js';
 import { sessionTitleOf } from './protocol.js';
 const MAX_EVENTS = 2000;
+export const CONNECTOR_EVENT_OVERFLOW_POLICY = 'drop-oldest';
 function eventsPathFor(statePath) {
     const base = statePath.toLowerCase().endsWith('.json') ? statePath.slice(0, -5) : statePath;
     return `${base}.events.json`;
@@ -84,6 +85,9 @@ export class Connector {
     activeTurns = new Set();
     typingSentAt = new Map();
     typingInFlight = new Set();
+    lastWriteError;
+    writeFailures = 0;
+    eventQueueOverflowed = false;
     ticking = false;
     stopped = false;
     constructor(options) {
@@ -161,14 +165,31 @@ export class Connector {
         return { peerId: from ?? this.nodeId };
     }
     save() {
-        if (this.store.events.length > MAX_EVENTS)
+        if (this.store.events.length > MAX_EVENTS) {
+            this.eventQueueOverflowed = true;
+            this.options.logger?.warn(`telegram mesh connector event queue exceeded ${MAX_EVENTS}; policy ${CONNECTOR_EVENT_OVERFLOW_POLICY}`);
             this.store.events = this.store.events.slice(-MAX_EVENTS);
+        }
         try {
             saveEventStore(this.eventsPath, this.store.events);
+            this.lastWriteError = undefined;
         }
         catch (error) {
-            this.options.logger?.warn(`telegram mesh connector state write failed: ${messageOf(error)}`);
+            this.writeFailures += 1;
+            this.lastWriteError = messageOf(error);
+            this.options.logger?.warn(`telegram mesh connector state write failed: ${this.lastWriteError}`);
         }
+    }
+    recoveryStatus() {
+        return {
+            eventCount: this.store.events.length,
+            eventMaximum: MAX_EVENTS,
+            eventOverflowPolicy: CONNECTOR_EVENT_OVERFLOW_POLICY,
+            eventQueueOverflowed: this.eventQueueOverflowed,
+            writeFailures: this.writeFailures,
+            ...(this.lastWriteError === undefined ? {} : { lastWriteError: this.lastWriteError }),
+            ...(this.options.recovery === undefined ? {} : { recovery: this.options.recovery.status() }),
+        };
     }
     /** Current local capabilities advertised to the Hub picker. */
     status() {
@@ -446,6 +467,14 @@ export class Connector {
         if (this.store.events.some((item) => item.id === event.id))
             return;
         this.store.events.push(event);
+        if (this.options.recovery !== undefined) {
+            try {
+                this.options.recovery.addLocalEvent(event);
+            }
+            catch (error) {
+                this.options.logger?.warn(`telegram mesh connector recovery event not durably stored: ${messageOf(error)}`);
+            }
+        }
         this.save();
     }
     /** Capture root-session assistant output, errors, empty-turn completions and creation notices. */
@@ -588,6 +617,14 @@ export class Connector {
             });
             const accepted = new Set(response.accepted);
             if (accepted.size > 0) {
+                if (this.options.recovery !== undefined) {
+                    try {
+                        this.options.recovery.markAccepted([...accepted], 'active-hub');
+                    }
+                    catch (error) {
+                        this.options.logger?.warn(`telegram mesh connector could not record event acknowledgement: ${messageOf(error)}`);
+                    }
+                }
                 this.store.events = this.store.events.filter((event) => !accepted.has(event.id));
                 this.save();
             }

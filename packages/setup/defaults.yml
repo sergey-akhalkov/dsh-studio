@@ -57,23 +57,15 @@
     preflightTimeoutMs: 10000
     finalizationTimeoutMs: 120000
     maxEncodeAttempts: 18
-# The memory export is on by default and writes every bank into a dedicated
-# private Git repository. A configuration patch replaces the whole object, so
-# the connection keys are restated with it. The directory and remote are
-# machine-local (`~/.dsh/hindsight-export.json`) and never live here.
+# Hindsight runs its private managed runtime behind the loopback gateway. Full
+# backups, the private remote, credentials and initialization are configured in
+# the plugin's Hindsight memory settings; a patch replaces the whole config
+# object, so the machine-neutral runtime defaults are restated here.
 - id: dsh-studio-hindsight
   config:
-    serverMode: self-hosted
-    apiUrl: http://127.0.0.1:8888
-    autostart: true
-    export:
-      enabled: true
-      intervalMinutes: 5
-      autoCommit: true
-      autoPush: true
-      includeHistory: false
-      includeAttachments: false
-      importOnEmpty: false
+    autoStartRuntime: true
+    gatewayPort: 43110
+    hindsightPort: 43111
 # Observability signal map: attributes tool calls, injected messages, aborts,
 # and commands to the shipped plugin that produces them. Rows are declarative
 # data, never code. A plugin rename or removal fails the map's test instead of

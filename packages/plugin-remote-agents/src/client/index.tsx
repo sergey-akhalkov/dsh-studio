@@ -40,7 +40,7 @@ export function apply(ctx: ClientContext): void {
     remotePanel: (services) => <RemoteSessionPanel host={host} services={services} t={t} />,
     settings: () => <RemoteSettings host={host} t={t} />,
   })
-  // Version-pinned native Workspaces adapter: shadows the stock occupant only
+  // Minimum-version native Workspaces adapter: shadows the stock occupant only
   // while configured and compatible, and releases it on disable/unload/mismatch.
   ctx.inject(
     ['slots', 'uiWorkspace', 'workspaces', 'sessions', 'shortcuts', 'contextMenus', 'remote'],

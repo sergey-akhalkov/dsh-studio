@@ -111,19 +111,19 @@ describe('export configuration boundary', () => {
     expect(scanSecrets(files)).toEqual([])
   })
 
-  it('accepts the shipped export block and rejects a machine-local key added to it', () => {
+  it('ships the plugin-managed runtime defaults without obsolete or machine-local keys', () => {
+    const expected = { autoStartRuntime: true, gatewayPort: 43110, hindsightPort: 43111 }
     const fragment = parse(
       readFileSync(join(rootDir, 'packages/plugin-hindsight/cordis.fragment.yml'), 'utf8'),
     ) as { rows: Array<{ id: string; config?: unknown }> }
     const row = fragment.rows.find((entry) => entry.id === 'dsh-studio-hindsight')
     expect(row).toBeDefined()
+    expect(row?.config).toEqual(expected)
+    expect(Object.keys((row as { config: Record<string, unknown> }).config)).not.toContain('apiUrl')
+    expect(Object.keys((row as { config: Record<string, unknown> }).config)).not.toContain('export')
     expect(
       validateExportConfig(row?.config, 'packages/plugin-hindsight/cordis.fragment.yml'),
     ).toEqual([])
-    const exportBlock = (row as { config: { export: Record<string, unknown> } }).config.export
-    expect(exportBlock.enabled).toBe(true)
-    expect(Object.keys(exportBlock)).not.toContain('dir')
-    expect(Object.keys(exportBlock)).not.toContain('remote')
 
     const defaults = parse(
       readFileSync(join(rootDir, 'packages/setup/defaults.yml'), 'utf8'),
@@ -133,10 +133,12 @@ describe('export configuration boundary', () => {
     }>
     const setupRow = defaults.find((entry) => entry.id === 'dsh-studio-hindsight')
     expect(setupRow).toBeDefined()
+    expect(setupRow?.config).toEqual(expected)
     expect(validateExportConfig(setupRow?.config, 'packages/setup/defaults.yml')).toEqual([])
+    expect(Object.keys(setupRow?.config as Record<string, unknown>)).not.toContain('dataDir')
     expect(
       validateExportConfig(
-        { export: { ...exportBlock, dir: WINDOWS_PATH } },
+        { export: { enabled: true, dir: WINDOWS_PATH } },
         'packages/setup/defaults.yml',
       ),
     ).toHaveLength(1)
@@ -148,6 +150,7 @@ describe('export configuration boundary', () => {
     const inserted = patch.find((entry) => Array.isArray(entry.insert))
     const generatedRow = inserted?.insert?.find((entry) => entry.id === 'dsh-studio-hindsight')
     expect(generatedRow).toBeDefined()
+    expect(generatedRow?.config).toEqual(expected)
     expect(validateExportConfig(generatedRow?.config, 'packages/setup/cordis.patch.yml')).toEqual(
       [],
     )
@@ -159,9 +162,13 @@ describe('export configuration boundary', () => {
     ).toEqual([])
     const generatedDefaults = patch.find((entry) => entry.id === 'dsh-studio-hindsight')
     expect(generatedDefaults).toBeDefined()
+    expect(generatedDefaults?.config).toEqual(expected)
     expect(
       validateExportConfig(generatedDefaults?.config, 'packages/setup/cordis.patch.yml'),
     ).toEqual([])
+    expect(readFileSync(join(rootDir, 'packages/setup/cordis.patch.yml'), 'utf8')).not.toContain(
+      '127.0.0.1:8888',
+    )
   })
 
   it('takes the directory and remote only from the machine-local file', async () => {

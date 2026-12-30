@@ -106,6 +106,9 @@ export class AutoMeshMember {
                 boundOwnerId: options.ownerId,
             },
             cluster: { add: (nodeId) => this.addCandidate(nodeId) },
+            ...(timing.failoverTimeoutMs === undefined
+                ? {}
+                : { failoverTimeoutMs: timing.failoverTimeoutMs }),
             ...deps,
         });
     }

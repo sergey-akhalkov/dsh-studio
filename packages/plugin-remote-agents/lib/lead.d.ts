@@ -2,10 +2,12 @@ import { type LeaderLease, type LogEntry, type OwnerAuthorityConfig, OwnerAuthor
 import type { PlacementLeadershipSnapshot } from './automation-placement.js';
 import { type BoardCommand, type BoardCommandResult, type BoardState, type LeadBinding, type TaskAttention, type TaskStatus } from './board.js';
 import { type AdminCaller, type ClusterReplicatedCommand, type ClusterReplicatedState } from './cluster.js';
+import { type PluginSettingsState } from './plugin-settings.js';
 export type LeadErrorCode = 'admin-forbidden' | 'admin-unavailable' | 'owner-ui-required' | 'owner-proof-required' | 'invalid-proof' | 'binding-mismatch' | 'proof-expired' | 'proof-not-yet-valid' | 'proof-replayed' | 'unknown-owner-device' | 'unconfigured' | 'stale-leadership' | 'leader-mismatch' | 'confirmation-required' | 'confirmation-mismatch' | 'not-leader' | 'no-active-lease' | 'lead-not-bound' | 'not-bound-lead' | 'leader-unavailable' | 'node-revoked' | 'not-trusted' | 'session-unavailable' | 'prompt-rejected' | 'proposal-rejected' | 'invalid-request' | 'invalid-command' | (string & {});
 /** Complete remote-agents replicated state: cluster trust slice plus board/lead binding. */
 export interface LeadReplicatedState extends ClusterReplicatedState {
     readonly board: BoardState;
+    readonly pluginSettings: PluginSettingsState;
 }
 export declare function initialLeadReplicatedState(clusterId: string): LeadReplicatedState;
 /** Bound lead session for the current leader term and lease epoch. */

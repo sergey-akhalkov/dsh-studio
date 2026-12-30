@@ -1,5 +1,5 @@
 // @ts-nocheck
-/** Minimal pinned copies of the DSH 0.4.0-rc.1 workspace-path helpers the browser uses. */
+/** Minimal copies of the DSH 0.4.0-rc.2 workspace-path helpers the browser uses. */
 function isWindowsStylePath(value: string): boolean {
   return /^[A-Za-z]:[/\\]/.test(value) || value.startsWith('\\\\')
 }

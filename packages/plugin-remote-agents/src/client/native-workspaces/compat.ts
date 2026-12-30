@@ -1,4 +1,4 @@
-import { contractFingerprint, PINNED_DSH_VERSION, REQUIRED_CONTRACT } from './contract.js'
+import { contractFingerprint, MINIMUM_DSH_VERSION, REQUIRED_CONTRACT } from './contract.js'
 
 export interface CompatibilityResult {
   readonly compatible: boolean
@@ -19,6 +19,44 @@ function isObservable(value: unknown): boolean {
   return isRecord(value) && isFunction(value.getSnapshot) && isFunction(value.subscribe)
 }
 
+const SEMVER_PATTERN = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/
+
+function parseSemver(
+  version: string,
+): readonly [number, number, number, readonly (number | string)[]] | undefined {
+  const match = SEMVER_PATTERN.exec(version)
+  if (match === null) return undefined
+  const prerelease =
+    match[4] === undefined
+      ? []
+      : match[4].split('.').map((part) => (/^\d+$/.test(part) ? Number(part) : part))
+  return [Number(match[1]), Number(match[2]), Number(match[3]), prerelease]
+}
+
+/** True when the installed DSH version is at least the supported minimum. */
+export function meetsMinimumDshVersion(version: string, minimum: string): boolean {
+  const installed = parseSemver(version)
+  const floor = parseSemver(minimum)
+  if (installed === undefined || floor === undefined) return false
+  for (let index = 0; index < 3; index += 1) {
+    if (installed[index] !== floor[index])
+      return (installed[index] as number) > (floor[index] as number)
+  }
+  if (installed[3].length === 0 || floor[3].length === 0) return installed[3].length === 0
+  for (let index = 0; index < Math.max(installed[3].length, floor[3].length); index += 1) {
+    const left = installed[3][index]
+    const right = floor[3][index]
+    if (left === right) continue
+    if (left === undefined) return false
+    if (right === undefined) return true
+    if (typeof left === 'number' && typeof right === 'number') return left > right
+    if (typeof left === 'number') return false
+    if (typeof right === 'number') return true
+    return left > right
+  }
+  return true
+}
+
 /** Read the installed DSH release version from the web boot manifest, if present. */
 export function installedDshVersion(globalObject: unknown = globalThis): string | undefined {
   if (!isRecord(globalObject)) return undefined
@@ -31,8 +69,8 @@ export function installedDshVersion(globalObject: unknown = globalThis): string 
 
 /**
  * Runtime contract guard for the vendored Workspaces browser. It fails closed:
- * any missing slot/service/hook shape or a different installed DSH version
- * reports incompatible with explicit reasons and keeps the stock occupant.
+ * any missing slot/service/hook shape, an older installed DSH version or an
+ * unreadable version reports incompatible and keeps the stock occupant.
  */
 export function checkNativeWorkspacesCompat(
   probe: Record<string, unknown>,
@@ -40,8 +78,9 @@ export function checkNativeWorkspacesCompat(
 ): CompatibilityResult {
   const reasons: string[] = []
   const version = options.version
-  if (version !== PINNED_DSH_VERSION) {
-    reasons.push(version === undefined ? 'dsh-version:unknown' : `dsh-version:${version}`)
+  if (version === undefined) reasons.push('dsh-version:unknown')
+  else if (!meetsMinimumDshVersion(version, MINIMUM_DSH_VERSION)) {
+    reasons.push(`dsh-version:${version}`)
   }
   const slots = probe.slots
   if (!isRecord(slots)) reasons.push('missing:slots')

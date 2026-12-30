@@ -1,6 +1,6 @@
 import type { HistoryEvent } from '../../src/client/types.js'
 
-/** Valid DSH 0.4.0-rc.1 conversation transcript: user, reasoning, assistant text, tool call/result, turn end. */
+/** Valid DSH 0.4.0-rc.2 conversation transcript: user, reasoning, assistant text, tool call/result, turn end. */
 export const NATIVE_CONVERSATION_FIXTURE: readonly HistoryEvent[] = [
   { seq: 0, type: 'turn/start', time: 1_000, data: { turn: 1 } },
   { seq: 1, type: 'step/start', time: 1_001, data: { turn: 1, step: 1 } },

@@ -1,13 +1,12 @@
 /**
- * Pinned DSH 0.4.0-rc.1 Workspaces adapter contract. The fingerprint covers the
+ * Minimum supported DSH 0.4.0-rc.2 Workspaces adapter contract. The fingerprint covers only the
  * slot, service, hook and module shapes the adapted browser depends on; the
  * runtime probe in compat.ts checks the same shapes against the installed client.
  */
-export const PINNED_DSH_VERSION = '0.4.0-rc.1'
+export const MINIMUM_DSH_VERSION = '0.4.0-rc.2'
 
 export const REQUIRED_CONTRACT = {
   package: '@deepseek-ai/dsh-client-ui-workspace',
-  version: PINNED_DSH_VERSION,
   slot: {
     name: 'sidebar.workspaces',
     kind: 'single',

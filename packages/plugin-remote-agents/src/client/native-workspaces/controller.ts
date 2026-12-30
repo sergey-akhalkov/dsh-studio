@@ -33,7 +33,7 @@ export class NativeWorkspacesStatusStore {
   }
 }
 
-/** Shared explicit adapter state shown in settings when the pinned contract does not match. */
+/** Shared explicit adapter state shown in settings when the runtime contract does not match. */
 export const nativeWorkspacesStatus = new NativeWorkspacesStatusStore()
 
 export interface NativeWorkspacesControllerOptions {

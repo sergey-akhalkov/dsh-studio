@@ -9,7 +9,9 @@ export declare function renderInteractionCard(interaction: StoredInteraction): {
 /** Human-readable short outcome for one question answer batch. */
 export declare function describeAnswer(answer: MeshQuestionAnswer): string;
 /** Apply one committed command without side effects or wall-clock reads. */
-export declare function applyHubCommand(previous: HubState, command: HubCommand): HubState;
+export declare function applyHubCommand(previous: HubState, command: HubCommand, options?: {
+    readonly provisional?: boolean;
+}): HubState;
 /** Convenience reducer used by tests and the Hub state holder. */
 export declare class HubStateMachine {
     private current;

@@ -16,7 +16,9 @@ const tempDirs: string[] = []
 
 afterEach(async () => {
   for (const directory of tempDirs.splice(0)) {
-    if (directory.startsWith(tmpdir())) await rm(directory, { recursive: true, force: true })
+    if (directory.startsWith(tmpdir())) {
+      await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
   }
 })
 

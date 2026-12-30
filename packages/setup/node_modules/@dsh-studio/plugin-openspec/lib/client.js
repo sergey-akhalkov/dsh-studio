@@ -6191,24 +6191,36 @@ window.__ModuleLoader__.load({
       border-radius: var(--dsw-radius-md);
     }
     .dsh-openspec-lifeline {
+      position: relative;
+      isolation: isolate;
       display: flex;
       flex-direction: column;
       gap: 6px;
       box-sizing: border-box;
-      width: calc(
-        100% - var(--dsh-composer-side-clearance, 16px) - var(--dsh-composer-side-clearance, 16px)
-      );
-      max-width: var(--dsh-composer-card-max-width, 912px);
-      margin: 0 auto 6px;
+      width: calc(100% - 2 * var(--dsh-composer-side-clearance) - 4 * var(--dsh-composer-dock-inset));
+      max-width: calc(var(--dsh-composer-card-max-width) - 4 * var(--dsh-composer-dock-inset));
+      margin: 0 auto;
       padding: 8px 12px;
-      border: 1px solid var(--dsw-alias-border-l2);
+      border: 0;
+      --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
       border-radius: var(--dsw-radius-md);
-      background: var(--dsw-alias-bg-layer-1);
+      box-shadow: var(--dsw-elevation-panel);
       color: var(--dsw-alias-label-primary);
-      font-size: 12px;
+      font-size: 13px;
+      line-height: 20px;
+    }
+    .dsh-openspec-lifeline::before {
+      position: absolute;
+      z-index: -1;
+      inset: 0;
+      border-radius: inherit;
+      background: var(--dsw-specific-menu);
+      backdrop-filter: var(--dsw-menu-backdrop-filter);
+      content: '';
+      pointer-events: none;
     }
     .dsh-openspec-lifeline-brand {
-      font-weight: 600;
+      font-weight: 500;
     }
     .dsh-openspec-lifeline-context {
       flex: 1;

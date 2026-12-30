@@ -204,6 +204,7 @@ function applyRuntime(ctx: Context, config: TelegramConfig): void {
       pollTimeoutSec: resolvedConfig.pollTimeoutSec,
       questionTtlMs: resolvedConfig.questionTtlMs,
       approvalWaitMs: resolvedConfig.approvalWaitMs,
+      failoverTimeoutMs: meshConfig.config.failoverTimeoutMs ?? resolvedConfig.failoverTimeoutMs,
       logger: logger as BridgeLogger,
     })
     wireMeshRuntime(runtime)
@@ -239,6 +240,7 @@ function applyRuntime(ctx: Context, config: TelegramConfig): void {
       readonly ownerId: number
       readonly chatId: number
       readonly meshPort: number
+      readonly failoverTimeoutMs?: number
       readonly seed?: AutoClusterState['seed']
     },
   ): AutoMeshMember => {
@@ -254,6 +256,9 @@ function applyRuntime(ctx: Context, config: TelegramConfig): void {
       stateDir,
       persistedConfig: readPersistedClusterConfig(stateDir, nodeId),
       ...(credentials.seed === undefined ? {} : { seed: credentials.seed }),
+      ...(credentials.failoverTimeoutMs === undefined
+        ? {}
+        : { timing: { failoverTimeoutMs: credentials.failoverTimeoutMs } }),
       deps: meshDeps,
     })
     wireMeshRuntime(member.runtime)
@@ -267,6 +272,7 @@ function applyRuntime(ctx: Context, config: TelegramConfig): void {
       ownerId: resolvedConfig.ownerId,
       chatId: resolvedConfig.chatId,
       meshPort,
+      failoverTimeoutMs: resolvedConfig.failoverTimeoutMs,
     })
     ctx.effect(() => {
       void member.start().catch((error: unknown) => {

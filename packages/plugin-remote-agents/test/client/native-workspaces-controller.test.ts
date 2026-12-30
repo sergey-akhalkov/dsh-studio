@@ -71,7 +71,7 @@ function setup(configured: boolean) {
     registerOptions: { name: 'sidebar.workspaces', priority: -100 },
     host,
     probe: () => probe,
-    version: () => '0.4.0-rc.1',
+    version: () => '0.4.0-rc.2',
     status,
   })
   return { registered, released, slots, host, controller, status, component }
@@ -105,7 +105,7 @@ describe('native Workspaces adapter registration', () => {
     expect(ctx.status.getSnapshot().state).toBe('inactive')
   })
 
-  it('never registers on an incompatible DSH version and reports the explicit state', () => {
+  it('never registers on an older or incompatible DSH version and reports the explicit state', () => {
     const ctx = setup(true)
     ;(ctx.controller as unknown as { sync(): void }).sync()
     // Rebuild with a mismatched version provider.
@@ -116,16 +116,16 @@ describe('native Workspaces adapter registration', () => {
       registerOptions: { name: 'sidebar.workspaces', priority: -100 },
       host: mismatched.host,
       probe: () => compatibleProbe(),
-      version: () => '0.5.0',
+      version: () => '0.4.0-rc.1',
       status: mismatched.status,
     })
     controller.sync()
     expect(mismatched.registered).toEqual([])
     expect(mismatched.status.getSnapshot()).toMatchObject({
       state: 'incompatible',
-      version: '0.5.0',
+      version: '0.4.0-rc.1',
     })
-    expect(mismatched.status.getSnapshot().reasons).toContain('dsh-version:0.5.0')
+    expect(mismatched.status.getSnapshot().reasons).toContain('dsh-version:0.4.0-rc.1')
   })
 
   it('reports an explicit error and does not keep a registration when the slot refuses', () => {
@@ -141,7 +141,7 @@ describe('native Workspaces adapter registration', () => {
       registerOptions: { name: 'sidebar.workspaces' },
       host: { state: { getSnapshot: () => ({ configured: true }) } },
       probe: () => compatibleProbe(),
-      version: () => '0.4.0-rc.1',
+      version: () => '0.4.0-rc.2',
       status,
     })
     controller.sync()
