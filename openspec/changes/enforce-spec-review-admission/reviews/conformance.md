@@ -1,7 +1,7 @@
 # Conformance Matrix
 
 - **Change**: `enforce-spec-review-admission`
-- **Branch/HEAD**: `enforce-spec-review-admission` at `c379ba882dfe7c0de4bc107e76d13b2b033701ea` (visual-state fixes `5e1b3be5c0dd4c0430fdabbb5529bafb34b99b0a`, Chat-column width `91aa9d7e0cdb49a1d9f1ec755c5037d367c38a0b`, earlier client fix `914a2f11fae738ab915a7d53d1388ebdef65d6c0`; earlier lane 3 source through `5362bfdcf`; integration fixes `117c44023`, `b5c08a6f6`, `41b10e09e`; generated outputs refreshed)
+- **Branch/HEAD**: `enforce-spec-review-admission` merged with `origin/main` at `801cb00b9d5ebafe211a7a5a43224f43a754d5a6` (client fixes `914a2f11fae738ab915a7d53d1388ebdef65d6c0`, `5e1b3be5c0dd4c0430fdabbb5529bafb34b99b0a`, `91aa9d7e0cdb49a1d9f1ec755c5037d367c38a0b`; earlier lane 3 source through `5362bfdcf`; integration fixes `117c44023`, `b5c08a6f6`, `41b10e09e`; generated outputs refreshed)
 - **Author**: `lead` (implementation); independent reviewers recorded in `reviews/`
 - **Scope**: every delta requirement and scenario in `specs/**/spec.md`, proposal goals, design
   decisions D1–D8 and approved reference states in `design/approved/`.
@@ -347,6 +347,12 @@ real Host routes.
   (`Test Files 290 passed | 1 skipped (291)`, `Tests 3830 passed | 5 skipped (3835)`),
   `pnpm gen:check` (902 generated files match), `pnpm validate:repo`, `pnpm validate:composition`
   and `pnpm dogfood` all passed. Exact commands/results are in `reviews/gate.md`.
+- After merging `origin/main` (including guidance/rulebook/test changes), the merged tree
+  `801cb00b9` also passed the full gate: `Test Files 300 passed | 1 skipped (301)`,
+  `Tests 3879 passed | 5 skipped (3884)`, `gen:check` 932 files (27 plugins), `validate:repo`
+  2243 files, `validate:composition` and `dogfood`; all 587 `plugin-openspec` tests passed. The
+  guidance conflict was resolved at 11233 ≤ 11264 bytes preserving both main's latest rules and
+  this change's clauses.
 - Post-PASS lane-3 delta reviews returned PASS: on `cc451d829` (`lane3-reviewer-post-visual`) for
   dock list-slot registration/style mounting, and on `c379ba882`
   (`lane3-reviewer-final-visual`) for supported DSH tokens/borders and warning/error/success
@@ -379,7 +385,7 @@ real Host routes.
   (`RA` `isDeliveryEvidencePath` + committed/untracked tests in `LL`); the repository's own
   `reviews/spec-review.md` uses the portable single-SHA `Reviewed Commit` + `Session` fields and
   is parsed by the real `ADM` repository-record test; delivery guidance states the field format
-  within its 11259-byte budget.
+  within its 11233-byte budget (after merge resolution; 11259 before the merge).
 - Live/GIF audit task 4.6 is complete: the defects found during live/integration review (dock
   list-slot `id` registration, life-line styles missing without the panel, unsupported CSS tokens,
   overlapping gate step markers, incorrect Apply copy on a complete PASS change, and full-dock
@@ -387,7 +393,8 @@ real Host routes.
   re-captured on `c379ba882`; every approved E state, cancel/return, unavailable/draft, pending,
   Apply handoff and 1080px narrow layout was exercised in Edge. Evidence is recorded in
   `reviews/ui/comparison.md`, `reviews/ui/captures/` and `reviews/ui/final-life-line.gif`.
-- Earlier integration review on `6849c760a` (code `e78d3f759`) returned **GAP** solely for the
-  missing rendered/interaction/GIF evidence; all functional and documentary findings were closed
-  (`reviews/integration-review.md`). A fresh integration review on the final tree with the live
-  evidence is the next delivery step; no PR is opened before its PASS.
+- Integration review round 6 returned **PASS** on `f2c90697e` (code `c379ba882`): all 135
+  conformance scenarios represented, corrected frame/GIF match, generated/vendored equality and
+  no code/evidence blockers (`reviews/integration-review.md`). Merging `origin/main` then changed
+  the base and delivery guidance, so a fresh final integration review on merged tree `801cb00b9`
+  is the next delivery step; task 4.5/4.7 stay open and no PR is opened before its PASS.

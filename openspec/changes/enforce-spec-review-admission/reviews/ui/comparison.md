@@ -14,6 +14,10 @@
 - **Final audited tree**: source commits `5e1b3be5c0dd4c0430fdabbb5529bafb34b99b0a` (visual states/copy)
   and `91aa9d7e0cdb49a1d9f1ec755c5037d367c38a0b` (Chat-column width), generated outputs
   `c379ba882dfe7c0de4bc107e76d13b2b033701ea`. Full gate results: `reviews/gate.md`.
+- **Merge note**: `origin/main` was merged at `801cb00b9` after the captures were recorded; the
+  merge changed guidance/rulebook/tests and generated outputs but left `plugin-openspec` client
+  code and the live life-line/panel behavior identical, so these final-tree captures and GIF still
+  describe the merged tree.
 - **Evidence**: sanitized live captures in `reviews/ui/captures/` and the animated final-tree GIF
   `reviews/ui/final-life-line.gif`.
 

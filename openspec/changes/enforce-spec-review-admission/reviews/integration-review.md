@@ -2,19 +2,24 @@
 
 - **Change**: `enforce-spec-review-admission`
 - **Latest completed review**: fresh read-only `subagent_codex` session
-  `integration-reviewer-admission-5` on `cc54b48a6297b491d67c6a43145b2f2965cc1289` (code
-  `c379ba882dfe7c0de4bc107e76d13b2b033701ea`): **FINDINGS** (one stale
-  `reviewing-from-draft.png`/GIF frame, corrected below). Round 4 on `7e0a47682` (code
-  `cc451d829`) had three visual-state findings, all fixed in `5e1b3be5c`.
-- **Current tree**: `c379ba882dfe7c0de4bc107e76d13b2b033701ea` (visual-state fixes
-  `5e1b3be5c0dd4c0430fdabbb5529bafb34b99b0a`, Chat-column width
-  `91aa9d7e0cdb49a1d9f1ec755c5037d367c38a0b`) plus refreshed live captures/GIF/docs. A fresh
-  final integration review is required before PASS and PR.
+  `integration-reviewer-admission-6` on `f2c90697e5c9f3a15cf77f6c06a9563e419a9333` (code
+  `c379ba882dfe7c0de4bc107e76d13b2b033701ea`): **PASS**, reported below. Earlier round 5 on
+  `cc54b48a6` found one stale `reviewing-from-draft.png`/GIF frame (corrected); round 4 on
+  `7e0a47682` had three visual-state findings, all fixed in `5e1b3be5c`.
+- **Current tree**: merged `origin/main` (`1ddb3249c` / release rc123) into the change branch at
+  `801cb00b9d5ebafe211a7a5a43224f43a754d5a6`, plus review-evidence/docs updates. The merge resolved
+  the `delivery-guidance.md` conflict by combining main's latest review/finding and feasibility
+  rules with this change's plan/record/routing/unavailable clauses within **11233 ≤ 11264 bytes**;
+  generated/vendored outputs were refreshed (932 files, 27 plugins). Client code is unchanged from
+  `c379ba882`, so the final live captures/GIF remain applicable. Because the base and guidance
+  changed, a fresh final integration review on the merged tree is required before task 4.5/4.7
+  close.
 - **Implementation author**: `lead`. Prior integration rounds:
   `integration-reviewer-admission` (on `44f277355`), `integration-reviewer-admission-2` (on
   `2bbdbe112`), `integration-reviewer-admission-3` (on `6849c760a`, GAP for visual evidence only),
   `integration-reviewer-admission-4` (on `7e0a47682`, FINDINGS below),
-  `integration-reviewer-admission-5` (on `cc54b48a6`, one stale visual frame, corrected below).
+  `integration-reviewer-admission-5` (on `cc54b48a6`, one stale visual frame, corrected below),
+  `integration-reviewer-admission-6` (on `f2c90697e`, PASS below).
 
 ## Functional closure
 
@@ -35,7 +40,7 @@
 - The repository's own `reviews/spec-review.md` uses the portable single bare-SHA `Reviewed Commit`
   + `Session` field format; the shipped parser accepts it and `readCanonicalAdmission` returns
   `pass` (`review-admission.test.ts`); delivery guidance documents the format within 11264 bytes
-  (11259).
+  (11233 after merge resolution).
 - Lane-1/2/3 records include their post-PASS delta reviews. The live audit fixed dock registration
   (`id` rather than `key` for the list slot) and life-line style mounting in `914a2f11f`; a fresh
   lane-3 delta review passed on `cc451d829`.
@@ -89,6 +94,17 @@ Chat-column life-line width; `final-life-line.gif` was regenerated (13 frames, 1
 the three visual fixes, width alignment, generated/vendored bundle equality and current
 spec-review PASS in code.
 
+### Round 6 — PASS (on `f2c90697e`)
+
+`integration-reviewer-admission-6` returned **PASS** on HEAD
+`f2c90697e5c9f3a15cf77f6c06a9563e419a9333` (code `c379ba882`): all 135 conformance scenarios were
+represented; corrected `reviewing-from-draft.png` and all 13 GIF frames match final PNGs
+(1200x907, 19.8s); prior fixes (supported tokens, vertical steps, complete-PASS Archive copy, Chat
+width, overlay/session isolation) were preserved; current spec-review PASS was confirmed through
+built `lib`; 43 vendored plugin files were byte-equal; `git diff --check` passed and the working
+tree was clean. It noted tasks 4.5/4.7 were still open at that point and found no code/evidence
+blockers.
+
 ### Final verification after fixes
 
 - A fresh read-only lane-3 review (`lane3-reviewer-final-visual`) on `c379ba882` returned **PASS**
@@ -105,8 +121,12 @@ spec-review PASS in code.
   evidence. All approved E
   states, cancel/return, unavailable/draft, Apply handoff and narrow layout are covered and compared
   in `reviews/ui/comparison.md`; tasks 4.3 and 4.6 are now ticked.
-- A fresh integration review on this final tree with the re-recorded evidence is the remaining step
-  before integration PASS; task 4.5 and 4.7 (PR) remain open, and no PR has been opened.
+- Merging `origin/main` after round 6 changed the base and delivery guidance: full gate on merged
+  tree `801cb00b9` passed (`Test Files 300 passed | 1 skipped (301)`, `Tests 3879 passed | 5
+  skipped (3884)`, `gen:check` 932 files, `validate:repo` 2243 files, `validate:composition`,
+  `dogfood`), and all 587 `plugin-openspec` tests passed. A fresh final integration review on this
+  merged tree is the remaining step before integration PASS; task 4.5 and 4.7 (PR) remain open, and
+  no PR has been opened.
 
 ## Scope and limits
 
