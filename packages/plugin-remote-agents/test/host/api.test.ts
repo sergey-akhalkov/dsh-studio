@@ -173,6 +173,7 @@ function harness() {
       handleQuestion: vi.fn(),
     },
     requestPeer,
+    applyRootSessionOwnerCommand: vi.fn(async (command: unknown) => ({ applied: command })),
   }
   registerRemoteAgentsRoutes(ctx as never, runtime as never, owner as never)
   return { routes, runtime, owner, readModel, requestPeer, disposers }
@@ -1114,5 +1115,64 @@ describe('remote agents console-free onboarding routes', () => {
     })
     expect(begin.status).toBe(200)
     expect(onboarding.approvalTarget).toHaveBeenCalledWith('inv-1')
+  })
+
+  it('requires owner proof for session-tools grant commands and relays verified commands to the owning Host', async () => {
+    const h = harness()
+    const command = { kind: 'revoke', sessionId: 's1' }
+    const postCommand = (body: Record<string, unknown>): Promise<Response> =>
+      call(h.routes, ROUTES.sessionTools, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+    const missing = await postCommand({ command })
+    expect(missing.status).toBe(403)
+    await expect(missing.json()).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'owner-proof-required' },
+    })
+    expect(h.runtime.applyRootSessionOwnerCommand).not.toHaveBeenCalled()
+
+    const local = await postCommand({ command, proof: { proofId: 'proof-1' } })
+    expect(local.status).toBe(200)
+    await expect(local.json()).resolves.toMatchObject({
+      ok: true,
+      nodeId: 'pc-a',
+      result: { applied: command },
+    })
+    expect(h.runtime.applyRootSessionOwnerCommand).toHaveBeenCalledWith(command, {
+      proofId: 'proof-1',
+    })
+
+    h.requestPeer.mockResolvedValueOnce({ applied: command })
+    const remote = await postCommand({ node: 'pc-b', command, proof: { proofId: 'proof-2' } })
+    expect(remote.status).toBe(200)
+    await expect(remote.json()).resolves.toMatchObject({
+      ok: true,
+      nodeId: 'pc-b',
+      result: { applied: command },
+    })
+    expect(h.requestPeer).toHaveBeenCalledWith(
+      'pc-b',
+      REMOTE_AGENTS_RPC_METHODS.rootSessionOwnerCommand,
+      { command, proof: { proofId: 'proof-2' } },
+      8_000,
+    )
+    const begin = await call(h.routes, ROUTES.adminBegin, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        action: 'sessionTools.command',
+        credentialId: 'cred-1',
+        node: 'pc-b',
+        command,
+      }),
+    })
+    expect(begin.status).toBe(200)
+    await expect(begin.json()).resolves.toMatchObject({
+      ok: true,
+      handle: expect.any(Object),
+    })
   })
 })

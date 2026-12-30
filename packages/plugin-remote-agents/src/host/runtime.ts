@@ -26,6 +26,7 @@ import {
   type RequestVoteRequest,
   type TrustedNode,
 } from '@dsh-studio/mesh-core'
+import type { PlacementLeadershipSnapshot } from './automation-placement.js'
 import type { BoardCommand, BoardCommandResult, BoardState } from './board.js'
 import {
   type AdminCaller,
@@ -50,6 +51,7 @@ import {
   type LeadReplicationHost,
   type LeadReplicationStatus,
   type LeadSessionHost,
+  leadershipSnapshotFromReplication,
   RemoteAgentsLeadService,
   type RemoteLeadPromptResult,
   type RemoteLeadSessionView,
@@ -77,6 +79,11 @@ import {
   RemoteSessionReadModel,
 } from './read-model.js'
 import { applyRemoteDecision, RemoteDecisionError } from './remote-decision.js'
+import {
+  type RemoteRootSessionTransportPort,
+  type RootSessionServices,
+  RootSessionTransport,
+} from './root-session-transport.js'
 import {
   type RemoteSessionUiKind,
   RemoteSessionUiReader,
@@ -438,6 +445,7 @@ export interface RemoteAgentsHostOptions {
   readonly localWorkerInfo?: RemoteAgentsLocalWorkerInfo
   readonly isTrustedNode?: (nodeId: string) => boolean
   readonly isRevokedNode?: (nodeId: string) => boolean
+  readonly rootSessionServices?: RootSessionServices
   readonly logger?: { warn(message: string): void }
 }
 
@@ -501,6 +509,7 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
   private readModelKey: string | undefined
   private readonly watchDisposers = new Map<string, () => void>()
   private readonly watchTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly rootSessionBridge: RootSessionTransport
 
   /** Actual loopback/LAN listener port while configured and running. */
   get networkPort(): number | undefined {
@@ -558,6 +567,10 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
           )
         }
         return host.propose(command)
+      },
+      quorumConfirmedAt: (maxStalenessMs) => {
+        const host = runtime.cluster.replicationHost
+        return host === undefined ? null : host.quorumConfirmedAt(maxStalenessMs)
       },
     }
     this.replication = replication
@@ -630,6 +643,66 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
       },
     })
     this.workers = options.workers ?? this.createWorkerDirectory()
+    this.rootSessionBridge = new RootSessionTransport({
+      status: () => this.cluster.status(),
+      peerNodeIds: () => {
+        const status = this.cluster.status()
+        const ids = new Set<string>()
+        for (const node of this.cluster.trustedNodes(LOCAL_OWNER_UI)) ids.add(node.nodeId)
+        for (const id of status.voters) ids.add(id)
+        for (const id of status.workers) ids.add(id)
+        return [...ids]
+      },
+      isTrustedNode: (nodeId) =>
+        options.isTrustedNode?.(nodeId) ?? this.cluster.isNodeTrusted(nodeId),
+      isRevokedNode: (nodeId) =>
+        options.isRevokedNode?.(nodeId) ?? this.cluster.isNodeRevoked(nodeId),
+      assertPeerAuthorized: (nodeId) => {
+        this.cluster.assertPeerAuthorized(nodeId)
+      },
+      requestPeer: (nodeId, method, params, timeoutMs, signal) =>
+        this.requestPeer(nodeId, method, params, timeoutMs, signal),
+      targetAddress: () => {
+        const status = this.cluster.status()
+        return {
+          nodeId: status.nodeId ?? this.options.nodeId ?? '',
+          clusterId: status.clusterId ?? this.options.clusterId ?? '',
+          profileId: this.options.profileId ?? 'default',
+          instanceId: this.options.instanceId ?? 'default',
+        }
+      },
+      assertTargetAddress: (expected) => {
+        assertHostAddress(this.readModel, expected)
+      },
+      host: () => options.rootSessionServices?.sessionToolsHost,
+      authority: () => options.rootSessionServices?.sessionSpawnAuthority,
+      allowedWorkspaceIds: () => options.readModelAccess?.allowedWorkspaceIds,
+      allowedWorkspaceRoots: () => options.readModelAccess?.allowedWorkspaceRoots,
+      ...(options.label === undefined ? {} : { label: () => options.label }),
+      now: options.wallClock ?? Date.now,
+      ownerTrustView: () => this.cluster.ownerTrustView(options.ownerTrustStalenessMs ?? 30_000),
+      ownerConfig: () => {
+        const status = this.cluster.status()
+        return {
+          clusterId: status.clusterId ?? options.clusterId ?? 'unconfigured',
+          rpId: options.rpId,
+          origin: options.origin,
+        }
+      },
+      verifier: options.verifier,
+      maxOwnerTrustStalenessMs: options.ownerTrustStalenessMs ?? 30_000,
+      proofStatePath: join(options.stateDir, 'root-session-owner-proofs.json'),
+    })
+  }
+
+  /** Optional authenticated transport consumed by plugin-session-tools for paired targets. */
+  get remoteRootSessionTransport(): RemoteRootSessionTransportPort {
+    return this.rootSessionBridge.transport
+  }
+
+  /** Apply one owner-signed grant or policy command on this owning Host. */
+  async applyRootSessionOwnerCommand(command: unknown, proof: unknown): Promise<unknown> {
+    return await this.rootSessionBridge.applyOwnerCommand(command, proof)
   }
 
   async start(): Promise<ClusterLifecycleStatus> {
@@ -831,6 +904,7 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
     method: string,
     params: unknown,
     timeoutMs = 3000,
+    signal?: AbortSignal,
   ): Promise<T> {
     const status = this.cluster.status()
     if (
@@ -847,7 +921,10 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
       throw new ClusterError('node-offline', `node ${nodeId} is offline`)
     }
     try {
-      return await mesh.request<T>(nodeId, method, params, { timeoutMs })
+      return await mesh.request<T>(nodeId, method, params, {
+        timeoutMs,
+        ...(signal === undefined ? {} : { signal }),
+      })
     } catch (error) {
       if (error instanceof MeshRpcError) {
         throw new ClusterError(error.code, error.message, { cause: error })
@@ -896,6 +973,11 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
 
   leaseStatus(): LeaderLeaseStatus {
     return this.lead.leaseStatus()
+  }
+
+  leadershipSnapshot(): PlacementLeadershipSnapshot {
+    const status = this.replication.status()
+    return leadershipSnapshotFromReplication(status, status.id, this.replication)
   }
 
   resolveLeadCaller(input: { readonly sessionId: string; readonly nodeId?: string }): LeadCaller {
@@ -1547,6 +1629,9 @@ export class RemoteAgentsHostRuntime implements OrchestrationLeadService {
         }
       }),
     )
+    for (const [method, handler] of Object.entries(this.rootSessionBridge.rpcHandlers())) {
+      mesh.register(method, guarded(handler))
+    }
   }
 
   private createLeadRelay(): LeadRemoteSessionRelay {

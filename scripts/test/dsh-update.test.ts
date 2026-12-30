@@ -78,23 +78,6 @@ function fixture(): string {
   )
   write(
     root,
-    'packages/plugin-dependencies/dependencies.yml',
-    [
-      'rows:',
-      '  - id: dsh-engine',
-      '    range: ">=0.3.0-rc.5"',
-      '    covers:',
-      '      "@deepseek-ai/dsh-brand": 0.3.0-rc.5',
-      '      "@deepseek-ai/dsh-sdk-protocol": 0.3.0-rc.5',
-      '  - id: node',
-      '    range: ">=24.18.0 <25"',
-      '  - id: other',
-      '    range: ">=1.0.0 <2"',
-      '',
-    ].join('\n'),
-  )
-  write(
-    root,
     'packages/mesh-core/package.json',
     `${JSON.stringify(
       {
@@ -121,7 +104,6 @@ describe('applyDshUpdate', () => {
       'install.ps1',
       'package.json',
       'packages/mesh-core/package.json',
-      'packages/plugin-dependencies/dependencies.yml',
       'packages/plugin-one/package.json',
     ])
     const rootManifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
@@ -150,15 +132,6 @@ describe('applyDshUpdate', () => {
     })
     const meshCore = JSON.parse(readFileSync(join(root, 'packages/mesh-core/package.json'), 'utf8'))
     expect(meshCore.engines.dsh).toBe('>=0.4.0')
-    const inventory = readFileSync(
-      join(root, 'packages/plugin-dependencies/dependencies.yml'),
-      'utf8',
-    )
-    expect(inventory).toContain('    range: ">=0.4.0"')
-    expect(inventory).toContain('      "@deepseek-ai/dsh-brand": 0.4.0')
-    expect(inventory).toContain('      "@deepseek-ai/dsh-sdk-protocol": 0.4.0')
-    expect(inventory).toContain('    range: ">=24.22.3 <25"')
-    expect(inventory).toContain('    range: ">=1.0.0 <2"')
   })
 
   it('is a no-op after the pins already match', () => {

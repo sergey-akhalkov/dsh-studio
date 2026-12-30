@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Dependencies",
-    "description": "One validated inventory of the setup's third-party pins, a bounded read-only update check with a per-row state, and a right-sidebar tab with a versioned table, a reported Environment, and one /openspec-explore prompt handed to the current session without installing or rewriting anything"
+    "description": "Weekly maintenance of selected local repositories: dependency-update PRs with code adaptation and replacement-idea issues."
   }
 }

@@ -43,15 +43,22 @@ export interface ScheduleBatchReminder {
 export type ParsedScheduleMessage = {
     readonly kind: 'one-shot';
     readonly taskId: string;
+    readonly occurrenceAt?: string;
 } | {
     readonly kind: 'batch';
     readonly reminders: readonly ScheduleBatchReminder[];
 };
+export interface SuppressedScheduleReminder {
+    readonly messageId: string;
+    readonly taskId: string;
+    readonly occurrenceAt?: string;
+}
 export interface FilteredScheduleMessages<M extends MessageLike> {
     readonly messages: M[];
     readonly droppedIds: ReadonlySet<string>;
     readonly rewritten: ReadonlyMap<string, M>;
     readonly suppressed: boolean;
+    readonly suppressedReminders: readonly SuppressedScheduleReminder[];
 }
 export type PreStepDecisionLike = {
     readonly kind: 'reject';
@@ -76,12 +83,33 @@ export interface AgentStatusPayloadLike {
     readonly agent?: AgentLike;
     readonly status: string;
 }
+export interface PlacementLeadershipSnapshot {
+    readonly activeLeader: boolean;
+    readonly quorum?: boolean;
+    readonly leaderNodeId?: string | null;
+    readonly term?: number;
+    readonly epoch?: number | null;
+}
+export type SuppressionCause = 'non-leader-active-leader' | 'no-active-leader' | 'no-quorum' | 'unknown';
+export interface PlacementSuppressionObservation {
+    readonly id: string;
+    readonly taskId: string;
+    readonly messageId?: string;
+    readonly occurrenceAt?: string;
+    readonly cause: SuppressionCause;
+    readonly leadership: PlacementLeadershipSnapshot;
+    readonly recordedAt: string;
+}
 export interface AutomationPlacementService {
+    readonly stateDir: string;
     createLeaderTask(request: ScheduleCreateRequestLike): Promise<ScheduleTaskLike>;
     setLeaderOnly(taskId: string): Promise<void>;
     clear(taskId: string): Promise<void>;
     isLeaderOnly(taskId: string): boolean;
     list(): readonly string[];
+    leadershipSnapshot(): PlacementLeadershipSnapshot;
+    suppressionObservations(): readonly PlacementSuppressionObservation[];
+    acknowledgeSuppressions(ids: readonly string[]): Promise<void>;
 }
 export interface AutomationPlacementRuntime {
     readonly service: AutomationPlacementService;
@@ -93,6 +121,7 @@ export interface CreateAutomationPlacementOptions {
     readonly stateDir: string;
     readonly getSchedule: () => ScheduleApiLike | undefined;
     readonly isActiveLeader: () => boolean;
+    readonly getLeadershipSnapshot?: () => PlacementLeadershipSnapshot;
     readonly warn: (message: string) => void;
 }
 export interface PlacementHost {
@@ -106,6 +135,7 @@ export interface PlacementHost {
 export interface InstallAutomationPlacementOptions {
     readonly stateDir: string;
     readonly isActiveLeader: () => boolean;
+    readonly getLeadershipSnapshot?: () => PlacementLeadershipSnapshot;
     readonly warn: (message: string) => void;
 }
 export declare function parseScheduleMessage(message: MessageLike): ParsedScheduleMessage | undefined;

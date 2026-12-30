@@ -1,3 +1,4 @@
+import { randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
@@ -59,14 +60,21 @@ export interface ScheduleBatchReminder {
 }
 
 export type ParsedScheduleMessage =
-  | { readonly kind: 'one-shot'; readonly taskId: string }
+  | { readonly kind: 'one-shot'; readonly taskId: string; readonly occurrenceAt?: string }
   | { readonly kind: 'batch'; readonly reminders: readonly ScheduleBatchReminder[] }
+
+export interface SuppressedScheduleReminder {
+  readonly messageId: string
+  readonly taskId: string
+  readonly occurrenceAt?: string
+}
 
 export interface FilteredScheduleMessages<M extends MessageLike> {
   readonly messages: M[]
   readonly droppedIds: ReadonlySet<string>
   readonly rewritten: ReadonlyMap<string, M>
   readonly suppressed: boolean
+  readonly suppressedReminders: readonly SuppressedScheduleReminder[]
 }
 
 export type PreStepDecisionLike =
@@ -96,12 +104,40 @@ export interface AgentStatusPayloadLike {
   readonly status: string
 }
 
+export interface PlacementLeadershipSnapshot {
+  readonly activeLeader: boolean
+  readonly quorum?: boolean
+  readonly leaderNodeId?: string | null
+  readonly term?: number
+  readonly epoch?: number | null
+}
+
+export type SuppressionCause =
+  | 'non-leader-active-leader'
+  | 'no-active-leader'
+  | 'no-quorum'
+  | 'unknown'
+
+export interface PlacementSuppressionObservation {
+  readonly id: string
+  readonly taskId: string
+  readonly messageId?: string
+  readonly occurrenceAt?: string
+  readonly cause: SuppressionCause
+  readonly leadership: PlacementLeadershipSnapshot
+  readonly recordedAt: string
+}
+
 export interface AutomationPlacementService {
+  readonly stateDir: string
   createLeaderTask(request: ScheduleCreateRequestLike): Promise<ScheduleTaskLike>
   setLeaderOnly(taskId: string): Promise<void>
   clear(taskId: string): Promise<void>
   isLeaderOnly(taskId: string): boolean
   list(): readonly string[]
+  leadershipSnapshot(): PlacementLeadershipSnapshot
+  suppressionObservations(): readonly PlacementSuppressionObservation[]
+  acknowledgeSuppressions(ids: readonly string[]): Promise<void>
 }
 
 export interface AutomationPlacementRuntime {
@@ -118,6 +154,7 @@ export interface CreateAutomationPlacementOptions {
   readonly stateDir: string
   readonly getSchedule: () => ScheduleApiLike | undefined
   readonly isActiveLeader: () => boolean
+  readonly getLeadershipSnapshot?: () => PlacementLeadershipSnapshot
   readonly warn: (message: string) => void
 }
 
@@ -135,11 +172,14 @@ export interface PlacementHost {
 export interface InstallAutomationPlacementOptions {
   readonly stateDir: string
   readonly isActiveLeader: () => boolean
+  readonly getLeadershipSnapshot?: () => PlacementLeadershipSnapshot
   readonly warn: (message: string) => void
 }
 
 const REGISTRY_VERSION = 1
 const REGISTRY_FILE = 'automation-placement.json'
+const OBSERVATIONS_VERSION = 1
+const OBSERVATIONS_FILE = 'placement-observations.json'
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -147,6 +187,137 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+const SUPPRESSION_CAUSES: readonly SuppressionCause[] = [
+  'non-leader-active-leader',
+  'no-active-leader',
+  'no-quorum',
+  'unknown',
+]
+
+function isSuppressionCause(value: unknown): value is SuppressionCause {
+  return typeof value === 'string' && (SUPPRESSION_CAUSES as readonly string[]).includes(value)
+}
+
+function copyLeadershipSnapshot(value: unknown): PlacementLeadershipSnapshot | undefined {
+  if (!isRecord(value) || typeof value['activeLeader'] !== 'boolean') return undefined
+  const snapshot: {
+    activeLeader: boolean
+    quorum?: boolean
+    leaderNodeId?: string | null
+    term?: number
+    epoch?: number | null
+  } = { activeLeader: value['activeLeader'] }
+  if (typeof value['quorum'] === 'boolean') snapshot.quorum = value['quorum']
+  if (value['leaderNodeId'] === null || typeof value['leaderNodeId'] === 'string') {
+    snapshot.leaderNodeId = value['leaderNodeId']
+  }
+  if (typeof value['term'] === 'number' && Number.isFinite(value['term'])) {
+    snapshot.term = value['term']
+  }
+  if (
+    value['epoch'] === null ||
+    (typeof value['epoch'] === 'number' && Number.isFinite(value['epoch']))
+  ) {
+    snapshot.epoch = value['epoch']
+  }
+  return snapshot
+}
+
+function suppressionCause(snapshot: PlacementLeadershipSnapshot): SuppressionCause {
+  if (snapshot.activeLeader) return 'unknown'
+  if (snapshot.quorum === false) return 'no-quorum'
+  if (snapshot.quorum === true) {
+    return typeof snapshot.leaderNodeId === 'string' && snapshot.leaderNodeId.trim() !== ''
+      ? 'non-leader-active-leader'
+      : 'no-active-leader'
+  }
+  return 'unknown'
+}
+
+function copyObservation(value: unknown): PlacementSuppressionObservation | undefined {
+  if (!isRecord(value)) return undefined
+  const id = value['id']
+  const taskId = value['taskId']
+  const cause = value['cause']
+  const leadership = copyLeadershipSnapshot(value['leadership'])
+  const recordedAt = value['recordedAt']
+  const messageId = value['messageId']
+  const occurrenceAt = value['occurrenceAt']
+  if (
+    !validTaskId(id) ||
+    !validTaskId(taskId) ||
+    !isSuppressionCause(cause) ||
+    leadership === undefined ||
+    typeof recordedAt !== 'string' ||
+    recordedAt.length === 0 ||
+    (messageId !== undefined && typeof messageId !== 'string') ||
+    (occurrenceAt !== undefined && typeof occurrenceAt !== 'string')
+  ) {
+    return undefined
+  }
+  return {
+    id,
+    taskId,
+    ...(messageId === undefined ? {} : { messageId }),
+    ...(occurrenceAt === undefined ? {} : { occurrenceAt }),
+    cause,
+    leadership,
+    recordedAt,
+  }
+}
+
+function mergeObservations(
+  ...groups: readonly (readonly PlacementSuppressionObservation[])[]
+): PlacementSuppressionObservation[] {
+  const merged: PlacementSuppressionObservation[] = []
+  const seen = new Set<string>()
+  for (const group of groups) {
+    for (const observation of group) {
+      if (seen.has(observation.id)) continue
+      seen.add(observation.id)
+      merged.push(observation)
+    }
+  }
+  return merged
+}
+
+function loadObservationsFile(file: string): PlacementSuppressionObservation[] {
+  if (!existsSync(file)) return []
+  const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'))
+  if (
+    !isRecord(parsed) ||
+    parsed['version'] !== OBSERVATIONS_VERSION ||
+    !Array.isArray(parsed['observations'])
+  ) {
+    throw new Error(`suppression observation file at ${file} is invalid`)
+  }
+  const result: PlacementSuppressionObservation[] = []
+  for (const raw of parsed['observations']) {
+    const copy = copyObservation(raw)
+    if (copy === undefined) {
+      throw new Error(`suppression observation file at ${file} is invalid`)
+    }
+    result.push(copy)
+  }
+  return result
+}
+
+function writeJsonAtomic(file: string, value: unknown): void {
+  mkdirSync(dirname(file), { recursive: true })
+  const temp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
+  try {
+    writeFileSync(temp, `${JSON.stringify(value)}\n`, 'utf8')
+    renameSync(temp, file)
+  } catch (error: unknown) {
+    try {
+      unlinkSync(temp)
+    } catch {
+      // The temporary file may not exist when directory creation or rename failed.
+    }
+    throw error
+  }
 }
 
 function validTaskId(value: unknown): value is string {
@@ -211,10 +382,17 @@ function locateScheduleMessage(message: MessageLike): LocatedScheduleMessage | u
     const oneShot = parseJsonLine(lines, 'schedule_id_json: ')
     if (oneShot.present) {
       if (!lines.includes('[SCHEDULE REMINDER]') || !validTaskId(oneShot.value)) return undefined
+      const occurrenceLine = lines.find((line) => line.startsWith('occurrence_at: '))
       return {
         blockIndex,
         lineIndex: oneShot.index,
-        parsed: { kind: 'one-shot', taskId: oneShot.value },
+        parsed: {
+          kind: 'one-shot',
+          taskId: oneShot.value,
+          ...(occurrenceLine === undefined
+            ? {}
+            : { occurrenceAt: occurrenceLine.slice('occurrence_at: '.length) }),
+        },
       }
     }
   }
@@ -281,6 +459,7 @@ export function filterScheduleMessages<M extends MessageLike>(
   const droppedIds = new Set<string>()
   const rewritten = new Map<string, M>()
   let suppressed = false
+  const suppressedReminders: SuppressedScheduleReminder[] = []
 
   for (const message of messages) {
     if (message.source.kind !== 'schedule') {
@@ -322,6 +501,11 @@ export function filterScheduleMessages<M extends MessageLike>(
     }
     if (parsed.kind === 'one-shot') {
       if (isLeaderOnly(parsed.taskId)) {
+        suppressedReminders.push({
+          messageId: message.id,
+          taskId: parsed.taskId,
+          ...(parsed.occurrenceAt === undefined ? {} : { occurrenceAt: parsed.occurrenceAt }),
+        })
         removeReminder()
         continue
       }
@@ -331,8 +515,18 @@ export function filterScheduleMessages<M extends MessageLike>(
     const remaining: ScheduleBatchReminder[] = []
     let leaderOnlyCount = 0
     for (const reminder of parsed.reminders) {
-      if (isLeaderOnly(reminder.schedule_id)) leaderOnlyCount += 1
-      else remaining.push(reminder)
+      if (isLeaderOnly(reminder.schedule_id)) {
+        leaderOnlyCount += 1
+        suppressedReminders.push({
+          messageId: message.id,
+          taskId: reminder.schedule_id,
+          ...(typeof reminder['occurrence_at'] === 'string'
+            ? { occurrenceAt: reminder['occurrence_at'] }
+            : {}),
+        })
+      } else {
+        remaining.push(reminder)
+      }
     }
     if (leaderOnlyCount === 0) {
       kept.push(message)
@@ -350,7 +544,7 @@ export function filterScheduleMessages<M extends MessageLike>(
     kept.push(replacement)
   }
 
-  return { messages: kept, droppedIds, rewritten, suppressed }
+  return { messages: kept, droppedIds, rewritten, suppressed, suppressedReminders }
 }
 
 class PlacementRegistry {
@@ -464,6 +658,103 @@ async function compensateCreatedTask(schedule: ScheduleApiLike, taskId: string):
 export function createAutomationPlacement(
   options: CreateAutomationPlacementOptions,
 ): AutomationPlacementRuntime {
+  const warn = (message: string): void => {
+    try {
+      options.warn(message)
+    } catch {
+      // Logging must never block the agent step.
+    }
+  }
+  const observationsPath = join(options.stateDir, OBSERVATIONS_FILE)
+  let observations: PlacementSuppressionObservation[] = []
+  let pendingObservations: PlacementSuppressionObservation[] = []
+  let observationsUnreadable = false
+  try {
+    observations = loadObservationsFile(observationsPath)
+  } catch (error: unknown) {
+    observationsUnreadable = true
+    warn(
+      `automation placement: suppression observations are unreadable at ${observationsPath}: ${messageOf(error)}`,
+    )
+  }
+  const persistObservations = (next: readonly PlacementSuppressionObservation[]): void => {
+    writeJsonAtomic(observationsPath, { version: OBSERVATIONS_VERSION, observations: next })
+  }
+  const knownObservations = (): PlacementSuppressionObservation[] =>
+    mergeObservations(observations, pendingObservations)
+  const tryReadObservations = (): boolean => {
+    if (!observationsUnreadable) return true
+    try {
+      observations = loadObservationsFile(observationsPath)
+      observationsUnreadable = false
+      return true
+    } catch (error: unknown) {
+      warn(
+        `automation placement: suppression observations are unreadable at ${observationsPath}: ${messageOf(error)}`,
+      )
+      return false
+    }
+  }
+  const appendAndPersist = (
+    created: readonly PlacementSuppressionObservation[],
+    action: 'record' | 'acknowledge',
+  ): void => {
+    const next = mergeObservations(observations, pendingObservations, created)
+    try {
+      persistObservations(next)
+      observations = next
+      pendingObservations = []
+    } catch (error: unknown) {
+      pendingObservations = mergeObservations(pendingObservations, created)
+      warn(
+        `automation placement: could not ${action} suppression observations: ${messageOf(error)}`,
+      )
+    }
+  }
+  const readActiveLeader = (): boolean => {
+    try {
+      return options.isActiveLeader() === true
+    } catch {
+      return false
+    }
+  }
+  const readLeadershipSnapshot = (): PlacementLeadershipSnapshot => {
+    if (options.getLeadershipSnapshot !== undefined) {
+      try {
+        const snapshot = copyLeadershipSnapshot(options.getLeadershipSnapshot())
+        if (snapshot !== undefined) return snapshot
+      } catch {
+        // Fall back to the active-leader probe below.
+      }
+    }
+    return { activeLeader: readActiveLeader() }
+  }
+  const recordSuppressions = (
+    reminders: readonly SuppressedScheduleReminder[],
+    snapshot: PlacementLeadershipSnapshot,
+  ): void => {
+    if (reminders.length === 0) return
+    try {
+      const cause = suppressionCause(snapshot)
+      const recordedAt = new Date().toISOString()
+      const created: PlacementSuppressionObservation[] = reminders.map((reminder) => ({
+        id: randomUUID(),
+        taskId: reminder.taskId,
+        messageId: reminder.messageId,
+        ...(reminder.occurrenceAt === undefined ? {} : { occurrenceAt: reminder.occurrenceAt }),
+        cause,
+        leadership: { ...snapshot },
+        recordedAt,
+      }))
+      if (!tryReadObservations()) {
+        pendingObservations = mergeObservations(pendingObservations, created)
+        return
+      }
+      appendAndPersist(created, 'record')
+    } catch (error: unknown) {
+      warn(`automation placement: could not record suppression observations: ${messageOf(error)}`)
+    }
+  }
   const registry = new PlacementRegistry(options.stateDir)
 
   const scheduleFor = (): ScheduleApiLike => {
@@ -487,6 +778,7 @@ export function createAutomationPlacement(
   }
 
   const service: AutomationPlacementService = {
+    stateDir: options.stateDir,
     async createLeaderTask(request) {
       if (!isRecord(request)) {
         throw new AutomationPlacementError(
@@ -578,26 +870,49 @@ export function createAutomationPlacement(
     list() {
       return registry.list()
     },
+
+    leadershipSnapshot() {
+      return readLeadershipSnapshot()
+    },
+
+    suppressionObservations() {
+      if (observationsUnreadable) {
+        const readable = tryReadObservations()
+        if (readable && pendingObservations.length > 0) {
+          appendAndPersist([], 'record')
+        }
+      }
+      return knownObservations().map((observation) => ({
+        ...observation,
+        leadership: { ...observation.leadership },
+      }))
+    },
+
+    async acknowledgeSuppressions(ids) {
+      if (!tryReadObservations()) {
+        warn(
+          'automation placement: cannot acknowledge suppression observations while the journal is unreadable',
+        )
+        return
+      }
+      try {
+        const remove = new Set(ids)
+        const current = knownObservations()
+        const remaining = current.filter((observation) => !remove.has(observation.id))
+        if (remaining.length === current.length && pendingObservations.length === 0) return
+        persistObservations(remaining)
+        observations = remaining
+        pendingObservations = []
+      } catch (error: unknown) {
+        warn(
+          `automation placement: could not acknowledge suppression observations: ${messageOf(error)}`,
+        )
+      }
+    },
   }
 
   let pendingWake = new WeakSet<AgentLike>()
   let disposed = false
-
-  const warn = (message: string): void => {
-    try {
-      options.warn(message)
-    } catch {
-      // Logging must never block the agent step.
-    }
-  }
-
-  const isLeader = (): boolean => {
-    try {
-      return options.isActiveLeader() === true
-    } catch {
-      return false
-    }
-  }
 
   const runtime: AutomationPlacementRuntime = {
     service,
@@ -612,7 +927,12 @@ export function createAutomationPlacement(
         warn(message)
       }
       const leaderOnly = new Set(registry.list())
-      if (isLeader() || leaderOnly.size === 0) {
+      if (leaderOnly.size === 0) {
+        warnUnrecognizedScheduleMessages(claimed, warnOnce)
+        return await next()
+      }
+      const snapshot = readLeadershipSnapshot()
+      if (snapshot.activeLeader) {
         warnUnrecognizedScheduleMessages(claimed, warnOnce)
         return await next()
       }
@@ -628,6 +948,7 @@ export function createAutomationPlacement(
       }
       if (!claimedFilter.suppressed) return await next()
       if (claimedFilter.messages.length === 0) {
+        recordSuppressions(claimedFilter.suppressedReminders, snapshot)
         if (payload.agent !== undefined) pendingWake.add(payload.agent)
         return { kind: 'enter', messages: [] }
       }
@@ -642,6 +963,7 @@ export function createAutomationPlacement(
         )
         return decision
       }
+      if (actual.suppressed) recordSuppressions(actual.suppressedReminders, snapshot)
       if (actual.messages.length === 0 && payload.agent !== undefined)
         pendingWake.add(payload.agent)
       return { ...decision, messages: actual.messages }
@@ -681,6 +1003,9 @@ export function installAutomationPlacement(
     stateDir: options.stateDir,
     getSchedule: () => ctx.get('schedule') as ScheduleApiLike | undefined,
     isActiveLeader: options.isActiveLeader,
+    ...(options.getLeadershipSnapshot === undefined
+      ? {}
+      : { getLeadershipSnapshot: options.getLeadershipSnapshot }),
     warn: options.warn,
   })
   const offPreStep =

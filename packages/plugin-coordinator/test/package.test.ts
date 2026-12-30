@@ -69,14 +69,8 @@ describe('coordinator package metadata', () => {
     expect(devDependencies['@deepseek-ai/cordis']).toBe('4.3.0')
     expect(devDependencies['@deepseek-ai/dsh-client-ui-primitives']).toBe(dsh.runtime)
     expect(devDependencies['@deepseek-ai/dsh-llm']).toBe(dsh.runtime)
-    const inventory = readFileSync(
-      join(repositoryRoot, 'packages/plugin-dependencies/dependencies.yml'),
-      'utf8',
-    )
-    const start = inventory.indexOf('  - id: schemastery\n')
-    const end = inventory.indexOf('\n  - id: ', start + 1)
-    const block = inventory.slice(start, end === -1 ? undefined : end)
-    const range = /^ {4}range: "([^"]+)"$/mu.exec(block)?.[1]
+    const sibling = readJson('packages/plugin-weekly-git-cleanup/package.json')
+    const range = (sibling.dependencies as Record<string, string>)['@deepseek-ai/schemastery']
     expect(range).toBeDefined()
     expect((manifest.dependencies as Record<string, string>)['@deepseek-ai/schemastery']).toBe(
       range,

@@ -25,1493 +25,862 @@ window.__ModuleLoader__.load({
     // packages/plugin-dependencies/src/client/index.tsx
     var index_exports = {};
     __export(index_exports, {
-      DEPENDENCIES_ID: () => DEPENDENCIES_ID,
-      DEPENDENCIES_KIND: () => DEPENDENCIES_KIND,
+      DependenciesSettingsPage: () => DependenciesSettingsPage,
       EN: () => EN,
-      PANEL_COMMAND_ID: () => PANEL_COMMAND_ID,
-      ROOT_ADDRESS: () => ROOT_ADDRESS,
-      activate: () => activate,
+      NS: () => NS,
+      ROW_CONFIG_KEYS: () => ROW_CONFIG_KEYS,
+      RU: () => RU,
       apply: () => apply,
-      createTabBody: () => createTabBody,
-      inject: () => inject,
-      runningRuntimeVersion: () => runningRuntimeVersion
+      inject: () => inject
     });
     module.exports = __toCommonJS(index_exports);
-    var import_react2 = require("react");
-
-    // packages/plugin-dependencies/src/host/version.ts
-    var VERSION_TEXT = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/u;
-    function canonicalNumber(text) {
-      return text === "0" || !text.startsWith("0");
-    }
-    function parseVersion(text) {
-      const match = VERSION_TEXT.exec(text);
-      if (match === null) return void 0;
-      for (const numeric of [match[1] ?? "", match[2] ?? "", match[3] ?? ""]) {
-        if (!canonicalNumber(numeric)) return void 0;
-      }
-      const major = Number(match[1]);
-      const minor = Number(match[2]);
-      const patch = Number(match[3]);
-      if (![major, minor, patch].every(Number.isSafeInteger)) return void 0;
-      const prerelease = match[4] === void 0 ? [] : match[4].split(".");
-      for (const identifier of prerelease) {
-        if (/^\d+$/u.test(identifier) && !canonicalNumber(identifier)) return void 0;
-      }
-      return { major, minor, patch, prerelease };
-    }
-    function validVersionText(text) {
-      return parseVersion(text) !== void 0;
-    }
-    function validTagText(text) {
-      return text.length > 0 && text.length <= 100 && /^[A-Za-z0-9._+/-]+$/u.test(text);
-    }
-    function validHttpsUrl(text) {
-      if (/\s/u.test(text)) return false;
-      for (const character of text) {
-        const code = character.codePointAt(0) ?? 0;
-        if (code < 32 || code === 127) return false;
-      }
-      try {
-        const url = new URL(text);
-        return url.protocol === "https:" && url.hostname !== "" && url.username === "" && url.password === "";
-      } catch {
-        return false;
-      }
-    }
-
-    // packages/plugin-dependencies/src/client/handoff.ts
-    function contextOf(ctx) {
-      return {
-        sessions: ctx.get("sessions"),
-        uiSession: ctx.get("uiSession"),
-        conversation: ctx.get("conversation")
-      };
-    }
-    function currentSessionId(services) {
-      const current = services.uiSession?.adapter?.current?.getSnapshot().key;
-      if (typeof current === "string") return current;
-      const sessions = services.sessions;
-      if (sessions === void 0) return void 0;
-      const byId = sessions.list.getSnapshot().byId;
-      const main = Object.entries(byId).find(([, session]) => (session.retainedBy?.mainView ?? 0) > 0);
-      return main?.[0];
-    }
-    function resolve(services) {
-      const id = currentSessionId(services);
-      if (id === void 0) {
-        return { reason: "No live session is open. Open a session, then hand the plan to it." };
-      }
-      const sessions = services.sessions;
-      const conversation = services.conversation;
-      if (sessions === void 0 || conversation === void 0) {
-        return { reason: "The session composer is not available in this host." };
-      }
-      const actx = sessions.scope(id);
-      const binding = sessions.binding?.(id);
-      if (actx === void 0 || binding === void 0) {
-        return { reason: "The session is no longer live. Reopen it and retry." };
-      }
-      const input = conversation.input.for(actx);
-      const raw = input.state?.getSnapshot().draft;
-      return { conversation, binding, draft: typeof raw === "string" ? raw : "" };
-    }
-    function appendPrompt(existing, plan) {
-      return existing !== "" && !existing.endsWith("\n") ? `
-    ${plan}` : plan;
-    }
-    function createHandoff(ctx) {
-      const services = contextOf(ctx);
-      const tokens = /* @__PURE__ */ new WeakMap();
-      const listeners = /* @__PURE__ */ new Set();
-      let pending;
-      const notify = () => {
-        for (const listener of listeners) listener();
-      };
-      const availability = () => {
-        const resolved = resolve(services);
-        if ("reason" in resolved) return { available: false, reason: resolved.reason };
-        if (pending !== void 0 && tokens.get(pending) !== resolved.binding) {
-          return {
-            available: false,
-            reason: "The current session changed after confirmation opened; reopen it to retry."
-          };
-        }
-        return { available: true, reason: "" };
-      };
-      return {
-        availability,
-        begin() {
-          const resolved = resolve(services);
-          if ("reason" in resolved) return { ok: false, reason: resolved.reason };
-          const token = { sessionId: resolved.binding.sessionId };
-          tokens.set(token, resolved.binding);
-          pending = token;
-          notify();
-          return { ok: true, existingDraft: resolved.draft, token };
-        },
-        cancel(token) {
-          if (pending !== token) return;
-          pending = void 0;
-          notify();
-        },
-        subscribe(listener) {
-          listeners.add(listener);
-          return () => {
-            listeners.delete(listener);
-          };
-        },
-        write(text, token) {
-          const binding = tokens.get(token);
-          if (binding === void 0) {
-            return { ok: false, reason: "This confirmation is no longer bound to a session." };
-          }
-          const resolved = resolve(services);
-          if ("reason" in resolved) return { ok: false, reason: resolved.reason };
-          if (resolved.binding !== binding) {
-            return {
-              ok: false,
-              reason: "The current session changed after confirmation opened; reopen it to retry."
-            };
-          }
-          const append = resolved.conversation.input.requestDraftInitialization;
-          if (append === void 0) {
-            return { ok: false, reason: "This host cannot append to the composer draft." };
-          }
-          try {
-            const outcome = append.call(resolved.conversation.input, binding, {
-              prompt: appendPrompt(resolved.draft, text),
-              whenDraftExists: "append"
-            });
-            if (outcome === "blocked") {
-              return {
-                ok: false,
-                reason: "The composer is busy with a submission; retry when it is idle."
-              };
-            }
-            if (outcome !== "applied") {
-              return { ok: false, reason: "The composer did not accept the plan." };
-            }
-          } catch (error) {
-            return {
-              ok: false,
-              reason: error instanceof Error ? error.message : "The draft could not be written."
-            };
-          }
-          tokens.delete(token);
-          if (pending === token) {
-            pending = void 0;
-            notify();
-          }
-          return { ok: true, appended: resolved.draft !== "" };
-        }
-      };
-    }
-    function createHandoffSource(ctx, handoff) {
-      const services = contextOf(ctx);
-      const listeners = /* @__PURE__ */ new Set();
-      let current = handoff.availability();
-      const publish = () => {
-        const next = handoff.availability();
-        if (next.available === current.available && next.reason === current.reason) return;
-        current = next;
-        for (const listener of listeners) listener();
-      };
-      const unsubscribers = [];
-      const currentSource = services.uiSession?.adapter?.current;
-      if (currentSource !== void 0) unsubscribers.push(currentSource.subscribe(publish));
-      if (services.sessions !== void 0) unsubscribers.push(services.sessions.list.subscribe(publish));
-      if (handoff.subscribe !== void 0) unsubscribers.push(handoff.subscribe(publish));
-      return {
-        getSnapshot: () => current,
-        subscribe(listener) {
-          listeners.add(listener);
-          publish();
-          return () => {
-            listeners.delete(listener);
-          };
-        },
-        dispose() {
-          for (const unsubscribe of unsubscribers.splice(0)) unsubscribe();
-          listeners.clear();
-        }
-      };
-    }
 
     // packages/plugin-dependencies/src/client/page.tsx
-    var import_dsh_client_ui_primitives = require("@deepseek-ai/dsh-client-ui-primitives");
     var import_react = require("react");
 
-    // packages/plugin-dependencies/src/client/plan.ts
-    var GROUPS = ["updates", "current", "attention", "unchecked"];
-    var GROUP_LABEL = {
-      updates: "group.updatesReady",
-      current: "group.upToDate",
-      attention: "group.needsAttention",
-      unchecked: "group.couldNotCheck"
-    };
-    function decisionGroup(row) {
-      switch (row.state) {
-        case "update":
-          return "updates";
-        case "current":
-        case "installed":
-          return "current";
-        case "decision":
-        case "needs-attention":
-        case "unpinned":
-        case "not-installed":
-          return "attention";
-        case "could-not-check":
-          return "unchecked";
-      }
-    }
-    var STATE_LABEL = {
-      current: "state.current",
-      update: "state.update",
-      decision: "state.decision",
-      unpinned: "state.unpinned",
-      installed: "state.installed",
-      "not-installed": "state.notInstalled",
-      "needs-attention": "state.needsAttention",
-      "could-not-check": "state.couldNotCheck"
-    };
-    function isTableRow(row) {
-      return row.shape !== "range" && row.shape !== "presence";
-    }
-    function tableRows(rows) {
-      return rows.filter(isTableRow);
-    }
-    function environmentRows(rows) {
-      return rows.filter((row) => row.shape === "range" || row.shape === "presence");
-    }
-    function groupedRows(rows) {
-      return GROUPS.map((group) => ({
-        group,
-        rows: rows.filter((row) => decisionGroup(row) === group)
-      })).filter((entry) => entry.rows.length > 0);
-    }
-    function valuesValid(row) {
-      if (row.current === null || row.target === null) return false;
-      if (row.shape === "commit") {
-        return /^[0-9a-f]{40}$/u.test(row.current) && /^[0-9a-f]{40}$/u.test(row.target);
-      }
-      return validVersionText(row.current) && validVersionText(row.target);
-    }
-    function isSelectable(row) {
-      return isTableRow(row) && row.state === "update" && valuesValid(row);
-    }
-    function defaultSelection(rows) {
-      return new Set(rows.filter(isSelectable).map((row) => row.id));
-    }
-    function toggleSelection(rows, selection, id, checked) {
-      const row = rows.find((candidate) => candidate.id === id);
-      if (row === void 0 || !isSelectable(row)) return selection;
-      const next = new Set(selection);
-      if (checked) next.add(id);
-      else next.delete(id);
-      return next;
-    }
-    function exploreLabel(count) {
-      if (count === 0) return "Explore updates";
-      return `Explore ${String(count)} ${count === 1 ? "update" : "updates"}`;
-    }
-    function shortCommit(value) {
-      return value.slice(0, 7);
-    }
-    function refreshCommand(row) {
-      if (row.update.command.includes("{target}") && row.target === null) return void 0;
-      if (row.update.command.includes("{range}") && row.range === null) return void 0;
-      return row.update.command.replaceAll("{target}", row.target ?? "").replaceAll("{range}", row.range ?? "");
-    }
-    function refreshStep(row, step) {
-      return step.replaceAll("{target}", row.target ?? "").replaceAll("{range}", row.range ?? "");
-    }
-    function followUpsFor(row) {
-      return row.update.followUp.filter(
-        (step) => !(step.includes("{target}") && row.target === null || step.includes("{range}") && row.range === null)
-      );
-    }
-    function promptValue(row, value) {
-      return row.shape === "commit" ? `commit ${shortCommit(value)}` : value;
-    }
-    function explorePrompt(rows, selection) {
-      const selected = rows.filter((row) => selection.has(row.id) && isSelectable(row));
-      const lines = selected.map((row) => {
-        const latest = row.latest !== null && row.latest !== row.target ? ` (latest ${row.latest})` : "";
-        const current = promptValue(row, row.current ?? "");
-        const target = promptValue(row, row.target ?? "");
-        return `- ${row.name} ${current} -> ${target}${latest} \u2014 used by ${row.usedBy}`;
-      });
-      const text = [
-        "/openspec-explore Review these dependency updates for dsh-studio before any change:",
-        ...lines,
-        "",
-        "For each: what changed, compatibility and risk, the files to touch, and the checks to run. Discuss the plan with me first; do not edit files or create a change yet."
-      ].join("\n");
-      return { text, count: selected.length };
-    }
-    function decisionDraft(row) {
-      if (row.state !== "decision" || row.latest === null || !validVersionText(row.latest))
-        return void 0;
-      const range = row.range === null ? "the same major series" : row.range;
-      return [
-        `Assess the newer release ${row.latest} of ${row.name}.`,
-        `It is outside the declared range (${range}); decide whether to widen the range or stay pinned.`,
-        "If it is safe, update the owning file and the dependency inventory, then re-run the check. Do not install or change anything yet."
-      ].join(" ");
-    }
-
-    // packages/plugin-dependencies/src/client/wire.ts
-    var STATES = /* @__PURE__ */ new Set([
-      "current",
-      "update",
-      "decision",
-      "unpinned",
-      "installed",
-      "not-installed",
-      "needs-attention",
-      "could-not-check"
-    ]);
-    var GROUPS2 = /* @__PURE__ */ new Set(["bundled", "runtime", "engine"]);
-    var SHAPES = /* @__PURE__ */ new Set(["release", "commit", "fork", "range", "presence"]);
-    var CLASSES = /* @__PURE__ */ new Set(["script", "edit", "machine"]);
-    var COMMIT = /^[0-9a-f]{40}$/u;
+    // packages/plugin-dependencies/src/client/settings.ts
+    var FREQUENCIES = ["weekly", "biweekly", "monthly"];
     function isRecord(value) {
       return typeof value === "object" && value !== null && !Array.isArray(value);
     }
-    function stringValue(value) {
-      return typeof value === "string" ? value : void 0;
+    function isFrequency(value) {
+      return value === "weekly" || value === "biweekly" || value === "monthly";
     }
-    function nullableString(value) {
-      if (value === null) return null;
-      return stringValue(value);
-    }
-    function versionOrNull(value, shape, field) {
-      if (value === null) return null;
-      if (typeof value !== "string" || value.length > 100) return void 0;
-      if (shape === "commit") {
-        if (COMMIT.test(value)) return value;
-        return field === "target" && validTagText(value) ? value : void 0;
-      }
-      if (shape === "presence") return void 0;
-      return /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u.test(value) ? value : void 0;
-    }
-    function decodeLatest(value, shape) {
-      if (value === void 0 || value === null) return null;
-      if (typeof value !== "string" || value.length > 100) return void 0;
-      if (shape === "presence") return void 0;
-      if (shape === "commit") return COMMIT.test(value) || validTagText(value) ? value : void 0;
-      return /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u.test(value) ? value : void 0;
-    }
-    function decodePresence(value) {
-      if (value === null || value === void 0) return null;
-      if (!isRecord(value)) return void 0;
-      const state = value.state;
-      if (state !== "installed" && state !== "not-installed" && state !== "could-not-check")
-        return void 0;
-      const path = value.path === void 0 ? void 0 : stringValue(value.path);
-      if (value.path !== void 0 && path === void 0) return void 0;
-      const version = value.version === void 0 ? void 0 : stringValue(value.version);
-      if (value.version !== void 0 && version === void 0) return void 0;
-      const source = value.source === void 0 ? void 0 : stringValue(value.source);
-      if (value.source !== void 0 && source === void 0) return void 0;
-      const detail = value.detail === void 0 ? void 0 : stringValue(value.detail);
-      if (value.detail !== void 0 && detail === void 0) return void 0;
+    function readSettings(value) {
+      const record2 = isRecord(value) ? value : {};
+      const rawFrequency = record2.frequency;
+      const valid = isFrequency(rawFrequency);
+      const repositories = Array.isArray(record2.repositories) ? record2.repositories.filter((id) => typeof id === "string") : void 0;
+      const standaloneConfirmedFor = typeof record2.standaloneConfirmedFor === "string" && record2.standaloneConfirmedFor !== "" ? record2.standaloneConfirmedFor : void 0;
       return {
-        state,
-        ...path === void 0 ? {} : { path },
-        ...version === void 0 ? {} : { version },
-        ...source === void 0 ? {} : { source },
-        ...detail === void 0 ? {} : { detail }
+        frequency: valid ? rawFrequency : "weekly",
+        repositories,
+        standaloneConfirmedFor,
+        invalidFrequency: rawFrequency !== void 0 && !valid
       };
     }
-    function decodeRow(value) {
-      if (!isRecord(value)) return void 0;
-      const id = stringValue(value.id);
-      const name = stringValue(value.name);
-      const group = stringValue(value.group);
-      const shape = stringValue(value.shape);
-      const state = stringValue(value.state);
-      if (id === void 0 || name === void 0 || group === void 0 || shape === void 0 || state === void 0 || !GROUPS2.has(group) || !SHAPES.has(shape) || !STATES.has(state)) {
-        return void 0;
-      }
-      const rowShape = shape;
-      const current = versionOrNull(value.current, rowShape, "current");
-      const target = versionOrNull(value.target, rowShape, "target");
-      const latest = decodeLatest(value.latest, rowShape);
-      const releaseUrl = nullableString(value.releaseUrl);
-      if (current === void 0 || target === void 0 || latest === void 0 || releaseUrl === void 0) {
-        return void 0;
-      }
-      const usedBy = stringValue(value.usedBy);
-      const sourceLabel = stringValue(value.sourceLabel);
-      if (usedBy === void 0 || usedBy.trim() === "" || sourceLabel === void 0 || sourceLabel.trim() === "" || typeof value.latestPrerelease !== "boolean") {
-        return void 0;
-      }
-      if (releaseUrl !== null && !validHttpsUrl(releaseUrl)) return void 0;
-      const detail = stringValue(value.detail);
-      const risk = stringValue(value.risk);
-      const range = nullableString(value.range);
-      if (detail === void 0 || risk === void 0 || range === void 0) return void 0;
-      if (typeof value.releaseAvailable !== "boolean") return void 0;
-      if (!isRecord(value.owner) || typeof value.owner.document !== "string") return void 0;
-      if (!isRecord(value.update)) return void 0;
-      const updateClass = stringValue(value.update.class);
-      const command = stringValue(value.update.command);
-      if (updateClass === void 0 || !CLASSES.has(updateClass) || command === void 0)
-        return void 0;
-      if (!Array.isArray(value.update.followUp) || !value.update.followUp.every((entry) => typeof entry === "string")) {
-        return void 0;
-      }
-      const presence = decodePresence(value.presence);
-      if (presence === void 0) return void 0;
+    function gitRepositoryIds(repositories) {
+      return repositories.filter((repository) => repository.isGit).map((repository) => repository.id);
+    }
+    function initialSelection(repositories, configured) {
+      const gitIds = gitRepositoryIds(repositories);
+      if (configured === void 0) return gitIds;
+      const allowed = new Set(configured);
+      return gitIds.filter((id) => allowed.has(id));
+    }
+    function effectiveSelection(draft, repositories, configured) {
+      const gitIds = gitRepositoryIds(repositories);
+      if (draft.selected === null) return initialSelection(repositories, configured);
+      const allowed = new Set(draft.selected);
+      return gitIds.filter((id) => allowed.has(id));
+    }
+    function draftFromValues(value) {
+      return { frequency: readSettings(value).frequency, selected: null };
+    }
+    function toggleRepository(draft, value, repositories, id, checked) {
+      if (!repositories.some((repository) => repository.isGit && repository.id === id)) return draft;
+      const settings = readSettings(value);
+      const current = new Set(effectiveSelection(draft, repositories, settings.repositories));
+      if (checked) current.add(id);
+      else current.delete(id);
       return {
-        id,
-        name,
-        usedBy,
-        sourceLabel,
-        group,
-        shape: rowShape,
-        state,
-        current,
-        target,
-        latest,
-        latestPrerelease: value.latestPrerelease,
-        detail,
-        releaseAvailable: value.releaseAvailable,
-        releaseUrl,
-        ...typeof value.tag === "string" ? { tag: value.tag } : {},
-        presence,
-        range,
-        owner: {
-          document: value.owner.document,
-          ...typeof value.owner.field === "string" ? { field: value.owner.field } : {}
-        },
-        update: {
-          class: updateClass,
-          command,
-          followUp: value.update.followUp
-        },
-        risk
+        ...draft,
+        selected: gitRepositoryIds(repositories).filter((repoId) => current.has(repoId))
       };
     }
-    function decodePrevious(value) {
-      if (value === null || value === void 0) return null;
-      if (!isRecord(value) || typeof value.checkedAt !== "string" || !Array.isArray(value.rows)) {
-        return void 0;
-      }
-      const rows = [];
-      for (const entry of value.rows) {
-        const row = decodeRow(entry);
-        if (row === void 0) return void 0;
-        rows.push(row);
-      }
-      return { checkedAt: value.checkedAt, rows };
+    function clearSelection(draft) {
+      return { ...draft, selected: [] };
     }
-    function decodeSnapshot(value) {
-      if (!isRecord(value)) return void 0;
-      const checkedAt = nullableString(value.checkedAt);
-      const lastAttemptAt = nullableString(value.lastAttemptAt);
-      if (checkedAt === void 0 || lastAttemptAt === void 0) return void 0;
-      if (typeof value.lastAttemptFailed !== "boolean" || typeof value.degraded !== "boolean")
-        return void 0;
-      if (!Array.isArray(value.rows)) return void 0;
-      const rows = [];
-      for (const entry of value.rows) {
-        const row = decodeRow(entry);
-        if (row === void 0) return void 0;
-        rows.push(row);
-      }
-      const previous = decodePrevious(value.previous);
-      if (previous === void 0) return void 0;
-      return {
-        checkedAt,
-        lastAttemptAt,
-        lastAttemptFailed: value.lastAttemptFailed,
-        degraded: value.degraded,
-        rows,
-        previous
-      };
+    function sameIds(left, right) {
+      return left.length === right.length && left.every((id, index) => id === right[index]);
     }
-    function timestampText(iso) {
-      const parsed = new Date(iso);
-      if (Number.isNaN(parsed.getTime())) return "unknown time";
-      return parsed.toLocaleString(void 0, {
-        year: "numeric",
-        month: "short",
+    function sameSettings(draft, value, repositories) {
+      const settings = readSettings(value);
+      if (settings.invalidFrequency || draft.frequency !== settings.frequency) return false;
+      return sameIds(
+        effectiveSelection(draft, repositories, settings.repositories),
+        initialSelection(repositories, settings.repositories)
+      );
+    }
+    function buildSettingsOps(draft, value, repositories) {
+      const settings = readSettings(value);
+      const initial = initialSelection(repositories, settings.repositories);
+      const selection = effectiveSelection(draft, repositories, settings.repositories);
+      const ops = [];
+      if (settings.repositories === void 0 || !sameIds(selection, initial)) {
+        ops.push({ op: "set", path: ["repositories"], value: selection });
+      }
+      if (settings.invalidFrequency || draft.frequency !== settings.frequency) {
+        ops.push({ op: "set", path: ["frequency"], value: draft.frequency });
+      }
+      return ops;
+    }
+    function confirmStandaloneOps(confirmationId) {
+      return [{ op: "set", path: ["standaloneConfirmedFor"], value: confirmationId }];
+    }
+    function repositoryCountForm(count) {
+      const mod10 = count % 10;
+      const mod100 = count % 100;
+      if (mod10 === 1 && mod100 !== 11) return "one";
+      if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return "few";
+      return "many";
+    }
+    function formatLocalDateTime(value) {
+      if (typeof value !== "string" || value.trim() === "") return null;
+      const date = new Date(value);
+      if (Number.isNaN(date.getTime())) return null;
+      return new Intl.DateTimeFormat(void 0, {
+        weekday: "long",
         day: "numeric",
+        month: "long",
         hour: "2-digit",
         minute: "2-digit"
-      });
+      }).format(date);
+    }
+
+    // packages/plugin-dependencies/src/client/status.ts
+    var STATUS_PATH = "api/plugins/dsh-studio-dependencies/status";
+    function record(value, label) {
+      if (typeof value !== "object" || value === null || Array.isArray(value)) {
+        throw new Error(`Invalid dependencies status: ${label} must be an object.`);
+      }
+      return value;
+    }
+    function text(value, label) {
+      if (typeof value !== "string") {
+        throw new Error(`Invalid dependencies status: ${label} must be a string.`);
+      }
+      return value;
+    }
+    function nullableText(value, label) {
+      return value === null ? null : text(value, label);
+    }
+    function flag(value, label) {
+      if (typeof value !== "boolean") {
+        throw new Error(`Invalid dependencies status: ${label} must be a boolean.`);
+      }
+      return value;
+    }
+    function oneOf(value, allowed, label) {
+      if (typeof value !== "string" || !allowed.includes(value)) {
+        throw new Error(`Invalid dependencies status: ${label} has an unsupported value.`);
+      }
+      return value;
+    }
+    var PLACEMENT_STATUSES = ["configured", "unconfigured", "unknown"];
+    var PLACEMENT_MODES = ["cluster", "standalone", "blocked"];
+    var FREQUENCY_VALUES = ["weekly", "biweekly", "monthly"];
+    var ESCALATION_STATUSES = ["pending", "published", "blocked", "dismissed"];
+    function decodePlacement(value) {
+      const placement = record(value, "placement");
+      return {
+        status: oneOf(placement.status, PLACEMENT_STATUSES, "placement.status"),
+        mode: oneOf(placement.mode, PLACEMENT_MODES, "placement.mode"),
+        previouslyConfigured: flag(placement.previouslyConfigured, "placement.previouslyConfigured"),
+        confirmationRequired: flag(placement.confirmationRequired, "placement.confirmationRequired"),
+        confirmationId: nullableText(placement.confirmationId, "placement.confirmationId"),
+        providerAvailable: flag(placement.providerAvailable, "placement.providerAvailable"),
+        reason: nullableText(placement.reason, "placement.reason")
+      };
+    }
+    function decodeRepository(value, index) {
+      const prefix = `repositories[${String(index)}]`;
+      const repository = record(value, prefix);
+      return {
+        id: text(repository.id, `${prefix}.id`),
+        workspaceId: text(repository.workspaceId, `${prefix}.workspaceId`),
+        title: text(repository.title, `${prefix}.title`),
+        path: text(repository.path, `${prefix}.path`),
+        isGit: flag(repository.isGit, `${prefix}.isGit`),
+        selected: flag(repository.selected, `${prefix}.selected`)
+      };
+    }
+    function decodeEscalation(value, index) {
+      const prefix = `escalations[${String(index)}]`;
+      const escalation = record(value, prefix);
+      return {
+        key: text(escalation.key, `${prefix}.key`),
+        occurrenceAt: text(escalation.occurrenceAt, `${prefix}.occurrenceAt`),
+        repository: text(escalation.repository, `${prefix}.repository`),
+        cause: text(escalation.cause, `${prefix}.cause`),
+        status: oneOf(escalation.status, ESCALATION_STATUSES, `${prefix}.status`),
+        url: nullableText(escalation.url, `${prefix}.url`)
+      };
+    }
+    function decodeStatusPayload(value) {
+      const payload = record(value, "payload");
+      if (!Array.isArray(payload.repositories)) {
+        throw new Error("Invalid dependencies status: repositories must be an array.");
+      }
+      if (!Array.isArray(payload.escalations)) {
+        throw new Error("Invalid dependencies status: escalations must be an array.");
+      }
+      return {
+        placement: decodePlacement(payload.placement),
+        frequency: oneOf(payload.frequency, FREQUENCY_VALUES, "frequency"),
+        nextRunAt: nullableText(payload.nextRunAt, "nextRunAt"),
+        repositories: payload.repositories.map(decodeRepository),
+        escalations: payload.escalations.map(decodeEscalation)
+      };
+    }
+    async function fetchStatus(requester = fetch) {
+      const response = await requester(STATUS_PATH, { headers: { accept: "application/json" } });
+      if (!response.ok) {
+        throw new Error(`Dependencies status request failed (HTTP ${String(response.status)}).`);
+      }
+      return decodeStatusPayload(await response.json());
     }
 
     // packages/plugin-dependencies/src/client/page.tsx
     var import_jsx_runtime = require("react/jsx-runtime");
-    function presenceText(presence, t) {
-      if (presence.detail !== void 0) return presence.detail;
-      if (presence.state === "installed" && presence.version !== void 0) {
-        const source = presence.source === "external" ? t("env.runtimeExternal") : t("env.runtimeManaged");
-        return t("env.runtime", { version: presence.version, source });
+    var EN = {
+      title: "Dependencies",
+      lead: "Weekly checks of the selected repositories: prepares dependency updates with code adaptation, and suggests replacing bespoke implementations with maintained libraries.",
+      summary: "Choose local repositories and how often Dependencies prepares update PRs and replacement ideas.",
+      loading: "Loading settings\u2026",
+      unavailable: "The configuration form is not available. Reload the page and try again.",
+      readOnly: "The profile is read-only; these settings cannot be changed here.",
+      statusLoading: "Loading repository and placement status\u2026",
+      statusError: "Could not load the Dependencies status.",
+      retry: "Retry",
+      repositories: "Repositories",
+      clearAll: "Clear all",
+      "repos.empty": "No local repositories were found in the current Host.",
+      "repos.noGitGroup": "No Git",
+      "repo.git": "Git",
+      "repo.selected": "selected",
+      "repo.notSelected": "not selected",
+      "repo.notGit": "Not a Git repository \u2014 not included",
+      "repositoryCount.one": "{count} repository",
+      "repositoryCount.few": "{count} repositories",
+      "repositoryCount.many": "{count} repositories",
+      frequency: "Frequency",
+      frequencyHint: "Settings are configured separately on each PC. Every PC that can become leader has its own local copy of the task; after a trigger only the active leader receives the reminder.",
+      "frequency.weekly": "Weekly",
+      "frequency.biweekly": "Every two weeks",
+      "frequency.monthly": "Monthly",
+      "error.frequency": "The stored frequency is not valid. Choose a value and save.",
+      note: "Sessions run in the selected local Workspaces. Dependencies prepares update PRs with code adaptation itself; existing Renovate or Dependabot are reused if already configured.",
+      save: "Save",
+      saving: "Saving\u2026",
+      cancel: "Cancel",
+      saved: "Saved.",
+      saveFailed: "The Host refused the change. Check the values and try again.",
+      confirmFailed: "The Host refused the standalone confirmation. Try again.",
+      nextRun: "Next run: {time} (local PC time)",
+      "placement.clusterTitle": "Cluster",
+      "placement.clusterText": "The task is marked \u201Cleader only\u201D. The Remote agents service filters its reminder on follower PCs.",
+      "placement.standaloneTitle": "Standalone mode",
+      "placement.standaloneText": "The task runs locally on this PC. Settings and the task are stored separately on each PC.",
+      "placement.removedTitle": "Cluster setup removed",
+      "placement.removedText": "This PC was previously configured for a cluster, but the cluster setup has been removed. Dependencies tasks stay paused. Confirm standalone mode to run them locally again.",
+      "placement.confirm": "Confirm standalone mode",
+      "placement.confirming": "Confirming\u2026",
+      "placement.unknownTitle": "Placement status is unknown",
+      "placement.unknownText": "The cluster state could not be read. Dependencies tasks are paused until the state is readable.",
+      "placement.unavailableTitle": "Remote agents service unavailable",
+      "placement.unavailableText": "The cluster is configured but leader-only protection is unavailable. Dependencies tasks stay paused and no local fallback is created.",
+      "placement.blockedTitle": "Dependencies tasks are blocked",
+      "placement.blockedText": "Dependencies cannot schedule tasks in the current placement state.",
+      "placement.reason": "Reason: {reason}",
+      "placement.reason.providerUnavailable": "The automation placement service is unavailable while a cluster is configured.",
+      "placement.reason.removed": "The cluster setup was removed; confirm standalone mode for this removal.",
+      "placement.reason.unknown": "The cluster setup status is unknown.",
+      "escalations.title": "Escalations",
+      "escalations.status.pending": "Pending publication",
+      "escalations.status.blocked": "Publication blocked",
+      "escalations.status.published": "Published",
+      "escalations.status.dismissed": "Dismissed",
+      "escalations.occurrence": "Missed occurrence: {time}",
+      "escalations.key": "Incident: {key}"
+    };
+    var RU = {
+      title: "Dependencies",
+      lead: "\u0415\u0436\u0435\u043D\u0435\u0434\u0435\u043B\u044C\u043D\u043E \u043F\u0440\u043E\u0432\u0435\u0440\u044F\u0435\u0442 \u0432\u044B\u0431\u0440\u0430\u043D\u043D\u044B\u0435 \u0440\u0435\u043F\u043E\u0437\u0438\u0442\u043E\u0440\u0438\u0438: \u0433\u043E\u0442\u043E\u0432\u0438\u0442 \u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u044F \u0438 \u0430\u0434\u0430\u043F\u0442\u0438\u0440\u0443\u0435\u0442 \u043A\u043E\u0434, \u0430 \u0442\u0430\u043A\u0436\u0435 \u043F\u0440\u0435\u0434\u043B\u0430\u0433\u0430\u0435\u0442 \u0437\u0430\u043C\u0435\u043D\u0438\u0442\u044C \u0441\u0430\u043C\u043E\u043F\u0438\u0441\u043D\u044B\u0435 \u0440\u0435\u0448\u0435\u043D\u0438\u044F \u0433\u043E\u0442\u043E\u0432\u044B\u043C\u0438 \u0431\u0438\u0431\u043B\u0438\u043E\u0442\u0435\u043A\u0430\u043C\u0438.",
+      summary: "\u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0440\u0435\u043F\u043E\u0437\u0438\u0442\u043E\u0440\u0438\u0438 \u0438 \u0447\u0430\u0441\u0442\u043E\u0442\u0443, \u0441 \u043A\u043E\u0442\u043E\u0440\u043E\u0439 Dependencies \u0433\u043E\u0442\u043E\u0432\u0438\u0442 PR \u0441 \u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u044F\u043C\u0438 \u0438 \u0438\u0434\u0435\u0438 \u0437\u0430\u043C\u0435\u043D.",
+      loading: "\u0417\u0430\u0433\u0440\u0443\u0437\u043A\u0430 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043A\u2026",
+      unavailable: "\u0424\u043E\u0440\u043C\u0430 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043A \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u0430. \u041E\u0431\u043D\u043E\u0432\u0438\u0442\u0435 \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u0443 \u0438 \u043F\u043E\u043F\u0440\u043E\u0431\u0443\u0439\u0442\u0435 \u0441\u043D\u043E\u0432\u0430.",
+      readOnly: "\u041F\u0440\u043E\u0444\u0438\u043B\u044C \u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D \u0442\u043E\u043B\u044C\u043A\u043E \u0434\u043B\u044F \u0447\u0442\u0435\u043D\u0438\u044F; \u0438\u0437\u043C\u0435\u043D\u0438\u0442\u044C \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438 \u0437\u0434\u0435\u0441\u044C \u043D\u0435\u043B\u044C\u0437\u044F.",
+      statusLoading: "\u0417\u0430\u0433\u0440\u0443\u0437\u043A\u0430 \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u044F \u0440\u0435\u043F\u043E\u0437\u0438\u0442\u043E\u0440\u0438\u0435\u0432 \u0438 \u0440\u0430\u0437\u043C\u0435\u0449\u0435\u043D\u0438\u044F\u2026",
+      statusError: "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0437\u0430\u0433\u0440\u0443\u0437\u0438\u0442\u044C \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0435 Dependencies.",
+      retry: "\u041F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u044C",
+      repositories: "\u0420\u0435\u043F\u043E\u0437\u0438\u0442\u043E\u0440\u0438\u0438",
+      clearAll: "\u0421\u043D\u044F\u0442\u044C \u0432\u0441\u0435",
+      "repos.empty": "\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0440\u0435\u043F\u043E\u0437\u0438\u0442\u043E\u0440\u0438\u0438 \u0432 \u0442\u0435\u043A\u0443\u0449\u0435\u043C Host \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u044B.",
+      "repos.noGitGroup": "\u0411\u0435\u0437 Git",
+      "repo.git": "Git",
+      "repo.selected": "\u0432\u044B\u0431\u0440\u0430\u043D",
+      "repo.notSelected": "\u043D\u0435 \u0432\u044B\u0431\u0440\u0430\u043D",
+      "repo.notGit": "\u041D\u0435 Git-\u0440\u0435\u043F\u043E\u0437\u0438\u0442\u043E\u0440\u0438\u0439 \u2014 \u043D\u0435 \u0443\u0447\u0430\u0441\u0442\u0432\u0443\u0435\u0442",
+      "repositoryCount.one": "{count} \u0440\u0435\u043F\u043E\u0437\u0438\u0442\u043E\u0440\u0438\u0439",
+      "repositoryCount.few": "{count} \u0440\u0435\u043F\u043E\u0437\u0438\u0442\u043E\u0440\u0438\u044F",
+      "repositoryCount.many": "{count} \u0440\u0435\u043F\u043E\u0437\u0438\u0442\u043E\u0440\u0438\u0435\u0432",
+      frequency: "\u0427\u0430\u0441\u0442\u043E\u0442\u0430",
+      frequencyHint: "\u041D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0430 \u0432\u044B\u043F\u043E\u043B\u043D\u044F\u0435\u0442\u0441\u044F \u043E\u0442\u0434\u0435\u043B\u044C\u043D\u043E \u043D\u0430 \u043A\u0430\u0436\u0434\u043E\u043C \u041F\u041A. \u041D\u0430 \u043A\u0430\u0436\u0434\u043E\u043C \u041F\u041A, \u043A\u043E\u0442\u043E\u0440\u044B\u0439 \u043C\u043E\u0436\u0435\u0442 \u0441\u0442\u0430\u0442\u044C \u043B\u0438\u0434\u0435\u0440\u043E\u043C, \u0441\u043E\u0437\u0434\u0430\u0451\u0442\u0441\u044F \u0441\u0432\u043E\u044F \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u0430\u044F \u043A\u043E\u043F\u0438\u044F \u0437\u0430\u0434\u0430\u0447\u0438; \u043F\u043E\u0441\u043B\u0435 \u0441\u0440\u0430\u0431\u0430\u0442\u044B\u0432\u0430\u043D\u0438\u044F \u043D\u0430\u043F\u043E\u043C\u0438\u043D\u0430\u043D\u0438\u0435 \u043F\u043E\u043B\u0443\u0447\u0430\u0435\u0442 \u0442\u043E\u043B\u044C\u043A\u043E \u0434\u0435\u0439\u0441\u0442\u0432\u0443\u044E\u0449\u0438\u0439 \u043B\u0438\u0434\u0435\u0440.",
+      "frequency.weekly": "\u0420\u0430\u0437 \u0432 \u043D\u0435\u0434\u0435\u043B\u044E",
+      "frequency.biweekly": "\u0420\u0430\u0437 \u0432 \u0434\u0432\u0435 \u043D\u0435\u0434\u0435\u043B\u0438",
+      "frequency.monthly": "\u0420\u0430\u0437 \u0432 \u043C\u0435\u0441\u044F\u0446",
+      "error.frequency": "\u0421\u043E\u0445\u0440\u0430\u043D\u0451\u043D\u043D\u0430\u044F \u0447\u0430\u0441\u0442\u043E\u0442\u0430 \u043D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u0430. \u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u0437\u043D\u0430\u0447\u0435\u043D\u0438\u0435 \u0438 \u0441\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u0435.",
+      note: "\u0421\u0435\u0441\u0441\u0438\u0438 \u0437\u0430\u043F\u0443\u0441\u043A\u0430\u044E\u0442\u0441\u044F \u0432 \u0432\u044B\u0431\u0440\u0430\u043D\u043D\u044B\u0445 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0445 Workspace. Dependencies \u0441\u0430\u043C \u0433\u043E\u0442\u043E\u0432\u0438\u0442 PR \u0441 \u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u044F\u043C\u0438 \u0438 \u0430\u0434\u0430\u043F\u0442\u0430\u0446\u0438\u0435\u0439 \u043A\u043E\u0434\u0430; \u0441\u0443\u0449\u0435\u0441\u0442\u0432\u0443\u044E\u0449\u0438\u0435 Renovate \u0438\u043B\u0438 Dependabot \u0438\u0441\u043F\u043E\u043B\u044C\u0437\u0443\u044E\u0442\u0441\u044F, \u0435\u0441\u043B\u0438 \u0443\u0436\u0435 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043D\u044B.",
+      save: "\u0421\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C",
+      saving: "\u0421\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u0438\u0435\u2026",
+      cancel: "\u041E\u0442\u043C\u0435\u043D\u0430",
+      saved: "\u0421\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u043E.",
+      saveFailed: "Host \u043E\u0442\u043A\u043B\u043E\u043D\u0438\u043B \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u0435. \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u0437\u043D\u0430\u0447\u0435\u043D\u0438\u044F \u0438 \u043F\u043E\u043F\u0440\u043E\u0431\u0443\u0439\u0442\u0435 \u0441\u043D\u043E\u0432\u0430.",
+      confirmFailed: "Host \u043E\u0442\u043A\u043B\u043E\u043D\u0438\u043B \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u0435 \u0430\u0432\u0442\u043E\u043D\u043E\u043C\u043D\u043E\u0433\u043E \u0440\u0435\u0436\u0438\u043C\u0430. \u041F\u043E\u043F\u0440\u043E\u0431\u0443\u0439\u0442\u0435 \u0441\u043D\u043E\u0432\u0430.",
+      nextRun: "\u0421\u043B\u0435\u0434\u0443\u044E\u0449\u0438\u0439 \u0437\u0430\u043F\u0443\u0441\u043A: {time} (\u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0435 \u0432\u0440\u0435\u043C\u044F \u041F\u041A)",
+      "placement.clusterTitle": "\u041A\u043B\u0430\u0441\u0442\u0435\u0440",
+      "placement.clusterText": "\u0417\u0430\u0434\u0430\u0447\u0430 \u043F\u043E\u043C\u0435\u0447\u0435\u043D\u0430 \xAB\u0442\u043E\u043B\u044C\u043A\u043E \u043D\u0430 \u043B\u0438\u0434\u0435\u0440\u0435\xBB. \u0421\u0435\u0440\u0432\u0438\u0441 Remote agents \u043E\u0442\u0444\u0438\u043B\u044C\u0442\u0440\u0443\u0435\u0442 \u0435\u0451 \u043D\u0430\u043F\u043E\u043C\u0438\u043D\u0430\u043D\u0438\u0435 \u043D\u0430 \u0432\u0435\u0434\u043E\u043C\u044B\u0445 \u041F\u041A.",
+      "placement.standaloneTitle": "\u0410\u0432\u0442\u043E\u043D\u043E\u043C\u043D\u044B\u0439 \u0440\u0435\u0436\u0438\u043C",
+      "placement.standaloneText": "\u0417\u0430\u0434\u0430\u0447\u0430 \u0432\u044B\u043F\u043E\u043B\u043D\u044F\u0435\u0442\u0441\u044F \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E \u043D\u0430 \u044D\u0442\u043E\u043C \u041F\u041A. \u041D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438 \u0438 \u0437\u0430\u0434\u0430\u0447\u0430 \u0445\u0440\u0430\u043D\u044F\u0442\u0441\u044F \u043E\u0442\u0434\u0435\u043B\u044C\u043D\u043E \u043D\u0430 \u043A\u0430\u0436\u0434\u043E\u043C \u041F\u041A.",
+      "placement.removedTitle": "\u041D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0430 \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0430 \u0443\u0434\u0430\u043B\u0435\u043D\u0430",
+      "placement.removedText": "\u041D\u0430 \u044D\u0442\u043E\u043C \u041F\u041A \u0440\u0430\u043D\u0435\u0435 \u0431\u044B\u043B \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043D \u043A\u043B\u0430\u0441\u0442\u0435\u0440, \u043D\u043E \u0435\u0433\u043E \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0430 \u0443\u0434\u0430\u043B\u0435\u043D\u0430. \u0417\u0430\u0434\u0430\u0447\u0438 Dependencies \u043F\u0440\u0438\u043E\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u044B. \u041F\u043E\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u0435 \u0430\u0432\u0442\u043E\u043D\u043E\u043C\u043D\u044B\u0439 \u0440\u0435\u0436\u0438\u043C, \u0447\u0442\u043E\u0431\u044B \u0441\u043D\u043E\u0432\u0430 \u0437\u0430\u043F\u0443\u0441\u043A\u0430\u0442\u044C \u0438\u0445 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E.",
+      "placement.confirm": "\u041F\u043E\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u044C \u0430\u0432\u0442\u043E\u043D\u043E\u043C\u043D\u044B\u0439 \u0440\u0435\u0436\u0438\u043C",
+      "placement.confirming": "\u041F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u0435\u2026",
+      "placement.unknownTitle": "\u0421\u0442\u0430\u0442\u0443\u0441 \u0440\u0430\u0437\u043C\u0435\u0449\u0435\u043D\u0438\u044F \u043D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u0435\u043D",
+      "placement.unknownText": "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u0440\u043E\u0447\u0438\u0442\u0430\u0442\u044C \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0435 \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0430. \u0417\u0430\u0434\u0430\u0447\u0438 Dependencies \u043F\u0440\u0438\u043E\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u044B \u0434\u043E \u0432\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u044F \u0434\u0430\u043D\u043D\u044B\u0445.",
+      "placement.unavailableTitle": "\u0421\u0435\u0440\u0432\u0438\u0441 Remote agents \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D",
+      "placement.unavailableText": "\u041A\u043B\u0430\u0441\u0442\u0435\u0440 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043D, \u043D\u043E \u0437\u0430\u0449\u0438\u0442\u0430 \xAB\u0442\u043E\u043B\u044C\u043A\u043E \u043D\u0430 \u043B\u0438\u0434\u0435\u0440\u0435\xBB \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u0430. \u0417\u0430\u0434\u0430\u0447\u0438 Dependencies \u043E\u0441\u0442\u0430\u044E\u0442\u0441\u044F \u043F\u0440\u0438\u043E\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u043D\u044B\u043C\u0438, \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0439 \u0440\u0435\u0437\u0435\u0440\u0432 \u043D\u0435 \u0441\u043E\u0437\u0434\u0430\u0451\u0442\u0441\u044F.",
+      "placement.blockedTitle": "\u0417\u0430\u0434\u0430\u0447\u0438 Dependencies \u0437\u0430\u0431\u043B\u043E\u043A\u0438\u0440\u043E\u0432\u0430\u043D\u044B",
+      "placement.blockedText": "Dependencies \u043D\u0435 \u043C\u043E\u0436\u0435\u0442 \u0437\u0430\u043F\u043B\u0430\u043D\u0438\u0440\u043E\u0432\u0430\u0442\u044C \u0437\u0430\u0434\u0430\u0447\u0438 \u0432 \u0442\u0435\u043A\u0443\u0449\u0435\u043C \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0438 \u0440\u0430\u0437\u043C\u0435\u0449\u0435\u043D\u0438\u044F.",
+      "placement.reason": "\u041F\u0440\u0438\u0447\u0438\u043D\u0430: {reason}",
+      "placement.reason.providerUnavailable": "\u0421\u0435\u0440\u0432\u0438\u0441 automation placement \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D \u043F\u0440\u0438 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043D\u043D\u043E\u043C \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0435.",
+      "placement.reason.removed": "\u041D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0430 \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0430 \u0443\u0434\u0430\u043B\u0435\u043D\u0430; \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u0435 \u0430\u0432\u0442\u043E\u043D\u043E\u043C\u043D\u044B\u0439 \u0440\u0435\u0436\u0438\u043C \u0434\u043B\u044F \u044D\u0442\u043E\u0433\u043E \u0443\u0434\u0430\u043B\u0435\u043D\u0438\u044F.",
+      "placement.reason.unknown": "\u0421\u0442\u0430\u0442\u0443\u0441 \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438 \u043A\u043B\u0430\u0441\u0442\u0435\u0440\u0430 \u043D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u0435\u043D.",
+      "escalations.title": "\u042D\u0441\u043A\u0430\u043B\u0430\u0446\u0438\u0438",
+      "escalations.status.pending": "\u041E\u0436\u0438\u0434\u0430\u0435\u0442 \u043F\u0443\u0431\u043B\u0438\u043A\u0430\u0446\u0438\u0438",
+      "escalations.status.blocked": "\u041F\u0443\u0431\u043B\u0438\u043A\u0430\u0446\u0438\u044F \u0437\u0430\u0431\u043B\u043E\u043A\u0438\u0440\u043E\u0432\u0430\u043D\u0430",
+      "escalations.status.published": "\u041E\u043F\u0443\u0431\u043B\u0438\u043A\u043E\u0432\u0430\u043D\u043E",
+      "escalations.status.dismissed": "\u041E\u0442\u043A\u043B\u043E\u043D\u0435\u043D\u043E",
+      "escalations.occurrence": "\u041F\u0440\u043E\u043F\u0443\u0449\u0435\u043D\u043D\u044B\u0439 \u0437\u0430\u043F\u0443\u0441\u043A: {time}",
+      "escalations.key": "\u0418\u043D\u0446\u0438\u0434\u0435\u043D\u0442: {key}"
+    };
+    var CSS = `
+    .dsh-deps-settings { display: flex; flex-direction: column; gap: 18px; max-width: 700px; color: var(--dsw-alias-label-primary); font-size: 13px; }
+    .dsh-deps-settings__banner { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 9px 12px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 9px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 1.45; }
+    .dsh-deps-settings__banner strong { color: var(--dsw-alias-label-primary); font-weight: 600; }
+    .dsh-deps-settings__banner--warn { border-color: var(--dsw-alias-state-warn-primary); color: var(--dsw-alias-state-warn-label); }
+    .dsh-deps-settings__banner--warn strong { color: inherit; }
+    .dsh-deps-settings__banner--error { border-color: var(--dsw-alias-state-error-primary); color: var(--dsw-alias-state-error-primary); }
+    .dsh-deps-settings__banner--error strong { color: inherit; }
+    .dsh-deps-settings__bannermeta { flex: 1 0 100%; color: inherit; }
+    .dsh-deps-settings__card { overflow: hidden; border: 1px solid var(--dsw-alias-border-l1); border-radius: 10px; background: var(--dsw-alias-bg-layer-1); }
+    .dsh-deps-settings__cardhead { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border-bottom: 1px solid var(--dsw-alias-border-l1); }
+    .dsh-deps-settings__cardtitle { margin: 0; font-size: 13px; font-weight: 600; }
+    .dsh-deps-settings__linkbutton { padding: 0; border: 0; background: none; color: var(--dsw-alias-link); font: inherit; cursor: pointer; }
+    .dsh-deps-settings__linkbutton:disabled { opacity: .5; cursor: not-allowed; }
+    .dsh-deps-settings__grouphead { padding: 10px 14px 4px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-tertiary); font-size: 11px; letter-spacing: .02em; }
+    .dsh-deps-settings__repo { display: flex; align-items: flex-start; gap: 11px; padding: 11px 14px; border-bottom: 1px solid var(--dsw-alias-border-l2); cursor: pointer; }
+    .dsh-deps-settings__repo:last-child { border-bottom: 0; }
+    .dsh-deps-settings__repo[data-disabled="true"] { opacity: .55; cursor: not-allowed; }
+    .dsh-deps-settings__checkbox { width: 15px; height: 15px; margin: 2px 0 0; flex: none; accent-color: var(--dsw-alias-brand-primary); }
+    .dsh-deps-settings__repotext { display: flex; flex-direction: column; min-width: 0; }
+    .dsh-deps-settings__reponame { font-weight: 600; margin-bottom: 3px; }
+    .dsh-deps-settings__repometa { color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 1.45; word-break: break-word; }
+    .dsh-deps-settings__empty { margin: 0; padding: 12px 14px; color: var(--dsw-alias-label-secondary); font-size: 12px; }
+    .dsh-deps-settings__schedule { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 20px; padding: 14px; }
+    .dsh-deps-settings__scheduletext { min-width: 0; flex: 1 1 280px; }
+    .dsh-deps-settings__label { display: block; margin-bottom: 4px; font-weight: 600; }
+    .dsh-deps-settings__hint { margin: 0; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 1.45; }
+    .dsh-deps-settings__select { min-width: 180px; max-width: 100%; min-height: 34px; padding: 0 9px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font: inherit; }
+    .dsh-deps-settings__select:disabled { opacity: .6; cursor: not-allowed; }
+    .dsh-deps-settings__scheduleerror { padding: 0 14px 12px; }
+    .dsh-deps-settings__note { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 1.5; }
+    .dsh-deps-settings__error { margin: 0; color: var(--dsw-alias-state-error-primary); font-size: 12px; }
+    .dsh-deps-settings__ok { margin: 0; color: var(--dsw-alias-state-success-primary); font-size: 12px; }
+    .dsh-deps-settings__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; padding-top: 4px; }
+    .dsh-deps-settings__button { min-height: 34px; padding: 0 14px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); font: inherit; cursor: pointer; }
+    .dsh-deps-settings__button:disabled { opacity: .5; cursor: not-allowed; }
+    .dsh-deps-settings__button--primary { border-color: transparent; background: var(--dsw-alias-label-primary); color: var(--dsw-alias-bg-base); font-weight: 600; }
+    .dsh-deps-settings__button--ghost { border-color: transparent; background: transparent; color: var(--dsw-alias-label-secondary); }
+    .dsh-deps-settings__button:hover:not(:disabled) { filter: brightness(1.08); }
+    .dsh-deps-settings__next { margin-left: 4px; color: var(--dsw-alias-label-tertiary); font-size: 12px; }
+    .dsh-deps-settings__escalations { margin: 0; padding: 0; list-style: none; }
+    .dsh-deps-settings__escalation { padding: 11px 14px; border-bottom: 1px solid var(--dsw-alias-border-l2); }
+    .dsh-deps-settings__escalation:last-child { border-bottom: 0; }
+    .dsh-deps-settings__escalationhead { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+    .dsh-deps-settings__escalationrepo { font-weight: 600; }
+    .dsh-deps-settings__badge { color: var(--dsw-alias-label-tertiary); font-size: 11px; }
+    .dsh-deps-settings__escalationcause { margin: 4px 0 0; color: var(--dsw-alias-label-secondary); line-height: 1.45; }
+    .dsh-deps-settings__escalationmeta { margin: 3px 0 0; color: var(--dsw-alias-label-tertiary); font-size: 12px; word-break: break-word; }
+    .dsh-deps-settings__link { display: inline-block; margin-top: 5px; color: var(--dsw-alias-link); font-size: 12px; word-break: break-all; }
+    .dsh-deps-settings__button:focus-visible, .dsh-deps-settings__linkbutton:focus-visible, .dsh-deps-settings__link:focus-visible, .dsh-deps-settings__select:focus-visible, .dsh-deps-settings__checkbox:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 1px; }
+    `;
+    var fallbackTranslate = (key) => EN[key] ?? key;
+    function placementView(placement) {
+      if (placement.status === "unknown") return "unknown";
+      if (placement.status === "configured") {
+        if (!placement.providerAvailable) return "unavailable";
+        if (placement.mode === "blocked") return "blocked";
+        return "cluster";
       }
-      if (presence.state === "installed") {
-        return presence.path === void 0 ? t("presence.installed") : t("presence.installedAt", { path: presence.path });
-      }
-      if (presence.state === "not-installed") return t("presence.notInstalled");
-      return t("presence.unknown");
+      if (placement.previouslyConfigured && placement.confirmationRequired) return "removed";
+      if (placement.mode === "blocked") return "blocked";
+      return "standalone";
     }
-    function nonSelectableReason(row, t) {
-      switch (row.state) {
-        case "current":
-          return t("reason.current");
-        case "decision":
-          return t("reason.decision");
-        case "could-not-check":
-          return t("reason.unknown");
-        case "unpinned":
-          return t("reason.unpinned");
-        case "not-installed":
-          return t("reason.notInstalled");
-        case "needs-attention":
-          return t("reason.needsAttention");
-        default:
-          return t("reason.notSelectable");
+    var KNOWN_PLACEMENT_REASONS = {
+      "automation placement service is unavailable while a cluster is configured": "placement.reason.providerUnavailable",
+      "cluster setup was removed; confirm standalone mode for this removal": "placement.reason.removed",
+      "cluster setup status is unknown": "placement.reason.unknown"
+    };
+    function PlacementBanner(props) {
+      const { placement, t } = props;
+      const view = placementView(placement);
+      const placementReasonKey = placement.reason === null ? void 0 : KNOWN_PLACEMENT_REASONS[placement.reason];
+      const reason = placement.reason !== null && placement.reason.trim() !== "" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-deps-settings__bannermeta", children: t("placement.reason", {
+        reason: placementReasonKey === void 0 ? placement.reason : t(placementReasonKey)
+      }) }) : null;
+      if (view === "cluster" || view === "standalone") {
+        const title2 = view === "cluster" ? "placement.clusterTitle" : "placement.standaloneTitle";
+        const text3 = view === "cluster" ? "placement.clusterText" : "placement.standaloneText";
+        return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps-settings__banner", role: "status", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: t(title2) }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: t(text3) })
+        ] });
       }
-    }
-    function displayCurrent(row) {
-      if (row.current === null) return "";
-      return row.shape === "commit" ? shortCommit(row.current) : row.current;
-    }
-    function envSubline(row, t) {
-      if (row.shape === "range") {
-        return `${t("env.running", { version: row.current ?? "" })} \xB7 ${t("env.window", {
-          range: row.range ?? ""
-        })}`;
-      }
-      const presence = row.presence;
-      if (presence?.detail !== void 0) {
-        if (presence.state === "installed" && presence.version !== void 0) {
-          const source = presence.source === "external" ? t("env.runtimeExternal") : t("env.runtimeManaged");
-          const warning = presence.detail.includes("Update warning:") ? ` \xB7 ${t("env.runtimeWarning")}` : "";
-          return `${t("env.runtime", { version: presence.version, source })}${warning}`;
-        }
-        return presence.detail;
-      }
-      if (presence?.state === "installed" && presence.version !== void 0) {
-        const source = presence.source === "external" ? t("env.runtimeExternal") : t("env.runtimeManaged");
-        return t("env.runtime", { version: presence.version, source });
-      }
-      if (presence?.state === "installed") {
-        return presence.path === void 0 ? t("env.presenceFound") : t("env.presencePath", { path: presence.path });
-      }
-      const state = presence?.state ?? row.state;
-      if (state === "not-installed") return t("env.presenceAbsent");
-      if (state === "could-not-check") return t("env.presenceUnknown");
-      return t("env.presenceFound");
-    }
-    function StateWord(props) {
-      return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: `dsh-deps-stateword dsh-deps-stateword-${props.row.state}`, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("i", { className: "dsh-deps-dot", "aria-hidden": "true" }),
-        props.t(STATE_LABEL[props.row.state])
-      ] });
-    }
-    function RowDetail(props) {
-      const { row, t } = props;
-      const command = refreshCommand(row);
-      const followUps = followUpsFor(row);
-      return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps-detail", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("dl", { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: t("detail.result") }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: row.detail }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: t("detail.usedBy") }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: row.usedBy }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: t("detail.owner") }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("dd", { children: [
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: row.owner.document }),
-            row.owner.field === void 0 ? null : ` \u2014 ${row.owner.field}`
-          ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: t("detail.package") }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: row.sourceLabel }) }),
-          row.presence === null ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: t("detail.presence") }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: presenceText(row.presence, t) })
-          ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: t("detail.refresh") }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("dd", { children: [
-            command === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: t("detail.refreshUnavailable") }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: command }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-deps-updateclass", children: [
-              " (",
-              t(`class.${row.update.class}`),
-              ")"
-            ] })
-          ] }),
-          followUps.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: t("detail.followUp") }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("ul", { children: followUps.map((step) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("li", { children: refreshStep(row, step) }, step)) }) })
-          ] }),
-          row.releaseUrl !== null && validHttpsUrl(row.releaseUrl) ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: t("detail.release") }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("a", { href: row.releaseUrl, target: "_blank", rel: "noreferrer noopener", children: row.releaseUrl }) })
-          ] }) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: t("detail.risk") }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: row.risk })
-        ] }),
-        row.latestPrerelease ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-detailnote", children: t("row.preTitle") }) : null,
-        isTableRow(row) && !isSelectable(row) ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-detailreason", children: nonSelectableReason(row, t) }) : null,
-        row.state === "decision" && row.shape === "release" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps-assess", children: [
+      if (view === "removed") {
+        return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps-settings__banner dsh-deps-settings__banner--warn", role: "status", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: t("placement.removedTitle") }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: t("placement.removedText") }),
+          reason,
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-            import_dsh_client_ui_primitives.Button,
+            "button",
             {
               type: "button",
-              variant: "outline",
-              size: "sm",
-              disabled: !props.availability.available,
-              onClick: (event) => {
-                props.onAssess(event.currentTarget);
+              className: "dsh-deps-settings__button",
+              disabled: props.disabled || placement.confirmationId === null,
+              onClick: props.onConfirm,
+              children: props.confirming ? t("placement.confirming") : t("placement.confirm")
+            }
+          )
+        ] });
+      }
+      const title = view === "unknown" ? "placement.unknownTitle" : view === "unavailable" ? "placement.unavailableTitle" : "placement.blockedTitle";
+      const text2 = view === "unknown" ? "placement.unknownText" : view === "unavailable" ? "placement.unavailableText" : "placement.blockedText";
+      return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps-settings__banner dsh-deps-settings__banner--error", role: "alert", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: t(title) }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: t(text2) }),
+        reason
+      ] });
+    }
+    function EscalationsCard(props) {
+      const visible = props.escalations.filter((escalation) => escalation.status !== "dismissed");
+      if (visible.length === 0) return null;
+      return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "dsh-deps-settings__card", "aria-labelledby": props.titleId, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "dsh-deps-settings__cardhead", children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", { id: props.titleId, className: "dsh-deps-settings__cardtitle", children: props.t("escalations.title") }) }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("ul", { className: "dsh-deps-settings__escalations", children: visible.map((escalation) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+          "li",
+          {
+            className: "dsh-deps-settings__escalation",
+            "data-status": escalation.status,
+            children: [
+              /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps-settings__escalationhead", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-deps-settings__escalationrepo", children: escalation.repository }),
+                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-deps-settings__badge", children: props.t(`escalations.status.${escalation.status}`) })
+              ] }),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-settings__escalationcause", children: escalation.cause }),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-settings__escalationmeta", children: props.t("escalations.occurrence", {
+                time: formatLocalDateTime(escalation.occurrenceAt) ?? escalation.occurrenceAt
+              }) }),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-settings__escalationmeta", children: props.t("escalations.key", { key: escalation.key }) }),
+              escalation.url !== null && escalation.url !== "" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                "a",
+                {
+                  className: "dsh-deps-settings__link",
+                  href: escalation.url,
+                  target: "_blank",
+                  rel: "noreferrer",
+                  children: escalation.url
+                }
+              ) : null
+            ]
+          },
+          escalation.key
+        )) })
+      ] });
+    }
+    function DependenciesSettingsPage(props) {
+      const t = props.t ?? fallbackTranslate;
+      const form = props.form;
+      const state = form?.state;
+      const stableRevision = state?.revision;
+      const stableStatus = state?.status;
+      const [draft, setDraft] = (0, import_react.useState)(() => draftFromValues(state?.value));
+      const [statusState, setStatusState] = (0, import_react.useState)({ phase: "loading" });
+      const [reloadToken, setReloadToken] = (0, import_react.useState)(0);
+      const [saving, setSaving] = (0, import_react.useState)(false);
+      const [confirming, setConfirming] = (0, import_react.useState)(false);
+      const [saved, setSaved] = (0, import_react.useState)(false);
+      const [failed, setFailed] = (0, import_react.useState)(false);
+      const [confirmFailed, setConfirmFailed] = (0, import_react.useState)(false);
+      const lastSyncKey = (0, import_react.useRef)(/* @__PURE__ */ Symbol("initial"));
+      const edited = (0, import_react.useRef)(false);
+      const id = (0, import_react.useId)();
+      (0, import_react.useEffect)(() => {
+        if (stableStatus !== "ready") return;
+        const key = `${stableStatus}:${String(stableRevision)}`;
+        if (lastSyncKey.current === key) return;
+        lastSyncKey.current = key;
+        if (!edited.current) setDraft(draftFromValues(state?.value));
+        setFailed(false);
+        setConfirmFailed(false);
+      }, [stableRevision, stableStatus]);
+      (0, import_react.useEffect)(() => {
+        if (props.view === "summary") return;
+        let cancelled = false;
+        setStatusState((current) => current.phase === "ready" ? current : { phase: "loading" });
+        void fetchStatus().then(
+          (data) => {
+            if (!cancelled) setStatusState({ phase: "ready", data });
+          },
+          (error) => {
+            if (!cancelled) {
+              setStatusState({
+                phase: "error",
+                message: error instanceof Error ? error.message : String(error)
+              });
+            }
+          }
+        );
+        return () => {
+          cancelled = true;
+        };
+      }, [reloadToken, props.view]);
+      if (props.view === "summary") return t("summary");
+      if (form === void 0 || state === void 0 || form.mutate === void 0) {
+        return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps-settings", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("style", { children: CSS }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-settings__note", role: "status", children: t("unavailable") })
+        ] });
+      }
+      if (stableStatus === "loading") {
+        return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps-settings", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("style", { children: CSS }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-settings__note", role: "status", children: t("loading") })
+        ] });
+      }
+      if (stableStatus === "unavailable") {
+        return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps-settings", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("style", { children: CSS }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-settings__note", role: "status", children: t("unavailable") })
+        ] });
+      }
+      if (statusState.phase === "loading") {
+        return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps-settings", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("style", { children: CSS }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-settings__note", role: "status", children: t("statusLoading") })
+        ] });
+      }
+      if (statusState.phase === "error") {
+        return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps-settings", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("style", { children: CSS }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps-settings__banner dsh-deps-settings__banner--error", role: "alert", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: t("statusError") }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: statusState.message })
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "dsh-deps-settings__actions", children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            "button",
+            {
+              type: "button",
+              className: "dsh-deps-settings__button",
+              onClick: () => {
+                setReloadToken((token) => token + 1);
               },
-              children: t("row.assess")
+              children: t("retry")
+            }
+          ) })
+        ] });
+      }
+      const repositories = statusState.data.repositories;
+      const settings = readSettings(state.value);
+      const selected = effectiveSelection(draft, repositories, settings.repositories);
+      const selectedSet = new Set(selected);
+      const writable = state.writable !== false;
+      const disabled = saving || confirming || !writable;
+      const dirty = !sameSettings(draft, state.value, repositories);
+      const invalidFrequency = settings.invalidFrequency && draft.frequency === settings.frequency;
+      const nextRun = formatLocalDateTime(statusState.data.nextRunAt);
+      const freqId = `${id}-frequency`;
+      const frequencyErrorId = `${freqId}-error`;
+      const frequencyHintId = `${freqId}-hint`;
+      const repositoriesTitleId = `${id}-repositories-title`;
+      const escalationsTitleId = `${id}-escalations-title`;
+      const gitRepositories = repositories.filter((repository) => repository.isGit);
+      const nonGitRepositories = repositories.filter((repository) => !repository.isGit);
+      const groups = [];
+      for (const repository of gitRepositories) {
+        const key = repository.workspaceId !== "" ? repository.workspaceId : repository.title;
+        const group = groups.find((entry) => entry.workspaceId === key);
+        if (group === void 0) {
+          groups.push({
+            workspaceId: key,
+            title: repository.title,
+            repositories: [repository]
+          });
+        } else {
+          group.repositories.push(repository);
+        }
+      }
+      const mutate = form.mutate;
+      const save = async () => {
+        const ops = buildSettingsOps(draft, state.value, repositories);
+        if (ops.length === 0) return;
+        setSaving(true);
+        setSaved(false);
+        setFailed(false);
+        setConfirmFailed(false);
+        try {
+          const accepted = await mutate(ops, state.revision);
+          if (accepted === true) {
+            edited.current = false;
+            setSaved(true);
+            setReloadToken((token) => token + 1);
+          } else {
+            setFailed(true);
+          }
+        } catch {
+          setFailed(true);
+        } finally {
+          setSaving(false);
+        }
+      };
+      const confirmStandalone = async () => {
+        const confirmationId = statusState.data.placement.confirmationId;
+        if (confirmationId === null) return;
+        setConfirming(true);
+        setSaved(false);
+        setFailed(false);
+        setConfirmFailed(false);
+        try {
+          const accepted = await mutate(confirmStandaloneOps(confirmationId), state.revision);
+          if (accepted === true) {
+            setReloadToken((token) => token + 1);
+          } else {
+            setConfirmFailed(true);
+          }
+        } catch {
+          setConfirmFailed(true);
+        } finally {
+          setConfirming(false);
+        }
+      };
+      const cancel = () => {
+        edited.current = false;
+        setDraft(draftFromValues(state.value));
+        setSaved(false);
+        setFailed(false);
+        setConfirmFailed(false);
+      };
+      const onDraftChange = () => {
+        edited.current = true;
+        setSaved(false);
+        setFailed(false);
+        setConfirmFailed(false);
+      };
+      const renderRepository = (repository, rowIndex) => {
+        const rowId = `${id}-repo-${rowIndex}`;
+        const gitSelected = repository.isGit && selectedSet.has(repository.id);
+        const meta = repository.isGit ? `${repository.path} \xB7 ${t("repo.git")} \xB7 ${gitSelected ? t("repo.selected") : t("repo.notSelected")}` : t("repo.notGit");
+        return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+          "label",
+          {
+            className: "dsh-deps-settings__repo",
+            "data-disabled": repository.isGit ? void 0 : "true",
+            "data-repo-id": repository.id,
+            children: [
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                "input",
+                {
+                  type: "checkbox",
+                  className: "dsh-deps-settings__checkbox",
+                  "data-repo-id": repository.id,
+                  checked: gitSelected,
+                  disabled: disabled || !repository.isGit,
+                  "aria-describedby": `${rowId}-meta`,
+                  onChange: (event) => {
+                    if (!repository.isGit) return;
+                    setDraft(
+                      (current) => toggleRepository(
+                        current,
+                        state.value,
+                        repositories,
+                        repository.id,
+                        event.target.checked
+                      )
+                    );
+                    onDraftChange();
+                  }
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-deps-settings__repotext", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-deps-settings__reponame", children: repository.title }),
+                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { id: `${rowId}-meta`, className: "dsh-deps-settings__repometa", children: meta })
+              ] })
+            ]
+          },
+          repository.id
+        );
+      };
+      return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps-settings", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("style", { children: CSS }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          PlacementBanner,
+          {
+            placement: statusState.data.placement,
+            t,
+            disabled,
+            confirming,
+            onConfirm: () => {
+              void confirmStandalone();
+            }
+          }
+        ),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "dsh-deps-settings__card", "aria-labelledby": repositoriesTitleId, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps-settings__cardhead", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", { id: repositoriesTitleId, className: "dsh-deps-settings__cardtitle", children: t("repositories") }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              "button",
+              {
+                type: "button",
+                className: "dsh-deps-settings__linkbutton",
+                disabled: disabled || selected.length === 0,
+                onClick: () => {
+                  setDraft((current) => clearSelection(current));
+                  onDraftChange();
+                },
+                children: t("clearAll")
+              }
+            )
+          ] }),
+          repositories.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-settings__empty", role: "status", children: t("repos.empty") }) : null,
+          groups.map((group) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+            "div",
+            {
+              className: "dsh-deps-settings__group",
+              "data-workspace-id": group.workspaceId,
+              children: [
+                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "dsh-deps-settings__grouphead", children: `${group.title} \xB7 ${t(
+                  `repositoryCount.${repositoryCountForm(group.repositories.length)}`,
+                  {
+                    count: group.repositories.length
+                  }
+                )}` }),
+                group.repositories.map(
+                  (repository) => renderRepository(repository, repositories.indexOf(repository))
+                )
+              ]
+            },
+            group.workspaceId
+          )),
+          nonGitRepositories.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps-settings__group", "data-workspace-id": "__no-git", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "dsh-deps-settings__grouphead", children: t("repos.noGitGroup") }),
+            nonGitRepositories.map(
+              (repository) => renderRepository(repository, repositories.indexOf(repository))
+            )
+          ] }) : null
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "dsh-deps-settings__card", "aria-labelledby": `${freqId}-label`, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps-settings__schedule", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps-settings__scheduletext", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", { id: `${freqId}-label`, className: "dsh-deps-settings__label", htmlFor: freqId, children: t("frequency") }),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { id: frequencyHintId, className: "dsh-deps-settings__hint", children: t("frequencyHint") })
+            ] }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              "select",
+              {
+                id: freqId,
+                className: "dsh-deps-settings__select",
+                value: draft.frequency,
+                disabled,
+                "aria-invalid": invalidFrequency,
+                "aria-describedby": invalidFrequency ? `${frequencyHintId} ${frequencyErrorId}` : frequencyHintId,
+                onChange: (event) => {
+                  const next = event.target.value;
+                  if (next !== "weekly" && next !== "biweekly" && next !== "monthly") return;
+                  setDraft((current) => ({ ...current, frequency: next }));
+                  onDraftChange();
+                },
+                children: FREQUENCIES.map((frequency) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", { value: frequency, children: t(`frequency.${frequency}`) }, frequency))
+              }
+            )
+          ] }),
+          invalidFrequency ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            "p",
+            {
+              id: frequencyErrorId,
+              className: "dsh-deps-settings__error dsh-deps-settings__scheduleerror",
+              role: "alert",
+              children: t("error.frequency")
+            }
+          ) : null
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-settings__note", children: t("note") }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          EscalationsCard,
+          {
+            titleId: escalationsTitleId,
+            escalations: statusState.data.escalations,
+            t
+          }
+        ),
+        !writable ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-settings__note", role: "status", children: t("readOnly") }) : null,
+        saved ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-settings__ok", role: "status", children: t("saved") }) : null,
+        failed ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-settings__error", role: "alert", children: t("saveFailed") }) : null,
+        confirmFailed ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-settings__error", role: "alert", children: t("confirmFailed") }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps-settings__actions", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            "button",
+            {
+              type: "button",
+              className: "dsh-deps-settings__button dsh-deps-settings__button--primary",
+              disabled: disabled || !dirty,
+              onClick: () => {
+                void save();
+              },
+              children: saving ? t("saving") : t("save")
             }
           ),
-          props.availability.available ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { role: "status", children: props.availability.reason })
-        ] }) : null
-      ] });
-    }
-    function TableRow(props) {
-      const { row, t } = props;
-      const selectable = isSelectable(row);
-      const detailsId = `dsh-deps-expand-${row.id}`;
-      return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
-          "tr",
-          {
-            className: "dsh-deps-row",
-            "data-state": row.state,
-            "data-selected": props.selected,
-            "data-id": row.id,
-            children: [
-              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { className: "dsh-deps-cell dsh-deps-cell-check", children: selectable ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-                import_dsh_client_ui_primitives.Checkbox,
-                {
-                  checked: props.selected,
-                  className: "dsh-deps-check",
-                  label: t("row.select", { name: row.name }),
-                  onChange: props.onSelect
-                }
-              ) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-deps-na", "aria-hidden": "true", children: "\u2014" }) }),
-              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { className: "dsh-deps-cell dsh-deps-cell-name", children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
-                "button",
-                {
-                  type: "button",
-                  className: "dsh-deps-rowtoggle",
-                  title: row.sourceLabel,
-                  "aria-expanded": props.expanded,
-                  "aria-controls": detailsId,
-                  onClick: props.onExpand,
-                  children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-deps-chev", "aria-hidden": "true", children: "\u203A" }),
-                    /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-deps-nametext", children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-deps-name", title: row.name, children: row.name }),
-                      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { className: "dsh-deps-pkg", title: row.sourceLabel, children: row.sourceLabel }),
-                      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-deps-sr", children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(StateWord, { row, t }) })
-                    ] }),
-                    /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-deps-rowmeta", children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-                      import_dsh_client_ui_primitives.Pill,
-                      {
-                        className: "dsh-deps-usedby",
-                        title: `${t("detail.owner")}: ${row.owner.document}`,
-                        children: row.usedBy
-                      }
-                    ) })
-                  ]
-                }
-              ) }),
-              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { className: "dsh-deps-cell dsh-deps-cell-used", children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_dsh_client_ui_primitives.Pill, { className: "dsh-deps-usedby", title: `${t("detail.owner")}: ${row.owner.document}`, children: row.usedBy }) }),
-              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { className: "dsh-deps-cell dsh-deps-cell-version", children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { className: "dsh-deps-current", title: row.current ?? "", children: displayCurrent(row) }) }),
-              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { className: "dsh-deps-cell dsh-deps-cell-version", children: row.latest === null ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-deps-muted", children: t("row.latestUnavailable") }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-deps-latest", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { title: row.latest, children: row.latest }),
-                row.latestPrerelease ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-deps-pre", title: t("row.preTitle"), children: t("row.pre") }) : null
-              ] }) })
-            ]
-          }
-        ),
-        props.expanded ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("tr", { className: "dsh-deps-detailrow", id: detailsId, children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { colSpan: 5, children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-          RowDetail,
-          {
-            row,
-            t,
-            availability: props.availability,
-            onAssess: props.onAssess
-          }
-        ) }) }) : null
-      ] });
-    }
-    function EnvironmentItem(props) {
-      const { row, t } = props;
-      const detailsId = `dsh-deps-env-detail-${row.id}`;
-      return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps-envitem", "data-state": row.state, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
-          "button",
-          {
-            type: "button",
-            className: "dsh-deps-envtoggle",
-            "aria-expanded": props.expanded,
-            "aria-controls": detailsId,
-            onClick: props.onExpand,
-            children: [
-              /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-deps-envmain", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-deps-name", title: row.name, children: row.name }),
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_dsh_client_ui_primitives.Pill, { className: "dsh-deps-usedby", children: row.usedBy })
-              ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime.jsx)(StateWord, { row, t }),
-              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-deps-envsub", children: envSubline(row, t) })
-            ]
-          }
-        ),
-        props.expanded ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "dsh-deps-envdetail", id: detailsId, children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(RowDetail, { row, t, availability: props.availability, onAssess: props.onAssess }) }) : null
-      ] });
-    }
-    function DependenciesView(props) {
-      const { t, snapshot } = props;
-      const rows = snapshot.data?.rows ?? [];
-      const [selectionState, setSelectionState] = (0, import_react.useState)(null);
-      const [expanded, setExpanded] = (0, import_react.useState)(() => /* @__PURE__ */ new Set());
-      const [previewOpen, setPreviewOpen] = (0, import_react.useState)(false);
-      const [handedOff, setHandedOff] = (0, import_react.useState)(null);
-      const [notice, setNotice] = (0, import_react.useState)(null);
-      const promptRef = (0, import_react.useRef)(null);
-      const copyRef = (0, import_react.useRef)(null);
-      (0, import_react.useEffect)(() => {
-        if (previewOpen) copyRef.current?.focus();
-      }, [previewOpen]);
-      const chosen = selectionState ?? defaultSelection(rows);
-      const selected = new Set(
-        [...chosen].filter((id) => rows.some((row) => row.id === id && isSelectable(row)))
-      );
-      const count = selected.size;
-      const selectableRows = rows.filter(isSelectable);
-      const allSelected = selectableRows.length > 0 && count === selectableRows.length;
-      const mixed = count > 0 && !allSelected;
-      const updates = defaultSelection(rows).size;
-      const unchecked = rows.filter((row) => row.state === "could-not-check").length;
-      const prompt = count === 0 ? null : explorePrompt(rows, selected);
-      const versioned = tableRows(rows);
-      const environment = environmentRows(rows);
-      const missing = environment.filter((row) => row.state === "not-installed").length;
-      const toggleRow = (id, checked) => {
-        setSelectionState(
-          (previous) => toggleSelection(rows, previous ?? defaultSelection(rows), id, checked)
-        );
-      };
-      const toggleExpanded = (id) => {
-        setExpanded((previous) => {
-          const next = new Set(previous);
-          if (next.has(id)) next.delete(id);
-          else next.add(id);
-          return next;
-        });
-      };
-      const deliver = () => {
-        if (prompt === null) {
-          setNotice(t("reason.noSelection"));
-          return;
-        }
-        if (!props.availability.available) {
-          setNotice(props.availability.reason);
-          return;
-        }
-        const begun = props.handoff.begin();
-        if (!begun.ok) {
-          setNotice(begun.reason);
-          return;
-        }
-        const result = props.handoff.write(prompt.text, begun.token);
-        if (!result.ok) {
-          props.handoff.cancel(begun.token);
-          setNotice(result.reason);
-          return;
-        }
-        setHandedOff(prompt.count);
-        setNotice(null);
-      };
-      const assess = (row) => {
-        const text = decisionDraft(row);
-        if (text === void 0) {
-          setNotice(t("notice.assessUnavailable"));
-          return;
-        }
-        if (!props.availability.available) {
-          setNotice(props.availability.reason);
-          return;
-        }
-        const begun = props.handoff.begin();
-        if (!begun.ok) {
-          setNotice(begun.reason);
-          return;
-        }
-        const result = props.handoff.write(text, begun.token);
-        if (!result.ok) {
-          props.handoff.cancel(begun.token);
-          setNotice(result.reason);
-          return;
-        }
-        setNotice(t("notice.assessWritten"));
-      };
-      const copyPrompt = () => {
-        if (prompt === null) return;
-        const clipboard = globalThis.navigator?.clipboard;
-        const fallback = () => {
-          const node = promptRef.current;
-          if (node !== null && typeof document !== "undefined" && typeof getSelection === "function") {
-            const range = document.createRange();
-            range.selectNodeContents(node);
-            const selection = getSelection();
-            if (selection !== null) {
-              selection.removeAllRanges();
-              selection.addRange(range);
-            }
-          }
-          node?.focus?.();
-          setNotice(t("notice.copyUnavailable"));
-        };
-        if (clipboard === void 0) {
-          fallback();
-          return;
-        }
-        void clipboard.writeText(prompt.text).then(
-          () => {
-            setNotice(t("notice.copied"));
-          },
-          () => {
-            fallback();
-          }
-        );
-      };
-      const checkedAt = snapshot.data?.checkedAt ?? null;
-      const meta = snapshot.data === null || checkedAt === null ? t("meta.noCheck") : [
-        t("meta.checked", { time: timestampText(checkedAt) }),
-        t(updates === 1 ? "meta.updateOne" : "meta.updates", { count: updates }),
-        t(unchecked === 1 ? "meta.uncheckedOne" : "meta.unchecked", { count: unchecked })
-      ].join(" \xB7 ");
-      let body;
-      if (snapshot.phase === "loading" && snapshot.data === null) {
-        body = /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps-state", role: "status", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-state-title", children: t("state.loading") }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-state-hint", children: t("state.loadingNext") })
-        ] });
-      } else if (snapshot.data === null) {
-        body = /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps-state", role: "alert", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-state-title", children: t("state.error") }),
-          snapshot.error === null ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-state-hint", children: snapshot.error }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_dsh_client_ui_primitives.Button, { type: "button", variant: "outline", size: "sm", onClick: props.onCheck, children: t("action.retry") })
-        ] });
-      } else if (rows.length === 0) {
-        body = /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps-state", role: "status", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-state-title", children: t("state.empty") }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-state-hint", children: t("state.emptyNext") })
-        ] });
-      } else {
-        body = /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-          versioned.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "dsh-deps-tablewrap", children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("table", { className: "dsh-deps-table", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [
-              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { className: "dsh-deps-cell dsh-deps-cell-check", scope: "col", children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-                "span",
-                {
-                  className: "dsh-deps-selectall",
-                  "data-mixed": mixed,
-                  ref: (node) => {
-                    if (node === null) return;
-                    const input = node.querySelector?.('input[type="checkbox"]');
-                    if (input !== void 0 && input !== null) {
-                      ;
-                      input.indeterminate = mixed;
-                    }
-                  },
-                  children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-                    import_dsh_client_ui_primitives.Checkbox,
-                    {
-                      checked: allSelected,
-                      disabled: selectableRows.length === 0,
-                      label: t("table.selectAll"),
-                      onChange: (checked) => {
-                        setSelectionState(checked ? defaultSelection(rows) : /* @__PURE__ */ new Set());
-                      }
-                    }
-                  )
-                }
-              ) }),
-              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { className: "dsh-deps-cell dsh-deps-cell-name", scope: "col", children: t("table.name") }),
-              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { className: "dsh-deps-cell dsh-deps-cell-used", scope: "col", children: t("table.usedBy") }),
-              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { className: "dsh-deps-cell dsh-deps-cell-version", scope: "col", children: t("table.current") }),
-              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { className: "dsh-deps-cell dsh-deps-cell-version", scope: "col", children: t("table.latest") })
-            ] }) }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("tbody", { children: groupedRows(versioned).map((group) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-              GroupRows,
-              {
-                group,
-                selected,
-                expanded,
-                availability: props.availability,
-                t,
-                onSelect: toggleRow,
-                onExpand: toggleExpanded,
-                onAssess: assess
-              },
-              group.group
-            )) })
-          ] }) }),
-          environment.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "dsh-deps-env", "aria-label": t("env.title"), children: [
-            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps-envhead", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", { children: t("env.title") }),
-              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: t("env.note", { count: missing }) })
-            ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "dsh-deps-envgrid", children: environment.map((row) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-              EnvironmentItem,
-              {
-                row,
-                expanded: expanded.has(row.id),
-                availability: props.availability,
-                t,
-                onExpand: () => {
-                  toggleExpanded(row.id);
-                },
-                onAssess: () => {
-                  assess(row);
-                }
-              },
-              row.id
-            )) })
-          ] })
-        ] });
-      }
-      const reason = !props.availability.available ? props.availability.reason : snapshot.data === null ? t(snapshot.checking ? "reason.checking" : "reason.noCheck") : count === 0 ? t("reason.noSelection") : "";
-      const note = reason !== "" ? null : handedOff === null ? t("footer.note") : t("handoff.added", { count: handedOff });
-      return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("style", { children: PAGE_CSS }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("header", { className: "dsh-deps-head", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps-heading", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-purpose", children: t("purpose") }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-meta", role: "status", children: meta })
-          ] }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-            import_dsh_client_ui_primitives.Button,
+            "button",
             {
               type: "button",
-              variant: "outline",
-              size: "sm",
-              onClick: props.onCheck,
-              disabled: snapshot.checking,
-              children: snapshot.checking ? t("action.checking") : t("action.check")
+              className: "dsh-deps-settings__button dsh-deps-settings__button--ghost",
+              disabled: disabled || !dirty,
+              onClick: cancel,
+              children: t("cancel")
             }
-          )
-        ] }),
-        snapshot.data?.lastAttemptFailed === true ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-banner", role: "status", children: t("state.attemptFailed") }) : null,
-        snapshot.data?.previous === null || snapshot.data?.previous === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-meta", role: "status", children: t("meta.previous", { time: timestampText(snapshot.data.previous.checkedAt) }) }),
-        snapshot.checking && snapshot.data !== null ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-banner dsh-deps-banner-quiet", role: "status", children: t("state.rechecking") }) : null,
-        snapshot.data?.degraded === true ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps-banner dsh-deps-banner-alert", role: "status", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { children: t("state.degraded") }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-            import_dsh_client_ui_primitives.Button,
-            {
-              type: "button",
-              variant: "outline",
-              size: "sm",
-              onClick: props.onCheck,
-              disabled: snapshot.checking,
-              children: t("action.retry")
-            }
-          )
-        ] }) : null,
-        unchecked > 0 && snapshot.data !== null && snapshot.data.degraded === false ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-banner dsh-deps-banner-quiet", role: "status", children: t(unchecked === 1 ? "state.partialOne" : "state.partial", { count: unchecked }) }) : null,
-        snapshot.error !== null && snapshot.data !== null ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-banner dsh-deps-banner-alert", role: "alert", children: snapshot.error }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "dsh-deps-scroll", children: body }),
-        previewOpen ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "dsh-deps-prompt", id: "dsh-deps-prompt", "aria-label": t("prompt.title"), children: [
-          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps-prompthead", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", { children: t("prompt.title") }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-              import_dsh_client_ui_primitives.Button,
-              {
-                type: "button",
-                variant: "ghost",
-                size: "sm",
-                ref: copyRef,
-                disabled: prompt === null,
-                onClick: copyPrompt,
-                children: t("prompt.copy")
-              }
-            )
-          ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("pre", { className: "dsh-deps-prompttext", tabIndex: -1, ref: promptRef, children: prompt?.text ?? t("prompt.empty") })
-        ] }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("footer", { className: "dsh-deps-footer", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps-footermeta", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-footercount", role: "status", children: t("footer.selected", { selected: count, total: selectableRows.length }) }),
-            reason === "" ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { role: "status", className: "dsh-deps-footerreason", children: reason }),
-            note === null ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { role: "status", className: "dsh-deps-footernote", children: note }),
-            notice === null ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { role: "status", className: "dsh-deps-notice", children: notice })
-          ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps-footeractions", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-              import_dsh_client_ui_primitives.Button,
-              {
-                type: "button",
-                variant: "ghost",
-                size: "sm",
-                "aria-expanded": previewOpen,
-                "aria-controls": "dsh-deps-prompt",
-                onClick: () => {
-                  setPreviewOpen((open) => !open);
-                },
-                children: previewOpen ? t("prompt.hide") : t("prompt.preview")
-              }
-            ),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-              import_dsh_client_ui_primitives.Button,
-              {
-                type: "button",
-                variant: "primary",
-                className: "dsh-deps-primary",
-                disabled: count === 0 || !props.availability.available || snapshot.data === null,
-                onClick: deliver,
-                children: exploreLabel(count)
-              }
-            )
-          ] })
+          ),
+          nextRun !== null ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-deps-settings__next", children: t("nextRun", { time: nextRun }) }) : null
         ] })
       ] });
     }
-    function GroupRows(props) {
-      const { group, t } = props;
-      return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("tr", { className: "dsh-deps-grouprow", "data-group": group.group, children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("th", { className: "dsh-deps-cell", colSpan: 5, scope: "colgroup", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: t(GROUP_LABEL[group.group]) }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-deps-count", children: group.rows.length })
-        ] }) }),
-        group.rows.map((row) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-          TableRow,
-          {
-            row,
-            selected: props.selected.has(row.id),
-            expanded: props.expanded.has(row.id),
-            availability: props.availability,
-            t,
-            onSelect: (checked) => {
-              props.onSelect(row.id, checked);
-            },
-            onExpand: () => {
-              props.onExpand(row.id);
-            },
-            onAssess: () => {
-              props.onAssess(row);
-            }
-          },
-          row.id
-        ))
-      ] });
-    }
-    var PAGE_CSS = `
-    .dsh-deps {
-      display: flex;
-      flex-direction: column;
-      flex: 1 1 auto;
-      min-height: 0;
-      width: 100%;
-      container-type: inline-size;
-      color: var(--dsw-alias-label-primary);
-    }
-    .dsh-deps :is(button, a, input, pre):focus-visible {
-      outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-      outline-offset: 2px;
-    }
-    .dsh-deps-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 10px 12px 8px; }
-    .dsh-deps-heading { min-width: 0; }
-    .dsh-deps-purpose { margin: 0; max-width: 72ch; color: var(--dsw-alias-label-secondary); font-size: 13px; line-height: 19px; }
-    .dsh-deps-meta { margin: 4px 0 0; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
-    .dsh-deps-scroll { flex: 1 1 auto; overflow: auto; min-height: 0; padding: 0 12px; }
-    .dsh-deps-tablewrap { border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-lg); overflow: auto; max-height: 100%; }
-    .dsh-deps-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12px; }
-    .dsh-deps-table thead th { position: sticky; top: 0; z-index: 1; padding: 7px 8px; border-bottom: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-tertiary); font-size: 11px; font-weight: 600; letter-spacing: 0.03em; text-align: left; text-transform: uppercase; }
-    .dsh-deps-cell { padding: 7px 8px; vertical-align: middle; }
-    .dsh-deps-cell-check { width: 32px; padding: 0; text-align: center; }
-    .dsh-deps-table thead th.dsh-deps-cell-check { padding: 7px 0; text-align: center; }
-    .dsh-deps-cell-check label { position: relative; }
-    /* Checkbox renders its label as visible text; the column shows the box only, so hide the name from layout but keep it for screen readers. */
-    .dsh-deps-cell-check label > span, .dsh-deps-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-    .dsh-deps-cell-name { min-width: 0; }
-    .dsh-deps-cell-used { width: 112px; }
-    .dsh-deps-cell-version { width: 104px; }
-    .dsh-deps-grouprow th { padding: 9px 8px 5px; border-bottom: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary); font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-align: left; text-transform: uppercase; }
-    .dsh-deps-grouprow .dsh-deps-count { margin-left: 8px; color: var(--dsw-alias-label-tertiary); letter-spacing: 0; }
-    .dsh-deps-row > td { border-bottom: 1px solid var(--dsw-alias-border-l2); }
-    .dsh-deps-row[data-selected="true"] > td { background: var(--dsw-alias-bg-layer-2); }
-    .dsh-deps-rowtoggle { display: grid; grid-template-columns: 14px minmax(0, 1fr); grid-template-rows: auto auto; align-items: center; column-gap: 6px; width: 100%; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
-    .dsh-deps-chev { grid-column: 1; grid-row: 1; color: var(--dsw-alias-label-tertiary); font-size: 14px; line-height: 1; transition: transform 120ms ease; }
-    .dsh-deps-rowtoggle[aria-expanded="true"] .dsh-deps-chev { transform: rotate(90deg); }
-    .dsh-deps-nametext { grid-column: 2; grid-row: 1; display: flex; align-items: baseline; gap: 8px; min-width: 0; }
-    .dsh-deps-name { flex: 0 1 auto; min-width: 0; overflow: hidden; font-size: 13px; font-weight: 600; line-height: 18px; text-overflow: ellipsis; white-space: nowrap; }
-    /* The package collapses before the name does, so the dependency name is what a narrow row keeps. */
-    .dsh-deps-pkg { flex: 0 1000 auto; min-width: 0; overflow: hidden; color: var(--dsw-alias-label-tertiary); font-family: var(--dsw-font-markdown-code-font-family, ui-monospace, SFMono-Regular, Consolas, monospace); font-size: 11px; line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }
-    .dsh-deps-rowmeta { display: none; }
-    .dsh-deps-usedby { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
-    .dsh-deps-cell-version code, .dsh-deps-latest code { font-family: var(--dsw-font-markdown-code-font-family, ui-monospace, SFMono-Regular, Consolas, monospace); font-size: 11px; }
-    .dsh-deps-latest { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
-    /* The installed version is the state cue: red when a newer release exists, green when current, orange when a decision is needed. */
-    .dsh-deps-row[data-state="update"] .dsh-deps-current { color: var(--dsw-alias-state-error-primary); }
-    .dsh-deps-row[data-state="current"] .dsh-deps-current, .dsh-deps-row[data-state="installed"] .dsh-deps-current { color: var(--dsw-alias-state-success-primary); }
-    .dsh-deps-row[data-state="decision"] .dsh-deps-current, .dsh-deps-row[data-state="needs-attention"] .dsh-deps-current, .dsh-deps-row[data-state="unpinned"] .dsh-deps-current, .dsh-deps-row[data-state="not-installed"] .dsh-deps-current { color: var(--dsw-alias-state-warn-primary); }
-    .dsh-deps-latest code { white-space: nowrap; }
-    .dsh-deps-pre { padding: 0 4px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); color: var(--dsw-alias-label-secondary); font-size: 10px; font-weight: 600; text-transform: uppercase; }
-    .dsh-deps-muted, .dsh-deps-na { color: var(--dsw-alias-label-tertiary); }
-    .dsh-deps-stateword { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; line-height: 16px; }
-    .dsh-deps-dot { display: block; flex: none; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
-    .dsh-deps-stateword-update { color: var(--dsw-alias-state-error-primary); }
-    .dsh-deps-stateword-current, .dsh-deps-stateword-installed { color: var(--dsw-alias-state-success-primary); }
-    .dsh-deps-stateword-decision, .dsh-deps-stateword-needs-attention, .dsh-deps-stateword-unpinned, .dsh-deps-stateword-not-installed { color: var(--dsw-alias-state-warn-primary); }
-    .dsh-deps-stateword-could-not-check { color: var(--dsw-alias-label-tertiary); }
-    .dsh-deps-detailrow > td { padding: 0; border-bottom: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-base); }
-    .dsh-deps-detail { padding: 10px 12px; font-size: 12px; line-height: 18px; }
-    .dsh-deps-detail dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 14px; margin: 0; }
-    .dsh-deps-detail dt { color: var(--dsw-alias-label-tertiary); }
-    .dsh-deps-detail dd { margin: 0; min-width: 0; }
-    .dsh-deps-detail code { overflow-wrap: anywhere; font-family: var(--dsw-font-markdown-code-font-family, ui-monospace, SFMono-Regular, Consolas, monospace); }
-    .dsh-deps-detail ul { margin: 0; padding-left: 18px; }
-    .dsh-deps-detail a { color: var(--dsw-alias-link); overflow-wrap: anywhere; }
-    .dsh-deps-updateclass { color: var(--dsw-alias-label-tertiary); }
-    .dsh-deps-detailnote, .dsh-deps-detailreason { margin: 6px 0 0; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
-    .dsh-deps-assess { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
-    .dsh-deps-assess p { margin: 0; color: var(--dsw-alias-label-tertiary); }
-    .dsh-deps-env { margin: 16px 0; }
-    .dsh-deps-envhead { display: flex; align-items: baseline; gap: 8px; margin-bottom: 8px; }
-    .dsh-deps-envhead h3 { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
-    .dsh-deps-envhead span { color: var(--dsw-alias-label-tertiary); font-size: 11px; }
-    .dsh-deps-envgrid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px; }
-    .dsh-deps-envitem { border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-1); }
-    .dsh-deps-envtoggle { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: auto auto; align-items: center; gap: 2px 8px; width: 100%; padding: 7px 9px; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
-    .dsh-deps-envmain { display: flex; align-items: center; gap: 6px; min-width: 0; }
-    .dsh-deps-envsub { grid-column: 1 / -1; color: var(--dsw-alias-label-tertiary); font-size: 11px; line-height: 16px; overflow-wrap: anywhere; }
-    .dsh-deps-envsub code { font-family: var(--dsw-font-markdown-code-font-family, ui-monospace, SFMono-Regular, Consolas, monospace); }
-    .dsh-deps-envdetail { border-top: 1px solid var(--dsw-alias-border-l2); }
-    .dsh-deps-state { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 32px 0; }
-    .dsh-deps-state p { margin: 0; }
-    .dsh-deps-state-title { font-size: 14px; font-weight: 600; }
-    .dsh-deps-state-hint { color: var(--dsw-alias-label-secondary); font-size: 13px; }
-    .dsh-deps-banner { margin: 0 12px 8px; padding: 7px 9px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 18px; }
-    .dsh-deps-banner p { margin: 0 0 6px; }
-    .dsh-deps-banner-quiet { color: var(--dsw-alias-label-tertiary); }
-    .dsh-deps-banner-alert { border-color: var(--dsw-alias-state-warn-primary); color: var(--dsw-alias-state-warn-label); }
-    .dsh-deps-prompt { margin: 0 12px 8px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-lg); background: var(--dsw-alias-bg-layer-1); padding: 8px 10px; }
-    .dsh-deps-prompthead { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-    .dsh-deps-prompthead h3 { margin: 0; font-size: 13px; }
-    .dsh-deps-prompttext { margin: 8px 0 0; padding: 10px; border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font-family: var(--dsw-font-markdown-code-font-family, ui-monospace, SFMono-Regular, Consolas, monospace); font-size: 12px; line-height: 18px; overflow: auto; white-space: pre-wrap; }
-    .dsh-deps-footer { position: sticky; bottom: 0; z-index: 1; display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; padding: 10px 12px; border-top: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-1); }
-    .dsh-deps-footermeta { min-width: 0; }
-    .dsh-deps-footermeta p { margin: 0; }
-    .dsh-deps-footercount { font-size: 13px; font-weight: 600; line-height: 20px; }
-    .dsh-deps-footerreason, .dsh-deps-notice, .dsh-deps-footernote { margin-top: 2px; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
-    .dsh-deps-footeractions { display: flex; align-items: center; gap: 8px; flex: none; }
-    @container (width <= 560px) {
-      .dsh-deps-head { flex-direction: column; }
-      .dsh-deps-scroll { padding: 0 8px; }
-      .dsh-deps-cell-used { display: none; }
-      .dsh-deps-cell-version { width: 86px; }
-      .dsh-deps-rowmeta { display: flex; grid-column: 2; grid-row: 2; align-items: center; gap: 6px; min-width: 0; margin-top: 2px; }
-      .dsh-deps-pkg { display: none; }
-      .dsh-deps-envgrid { grid-template-columns: minmax(0, 1fr); }
-      .dsh-deps-footer { flex-direction: column; align-items: stretch; }
-      .dsh-deps-footeractions { justify-content: flex-end; }
-      .dsh-deps-banner, .dsh-deps-prompt { margin-left: 8px; margin-right: 8px; }
-    }
-    `;
-
-    // packages/plugin-dependencies/src/client/store.ts
-    function createDependenciesStore(request) {
-      let state = { phase: "loading", data: null, error: null, checking: false };
-      const listeners = /* @__PURE__ */ new Set();
-      let inflight;
-      let loaded = false;
-      const update = (next) => {
-        if (next.phase === state.phase && next.data === state.data && next.error === state.error && next.checking === state.checking) {
-          return;
-        }
-        state = next;
-        for (const listener of listeners) listener();
-      };
-      const run = (refresh) => {
-        if (inflight !== void 0 && !refresh) return inflight;
-        const before = state;
-        if (before.data === null && before.phase !== "ready") {
-          update({ ...before, phase: "loading", checking: true });
-        } else {
-          update({ ...before, checking: true, error: null });
-        }
-        const attempt = request(refresh).then((value) => {
-          const decoded = decodeSnapshot(value);
-          if (decoded === void 0) {
-            update({
-              phase: state.data === null ? "error" : "ready",
-              data: state.data,
-              error: "The check returned an unreadable result.",
-              checking: false
-            });
-            return;
-          }
-          update({ phase: "ready", data: decoded, error: null, checking: false });
-        }).catch((error) => {
-          const message = error instanceof Error ? error.message : String(error);
-          update({
-            phase: state.data === null ? "error" : "ready",
-            data: state.data,
-            error: message,
-            checking: false
-          });
-        }).finally(() => {
-          inflight = void 0;
-        });
-        inflight = attempt;
-        return attempt;
-      };
-      return {
-        getSnapshot: () => state,
-        subscribe(listener) {
-          listeners.add(listener);
-          return () => {
-            listeners.delete(listener);
-          };
-        },
-        load() {
-          if (loaded) return Promise.resolve();
-          loaded = true;
-          return run(false);
-        },
-        refresh() {
-          loaded = true;
-          return run(true);
-        }
-      };
-    }
 
     // packages/plugin-dependencies/src/client/index.tsx
-    var import_jsx_runtime2 = require("react/jsx-runtime");
-    var inject = ["sidebarRightTabs", "slots", "locale"];
-    var DEPENDENCIES_ID = "@dsh-studio/plugin-dependencies/panel";
-    var DEPENDENCIES_KIND = "dependencies";
-    var ROOT_ADDRESS = "sidebar://dependencies";
-    var LIST_PATH = "api/plugins/dsh-studio-dependencies/list";
-    var NS = "dsh-studio-dependencies";
-    var EN = {
-      title: "Dependencies",
-      purpose: "Every third-party upstream this setup pins, and the newest release upstream publishes.",
-      "guide.title": "Dependencies",
-      "guide.description": "Upstream pins, the newest release, and the Environment that runs this setup.",
-      "meta.noCheck": "No check has run in this application run.",
-      "meta.checked": "Checked {time}",
-      "meta.updateOne": "1 update",
-      "meta.updates": "{count} updates",
-      "meta.uncheckedOne": "1 couldn't be checked",
-      "meta.unchecked": "{count} couldn't be checked",
-      "meta.previous": "Previous successful check: {time}",
-      "action.check": "Check now",
-      "action.checking": "Checking\u2026",
-      "action.retry": "Retry check",
-      "table.selectAll": "Select all updates",
-      "table.name": "Dependency",
-      "table.usedBy": "Used by",
-      "table.current": "Current",
-      "table.latest": "Latest",
-      "group.updatesReady": "Updates available",
-      "group.upToDate": "Up to date",
-      "group.needsAttention": "Needs attention",
-      "group.couldNotCheck": "Could not check",
-      "state.current": "Current",
-      "state.update": "Update",
-      "state.decision": "Needs decision",
-      "state.unpinned": "Not pinned",
-      "state.installed": "Installed",
-      "state.notInstalled": "Not installed",
-      "state.needsAttention": "Needs attention",
-      "state.couldNotCheck": "Couldn't check",
-      "state.loading": "Checking the declared source for each row.",
-      "state.loadingNext": "The first check runs automatically; no action is needed.",
-      "state.rechecking": "Checking now. The rows below are from the last completed check; each row updates as the check finishes.",
-      "state.partialOne": "Could not check 1 row. Retry when its source is reachable.",
-      "state.partial": "Could not check {count} rows. Retry when their sources are reachable.",
-      "state.error": "The dependency check could not run.",
-      "state.empty": "No dependencies are recorded in this bundle.",
-      "state.emptyNext": "The inventory is validated at release time; if this is unexpected, reinstall the bundle.",
-      "state.degraded": "Every source could not be reached. The affected rows are unknown; retry the check.",
-      "state.attemptFailed": "The latest attempt did not complete; affected rows report could not check.",
-      "row.select": "Select {name} for the update prompt",
-      "row.latestUnavailable": "Unavailable",
-      "row.pre": "Pre",
-      "row.preTitle": "The newest release is a prerelease because no stable release exists.",
-      "row.assess": "Ask about the newer release",
-      "presence.installed": "installed",
-      "presence.installedAt": "installed at {path}",
-      "presence.notInstalled": "not installed",
-      "presence.unknown": "could not check",
-      "reason.range": "reported in the Environment, not updated here",
-      "reason.presence": "reported in the Environment, not selected",
-      "reason.current": "it has no target",
-      "reason.decision": "a decision is required before it can be selected",
-      "reason.unknown": "the row could not be checked",
-      "reason.unpinned": "no version is pinned",
-      "reason.notInstalled": "the command is not installed",
-      "reason.needsAttention": "the running runtime is outside the supported window",
-      "reason.notSelectable": "its shape or state does not enter the prompt",
-      "reason.noCheck": "Run the check first.",
-      "reason.checking": "Wait for the check to finish.",
-      "reason.noSelection": "Select at least one update.",
-      "detail.result": "Check result",
-      "detail.usedBy": "Used by",
-      "detail.owner": "Pin owner",
-      "detail.package": "Package or repository",
-      "detail.presence": "Machine",
-      "detail.refresh": "Refresh",
-      "detail.refreshUnavailable": "No concrete command: the check produced no target.",
-      "detail.followUp": "Then",
-      "detail.release": "Release",
-      "detail.risk": "Risk",
-      "class.script": "script",
-      "class.edit": "edit",
-      "class.machine": "machine",
-      "env.title": "Environment",
-      "env.note": "reported, not updated \xB7 {count} missing",
-      "env.running": "running {version}",
-      "env.window": "window {range}",
-      "env.presencePath": "presence \xB7 found at {path}",
-      "env.presenceFound": "presence \xB7 found on this machine",
-      "env.presenceAbsent": "presence \xB7 not found at the declared locations",
-      "env.presenceUnknown": "presence \xB7 could not check the declared locations",
-      "env.runtime": "runtime {version} \xB7 {source}",
-      "env.runtimeManaged": "plugin-managed",
-      "env.runtimeExternal": "external override",
-      "env.runtimeWarning": "update warning",
-      "prompt.title": "Prompt",
-      "prompt.preview": "Preview prompt",
-      "prompt.hide": "Hide prompt",
-      "prompt.copy": "Copy",
-      "prompt.empty": "Select at least one update to generate the prompt.",
-      "footer.selected": "{selected} of {total} selected",
-      "footer.note": "Nothing is installed from here.",
-      "notice.copied": "The prompt was copied to the clipboard.",
-      "notice.copyUnavailable": "The clipboard is not available in this host; select the prompt text and copy it.",
-      "notice.assessUnavailable": "This release cannot be assessed: its version is not display-safe.",
-      "notice.assessWritten": "The assessment request was added to the composer.",
-      "handoff.added": "Prompt added to the composer \u2014 review and send it. Nothing was installed; the release still has to be installed before a row turns current."
-    };
-    function runningRuntimeVersion(ctx) {
-      const modules = ctx.get("modules");
-      const version = modules?.manifest?.release?.version;
-      return typeof version === "string" && validVersionText(version) ? version : void 0;
-    }
-    function defaultRequest(ctx) {
-      return async (refresh) => {
-        const query = new URLSearchParams();
-        if (refresh) query.set("refresh", "1");
-        const runtime = runningRuntimeVersion(ctx);
-        if (runtime !== void 0) query.set("dsh", runtime);
-        const search = query.toString();
-        const suffix = search === "" ? "" : `?${search}`;
-        const response = await fetch(`${LIST_PATH}${suffix}`, {
-          headers: { accept: "application/json" }
-        });
-        if (!response.ok) {
-          throw new Error(`The dependency check failed (HTTP ${String(response.status)}).`);
-        }
-        return await response.json();
-      };
-    }
-    function createTabBody(store, handoff, source, locale) {
-      return function DependenciesTab(props) {
-        const snapshot = (0, import_react2.useSyncExternalStore)(store.subscribe, store.getSnapshot);
-        const availability = (0, import_react2.useSyncExternalStore)(source.subscribe, source.getSnapshot);
-        const t = props.t ?? locale.bind(NS);
-        return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-          DependenciesView,
-          {
-            t,
-            snapshot,
-            availability,
-            handoff,
-            onCheck: () => {
-              void store.refresh();
-            }
-          }
-        );
-      };
-    }
-    var PANEL_COMMAND_ID = "dependencies.panel";
-    var PANEL_SERVICES = ["sidebarRightTabs", "slots", "locale", "sidebarRight", "shortcuts"];
-    function activate(ctx, options = {}) {
-      const store = createDependenciesStore(options.request ?? defaultRequest(ctx));
-      void store.load();
-      const registerPanel = (scope) => {
-        const tabs = scope.get("sidebarRightTabs");
-        const slots = scope.get("slots");
-        const locale = scope.get("locale");
-        const sidebarRight = scope.get("sidebarRight");
-        const shortcuts = scope.get("shortcuts");
-        if (tabs === void 0 || slots === void 0 || locale === void 0) return;
-        scope.effect(() => locale.register(NS, "en", EN));
-        const handoff = createHandoff(scope);
-        const handoffSource = createHandoffSource(scope, handoff);
-        scope.effect(() => () => {
-          handoffSource.dispose();
-        });
-        const t = locale.bind(NS);
-        if (sidebarRight !== void 0 && shortcuts !== void 0) {
-          scope.effect(
-            () => shortcuts.register({
-              id: PANEL_COMMAND_ID,
-              label: () => t("guide.title"),
-              aliases: [t("title")],
-              defaults: {},
-              regions: ["page", "editable", "terminal"],
-              modals: [],
-              resolve: () => ({
-                status: "handled",
-                run: () => {
-                  sidebarRight.openResource(ROOT_ADDRESS);
-                }
-              })
-            })
-          );
-        }
-        scope.effect(
-          () => tabs.register({
-            id: DEPENDENCIES_ID,
-            kind: DEPENDENCIES_KIND,
-            patterns: [ROOT_ADDRESS],
-            priority: "extension",
-            canOpen: (address) => address === ROOT_ADDRESS,
-            title: () => t("title"),
-            guide: [
-              {
-                id: "open",
-                commandId: PANEL_COMMAND_ID,
-                order: 10,
-                title: () => t("guide.title"),
-                description: () => t("guide.description")
-              }
-            ]
-          })
-        );
-        const Body = createTabBody(store, handoff, handoffSource, locale);
-        scope.effect(
-          () => slots.inject(
-            "sidebar.right.pane.tab",
-            () => slots.register({ name: "sidebar.right.pane.tab", key: DEPENDENCIES_ID, locale: NS }, Body)
-          )
-        );
-      };
-      const ready = PANEL_SERVICES.every((service) => ctx.get(service) !== void 0);
-      if (ready) {
-        registerPanel(ctx);
-        return;
-      }
-      if (typeof ctx.inject === "function") ctx.inject(PANEL_SERVICES, registerPanel);
-    }
+    var inject = ["slots", "locale"];
+    var NS = "dsh-studio-dependencies-settings";
+    var ROW_CONFIG_KEYS = [
+      "@dsh-studio/setup#dsh-studio-dependencies",
+      "@dsh-studio/plugin-dependencies#dsh-studio-dependencies"
+    ];
     function apply(ctx) {
-      activate(ctx);
+      const slots = ctx.get("slots");
+      const locale = ctx.get("locale");
+      if (slots === void 0 || locale === void 0) return;
+      ctx.effect(() => locale.register(NS, "en", EN));
+      ctx.effect(() => locale.register(NS, "ru", RU));
+      ctx.effect(
+        () => slots.inject("plugins.row.config", () => {
+          const disposers = ROW_CONFIG_KEYS.map(
+            (key) => slots.register(
+              { name: "plugins.row.config", key, locale: NS },
+              (props) => DependenciesSettingsPage(props)
+            )
+          );
+          return () => {
+            for (const dispose of disposers) dispose();
+          };
+        })
+      );
     }
     return module.exports;
   },

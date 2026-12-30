@@ -242,6 +242,52 @@ async function applyLeadBind(state, entry, command, config, verifier) {
         return state;
     return { ...state, ownerTrust, board: result.state };
 }
+// Longer than the default Raft election (2s) and lease (1.5s) windows so a
+// healthy follower's recent active-leader contact is accepted, but short enough
+// that a stale leaderId/contact after lost quorum fails closed.
+const LEADER_QUORUM_STALENESS_MS = 5_000;
+export function leadershipSnapshotFromReplication(status, nodeId, replication) {
+    if (status.stopped)
+        return { activeLeader: false };
+    if (status.role === 'leader') {
+        const lease = status.lease;
+        if (status.activeLeader && lease !== null && lease.leaderId === nodeId) {
+            return {
+                activeLeader: true,
+                quorum: true,
+                leaderNodeId: nodeId,
+                term: status.term,
+                epoch: lease.epoch,
+            };
+        }
+        return {
+            activeLeader: false,
+            quorum: false,
+            leaderNodeId: null,
+            term: status.term,
+            epoch: null,
+        };
+    }
+    if (status.role === 'follower' && status.leaderId !== null) {
+        let confirmedAt = null;
+        try {
+            confirmedAt = replication?.quorumConfirmedAt?.(LEADER_QUORUM_STALENESS_MS) ?? null;
+        }
+        catch {
+            confirmedAt = null;
+        }
+        if (confirmedAt !== null) {
+            return {
+                activeLeader: false,
+                quorum: true,
+                leaderNodeId: status.leaderId,
+                term: status.term,
+                epoch: null,
+            };
+        }
+    }
+    return { activeLeader: false, quorum: false, leaderNodeId: null, term: status.term, epoch: null };
+}
 /**
  * Builds the real core Raft node for the combined cluster-trust + board state.
  * Membership proofs reuse `cluster.ts`'s policy and reducer. Host wiring should
@@ -882,6 +928,9 @@ export class RemoteAgentsLeadService {
             epoch: active && status.lease !== null ? status.lease.epoch : null,
             leaderNodeId: this.activeLeaderId(status, active),
         };
+    }
+    leadershipSnapshot() {
+        return leadershipSnapshotFromReplication(this.replication.status(), this.nodeId, this.replication);
     }
     boardState() {
         return this.state.board;

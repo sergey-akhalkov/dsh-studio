@@ -18,6 +18,11 @@ import {
   RAFT_REQUEST_VOTE_METHOD,
 } from '@dsh-studio/mesh-core'
 import { afterEach, describe, expect, it } from 'vitest'
+import {
+  createAutomationPlacement,
+  type MessageLike,
+  type PreStepDecisionLike,
+} from '../../src/host/automation-placement.js'
 import { LOCAL_OWNER_UI, nodeRevokeProofBinding } from '../../src/host/cluster.js'
 import {
   type LeadBindingIntent,
@@ -394,7 +399,69 @@ describe('remote-agents Host network composition', () => {
     expect(n2.networkPort).toBe(port2)
     expect(n1.discoveryListening).toBe(true)
     await waitUntil(() => n1.cluster.status().activeLeader)
-    await waitUntil(() => n2.cluster.status().leaderId === 'n1')
+    await waitUntil(() => {
+      const snapshot = n2.leadershipSnapshot()
+      return (
+        n2.cluster.status().leaderId === 'n1' &&
+        snapshot.quorum === true &&
+        snapshot.leaderNodeId === 'n1'
+      )
+    })
+    expect(n1.leadershipSnapshot()).toMatchObject({
+      activeLeader: true,
+      quorum: true,
+      leaderNodeId: 'n1',
+    })
+    expect(n2.leadershipSnapshot()).toMatchObject({
+      activeLeader: false,
+      quorum: true,
+      leaderNodeId: 'n1',
+    })
+    const followerPlacement = createAutomationPlacement({
+      stateDir: join(root, 'follower-placement'),
+      getSchedule: () => ({
+        create: async () => ({ id: 'unused' }),
+        edit: async () => ({}),
+        view: async (request) => ({ id: request.id }),
+        catalog: async () => [{ id: 'leader-task' }],
+      }),
+      isActiveLeader: () => n2.leadershipSnapshot().activeLeader,
+      getLeadershipSnapshot: () => n2.leadershipSnapshot(),
+      warn: () => undefined,
+    })
+    await followerPlacement.service.setLeaderOnly('leader-task')
+    const followerReminder: MessageLike = {
+      id: 'm-follower',
+      source: { kind: 'schedule' },
+      content: [
+        {
+          type: 'text',
+          text: [
+            '[SCHEDULE REMINDER]',
+            'This is a scheduled message from the user',
+            'schedule_id_json: "leader-task"',
+            'occurrence_at: 2026-12-30T10:00:00.000Z',
+            'reminder_prompt_json: "do the thing"',
+          ].join('\n'),
+        },
+      ],
+    }
+    const followerDecision = await followerPlacement.onPreStep(
+      { messages: [followerReminder] },
+      async (): Promise<PreStepDecisionLike> => ({
+        kind: 'enter',
+        messages: [followerReminder],
+      }),
+    )
+    expect(followerDecision).toEqual({ kind: 'enter', messages: [] })
+    expect(followerPlacement.service.suppressionObservations()).toMatchObject([
+      {
+        taskId: 'leader-task',
+        messageId: 'm-follower',
+        cause: 'non-leader-active-leader',
+        leadership: { activeLeader: false, quorum: true, leaderNodeId: 'n1' },
+      },
+    ])
     const invitation = n1.cluster.createPairingInvitation(LOCAL_OWNER_UI)
     await n2.joinPairingInvitation(invitation, LOCAL_OWNER_UI)
     await n2.joinPairingInvitation(invitation, LOCAL_OWNER_UI)

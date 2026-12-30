@@ -258,6 +258,14 @@ export async function apply(rawCtx, rawConfig) {
             },
         },
         workerFactory,
+        rootSessionServices: {
+            get sessionToolsHost() {
+                return ctx.get('sessionToolsHost');
+            },
+            get sessionSpawnAuthority() {
+                return ctx.get('sessionSpawnAuthority');
+            },
+        },
         localWorkerInfo: {
             os: process.platform,
             labels: [...config.labels],
@@ -295,12 +303,14 @@ export async function apply(rawCtx, rawConfig) {
         installAutomationPlacement(ctx, {
             stateDir: config.stateDir,
             isActiveLeader: () => runtime.leaseStatus().active === true,
+            getLeadershipSnapshot: () => runtime.leadershipSnapshot(),
             warn: (message) => logger.warn?.(message),
         });
     }
     catch (error) {
         logger.warn?.(`automation placement is unavailable: ${messageOf(error)}`);
     }
+    ctx.provide?.('remoteRootSessionTransport', runtime.remoteRootSessionTransport);
     const offApproval = typeof ctx.on === 'function'
         ? ctx.on('approval/request', ((event, next) => runtime.interactions.handleApproval(event, next)))
         : undefined;

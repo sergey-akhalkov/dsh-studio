@@ -23,6 +23,7 @@ export declare const ROUTES: {
     readonly relations: "/api/plugins/dsh-studio-remote-agents/relations";
     readonly admin: "/api/plugins/dsh-studio-remote-agents/admin";
     readonly adminBegin: "/api/plugins/dsh-studio-remote-agents/admin/begin";
+    readonly sessionTools: "/api/plugins/dsh-studio-remote-agents/session-tools";
 };
 interface HostContextLike {
     get(name: string): unknown;

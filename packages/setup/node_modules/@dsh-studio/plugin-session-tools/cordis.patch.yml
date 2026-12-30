@@ -1,0 +1,5 @@
+# Generated from cordis.fragment.yml by scripts/generate.ts; do not edit.
+# Bundle layer for @dsh-studio/plugin-session-tools.
+- insert:
+    - id: dsh-studio-session-tools
+      name: "@dsh-studio/plugin-session-tools"

@@ -24,6 +24,12 @@ export declare const REMOTE_AGENTS_RPC_METHODS: {
     readonly remoteDecision: "remote-agents.remote.decision";
     readonly remoteSessionUi: "remote-agents.remote.sessionUi";
     readonly remoteSessionAction: "remote-agents.remote.sessionAction";
+    readonly rootSessionCatalog: "remote-agents.root-session.catalog";
+    readonly rootSessionSpawn: "remote-agents.root-session.spawn";
+    readonly rootSessionPrompt: "remote-agents.root-session.prompt";
+    readonly rootSessionWait: "remote-agents.root-session.wait";
+    readonly rootSessionStop: "remote-agents.root-session.stop";
+    readonly rootSessionOwnerCommand: "remote-agents.root-session.ownerCommand";
 };
 export interface HostNetworkTlsConfig {
     readonly caPath: string;

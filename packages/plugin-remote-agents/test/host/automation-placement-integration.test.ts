@@ -41,6 +41,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   type AutomationPlacementRuntime,
   installAutomationPlacement,
+  type PlacementLeadershipSnapshot,
 } from '../../src/host/automation-placement.js'
 
 const tempDirs: string[] = []
@@ -224,6 +225,7 @@ async function installPlacementPlugin(
   ctx: Context,
   stateDir: string,
   isActiveLeader: () => boolean,
+  getLeadershipSnapshot?: () => PlacementLeadershipSnapshot,
 ) {
   let runtime: AutomationPlacementRuntime | undefined
   const fiber = ctx.plugin(
@@ -233,6 +235,7 @@ async function installPlacementPlugin(
         runtime = installAutomationPlacement(pluginCtx as never, {
           stateDir,
           isActiveLeader,
+          ...(getLeadershipSnapshot === undefined ? {} : { getLeadershipSnapshot }),
           warn: () => undefined,
         })
       },
@@ -246,7 +249,11 @@ async function installPlacementPlugin(
   return { fiber, runtime }
 }
 
-async function mountHost(dir: string, isActiveLeader: () => boolean) {
+async function mountHost(
+  dir: string,
+  isActiveLeader: () => boolean,
+  getLeadershipSnapshot?: () => PlacementLeadershipSnapshot,
+) {
   const ctx = new Context()
   contexts.push(ctx)
   await ctx.plugin(LlmRuntime)
@@ -314,7 +321,12 @@ async function mountHost(dir: string, isActiveLeader: () => boolean) {
   })
   await ctx.plugin(ScheduleService, {})
   const placementDir = join(dir, 'placement')
-  const mounted = await installPlacementPlugin(ctx, placementDir, isActiveLeader)
+  const mounted = await installPlacementPlugin(
+    ctx,
+    placementDir,
+    isActiveLeader,
+    getLeadershipSnapshot,
+  )
   return {
     ctx,
     adapter,
@@ -692,9 +704,27 @@ describe('automation placement with real DSH Agent, Session, and Schedule', () =
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
     const dir = tempDir()
     let leader = true
+    const lease = {
+      quorum: true,
+      leaderNodeId: 'pc-leader' as string | null,
+      term: 1,
+      epoch: 1 as number | null,
+    }
+    let failLeadershipSnapshot = false
+    const getLeadershipSnapshot = (): PlacementLeadershipSnapshot => {
+      if (failLeadershipSnapshot) throw new Error('lease snapshot unavailable')
+      return {
+        activeLeader: leader,
+        quorum: lease.quorum,
+        leaderNodeId: lease.leaderNodeId,
+        term: lease.term,
+        epoch: lease.epoch,
+      }
+    }
     const { ctx, adapter, placement, placementDir, fiber, schedule } = await mountHost(
       dir,
       () => leader,
+      getLeadershipSnapshot,
     )
     const sessionA = 'lifecycle-a' as SessionId
     const sessionB = 'lifecycle-b' as SessionId
@@ -739,7 +769,12 @@ describe('automation placement with real DSH Agent, Session, and Schedule', () =
     expect(leaderOneShotView.lastDelivery).toBeDefined()
     expect(leaderOneShotView.status).toBe('ended')
     expect(leaderOneShotView.scheduledAt).toBe(leaderOneShotInitial.scheduledAt)
+    expect(placement.service.suppressionObservations()).toEqual([])
 
+    lease.quorum = true
+    lease.leaderNodeId = 'pc-leader'
+    lease.term = 2
+    lease.epoch = 2
     leader = false
     const { agent: agentA } = await ctx.agents.create({
       sessionId: sessionA,
@@ -795,6 +830,7 @@ describe('automation placement with real DSH Agent, Session, and Schedule', () =
     const bStepsBefore = sessionEventCount(agentB, 'step/start')
     const bMessagesBefore = sessionUserMessagesJson(agentB)
     const requestsBeforeFollowerAdvance = adapter.requests.length
+    const observationsBeforeFollowerAdvance = placement.service.suppressionObservations().length
 
     await vi.advanceTimersByTimeAsync(60_500)
     await waitUntil(async () => {
@@ -895,6 +931,32 @@ describe('automation placement with real DSH Agent, Session, and Schedule', () =
     expect(aMessages).toContain('ORDINARY_BATCH_PROMPT')
     expect(aMessages).not.toContain('LEADER_BATCH_PROMPT')
     expect(aMessages).toContain('A_QUEUED_ORDINARY')
+    const followerObservations = placement.service
+      .suppressionObservations()
+      .slice(observationsBeforeFollowerAdvance)
+    const followerLeadership: PlacementLeadershipSnapshot = {
+      activeLeader: false,
+      quorum: true,
+      leaderNodeId: 'pc-leader',
+      term: 2,
+      epoch: 2,
+    }
+    expect(followerObservations.length).toBeGreaterThan(0)
+    for (const observation of followerObservations) {
+      expect(observation.cause).toBe('non-leader-active-leader')
+      expect(observation.leadership).toEqual(followerLeadership)
+      expect(observation.taskId).not.toBe(ordinaryBatchTask.id)
+      expect(Number.isNaN(Date.parse(observation.recordedAt))).toBe(false)
+    }
+    expect(followerObservations.some((item) => item.taskId === leaderBatchTask.id)).toBe(true)
+    expect(
+      followerObservations.some(
+        (item) =>
+          item.taskId === followerRecurringTask.id ||
+          item.taskId === followerOneShotTask.id ||
+          item.taskId === leaderSubmitTask.id,
+      ),
+    ).toBe(true)
 
     const freshSubmitTask = await createMarkedSessionTask(
       schedule,
@@ -919,6 +981,136 @@ describe('automation placement with real DSH Agent, Session, and Schedule', () =
     expect(freshSubmitAfter.lastDelivery).toBeDefined()
     expect(freshSubmitAfter.scheduledAt).toBe(freshSubmitInitial.scheduledAt)
     expect(sessionUserMessagesJson(agentB)).not.toContain('FOLLOWER_SUBMIT_OBSERVATION')
+    expect(placement.service.suppressionObservations().at(-1)).toMatchObject({
+      taskId: freshSubmitTask.id,
+      cause: 'non-leader-active-leader',
+      leadership: followerLeadership,
+    })
+
+    lease.quorum = false
+    lease.leaderNodeId = null
+    lease.term = 3
+    lease.epoch = null
+    const noQuorumTask = await createMarkedSessionTask(
+      schedule,
+      placement,
+      sessionB,
+      'Lifecycle no quorum',
+      'NO_QUORUM_PROMPT',
+      { kind: 'every', every_seconds: 3600 },
+    )
+    const observationsBeforeNoQuorum = placement.service.suppressionObservations().length
+    await schedule.submit(noQuorumTask.id, { text: 'NO_QUORUM_OBSERVATION' })
+    await waitUntil(
+      () => placement.service.suppressionObservations().length > observationsBeforeNoQuorum,
+    )
+    await waitUntil(
+      () =>
+        agentB.status === 'idle' &&
+        agentB.inbox.nextTurn.length === 0 &&
+        agentB.inbox.nextStep.length === 0,
+    )
+    await settleAgents(ctx)
+    const noQuorumObservations = placement.service
+      .suppressionObservations()
+      .slice(observationsBeforeNoQuorum)
+    expect(noQuorumObservations.length).toBeGreaterThan(0)
+    expect(
+      noQuorumObservations.every(
+        (item) =>
+          item.taskId === noQuorumTask.id &&
+          item.cause === 'no-quorum' &&
+          item.leadership.activeLeader === false &&
+          item.leadership.quorum === false &&
+          item.leadership.leaderNodeId === null &&
+          item.leadership.term === 3 &&
+          item.leadership.epoch === null,
+      ),
+    ).toBe(true)
+    expect(sessionUserMessagesJson(agentB)).not.toContain('NO_QUORUM_OBSERVATION')
+
+    lease.quorum = true
+    lease.leaderNodeId = null
+    lease.term = 4
+    const noLeaderTask = await createMarkedSessionTask(
+      schedule,
+      placement,
+      sessionB,
+      'Lifecycle no active leader',
+      'NO_ACTIVE_LEADER_PROMPT',
+      { kind: 'every', every_seconds: 3600 },
+    )
+    const observationsBeforeNoLeader = placement.service.suppressionObservations().length
+    await schedule.submit(noLeaderTask.id, { text: 'NO_ACTIVE_LEADER_OBSERVATION' })
+    await waitUntil(
+      () => placement.service.suppressionObservations().length > observationsBeforeNoLeader,
+    )
+    await waitUntil(
+      () =>
+        agentB.status === 'idle' &&
+        agentB.inbox.nextTurn.length === 0 &&
+        agentB.inbox.nextStep.length === 0,
+    )
+    await settleAgents(ctx)
+    const noLeaderObservations = placement.service
+      .suppressionObservations()
+      .slice(observationsBeforeNoLeader)
+    expect(noLeaderObservations.length).toBeGreaterThan(0)
+    expect(
+      noLeaderObservations.every(
+        (item) =>
+          item.taskId === noLeaderTask.id &&
+          item.cause === 'no-active-leader' &&
+          item.leadership.activeLeader === false &&
+          item.leadership.quorum === true &&
+          item.leadership.leaderNodeId === null &&
+          item.leadership.term === 4,
+      ),
+    ).toBe(true)
+    expect(sessionUserMessagesJson(agentB)).not.toContain('NO_ACTIVE_LEADER_OBSERVATION')
+
+    lease.quorum = true
+    lease.leaderNodeId = 'pc-leader'
+    lease.term = 5
+    lease.epoch = 5
+    const snapshotFailureTask = await createMarkedSessionTask(
+      schedule,
+      placement,
+      sessionB,
+      'Lifecycle snapshot failure',
+      'SNAPSHOT_FAILURE_PROMPT',
+      { kind: 'every', every_seconds: 3600 },
+    )
+    failLeadershipSnapshot = true
+    const observationsBeforeSnapshotFailure = placement.service.suppressionObservations().length
+    await schedule.submit(snapshotFailureTask.id, { text: 'SNAPSHOT_FAILURE_OBSERVATION' })
+    await waitUntil(
+      () => placement.service.suppressionObservations().length > observationsBeforeSnapshotFailure,
+    )
+    await waitUntil(
+      () =>
+        agentB.status === 'idle' &&
+        agentB.inbox.nextTurn.length === 0 &&
+        agentB.inbox.nextStep.length === 0,
+    )
+    await settleAgents(ctx)
+    const snapshotFailureObservations = placement.service
+      .suppressionObservations()
+      .slice(observationsBeforeSnapshotFailure)
+    expect(snapshotFailureObservations.length).toBeGreaterThan(0)
+    expect(
+      snapshotFailureObservations.every(
+        (item) =>
+          item.taskId === snapshotFailureTask.id &&
+          item.cause === 'unknown' &&
+          item.leadership.activeLeader === false &&
+          !('quorum' in item.leadership),
+      ),
+    ).toBe(true)
+    expect(sessionUserMessagesJson(agentB)).not.toContain('SNAPSHOT_FAILURE_OBSERVATION')
+    failLeadershipSnapshot = false
+    lease.term = 6
+    lease.epoch = 6
 
     const unloadTask = await createMarkedSessionTask(
       schedule,
@@ -958,6 +1150,7 @@ describe('automation placement with real DSH Agent, Session, and Schedule', () =
         source: { kind: 'user' },
       }),
     )
+    const observationsBeforeUnload = placement.service.suppressionObservations()
     await fiber.dispose()
     releaseASecond()
     await waitUntil(() => adapter.requests.length > requestsBeforeASecondBusy + 1)
@@ -973,6 +1166,7 @@ describe('automation placement with real DSH Agent, Session, and Schedule', () =
     expect(sessionUserMessagesJson(agentA)).toContain('UNLOADED_PENDING_PROMPT')
     expect(sessionUserMessagesJson(agentA)).toContain('UNLOADED_OBSERVATION')
     expect(sessionUserMessagesJson(agentA)).toContain('A_SECOND_QUEUED')
+    expect(placement.service.suppressionObservations()).toEqual(observationsBeforeUnload)
 
     const releaseBBusy = adapter.holdNext()
     agentB.followup(
@@ -993,7 +1187,12 @@ describe('automation placement with real DSH Agent, Session, and Schedule', () =
         source: { kind: 'user' },
       }),
     )
-    const remounted = await installPlacementPlugin(ctx, placementDir, () => leader)
+    const remounted = await installPlacementPlugin(
+      ctx,
+      placementDir,
+      () => leader,
+      getLeadershipSnapshot,
+    )
     expect(remounted.runtime.service.list()).toEqual(
       expect.arrayContaining([
         leaderSubmitTask.id,
@@ -1005,6 +1204,7 @@ describe('automation placement with real DSH Agent, Session, and Schedule', () =
         reloadTask.id,
       ]),
     )
+    expect(remounted.runtime.service.suppressionObservations()).toEqual(observationsBeforeUnload)
     releaseBBusy()
     await waitUntil(() => adapter.requests.length > requestsBeforeBBusy + 1)
     await settleAgents(ctx)
@@ -1021,8 +1221,20 @@ describe('automation placement with real DSH Agent, Session, and Schedule', () =
     const reloadAfter = await schedule.view({ id: reloadTask.id })
     expect(reloadAfter.lastDelivery).toBeDefined()
     expect(reloadAfter.scheduledAt).toBe(reloadInitial.scheduledAt)
+    const observationsAfterReload = remounted.runtime.service.suppressionObservations()
+    expect(observationsAfterReload.slice(0, observationsBeforeUnload.length)).toEqual(
+      observationsBeforeUnload,
+    )
+    const reloadObservations = observationsAfterReload.slice(observationsBeforeUnload.length)
+    expect(reloadObservations.some((item) => item.taskId === reloadTask.id)).toBe(true)
+    expect(
+      reloadObservations.every(
+        (item) => item.cause === 'non-leader-active-leader' && item.leadership.term === 6,
+      ),
+    ).toBe(true)
 
     leader = true
+    const observationsBeforeRegain = remounted.runtime.service.suppressionObservations().length
     const recurringIds = [
       leaderSubmitTask.id,
       followerRecurringTask.id,
@@ -1075,5 +1287,8 @@ describe('automation placement with real DSH Agent, Session, and Schedule', () =
       expect(view.lastDelivery).toBeDefined()
       expect(view.lastDelivery?.deliveredAt).not.toBe(previous.lastDelivery?.deliveredAt)
     }
+    expect(remounted.runtime.service.suppressionObservations()).toHaveLength(
+      observationsBeforeRegain,
+    )
   })
 })
