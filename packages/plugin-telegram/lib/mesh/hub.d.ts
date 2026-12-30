@@ -227,6 +227,8 @@ export declare class Hub {
     private deliverEvent;
     private expireInteractions;
     private resolveOutboxMessageId;
+    private staleDestination;
+    private redirectSupersededOutbox;
     /** Claim and execute at most one pending outbox item while the lease is valid. */
     private flushOneOutbox;
     private recordOutboxSettlement;

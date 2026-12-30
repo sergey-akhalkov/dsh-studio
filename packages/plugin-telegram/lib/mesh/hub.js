@@ -544,6 +544,7 @@ export class Hub {
             ...(options.format === undefined ? {} : { format: options.format }),
             ...(options.eventId === undefined ? {} : { eventId: options.eventId }),
             ...(options.partId === undefined ? {} : { partId: options.partId }),
+            ...(options.allowSuperseded === true ? { allowSuperseded: true } : {}),
         };
     }
     async enqueueMessage(id, text, options = {}) {
@@ -906,7 +907,12 @@ export class Hub {
             case 'superseded': {
                 await this.enqueueMessage(`superseded:${update.update_id}`, typed.authoritativeThreadId === undefined
                     ? '⚠️ This topic was superseded during partition reconciliation and is no longer authoritative. No prompt was admitted.'
-                    : `⚠️ This topic was superseded during partition reconciliation. Continue in the authoritative topic (thread ${typed.authoritativeThreadId}); no prompt was admitted here.`, { priority: 0, threadId: typed.threadId, purpose: 'notice' });
+                    : `⚠️ This topic was superseded during partition reconciliation. Continue in the authoritative topic (thread ${typed.authoritativeThreadId}); no prompt was admitted here.`, {
+                    priority: 0,
+                    threadId: typed.threadId,
+                    purpose: 'notice',
+                    allowSuperseded: true,
+                });
                 return;
             }
         }
@@ -1825,6 +1831,50 @@ export class Hub {
             return undefined;
         return this.state.interactions[item.interactionKey]?.messageId;
     }
+    staleDestination(item, key) {
+        if (item.allowSuperseded === true)
+            return undefined;
+        const threads = new Set();
+        if (item.threadId !== undefined)
+            threads.add(item.threadId);
+        if (key?.threadId !== undefined)
+            threads.add(key.threadId);
+        for (const threadId of threads) {
+            const superseded = (this.state.supersededTopics ?? []).find((topic) => topic.threadId === threadId);
+            if (superseded === undefined)
+                continue;
+            const authoritative = this.state.topics[topicKey(superseded.nodeId, superseded.sessionId)];
+            if (authoritative?.threadId === undefined)
+                return 'blocked';
+            return {
+                threadId: authoritative.threadId,
+                convertToSend: item.kind === 'edit',
+            };
+        }
+        return undefined;
+    }
+    async redirectSupersededOutbox(item, key, lease) {
+        const stale = this.staleDestination(item, key);
+        if (stale === undefined)
+            return false;
+        if (stale === 'blocked') {
+            await this.propose({
+                type: 'outbox.settle',
+                id: item.id,
+                status: 'failed',
+                error: 'destination topic was superseded without an authoritative binding',
+            });
+            this.recordOutboxSettlement(item, 'failed', undefined, lease);
+            return true;
+        }
+        await this.propose({
+            type: 'outbox.retarget',
+            id: item.id,
+            threadId: stale.threadId,
+            ...(stale.convertToSend ? { convertToSend: true } : {}),
+        });
+        return true;
+    }
     /** Claim and execute at most one pending outbox item while the lease is valid. */
     async flushOneOutbox() {
         if (!this.active())
@@ -1840,6 +1890,8 @@ export class Hub {
         for (const item of candidates) {
             const messageId = this.resolveOutboxMessageId(item);
             const key = item.interactionKey === undefined ? undefined : this.state.interactions[item.interactionKey];
+            if (await this.redirectSupersededOutbox(item, key, lease))
+                return true;
             if (item.kind === 'edit' && messageId === undefined) {
                 const cardStillQueued = item.interactionKey !== undefined &&
                     this.state.outbox.some((entry) => entry.id !== item.id &&
@@ -1882,10 +1934,21 @@ export class Hub {
                 claimed.claimedEpoch !== lease.epoch) {
                 return false;
             }
+            const claimedKey = claimed.interactionKey === undefined
+                ? undefined
+                : this.state.interactions[claimed.interactionKey];
+            if (await this.redirectSupersededOutbox(claimed, claimedKey, lease))
+                return true;
             try {
                 if (item.kind === 'send') {
+                    const held = this.state.outbox.find((entry) => entry.id === item.id) ?? item;
+                    const heldKey = held.interactionKey === undefined
+                        ? undefined
+                        : this.state.interactions[held.interactionKey];
+                    if (await this.redirectSupersededOutbox(held, heldKey, lease))
+                        return true;
                     const options = {
-                        ...(item.threadId === undefined ? {} : { threadId: item.threadId }),
+                        ...(held.threadId === undefined ? {} : { threadId: held.threadId }),
                         ...(markup === undefined ? {} : { replyMarkup: markup }),
                     };
                     let message;
@@ -1912,8 +1975,8 @@ export class Hub {
                         messageId: message.message_id,
                     });
                     this.recordOutboxSettlement(item, 'sent', message.message_id, lease);
-                    if (item.id.startsWith('prompt:') && item.threadId !== undefined) {
-                        const topic = this.topicByThread(item.threadId);
+                    if (held.id.startsWith('prompt:') && held.threadId !== undefined) {
+                        const topic = this.topicByThread(held.threadId);
                         if (topic !== undefined)
                             await this.pinTopicMessage(topic, message.message_id);
                     }
@@ -1921,6 +1984,12 @@ export class Hub {
                 else {
                     if (messageId === undefined)
                         continue;
+                    const held = this.state.outbox.find((entry) => entry.id === item.id) ?? item;
+                    const heldKey = held.interactionKey === undefined
+                        ? undefined
+                        : this.state.interactions[held.interactionKey];
+                    if (await this.redirectSupersededOutbox(held, heldKey, lease))
+                        return true;
                     await this.gated(() => this.options.telegram.editMessageText(this.options.chatId, messageId, text.slice(0, 4096), {
                         ...(markup === undefined ? {} : { replyMarkup: markup }),
                     }));

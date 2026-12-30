@@ -445,18 +445,24 @@ export class MeshRuntime {
   private async replayJournalToOwner(
     ownerNodeId: string,
     commands: readonly EmergencyJournalCommand[],
-  ): Promise<readonly string[]> {
+  ): Promise<{ readonly accepted: readonly string[]; readonly raftApplied: readonly string[] }> {
     const response = await this.transport.request<unknown>(
       ownerNodeId,
       'hub.replayJournal',
       { nodeId: this.nodeId, commands },
       { timeoutMs: 3000 },
     )
-    if (typeof response !== 'object' || response === null) return []
-    const accepted = (response as { accepted?: unknown }).accepted
-    return Array.isArray(accepted)
-      ? accepted.filter((entry): entry is string => typeof entry === 'string')
+    if (typeof response !== 'object' || response === null) {
+      return { accepted: [], raftApplied: [] }
+    }
+    const value = response as { accepted?: unknown; raftApplied?: unknown }
+    const accepted = Array.isArray(value.accepted)
+      ? value.accepted.filter((entry): entry is string => typeof entry === 'string')
       : []
+    const raftApplied = Array.isArray(value.raftApplied)
+      ? value.raftApplied.filter((entry): entry is string => typeof entry === 'string')
+      : []
+    return { accepted, raftApplied }
   }
 
   private async handleReplayJournalRpc(from: string, params: unknown): Promise<unknown> {
@@ -479,8 +485,7 @@ export class MeshRuntime {
     )
     records.sort(compareJournalCommands)
     try {
-      const accepted = await this.capability.acceptReplay(records)
-      return { accepted }
+      return await this.capability.acceptReplay(records)
     } catch (error) {
       const code =
         typeof error === 'object' &&

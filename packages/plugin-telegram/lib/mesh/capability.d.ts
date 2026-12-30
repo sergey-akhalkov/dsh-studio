@@ -17,6 +17,11 @@ export interface HubCapabilityExchangePayload {
 export interface HubCapabilityExchange {
     exchange(peerId: string, payload: HubCapabilityExchangePayload): Promise<HubCapabilityExchangePayload>;
 }
+export interface HubReplayAcknowledgement {
+    readonly accepted: readonly string[];
+    /** IDs the receiver confirmed are applied in Raft, not merely durably copied. */
+    readonly raftApplied: readonly string[];
+}
 export interface HubCapabilityManagerOptions {
     readonly localNodeId: string;
     readonly initialVoters: readonly string[];
@@ -33,7 +38,7 @@ export interface HubCapabilityManagerOptions {
         readonly role?: CapabilityNodeRole;
     };
     readonly syncFromOwner?: (ownerNodeId: string) => Promise<void>;
-    readonly replayToOwner?: (ownerNodeId: string, commands: readonly EmergencyJournalCommand[]) => Promise<readonly string[]>;
+    readonly replayToOwner?: (ownerNodeId: string, commands: readonly EmergencyJournalCommand[]) => Promise<readonly string[] | HubReplayAcknowledgement>;
     readonly refreshIntervalMs?: number;
     readonly nowMono?: () => number;
     readonly nowWall?: () => number;
@@ -96,6 +101,10 @@ export declare class HubCapabilityManager {
     private timer;
     private refreshing;
     private replaying;
+    private reconciliationBarrier;
+    private acceptReplayInFlight;
+    private pendingForeignBatch;
+    private readonly lastForwardSyncAt;
     private retryUnknownAfterReplay;
     private yieldedTo;
     private dynamicCheckPending;
@@ -117,8 +126,11 @@ export declare class HubCapabilityManager {
     private applyMembership;
     private exchangePeers;
     private syncOwner;
+    private commandForRaft;
     private replayPendingToRaft;
     private replayPendingToOwner;
+    private syncForwardedBranch;
+    private applyForeignBatch;
     /** Refresh leadership observation, reachable voters, return check and journal replay. */
     refresh(): Promise<CapabilityFailoverSnapshot | undefined>;
     start(): Promise<void>;
@@ -126,7 +138,7 @@ export declare class HubCapabilityManager {
     exchangePayload(): HubCapabilityExchangePayload;
     handleExchange(from: string, params: unknown): HubCapabilityExchangePayload;
     /** Called by the authenticated mesh RPC handler of the current Hub owner. */
-    acceptReplay(records: readonly EmergencyJournalCommand[]): Promise<readonly string[]>;
+    acceptReplay(records: readonly EmergencyJournalCommand[]): Promise<HubReplayAcknowledgement>;
     leadership(): HubLeadership;
     proposer(): HubProposer;
     snapshot(): CapabilityFailoverSnapshot;

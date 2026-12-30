@@ -241,6 +241,8 @@ export interface HubOutboxItem {
   /** Durable event and part identifiers used for delivery receipts. */
   readonly eventId?: string
   readonly partId?: string
+  /** Rejection notices intentionally answer inside a superseded topic. */
+  readonly allowSuperseded?: boolean
   readonly priority: number
   readonly createdAt: number
   readonly notBefore?: number
@@ -309,6 +311,10 @@ export interface HubTopic {
   readonly originPriority?: number
   readonly originSeq?: number
   readonly originCommandId?: string
+  /** True once the binding was committed to Raft (or came from a committed base state). */
+  readonly committed?: boolean
+  /** Groups emergency candidates replayed in one reconciliation batch. */
+  readonly reconciliationId?: string
   readonly supersededByThreadId?: number
 }
 
@@ -420,6 +426,12 @@ export type HubCommand =
   | { readonly type: 'actions.register'; readonly actions: Readonly<Record<string, HubAction>> }
   | { readonly type: 'outbox.enqueue'; readonly items: readonly HubOutboxItem[] }
   | { readonly type: 'outbox.discard'; readonly ids: readonly string[] }
+  | {
+      readonly type: 'outbox.retarget'
+      readonly id: string
+      readonly threadId: number
+      readonly convertToSend?: boolean
+    }
   | {
       readonly type: 'outbox.claim'
       readonly id: string

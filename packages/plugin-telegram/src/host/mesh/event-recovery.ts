@@ -52,6 +52,8 @@ export interface EventRecoverySnapshot {
   readonly events: readonly RecoveryEventRecord[]
   readonly parts: readonly RecoveryPart[]
   readonly receipts: readonly RecoveryReceipt[]
+  /** Released completed event ids kept for identifier-based dedup across merges. */
+  readonly completedEvents?: readonly string[]
 }
 
 interface EventRecoveryDocument extends EventRecoverySnapshot {
@@ -59,6 +61,7 @@ interface EventRecoveryDocument extends EventRecoverySnapshot {
   readonly nodeId: string
   readonly maxEvents: number
   readonly overflowPolicy: 'reject-newest'
+  readonly completedEvents: readonly string[]
 }
 
 export interface EventRecoveryStatus {
@@ -192,6 +195,7 @@ export class EventRecoveryStore {
   private readonly events = new Map<string, RecoveryEventRecord>()
   private readonly parts = new Map<string, RecoveryPart>()
   private readonly receipts = new Map<string, RecoveryReceipt>()
+  private readonly completedEvents = new Set<string>()
   private healthy = true
   private loadError: string | undefined
   private lastError: string | undefined
@@ -229,9 +233,19 @@ export class EventRecoveryStore {
         throw new Error('event recovery parts are invalid')
       if (!Array.isArray(parsed.receipts) || !parsed.receipts.every(validReceipt))
         throw new Error('event recovery receipts are invalid')
+      if (
+        parsed.completedEvents !== undefined &&
+        (!Array.isArray(parsed.completedEvents) ||
+          !parsed.completedEvents.every((id): id is string => typeof id === 'string'))
+      )
+        throw new Error('event recovery completed events are invalid')
       for (const record of parsed.events) this.events.set(record.event.id, { ...record })
       for (const part of parsed.parts) this.parts.set(part.partId, { ...part })
       for (const receipt of parsed.receipts) this.receipts.set(receipt.receiptId, { ...receipt })
+      for (const id of (parsed.completedEvents as string[] | undefined) ?? []) {
+        this.completedEvents.add(id)
+      }
+      this.pruneCompleted(this.events, this.parts, this.receipts, this.completedEvents)
     } catch (error) {
       this.healthy = false
       this.loadError = error instanceof Error ? error.message : 'invalid recovery state'
@@ -248,6 +262,7 @@ export class EventRecoveryStore {
     events: ReadonlyMap<string, RecoveryEventRecord>,
     parts: ReadonlyMap<string, RecoveryPart>,
     receipts: ReadonlyMap<string, RecoveryReceipt>,
+    completedEvents: ReadonlySet<string>,
   ): void {
     if (this.path === undefined) return
     const directory = dirname(this.path)
@@ -262,6 +277,7 @@ export class EventRecoveryStore {
       events: [...events.values()],
       parts: [...parts.values()],
       receipts: [...receipts.values()],
+      completedEvents: [...completedEvents],
     }
     try {
       this.fs.writeFile(temporary, `${JSON.stringify(document, null, 2)}\n`)
@@ -290,6 +306,62 @@ export class EventRecoveryStore {
     return new Map(map)
   }
 
+  private adopt(
+    events: Map<string, RecoveryEventRecord>,
+    parts: Map<string, RecoveryPart>,
+    receipts: Map<string, RecoveryReceipt>,
+    completedEvents: Set<string>,
+  ): void {
+    this.events.clear()
+    for (const [id, record] of events) this.events.set(id, record)
+    this.parts.clear()
+    for (const [id, part] of parts) this.parts.set(id, part)
+    this.receipts.clear()
+    for (const [id, receipt] of receipts) this.receipts.set(id, receipt)
+    this.completedEvents.clear()
+    for (const id of completedEvents) this.completedEvents.add(id)
+  }
+
+  private resolvedByMaps(
+    eventId: string,
+    parts: ReadonlyMap<string, RecoveryPart>,
+    receipts: ReadonlyMap<string, RecoveryReceipt>,
+    completedEvents: ReadonlySet<string>,
+  ): boolean {
+    if (completedEvents.has(eventId) || receipts.has(`receipt:${eventId}`)) return true
+    for (const receipt of receipts.values()) {
+      if (receipt.eventId === eventId && receipt.partId === undefined) return true
+    }
+    const eventParts = [...parts.values()].filter((part) => part.eventId === eventId)
+    if (eventParts.length === 0) return false
+    return eventParts.every(
+      (part) =>
+        receipts.has(`receipt:${part.partId}`) ||
+        [...receipts.values()].some(
+          (receipt) => receipt.eventId === eventId && receipt.partId === part.partId,
+        ),
+    )
+  }
+
+  private pruneCompleted(
+    events: Map<string, RecoveryEventRecord>,
+    parts: Map<string, RecoveryPart>,
+    receipts: Map<string, RecoveryReceipt>,
+    completedEvents: Set<string>,
+  ): void {
+    const candidates = new Set<string>([...events.keys()])
+    for (const part of parts.values()) candidates.add(part.eventId)
+    for (const receipt of receipts.values()) candidates.add(receipt.eventId)
+    for (const eventId of candidates) {
+      if (!this.resolvedByMaps(eventId, parts, receipts, completedEvents)) continue
+      completedEvents.add(eventId)
+      events.delete(eventId)
+      for (const part of [...parts.values()]) {
+        if (part.eventId === eventId) parts.delete(part.partId)
+      }
+    }
+  }
+
   snapshot(): EventRecoverySnapshot {
     return {
       events: [...this.events.values()].map((record) => ({
@@ -298,6 +370,7 @@ export class EventRecoveryStore {
       })),
       parts: [...this.parts.values()].map((part) => ({ ...part })),
       receipts: [...this.receipts.values()].map((receipt) => ({ ...receipt })),
+      completedEvents: [...this.completedEvents],
     }
   }
 
@@ -307,9 +380,20 @@ export class EventRecoveryStore {
 
   addLocalEvent(event: ConnectorEvent): RecoveryEventRecord {
     this.writable()
-    const existing = this.events.get(event.id)
+    const events = this.cloneMap(this.events)
+    const parts = this.cloneMap(this.parts)
+    const completed = new Set(this.completedEvents)
+    this.pruneCompleted(events, parts, this.receipts, completed)
+    const existing = events.get(event.id)
     if (existing !== undefined) return existing
-    if (this.events.size >= this.maxEvents) {
+    if (completed.has(event.id)) {
+      return {
+        event: { ...event },
+        originNodeId: event.nodeId,
+        receivedFrom: event.nodeId,
+      }
+    }
+    if (events.size >= this.maxEvents) {
       this.overflowed = true
       const message = `event recovery queue is full (${this.maxEvents} events, ${EVENT_RECOVERY_OVERFLOW_POLICY})`
       this.report(message)
@@ -320,10 +404,9 @@ export class EventRecoveryStore {
       originNodeId: event.nodeId,
       receivedFrom: event.nodeId,
     }
-    const events = this.cloneMap(this.events)
     events.set(event.id, record)
-    this.persist(events, this.parts, this.receipts)
-    this.events.set(event.id, record)
+    this.persist(events, parts, this.receipts, completed)
+    this.adopt(events, parts, this.receipts, completed)
     return record
   }
 
@@ -334,8 +417,12 @@ export class EventRecoveryStore {
   ): number {
     this.writable()
     const next = this.cloneMap(this.events)
+    const parts = this.cloneMap(this.parts)
+    const completed = new Set(this.completedEvents)
+    this.pruneCompleted(next, parts, this.receipts, completed)
     let added = 0
     for (const event of events) {
+      if (completed.has(event.id)) continue
       if (next.has(event.id)) continue
       if (next.size >= this.maxEvents) {
         this.overflowed = true
@@ -351,9 +438,8 @@ export class EventRecoveryStore {
       added += 1
     }
     if (added === 0) return 0
-    this.persist(next, this.parts, this.receipts)
-    this.events.clear()
-    for (const [id, record] of next) this.events.set(id, record)
+    this.persist(next, parts, this.receipts, completed)
+    this.adopt(next, parts, this.receipts, completed)
     return added
   }
 
@@ -361,6 +447,8 @@ export class EventRecoveryStore {
     this.writable()
     const at = this.now()
     const next = this.cloneMap(this.events)
+    const parts = this.cloneMap(this.parts)
+    const completed = new Set(this.completedEvents)
     let changed = false
     for (const id of eventIds) {
       const record = next.get(id)
@@ -369,9 +457,9 @@ export class EventRecoveryStore {
       changed = true
     }
     if (!changed) return 0
-    this.persist(next, this.parts, this.receipts)
-    this.events.clear()
-    for (const [id, record] of next) this.events.set(id, record)
+    this.pruneCompleted(next, parts, this.receipts, completed)
+    this.persist(next, parts, this.receipts, completed)
+    this.adopt(next, parts, this.receipts, completed)
     return 1
   }
 
@@ -388,8 +476,11 @@ export class EventRecoveryStore {
       return
     const parts = this.cloneMap(this.parts)
     parts.set(part.partId, merged)
-    this.persist(this.events, parts, this.receipts)
-    this.parts.set(part.partId, merged)
+    const events = this.cloneMap(this.events)
+    const completed = new Set(this.completedEvents)
+    this.pruneCompleted(events, parts, this.receipts, completed)
+    this.persist(events, parts, this.receipts, completed)
+    this.adopt(events, parts, this.receipts, completed)
   }
 
   recordReceipt(receipt: RecoveryReceipt): void {
@@ -406,8 +497,12 @@ export class EventRecoveryStore {
       return
     const receipts = this.cloneMap(this.receipts)
     receipts.set(receipt.receiptId, merged)
-    this.persist(this.events, this.parts, receipts)
-    this.receipts.set(receipt.receiptId, merged)
+    const events = this.cloneMap(this.events)
+    const parts = this.cloneMap(this.parts)
+    const completed = new Set(this.completedEvents)
+    this.pruneCompleted(events, parts, receipts, completed)
+    this.persist(events, parts, receipts, completed)
+    this.adopt(events, parts, receipts, completed)
   }
 
   recordEventReceipt(
@@ -445,33 +540,15 @@ export class EventRecoveryStore {
     const events = this.cloneMap(this.events)
     const parts = this.cloneMap(this.parts)
     const receipts = this.cloneMap(this.receipts)
+    const completed = new Set(this.completedEvents)
     let changed = false
-    for (const raw of snapshot.events) {
-      if (!validEventRecord(raw)) continue
-      if (events.has(raw.event.id)) {
-        const current = events.get(raw.event.id)
-        if (
-          current !== undefined &&
-          raw.acceptedBy !== undefined &&
-          current.acceptedBy === undefined
-        ) {
-          events.set(raw.event.id, {
-            ...current,
-            acceptedBy: raw.acceptedBy,
-            ...(raw.acceptedAt === undefined ? {} : { acceptedAt: raw.acceptedAt }),
-          })
+    if (Array.isArray(snapshot.completedEvents)) {
+      for (const id of snapshot.completedEvents) {
+        if (typeof id === 'string' && !completed.has(id)) {
+          completed.add(id)
           changed = true
         }
-        continue
       }
-      if (events.size >= this.maxEvents) {
-        this.overflowed = true
-        const message = `event recovery queue is full (${this.maxEvents} events, ${EVENT_RECOVERY_OVERFLOW_POLICY})`
-        this.report(message)
-        throw new RecoveryStoreError('queue-overflow', message)
-      }
-      events.set(raw.event.id, { ...raw, event: { ...raw.event } })
-      changed = true
     }
     for (const raw of snapshot.parts) {
       if (!validPart(raw)) continue
@@ -502,14 +579,44 @@ export class EventRecoveryStore {
         changed = true
       }
     }
+    const beforePrune = completed.size
+    this.pruneCompleted(events, parts, receipts, completed)
+    if (completed.size !== beforePrune) changed = true
+    for (const raw of snapshot.events) {
+      if (!validEventRecord(raw)) continue
+      const eventId = raw.event.id
+      if (completed.has(eventId) || this.resolvedByMaps(eventId, parts, receipts, completed)) {
+        if (!completed.has(eventId)) completed.add(eventId)
+        continue
+      }
+      if (events.has(eventId)) {
+        const current = events.get(eventId)
+        if (
+          current !== undefined &&
+          raw.acceptedBy !== undefined &&
+          current.acceptedBy === undefined
+        ) {
+          events.set(eventId, {
+            ...current,
+            acceptedBy: raw.acceptedBy,
+            ...(raw.acceptedAt === undefined ? {} : { acceptedAt: raw.acceptedAt }),
+          })
+          changed = true
+        }
+        continue
+      }
+      if (events.size >= this.maxEvents) {
+        this.overflowed = true
+        const message = `event recovery queue is full (${this.maxEvents} events, ${EVENT_RECOVERY_OVERFLOW_POLICY})`
+        this.report(message)
+        throw new RecoveryStoreError('queue-overflow', message)
+      }
+      events.set(eventId, { ...raw, event: { ...raw.event } })
+      changed = true
+    }
     if (!changed) return 0
-    this.persist(events, parts, receipts)
-    this.events.clear()
-    for (const [id, record] of events) this.events.set(id, record)
-    this.parts.clear()
-    for (const [id, part] of parts) this.parts.set(id, part)
-    this.receipts.clear()
-    for (const [id, receipt] of receipts) this.receipts.set(id, receipt)
+    this.persist(events, parts, receipts, completed)
+    this.adopt(events, parts, receipts, completed)
     return 1
   }
 
@@ -526,6 +633,7 @@ export class EventRecoveryStore {
   }
 
   isResolved(eventId: string): boolean {
+    if (this.completedEvents.has(eventId)) return true
     const eventReceipt = this.receipts.get(`receipt:${eventId}`)
     if (eventReceipt !== undefined) return true
     if (

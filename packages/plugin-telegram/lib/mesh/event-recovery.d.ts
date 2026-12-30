@@ -37,6 +37,8 @@ export interface EventRecoverySnapshot {
     readonly events: readonly RecoveryEventRecord[];
     readonly parts: readonly RecoveryPart[];
     readonly receipts: readonly RecoveryReceipt[];
+    /** Released completed event ids kept for identifier-based dedup across merges. */
+    readonly completedEvents?: readonly string[];
 }
 export interface EventRecoveryStatus {
     readonly nodeId: string;
@@ -74,6 +76,7 @@ export declare class EventRecoveryStore {
     private readonly events;
     private readonly parts;
     private readonly receipts;
+    private readonly completedEvents;
     private healthy;
     private loadError;
     private lastError;
@@ -86,6 +89,9 @@ export declare class EventRecoveryStore {
     private persist;
     private writable;
     private cloneMap;
+    private adopt;
+    private resolvedByMaps;
+    private pruneCompleted;
     snapshot(): EventRecoverySnapshot;
     hasEvent(eventId: string): boolean;
     addLocalEvent(event: ConnectorEvent): RecoveryEventRecord;

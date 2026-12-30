@@ -917,6 +917,219 @@ describe('Telegram emergency Bridge behavior and returning Hub checks', () => {
     })
   })
 
+  it('retargets reconciled outbox sends and converts edits into authoritative-topic sends', async () => {
+    const report = questionReport('abcdabcdabcdabcd')
+    let state = withTopic(boundState(), { threadId: 100 })
+    state = applyHubCommand(state, {
+      type: 'interaction.report',
+      report,
+      threadId: 200,
+      title: 'Desk task',
+    })
+    state = applyHubCommand(state, {
+      type: 'interaction.decide',
+      nodeId: 'desk',
+      callRef: report.callRef,
+      decision: { kind: 'question', answer: { answers: [{ id: 'q1', selected: ['Red'] }] } },
+      outcomeText: 'Answered: Red',
+    })
+    const key = interactionKey('desk', report.callRef)
+    const supersededRecord = {
+      nodeId: 'desk',
+      sessionId: 's1',
+      threadId: 200,
+      title: 'Duplicate topic',
+      createdAt: 2,
+      state: 'superseded' as const,
+      committed: false,
+      supersededByThreadId: 100,
+    }
+    state = {
+      ...state,
+      topics: {
+        ...state.topics,
+        [topicKey('desk', 's1')]: {
+          ...state.topics[topicKey('desk', 's1')]!,
+          committed: true,
+        },
+      },
+      supersededTopics: [supersededRecord],
+      outbox: [
+        ...state.outbox.map((item) => ({ ...item, threadId: 200 })),
+        {
+          id: 'stale-send',
+          kind: 'send' as const,
+          chatId: CHAT,
+          threadId: 200,
+          text: 'stale send',
+          purpose: 'message' as const,
+          priority: 1,
+          createdAt: 1,
+          status: 'pending' as const,
+          attempts: 0,
+        },
+      ],
+    }
+    const rig = makeRig({ baseState: state })
+    rig.clock.advance(100)
+    await rig.manager.refresh()
+    rig.hub.start()
+    await waitFor(
+      () =>
+        rig.telegram.sent.some((entry) => entry.text === 'stale send') &&
+        rig.telegram.sent.some((entry) => entry.text.includes('Answered: Red')) &&
+        rig.overlay.state.outbox.length === 0,
+      4000,
+    )
+    expect(rig.telegram.sent.every((entry) => entry.threadId !== 200)).toBe(true)
+    expect(rig.telegram.sent.find((entry) => entry.text === 'stale send')?.threadId).toBe(100)
+    expect(rig.telegram.sent.find((entry) => entry.text.includes('Answered: Red'))?.threadId).toBe(
+      100,
+    )
+    expect(rig.telegram.edits).toEqual([])
+    expect(rig.overlay.state.interactions[key]?.threadId).toBe(100)
+
+    // Reducer-level reconciliation also fixes outbox state when the committed binding arrives.
+    let provisional = applyHubCommand(emptyHubState(), {
+      type: 'hub.bind',
+      chatId: CHAT,
+      ownerId: OWNER,
+    })
+    provisional = applyHubCommand(
+      provisional,
+      {
+        type: 'topic.bind',
+        topic: {
+          nodeId: 'desk',
+          sessionId: 's1',
+          threadId: 200,
+          title: 'Duplicate',
+          createdAt: 1,
+          state: 'active',
+          originNodeId: 'desk',
+          originPriority: 1,
+        },
+      },
+      { provisional: true },
+    )
+    provisional = applyHubCommand(
+      provisional,
+      {
+        type: 'outbox.enqueue',
+        items: [
+          {
+            id: 'model-send',
+            kind: 'send',
+            chatId: CHAT,
+            threadId: 200,
+            text: 'model pending',
+            purpose: 'message',
+            priority: 1,
+            createdAt: 1,
+          },
+        ],
+      },
+      { provisional: true },
+    )
+    const reconciled = applyHubCommand(provisional, {
+      type: 'topic.bind',
+      topic: {
+        nodeId: 'desk',
+        sessionId: 's1',
+        threadId: 100,
+        title: 'Committed',
+        createdAt: 1,
+        state: 'active',
+      },
+    })
+    expect(reconciled.topics[topicKey('desk', 's1')]?.threadId).toBe(100)
+    expect(reconciled.outbox.find((item) => item.id === 'model-send')?.threadId).toBe(100)
+    expect(reconciled.supersededTopics.map((topic) => topic.threadId)).toEqual([200])
+  })
+
+  it('keeps a previously committed emergency binding ahead of a new higher-priority emergency period', () => {
+    let base = boundState()
+    base = applyHubCommand(base, {
+      type: 'topic.bind',
+      topic: {
+        nodeId: 'desk',
+        sessionId: 's1',
+        threadId: 100,
+        title: 'Period one emergency topic',
+        createdAt: 1,
+        state: 'active',
+        originNodeId: 'desk',
+        originPriority: 1,
+        originSeq: 1,
+        originCommandId: 'desk:000000000001',
+        reconciliationId: 'period-one',
+      },
+    })
+    expect(base.topics[topicKey('desk', 's1')]).toMatchObject({
+      threadId: 100,
+      committed: true,
+      originNodeId: 'desk',
+    })
+    const secondPeriod = applyHubCommand(base, {
+      type: 'topic.bind',
+      topic: {
+        nodeId: 'desk',
+        sessionId: 's1',
+        threadId: 200,
+        title: 'Period two higher-priority emergency topic',
+        createdAt: 2,
+        state: 'active',
+        originNodeId: 'studio',
+        originPriority: 0,
+        originSeq: 1,
+        originCommandId: 'studio:000000000001',
+        reconciliationId: 'period-two',
+      },
+    })
+    expect(secondPeriod.topics[topicKey('desk', 's1')]?.threadId).toBe(100)
+    expect(secondPeriod.supersededTopics.map((topic) => topic.threadId)).toEqual([200])
+
+    const provisional = applyHubCommand(
+      base,
+      {
+        type: 'topic.bind',
+        topic: {
+          nodeId: 'desk',
+          sessionId: 's1',
+          threadId: 400,
+          title: 'Provisional period two',
+          createdAt: 3,
+          state: 'active',
+          originNodeId: 'studio',
+          originPriority: 0,
+        },
+      },
+      { provisional: true },
+    )
+    expect(provisional.topics[topicKey('desk', 's1')]?.threadId).toBe(100)
+    expect(provisional.supersededTopics.map((topic) => topic.threadId)).toEqual([400])
+
+    // Candidates replayed in the same reconciliation batch still compete by priority.
+    const sameBatch = applyHubCommand(base, {
+      type: 'topic.bind',
+      topic: {
+        nodeId: 'desk',
+        sessionId: 's1',
+        threadId: 300,
+        title: 'Same batch higher-priority candidate',
+        createdAt: 4,
+        state: 'active',
+        originNodeId: 'studio',
+        originPriority: 0,
+        originSeq: 1,
+        originCommandId: 'studio:000000000002',
+        reconciliationId: 'period-one',
+      },
+    })
+    expect(sameBatch.topics[topicKey('desk', 's1')]?.threadId).toBe(300)
+    expect(sameBatch.supersededTopics.map((topic) => topic.threadId)).toEqual([100])
+  })
+
   it('backs off on Telegram 409 Conflict without consuming updates and exposes the state', async () => {
     const sleepCalls: number[] = []
     const rig = makeRig({

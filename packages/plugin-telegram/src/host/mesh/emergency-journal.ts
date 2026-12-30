@@ -36,7 +36,9 @@ export interface EmergencyJournalCommand {
   readonly id: string
   readonly seq: number
   readonly recordedAt: number
-  readonly status: 'staged' | 'confirmed'
+  /** `forwarded` is a durable copy on another owner; only `confirmed` is Raft-applied. */
+  readonly status: 'staged' | 'forwarded' | 'confirmed'
+  readonly forwardedTo?: string
   readonly command: HubCommand
 }
 
@@ -125,7 +127,8 @@ function validCommandRecord(value: unknown): value is EmergencyJournalCommand {
   if (typeof record.seq !== 'number' || !Number.isSafeInteger(record.seq) || record.seq < 1)
     return false
   if (typeof record.recordedAt !== 'number') return false
-  if (record.status !== 'staged' && record.status !== 'confirmed') return false
+  if (record.status !== 'staged' && record.status !== 'forwarded' && record.status !== 'confirmed')
+    return false
   const command = record.command
   if (typeof command !== 'object' || command === null) return false
   return typeof (command as { type?: unknown }).type === 'string'
@@ -199,7 +202,10 @@ export class EmergencyJournal {
   }
 
   get pendingCount(): number {
-    return this.records.reduce((count, record) => count + (record.status === 'staged' ? 1 : 0), 0)
+    return this.records.reduce(
+      (count, record) => count + (record.status === 'confirmed' ? 0 : 1),
+      0,
+    )
   }
 
   get totalCount(): number {
@@ -207,7 +213,9 @@ export class EmergencyJournal {
   }
 
   pendingCommands(): readonly EmergencyJournalCommand[] {
-    return this.records.filter((record) => record.status === 'staged').sort(compareJournalCommands)
+    return this.records
+      .filter((record) => record.status !== 'confirmed')
+      .sort(compareJournalCommands)
   }
 
   allCommands(): readonly EmergencyJournalCommand[] {
@@ -235,7 +243,9 @@ export class EmergencyJournal {
       return this.cachedState
     let state: HubState =
       baseState.supersededTopics === undefined ? { ...baseState, supersededTopics: [] } : baseState
-    for (const record of this.pendingCommands()) state = applyHubCommand(state, record.command)
+    for (const record of this.pendingCommands()) {
+      state = applyHubCommand(state, record.command, { provisional: true })
+    }
     this.cachedBase = baseState
     this.cachedRevision = this.revision
     this.cachedState = state
@@ -307,14 +317,33 @@ export class EmergencyJournal {
         `emergency journal is unavailable: ${this.loadError ?? 'load failed'}`,
       )
     const known = new Set(this.records.map((record) => record.id))
+    const incomingById = new Map(incoming.map((record) => [record.id, record]))
     const additions: EmergencyJournalCommand[] = []
     for (const raw of incoming) {
       if (!validCommandRecord(raw) || known.has(raw.id)) continue
       known.add(raw.id)
       additions.push({ ...raw, command: raw.command })
     }
-    if (additions.length === 0) return 0
-    const candidateRecords = [...this.records, ...additions]
+    let changed = additions.length > 0
+    const existingRecords = this.records.map((record) => {
+      const remote = incomingById.get(record.id)
+      if (remote === undefined) return record
+      if (remote.status === 'confirmed' && record.status !== 'confirmed') {
+        changed = true
+        return { ...record, status: 'confirmed' as const, forwardedTo: undefined }
+      }
+      if (
+        record.status === 'staged' &&
+        remote.status === 'forwarded' &&
+        remote.forwardedTo !== undefined
+      ) {
+        changed = true
+        return { ...record, status: 'forwarded' as const, forwardedTo: remote.forwardedTo }
+      }
+      return record
+    })
+    if (!changed) return 0
+    const candidateRecords = [...existingRecords, ...additions]
     const candidateNextSeq = Math.max(this.nextSeq, ...additions.map((record) => record.seq + 1))
     const candidateState = this.materialize(candidateRecords, baseState)
     const document = documentFrom(this.nodeId, candidateNextSeq, candidateRecords, candidateState)
@@ -345,9 +374,44 @@ export class EmergencyJournal {
     const targets = new Set(ids)
     let changed = false
     const candidateRecords = this.records.map((record) => {
-      if (record.status !== 'staged' || !targets.has(record.id)) return record
+      if (record.status === 'confirmed' || !targets.has(record.id)) return record
       changed = true
-      return { ...record, status: 'confirmed' as const }
+      return { ...record, status: 'confirmed' as const, forwardedTo: undefined }
+    })
+    if (!changed) return 0
+    const candidateState = this.materialize(candidateRecords, baseState)
+    const document = documentFrom(this.nodeId, this.nextSeq, candidateRecords, candidateState)
+    try {
+      this.atomicPersist(document)
+    } catch (error) {
+      this.writeFailures += 1
+      this.lastWriteError = error instanceof Error ? error.message : 'unknown write error'
+      throw new EmergencyJournalError(
+        'durable-write-failed',
+        `emergency journal write failed: ${this.lastWriteError}`,
+        { cause: error },
+      )
+    }
+    this.records = candidateRecords
+    this.revision += 1
+    this.materialized = candidateState
+    return 1
+  }
+
+  /** Records that another owner durably accepted this branch without re-confirming it in Raft. */
+  markForwarded(ids: readonly string[], ownerNodeId: string, baseState: HubState): number {
+    if (!this.healthy)
+      throw new EmergencyJournalError(
+        'durable-state-unavailable',
+        `emergency journal is unavailable: ${this.loadError ?? 'load failed'}`,
+      )
+    const targets = new Set(ids)
+    let changed = false
+    const candidateRecords = this.records.map((record) => {
+      if (record.status === 'confirmed' || !targets.has(record.id)) return record
+      if (record.forwardedTo === ownerNodeId) return record
+      changed = true
+      return { ...record, status: 'forwarded' as const, forwardedTo: ownerNodeId }
     })
     if (!changed) return 0
     const candidateState = this.materialize(candidateRecords, baseState)
@@ -373,9 +437,9 @@ export class EmergencyJournal {
     let state: HubState =
       baseState.supersededTopics === undefined ? { ...baseState, supersededTopics: [] } : baseState
     for (const record of [...records]
-      .filter((entry) => entry.status === 'staged')
+      .filter((entry) => entry.status !== 'confirmed')
       .sort(compareJournalCommands)) {
-      state = applyHubCommand(state, record.command)
+      state = applyHubCommand(state, record.command, { provisional: true })
     }
     return state
   }
