@@ -512,9 +512,7 @@ describe('scheduled-message goal hook integration', () => {
   it('creates no goal for a schedule target other than new or a rejected step', async () => {
     const existing = await mountHost({ scheduleKind: 'session', driver: false })
     const existingAgent = await addRoot(existing.ctx, existing.dir)
-    existingAgent.followup(
-      scheduleMessage('task-1', '2026-12-30T13:14:57.106Z', 'Send a reminder'),
-    )
+    existingAgent.followup(scheduleMessage('task-1', '2026-12-30T13:14:57.106Z', 'Send a reminder'))
     await existingAgent.whenIdle().catch(() => undefined)
     expect(existing.adapter.requests).toHaveLength(1)
     expect(existing.ctx.goals.get(existingAgent)).toBeUndefined()
@@ -522,9 +520,7 @@ describe('scheduled-message goal hook integration', () => {
     const rejected = await mountHost({ scheduleKind: 'new', driver: false })
     rejected.ctx.on('agent/pre-step', async () => ({ kind: 'reject' }), { prepend: true })
     const rejectedAgent = await addRoot(rejected.ctx, rejected.dir)
-    rejectedAgent.followup(
-      scheduleMessage('task-1', '2026-12-30T13:14:57.106Z', 'Do not start'),
-    )
+    rejectedAgent.followup(scheduleMessage('task-1', '2026-12-30T13:14:57.106Z', 'Do not start'))
     await rejectedAgent.whenIdle().catch(() => undefined)
     expect(rejected.adapter.requests).toEqual([])
     expect(rejected.ctx.goals.get(rejectedAgent)).toBeUndefined()
@@ -533,15 +529,11 @@ describe('scheduled-message goal hook integration', () => {
   it('rejects duplicate target-new delivery before the adapter request', async () => {
     const { ctx, adapter, dir } = await mountHost({ scheduleKind: 'new', driver: false })
     const agent = await addRoot(ctx, dir)
-    agent.followup(
-      scheduleMessage('task-1', '2026-12-30T13:14:57.106Z', 'Run once'),
-    )
+    agent.followup(scheduleMessage('task-1', '2026-12-30T13:14:57.106Z', 'Run once'))
     await agent.whenIdle().catch(() => undefined)
     expect(adapter.requests).toHaveLength(1)
     const goalId = ctx.goals.get(agent)?.id
-    agent.followup(
-      scheduleMessage('task-1', '2026-12-30T13:14:57.106Z', 'Run once'),
-    )
+    agent.followup(scheduleMessage('task-1', '2026-12-30T13:14:57.106Z', 'Run once'))
     await agent.whenIdle().catch(() => undefined)
     expect(adapter.requests).toHaveLength(1)
     expect(ctx.goals.get(agent)?.id).toBe(goalId)
@@ -550,9 +542,7 @@ describe('scheduled-message goal hook integration', () => {
   it('keeps schedule traffic out of direct-human evidence', async () => {
     const { ctx, dir } = await mountHost({ scheduleKind: 'new', driver: false })
     const agent = await addRoot(ctx, dir)
-    agent.followup(
-      scheduleMessage('task-1', '2026-12-30T13:14:57.106Z', 'Run the task'),
-    )
+    agent.followup(scheduleMessage('task-1', '2026-12-30T13:14:57.106Z', 'Run the task'))
     await agent.whenIdle().catch(() => undefined)
     const goal = ctx.goals.get(agent)
     if (goal === undefined) throw new Error('scheduled goal missing')
@@ -562,9 +552,7 @@ describe('scheduled-message goal hook integration', () => {
       { code: 'validated-stop', message: 'Waiting for you: login' },
     )
     const prompts = installCapturingValidator(ctx, () => 'deny')
-    agent.followup(
-      scheduleMessage('task-1', '2026-12-30T13:15:57.106Z', 'Run another task'),
-    )
+    agent.followup(scheduleMessage('task-1', '2026-12-30T13:15:57.106Z', 'Run another task'))
     await agent.whenIdle().catch(() => undefined)
     expect(prompts).toHaveLength(0)
   })
@@ -575,9 +563,7 @@ describe('scheduled-message goal hook integration', () => {
       prepend: true,
     })
     const removedAgent = await addRoot(removed.ctx, removed.dir)
-    removedAgent.followup(
-      scheduleMessage('task-1', '2026-12-30T13:14:57.106Z', 'Do not start'),
-    )
+    removedAgent.followup(scheduleMessage('task-1', '2026-12-30T13:14:57.106Z', 'Do not start'))
     await removedAgent.whenIdle().catch(() => undefined)
     expect(removed.adapter.requests).toEqual([])
     expect(removed.ctx.goals.get(removedAgent)).toBeUndefined()
@@ -591,9 +577,7 @@ describe('scheduled-message goal hook integration', () => {
       { prepend: true },
     )
     const failedAgent = await addRoot(failed.ctx, failed.dir)
-    failedAgent.followup(
-      scheduleMessage('task-1', '2026-12-30T13:14:57.106Z', 'Do not start'),
-    )
+    failedAgent.followup(scheduleMessage('task-1', '2026-12-30T13:14:57.106Z', 'Do not start'))
     await failedAgent.whenIdle().catch(() => undefined)
     expect(failed.adapter.requests).toEqual([])
     expect(failed.ctx.goals.get(failedAgent)).toBeUndefined()
@@ -614,9 +598,7 @@ describe('scheduled-message goal hook integration', () => {
       },
     })
     const agent = await addRoot(ctx, dir)
-    agent.followup(
-      scheduleMessage('task-1', '2026-12-30T13:14:57.106Z', 'Do not create'),
-    )
+    agent.followup(scheduleMessage('task-1', '2026-12-30T13:14:57.106Z', 'Do not create'))
     await viewStarted.promise
     agent.cancel({ kind: 'user' }, { keepInbox: false })
     releaseView()
@@ -644,9 +626,7 @@ describe('scheduled-message goal hook integration', () => {
       }
       return textChunks('Done.')
     }
-    agent.followup(
-      scheduleMessage('task-1', '2026-12-30T13:14:57.106Z', 'Run the task'),
-    )
+    agent.followup(scheduleMessage('task-1', '2026-12-30T13:14:57.106Z', 'Run the task'))
     await agent.whenIdle().catch(() => undefined)
     expect(adapter.requests.length).toBeGreaterThanOrEqual(4)
     const toolResults = agent.session

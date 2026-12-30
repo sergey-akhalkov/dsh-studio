@@ -8,8 +8,8 @@ import {
   correctiveMessage,
   createSubagentValidator,
   GoalLoopRuntime,
-  parseScheduleReminder,
   parseResumeVerdict,
+  parseScheduleReminder,
   parseValidationVerdict,
   type ValidationOutcome,
   type ValidationRequest,
@@ -1293,7 +1293,10 @@ describe('scheduled automation goals', () => {
       content: [
         {
           type: 'text',
-          text: reminderText('task-1', 'Do the work').replace(occurrence, '2026-12-31T13:14:57.106Z'),
+          text: reminderText('task-1', 'Do the work').replace(
+            occurrence,
+            '2026-12-31T13:14:57.106Z',
+          ),
         },
       ],
     }
@@ -1494,9 +1497,8 @@ describe('scheduled automation goals', () => {
       release = resolve
     })
     const abort = new AbortController()
-    const stream = h.runtime.onLlmStream(
-      { sessionId: 'session-1', signal: abort.signal },
-      () => (async function* () {})(),
+    const stream = h.runtime.onLlmStream({ sessionId: 'session-1', signal: abort.signal }, () =>
+      (async function* () {})(),
     )
     const consumed = (async () => {
       for await (const _chunk of stream) {

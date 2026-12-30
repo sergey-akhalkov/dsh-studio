@@ -32,12 +32,8 @@ import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it } from 'vitest'
 import { apply as applyDependencies } from '../../plugin-dependencies/src/host/index.js'
-import {
-  FakeSchedule,
-  fakeGit,
-  registryOf,
-} from '../../plugin-dependencies/test/host/fakes.js'
 import { readJournal } from '../../plugin-dependencies/src/host/state.js'
+import { FakeSchedule, fakeGit, registryOf } from '../../plugin-dependencies/test/host/fakes.js'
 import * as GoalLoop from '../src/host/index.js'
 
 const ROOT_A = 'root-a' as SessionId
@@ -369,8 +365,8 @@ async function mountHost(
   await ctx.plugin(CommandGoal)
   await ctx.plugin(GoalRoundDriver)
   await ctx.plugin(GoalLoop)
-  if (schedule !== undefined)
-    ;(ctx.provide as unknown as (name: string, value: unknown) => unknown)('schedule', schedule)
+  if (schedule !== undefined);
+  ;(ctx.provide as unknown as (name: string, value: unknown) => unknown)('schedule', schedule)
   installValidator(ctx, shared.validatorCalls, generation)
   ;(ctx.provide as unknown as (name: string, value: unknown) => unknown)('sessionPersistence', {
     flush: async () => undefined,
@@ -914,8 +910,7 @@ describe('full goal lifecycle over real DSH services', () => {
         .snapshotEvents()
         .filter(
           (event) =>
-            event.type === 'tool/call' &&
-            (event.data as { name?: string }).name === 'get_goal',
+            event.type === 'tool/call' && (event.data as { name?: string }).name === 'get_goal',
         ).length
     root.followup(scheduleMessage('task-1', occurrence, 'Run the counted task'))
     await waitFor(() => first.ctx.goals.get(root)?.phase === 'complete')

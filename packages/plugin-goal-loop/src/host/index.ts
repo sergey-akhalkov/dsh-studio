@@ -201,8 +201,7 @@ function scheduledObjective(prompt: string): string {
   const body = prompt.trim().length > 0 ? prompt.trim() : 'Fulfill the delivered scheduled task.'
   const suffix = `\n\n${SCHEDULE_TASK_SUFFIX}`
   const budget = MAX_OBJECTIVE_CHARS - suffix.length
-  const boundedBody =
-    body.length <= budget ? body : `${body.slice(0, Math.max(0, budget - 1))}…`
+  const boundedBody = body.length <= budget ? body : `${body.slice(0, Math.max(0, budget - 1))}…`
   return boundedObjective(`${boundedBody}${suffix}`)
 }
 
@@ -248,9 +247,7 @@ function scheduleIdentity(reminder: Pick<ScheduleReminder, 'taskId' | 'occurrenc
   return `${reminder.taskId}\u0000${reminder.occurrenceAt}`
 }
 
-export function classifyGoalContinuation(
-  events: readonly SessionEvent[],
-): GoalContinuationState {
+export function classifyGoalContinuation(events: readonly SessionEvent[]): GoalContinuationState {
   let goal:
     | {
         id?: string
@@ -357,8 +354,7 @@ export function classifyGoalContinuation(
           goal.revision === goalRound.revision
         ) {
           technicalRoundGoal = goalRound
-        }
-        else {
+        } else {
           technicalRoundGoal = undefined
         }
         goalRound = undefined
@@ -1288,10 +1284,7 @@ export class GoalLoopRuntime {
               ...(id === undefined ? {} : { id }),
             })
             if (state.pendingSchedule.length > MAX_SCHEDULE_EVIDENCE)
-              state.pendingSchedule.splice(
-                0,
-                state.pendingSchedule.length - MAX_SCHEDULE_EVIDENCE,
-              )
+              state.pendingSchedule.splice(0, state.pendingSchedule.length - MAX_SCHEDULE_EVIDENCE)
           }
         }
       }
@@ -1486,7 +1479,7 @@ export class GoalLoopRuntime {
     },
     next: () => Promise<PreStepDecision>,
   ): Promise<PreStepDecision> {
-    let candidates: ScheduleReminder[] = []
+    const candidates: ScheduleReminder[] = []
     try {
       if (payload.signal?.aborted === true) return next()
       for (const raw of payload.messages) {
