@@ -59,6 +59,7 @@ window.__ModuleLoader__.load({
       "details.descendants": "New sessions get no spawn access and cannot delegate.",
       "details.revoke": "Revoke access",
       "details.revoking": "Revoking\u2026",
+      "details.close": "Close",
       "details.nodeLocal": "This PC",
       "status.pollError": "Access status is unavailable.",
       "status.revokeError": "Could not revoke access.",
@@ -80,6 +81,7 @@ window.__ModuleLoader__.load({
       "details.descendants": "\u041D\u043E\u0432\u044B\u0435 \u0441\u0435\u0441\u0441\u0438\u0438 \u043D\u0435 \u043F\u043E\u043B\u0443\u0447\u0430\u044E\u0442 \u0434\u043E\u0441\u0442\u0443\u043F \u043A \u0437\u0430\u043F\u0443\u0441\u043A\u0443 \u0438 \u043D\u0435 \u043C\u043E\u0433\u0443\u0442 \u043F\u0435\u0440\u0435\u0434\u0430\u0432\u0430\u0442\u044C \u0435\u0433\u043E \u0434\u0430\u043B\u044C\u0448\u0435.",
       "details.revoke": "\u041E\u0442\u043E\u0437\u0432\u0430\u0442\u044C \u0434\u043E\u0441\u0442\u0443\u043F",
       "details.revoking": "\u041E\u0442\u0437\u044B\u0432\u2026",
+      "details.close": "\u0417\u0430\u043A\u0440\u044B\u0442\u044C",
       "details.nodeLocal": "\u042D\u0442\u043E\u0442 \u043A\u043E\u043C\u043F\u044C\u044E\u0442\u0435\u0440",
       "status.pollError": "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C \u0441\u0442\u0430\u0442\u0443\u0441 \u0434\u043E\u0441\u0442\u0443\u043F\u0430.",
       "status.revokeError": "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0442\u043E\u0437\u0432\u0430\u0442\u044C \u0434\u043E\u0441\u0442\u0443\u043F.",
@@ -202,9 +204,11 @@ window.__ModuleLoader__.load({
       const now = options.now ?? Date.now;
       const intervalMs = options.intervalMs ?? 2e3;
       const tickMs = options.tickMs ?? 1e3;
-      const isHidden = options.isHidden ?? (() => false);
+      const isHidden = options.isHidden ?? (() => typeof document !== "undefined" && (document.visibilityState === "hidden" || document.hidden === true));
       const subscribeVisibility = options.subscribeVisibility ?? ((listener) => {
-        if (typeof document === "undefined") return () => void 0;
+        if (typeof document === "undefined" || typeof document.addEventListener !== "function") {
+          return () => void 0;
+        }
         document.addEventListener("visibilitychange", listener);
         return () => document.removeEventListener("visibilitychange", listener);
       });
@@ -214,23 +218,26 @@ window.__ModuleLoader__.load({
       let grant = null;
       let receivedAt = 0;
       let remainingAtReceive = 0;
-      let error = null;
+      let pollError = false;
+      let revokeError = false;
       let revoking = false;
       let requestSeq = 0;
       let lastPollAt = 0;
+      let inFlight;
       const buildState = () => {
         let remainingMs = 0;
         if (grant !== null) {
           remainingMs = Math.max(0, remainingAtReceive - Math.max(0, now() - receivedAt));
           if (remainingMs <= 0) {
             grant = null;
-            error = null;
+            pollError = false;
+            revokeError = false;
           }
         }
         return {
           grant: grant === null ? null : { ...grant },
           remainingMs,
-          error,
+          error: revokeError ? "revoke" : pollError ? "poll" : null,
           revoking
         };
       };
@@ -239,36 +246,45 @@ window.__ModuleLoader__.load({
       };
       const refresh = async () => {
         if (!active) return;
+        if (inFlight !== void 0) return await inFlight;
         requestSeq += 1;
         const seq = requestSeq;
         lastPollAt = now();
+        const run = (async () => {
+          try {
+            const response = await fetcher(ownerAccessUrl(options.sessionId), {
+              method: "GET",
+              credentials: "same-origin",
+              headers: { accept: "application/json" }
+            });
+            const body = await response.json().catch(() => void 0);
+            if (!active || seq !== requestSeq) return;
+            if (!response.ok || !isRecord(body) || body.ok !== true) {
+              throw new Error("owner access request failed");
+            }
+            pollError = false;
+            if (body.grant === null || body.grant === void 0) {
+              grant = null;
+              revokeError = false;
+            } else {
+              const parsed = parseOwnerAccessGrant(body.grant);
+              if (parsed === null) throw new Error("owner access response is invalid");
+              grant = parsed;
+              receivedAt = now();
+              remainingAtReceive = parsed.remainingMs;
+            }
+            emit();
+          } catch {
+            if (!active || seq !== requestSeq) return;
+            pollError = true;
+            emit();
+          }
+        })();
+        inFlight = run;
         try {
-          const response = await fetcher(ownerAccessUrl(options.sessionId), {
-            method: "GET",
-            credentials: "same-origin",
-            headers: { accept: "application/json" }
-          });
-          const body = await response.json().catch(() => void 0);
-          if (!active || seq !== requestSeq) return;
-          if (!response.ok || !isRecord(body) || body.ok !== true) {
-            throw new Error("owner access request failed");
-          }
-          if (body.grant === null || body.grant === void 0) {
-            grant = null;
-            error = null;
-          } else {
-            const parsed = parseOwnerAccessGrant(body.grant);
-            if (parsed === null) throw new Error("owner access response is invalid");
-            grant = parsed;
-            receivedAt = now();
-            remainingAtReceive = parsed.remainingMs;
-            error = null;
-          }
-          emit();
-        } catch {
-          if (!active || seq !== requestSeq) return;
-          error = "poll";
-          emit();
+          await run;
+        } finally {
+          if (inFlight === run) inFlight = void 0;
         }
       };
       const revoke = async () => {
@@ -290,18 +306,20 @@ window.__ModuleLoader__.load({
           revoking = false;
           if (body.revoked === true) {
             requestSeq += 1;
+            inFlight = void 0;
             grant = null;
-            error = null;
+            pollError = false;
+            revokeError = false;
             emit();
           } else {
-            error = null;
+            revokeError = false;
             emit();
             await refresh();
           }
         } catch {
           if (!active) return;
           revoking = false;
-          error = "revoke";
+          revokeError = true;
           emit();
         }
       };
@@ -321,18 +339,19 @@ window.__ModuleLoader__.load({
           lastPollAt = now();
           unsubscribe = subscribeVisibility(visibilityListener);
           timer = setInterval(tick, tickMs);
-          void refresh();
+          if (!isHidden()) void refresh();
         },
         refresh,
         revoke,
         async retry() {
-          if (error === "revoke") return await revoke();
+          if (revokeError) return await revoke();
           return await refresh();
         },
         dispose() {
           if (!active) return;
           active = false;
           requestSeq += 1;
+          inFlight = void 0;
           if (timer !== void 0) {
             clearInterval(timer);
             timer = void 0;
@@ -405,7 +424,25 @@ window.__ModuleLoader__.load({
     .dsh-owner-access-popover-title {
       font-weight: 600;
       font-size: 13px;
+      margin: 0;
+    }
+    .dsh-owner-access-popover-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
       margin-bottom: 8px;
+    }
+    .dsh-owner-access-close {
+      border: 0;
+      padding: 0;
+      background: none;
+      color: var(--dsw-alias-label-secondary);
+      cursor: pointer;
+      font: inherit;
+    }
+    .dsh-owner-access-chip-label {
+      font-weight: 500;
     }
     .dsh-owner-access-row {
       display: flex;
@@ -465,6 +502,7 @@ window.__ModuleLoader__.load({
       });
       const [open, setOpen] = (0, import_react.useState)(false);
       const pollerRef = (0, import_react.useRef)(null);
+      const popoverId = (0, import_react.useId)();
       (0, import_react.useEffect)(() => {
         if (sessionId === void 0) return;
         setOpen(false);
@@ -491,6 +529,12 @@ window.__ModuleLoader__.load({
       const retry = () => {
         void pollerRef.current?.retry();
       };
+      const dismissOnEscape = (event) => {
+        if (event.key === "Escape" && open) {
+          event.stopPropagation();
+          setOpen(false);
+        }
+      };
       return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-owner-access-dock", children: [
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("style", { children: CSS }),
         /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
@@ -501,9 +545,14 @@ window.__ModuleLoader__.load({
             "data-stale": stale ? "true" : "false",
             "aria-label": `${translate("chip.title")}: ${remainingText}`,
             "aria-expanded": open,
+            "aria-haspopup": "dialog",
+            "aria-controls": open ? popoverId : void 0,
             onClick: () => setOpen((value) => !value),
+            onKeyDown: dismissOnEscape,
             children: [
               /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-owner-access-dot", "aria-hidden": "true" }),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-owner-access-chip-label", children: translate("chip.title") }),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-owner-access-sep", "aria-hidden": "true", children: "\xB7" }),
               /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: remainingText }),
               /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-owner-access-sep", "aria-hidden": "true", children: "\xB7" }),
               /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [
@@ -523,11 +572,24 @@ window.__ModuleLoader__.load({
         open && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
           "div",
           {
+            id: popoverId,
             className: "dsh-owner-access-popover",
             role: "dialog",
             "aria-label": translate("chip.title"),
             children: [
-              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "dsh-owner-access-popover-title", children: translate("chip.title") }),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-owner-access-popover-header", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "dsh-owner-access-popover-title", children: translate("chip.title") }),
+                /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                  "button",
+                  {
+                    type: "button",
+                    className: "dsh-owner-access-close",
+                    onClick: () => setOpen(false),
+                    onKeyDown: dismissOnEscape,
+                    children: translate("details.close")
+                  }
+                )
+              ] }),
               /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-owner-access-row", children: [
                 /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-owner-access-label", children: translate("details.target") }),
                 /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [
@@ -561,6 +623,7 @@ window.__ModuleLoader__.load({
                   onClick: () => {
                     void pollerRef.current?.revoke();
                   },
+                  onKeyDown: dismissOnEscape,
                   children: revoking ? translate("details.revoking") : translate("details.revoke")
                 }
               )

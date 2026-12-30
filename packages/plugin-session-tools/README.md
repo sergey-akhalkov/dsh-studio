@@ -132,8 +132,9 @@ The Client mounts:
   descendant note, and a revoke button. Polling uses same-origin credentials every 2 seconds, pauses
   while hidden, aborts on unmount/session change, and ignores stale responses from a previous
   session. Poll or revoke failures keep the last known active state with a visible localized error
-  and Retry action; the chip hides only when the Host confirms revocation/absence or local expiry
-  elapses.
+  and Retry action; polling requests are coalesced while one is in flight, and unmount or session
+  change stops timers and ignores late responses (in-flight fetches themselves are not aborted). The
+  chip hides only when the Host confirms revocation/absence or local expiry elapses.
 
 English and Russian copy are registered under `dsh-studio-session-tools`.
 

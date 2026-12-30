@@ -393,7 +393,51 @@ describe('owner access poller', () => {
     expect(visibilityListener).toBeUndefined()
   })
 
-  it('ignores stale responses after a newer response or disposal', async () => {
+  it('ignores a late response after disposal and starts the next session separately', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(1_000_000)
+    const { module } = applyClient()
+    let resolveFirst!: (value: FakeResponse) => void
+    const first = new Promise<FakeResponse>((resolve) => {
+      resolveFirst = resolve
+    })
+    const oldCalls: FetchCall[] = []
+    const oldPoller = module.createOwnerAccessPoller?.({
+      sessionId: 'session-a',
+      fetcher: (input: string, init: FetchCall['init']) => {
+        oldCalls.push({ input, init })
+        return first
+      },
+      onChange: () => {
+        throw new Error('disposed poller must not publish')
+      },
+    }) as Poller
+    oldPoller.start()
+    await flush()
+    expect(oldCalls).toHaveLength(1)
+    oldPoller.dispose()
+
+    const newStates: PollerState[] = []
+    const newCalls: FetchCall[] = []
+    const newPoller = module.createOwnerAccessPoller?.({
+      sessionId: 'session-b',
+      fetcher: async (input: string, init: FetchCall['init']) => {
+        newCalls.push({ input, init })
+        return response({ ok: true, grant: grantView({ sessionId: 'session-b' }) })
+      },
+      onChange: (state: PollerState) => newStates.push(state),
+    }) as Poller
+    newPoller.start()
+    await flush()
+    expect(newCalls[0]?.input).toContain('sessionId=session-b')
+    expect(newStates.at(-1)?.grant?.sessionId).toBe('session-b')
+    resolveFirst(response({ ok: true, grant: grantView({ sessionId: 'session-a' }) }))
+    await flush()
+    expect(newStates.at(-1)?.grant?.sessionId).toBe('session-b')
+    newPoller.dispose()
+  })
+
+  it('coalesces polling so a slow successful response is not discarded', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(1_000_000)
     const { module } = applyClient()
@@ -413,17 +457,17 @@ describe('owner access poller', () => {
     }) as Poller
     poller.start()
     await flush()
-    await poller.refresh()
+    await vi.advanceTimersByTimeAsync(2_500)
     await flush()
-    expect(states.at(-1)?.remainingMs).toBe(30_000)
-    resolveFirst(response({ ok: true, grant: grantView({ remainingMs: 120_000 }) }))
+    expect(fetcher).toHaveBeenCalledTimes(1)
+    resolveFirst(response({ ok: true, grant: grantView({ remainingMs: 60_000 }) }))
     await flush()
-    expect(states.at(-1)?.remainingMs).toBe(30_000)
-
+    expect(states.at(-1)?.grant?.sessionId).toBe('session-a')
+    expect(states.at(-1)?.remainingMs).toBeGreaterThan(0)
+    await vi.advanceTimersByTimeAsync(2_000)
+    await flush()
+    expect(fetcher).toHaveBeenCalledTimes(2)
     poller.dispose()
-    const before = states.length
-    await poller.refresh()
-    expect(states).toHaveLength(before)
   })
 
   it('keeps the last known chip with retry when polling fails', async () => {
@@ -465,6 +509,7 @@ describe('owner access poller', () => {
     vi.setSystemTime(1_000_000)
     const { module } = applyClient()
     let revokeFails = true
+    let pollFails = false
     const calls: FetchCall[] = []
     const fetcher = vi.fn(async (input: string, init: FetchCall['init']) => {
       calls.push({ input, init })
@@ -472,6 +517,7 @@ describe('owner access poller', () => {
         if (revokeFails) throw new Error('offline')
         return response({ ok: true, revoked: true })
       }
+      if (pollFails) throw new Error('offline')
       return response({ ok: true, grant: grantView() })
     })
     const states: PollerState[] = []
@@ -489,8 +535,20 @@ describe('owner access poller', () => {
       error: 'revoke',
       revoking: false,
     })
-    expect(calls.at(-1)?.input).toBe('/api/plugins/dsh-studio-session-tools/owner-access/revoke')
-    expect(calls.at(-1)?.init).toMatchObject({
+    await vi.advanceTimersByTimeAsync(2_000)
+    await flush()
+    expect(states.at(-1)?.error).toBe('revoke')
+    pollFails = true
+    await vi.advanceTimersByTimeAsync(2_000)
+    await flush()
+    expect(states.at(-1)).toMatchObject({
+      grant: { sessionId: 'session-a' },
+      error: 'revoke',
+    })
+    pollFails = false
+    const revokeCall = calls.find((call) => call.input.endsWith('/revoke'))
+    expect(revokeCall?.input).toBe('/api/plugins/dsh-studio-session-tools/owner-access/revoke')
+    expect(revokeCall?.init).toMatchObject({
       method: 'POST',
       credentials: 'same-origin',
       headers: { accept: 'application/json', 'content-type': 'application/json' },
@@ -499,8 +557,52 @@ describe('owner access poller', () => {
     revokeFails = false
     await poller.retry()
     await flush()
+    expect(calls.at(-1)?.init.method).toBe('POST')
     expect(states.at(-1)).toMatchObject({ grant: null, error: null, remainingMs: 0 })
     poller.dispose()
+  })
+
+  it('uses document visibility by default, including hidden mounting', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(1_000_000)
+    const { module } = applyClient()
+    const listeners = new Set<() => void>()
+    const fakeDocument = {
+      hidden: true,
+      visibilityState: 'hidden',
+      addEventListener(event: string, listener: () => void) {
+        if (event === 'visibilitychange') listeners.add(listener)
+      },
+      removeEventListener(event: string, listener: () => void) {
+        if (event === 'visibilitychange') listeners.delete(listener)
+      },
+    }
+    vi.stubGlobal('document', fakeDocument)
+    try {
+      const fetcher = vi.fn(async () => response({ ok: true, grant: grantView() }))
+      const poller = module.createOwnerAccessPoller?.({
+        sessionId: 'session-a',
+        fetcher,
+      }) as Poller
+      poller.start()
+      await flush()
+      expect(fetcher).not.toHaveBeenCalled()
+      fakeDocument.hidden = false
+      fakeDocument.visibilityState = 'visible'
+      for (const listener of listeners) listener()
+      await flush()
+      expect(fetcher).toHaveBeenCalledTimes(1)
+      expect(poller.snapshot().grant?.sessionId).toBe('session-a')
+      fakeDocument.hidden = true
+      fakeDocument.visibilityState = 'hidden'
+      await vi.advanceTimersByTimeAsync(5_000)
+      await flush()
+      expect(fetcher).toHaveBeenCalledTimes(1)
+      poller.dispose()
+      expect(listeners.size).toBe(0)
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('hides the chip when the Host reports an absent grant or local expiry elapses', async () => {

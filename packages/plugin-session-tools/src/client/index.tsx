@@ -1,6 +1,6 @@
 /** Owner consent approval card and active spawn-access chip for root-session tools. */
-import type { ReactNode } from 'react'
-import { useEffect, useRef, useState } from 'react'
+import type { KeyboardEvent, ReactNode } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 
 const NS = 'dsh-studio-session-tools'
 const QUESTION_ID = 'root-session-spawn-consent'
@@ -27,6 +27,7 @@ const EN: Record<string, string> = {
   'details.descendants': 'New sessions get no spawn access and cannot delegate.',
   'details.revoke': 'Revoke access',
   'details.revoking': 'Revoking…',
+  'details.close': 'Close',
   'details.nodeLocal': 'This PC',
   'status.pollError': 'Access status is unavailable.',
   'status.revokeError': 'Could not revoke access.',
@@ -51,6 +52,7 @@ const RU: Record<string, string> = {
     'Новые сессии не получают доступ к запуску и не могут передавать его дальше.',
   'details.revoke': 'Отозвать доступ',
   'details.revoking': 'Отзыв…',
+  'details.close': 'Закрыть',
   'details.nodeLocal': 'Этот компьютер',
   'status.pollError': 'Не удалось проверить статус доступа.',
   'status.revokeError': 'Не удалось отозвать доступ.',
@@ -357,11 +359,17 @@ export function createOwnerAccessPoller(options: OwnerAccessPollerOptions): Owne
   const now = options.now ?? Date.now
   const intervalMs = options.intervalMs ?? 2_000
   const tickMs = options.tickMs ?? 1_000
-  const isHidden = options.isHidden ?? (() => false)
+  const isHidden =
+    options.isHidden ??
+    (() =>
+      typeof document !== 'undefined' &&
+      (document.visibilityState === 'hidden' || document.hidden === true))
   const subscribeVisibility =
     options.subscribeVisibility ??
     ((listener: () => void) => {
-      if (typeof document === 'undefined') return () => undefined
+      if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') {
+        return () => undefined
+      }
       document.addEventListener('visibilitychange', listener)
       return () => document.removeEventListener('visibilitychange', listener)
     })
@@ -371,10 +379,12 @@ export function createOwnerAccessPoller(options: OwnerAccessPollerOptions): Owne
   let grant: OwnerAccessGrantView | null = null
   let receivedAt = 0
   let remainingAtReceive = 0
-  let error: OwnerAccessUiState['error'] = null
+  let pollError = false
+  let revokeError = false
   let revoking = false
   let requestSeq = 0
   let lastPollAt = 0
+  let inFlight: Promise<void> | undefined
 
   const buildState = (): OwnerAccessUiState => {
     let remainingMs = 0
@@ -382,13 +392,14 @@ export function createOwnerAccessPoller(options: OwnerAccessPollerOptions): Owne
       remainingMs = Math.max(0, remainingAtReceive - Math.max(0, now() - receivedAt))
       if (remainingMs <= 0) {
         grant = null
-        error = null
+        pollError = false
+        revokeError = false
       }
     }
     return {
       grant: grant === null ? null : { ...grant },
       remainingMs,
-      error,
+      error: revokeError ? 'revoke' : pollError ? 'poll' : null,
       revoking,
     }
   }
@@ -399,36 +410,45 @@ export function createOwnerAccessPoller(options: OwnerAccessPollerOptions): Owne
 
   const refresh = async (): Promise<void> => {
     if (!active) return
+    if (inFlight !== undefined) return await inFlight
     requestSeq += 1
     const seq = requestSeq
     lastPollAt = now()
+    const run = (async () => {
+      try {
+        const response = await fetcher(ownerAccessUrl(options.sessionId), {
+          method: 'GET',
+          credentials: 'same-origin',
+          headers: { accept: 'application/json' },
+        })
+        const body = await response.json().catch(() => undefined)
+        if (!active || seq !== requestSeq) return
+        if (!response.ok || !isRecord(body) || body.ok !== true) {
+          throw new Error('owner access request failed')
+        }
+        pollError = false
+        if (body.grant === null || body.grant === undefined) {
+          grant = null
+          revokeError = false
+        } else {
+          const parsed = parseOwnerAccessGrant(body.grant)
+          if (parsed === null) throw new Error('owner access response is invalid')
+          grant = parsed
+          receivedAt = now()
+          remainingAtReceive = parsed.remainingMs
+        }
+        emit()
+      } catch {
+        if (!active || seq !== requestSeq) return
+        pollError = true
+        emit()
+      }
+    })()
+    inFlight = run
     try {
-      const response = await fetcher(ownerAccessUrl(options.sessionId), {
-        method: 'GET',
-        credentials: 'same-origin',
-        headers: { accept: 'application/json' },
-      })
-      const body = await response.json().catch(() => undefined)
-      if (!active || seq !== requestSeq) return
-      if (!response.ok || !isRecord(body) || body.ok !== true) {
-        throw new Error('owner access request failed')
-      }
-      if (body.grant === null || body.grant === undefined) {
-        grant = null
-        error = null
-      } else {
-        const parsed = parseOwnerAccessGrant(body.grant)
-        if (parsed === null) throw new Error('owner access response is invalid')
-        grant = parsed
-        receivedAt = now()
-        remainingAtReceive = parsed.remainingMs
-        error = null
-      }
-      emit()
-    } catch {
-      if (!active || seq !== requestSeq) return
-      error = 'poll'
-      emit()
+      await run
+    } finally {
+      if (inFlight === run) inFlight = undefined
     }
   }
 
@@ -451,18 +471,20 @@ export function createOwnerAccessPoller(options: OwnerAccessPollerOptions): Owne
       revoking = false
       if (body.revoked === true) {
         requestSeq += 1
+        inFlight = undefined
         grant = null
-        error = null
+        pollError = false
+        revokeError = false
         emit()
       } else {
-        error = null
+        revokeError = false
         emit()
         await refresh()
       }
     } catch {
       if (!active) return
       revoking = false
-      error = 'revoke'
+      revokeError = true
       emit()
     }
   }
@@ -485,18 +507,19 @@ export function createOwnerAccessPoller(options: OwnerAccessPollerOptions): Owne
       lastPollAt = now()
       unsubscribe = subscribeVisibility(visibilityListener)
       timer = setInterval(tick, tickMs)
-      void refresh()
+      if (!isHidden()) void refresh()
     },
     refresh,
     revoke,
     async retry() {
-      if (error === 'revoke') return await revoke()
+      if (revokeError) return await revoke()
       return await refresh()
     },
     dispose() {
       if (!active) return
       active = false
       requestSeq += 1
+      inFlight = undefined
       if (timer !== undefined) {
         clearInterval(timer)
         timer = undefined
@@ -570,7 +593,25 @@ const CSS = `
 .dsh-owner-access-popover-title {
   font-weight: 600;
   font-size: 13px;
+  margin: 0;
+}
+.dsh-owner-access-popover-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
   margin-bottom: 8px;
+}
+.dsh-owner-access-close {
+  border: 0;
+  padding: 0;
+  background: none;
+  color: var(--dsw-alias-label-secondary);
+  cursor: pointer;
+  font: inherit;
+}
+.dsh-owner-access-chip-label {
+  font-weight: 500;
 }
 .dsh-owner-access-row {
   display: flex;
@@ -637,6 +678,7 @@ export function OwnerAccessDock({
   })
   const [open, setOpen] = useState(false)
   const pollerRef = useRef<OwnerAccessPoller | null>(null)
+  const popoverId = useId()
   useEffect(() => {
     if (sessionId === undefined) return
     setOpen(false)
@@ -666,6 +708,12 @@ export function OwnerAccessDock({
   const retry = (): void => {
     void pollerRef.current?.retry()
   }
+  const dismissOnEscape = (event: KeyboardEvent): void => {
+    if (event.key === 'Escape' && open) {
+      event.stopPropagation()
+      setOpen(false)
+    }
+  }
   return (
     <div className="dsh-owner-access-dock">
       <style>{CSS}</style>
@@ -675,9 +723,16 @@ export function OwnerAccessDock({
         data-stale={stale ? 'true' : 'false'}
         aria-label={`${translate('chip.title')}: ${remainingText}`}
         aria-expanded={open}
+        aria-haspopup="dialog"
+        aria-controls={open ? popoverId : undefined}
         onClick={() => setOpen((value) => !value)}
+        onKeyDown={dismissOnEscape}
       >
         <span className="dsh-owner-access-dot" aria-hidden="true" />
+        <span className="dsh-owner-access-chip-label">{translate('chip.title')}</span>
+        <span className="dsh-owner-access-sep" aria-hidden="true">
+          ·
+        </span>
         <span>{remainingText}</span>
         <span className="dsh-owner-access-sep" aria-hidden="true">
           ·
@@ -696,11 +751,22 @@ export function OwnerAccessDock({
       )}
       {open && (
         <div
+          id={popoverId}
           className="dsh-owner-access-popover"
           role="dialog"
           aria-label={translate('chip.title')}
         >
-          <div className="dsh-owner-access-popover-title">{translate('chip.title')}</div>
+          <div className="dsh-owner-access-popover-header">
+            <div className="dsh-owner-access-popover-title">{translate('chip.title')}</div>
+            <button
+              type="button"
+              className="dsh-owner-access-close"
+              onClick={() => setOpen(false)}
+              onKeyDown={dismissOnEscape}
+            >
+              {translate('details.close')}
+            </button>
+          </div>
           <div className="dsh-owner-access-row">
             <span className="dsh-owner-access-label">{translate('details.target')}</span>
             <span>
@@ -726,6 +792,7 @@ export function OwnerAccessDock({
             onClick={() => {
               void pollerRef.current?.revoke()
             }}
+            onKeyDown={dismissOnEscape}
           >
             {revoking ? translate('details.revoking') : translate('details.revoke')}
           </button>
