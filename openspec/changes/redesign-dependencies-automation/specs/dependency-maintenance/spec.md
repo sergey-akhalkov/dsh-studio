@@ -6,9 +6,9 @@ Provides weekly maintenance of locally selected repositories: dependency-update 
 
 ## ADDED Requirements
 
-### Requirement: Local repository settings
+### Requirement: Local repository selection
 
-The plugin SHALL select repositories only from local Workspaces registered in the current Host. It SHALL default to every Git repository, persist an explicit selection after the first save, exclude non-Git directories, and default frequency to weekly with visible weekday, time, and IANA time zone.
+The plugin SHALL select repositories only from local Workspaces registered in the current Host. It SHALL default to every Git repository, persist an explicit selection after the first save, and exclude or disable non-Git directories. Remote-only Workspaces MUST NOT appear.
 
 #### Scenario: Default local selection
 
@@ -20,43 +20,84 @@ The plugin SHALL select repositories only from local Workspaces registered in th
 - **WHEN** the owner saves a selection and later registers a new Workspace
 - **THEN** the saved selection stays in effect and the new Workspace is available to add without being enabled silently
 
+#### Scenario: Non-Git directory
+
+- **WHEN** a local Workspace is not a Git repository
+- **THEN** it is shown disabled and cannot be selected
+
+### Requirement: Maintenance frequency
+
+The plugin SHALL offer weekly (default), every two weeks, and monthly frequencies. Scheduled runs SHALL use Monday 09:00 in the local time zone of the executing PC. The settings page SHALL show the selected frequency and computed next run time without editable weekday, time, or time-zone fields.
+
 #### Scenario: Weekly default
 
 - **WHEN** the owner saves without changing timing
-- **THEN** the task uses a weekly rule with the visible weekday, time, and IANA zone
+- **THEN** the task uses the weekly frequency, Monday 09:00 local PC time, and the settings page shows the computed next run time
 
-#### Scenario: No dashboard
+#### Scenario: Frequency choices
+
+- **WHEN** the owner chooses weekly, every two weeks, or monthly
+- **THEN** the owned task schedule changes to that frequency while keeping Monday 09:00 local PC time, and the next run time is shown
+
+### Requirement: No dashboard surface
+
+The bundle SHALL NOT register a Dependencies right-sidebar tab, composer handoff, or dependency inventory list route.
+
+#### Scenario: Bundle mounted
 
 - **WHEN** the bundle is mounted
-- **THEN** it registers no Dependencies right-sidebar tab, composer handoff, or dependency-list HTTP route
+- **THEN** none of the removed dashboard surfaces is registered
 
-### Requirement: Placement mode selection
+### Requirement: Placement mode from durable status
 
-The plugin SHALL create ordinary local Schedule tasks when no Remote agents cluster is configured. When a cluster is configured, it SHALL create each task through `automationPlacement.createLeaderTask` and SHALL NOT fall back to an ordinary task while the placement service is unavailable.
+The plugin SHALL read durable cluster setup status through the shared reader without requiring the Remote agents row to be active. For `configured` it SHALL use `automationPlacement.createLeaderTask` and MUST NOT fall back while that service is unavailable. For fresh `unconfigured` it SHALL use ordinary local Schedule tasks with the same maintenance work. For `unknown` or unconfirmed removed setup it SHALL pause owned tasks and create none.
 
-#### Scenario: Machine without a configured cluster
+#### Scenario: Fresh machine without a configured cluster
 
-- **WHEN** the plugin reconciles tasks on a machine without a configured cluster
-- **THEN** it creates ordinary local Schedule tasks and performs the same maintenance work as in a cluster
+- **WHEN** the durable status is `unconfigured` and the machine has never been configured
+- **THEN** the plugin creates ordinary local Schedule tasks and performs the same maintenance work as in a cluster
 
 #### Scenario: Configured cluster leader-only task
 
-- **WHEN** a cluster is configured and the placement service is available
+- **WHEN** the durable status is `configured` and the placement service is available
 - **THEN** every selected repository task is created as leader-only through the shared placement service
 
 #### Scenario: Configured cluster without placement service
 
-- **WHEN** a cluster is configured but `automationPlacement` is unavailable
-- **THEN** the plugin reports the unavailable state and does not create an ordinary task as a fallback
+- **WHEN** the durable status is `configured` but `automationPlacement` is unavailable
+- **THEN** the plugin reports the unavailable state, pauses its owned tasks, and creates no ordinary fallback task
 
-#### Scenario: Task copies are local
+#### Scenario: Unknown setup status
 
-- **WHEN** another PC must be able to run a selected repository task after becoming leader
-- **THEN** it needs its own local configured task and placement mark; no task definition or mark is assumed to replicate
+- **WHEN** the durable setup status cannot be read or validated
+- **THEN** the plugin pauses owned tasks, reports the status as unknown, and creates no new task
 
-### Requirement: Task ownership and lifecycle
+### Requirement: Removed cluster confirmation
 
-Each owned local task SHALL use a `new` Schedule target in a local Workspace and SHALL be bound to one logical repository task. The plugin SHALL reconcile updates, pauses, and removals without duplicating tasks across restarts, and SHALL pause owned tasks when placement protection is lost.
+When the durable status is `unconfigured` and reports prior configuration, owned tasks SHALL stay paused. Ordinary local tasks SHALL be created only after the owner explicitly confirms standalone mode for that observed removal.
+
+#### Scenario: Cluster setup removed
+
+- **WHEN** the durable status shows that this machine was previously configured and cluster setup has been removed
+- **THEN** owned tasks stay paused and ordinary local tasks are created only after the owner explicitly confirms standalone mode
+
+#### Scenario: Confirmation does not leak to a later removal
+
+- **WHEN** a cluster is configured again and later removed
+- **THEN** the earlier standalone confirmation does not authorize ordinary tasks for the new removal
+
+### Requirement: Local task copies
+
+Each PC that may execute a selected repository task SHALL have its own local configured task and placement mark. No task definition, mark, or settings copy SHALL be assumed to replicate between PCs.
+
+#### Scenario: Candidate leader has no local task
+
+- **WHEN** another PC becomes leader without its own local task for a selected repository
+- **THEN** it does not infer or copy another PC's task, mark, or settings
+
+### Requirement: Task ownership and reconciliation
+
+Each owned local task SHALL use a `new` Schedule target in a local Workspace and a logical repository key that is stable across PCs while the local Schedule id stays local. The plugin SHALL reconcile updates, pauses, and removals without duplicating tasks across restarts, and SHALL pause owned tasks when placement protection is lost.
 
 #### Scenario: Fresh session per run
 
@@ -78,9 +119,18 @@ Each owned local task SHALL use a `new` Schedule target in a local Workspace and
 - **WHEN** the owned task exists in a configured cluster and the placement service or Remote agents row becomes unavailable
 - **THEN** the plugin pauses its owned task and reports that automatic leader gating is unavailable
 
+### Requirement: Disable and removal cleanup
+
+On plugin disable or removal the plugin SHALL pause or remove every task it owns and stop future maintenance deliveries. It MUST NOT modify user-owned tasks, session history, or repository files.
+
+#### Scenario: Disable or removal stops owned deliveries
+
+- **WHEN** the owner disables or removes the redesigned plugin
+- **THEN** every task it owns is paused or removed, queued bootstrap deliveries cannot start maintenance, and user-owned tasks and data are not modified
+
 ### Requirement: Weekly PR and replacement-issue outputs
 
-A scheduled run SHALL prepare real dependency-update pull requests with required code adaptation, lockfile and generated-output updates, and repository checks, and SHALL file evidence-backed issues proposing maintained replacements for bespoke implementations. It MUST NOT merge pull requests, publish releases, or create an empty update PR.
+A scheduled run SHALL prepare real dependency-update pull requests with required code adaptation, lockfile and generated-output updates, and repository checks. It SHALL file evidence-backed issues with the `dependencies` label proposing maintained replacements. It MUST NOT merge pull requests, publish releases, or create an empty update PR.
 
 #### Scenario: Dependency update PR
 
@@ -104,7 +154,7 @@ A scheduled run SHALL prepare real dependency-update pull requests with required
 
 ### Requirement: Update version policy
 
-The plugin SHALL allow any stable update, including a major update, and SHALL allow RC versions only for DeepSeek Harness entities (`@deepseek-ai/dsh-*` packages and the DSH runtime). Other prerelease versions MUST NOT be selected automatically; explicit project constraints MAY narrow the policy.
+The plugin SHALL allow any stable update, including a major update, and SHALL allow RC versions only for DeepSeek Harness entities (`@deepseek-ai/dsh-*` packages and the DSH runtime). Other prerelease versions MUST NOT be selected automatically. Explicit project constraints MAY only narrow the policy.
 
 #### Scenario: Stable major update
 
@@ -128,7 +178,7 @@ The plugin SHALL allow any stable update, including a major update, and SHALL al
 
 ### Requirement: Existing and closed PR handling
 
-The plugin SHALL reuse open update PRs while preserving human changes. For a closed unmerged PR, it SHALL read the closure discussion and reviews: absent a stated reason it SHALL retry on the next weekly pass; with a stated reason it SHALL adjust the next attempt accordingly; a failed read MUST NOT be treated as no reason.
+The plugin SHALL reuse open update PRs while preserving human changes. For a closed unmerged PR it SHALL read the closure discussion and reviews. Absent a stated reason it SHALL retry on the next weekly pass even without a newer version; a stated reason SHALL adjust the next attempt; a failed read MUST NOT be treated as no reason. Closure constraints SHALL persist under a stable repository and update key across leader changes.
 
 #### Scenario: Closed without a reason
 
@@ -138,7 +188,7 @@ The plugin SHALL reuse open update PRs while preserving human changes. For a clo
 #### Scenario: Closed with a reason
 
 - **WHEN** the closure states a constraint or expected change
-- **THEN** the next attempt applies that constraint or adaptation and keeps the decision scoped to the affected update
+- **THEN** the next attempt applies that constraint or adaptation and keeps the decision scoped to the affected update on any future leader
 
 #### Scenario: Open PR has human changes
 
@@ -152,7 +202,7 @@ The plugin SHALL reuse open update PRs while preserving human changes. For a clo
 
 ### Requirement: Checkout preparation
 
-When a selected repository task exists on the new leader but its checkout is missing, the leader MAY prepare it by cloning or fetching the canonical repository and target branch into an allowed local directory, using an isolated worktree for changes and checking the session working directory. A dirty existing checkout MUST NOT be overwritten.
+When a selected repository task exists on the new leader but its checkout is missing, the leader MAY clone or fetch the canonical repository and target branch into an allowed local directory using local credentials. Changes SHALL use an isolated worktree, and a dirty existing checkout MUST NOT be overwritten.
 
 #### Scenario: Missing checkout on new leader
 
@@ -169,52 +219,126 @@ When a selected repository task exists on the new leader but its checkout is mis
 - **WHEN** credentials, repository access, or an allowed local path are unavailable
 - **THEN** the run reports a specific blocked reason for that repository
 
-### Requirement: Run acceptance and missed occurrences
+### Requirement: Bootstrap and admission
 
-The plugin SHALL key a run by repository, schedule revision, and scheduled UTC instant. A late Schedule delivery outside the allowed window SHALL close that occurrence as skipped without running maintenance. Missed occurrences MUST NOT be caught up after recovery; the journal SHALL record the reason, distinguishing normal follower suppression from an occurrence that no active leader executed.
+The owned task prompt SHALL contain only a packaged bootstrap instruction to call `dependencies_admit`; full maintenance instructions SHALL be returned only after admission succeeds. The Host SHALL derive the logical task and scheduled occurrence from its stored binding, schedule rule, and authoritative session metadata, not from model-supplied occurrence values.
+
+#### Scenario: Admitted occurrence returns instructions
+
+- **WHEN** a scheduled occurrence inside its acceptance window is admitted on its authorized PC
+- **THEN** the Host records it as started and returns the full maintenance instructions for that repository task
+
+#### Scenario: Unidentifiable delivery
+
+- **WHEN** the Host cannot identify exactly one owned task occurrence for the tool invocation
+- **THEN** admission is refused without returning maintenance instructions
+
+### Requirement: Occurrence journal
+
+The journal SHALL key an occurrence by the logical repository task and scheduled UTC instant, recording the schedule revision as context. It SHALL atomically record expected, started, completed, skipped, failed, and outcome-unknown states. Admission SHALL record started before returning instructions, and `dependencies_finish` SHALL record the final outcome, links, and blockers.
+
+#### Scenario: Finished run records its outcome
+
+- **WHEN** maintenance finishes through `dependencies_finish`
+- **THEN** the journal records the completion, failure, or blocked outcome with its external links and blocker details
+
+### Requirement: Single start per occurrence
+
+A second admission for the same started or completed occurrence MUST be refused. An interrupted started occurrence SHALL stay outcome-unknown and MUST NOT be rerun as catch-up.
+
+#### Scenario: Duplicate or replayed admission
+
+- **WHEN** an already started or completed occurrence is presented for admission again
+- **THEN** admission is refused without starting a second maintenance run
+
+#### Scenario: Interrupted run is outcome-unknown
+
+- **WHEN** a session stops after admission was recorded as started but before `dependencies_finish` records an outcome
+- **THEN** the occurrence stays outcome-unknown and is not rerun as a catch-up
+
+### Requirement: Acceptance window
+
+A scheduled occurrence SHALL be admitted only within a bounded window after its scheduled instant. A late delivery outside the window, including after a restart, SHALL be recorded skipped with its reason and MUST return no maintenance instructions. A manual Run now without an admissible scheduled occurrence SHALL be refused the same way and never used as catch-up.
 
 #### Scenario: Late delivery is not caught up
 
 - **WHEN** Schedule delivers an occurrence after the allowed start window, including after a restart
-- **THEN** the occurrence is recorded as skipped and no maintenance session runs for it
+- **THEN** the Host records the occurrence as skipped and returns no maintenance instructions
+
+#### Scenario: Manual run outside the window
+
+- **WHEN** an owner triggers Run now outside an admissible scheduled occurrence window
+- **THEN** the delivery is refused and recorded skipped without starting maintenance
+
+### Requirement: Positive miss evidence
+
+Only positive evidence SHALL prove a missed occurrence for escalation: a structured suppression observation for that logical task occurrence showing no active leader or no quorum, or the active leader's own journal showing its acceptance window passed without a start. Normal follower suppression with an active leader MUST NOT be treated as a missed occurrence or an operational bug.
 
 #### Scenario: No active leader or quorum
 
-- **WHEN** the scheduled occurrence passes without an active leader able to execute it
-- **THEN** the journal records a missed occurrence with the observed reason and it is not run after recovery
+- **WHEN** a suppression observation for the task occurrence records that no active leader or no quorum prevented execution
+- **THEN** the journal records a proven missed occurrence with the observed reason
+
+#### Scenario: Active leader failed to start
+
+- **WHEN** this PC was the active leader at the scheduled instant and its acceptance window passed without an admission start
+- **THEN** the journal records a proven missed occurrence and queues escalation
 
 #### Scenario: Normal follower suppression
 
-- **WHEN** a follower suppresses its leader-only reminder while another active leader is available
-- **THEN** the journal does not treat that local suppression as a missed cluster occurrence by itself
+- **WHEN** a follower suppresses its leader-only reminder while the observation shows an active leader exists
+- **THEN** the journal records ordinary suppression and does not classify it as a missed occurrence or an operational bug
+
+### Requirement: Unknown miss evidence
+
+Absence of a local result, an unreadable external result, or every machine being off SHALL NOT prove a global miss. Those cases SHALL be recorded as unknown with the best available reason, retained and visible, and MUST NOT be escalated as a proven miss.
+
+#### Scenario: Absence of local evidence
+
+- **WHEN** a local occurrence deadline passed with no local result and no positive miss observation exists
+- **THEN** the journal records the outcome as unknown and does not escalate it as a proven miss
 
 #### Scenario: All Hosts were off
 
 - **WHEN** every machine was unavailable at the scheduled time and no observation exists
 - **THEN** the journal records the reason as unknown instead of inventing a no-quorum cause
 
-### Requirement: Missed-run escalation
+### Requirement: Durable escalation delivery
 
-A missed occurrence SHALL create a durable bug-escalation record. When forge access is available, the plugin SHALL publish at most one operational bug per incident, using the `bug` label in `dsh-studio` for plugin/runtime failures; publishing SHALL be idempotent and retry only the escalation, never the missed maintenance run.
+A proven missed occurrence SHALL create a durable escalation record and pending publication intent before any external write. Escalation SHALL be reachable from any session through the `dependencies_incidents` Host tool and shown in settings, not only from a later maintenance run. A session with local forge access SHALL publish the packaged escalation as a `bug`-labeled issue in `dsh-studio`; retries MUST deliver only the escalation, never the missed occurrence.
 
-#### Scenario: Escalate missed occurrence once
+#### Scenario: Escalate proven missed occurrence
 
-- **WHEN** a missed occurrence with a known cause is reconciled after access returns
-- **THEN** one bug issue is published or updated with the incident key, occurrence, and reason, and its URL is stored
+- **WHEN** a proven missed occurrence is reconciled after forge access returns
+- **THEN** an issue is published or updated with the incident key, occurrence, and reason, and its URL is stored in the escalation record
 
-#### Scenario: Repeated observation of one incident
+#### Scenario: Escalation is reachable without another maintenance run
 
-- **WHEN** several local observations describe the same missed occurrence
-- **THEN** they converge on one escalation record and one bug issue rather than creating duplicates
+- **WHEN** no maintenance run has happened since the miss was recorded
+- **THEN** any session can list and handle the pending escalation through `dependencies_incidents` and the settings surface shows it as pending
 
 #### Scenario: Escalation retry is not a rerun
 
 - **WHEN** bug publication fails and is retried later
 - **THEN** only the bug publication is retried and the missed maintenance run is not started
 
+### Requirement: Best-effort escalation deduplication
+
+Escalation publication SHALL be best-effort and MUST NOT claim strict uniqueness under concurrent publishers. Local observations SHALL converge on one escalation record by the incident key, and reconciliation SHALL search that key and reuse or update an existing issue.
+
+#### Scenario: Repeated observation of one incident
+
+- **WHEN** several local observations describe the same logical task occurrence
+- **THEN** they converge on one escalation record by the incident key rather than creating separate records
+
+#### Scenario: Concurrent or uncertain publication
+
+- **WHEN** two publishers create an issue for the same incident key or a publication result is uncertain
+- **THEN** the next reconciliation searches by the key, reuses or updates the existing issue, and makes no claim of strict uniqueness
+
 ### Requirement: Publication idempotency and repository independence
 
-The plugin SHALL use stable repair keys and search existing open and closed PRs and issues before publication, preserve a publication intent before an external write, and reconcile the forge after an ambiguous result instead of blindly retrying. It SHALL perform updates through the user's local git and available forge tools without requiring a GitHub App, CI workflow, secret, or repository-specific GitHub configuration.
+The plugin SHALL use stable repair keys, search existing open and closed PRs and issues before publication, preserve a publication intent before an external write, and reconcile the forge after an ambiguous result. It SHALL use the user's local git and available forge tools without requiring a GitHub App, CI workflow, secret, or repository-specific GitHub configuration. Publication SHALL be best-effort without a strict uniqueness claim under concurrent attempts.
 
 #### Scenario: Ambiguous PR creation result
 
