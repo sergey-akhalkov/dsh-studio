@@ -1386,6 +1386,15 @@ describe('spec-review gate in change detail and cards', () => {
     expect(applied).toEqual(['apply'])
   })
 
+  it('describes Archive instead of Apply once the PASS change is complete', () => {
+    const tree = ChangeView(changeViewProps({ change: COMPLETE }))
+    const text = textOf(tree)
+    expect(text).toContain('review.completeCopy')
+    expect(text).not.toContain('review.passCopy')
+    expect(text).not.toContain('Apply change')
+    expect(text).toContain('Archive')
+  })
+
   it('repaints an open change and unlocks Apply after an admission invalidation', async () => {
     let pass = false
     const fetchMock = vi.fn(async (_url: string) =>
