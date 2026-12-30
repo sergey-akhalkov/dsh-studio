@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { ExportConfig } from './export-config.js';
+export * from './backup-sanitizer.js';
 export * from './effective-config.js';
 export type { ArchiveCounts, ArchiveScopeOptions, BankExportMetadata, RepositoryIndex, RepositoryIndexEntry, } from './export-archive.js';
 export { applyArchiveScope, BANK_METADATA_FILE, BANKS_DIR, bankFolderName, buildBankFiles, buildRepositoryIndex, INDEX_FILE, METADATA_SCHEMA_VERSION, parseBankMetadata, parseRepositoryIndex, sanitizeBankId, sha256Hex, TRANSFER_SCHEMA_VERSION, unsanitizeBankId, } from './export-archive.js';
@@ -23,6 +24,7 @@ export * from './gateway.js';
 export * from './runtime-manager.js';
 export * from './snapshot-version.js';
 export * from './supervisor.js';
+export * from './webhook-delivery-sidecar.js';
 /** Cordis plugin name, equal to the package name. */
 export declare const name = "@dsh-studio/plugin-hindsight";
 /** The official plugin binds the agent lifecycle events. */

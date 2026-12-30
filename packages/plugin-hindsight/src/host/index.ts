@@ -9,6 +9,7 @@ import type { ExportConfig } from './export-config.js'
 import { resolveExportConfig } from './export-config.js'
 import { createExportScheduler } from './export-scheduler.js'
 
+export * from './backup-sanitizer.js'
 export * from './effective-config.js'
 export type {
   ArchiveCounts,
@@ -105,6 +106,7 @@ export * from './gateway.js'
 export * from './runtime-manager.js'
 export * from './snapshot-version.js'
 export * from './supervisor.js'
+export * from './webhook-delivery-sidecar.js'
 
 /**
  * Hindsight memory plugin: delegates the whole memory lifecycle (seeding,

@@ -19,3 +19,37 @@ The plugin owns a private Hindsight runtime and exposes a stable loopback gatewa
   automatic updates are disabled.
 
 Machine-local runtime, instance, port and store paths stay outside replicated cluster settings.
+
+## Full backup sanitizer and protected webhook delivery
+
+Full backup requests `include_data=true`, `include_bank_config=true` and `include_history=true`; attachment
+rows and `blobs/*` bytes stay in the archive. The sanitizer runs before any archive enters a generation,
+Git object, mirror, quarantine, log or report.
+
+The pinned webhook row allowlist is `id`, `bank_id`, `url`, `secret`, `event_types`, `enabled`,
+`http_config`, `created_at` and `updated_at`; non-sensitive webhook metadata copied to the generation
+manifest is only `id`, `bank_id`, `event_types`, `enabled`, `created_at`, `updated_at` and the opaque
+`deliveryRef`. `http_config` accepts only `method`, `timeout_seconds`, `headers` and `params`. The
+`url`, `secret` and complete HTTP config are removed from `webhooks.json` and stored only in the
+plugin-owned DSH credential record `dsh-studio-hindsight/webhook-delivery` (`kind: "grant"`,
+`payload.version: 1`). Its payload holds `{ deliveries: { [deliveryRef]: { clusterId, bankId,
+webhookId, url, secret, httpConfig } }, redactionRegistry: string[] }`; the registry contains current
+and retired sentinel values and is local-only (never delivered, restored, reported or committed).
+An unchanged delivery reuses its ref; changed config gets a new random ref while old entries stay
+until unreferenced history is pruned.
+
+`data/async_operations.json` rows accept only the pinned `async_operations` columns and classified
+operation types. Webhook delivery payloads/result/error JSON (including nested objects, arrays and
+JSON-encoded strings) are recursively stripped of `url`, `secret`, `http_config` and HTTP
+headers/params, whether or not a current webhook exists. Finished rows stay in the sanitized
+Hindsight archive without `task_payload`. `pending` and `processing` rows are removed from that
+archive and preserved with original status, ids, timestamps, `retry_count + 1` attempts,
+webhook/event refs and safe redacted summary in the separate `operation-history.json` artifact
+(`schemaVersion: 1`, entries deduplicated by `operationId`), whose SHA-256 is recorded in the
+generation manifest. It creates no Hindsight queue row, worker task, retry or delivery.
+
+All JSON sections are scanned against the current and retired registry; exact hits in the allowlisted
+text/error history files are replaced with `[REDACTED:webhook]`, while hits in unclassified JSON,
+manifest data or binary attachments, unknown webhook/HTTP-config/operation fields, unknown operation
+types/statuses and missing protected sidecar storage fail closed. Diagnostics name only the field
+path/opaque reference, never a value. Checksums are recomputed over the sanitized archive only.

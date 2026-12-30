@@ -147,12 +147,13 @@ export class TransferClient {
   /** Submit a whole-bank export, wait for it, and download the archive. */
   async exportBank(
     bankId: string,
-    options: { includeHistory: boolean },
+    options: { includeHistory?: boolean } = {},
   ): Promise<BankTransferResult> {
+    const includeHistory = options.includeHistory ?? true
     const query = new URLSearchParams({
       include_data: 'true',
       include_bank_config: 'true',
-      include_history: String(options.includeHistory),
+      include_history: String(includeHistory),
     })
     const path = `/v1/default/banks/${encodeURIComponent(bankId)}/transfer/export?${query.toString()}`
     const response = await this.#send(path, { method: 'POST' })
@@ -167,6 +168,11 @@ export class TransferClient {
     const metadata = await this.#waitForOperation(bankId, operationId)
     const zip = await this.#download(metadata, bankId)
     return { operationId, metadata, zip }
+  }
+
+  /** Full backup scope: data (including attachment bytes), bank config and history. */
+  async exportFullBank(bankId: string): Promise<BankTransferResult> {
+    return await this.exportBank(bankId, { includeHistory: true })
   }
 
   async #waitForOperation(bankId: string, operationId: string): Promise<OperationMetadata> {
