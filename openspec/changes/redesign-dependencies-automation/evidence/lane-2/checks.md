@@ -44,7 +44,11 @@ pnpm exec vitest run packages/plugin-dependencies/test/host/review-fixes.test.ts
   row-disabled/bundle-removed teardown with empty bindings operating on bootstrap-marker owned
   tasks while preserving user tasks; throwing fake `setInterval` getter
   (`cannot get property "std:timer" without inject`) falls back to the global timer, ticks reconcile,
-  and clears on dispose.
+  and clears on dispose. Follow-up regression tests keep the binding write failure active through
+  the whole flow: blocked placement pauses the intent-only task (`active:false`), keeps the intent,
+  creates no duplicate, then converges binding/intent/active resume after writes recover; deselection
+  deletes the task and clears its mark; row-disabled pauses and bundle-removed deletes owned tasks
+  with empty bindings and continuing binding write failure while user tasks stay untouched.
 - These regression tests were added directly with the fix; final runs are below.
 
 ## GREEN (Host suites)
@@ -53,7 +57,7 @@ pnpm exec vitest run packages/plugin-dependencies/test/host/review-fixes.test.ts
 pnpm exec vitest run packages/plugin-dependencies/test/host
 ```
 
-- 9 test files passed, 108 tests passed (0 failed).
+- 9 test files passed, 111 tests passed (0 failed).
 
 Covered scenarios:
 
@@ -106,7 +110,8 @@ Covered scenarios:
   lookup and `finish`; dead-session and new-process interruption without rerun; intent-only task
   adoption/pause under blocked placement, deselection delete + mark clear, ambiguous candidates
   untouched, row-disabled/bundle-removed teardown with empty bindings on marker-owned tasks while
-  preserving user tasks; throwing `std:timer` getter fallback timer tick/dispose.
+  preserving user tasks; throwing `std:timer` getter fallback timer tick/dispose; persistent
+  binding-write failure during blocked pause/deselection/teardown.
 - `host-cleanup.test.ts`: exact new Host source/test file sets, absent obsolete files, no old
   inventory/list/sidebar/handoff identifiers, Host entry exports `name`, `inject`, `Config`,
   `apply`.

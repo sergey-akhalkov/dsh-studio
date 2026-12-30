@@ -328,7 +328,7 @@ describe('Lane 2 round 2 review fixes', () => {
     expect(world.placement?.isLeaderOnly(task.id)).toBe(true)
   })
 
-  it('deletes an intent-only task and clears its mark when the repository is deselected', async () => {
+  it('pauses an intent-only owned task under blocked placement while binding writes keep failing', async () => {
     let failBindings = true
     const world = makeWorld({
       configured: 'cluster',
@@ -342,8 +342,87 @@ describe('Lane 2 round 2 review fixes', () => {
     await world.host.start()
     const task = world.schedule.tasks[0]
     if (task === undefined) throw new Error('missing task')
+    expect(world.schedule.task(task.id)?.status).toBe('active')
+    expect(readBindings(world.stateDir)).toEqual([])
+    expect(readIntents(world.stateDir)).toHaveLength(1)
+
+    world.fake.setService('automationPlacement', undefined)
+    world.now = START + 60_000
+    await expect(world.host.reconcile()).resolves.toBeUndefined()
+    expect(world.schedule.task(task.id)?.status).toBe('paused')
+    expect(
+      world.schedule.edits.some((edit) => edit.action === 'update' && edit.patch.active === false),
+    ).toBe(true)
+    expect(world.schedule.tasks).toHaveLength(1)
+    expect(world.schedule.creates).toHaveLength(1)
+    expect(readBindings(world.stateDir)).toEqual([])
+    expect(readIntents(world.stateDir)).toHaveLength(1)
     expect(world.placement?.isLeaderOnly(task.id)).toBe(true)
+
     failBindings = false
+    await world.host.reconcile()
+    const adopted = readBindings(world.stateDir)
+    expect(adopted).toHaveLength(1)
+    expect(adopted[0]).toMatchObject({
+      taskId: task.id,
+      repoId: REPO_A,
+      pausedByPlugin: true,
+    })
+    expect(readIntents(world.stateDir)).toEqual([])
+    expect(world.schedule.task(task.id)?.status).toBe('paused')
+    expect(world.schedule.tasks).toHaveLength(1)
+    expect(world.schedule.creates).toHaveLength(1)
+
+    world.fake.setService('automationPlacement', world.placement)
+    await world.host.reconcile()
+    expect(world.schedule.task(task.id)?.status).toBe('active')
+    expect(readBindings(world.stateDir)).toHaveLength(1)
+    expect(readIntents(world.stateDir)).toEqual([])
+    expect(world.schedule.creates).toHaveLength(1)
+  })
+
+  it('deletes an intent-only task on deselection while binding writes keep failing', async () => {
+    const failBindings = true
+    const world = makeWorld({
+      configured: 'cluster',
+      options: {
+        writeBindings: (stateDir, bindings) => {
+          if (failBindings) throw new Error('injected binding write failure')
+          stateModule.writeBindings(stateDir, bindings)
+        },
+      },
+    })
+    await world.host.start()
+    const task = world.schedule.tasks[0]
+    if (task === undefined) throw new Error('missing task')
+    expect(world.placement?.isLeaderOnly(task.id)).toBe(true)
+    world.config.repositories = []
+    world.now = START + 60_000
+    await world.host.reconcile()
+    expect(world.schedule.task(task.id)).toBeUndefined()
+    expect(world.schedule.tasks.some((entry) => entry.status === 'active')).toBe(false)
+    expect(world.placement?.clearCalls).toContain(task.id)
+    expect(world.placement?.isLeaderOnly(task.id)).toBe(false)
+    expect(readBindings(world.stateDir)).toEqual([])
+    expect(readIntents(world.stateDir)).toEqual([])
+    expect(failBindings).toBe(true)
+  })
+
+  it('deletes an intent-only task and clears its mark when the repository is deselected', async () => {
+    const failBindings = true
+    const world = makeWorld({
+      configured: 'cluster',
+      options: {
+        writeBindings: (stateDir, bindings) => {
+          if (failBindings) throw new Error('injected binding write failure')
+          stateModule.writeBindings(stateDir, bindings)
+        },
+      },
+    })
+    await world.host.start()
+    const task = world.schedule.tasks[0]
+    if (task === undefined) throw new Error('missing task')
+    expect(world.placement?.isLeaderOnly(task.id)).toBe(true)
     const userTask = await world.schedule.create({
       title: 'User task',
       prompt: 'Do user work',
@@ -356,6 +435,41 @@ describe('Lane 2 round 2 review fixes', () => {
     expect(world.schedule.task(userTask.id)?.status).toBe('active')
     expect(world.placement?.clearCalls).toContain(task.id)
     expect(world.placement?.isLeaderOnly(task.id)).toBe(false)
+    expect(readBindings(world.stateDir)).toEqual([])
+    expect(readIntents(world.stateDir)).toEqual([])
+  })
+
+  it('deletes intent-only owned tasks on bundle removal while binding writes keep failing', async () => {
+    const failBindings = true
+    const world = applyWorld({
+      configured: 'cluster',
+      entry: loaderEntry({ registered: false }),
+      options: {
+        writeBindings: (stateDir, bindings) => {
+          if (failBindings) throw new Error('injected binding write failure')
+          stateModule.writeBindings(stateDir, bindings)
+        },
+      },
+    })
+    await world.fake.fetchStatus()
+    const owned = world.schedule.tasks[0]
+    if (owned === undefined) throw new Error('missing owned task')
+    expect(readBindings(world.stateDir)).toEqual([])
+    expect(readIntents(world.stateDir)).toHaveLength(1)
+    const userTask = await world.schedule.create({
+      title: 'User task',
+      prompt: 'Do user work',
+      timing: buildTiming('weekly', 'UTC', ANCHOR),
+      target: { kind: 'new_once' },
+    })
+
+    await world.fake.dispose()
+
+    expect(world.schedule.task(owned.id)).toBeUndefined()
+    expect(world.schedule.tasks.map((task) => task.id)).toEqual([userTask.id])
+    expect(world.schedule.task(userTask.id)?.status).toBe('active')
+    expect(world.placement.clearCalls).toContain(owned.id)
+    expect(world.placement.leaderOnly.size).toBe(0)
     expect(readBindings(world.stateDir)).toEqual([])
     expect(readIntents(world.stateDir)).toEqual([])
   })
@@ -384,7 +498,7 @@ describe('Lane 2 round 2 review fixes', () => {
   })
 
   it('pauses intent-only and marker-owned tasks on row disable with empty bindings', async () => {
-    let failBindings = true
+    const failBindings = true
     const world = applyWorld({
       configured: 'cluster',
       entry: loaderEntry({ registered: true, disabled: true }),
@@ -401,7 +515,6 @@ describe('Lane 2 round 2 review fixes', () => {
     if (owned === undefined) throw new Error('missing owned task')
     expect(readBindings(world.stateDir)).toEqual([])
     expect(readIntents(world.stateDir)).toHaveLength(1)
-    failBindings = false
     const userTask = await world.schedule.create({
       title: 'User task',
       prompt: 'Do user work',

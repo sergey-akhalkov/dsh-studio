@@ -656,8 +656,12 @@ export class DependenciesRuntime {
 
     const saveBindings = (): void => {
       if (!bindingsChanged) return
-      this.persistBindings(stateDir, bindings)
-      bindingsChanged = false
+      try {
+        this.persistBindings(stateDir, bindings)
+        bindingsChanged = false
+      } catch (error) {
+        this.log(`bindings could not be saved: ${errorText(error)}`)
+      }
     }
 
     const clearMark = async (taskId: string): Promise<void> => {
@@ -737,19 +741,18 @@ export class DependenciesRuntime {
           ...(candidate.status === 'paused' ? { pausedByPlugin: true } : {}),
         }
         bindings.push(adopted)
+        occupied.add(candidate.id)
         try {
           this.persistBindings(stateDir, bindings)
           bindingsChanged = false
+          removeIntentFor(intent.repoId)
         } catch (error) {
-          bindings.pop()
           this.log(
             `adopted binding for ${selectedRepo.title} could not be saved: ${errorText(error)}`,
           )
+          bindingsChanged = true
           deferredIntentRepos.add(intent.repoId)
-          continue
         }
-        occupied.add(candidate.id)
-        removeIntentFor(intent.repoId)
       }
     }
 
@@ -1837,12 +1840,16 @@ export class DependenciesRuntime {
           if (outcome.kind === 'updated') pausedIds.add(task.id)
         }
         if (bindings.length > 0) {
-          this.persistBindings(
-            stateDir,
-            bindings.map((binding) =>
-              pausedIds.has(binding.taskId) ? { ...binding, pausedByPlugin: true } : binding,
-            ),
-          )
+          try {
+            this.persistBindings(
+              stateDir,
+              bindings.map((binding) =>
+                pausedIds.has(binding.taskId) ? { ...binding, pausedByPlugin: true } : binding,
+              ),
+            )
+          } catch (error) {
+            this.log(`bindings could not be saved during disable: ${errorText(error)}`)
+          }
         }
         return
       }
@@ -1868,12 +1875,20 @@ export class DependenciesRuntime {
         }
       }
       const remainingBindings = bindings.filter((binding) => failedIds.has(binding.taskId))
-      this.persistBindings(stateDir, remainingBindings)
+      try {
+        this.persistBindings(stateDir, remainingBindings)
+      } catch (error) {
+        this.log(`bindings could not be saved during removal: ${errorText(error)}`)
+      }
       const remainingIntents = intents.filter((intent) =>
         ownedTasks.some((task) => failedIds.has(task.id) && task.title === intent.taskTitle),
       )
       if (remainingIntents.length !== intents.length || intents.length > 0) {
-        this.persistIntents(stateDir, remainingIntents)
+        try {
+          this.persistIntents(stateDir, remainingIntents)
+        } catch (error) {
+          this.log(`intents could not be saved during removal: ${errorText(error)}`)
+        }
       }
     })
   }

@@ -73,7 +73,13 @@ window end, missing legacy evidence, and seam receipt of recorded intervals.
   adopted (and paused by the blocked branch), deselected/unselected matches are deleted with their
   leader-only mark cleared, and no-candidate intents stay for allowed creation or blocked/deselect
   deferral. Multiple matching owned tasks log ambiguity, leave all tasks/intents untouched, and
-  defer creation. Owned tasks are identified by the private bootstrap marker
+  defer creation. If adoption binding persistence fails, the recovered binding stays in the
+  in-memory binding set for this reconcile (so the blocked branch still pauses the task and the
+  allowed branch still updates/ensures its mark), the intent stays on disk, the candidate is
+  marked occupied to prevent duplicate creation, and the next reconcile retries adoption; a later
+  successful save converges binding and intent (stale intent is cleared once the binding exists).
+  Binding-save failures during reconcile/teardown are logged rather than aborting task lifecycle.
+  Owned tasks are identified by the private bootstrap marker
   (`BOOTSTRAP_MARKER` / `isBootstrapPrompt`) plus the expected task title for intent matching.
 - Teardown is catalog-marker based and runs even with empty bindings: row disable pauses every
   owned task (preserving intents); bundle removal deletes every owned task, clears every mark,
