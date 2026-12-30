@@ -814,10 +814,17 @@ window.__ModuleLoader__.load({
             }
           )
         ] }),
-        error !== null && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: `dsh-owner-access-alert${error === "revoke" ? " is-danger" : ""}`, role: "alert", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: translate(error === "revoke" ? "status.revokeError" : "status.pollError") }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", className: "dsh-owner-access-link", onClick: retry, children: translate("status.retry") })
-        ] }),
+        error !== null && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+          "div",
+          {
+            className: `dsh-owner-access-alert${error === "revoke" ? " is-danger" : ""}`,
+            role: "alert",
+            children: [
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: translate(error === "revoke" ? "status.revokeError" : "status.pollError") }),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", className: "dsh-owner-access-link", onClick: retry, children: translate("status.retry") })
+            ]
+          }
+        ),
         expanded && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { id: bodyId, className: "dsh-owner-access-body", children: [
           /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("dl", { className: "dsh-owner-access-details", children: [
             /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-owner-access-row", children: [
@@ -855,11 +862,7 @@ window.__ModuleLoader__.load({
           sessionEntries.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-owner-access-sessions", children: [
             /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-owner-access-sessions-label", children: translate("details.sessions") }),
             sessionEntries.map(
-              (entry) => entry.open === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-owner-access-session-remote", children: [
-                entry.label,
-                " \xB7 ",
-                entry.nodeLabel
-              ] }, entry.sessionId) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              (entry) => entry.open === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-owner-access-session-remote", children: entry.nodeLabel === void 0 ? entry.label : `${entry.label} \xB7 ${entry.nodeLabel}` }, entry.sessionId) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
                 "button",
                 {
                   type: "button",

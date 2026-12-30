@@ -1098,7 +1098,9 @@ export function OwnerAccessDock({
               {sessionEntries.map((entry) =>
                 entry.open === undefined ? (
                   <span key={entry.sessionId} className="dsh-owner-access-session-remote">
-                    {entry.label} · {entry.nodeLabel}
+                    {entry.nodeLabel === undefined
+                      ? entry.label
+                      : `${entry.label} · ${entry.nodeLabel}`}
                   </span>
                 ) : (
                   <button
