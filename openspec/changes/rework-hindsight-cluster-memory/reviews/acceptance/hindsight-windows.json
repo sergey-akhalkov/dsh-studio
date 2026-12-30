@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
   "kind": "hindsight-windows-acceptance",
-  "startedAt": "2026-12-30T18:55:05.954Z",
-  "finishedAt": "2026-12-30T18:55:06.004Z",
-  "durationMs": 50,
+  "startedAt": "2026-12-30T20:12:30.379Z",
+  "finishedAt": "2026-12-30T20:12:30.433Z",
+  "durationMs": 54,
   "result": "blocked",
   "commit": {
-    "head": "bec2619b566b0a2d97ea547bec4d75a0ea2558d3",
+    "head": "e2dc396237c92809d6009a71fc19a32d651a0d2f",
     "branch": "release-rc129",
     "dirty": false
   },
