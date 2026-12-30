@@ -274,7 +274,7 @@ export class ReviewGate {
     #replaying = 0;
     #disposed = false;
     constructor(options = {}) {
-        this.overlays = new SessionOverlayTable(() => this.#syncOverlays());
+        this.overlays = new SessionOverlayTable((change) => this.#onOverlayChange(change));
         this.#overlayStorage = options.overlayStorage;
         this.#workspaceOf = options.workspaceOf;
         this.#changesOf = options.changesOf ?? ((workspace) => listActiveChanges(workspace));
@@ -292,21 +292,28 @@ export class ReviewGate {
     #overlayKey(sessionId, change) {
         return `${sessionId}\0${change}`;
     }
-    #syncOverlays() {
+    #onOverlayChange(change) {
         if (this.#overlayStorage === undefined)
             return;
-        const present = new Set();
-        for (const entry of this.overlays.entries()) {
-            if (!isPersistentOverlay(entry.overlay))
-                continue;
-            const key = this.#overlayKey(entry.sessionId, entry.change);
-            this.#persistedOverlays.set(key, entry.overlay);
-            present.add(key);
+        if (change.kind === 'transition') {
+            const key = this.#overlayKey(change.sessionId, change.change);
+            if (isPersistentOverlay(change.overlay)) {
+                this.#persistedOverlays.set(key, change.overlay);
+            }
+            else if (this.#replaying === 0) {
+                this.#persistedOverlays.delete(key);
+            }
         }
-        if (this.#replaying === 0) {
-            for (const key of [...this.#persistedOverlays.keys()]) {
-                if (!present.has(key))
-                    this.#persistedOverlays.delete(key);
+        else if (this.#replaying === 0) {
+            if (change.kind === 'clear') {
+                this.#persistedOverlays.delete(this.#overlayKey(change.sessionId, change.change));
+            }
+            else {
+                const suffix = `\0${change.change}`;
+                for (const key of [...this.#persistedOverlays.keys()]) {
+                    if (key.endsWith(suffix))
+                        this.#persistedOverlays.delete(key);
+                }
             }
         }
         this.#overlayStorage.save([...this.#persistedOverlays.entries()].map(([key, overlay]) => {

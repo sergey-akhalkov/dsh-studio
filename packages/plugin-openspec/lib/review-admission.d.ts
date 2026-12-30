@@ -61,9 +61,22 @@ export declare function resolveEffectiveReviewState(canonical: CanonicalReviewSt
 /** Explicit overlay transitions; draft/cancelled persist until an explicit retry. */
 export declare function transitionOverlay(current: SessionReviewOverlay | undefined, action: OverlayAction): SessionReviewOverlay | undefined;
 /** Per-session overlay table; a change's overlay in one session never touches another. */
+export type SessionOverlayChange = {
+    readonly kind: 'transition';
+    readonly sessionId: string;
+    readonly change: string;
+    readonly overlay: SessionReviewOverlay;
+} | {
+    readonly kind: 'clear';
+    readonly sessionId: string;
+    readonly change: string;
+} | {
+    readonly kind: 'clear-change';
+    readonly change: string;
+};
 export declare class SessionOverlayTable {
     #private;
-    constructor(onChange?: () => void);
+    constructor(onChange?: (change: SessionOverlayChange) => void);
     get(sessionId: string, change: string): SessionReviewOverlay | undefined;
     transition(sessionId: string, change: string, action: OverlayAction): SessionReviewOverlay | undefined;
     /** Restore one persisted overlay without notifying the write callback. */

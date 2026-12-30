@@ -278,7 +278,6 @@ export function transitionOverlay(current, action) {
                 : current;
     }
 }
-/** Per-session overlay table; a change's overlay in one session never touches another. */
 export class SessionOverlayTable {
     #overlays = new Map();
     #onChange;
@@ -294,11 +293,14 @@ export class SessionOverlayTable {
     transition(sessionId, change, action) {
         const key = SessionOverlayTable.#key(sessionId, change);
         const next = transitionOverlay(this.#overlays.get(key), action);
-        if (next === undefined)
+        if (next === undefined) {
             this.#overlays.delete(key);
-        else
+            this.#onChange?.({ kind: 'clear', sessionId, change });
+        }
+        else {
             this.#overlays.set(key, next);
-        this.#onChange?.();
+            this.#onChange?.({ kind: 'transition', sessionId, change, overlay: next });
+        }
         return next;
     }
     /** Restore one persisted overlay without notifying the write callback. */
@@ -321,11 +323,11 @@ export class SessionOverlayTable {
             if (key.endsWith(suffix))
                 this.#overlays.delete(key);
         }
-        this.#onChange?.();
+        this.#onChange?.({ kind: 'clear-change', change });
     }
     clear(sessionId, change) {
         this.#overlays.delete(SessionOverlayTable.#key(sessionId, change));
-        this.#onChange?.();
+        this.#onChange?.({ kind: 'clear', sessionId, change });
     }
 }
 function runGit(args, cwd, buffer = false) {
