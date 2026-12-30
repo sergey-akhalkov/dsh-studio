@@ -179,6 +179,16 @@ commit to state both values and their sources; the Apply-progress requirement wa
 **Verdict: PASS**. The reviewer did not rerun build/tests/live host; gate results were verified from
 the recorded run, and the live fixtures have no model credential.
 
+## PR update after final PASS
+
+Branch `enforce-spec-review-admission` was pushed to `origin` at
+`4337436e93263e8dbc4d4128b2a93d2c57720dcc`; fresh `origin/main` rc124
+`4cabd98a2ac6a3b11fae3e40e6b69bf073842aab` is an ancestor (0 behind). PR
+[#106](https://github.com/sergey-akhalkov/dsh-studio/pull/106) was updated in place with the revised
+title/body, change/review/gate/UI links, the integration PASS, and the new 14-frame GIF attachment;
+`gh pr view 106` reported **OPEN**, `mergeable: MERGEABLE` (CI release/versions pending at the
+check). No merge, auto-merge, spec sync or archive was performed.
+
 ## Scope and limits
 
 The completed reviews performed static source/diff and evidence checks; reviewers did not run
