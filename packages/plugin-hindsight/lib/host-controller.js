@@ -91,6 +91,7 @@ export class HindsightHostController {
     mutationDrainResolvers = [];
     mutationGateOwner;
     transitionQueue = Promise.resolve();
+    disposed = false;
     lastPublished;
     mirrorLastSyncedAt;
     outageSince;
@@ -359,9 +360,19 @@ export class HindsightHostController {
             resolve(true);
     }
     async withTransition(task) {
-        const run = this.transitionQueue.then(task, task);
+        if (this.disposed)
+            return;
+        const run = this.transitionQueue.then(async () => {
+            if (this.disposed)
+                return;
+            await task();
+        }, async () => {
+            if (this.disposed)
+                return;
+            await task();
+        });
         this.transitionQueue = run.then(() => undefined, () => undefined);
-        return await run;
+        await run;
     }
     async credentialValue(kind) {
         if (kind === 'llm') {
@@ -1805,19 +1816,26 @@ export class HindsightHostController {
                 this.log('hindsight reconfiguration deferred; accepted writes did not drain');
                 return this.deferSettingsTransition(key, previousRuntime, settings);
             }
-            const backup = await this.runBackup(previousRuntime);
-            if (!backup.ok) {
+            try {
+                const backup = await this.runBackup(previousRuntime);
+                if (!backup.ok) {
+                    this.resumeGatewayMutations(gate.token);
+                    this.log(`hindsight reconfiguration deferred; final backup failed: ${backup.message ?? 'unknown error'}`);
+                    return this.deferSettingsTransition(key, previousRuntime, settings);
+                }
+                await this.resetClusterRuntime();
+                if (previousRuntime !== undefined)
+                    this.fallbackSettings = previousRuntime;
+                this.deferredSettingsKey = undefined;
+                this.lastAppliedSettingsKey = key;
+                this.startBackupTimer(settings);
+                return { changed: true, deferred: false, paused: true, token: gate.token };
+            }
+            catch (error) {
                 this.resumeGatewayMutations(gate.token);
-                this.log(`hindsight reconfiguration deferred; final backup failed: ${backup.message ?? 'unknown error'}`);
+                this.log(`hindsight reconfiguration deferred; final backup failed: ${error instanceof Error ? error.message : 'unknown error'}`);
                 return this.deferSettingsTransition(key, previousRuntime, settings);
             }
-            await this.resetClusterRuntime();
-            if (previousRuntime !== undefined)
-                this.fallbackSettings = previousRuntime;
-            this.deferredSettingsKey = undefined;
-            this.lastAppliedSettingsKey = key;
-            this.startBackupTimer(settings);
-            return { changed: true, deferred: false, paused: true, token: gate.token };
         }
         await this.resetClusterRuntime();
         if (previousRuntime !== undefined)
@@ -2059,6 +2077,9 @@ export class HindsightHostController {
     }
     /** Stop owned timers, processes, gateway and RPC registration; data is preserved. */
     async dispose() {
+        if (this.disposed)
+            return;
+        this.disposed = true;
         if (this.lifecycleTimer !== undefined) {
             clearInterval(this.lifecycleTimer);
             this.lifecycleTimer = undefined;
@@ -2076,6 +2097,9 @@ export class HindsightHostController {
                 // Disposal is best effort.
             }
         }
+        await this.transitionQueue.catch(() => undefined);
+        this.stopBackupTimer();
+        this.resumeGatewayMutations();
         await this.supervisor?.stop();
         this.supervisor = undefined;
         await this.activationAdapter?.close();
@@ -2083,6 +2107,7 @@ export class HindsightHostController {
         await this.gateway?.stop();
         this.gateway = undefined;
         this.runtimeReady = false;
+        this.gatewayAdmitted = false;
     }
 }
 export function newController(ctx, config = {}) {

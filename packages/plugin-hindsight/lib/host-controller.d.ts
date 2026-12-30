@@ -55,6 +55,7 @@ export declare class HindsightHostController {
     private mutationDrainResolvers;
     private mutationGateOwner;
     private transitionQueue;
+    private disposed;
     private lastPublished;
     private mirrorLastSyncedAt;
     private outageSince;

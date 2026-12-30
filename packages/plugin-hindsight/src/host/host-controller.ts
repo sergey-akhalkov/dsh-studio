@@ -222,6 +222,7 @@ export class HindsightHostController {
   private mutationDrainResolvers: Array<(drained: boolean) => void> = []
   private mutationGateOwner: symbol | undefined
   private transitionQueue: Promise<unknown> = Promise.resolve()
+  private disposed = false
   private lastPublished:
     | {
         readonly commit?: string
@@ -522,13 +523,23 @@ export class HindsightHostController {
     for (const resolve of this.mutationDrainResolvers.splice(0)) resolve(true)
   }
 
-  private async withTransition<T>(task: () => Promise<T>): Promise<T> {
-    const run = this.transitionQueue.then(task, task)
+  private async withTransition(task: () => Promise<void>): Promise<void> {
+    if (this.disposed) return
+    const run = this.transitionQueue.then(
+      async () => {
+        if (this.disposed) return
+        await task()
+      },
+      async () => {
+        if (this.disposed) return
+        await task()
+      },
+    )
     this.transitionQueue = run.then(
       () => undefined,
       () => undefined,
     )
-    return await run
+    await run
   }
 
   private async credentialValue(kind: 'llm' | 'git'): Promise<string | undefined> {
@@ -2087,20 +2098,28 @@ export class HindsightHostController {
         this.log('hindsight reconfiguration deferred; accepted writes did not drain')
         return this.deferSettingsTransition(key, previousRuntime, settings)
       }
-      const backup = await this.runBackup(previousRuntime)
-      if (!backup.ok) {
+      try {
+        const backup = await this.runBackup(previousRuntime)
+        if (!backup.ok) {
+          this.resumeGatewayMutations(gate.token)
+          this.log(
+            `hindsight reconfiguration deferred; final backup failed: ${backup.message ?? 'unknown error'}`,
+          )
+          return this.deferSettingsTransition(key, previousRuntime, settings)
+        }
+        await this.resetClusterRuntime()
+        if (previousRuntime !== undefined) this.fallbackSettings = previousRuntime
+        this.deferredSettingsKey = undefined
+        this.lastAppliedSettingsKey = key
+        this.startBackupTimer(settings)
+        return { changed: true, deferred: false, paused: true, token: gate.token }
+      } catch (error) {
         this.resumeGatewayMutations(gate.token)
         this.log(
-          `hindsight reconfiguration deferred; final backup failed: ${backup.message ?? 'unknown error'}`,
+          `hindsight reconfiguration deferred; final backup failed: ${error instanceof Error ? error.message : 'unknown error'}`,
         )
         return this.deferSettingsTransition(key, previousRuntime, settings)
       }
-      await this.resetClusterRuntime()
-      if (previousRuntime !== undefined) this.fallbackSettings = previousRuntime
-      this.deferredSettingsKey = undefined
-      this.lastAppliedSettingsKey = key
-      this.startBackupTimer(settings)
-      return { changed: true, deferred: false, paused: true, token: gate.token }
     }
     await this.resetClusterRuntime()
     if (previousRuntime !== undefined) this.fallbackSettings = previousRuntime
@@ -2334,6 +2353,8 @@ export class HindsightHostController {
 
   /** Stop owned timers, processes, gateway and RPC registration; data is preserved. */
   async dispose(): Promise<void> {
+    if (this.disposed) return
+    this.disposed = true
     if (this.lifecycleTimer !== undefined) {
       clearInterval(this.lifecycleTimer)
       this.lifecycleTimer = undefined
@@ -2350,6 +2371,9 @@ export class HindsightHostController {
         // Disposal is best effort.
       }
     }
+    await this.transitionQueue.catch(() => undefined)
+    this.stopBackupTimer()
+    this.resumeGatewayMutations()
     await this.supervisor?.stop()
     this.supervisor = undefined
     await this.activationAdapter?.close()
@@ -2357,6 +2381,7 @@ export class HindsightHostController {
     await this.gateway?.stop()
     this.gateway = undefined
     this.runtimeReady = false
+    this.gatewayAdmitted = false
   }
 }
 

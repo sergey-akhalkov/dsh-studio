@@ -1520,6 +1520,58 @@ describe('plugin-hindsight Host entry', () => {
         { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' },
       )
       expect(resumedAfterTransitions.status).toBe(200)
+
+      raw.runBackup = async () => {
+        throw new Error('askpass preparation failed')
+      }
+      const throwing = {
+        ...VALID_SETTINGS,
+        llm: { provider: 'deepseek', model: 'throw-model' },
+      }
+      cluster.setSettings(throwing)
+      await raw.syncLifecycle()
+      expect(raw.activationResult?.status).toBe('ready')
+      expect(raw.activationSettings).toEqual(concurrent)
+      const writeAfterThrow = await fetch(
+        `${controller.gatewayUrl}/v1/default/banks/bank-1/memories`,
+        { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' },
+      )
+      expect(writeAfterThrow.status).toBe(200)
+
+      let releaseDisposeBackup!: () => void
+      let disposeBackupStarted!: () => void
+      const disposeStarted = new Promise<void>((resolvePromise) => {
+        disposeBackupStarted = resolvePromise
+      })
+      const disposeRelease = new Promise<void>((resolvePromise) => {
+        releaseDisposeBackup = resolvePromise
+      })
+      let disposeBackups = 0
+      raw.runBackup = async () => {
+        disposeBackups += 1
+        disposeBackupStarted()
+        await disposeRelease
+        return { ok: true, remoteDurable: true }
+      }
+      const finalSettings = {
+        ...VALID_SETTINGS,
+        llm: { provider: 'deepseek', model: 'dispose-model' },
+      }
+      cluster.setSettings(finalSettings)
+      const activatedBeforeDispose = activatedModels.length
+      const activeTransition = raw.syncLifecycle()
+      await disposeStarted
+      const queuedTransition = raw.syncLifecycle()
+      const disposing = controller.dispose()
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 10))
+      releaseDisposeBackup()
+      await Promise.all([activeTransition, queuedTransition, disposing])
+      expect(disposeBackups).toBe(1)
+      expect(activatedModels.length).toBe(activatedBeforeDispose + 1)
+      expect((raw as unknown as { activationAdapter?: unknown }).activationAdapter).toBeUndefined()
+      expect((raw as unknown as { backupTimer?: unknown }).backupTimer).toBeUndefined()
+      expect(raw.runtimeReady).toBe(false)
+      expect(raw.gatewayAdmitted).toBe(false)
     } finally {
       Object.assign(prototype, original)
       await controller.dispose()
