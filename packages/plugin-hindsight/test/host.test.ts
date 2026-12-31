@@ -10,6 +10,7 @@ const officialState = vi.hoisted(() => ({
   configPathAtApply: '',
   configAtApply: undefined as Record<string, unknown> | undefined,
 }))
+const gitRunState = vi.hoisted(() => ({ calls: 0 }))
 
 vi.mock('@vectorize-io/hindsight-coding-agents/dsh', () => ({
   apply: async () => {
@@ -20,6 +21,17 @@ vi.mock('@vectorize-io/hindsight-coding-agents/dsh', () => ({
     ) as Record<string, unknown>
   },
 }))
+
+vi.mock('../lib/export-git.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../lib/export-git.js')>()
+  return {
+    ...actual,
+    gitOutput: async (...args: Parameters<typeof actual.gitOutput>) => {
+      gitRunState.calls += 1
+      return await actual.gitOutput(...args)
+    },
+  }
+})
 
 import {
   apply,
@@ -981,16 +993,7 @@ describe('plugin-hindsight Host entry', () => {
   it('re-reads OneDev credentials and fails closed for readiness and verify after an unreadable transition', async () => {
     const root = tempDir()
     const profile = tempDir()
-    let hits = 0
-    const server = createServer((_request, response) => {
-      hits += 1
-      response.writeHead(500)
-      response.end()
-    })
-    await new Promise<void>((resolvePromise) => server.listen(0, '127.0.0.1', resolvePromise))
-    const address = server.address()
-    const port = typeof address === 'object' && address !== null ? address.port : 0
-    const origin = `https://127.0.0.1:${port}`
+    const origin = 'https://127.0.0.1:43111'
     const missingGh = join(profile, 'missing-gh.exe').replaceAll('\\', '\\\\')
     writeFileSync(
       join(profile, 'cordis.patch.yml'),
@@ -1022,17 +1025,19 @@ describe('plugin-hindsight Host entry', () => {
       expect((await raw.resolveGitCredential(remoteUrl)).value).toBe('tod-token')
       expect((await raw.resolveGitCredential(remoteUrl)).value).toBe('tod-token')
       credentials.unreadable.add('record:dsh-studio-onedev-cli/access-token')
+      gitRunState.calls = 0
       expect(await raw.resolveGitCredential(remoteUrl)).toMatchObject({ unreadable: true })
+      expect(gitRunState.calls).toBe(0)
       expect((await raw.probeLocalGitAccess(remoteSettings)).configured).toBe(false)
+      expect(gitRunState.calls).toBe(0)
+      gitRunState.calls = 0
       expect(
         await controller.workflow.verifyRepository({ url: remoteUrl, branch: 'main' }),
       ).toMatchObject({ ok: false })
-      expect(hits).toBe(0)
+      expect(gitRunState.calls).toBe(0)
     } finally {
       await controller.dispose()
       for (const dispose of disposers) dispose()
-      server.closeAllConnections?.()
-      await new Promise<void>((resolvePromise) => server.close(() => resolvePromise()))
     }
   })
 
