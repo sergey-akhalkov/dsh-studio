@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-dependencies",
-  "version": "11.0.0-rc140",
+  "version": "11.0.0-rc141",
   "description": "Weekly maintenance of selected local repositories: dependency-update PRs with code adaptation and replacement-idea issues.",
   "license": "MIT",
   "icon": "./icon.svg",
@@ -37,7 +37,7 @@
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "~3.21.0",
-    "@dsh-studio/mesh-core": "11.0.0-rc140"
+    "@dsh-studio/mesh-core": "11.0.0-rc141"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.3.0",
