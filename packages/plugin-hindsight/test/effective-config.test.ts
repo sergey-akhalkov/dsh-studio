@@ -161,6 +161,24 @@ describe('effective Hindsight config generation', () => {
     expect(readFileSync(sourcePath, 'utf8')).toContain('synthetic-legacy-token')
   })
 
+  it('creates the dsh harness gateway layer for an empty fresh config', () => {
+    const effective = buildEffectiveHindsightConfig({}, GATEWAY)
+    expect(effective).toMatchObject({
+      serverMode: 'self-hosted',
+      apiUrl: GATEWAY,
+      apiPort: 43110,
+      daemonIdleTimeout: 0,
+      autoUpdate: false,
+    })
+    expect((effective.harnesses as Record<string, Record<string, unknown>>).dsh).toMatchObject({
+      serverMode: 'self-hosted',
+      apiUrl: GATEWAY,
+      apiPort: 43110,
+      daemonIdleTimeout: 0,
+      autoUpdate: false,
+    })
+  })
+
   it('rejects non-loopback or non-http gateway URLs', () => {
     expect(() => buildEffectiveHindsightConfig({}, 'https://127.0.0.1:43110')).toThrow()
     expect(() => buildEffectiveHindsightConfig({}, 'http://localhost:43110')).toThrow()
