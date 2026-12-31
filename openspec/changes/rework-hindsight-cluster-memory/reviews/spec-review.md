@@ -6,7 +6,7 @@
 - **Reviewer**: spec-reviewer-r10 (latest round); earlier `spec-reviewer-hindsight-r7`
 - **Session**: spec-reviewer-r10 (latest round)
 - **Latest verdict**: PASS (round 10)
-- **Reviewed commit**: bf0938446253d54163f158339817744d67b88841
+- **Reviewed commit**: 82ebdf24937be8649b3721b17efcf30e73859ef9 (rebased equivalent of `bf0938446` after target-branch refresh; plan inputs identical)
 - **Current status**: Round 7 PASS is historical for `76d8390164dca2de455b16a55071027d934325f8` only. The plan changed after the owner-requested credential-reuse amendment and main release-channel update; **round 8 returned FINDINGS** at `cdbc0814d` and **round 9 returned FINDINGS** at `8c5d65289`; both were repaired, and **round 10 returned PASS** at `bf0938446`. Implementation of task 2.17 and its lane review remain pending, and no implementation or live acceptance PASS is claimed.
 
 ## Round 1 — reviewer `spec-reviewer-hindsight`, commit `f245ed554`
@@ -111,4 +111,4 @@ Fresh read-only `subagent_codex` session; scope: amended plan after round 9 repa
 This PASS approves the plan contract only, not implementation or live acceptance. Tasks 2.17–2.18 and final delivery checks remain open.
 ## Current status
 
-**PASS (round 10)** against `bf0938446253d54163f158339817744d67b88841`. Round 7 PASS remains historical for `76d8390164dca2de455b16a55071027d934325f8` only. This approves the amended plan only; task 2.17 implementation, task 2.18 fresh lane review, final conformance, real acceptance and tasks 5.5–5.8 remain open and no implementation/acceptance PASS is claimed.
+**PASS (round 10)** against `bf0938446253d54163f158339817744d67b88841` (rebased as `82ebdf24937be8649b3721b17efcf30e73859ef9` with identical plan inputs). Round 7 PASS remains historical for `76d8390164dca2de455b16a55071027d934325f8` only. This approves the amended plan only; task 2.17 implementation, task 2.18 fresh lane review, final conformance, real acceptance and tasks 5.5–5.8 remain open and no implementation/acceptance PASS is claimed.
