@@ -232,7 +232,7 @@ describe('repository single-source policy guards', () => {
   })
 
   it('rejects a positive removed dependency in a negative test file', () => {
-    const path = 'packages/plugin-openspec/test/archive-route.test.ts'
+    const path = 'packages/plugin-openspec/test/panel.test.ts'
     const original = readFileSync(join(workspace, path), 'utf8')
     const gate = ['workflows', 'ArchiveGate'].join('')
     const pkg = ['@dsh-studio', 'plugin-backlog'].join('/')
@@ -261,7 +261,7 @@ describe('repository single-source policy guards', () => {
   })
 
   it('rejects a multiline removed dependency in a negative test file', () => {
-    const path = 'packages/plugin-openspec/test/archive-route.test.ts'
+    const path = 'packages/plugin-openspec/test/panel.test.ts'
     const original = readFileSync(join(workspace, path), 'utf8')
     const call = ['workflows', "({ action: 'start' })"].join('\n')
     withFile(path, `${original}\n${call}\n`, () => {

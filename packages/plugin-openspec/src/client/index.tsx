@@ -39,6 +39,7 @@ import {
   ARTIFACT_KINDS,
   type ArtifactKind,
   applyDraft,
+  archiveDraft,
   archivedChangeAddress,
   type CapabilityDetail,
   type CapabilityExtraResponse,
@@ -117,7 +118,6 @@ import {
   rememberObservedVersion,
   repairDraft,
   requestActiveRow,
-  requestArchive,
   requestArchiveList,
   requestCapabilities,
   requestCapabilityFast,
@@ -281,7 +281,7 @@ const EN: Record<string, string> = {
   'rulebook.off': 'Off',
   'rulebook.skill': 'Skill',
   'rulebook.draft': 'Panel draft',
-  'rulebook.noDraft': 'Panel Archive action',
+  'rulebook.noDraft': 'No panel draft',
   'rulebook.custom': 'Plugin-managed rules',
   'rulebook.officialOnly': 'Official skill only',
   'rulebook.instructions': 'Custom instructions',
@@ -337,8 +337,6 @@ const EN: Record<string, string> = {
   'change.apply': 'Apply change',
   'change.applyShort': 'Apply',
   'change.archive': 'Archive',
-  'change.archiving': 'Archiving…',
-  'change.archiveRefused': 'Archive refused',
   'change.applyComplete': 'the change is complete',
   'change.applyNeedsReview': 'spec review has not passed',
   'change.deliveryInvalid': 'delivery record is invalid',
@@ -347,8 +345,6 @@ const EN: Record<string, string> = {
     'the plan changed after its merge; merge an updated plan PR and record it',
   'change.applyPlanUnverified': 'the merged plan PR cannot be verified',
   'change.applyImplementationMerged': 'the implementation PR is merged; finish the remaining tasks',
-  'change.archiveImplementationOpen': 'the implementation PR is not merged',
-  'change.archiveIncomplete': 'every task must be complete before archiving',
   'change.tasks': 'tasks',
   'change.finishPlan': 'Finish plan',
   'change.finishPlanHint': 'Click to ask the agent to finish the plan',
@@ -400,7 +396,7 @@ const EN: Record<string, string> = {
   'review.pass': 'PASS',
   'review.passCopy': 'Current independent spec review PASS; the plan is open and Apply is enabled.',
   'review.completeCopy':
-    'Current independent spec review PASS; all tasks are complete, so Archive is available.',
+    'Current independent spec review PASS; all tasks are complete; the archive command draft is available.',
   'review.stale': 'Review stale',
   'review.findingsState': 'FINDINGS',
   'review.unavailable': 'Review not completed',
@@ -426,16 +422,17 @@ const EN: Record<string, string> = {
   'life.readyStatus': 'Review PASS received; Apply can start.',
   'life.applyingStatus': 'Apply in progress.',
   'life.verifyingStatus': 'All tasks are checked; Verify needs a current integration PASS.',
-  'life.completeStatus': 'Complete; all tasks and checks are complete. Archive is available.',
+  'life.completeStatus':
+    'Complete; all tasks and checks are complete. Draft the archive command to finish.',
   'life.archivedStatus': 'Archive complete; the change is read-only.',
-  'life.recordInvalidStatus': 'Delivery record is invalid; Apply and Archive stay closed.',
+  'life.recordInvalidStatus': 'Delivery record is invalid; managed Apply writes stay closed.',
   'life.recordInvalidHint':
     'Fix openspec/changes/<name>/reviews/delivery.json using the delivery guidance.',
   'life.recordArchivedHint':
     'The change is archived under openspec/changes/archive/; fix its archived delivery.json there.',
   'life.doneDone': 'Done-Done',
   'life.doneDoneStatus':
-    'Done-Done: both PRs are merged, release is confirmed, specs synced and the change archived.',
+    'Done-Done: implementation is merged, release is confirmed, specs synced and the change archived.',
   'life.releasePending': 'Release pending',
   'life.releasePendingStatus': 'All seven stages are done; release is pending.',
   'life.proposeReadyStatus': 'Spec review PASS received; open the plan-only PR and record it.',
@@ -450,7 +447,7 @@ const EN: Record<string, string> = {
     'The recorded plan PR merge commit cannot be verified; update the delivery record before Apply.',
   'life.completeTasksStatus': 'Implementation PR is merged; finish and check the remaining tasks.',
   'life.archivePendingStatus':
-    'All tasks are checked; sync the delta specs and archive the change.',
+    'Ready to finish: run /openspec-archive-change <name>; the third PR syncs specs, closes evidenced tasks and archives the change.',
   'life.syncPendingStatus': 'Change is archived; spec sync is not confirmed.',
   'life.integrationFindingsStatus':
     'Integration review returned findings; refresh it before the PR merges.',
@@ -1198,24 +1195,6 @@ function reviewPrompt(change: string): string {
   return `Continue the OpenSpec change ${change}: run the configured independent spec review for the current plan and return the verdict.`
 }
 
-/**
- * The one archive action: the click is the authorization, the Host archives the
- * change, and its archived name opens in its own tab when the Host identified
- * the new row. The workspace the card was painted for travels with the click,
- * so a card from a root the session already left is refused instead of
- * archiving a same-named change elsewhere. Without an address the caller
- * refreshes its list instead.
- */
-async function archiveChange(
-  sessionId: string,
-  name: string,
-  open: (address: string) => void,
-  workspace?: string,
-): Promise<void> {
-  const archived = await requestArchive(sessionId, name, workspace)
-  if (archived.name !== undefined) open(archivedChangeAddress(archived.name))
-}
-
 /** Dispatch the tab body by its canonical address; owns the one style block. */
 export function OpenSpecTab(props: TabBodyProps): ReactNode {
   const { tab } = props.useTabInfo()
@@ -1330,7 +1309,7 @@ function useBindingEvents(
   events: {
     rebound(): void
     /** A write expired the data this view shows for its confirmed workspace. */
-    invalidated?(): void
+    invalidated?(notice: { readonly version?: number; readonly origin?: object }): void
   },
 ): void {
   const latest = useRef(events)
@@ -1348,7 +1327,7 @@ function useBindingEvents(
         notice.workspace === undefined
           ? notice.sessionId === sessionId
           : notice.workspace === workspaceOf(sessionId)
-      if (mine) latest.current.invalidated?.()
+      if (mine) latest.current.invalidated?.(notice)
     })
   }, [sessionId])
 }
@@ -1367,7 +1346,7 @@ function useBindingEvents(
  */
 function useRead<T>(
   read: (fresh: ReadFreshness) => Promise<T>,
-  seed?: { readonly sessionId: string; readonly view: ReadView },
+  seed?: { readonly sessionId: string; readonly view: ReadView; readonly origin?: object },
 ): ReadHandle<T> {
   const seeded = seed === undefined ? undefined : confirmedSnapshot<T>(seed.sessionId, seed.view)
   const [state, setState] = useState<ReadState<T>>(
@@ -1406,6 +1385,7 @@ function useRead<T>(
   }
   const seedView = seed?.view
   const seedSession = seed?.sessionId
+  const seedOrigin = seed?.origin
   useBindingLoss(seedSession, lose)
   useEffect(() => {
     if (seedSession === undefined || seedView === undefined) return undefined
@@ -1467,11 +1447,12 @@ function useRead<T>(
       // when the user opens it, so no stale frame survives.
       reset()
     },
-    invalidated() {
-      // A read still in flight carries the post-write version and re-checks
-      // itself; a quiet view must re-read its own data.
+    invalidated(notice) {
+      if (seedOrigin !== undefined && notice.origin === seedOrigin) return
+      // A read still in flight re-checks itself against the newer version; a
+      // quiet view joins the announced Host version without forcing a new one.
       if (!started.current || busy.current || shown.current === undefined) return
-      reload(true)
+      reload(notice.version === undefined ? true : false)
     },
   })
   const apply = (update: (value: T) => T): void => {
@@ -1509,6 +1490,8 @@ function usePartialRead<T, F, X>(options: {
   readonly merge: (fast: F, rest: X) => T
   /** Whether the fast response still waits for the extra read; an older Host needs none. */
   readonly needsRest?: (fast: F) => boolean
+  /** Whether the second stage still describes the first stage's version. */
+  readonly consistent?: (fast: F, rest: X) => boolean
 }): ReadHandle<T> {
   const [state, setState] = useState<ReadState<T>>(LOADING)
   const [refreshing, setRefreshing] = useState(false)
@@ -1578,6 +1561,10 @@ function usePartialRead<T, F, X>(options: {
         void options.rest().then(
           (rest) => {
             if (sequence.current !== current) return
+            if (options.consistent !== undefined && !options.consistent(fast, rest)) {
+              reload(false)
+              return
+            }
             busy.current = false
             const merged = options.merge(fast, rest)
             shown.current = merged
@@ -1602,9 +1589,9 @@ function usePartialRead<T, F, X>(options: {
       reset()
       reload()
     },
-    invalidated() {
+    invalidated(notice) {
       if (!started.current || busy.current || shown.current === undefined) return
-      reload(true)
+      reload(notice.version === undefined ? true : false)
     },
   })
   const apply = (update: (value: T) => T): void => {
@@ -2018,6 +2005,14 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
         // The part's own response carries the binding it was read for; only an
         // older Host needs the painted one as its fallback.
         const bound = binding.current
+        if (
+          value.version !== undefined &&
+          bound.version !== undefined &&
+          value.version > bound.version
+        ) {
+          reload(false)
+          return
+        }
         const workspace = value.workspace ?? bound.workspace
         const version = value.version ?? bound.version
         const tagged = {
@@ -2104,6 +2099,14 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
           const next = response.change
           const bound = binding.current
           if (
+            next.version !== undefined &&
+            bound.version !== undefined &&
+            next.version > bound.version
+          ) {
+            reload(false)
+            return
+          }
+          if (
             (next.workspace !== undefined &&
               bound.workspace !== undefined &&
               next.workspace !== bound.workspace) ||
@@ -2164,6 +2167,14 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
         if (sequence.current !== current) return
         const next = response.change
         const bound = binding.current
+        if (
+          next.version !== undefined &&
+          bound.version !== undefined &&
+          next.version > bound.version
+        ) {
+          reload(false)
+          return
+        }
         if (
           (next.workspace !== undefined &&
             bound.workspace !== undefined &&
@@ -2276,8 +2287,16 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
         void options.rest().then(
           (rest) => {
             if (sequence.current !== current) return
-            busy.current = false
             const header = fast.change
+            if (
+              rest.version !== undefined &&
+              header.version !== undefined &&
+              rest.version > header.version
+            ) {
+              reload(false)
+              return
+            }
+            busy.current = false
             // A second stage read for another binding or an older version
             // cannot describe this header; it is dropped, not merged.
             const foreign =
@@ -2332,13 +2351,14 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
       reset()
       reload()
     },
-    invalidated() {
-      if (!started.current) return
+    invalidated(notice) {
+      // A read in flight re-checks itself against the newer version.
+      if (!started.current || busy.current) return
       // Another view archived or changed this workspace: drop retained parts
       // and recheck active-family membership, so a removed change shows its
       // refusal instead of a stale card and Archive action.
       reset()
-      reload(true)
+      reload(notice.version === undefined ? true : false)
     },
   })
   return {
@@ -2511,6 +2531,7 @@ export function RootBody(props: RootBodyProps): ReactNode {
   useSessionHold(sessionId)
   const storage = props.storage ?? defaultSegmentStorage()
   const start = initialRootSegment(initialSegment, readSegment(storage, sessionId))
+  const rootOrigin = useRef({}).current
   const [segment, setSegment] = useState<RootSegment>(start)
   const [specOrder, setSpecOrder] = useState<SpecOrder>('newest')
   const [specQuery, setSpecQuery] = useState('')
@@ -2518,6 +2539,7 @@ export function RootBody(props: RootBodyProps): ReactNode {
   const changes = useRead<ChangeListResponse>((fresh) => requestChangeList(sessionId, fresh), {
     sessionId,
     view: 'changes',
+    origin: rootOrigin,
   })
   const archive = useRead<ChangeListResponse>((fresh) => requestArchiveList(sessionId, fresh), {
     sessionId,
@@ -2766,7 +2788,7 @@ export function RootBody(props: RootBodyProps): ReactNode {
   const refreshRow = (name: string, fresh: ReadFreshness = true): void => {
     const current = (rowSequences.current.get(name) ?? 0) + 1
     rowSequences.current.set(name, current)
-    requestActiveRow(sessionId, name, fresh).then(
+    requestActiveRow(sessionId, name, fresh, rootOrigin).then(
       (response) => {
         // A newer write's read owns this row; an obsolete reply changes nothing.
         if (rowSequences.current.get(name) !== current) return
@@ -2785,7 +2807,7 @@ export function RootBody(props: RootBodyProps): ReactNode {
             counts: { ...value.counts, active: next.length },
             ...(removedKnown
               ? {
-                  pending: [...new Set([...(value.pending ?? []), 'archive'])] as (
+                  pending: [...new Set([...(value.pending ?? []), 'archive', 'specs'])] as (
                     | 'archive'
                     | 'specs'
                   )[],
@@ -2809,14 +2831,10 @@ export function RootBody(props: RootBodyProps): ReactNode {
           const newKey = `${response.workspace}\u0000${String(response.version)}`
           totalsKey.current = newKey
           if (removedKnown) {
-            setTotals((previous) => ({
+            setTotals(() => ({
               workspace: response.workspace,
               version: response.version,
-              counts:
-                previous.workspace === previousList.workspace &&
-                previous.counts.capabilities !== undefined
-                  ? { capabilities: previous.counts.capabilities }
-                  : {},
+              counts: {},
               failures: {},
             }))
             setPreview(undefined)
@@ -2839,6 +2857,7 @@ export function RootBody(props: RootBodyProps): ReactNode {
           if (workspace !== undefined && version !== undefined) {
             const key = `${workspace}\u0000${String(version)}`
             totalsRequests.current.delete(`${key}\u0000archive`)
+            totalsRequests.current.delete(`${key}\u0000specs`)
             previewRequests.current.delete(key)
             setPreview(undefined)
             setPreviewFailure(undefined)
@@ -2846,12 +2865,14 @@ export function RootBody(props: RootBodyProps): ReactNode {
               if (
                 previous.workspace !== workspace ||
                 previous.version !== version ||
-                previous.counts.archived === undefined
+                (previous.counts.archived === undefined &&
+                  previous.counts.capabilities === undefined)
               ) {
                 return previous
               }
               const counts = { ...previous.counts }
               delete counts.archived
+              delete counts.capabilities
               return { ...previous, counts }
             })
           }
@@ -2934,6 +2955,7 @@ export function RootBody(props: RootBodyProps): ReactNode {
               ? notice.sessionId === sessionId
               : notice.workspace === workspaceOf(sessionId)
           if (!mine) return
+          if (notice.origin === rootOrigin) return
           setTotals({ counts: {}, failures: {} })
           setPreview(undefined)
           setPreviewFailure(undefined)
@@ -2947,11 +2969,6 @@ export function RootBody(props: RootBodyProps): ReactNode {
               ? notice.sessionId === sessionId
               : notice.workspace === workspaceOf(sessionId)
           if (mine) refreshRow(notice.name, false)
-          return
-        }
-        if (notice.kind === 'advanced') {
-          if (notice.sessionId !== sessionId || notice.workspace !== workspaceOf(sessionId)) return
-          reloadForNewerVersion({ workspace: notice.workspace, version: notice.version })
           return
         }
         if (notice.kind === 'confirmed') return
@@ -2978,40 +2995,6 @@ export function RootBody(props: RootBodyProps): ReactNode {
       }),
     [sessionId],
   )
-  // A successful archive invalidates every affected read for the workspace. The
-  // request's invalidation notice has already reloaded the mounted segments and
-  // cleared every total of the pre-archive version; only the card's busy state
-  // belongs to this action.
-  const [archiveState, setArchiveState] = useState<{
-    name?: string
-    busy: boolean
-    reason?: string
-  }>({ busy: false })
-  const archiveChangeAction = (name: string): void => {
-    if (archiveState.busy) return
-    setArchiveState({ name, busy: true })
-    archiveChange(sessionId, name, open, mergedList?.workspace).then(
-      () => setArchiveState({ busy: false }),
-      (error: unknown) => {
-        if (error instanceof SessionLostError || error instanceof StaleBindingError) {
-          // The shared reset cleared the card and its workspace; a per-card
-          // refusal would paint a cause belonging to the previous binding.
-          setArchiveState({ busy: false })
-          return
-        }
-        if (error instanceof AbsentItemError) {
-          setArchiveState({ busy: false })
-          changes.reload('verify')
-          return
-        }
-        setArchiveState({
-          name,
-          busy: false,
-          reason: error instanceof Error ? error.message : String(error),
-        })
-      },
-    )
-  }
   return (
     <>
       {segment === 'changes' ? (
@@ -3077,8 +3060,7 @@ export function RootBody(props: RootBodyProps): ReactNode {
         onSeeArchive={() => choose('archive')}
         onApply={(name) => draft(applyDraft(name))}
         onRepair={(name, action) => draft(repairDraft(action, name))}
-        onArchiveChange={archiveChangeAction}
-        archiveState={archiveState}
+        onArchive={(name) => draft(archiveDraft(name))}
       />
     </>
   )
@@ -3132,37 +3114,6 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
   useEffect(() => {
     if (read.state.phase === 'ready') read.ensure(artifact)
   }, [read.state, artifact])
-  const [archiveState, setArchiveState] = useState<{ busy: boolean; reason?: string }>({
-    busy: false,
-  })
-  // The click is the authorization: the panel sends one request with the
-  // workspace this card was painted for, opens the archived tab the Host
-  // resolved, and shows a refusal inline otherwise.
-  const archive = (): void => {
-    if (archiveState.busy) return
-    setArchiveState({ busy: true })
-    const workspace = read.state.phase === 'ready' ? read.state.value.workspace : undefined
-    archiveChange(sessionId, name, props.open, workspace).then(
-      // Clear busy after success or refusal so the action stays usable.
-      () => setArchiveState({ busy: false }),
-      (error: unknown) => {
-        if (error instanceof SessionLostError || error instanceof StaleBindingError) {
-          // The shared binding reset already cleared this view.
-          setArchiveState({ busy: false })
-          return
-        }
-        if (error instanceof AbsentItemError) {
-          setArchiveState({ busy: false })
-          read.absent(error.message)
-          return
-        }
-        setArchiveState({
-          busy: false,
-          reason: error instanceof Error ? error.message : String(error),
-        })
-      },
-    )
-  }
   useEffect(() => {
     read.reload()
     // The change name and family are fixed for the tab's lifetime.
@@ -3289,9 +3240,7 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
                 () => {},
               )
             }}
-            onArchive={archive}
-            archiving={archiveState.busy}
-            {...(archiveState.reason === undefined ? {} : { archiveReason: archiveState.reason })}
+            onArchive={() => draft(archiveDraft(change.name))}
             onOpenCapability={(id) => props.open(capabilityAddress(id))}
           />
         ),
@@ -3373,6 +3322,15 @@ export function CapabilityBody(props: CapabilityBodyProps): ReactNode {
         rest.version < fast.capability.version)
         ? fast.capability
         : mergeCapabilityDetail(fast.capability, rest.extra),
+    consistent: (fast, rest) =>
+      !(
+        (rest.workspace === undefined ||
+          fast.workspace === undefined ||
+          rest.workspace === fast.workspace) &&
+        rest.version !== undefined &&
+        fast.version !== undefined &&
+        rest.version > fast.version
+      ),
     needsRest: (fast) => fast.pending.length > 0,
   })
   const [section, setSection] = useState<'requirements' | 'history'>('requirements')
@@ -3714,14 +3672,8 @@ export interface RootViewProps {
   onApply(name: string): void
   /** Fill the repair draft for a state that waits on the reader. */
   onRepair(name: string, action: RepairAction): void
-  /** Archive a completed change; the click is the authorization. */
-  onArchiveChange(name: string): void
-  /** The in-flight archive and its last refusal, if any. */
-  readonly archiveState?: {
-    readonly name?: string
-    readonly busy: boolean
-    readonly reason?: string
-  }
+  /** Fill the archive command draft for an active change. */
+  onArchive(name: string): void
 }
 
 /** Newest-first or oldest-first capability ordering. */
@@ -3866,15 +3818,6 @@ function changesBody(response: ChangeListResponse, props: RootViewProps): ReactN
   const inProgress = active.filter((row) => phaseOf(row) !== 'complete')
   const complete = active.filter((row) => phaseOf(row) === 'complete')
   const busy = props.refreshing === true
-  // Only the row that is archiving shows the busy label or its own refusal.
-  const archiveFacts = (name: string): { archiving: boolean; archiveReason?: string } => {
-    const state = props.archiveState
-    const mine = state?.name === name
-    return {
-      archiving: mine && state.busy === true,
-      ...(mine && state.reason !== undefined ? { archiveReason: state.reason } : {}),
-    }
-  }
   return (
     <>
       {inProgress.length > 0 ? (
@@ -3892,6 +3835,7 @@ function changesBody(response: ChangeListResponse, props: RootViewProps): ReactN
                 onOpen: (name) => props.onOpenChange(name, false),
                 onOpenArtifact: (kind) => props.onOpenArtifact(row.name, false, kind),
                 onApply: () => props.onApply(row.name),
+                onArchive: () => props.onArchive(row.name),
                 onRepair: (action) => props.onRepair(row.name, action),
               }),
             )}
@@ -3912,9 +3856,8 @@ function changesBody(response: ChangeListResponse, props: RootViewProps): ReactN
                 now: props.now,
                 onOpen: (name) => props.onOpenChange(name, false),
                 onOpenArtifact: (kind) => props.onOpenArtifact(row.name, false, kind),
-                onArchive: () => props.onArchiveChange(row.name),
+                onArchive: () => props.onArchive(row.name),
                 onRepair: (action) => props.onRepair(row.name, action),
-                ...archiveFacts(row.name),
               }),
             )}
           </div>
@@ -4138,10 +4081,6 @@ interface ChangeCardProps {
   readonly t: Translate
   readonly now?: Date
   readonly archived?: boolean
-  /** An archive action is in flight for this row. */
-  readonly archiving?: boolean
-  /** The Host's bounded archive refusal, shown inline. */
-  readonly archiveReason?: string
   onOpen(name: string): void
   onOpenArtifact?(kind: ArtifactKind): void
   onApply?(): void
@@ -4233,31 +4172,11 @@ function applyGate(change: DeliveryActionChange, t: Translate): DeliveryActionGa
   return { enabled: true }
 }
 
-/** Archive availability for legacy changes and milestone delivery records. */
-function archiveGate(change: DeliveryActionChange, t: Translate): DeliveryActionGate {
-  const delivery = change.delivery
-  if (delivery === undefined || delivery.mode === 'legacy') {
-    return allTasksChecked(change)
-      ? { enabled: true }
-      : { enabled: false, reason: t('change.archiveIncomplete') }
-  }
-  if (delivery.mode === 'invalid') {
-    return { enabled: false, reason: `${t('change.deliveryInvalid')}: ${delivery.error}` }
-  }
-  if (delivery.record.implementationPr?.state !== 'merged') {
-    return { enabled: false, reason: t('change.archiveImplementationOpen') }
-  }
-  return allTasksChecked(change)
-    ? { enabled: true }
-    : { enabled: false, reason: t('change.archiveIncomplete') }
-}
-
 /** An active change: a completion gutter, then name, purpose, optional repair and navigation. */
 function activeChangeCard(props: ChangeCardProps): ReactNode {
   const { row, t } = props
   const complete = isComplete(row)
   const apply = applyGate(row, t)
-  const archive = archiveGate(row, t)
   const updated = relativeLabel(row.modified, props.now)
   const purpose = summaryText(row.why ?? row.summary) === null ? null : (row.why ?? row.summary)
   const head = (
@@ -4313,24 +4232,17 @@ function activeChangeCard(props: ChangeCardProps): ReactNode {
           type="button"
           variant={complete ? 'outline' : 'ghost'}
           size="sm"
-          disabled={!archive.enabled || props.archiving === true}
-          {...(archive.reason === undefined ? {} : { title: archive.reason })}
+          disabled={props.onArchive === undefined}
           onClick={(event) => {
             event.stopPropagation()
-            if (archive.enabled && props.archiving !== true) props.onArchive?.()
+            props.onArchive?.()
           }}
         >
-          {props.archiving === true ? t('change.archiving') : t('change.archive')}
+          {t('change.archive')}
         </Button>
       </span>
     </span>
   )
-  const refusal =
-    props.archiveReason === undefined ? null : (
-      <span className="dsh-openspec-action-refusal" role="alert">
-        {`${t('change.archiveRefused')}: ${props.archiveReason}`}
-      </span>
-    )
   return (
     // biome-ignore lint/a11y/useSemanticElements: the card's own buttons cannot nest inside a <button>; the row keeps Enter/Space.
     <div
@@ -4352,7 +4264,6 @@ function activeChangeCard(props: ChangeCardProps): ReactNode {
         {purposeNode}
         {facts}
         {nav}
-        {refusal}
       </span>
     </div>
   )
@@ -4584,16 +4495,12 @@ export interface ChangeViewProps {
   readonly labels: MarkdownLabels
   /** A background re-read is in flight; the shown artifact stays on screen. */
   readonly refreshing?: boolean
-  /** An archive request is in flight for this change. */
-  readonly archiving?: boolean
-  /** The Host's bounded archive refusal, shown inline. */
-  readonly archiveReason?: string
   readonly now?: Date
   onArtifact(kind: ArtifactKind): void
   onDelta(capability: string): void
   onRequirementQuery(value: string): void
   onApply(): void
-  /** Archive the completed change; the click is the authorization. */
+  /** Fill the archive command draft for an active change. */
   onArchive?(): void
   onReviewAction?(action: ReviewAction): void
   onRepairFindings?(): void
@@ -4618,7 +4525,6 @@ export function ChangeView(props: ChangeViewProps): ReactNode {
   const complete = !archived && isComplete(change)
   const reviewPass = change.review?.canonical?.state === 'pass'
   const apply = applyGate(change, t)
-  const archive = archiveGate(change, t)
   const locked = !archived && !reviewPass
   const reviewState = change.review?.effective ?? change.review?.canonical.state ?? 'pending'
   const findings = change.review?.canonical?.findings ?? null
@@ -4657,28 +4563,28 @@ export function ChangeView(props: ChangeViewProps): ReactNode {
           ) : (
             <span className="dsh-openspec-meta">{t('change.tasksNotWritten')}</span>
           )}
-          {archived ? null : complete ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={!archive.enabled || props.archiving === true}
-              {...(archive.reason === undefined ? {} : { title: archive.reason })}
-              onClick={archive.enabled && props.archiving !== true ? props.onArchive : undefined}
-            >
-              {props.archiving === true ? t('change.archiving') : t('change.archive')}
-            </Button>
-          ) : (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={!apply.enabled}
-              {...(apply.reason === undefined ? {} : { title: apply.reason })}
-              onClick={apply.enabled ? props.onApply : undefined}
-            >
-              {t('change.apply')}
-            </Button>
+          {archived ? null : (
+            <>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={!apply.enabled}
+                {...(apply.reason === undefined ? {} : { title: apply.reason })}
+                onClick={apply.enabled ? props.onApply : undefined}
+              >
+                {t('change.apply')}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={props.onArchive === undefined}
+                onClick={props.onArchive}
+              >
+                {t('change.archive')}
+              </Button>
+            </>
           )}
         </div>
         <div className="dsh-openspec-meta">
@@ -4687,11 +4593,6 @@ export function ChangeView(props: ChangeViewProps): ReactNode {
             ? null
             : CommitFactView({ commit: change.commit })}
         </div>
-        {props.archiveReason === undefined ? null : (
-          <p className="dsh-openspec-action-refusal" role="alert">
-            {`${t('change.archiveRefused')}: ${props.archiveReason}`}
-          </p>
-        )}
       </header>
       {archived ? null : (
         <section className="dsh-openspec-gate" aria-label={t('review.title')}>
@@ -6517,17 +6418,6 @@ export const PANEL_CSS = `
   gap: 4px;
   margin-left: auto;
   min-width: 0;
-}
-.dsh-openspec-change-body .dsh-openspec-action-refusal {
-  flex: none;
-}
-.dsh-openspec-action-refusal {
-  flex: 1 1 160px;
-  min-width: 0;
-  margin: 0;
-  font: var(--dsw-font-xxs-12);
-  color: var(--dsw-alias-state-error-primary);
-  overflow-wrap: anywhere;
 }
 .dsh-openspec-commit {
   display: inline-flex;

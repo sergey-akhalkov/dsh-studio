@@ -1,0 +1,1699 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenSpec Archive command — rendered evidence</title>
+<!-- Sanitized fixture rendered from the reviewed PANEL_CSS with installed host theme tokens and Button rules; scenarios: active pending change with Archive draft action, composer draft, archived read-only card, neutral Done-Done copy for a historical schema-1 two-PR archived record; viewport 692px, dark and light themes. -->
+<style>
+
+:root {
+  --dsw-font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", Helvetica, Arial, sans-serif;
+  --dsw-font-m-18: 500 16px/28px var(--dsw-font-family);
+  --dsw-font-s-strong-14: 500 14px/22px var(--dsw-font-family);
+  --dsw-font-xs-13: 13px/20px var(--dsw-font-family);
+  --dsw-font-xxs-12: 12px/18px var(--dsw-font-family);
+  --dsw-font-xxs-strong-12: 500 12px/18px var(--dsw-font-family);
+  --dsw-font-xxxs-strong-11: 500 11px/14px var(--dsw-font-family);
+  --dsw-radius-sm: 8px;
+  --dsw-radius-md: 12px;
+  --dsw-radius-lg: 16px;
+  --dsw-focus-ring-width: 2px;
+}
+:root { color-scheme: dark; }
+body[data-theme="light"] { color-scheme: light; }
+body {
+  margin: 0;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  font-family: var(--dsw-font-family);
+  -webkit-font-smoothing: antialiased;
+}
+body[data-theme="dark"] {
+  --dsw-alias-bg-base: #151517; --dsw-alias-bg-layer-1: #232324; --dsw-alias-bg-layer-2: #2c2c2e;
+  --dsw-alias-bg-module-platform: #353638; --dsw-alias-border-l1: #ffffff0f; --dsw-alias-border-l2: #ffffff1f;
+  --dsw-alias-border-l3: #ffffff29; --dsw-alias-label-primary: #f9fafb; --dsw-alias-label-secondary: #cfd3d6;
+  --dsw-alias-label-tertiary: #adb2b8; --dsw-alias-label-caption: #81858c;
+  --dsw-alias-label-primary-foreground: #0f1115; --dsw-alias-interactive-bg-hover: #ffffff14;
+  --dsw-alias-interactive-bg-active: #ffffff24; --dsw-alias-state-business-primary: #7aaaff;
+  --dsw-alias-state-success-primary: #22c55e; --dsw-alias-state-warn-primary: #f59e0b;
+  --dsw-alias-state-warn-label: #dd8629; --dsw-alias-state-error-primary: #f25a5a;
+}
+body[data-theme="light"] {
+  --dsw-alias-bg-base: #fff; --dsw-alias-bg-layer-1: #fff; --dsw-alias-bg-layer-2: #fff;
+  --dsw-alias-bg-module-platform: #f9fafb; --dsw-alias-border-l1: #0000000a; --dsw-alias-border-l2: #0000001a;
+  --dsw-alias-border-l3: #0000001f; --dsw-alias-label-primary: #0f1115; --dsw-alias-label-secondary: #61666b;
+  --dsw-alias-label-tertiary: #81858c; --dsw-alias-label-caption: #adb2b8;
+  --dsw-alias-label-primary-foreground: #fff; --dsw-alias-interactive-bg-hover: #2631480f;
+  --dsw-alias-interactive-bg-active: #2631481a; --dsw-alias-state-business-primary: #4176e6;
+  --dsw-alias-state-success-primary: #22c55e; --dsw-alias-state-warn-primary: #f59e0b;
+  --dsw-alias-state-warn-label: #dd8629; --dsw-alias-state-error-primary: #ec1313;
+}
+/* Installed host focus ring: src/styles/focus.css from the running DSH theme. */
+:focus-visible {
+  outline-color: var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-width: var(--dsw-focus-ring-width);
+}
+/* Shipped Button.module.css rules from the installed dsh-client-ui-primitives package. */
+.button {
+  box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  border: none; border-radius: var(--dsw-radius-md); cursor: pointer;
+  font-size: 14px; line-height: 22px;
+  color: var(--dsw-alias-label-primary); background: transparent; padding: 0 14px;
+}
+.button:disabled { cursor: not-allowed; opacity: 0.4; }
+.button.sm { height: 28px; font-size: 12px; line-height: 18px; padding: 0 10px; border-radius: var(--dsw-radius-sm); }
+.button.ghost:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
+.button.ghost:active:not(:disabled) { background: var(--dsw-alias-interactive-bg-active); }
+.button.outline {
+  border: 0.5px solid transparent; background: transparent;
+  box-shadow: inset 0 0 0 var(--dsh-hairline-width, 0.5px) var(--dsh-button-outline-color, var(--dsw-alias-border-l3));
+}
+.button.outline:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
+.preview { width: 100%; max-width: 692px; box-sizing: border-box; }
+.preview
+.dsh-openspec-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  padding: 12px;
+  overflow: hidden;
+  color: var(--dsw-alias-label-primary);
+}
+.dsh-openspec-root-header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.dsh-openspec-detail-title {
+  margin: 0;
+  font: var(--dsw-font-m-18);
+  overflow-wrap: anywhere;
+}
+.dsh-openspec-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.dsh-openspec-segments {
+  min-width: 0;
+}
+.dsh-openspec-missing-artifacts {
+  margin: 0;
+  font: var(--dsw-font-xxs-12);
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+.dsh-openspec-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.dsh-openspec-group-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font: var(--dsw-font-xxxs-strong-11);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-refreshing {
+  display: inline-flex;
+  align-items: center;
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-spinner {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  animation: dsh-openspec-spin 900ms linear infinite;
+}
+@keyframes dsh-openspec-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.dsh-openspec-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.dsh-openspec-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.dsh-openspec-card:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+.dsh-openspec-card-archived {
+  opacity: 0.8;
+}
+.dsh-openspec-card-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.dsh-openspec-card-title {
+  font: var(--dsw-font-s-strong-14);
+  overflow-wrap: anywhere;
+}
+.dsh-openspec-card-count {
+  margin-left: auto;
+  font: var(--dsw-font-xxs-12);
+  color: var(--dsw-alias-label-tertiary);
+  white-space: nowrap;
+}
+.dsh-openspec-card-tail {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  margin-left: auto;
+}
+.dsh-openspec-card-tail .dsh-openspec-card-count {
+  margin-left: 0;
+}
+.dsh-openspec-purpose {
+  margin: 0;
+  font: var(--dsw-font-xs-13);
+  color: var(--dsw-alias-label-secondary);
+  overflow-wrap: anywhere;
+}
+/* Cards clamp to three lines; detail headers keep the full purpose. */
+.dsh-openspec-purpose-clamp {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+.dsh-openspec-purpose-one {
+  -webkit-line-clamp: 1;
+}
+.dsh-openspec-purpose-two {
+  -webkit-line-clamp: 2;
+}
+.dsh-openspec-producer {
+  max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.dsh-openspec-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  font: var(--dsw-font-xxs-12);
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  min-width: 0;
+}
+.dsh-openspec-card-labels {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  font: var(--dsw-font-xxs-12);
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-artifact-link {
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+}
+.dsh-openspec-artifact-tag {
+  gap: 4px;
+}
+.dsh-openspec-artifact-link:hover {
+  filter: brightness(1.2);
+}
+.dsh-openspec-artifact-count {
+  font: var(--dsw-font-xxs-12);
+  color: var(--dsw-alias-label-tertiary);
+  white-space: nowrap;
+}
+.dsh-openspec-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+/* Two bars side by side; each label stays under its own track and wraps alone. */
+.dsh-openspec-card-progress {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  min-width: 0;
+}
+.dsh-openspec-card-progress .dsh-openspec-progress {
+  flex: 1 1 120px;
+}
+.dsh-openspec-progress-row .dsh-openspec-progress {
+  flex: 1 1 120px;
+}
+.dsh-openspec-progress-track {
+  display: block;
+  height: 4px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-module-platform);
+  overflow: hidden;
+}
+.dsh-openspec-progress-fill {
+  display: block;
+  height: 100%;
+  background: var(--dsw-alias-state-business-primary);
+}
+.dsh-openspec-progress-label {
+  font: var(--dsw-font-xxs-12);
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-progress-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.dsh-openspec-change-row {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr);
+  position: relative;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  color: inherit;
+  cursor: pointer;
+  overflow: hidden;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.dsh-openspec-change-row:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+/* The numeric margin: one completion percentage per row, aligned down the list. */
+.dsh-openspec-change-gutter {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  padding: 12px 8px;
+  text-align: center;
+}
+.dsh-openspec-change-percent {
+  display: inline-flex;
+  align-items: center;
+  font: var(--dsw-font-m-18);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  color: var(--dsw-alias-state-business-primary);
+  white-space: nowrap;
+}
+.dsh-openspec-change-percent[data-state='empty'] {
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-change-percent[data-state='complete'] {
+  color: var(--dsw-alias-state-success-primary);
+}
+.dsh-openspec-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.dsh-openspec-change-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 12px;
+  border-left: 1px solid var(--dsw-alias-border-l1);
+}
+.dsh-openspec-change-facts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  min-width: 0;
+  font: var(--dsw-font-xxs-12);
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-tertiary);
+}
+/* The planning repair is one text action beside its note. */
+.dsh-openspec-change-repair-action {
+  padding: 0 5px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: none;
+  color: var(--dsw-alias-state-warn-label);
+  font: inherit;
+  cursor: pointer;
+}
+.dsh-openspec-change-repair-action:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+/* Artifact entries and actions share one navigation row. */
+.dsh-openspec-change-nav {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  min-width: 0;
+}
+.dsh-openspec-change-nav-item {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 5px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: none;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxs-12);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.dsh-openspec-change-nav-item:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+.dsh-openspec-change-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  min-width: 0;
+}
+.dsh-openspec-commit {
+  display: inline-flex;
+  align-items: center;
+  /* The date is a peer fact: two 8px tag paddings plus the tag row's 10px gap. */
+  gap: 26px;
+  min-width: 0;
+  font: var(--dsw-font-xxs-12);
+}
+.dsh-openspec-commit-ref {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.dsh-openspec-commit-ref > span,
+.dsh-openspec-commit-ref > a {
+  overflow-wrap: anywhere;
+}
+.dsh-openspec-commit-link {
+  color: inherit;
+  text-decoration: none;
+}
+.dsh-openspec-commit-link:hover {
+  text-decoration: underline;
+}
+.dsh-openspec-state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 12px;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xs-13);
+}
+.dsh-openspec-error {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-state-error-primary);
+}
+.dsh-openspec-error p {
+  flex: 1 1 160px;
+  margin: 0;
+  color: var(--dsw-alias-label-primary);
+  font: var(--dsw-font-xs-13);
+}
+.dsh-openspec-diagnostics {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.dsh-openspec-diagnostics-line {
+  margin: 0;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxs-12);
+  overflow-wrap: anywhere;
+}
+.dsh-openspec-empty-title {
+  margin: 0;
+  font: var(--dsw-font-s-strong-14);
+}
+.dsh-openspec-action-card {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 160px;
+  gap: 4px;
+  box-sizing: border-box;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.dsh-openspec-action-card:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+.dsh-openspec-action-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.dsh-openspec-action-title {
+  font: var(--dsw-font-s-strong-14);
+}
+.dsh-openspec-action-body {
+  font: var(--dsw-font-xs-13);
+  color: var(--dsw-alias-label-secondary);
+}
+.dsh-openspec-filter {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.dsh-openspec-filter-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  min-width: 0;
+}
+.dsh-openspec-filter-row .dsh-openspec-filter {
+  flex: 1;
+}
+.dsh-openspec-filter-label {
+  font: var(--dsw-font-xxs-12);
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-detail-header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.dsh-openspec-body {
+  box-sizing: border-box;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  overflow-x: auto;
+}
+.dsh-openspec-deltas {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.dsh-openspec-delta-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.dsh-openspec-rename {
+  margin: 0;
+  font: var(--dsw-font-xs-13);
+  color: var(--dsw-alias-label-secondary);
+  overflow-wrap: anywhere;
+}
+.dsh-openspec-requirement {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-sizing: border-box;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+}
+.dsh-openspec-requirement-title {
+  margin: 0;
+  font: var(--dsw-font-s-strong-14);
+  overflow-wrap: anywhere;
+}
+.dsh-openspec-requirement-text {
+  margin: 0;
+  font: var(--dsw-font-xs-13);
+  color: var(--dsw-alias-label-secondary);
+  overflow-wrap: anywhere;
+}
+.dsh-openspec-keyword {
+  color: var(--dsw-alias-state-business-primary);
+}
+.dsh-openspec-code {
+  font: var(--dsw-font-markdown-code);
+  padding: 0 4px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-module-platform);
+}
+.dsh-openspec-scenario {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px 0 4px 8px;
+  border-left: 2px solid var(--dsw-alias-state-business-primary);
+}
+.dsh-openspec-scenario-name {
+  font: var(--dsw-font-xxs-12);
+  color: var(--dsw-alias-label-secondary);
+}
+.dsh-openspec-step {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font: var(--dsw-font-xs-13);
+  color: var(--dsw-alias-label-secondary);
+  overflow-wrap: anywhere;
+}
+.dsh-openspec-step-tag {
+  flex: none;
+  font: var(--dsw-font-xxxs-strong-11);
+  letter-spacing: 0.04em;
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-task-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.dsh-openspec-task-group-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.dsh-openspec-task {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font: var(--dsw-font-xs-13);
+  overflow-wrap: anywhere;
+}
+.dsh-openspec-task-dot {
+  margin-top: 2px;
+}
+.dsh-openspec-task-done {
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-history-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+.dsh-openspec-history-row:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+.dsh-openspec-history-date {
+  flex: none;
+  min-width: 84px;
+  font: var(--dsw-font-xxs-12);
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-reviewers-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+}
+.dsh-openspec-reviewers-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  font: var(--dsw-font-xs-13);
+}
+.dsh-openspec-reviewers-field > span {
+  color: var(--dsw-alias-label-primary);
+  font: var(--dsw-font-xxs-strong-12);
+}
+.dsh-openspec-reviewers-field select {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+}
+.dsh-openspec-reviewers-field select:disabled {
+  opacity: .6;
+}
+.dsh-openspec-reviewers-field small {
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxs-12);
+}
+.dsh-openspec-reviewers-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.dsh-openspec-reviewers-facts {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding-left: 18px;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+}
+.dsh-openspec-reviewers-unavailable {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.dsh-openspec-rulebook {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+.dsh-openspec-rulebook-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.dsh-openspec-rulebook-header h3 {
+  margin: 0 0 4px;
+  font: var(--dsw-font-s-strong-14);
+}
+.dsh-openspec-rulebook-header p {
+  margin: 0;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xs-13);
+}
+.dsh-openspec-rule-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-sizing: border-box;
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+}
+.dsh-openspec-rule-card h4 {
+  margin: 0;
+  font: var(--dsw-font-s-strong-14);
+}
+.dsh-openspec-rule-card h5 {
+  margin: 4px 0 0;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xxs-strong-12);
+}
+.dsh-openspec-rule-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.dsh-openspec-rule-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 999px;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xxxs-strong-11);
+}
+.dsh-openspec-rule-badge[data-custom='true'] {
+  border-color: var(--dsw-alias-state-business-primary);
+  color: var(--dsw-alias-state-business-primary);
+}
+.dsh-openspec-rule-facts {
+  display: grid;
+  grid-template-columns: minmax(120px, max-content) minmax(0, 1fr);
+  gap: 4px 12px;
+  margin: 0;
+  font: var(--dsw-font-xs-13);
+}
+.dsh-openspec-rule-facts dt {
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-rule-facts dd {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.dsh-openspec-rule-code {
+  box-sizing: border-box;
+  max-height: 420px;
+  margin: 0;
+  padding: 12px;
+  overflow: auto;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-module-platform);
+  color: var(--dsw-alias-label-primary);
+  font: var(--dsw-font-markdown-code);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.dsh-openspec-rule-text {
+  margin: 0;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+}
+.dsh-openspec-rule-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding-left: 18px;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+}
+@media (max-width: 600px) {
+  .dsh-openspec-rule-facts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dsh-openspec-card,
+  .dsh-openspec-change-row,
+  .dsh-openspec-action-card,
+  .dsh-openspec-history-row {
+    transition: none;
+  }
+  .dsh-openspec-spinner {
+    animation: none;
+  }
+}
+.dsh-openspec-gate {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+}
+.dsh-openspec-gate-head,
+.dsh-openspec-lifeline-head,
+.dsh-openspec-lifeline-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.dsh-openspec-gate-head h3 {
+  margin: 0;
+  font: var(--dsw-font-m-14);
+}
+.dsh-openspec-gate-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding-left: 18px;
+  color: var(--dsw-alias-label-secondary);
+}
+.dsh-openspec-gate-copy {
+  margin: 0;
+  color: var(--dsw-alias-label-secondary);
+}
+.dsh-openspec-gate-findings p {
+  margin: 4px 0 0;
+}
+.dsh-openspec-gate-actions,
+.dsh-openspec-lifeline-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.dsh-openspec-locked {
+  padding: 16px 12px;
+  border: 1px dashed var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+}
+.dsh-openspec-lifeline {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  box-sizing: border-box;
+  width: calc(100% - 2 * var(--dsh-composer-side-clearance) - 4 * var(--dsh-composer-dock-inset));
+  max-width: calc(var(--dsh-composer-card-max-width) - 4 * var(--dsh-composer-dock-inset));
+  margin: 0 auto;
+  padding: 8px 12px;
+  border: 0;
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-md);
+  box-shadow: var(--dsw-elevation-panel);
+  color: var(--dsw-alias-label-primary);
+  font-size: 13px;
+  line-height: 20px;
+}
+.dsh-openspec-lifeline::before {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--dsw-specific-menu);
+  backdrop-filter: var(--dsw-menu-backdrop-filter);
+  content: '';
+  pointer-events: none;
+}
+.dsh-openspec-lifeline-brand {
+  font-weight: 500;
+}
+.dsh-openspec-lifeline-context {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-secondary);
+}
+.dsh-openspec-lifeline-badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-module-platform);
+  color: var(--dsw-alias-label-secondary);
+}
+.dsh-openspec-lifeline-ready .dsh-openspec-lifeline-badge,
+.dsh-openspec-lifeline-implementation .dsh-openspec-lifeline-badge,
+.dsh-openspec-lifeline-verification .dsh-openspec-lifeline-badge,
+.dsh-openspec-lifeline-done .dsh-openspec-lifeline-badge {
+  color: var(--dsw-alias-state-success-primary);
+}
+.dsh-openspec-lifeline-findings .dsh-openspec-lifeline-badge {
+  color: var(--dsw-alias-state-error-primary);
+}
+.dsh-openspec-lifeline-pending .dsh-openspec-lifeline-badge,
+.dsh-openspec-lifeline-stale .dsh-openspec-lifeline-badge,
+.dsh-openspec-lifeline-unavailable .dsh-openspec-lifeline-badge,
+.dsh-openspec-lifeline-draft .dsh-openspec-lifeline-badge,
+.dsh-openspec-lifeline-cancelled .dsh-openspec-lifeline-badge {
+  color: var(--dsw-alias-state-warn-primary);
+}
+.dsh-openspec-lifeline-reviewing .dsh-openspec-lifeline-badge {
+  color: var(--dsw-alias-state-business-primary);
+}
+.dsh-openspec-lifeline-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  align-items: center;
+}
+.dsh-openspec-lifeline-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-life-done {
+  color: var(--dsw-alias-state-success-primary);
+}
+.dsh-openspec-life-active {
+  color: var(--dsw-alias-label-primary);
+  font-weight: 600;
+}
+.dsh-openspec-life-warn {
+  color: var(--dsw-alias-state-warn-primary);
+  font-weight: 600;
+}
+.dsh-openspec-life-bad {
+  color: var(--dsw-alias-state-error-primary);
+  font-weight: 600;
+}
+.dsh-openspec-lifeline-status p {
+  margin: 0;
+  flex: 1;
+  min-width: 160px;
+  color: var(--dsw-alias-label-secondary);
+}
+.dsh-openspec-lifeline-action {
+  padding: 2px 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  cursor: pointer;
+  font: inherit;
+}
+.dsh-openspec-lifeline-primary {
+  background: var(--dsw-alias-button-primary-fill);
+  color: var(--dsw-alias-label-primary-foreground);
+}
+@media (hover: hover) {
+  .dsh-openspec-lifeline-primary:hover {
+    background: var(--dsw-alias-button-primary-hover);
+  }
+}
+
+.fixture-page {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 692px;
+  margin: 0 auto;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.fixture-state { display: none; flex-direction: column; gap: 16px; }
+.fixture-state.fixture-visible { display: flex; }
+.preview .dsh-openspec-panel { width: 100%; height: auto; }
+.preview .dsh-openspec-scroll { overflow: visible; }
+.fixture-tabs {
+  display: flex;
+  gap: 18px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xs-13);
+}
+.fixture-tab-active {
+  color: var(--dsw-alias-label-primary);
+  border-bottom: 2px solid var(--dsw-alias-state-business-primary);
+  margin-bottom: -9px;
+  padding-bottom: 7px;
+}
+.fixture-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  max-width: 692px;
+}
+.fixture-composer-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 14px 16px 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-bg-layer-1);
+}
+.fixture-composer-input {
+  min-height: 22px;
+  color: var(--dsw-alias-label-primary);
+  font: var(--dsw-font-xs-13);
+  overflow-wrap: anywhere;
+}
+.fixture-composer-input[data-empty="true"] { color: var(--dsw-alias-label-tertiary); }
+.fixture-composer-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxs-12);
+}
+.fixture-caption {
+  margin: 0;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxs-12);
+}
+.fixture-done-wrap { display: flex; flex-direction: column; gap: 16px; width: 100%; max-width: 692px; }
+.fixture-command-wrap { display: flex; flex-direction: column; gap: 16px; width: 100%; max-width: 692px; }
+.fixture-transcript { display: flex; flex-direction: column; gap: 10px; width: 100%; max-width: 692px; }
+.fixture-message {
+  padding: 12px 14px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+}
+.fixture-message p { margin: 0; overflow-wrap: anywhere; }
+.fixture-message code { font: var(--dsw-font-xxs-12); color: var(--dsw-alias-label-primary); }
+.fixture-role {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxs-strong-12);
+}
+.fixture-pr-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 12px 14px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xxs-12);
+}
+.fixture-pr-card strong { color: var(--dsw-alias-label-primary); font: var(--dsw-font-s-strong-14); }
+.fixture-note {
+  margin: 0;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxs-12);
+}
+.fixture-sim {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  max-width: 692px;
+}
+.fixture-sim-label { color: var(--dsw-alias-label-tertiary); font: var(--dsw-font-xxs-12); }
+.fixture-sim-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.fixture-sim-button {
+  box-sizing: border-box;
+  padding: 4px 10px;
+  border: 1px dashed var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xxs-12);
+  cursor: pointer;
+}
+.fixture-sim-button:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+</style>
+</head>
+<body data-theme="dark">
+<main class="fixture-page">
+<section class="fixture-state" data-state="active">
+  <div class="preview"><div class="dsh-openspec-panel">
+    <div class="fixture-tabs" role="tablist" aria-label="OpenSpec view">
+      <span class="fixture-tab-active">Changes 2</span>
+      <span>Specs 4</span>
+      <span class="">Archive 2</span>
+    </div>
+    <div class="dsh-openspec-scroll">
+    <section class="dsh-openspec-section">
+      <span class="dsh-openspec-group-label">In progress</span>
+      <div class="dsh-openspec-list">
+
+  <div role="button" tabindex="0" class="dsh-openspec-change-row">
+    <span class="dsh-openspec-change-gutter">
+      <span class="dsh-openspec-change-percent" data-state="progress" title="4/6 tasks" aria-hidden="true">66%</span>
+      <span class="dsh-openspec-visually-hidden">4/6 tasks</span>
+    </span>
+    <span class="dsh-openspec-change-body">
+      <span class="dsh-openspec-card-head"><span class="dsh-openspec-card-title">archive-command-third-pr</span><span class="dsh-openspec-card-count">just now</span></span>
+      <span class="dsh-openspec-purpose dsh-openspec-purpose-clamp dsh-openspec-purpose-two" title="Replace the panel direct Archive mutation with the /openspec-archive-change command draft and the third archive PR.">Replace the panel direct Archive mutation with the /openspec-archive-change command draft and the third archive PR.</span>
+      <span class="dsh-openspec-change-nav">
+        <button type="button" class="dsh-openspec-change-nav-item">proposal</button><button type="button" class="dsh-openspec-change-nav-item">design</button><button type="button" class="dsh-openspec-change-nav-item" title="2 requirements">specs 2</button><button type="button" class="dsh-openspec-change-nav-item">tasks 6</button>
+        <span class="dsh-openspec-change-actions">
+          <button type="button" class="button outline sm" >Apply</button>
+          <button type="button" class="button ghost sm" data-action="archive" data-change="archive-command-third-pr">Archive</button>
+        </span>
+      </span>
+    </span>
+  </div>
+      </div>
+    </section>
+    <section class="dsh-openspec-section">
+      <span class="dsh-openspec-group-label">Complete</span>
+      <div class="dsh-openspec-list">
+
+  <div role="button" tabindex="0" class="dsh-openspec-change-row">
+    <span class="dsh-openspec-change-gutter">
+      <span class="dsh-openspec-change-percent" data-state="complete" title="6/6 tasks" aria-hidden="true">100%</span>
+      <span class="dsh-openspec-visually-hidden">6/6 tasks</span>
+    </span>
+    <span class="dsh-openspec-change-body">
+      <span class="dsh-openspec-card-head"><span class="dsh-openspec-card-title">polish-openspec-change-cards</span><span class="dsh-openspec-card-count">just now</span></span>
+      <span class="dsh-openspec-purpose dsh-openspec-purpose-clamp dsh-openspec-purpose-two" title="Align OpenSpec cards with the compact board and preserve the native visual language.">Align OpenSpec cards with the compact board and preserve the native visual language.</span>
+      <span class="dsh-openspec-change-nav">
+        <button type="button" class="dsh-openspec-change-nav-item">proposal</button><button type="button" class="dsh-openspec-change-nav-item">design</button><button type="button" class="dsh-openspec-change-nav-item" title="2 requirements">specs 2</button><button type="button" class="dsh-openspec-change-nav-item">tasks 6</button>
+        <span class="dsh-openspec-change-actions">
+          <button type="button" class="button ghost sm" disabled title="the change is complete">Apply</button>
+          <button type="button" class="button outline sm" data-action="archive" data-change="polish-openspec-change-cards">Archive</button>
+        </span>
+      </span>
+    </span>
+  </div>
+      </div>
+    </section></div>
+  </div></div>
+  <div class="fixture-composer" aria-label="Composer draft">
+    <div class="fixture-composer-box">
+      <span class="fixture-composer-input fixture-draft-text" data-empty="true">Message OpenSpec…</span>
+      <span class="fixture-composer-meta">
+        <span>Full access</span>
+        <button type="button" class="button outline sm" disabled>Send ↵</button>
+      </span>
+    </div>
+    <p class="fixture-caption">Click Archive on any active change to fill the archive command draft.</p>
+  </div></section>
+<section class="fixture-state" data-state="drafted">
+  <div class="preview"><div class="dsh-openspec-panel">
+    <div class="fixture-tabs" role="tablist" aria-label="OpenSpec view">
+      <span class="fixture-tab-active">Changes 2</span>
+      <span>Specs 4</span>
+      <span class="">Archive 2</span>
+    </div>
+    <div class="dsh-openspec-scroll">
+    <section class="dsh-openspec-section">
+      <span class="dsh-openspec-group-label">In progress</span>
+      <div class="dsh-openspec-list">
+
+  <div role="button" tabindex="0" class="dsh-openspec-change-row">
+    <span class="dsh-openspec-change-gutter">
+      <span class="dsh-openspec-change-percent" data-state="progress" title="4/6 tasks" aria-hidden="true">66%</span>
+      <span class="dsh-openspec-visually-hidden">4/6 tasks</span>
+    </span>
+    <span class="dsh-openspec-change-body">
+      <span class="dsh-openspec-card-head"><span class="dsh-openspec-card-title">archive-command-third-pr</span><span class="dsh-openspec-card-count">just now</span></span>
+      <span class="dsh-openspec-purpose dsh-openspec-purpose-clamp dsh-openspec-purpose-two" title="Replace the panel direct Archive mutation with the /openspec-archive-change command draft and the third archive PR.">Replace the panel direct Archive mutation with the /openspec-archive-change command draft and the third archive PR.</span>
+      <span class="dsh-openspec-change-nav">
+        <button type="button" class="dsh-openspec-change-nav-item">proposal</button><button type="button" class="dsh-openspec-change-nav-item">design</button><button type="button" class="dsh-openspec-change-nav-item" title="2 requirements">specs 2</button><button type="button" class="dsh-openspec-change-nav-item">tasks 6</button>
+        <span class="dsh-openspec-change-actions">
+          <button type="button" class="button outline sm" >Apply</button>
+          <button type="button" class="button ghost sm" data-action="archive" data-change="archive-command-third-pr">Archive</button>
+        </span>
+      </span>
+    </span>
+  </div>
+      </div>
+    </section>
+    <section class="dsh-openspec-section">
+      <span class="dsh-openspec-group-label">Complete</span>
+      <div class="dsh-openspec-list">
+
+  <div role="button" tabindex="0" class="dsh-openspec-change-row">
+    <span class="dsh-openspec-change-gutter">
+      <span class="dsh-openspec-change-percent" data-state="complete" title="6/6 tasks" aria-hidden="true">100%</span>
+      <span class="dsh-openspec-visually-hidden">6/6 tasks</span>
+    </span>
+    <span class="dsh-openspec-change-body">
+      <span class="dsh-openspec-card-head"><span class="dsh-openspec-card-title">polish-openspec-change-cards</span><span class="dsh-openspec-card-count">just now</span></span>
+      <span class="dsh-openspec-purpose dsh-openspec-purpose-clamp dsh-openspec-purpose-two" title="Align OpenSpec cards with the compact board and preserve the native visual language.">Align OpenSpec cards with the compact board and preserve the native visual language.</span>
+      <span class="dsh-openspec-change-nav">
+        <button type="button" class="dsh-openspec-change-nav-item">proposal</button><button type="button" class="dsh-openspec-change-nav-item">design</button><button type="button" class="dsh-openspec-change-nav-item" title="2 requirements">specs 2</button><button type="button" class="dsh-openspec-change-nav-item">tasks 6</button>
+        <span class="dsh-openspec-change-actions">
+          <button type="button" class="button ghost sm" disabled title="the change is complete">Apply</button>
+          <button type="button" class="button outline sm" data-action="archive" data-change="polish-openspec-change-cards">Archive</button>
+        </span>
+      </span>
+    </span>
+  </div>
+      </div>
+    </section></div>
+  </div></div>
+  <div class="fixture-composer" aria-label="Composer draft">
+    <div class="fixture-composer-box">
+      <span class="fixture-composer-input fixture-draft-text" data-empty="false">/openspec-archive-change archive-command-third-pr</span>
+      <span class="fixture-composer-meta">
+        <span>Full access</span>
+        <button type="button" class="button outline sm" data-next="working">Send ↵</button>
+      </span>
+    </div>
+    <p class="fixture-caption">Draft inserted into the composer, not submitted. Fixture simulation: Send moves to Working; the panel itself never archives or mutates project files.</p>
+  </div></section>
+<section class="fixture-state" data-state="draftedSecond">
+  <div class="preview"><div class="dsh-openspec-panel">
+    <div class="fixture-tabs" role="tablist" aria-label="OpenSpec view">
+      <span class="fixture-tab-active">Changes 2</span>
+      <span>Specs 4</span>
+      <span class="">Archive 2</span>
+    </div>
+    <div class="dsh-openspec-scroll">
+    <section class="dsh-openspec-section">
+      <span class="dsh-openspec-group-label">In progress</span>
+      <div class="dsh-openspec-list">
+
+  <div role="button" tabindex="0" class="dsh-openspec-change-row">
+    <span class="dsh-openspec-change-gutter">
+      <span class="dsh-openspec-change-percent" data-state="progress" title="4/6 tasks" aria-hidden="true">66%</span>
+      <span class="dsh-openspec-visually-hidden">4/6 tasks</span>
+    </span>
+    <span class="dsh-openspec-change-body">
+      <span class="dsh-openspec-card-head"><span class="dsh-openspec-card-title">archive-command-third-pr</span><span class="dsh-openspec-card-count">just now</span></span>
+      <span class="dsh-openspec-purpose dsh-openspec-purpose-clamp dsh-openspec-purpose-two" title="Replace the panel direct Archive mutation with the /openspec-archive-change command draft and the third archive PR.">Replace the panel direct Archive mutation with the /openspec-archive-change command draft and the third archive PR.</span>
+      <span class="dsh-openspec-change-nav">
+        <button type="button" class="dsh-openspec-change-nav-item">proposal</button><button type="button" class="dsh-openspec-change-nav-item">design</button><button type="button" class="dsh-openspec-change-nav-item" title="2 requirements">specs 2</button><button type="button" class="dsh-openspec-change-nav-item">tasks 6</button>
+        <span class="dsh-openspec-change-actions">
+          <button type="button" class="button outline sm" >Apply</button>
+          <button type="button" class="button ghost sm" data-action="archive" data-change="archive-command-third-pr">Archive</button>
+        </span>
+      </span>
+    </span>
+  </div>
+      </div>
+    </section>
+    <section class="dsh-openspec-section">
+      <span class="dsh-openspec-group-label">Complete</span>
+      <div class="dsh-openspec-list">
+
+  <div role="button" tabindex="0" class="dsh-openspec-change-row">
+    <span class="dsh-openspec-change-gutter">
+      <span class="dsh-openspec-change-percent" data-state="complete" title="6/6 tasks" aria-hidden="true">100%</span>
+      <span class="dsh-openspec-visually-hidden">6/6 tasks</span>
+    </span>
+    <span class="dsh-openspec-change-body">
+      <span class="dsh-openspec-card-head"><span class="dsh-openspec-card-title">polish-openspec-change-cards</span><span class="dsh-openspec-card-count">just now</span></span>
+      <span class="dsh-openspec-purpose dsh-openspec-purpose-clamp dsh-openspec-purpose-two" title="Align OpenSpec cards with the compact board and preserve the native visual language.">Align OpenSpec cards with the compact board and preserve the native visual language.</span>
+      <span class="dsh-openspec-change-nav">
+        <button type="button" class="dsh-openspec-change-nav-item">proposal</button><button type="button" class="dsh-openspec-change-nav-item">design</button><button type="button" class="dsh-openspec-change-nav-item" title="2 requirements">specs 2</button><button type="button" class="dsh-openspec-change-nav-item">tasks 6</button>
+        <span class="dsh-openspec-change-actions">
+          <button type="button" class="button ghost sm" disabled title="the change is complete">Apply</button>
+          <button type="button" class="button outline sm" data-action="archive" data-change="polish-openspec-change-cards">Archive</button>
+        </span>
+      </span>
+    </span>
+  </div>
+      </div>
+    </section></div>
+  </div></div>
+  <div class="fixture-composer" aria-label="Composer draft">
+    <div class="fixture-composer-box">
+      <span class="fixture-composer-input fixture-draft-text" data-empty="false">/openspec-archive-change polish-openspec-change-cards</span>
+      <span class="fixture-composer-meta">
+        <span>Full access</span>
+        <button type="button" class="button outline sm" disabled>Send ↵</button>
+      </span>
+    </div>
+    <p class="fixture-caption">Second-card draft only: the panel fills the matching command without submitting. The command lifecycle is simulated separately for archive-command-third-pr.</p>
+  </div></section>
+<section class="fixture-state" data-state="archived">
+  <div class="preview"><div class="dsh-openspec-panel">
+    <div class="fixture-tabs" role="tablist" aria-label="OpenSpec view">
+      <span class="">Changes 2</span>
+      <span>Specs 4</span>
+      <span class="fixture-tab-active">Archive 2</span>
+    </div>
+    <div class="dsh-openspec-scroll">
+    <section class="dsh-openspec-section">
+      <span class="dsh-openspec-group-label">Archive</span>
+      <div class="dsh-openspec-list">
+  <div role="button" tabindex="0" class="dsh-openspec-change-row dsh-openspec-card-archived">
+    <span class="dsh-openspec-change-gutter">
+      <span class="dsh-openspec-change-percent" data-state="complete" title="6/6 tasks" aria-hidden="true">100%</span>
+      <span class="dsh-openspec-visually-hidden">6/6 tasks</span>
+    </span>
+    <span class="dsh-openspec-change-body">
+      <span class="dsh-openspec-card-head"><span class="dsh-openspec-card-title">2026-11-11-archive-command-third-pr</span><span class="dsh-openspec-card-count">updated 2d ago</span></span>
+      <span class="dsh-openspec-purpose dsh-openspec-purpose-clamp dsh-openspec-purpose-two" title="Replace panel Archive mutation with the third-PR archive command.">Replace panel Archive mutation with the third-PR archive command.</span>
+      <span class="dsh-openspec-change-nav">
+        <button type="button" class="dsh-openspec-change-nav-item">proposal</button><button type="button" class="dsh-openspec-change-nav-item">design</button><button type="button" class="dsh-openspec-change-nav-item" title="2 requirements">specs 2</button><button type="button" class="dsh-openspec-change-nav-item">tasks 6</button>
+        <span class="dsh-openspec-card-tail"><span class="dsh-openspec-commit"><span class="dsh-openspec-commit-ref"><span aria-hidden="true">⑂</span><span title="feat: archive command third PR">7e87448</span></span><span class="dsh-openspec-meta">2026-11-11</span></span></span>
+      </span>
+    </span>
+  </div></div>
+    </section></div>
+  </div></div></section>
+<section class="fixture-state" data-state="entry"><div class="fixture-command-wrap"><div class="fixture-transcript">
+  <div class="fixture-message fixture-message-assistant">
+    <span class="fixture-role">OpenSpec agent</span>
+    <p>Release verification for archive-command-third-pr is complete locally. Enter <code>/openspec-archive-change archive-command-third-pr</code> — the agent will verify the merge and release, audit the remaining closeout task, sync the delta specs, archive the change, write final schema-1 delivery facts and prepare PR #3.</p>
+  </div></div>
+  <div class="dsh-openspec-lifeline dsh-openspec-lifeline-verify">
+    <div class="dsh-openspec-lifeline-head">
+      <span class="dsh-openspec-lifeline-brand">◇ OpenSpec</span>
+      <span class="dsh-openspec-lifeline-context">archive-command-third-pr</span>
+      <span class="dsh-openspec-lifeline-badge">Awaiting PR merge</span>
+    </div>
+    <div class="dsh-openspec-lifeline-steps">
+      <span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Explore</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Propose</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Review</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Apply</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-active" data-state="active"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">●</span>Verify</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-future" data-state="future"><span class="dsh-openspec-lifeline-mark" aria-hidden="true"></span>Complete</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-future" data-state="future"><span class="dsh-openspec-lifeline-mark" aria-hidden="true"></span>Archive</span>
+    </div>
+    <div class="dsh-openspec-lifeline-status">
+      <p>Implementation PR awaits the owner to merge it; Verify completes when merged.</p>
+      <div class="dsh-openspec-lifeline-actions">
+        <button type="button" class="dsh-openspec-lifeline-action dsh-openspec-lifeline-ghost">Open plan</button>
+        <button type="button" class="dsh-openspec-lifeline-action dsh-openspec-lifeline-ghost">Open tasks</button>
+      </div>
+    </div>
+  </div>
+  <div class="fixture-composer" aria-label="Composer draft">
+    <div class="fixture-composer-box">
+      <span class="fixture-composer-input fixture-draft-text" data-empty="true">Message OpenSpec…</span>
+      <span class="fixture-composer-meta">
+        <span>Full access</span>
+        <button type="button" class="button outline sm" disabled>Send ↵</button>
+      </span>
+    </div>
+    <p class="fixture-caption">Owner enters the archive command in the composer; main keeps the previous committed state until PR #3 merges.</p>
+  </div>
+  <div class="fixture-sim">
+    <span class="fixture-sim-label">Fixture transitions (simulation only; no requests are sent)</span>
+    <div class="fixture-sim-actions"><button type="button" class="fixture-sim-button" data-next="working">Simulate: owner sends /openspec-archive-change archive-command-third-pr</button></div>
+  </div></div></section>
+<section class="fixture-state" data-state="working"><div class="fixture-command-wrap"><div class="fixture-transcript">
+  <div class="fixture-message fixture-message-user">
+    <span class="fixture-role">Owner</span>
+    <p>/openspec-archive-change archive-command-third-pr</p>
+  </div>
+  <div class="fixture-message fixture-message-assistant">
+    <span class="fixture-role">OpenSpec agent</span>
+    <p>Verifying the merged implementation PR and confirmed release, auditing closeout evidence, synchronizing delta specs, archiving the change and writing final schema-1 delivery facts on a fresh branch from origin/main. Main and the panel stay at the previous committed state until the owner merges PR #3.</p>
+  </div></div>
+  <div class="dsh-openspec-lifeline dsh-openspec-lifeline-verify">
+    <div class="dsh-openspec-lifeline-head">
+      <span class="dsh-openspec-lifeline-brand">◇ OpenSpec</span>
+      <span class="dsh-openspec-lifeline-context">archive-command-third-pr</span>
+      <span class="dsh-openspec-lifeline-badge">Awaiting PR merge</span>
+    </div>
+    <div class="dsh-openspec-lifeline-steps">
+      <span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Explore</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Propose</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Review</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Apply</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-active" data-state="active"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">●</span>Verify</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-future" data-state="future"><span class="dsh-openspec-lifeline-mark" aria-hidden="true"></span>Complete</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-future" data-state="future"><span class="dsh-openspec-lifeline-mark" aria-hidden="true"></span>Archive</span>
+    </div>
+    <div class="dsh-openspec-lifeline-status">
+      <p>Implementation PR awaits the owner to merge it; Verify completes when merged.</p>
+      <div class="dsh-openspec-lifeline-actions">
+        <button type="button" class="dsh-openspec-lifeline-action dsh-openspec-lifeline-ghost">Open plan</button>
+        <button type="button" class="dsh-openspec-lifeline-action dsh-openspec-lifeline-ghost">Open tasks</button>
+      </div>
+    </div>
+  </div>
+  <div class="fixture-sim">
+    <span class="fixture-sim-label">Fixture transitions (simulation only; no requests are sent)</span>
+    <div class="fixture-sim-actions"><button type="button" class="fixture-sim-button" data-next="prReady">Simulate: agent prepared PR #3</button><button type="button" class="fixture-sim-button" data-next="error">Simulate: preflight stops on unevidenced task</button></div>
+  </div></div></section>
+<section class="fixture-state" data-state="prReady"><div class="fixture-command-wrap"><div class="fixture-transcript">
+  <div class="fixture-message fixture-message-user">
+    <span class="fixture-role">Owner</span>
+    <p>/openspec-archive-change archive-command-third-pr</p>
+  </div>
+  <div class="fixture-message fixture-message-assistant">
+    <span class="fixture-role">OpenSpec agent</span>
+    <p>PR #3 is prepared: the implementation merge and confirmed release are verified, the evidenced closeout task is closed, delta specs are synced, the change is archived and the final schema-1 delivery facts are recorded.</p>
+  </div><div class="fixture-pr-card">
+    <strong>#3 Archive archive-command-third-pr</strong>
+    <span>specs synced · 6/6 tasks closed with evidence · final schema-1 delivery record</span>
+    <span>Owner merges PR #3 · main remains unchanged until merge</span>
+  </div></div>
+  <div class="dsh-openspec-lifeline dsh-openspec-lifeline-verify">
+    <div class="dsh-openspec-lifeline-head">
+      <span class="dsh-openspec-lifeline-brand">◇ OpenSpec</span>
+      <span class="dsh-openspec-lifeline-context">archive-command-third-pr</span>
+      <span class="dsh-openspec-lifeline-badge">Awaiting PR merge</span>
+    </div>
+    <div class="dsh-openspec-lifeline-steps">
+      <span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Explore</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Propose</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Review</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Apply</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-active" data-state="active"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">●</span>Verify</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-future" data-state="future"><span class="dsh-openspec-lifeline-mark" aria-hidden="true"></span>Complete</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-future" data-state="future"><span class="dsh-openspec-lifeline-mark" aria-hidden="true"></span>Archive</span>
+    </div>
+    <div class="dsh-openspec-lifeline-status">
+      <p>Implementation PR awaits the owner to merge it; Verify completes when merged.</p>
+      <div class="dsh-openspec-lifeline-actions">
+        <button type="button" class="dsh-openspec-lifeline-action dsh-openspec-lifeline-ghost">Open plan</button>
+        <button type="button" class="dsh-openspec-lifeline-action dsh-openspec-lifeline-ghost">Open tasks</button>
+      </div>
+    </div>
+  </div>
+  <div class="fixture-sim">
+    <span class="fixture-sim-label">Fixture transitions (simulation only; no requests are sent)</span>
+    <div class="fixture-sim-actions"><button type="button" class="fixture-sim-button" data-next="done">Simulate: owner merges PR #3</button><button type="button" class="fixture-sim-button" data-next="cancel">Simulate: owner closes PR #3 without merge</button></div>
+  </div></div></section>
+<section class="fixture-state" data-state="error"><div class="fixture-command-wrap"><div class="fixture-transcript">
+  <div class="fixture-message fixture-message-user">
+    <span class="fixture-role">Owner</span>
+    <p>/openspec-archive-change archive-command-third-pr</p>
+  </div>
+  <div class="fixture-message fixture-message-assistant">
+    <span class="fixture-role">OpenSpec agent</span>
+    <p>Stopped before changing main: task 2.8 “Release verification” is not evidenced in the confirmed release. Nothing was ticked, synced, archived or pushed. Verify the release and repeat <code>/openspec-archive-change archive-command-third-pr</code>; the prepared branch or PR can be resumed without duplication.</p>
+  </div></div>
+  <div class="dsh-openspec-lifeline dsh-openspec-lifeline-verify">
+    <div class="dsh-openspec-lifeline-head">
+      <span class="dsh-openspec-lifeline-brand">◇ OpenSpec</span>
+      <span class="dsh-openspec-lifeline-context">archive-command-third-pr</span>
+      <span class="dsh-openspec-lifeline-badge">Awaiting PR merge</span>
+    </div>
+    <div class="dsh-openspec-lifeline-steps">
+      <span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Explore</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Propose</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Review</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Apply</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-active" data-state="active"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">●</span>Verify</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-future" data-state="future"><span class="dsh-openspec-lifeline-mark" aria-hidden="true"></span>Complete</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-future" data-state="future"><span class="dsh-openspec-lifeline-mark" aria-hidden="true"></span>Archive</span>
+    </div>
+    <div class="dsh-openspec-lifeline-status">
+      <p>Implementation PR awaits the owner to merge it; Verify completes when merged.</p>
+      <div class="dsh-openspec-lifeline-actions">
+        <button type="button" class="dsh-openspec-lifeline-action dsh-openspec-lifeline-ghost">Open plan</button>
+        <button type="button" class="dsh-openspec-lifeline-action dsh-openspec-lifeline-ghost">Open tasks</button>
+      </div>
+    </div>
+  </div>
+  <div class="fixture-composer" aria-label="Composer draft">
+    <div class="fixture-composer-box">
+      <span class="fixture-composer-input fixture-draft-text" data-empty="false">/openspec-archive-change archive-command-third-pr</span>
+      <span class="fixture-composer-meta">
+        <span>Full access</span>
+        <button type="button" class="button outline sm" data-next="working">Send ↵</button>
+      </span>
+    </div>
+    <p class="fixture-caption">Command remains available to retry. Main is unchanged; nothing was archived or pushed.</p>
+  </div>
+  <div class="fixture-sim">
+    <span class="fixture-sim-label">Fixture transitions (simulation only; no requests are sent)</span>
+    <div class="fixture-sim-actions"><button type="button" class="fixture-sim-button" data-next="working">Simulate: verify release and retry</button><button type="button" class="fixture-sim-button" data-next="entry">Simulate: postpone (main unchanged)</button></div>
+  </div></div></section>
+<section class="fixture-state" data-state="cancel"><div class="fixture-command-wrap"><div class="fixture-transcript">
+  <div class="fixture-message fixture-message-user">
+    <span class="fixture-role">Owner</span>
+    <p>/openspec-archive-change archive-command-third-pr</p>
+  </div>
+  <div class="fixture-message fixture-message-assistant">
+    <span class="fixture-role">OpenSpec agent</span>
+    <p>PR #3 was closed without merge. Main is unchanged and archive-command-third-pr remains active. Repeat <code>/openspec-archive-change archive-command-third-pr</code> to resume or reopen the existing branch/PR without creating a duplicate.</p>
+  </div></div>
+  <div class="dsh-openspec-lifeline dsh-openspec-lifeline-verify">
+    <div class="dsh-openspec-lifeline-head">
+      <span class="dsh-openspec-lifeline-brand">◇ OpenSpec</span>
+      <span class="dsh-openspec-lifeline-context">archive-command-third-pr</span>
+      <span class="dsh-openspec-lifeline-badge">Awaiting PR merge</span>
+    </div>
+    <div class="dsh-openspec-lifeline-steps">
+      <span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Explore</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Propose</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Review</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Apply</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-active" data-state="active"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">●</span>Verify</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-future" data-state="future"><span class="dsh-openspec-lifeline-mark" aria-hidden="true"></span>Complete</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-future" data-state="future"><span class="dsh-openspec-lifeline-mark" aria-hidden="true"></span>Archive</span>
+    </div>
+    <div class="dsh-openspec-lifeline-status">
+      <p>Implementation PR awaits the owner to merge it; Verify completes when merged.</p>
+      <div class="dsh-openspec-lifeline-actions">
+        <button type="button" class="dsh-openspec-lifeline-action dsh-openspec-lifeline-ghost">Open plan</button>
+        <button type="button" class="dsh-openspec-lifeline-action dsh-openspec-lifeline-ghost">Open tasks</button>
+      </div>
+    </div>
+  </div>
+  <div class="fixture-composer" aria-label="Composer draft">
+    <div class="fixture-composer-box">
+      <span class="fixture-composer-input fixture-draft-text" data-empty="false">/openspec-archive-change archive-command-third-pr</span>
+      <span class="fixture-composer-meta">
+        <span>Full access</span>
+        <button type="button" class="button outline sm" data-next="working">Send ↵</button>
+      </span>
+    </div>
+    <p class="fixture-caption">Repeat the archive command to resume or reopen the existing branch/PR; main is unchanged.</p>
+  </div>
+  <div class="fixture-sim">
+    <span class="fixture-sim-label">Fixture transitions (simulation only; no requests are sent)</span>
+    <div class="fixture-sim-actions"><button type="button" class="fixture-sim-button" data-next="working">Simulate: retry command (resume PR #3)</button><button type="button" class="fixture-sim-button" data-next="entry">Simulate: start over</button></div>
+  </div></div></section>
+<section class="fixture-state" data-state="done"><div class="fixture-command-wrap"><div class="fixture-transcript">
+  <div class="fixture-message fixture-message-assistant">
+    <span class="fixture-role">OpenSpec agent</span>
+    <p>PR #3 merged. Specs are synced, closeout tasks are evidenced, the change is archived and final schema-1 delivery facts are in main.</p>
+  </div></div><div class="fixture-done-wrap">
+  <div class="preview"><div class="dsh-openspec-panel">
+    <div class="fixture-tabs" role="tablist" aria-label="OpenSpec view">
+      <span class="">Changes 2</span>
+      <span>Specs 4</span>
+      <span class="fixture-tab-active">Archive 2</span>
+    </div>
+    <div class="dsh-openspec-scroll">
+    <section class="dsh-openspec-section">
+      <span class="dsh-openspec-group-label">Archive</span>
+      <div class="dsh-openspec-list">
+  <div role="button" tabindex="0" class="dsh-openspec-change-row dsh-openspec-card-archived">
+    <span class="dsh-openspec-change-gutter">
+      <span class="dsh-openspec-change-percent" data-state="complete" title="6/6 tasks" aria-hidden="true">100%</span>
+      <span class="dsh-openspec-visually-hidden">6/6 tasks</span>
+    </span>
+    <span class="dsh-openspec-change-body">
+      <span class="dsh-openspec-card-head"><span class="dsh-openspec-card-title">2026-11-11-archive-command-third-pr</span><span class="dsh-openspec-card-count">updated 2d ago</span></span>
+      <span class="dsh-openspec-purpose dsh-openspec-purpose-clamp dsh-openspec-purpose-two" title="Replace panel Archive mutation with the third-PR archive command.">Replace panel Archive mutation with the third-PR archive command.</span>
+      <span class="dsh-openspec-change-nav">
+        <button type="button" class="dsh-openspec-change-nav-item">proposal</button><button type="button" class="dsh-openspec-change-nav-item">design</button><button type="button" class="dsh-openspec-change-nav-item" title="2 requirements">specs 2</button><button type="button" class="dsh-openspec-change-nav-item">tasks 6</button>
+        <span class="dsh-openspec-card-tail"><span class="dsh-openspec-commit"><span class="dsh-openspec-commit-ref"><span aria-hidden="true">⑂</span><span title="feat: archive command third PR">7e87448</span></span><span class="dsh-openspec-meta">2026-11-11</span></span></span>
+      </span>
+    </span>
+  </div></div>
+    </section></div>
+  </div></div>
+  <div class="dsh-openspec-lifeline dsh-openspec-lifeline-archived">
+    <div class="dsh-openspec-lifeline-head">
+      <span class="dsh-openspec-lifeline-brand">◇ OpenSpec</span>
+      <span class="dsh-openspec-lifeline-context">archive-command-third-pr</span>
+      <span class="dsh-openspec-lifeline-badge">Done-Done</span>
+    </div>
+    <div class="dsh-openspec-lifeline-steps">
+      <span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Explore</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Propose</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Review</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Apply</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Verify</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Complete</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Archive</span>
+    </div>
+    <div class="dsh-openspec-lifeline-status">
+      <p>Done-Done: implementation is merged, release is confirmed, specs synced and the change archived.</p>
+      <div class="dsh-openspec-lifeline-actions"><button type="button" class="dsh-openspec-lifeline-action dsh-openspec-lifeline-ghost">Open plan</button></div>
+    </div>
+  </div><p class="fixture-note">Rendered scenario: new three-PR cycle. PR #3 merged; implementation merged, release confirmed, specs synced and change archived in main.</p></div>
+  <div class="fixture-sim">
+    <span class="fixture-sim-label">Fixture transitions (simulation only; no requests are sent)</span>
+    <div class="fixture-sim-actions"><button type="button" class="fixture-sim-button" data-next="entry">Simulate: start a new archive command</button></div>
+  </div></div></section>
+<section class="fixture-state" data-state="doneHistorical"><div class="fixture-command-wrap"><div class="fixture-transcript">
+  <div class="fixture-message fixture-message-assistant">
+    <span class="fixture-role">OpenSpec agent</span>
+    <p>Historical two-PR record confirmed: plan PR and implementation PR are merged, the release is confirmed, specs are synced, the change is archived and the final schema-1 delivery record is in main. No third-PR field is present.</p>
+  </div></div><div class="fixture-done-wrap">
+  <div class="preview"><div class="dsh-openspec-panel">
+    <div class="fixture-tabs" role="tablist" aria-label="OpenSpec view">
+      <span class="">Changes 2</span>
+      <span>Specs 4</span>
+      <span class="fixture-tab-active">Archive 2</span>
+    </div>
+    <div class="dsh-openspec-scroll">
+    <section class="dsh-openspec-section">
+      <span class="dsh-openspec-group-label">Archive</span>
+      <div class="dsh-openspec-list">
+  <div role="button" tabindex="0" class="dsh-openspec-change-row dsh-openspec-card-archived">
+    <span class="dsh-openspec-change-gutter">
+      <span class="dsh-openspec-change-percent" data-state="complete" title="6/6 tasks" aria-hidden="true">100%</span>
+      <span class="dsh-openspec-visually-hidden">6/6 tasks</span>
+    </span>
+    <span class="dsh-openspec-change-body">
+      <span class="dsh-openspec-card-head"><span class="dsh-openspec-card-title">2026-11-11-archive-command-third-pr</span><span class="dsh-openspec-card-count">updated 2d ago</span></span>
+      <span class="dsh-openspec-purpose dsh-openspec-purpose-clamp dsh-openspec-purpose-two" title="Replace panel Archive mutation with the third-PR archive command.">Replace panel Archive mutation with the third-PR archive command.</span>
+      <span class="dsh-openspec-change-nav">
+        <button type="button" class="dsh-openspec-change-nav-item">proposal</button><button type="button" class="dsh-openspec-change-nav-item">design</button><button type="button" class="dsh-openspec-change-nav-item" title="2 requirements">specs 2</button><button type="button" class="dsh-openspec-change-nav-item">tasks 6</button>
+        <span class="dsh-openspec-card-tail"><span class="dsh-openspec-commit"><span class="dsh-openspec-commit-ref"><span aria-hidden="true">⑂</span><span title="feat: archive command third PR">7e87448</span></span><span class="dsh-openspec-meta">2026-11-11</span></span></span>
+      </span>
+    </span>
+  </div></div>
+    </section></div>
+  </div></div>
+  <div class="dsh-openspec-lifeline dsh-openspec-lifeline-archived">
+    <div class="dsh-openspec-lifeline-head">
+      <span class="dsh-openspec-lifeline-brand">◇ OpenSpec</span>
+      <span class="dsh-openspec-lifeline-context">archive-command-third-pr</span>
+      <span class="dsh-openspec-lifeline-badge">Done-Done</span>
+    </div>
+    <div class="dsh-openspec-lifeline-steps">
+      <span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Explore</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Propose</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Review</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Apply</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Verify</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Complete</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Archive</span>
+    </div>
+    <div class="dsh-openspec-lifeline-status">
+      <p>Done-Done: implementation is merged, release is confirmed, specs synced and the change archived.</p>
+      <div class="dsh-openspec-lifeline-actions"><button type="button" class="dsh-openspec-lifeline-action dsh-openspec-lifeline-ghost">Open plan</button></div>
+    </div>
+  </div><p class="fixture-note">Rendered scenario: archived schema-1 record from the historical two-PR cycle (merged plan PR + merged implementation PR + confirmed release + sync: true + archived folder; no third-PR field). No PR #3 was created or merged for this record.</p></div>
+  <div class="fixture-sim">
+    <span class="fixture-sim-label">Fixture transitions (simulation only; no requests are sent)</span>
+    <div class="fixture-sim-actions"><button type="button" class="fixture-sim-button" data-next="entry">Simulate: restart scenario</button></div>
+  </div></div></section>
+</main>
+<script>
+  const params = new URLSearchParams(location.search)
+  if (params.get('theme') === 'light') document.body.dataset.theme = 'light'
+  const states = [...document.querySelectorAll('.fixture-state')]
+  function show(name) {
+    for (const node of states) node.classList.toggle('fixture-visible', node.dataset.state === name)
+  }
+  show(params.get('state') || 'active')
+  for (const button of document.querySelectorAll('[data-action="archive"]')) {
+    button.addEventListener('click', () => {
+      const name = button.dataset.change || 'archive-command-third-pr'
+      const draft = document.querySelector(
+        '.fixture-state[data-state="drafted"] .fixture-draft-text',
+      )
+      if (name === 'archive-command-third-pr') {
+        if (draft) {
+          draft.textContent = '/openspec-archive-change ' + name
+          draft.dataset.empty = 'false'
+        }
+        show('drafted')
+      } else {
+        show('draftedSecond')
+      }
+    })
+  }
+  for (const button of document.querySelectorAll('[data-next]')) {
+    button.addEventListener('click', () => show(button.dataset.next))
+  }
+</script>
+</body>
+</html>

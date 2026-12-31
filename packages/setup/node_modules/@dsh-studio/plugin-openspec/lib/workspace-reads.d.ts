@@ -36,6 +36,8 @@ export declare class WorkspaceReads {
     versionOf(workspace: string): number;
     /** The retained version of one named read; absent when nothing is retained. */
     retainedVersion(workspace: string, name: string): number | undefined;
+    /** Whether a retained read was carried across an invalidation instead of re-read. */
+    isKept(workspace: string, name: string): boolean;
     /** One retained current value, for a route that only needs a known total. */
     retained<T>(workspace: string, name: string): VersionedRead<T> | undefined;
     /**

@@ -32,12 +32,6 @@ export declare const RULES_ROUTE = "/api/plugins/dsh-studio-openspec/rules";
 export declare const CHANGE_DETAIL_ROUTE = "/api/plugins/dsh-studio-openspec/change";
 /** The capability inventory, or one capability's spec body when `id` is given. */
 export declare const SPECS_ROUTE = "/api/plugins/dsh-studio-openspec/specs";
-/**
- * The one authorized write: archive a completed change after the user clicked
- * `Archive`. The click is the confirmation; the body names the live session and
- * the change, never a path.
- */
-export declare const ARCHIVE_ROUTE = "/api/plugins/dsh-studio-openspec/archive";
 /** Canonical path of one confirmed workspace; aliases of one directory share reads. */
 export declare function canonicalWorkspace(workspace: string): string;
 /**
@@ -46,7 +40,7 @@ export declare function canonicalWorkspace(workspace: string): string;
  * without either supplying a path.
  */
 export declare function workspaceIdentity(workspace: string): string;
-export declare function registerRulebookRoute(ctx: Context, runtime: OpenSpecRuntimeManager, guidance: string, reviewers?: () => unknown): void;
+export declare function registerRulebookRoute(ctx: Context, runtime: OpenSpecRuntimeManager, guidance: string, reviewers?: () => unknown, archiveGuidance?: string | null): void;
 /**
  * Register the OpenSpec routes when the Host services exist.
  *
@@ -56,4 +50,4 @@ export declare function registerRulebookRoute(ctx: Context, runtime: OpenSpecRun
  * owns the registrations. A host without `inject` (or an older host without
  * `connection.fetch`) keeps the runtime manager and registers no routes.
  */
-export declare function registerChangeRoute(ctx: Context, runtime: OpenSpecRuntimeManager, onArchived?: (name: string, archivedName?: string, workspace?: string) => void, reviewGate?: ReviewGate): void;
+export declare function registerChangeRoute(ctx: Context, runtime: OpenSpecRuntimeManager, reviewGate?: ReviewGate): void;

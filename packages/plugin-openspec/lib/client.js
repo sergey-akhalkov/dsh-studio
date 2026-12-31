@@ -94,7 +94,6 @@ window.__ModuleLoader__.load({
     var RULES_PATH = "api/plugins/dsh-studio-openspec/rules";
     var CHANGE_PATH = "api/plugins/dsh-studio-openspec/change";
     var SPECS_PATH = "api/plugins/dsh-studio-openspec/specs";
-    var ARCHIVE_PATH = "api/plugins/dsh-studio-openspec/archive";
     var OPENSPEC_ID = "@dsh-studio/plugin-openspec/panel";
     var OPENSPEC_KIND = "openspec";
     var ROOT_ADDRESS = "sidebar://openspec";
@@ -103,6 +102,9 @@ window.__ModuleLoader__.load({
     var PROPOSE_DRAFT = "/openspec-propose ";
     function applyDraft(name) {
       return `/openspec-apply-change ${name}`;
+    }
+    function archiveDraft(name) {
+      return `/openspec-archive-change ${name}`;
     }
     function repairDraft(action, name) {
       switch (action) {
@@ -861,6 +863,16 @@ window.__ModuleLoader__.load({
     function notifyBinding(notice) {
       for (const listener of [...bindingListeners]) listener(notice);
     }
+    function notifyVersionAdvanced(sessionId, workspace, version, origin) {
+      invalidateWorkspaceReads(workspace, version);
+      notifyBinding({
+        kind: "invalidated",
+        sessionId,
+        workspace,
+        version,
+        ...origin === void 0 ? {} : { origin }
+      });
+    }
     function notifyRowChanged(sessionId, workspace, name) {
       notifyBinding({
         kind: "row",
@@ -1003,12 +1015,7 @@ window.__ModuleLoader__.load({
       sessionBindings.set(sessionId, binding);
       notifyBinding({ kind: "confirmed", sessionId });
     }
-    function rebindSession(sessionId) {
-      bindingGenerations.set(sessionId, bindingGeneration(sessionId) + 1);
-      sessionBindings.delete(sessionId);
-      notifyBinding({ kind: "rebound", sessionId });
-    }
-    async function request(sessionId, view, item, archived, path, failure, notUnderstood, decode, store = true, stale) {
+    async function request(sessionId, view, item, archived, path, failure, notUnderstood, decode, store = true, stale, announce = true, origin) {
       const generation = bindingGeneration(sessionId);
       const heldAtStart = sessionHeld(sessionId);
       const response = await fetch(path, {
@@ -1049,13 +1056,28 @@ window.__ModuleLoader__.load({
             `${failure}: the Host kept returning an older workspace version than this page already saw.`
           );
         }
-        return request(sessionId, view, item, archived, path, failure, notUnderstood, decode, store, {
-          version,
-          count: (stale?.count ?? 0) + 1
-        });
+        return request(
+          sessionId,
+          view,
+          item,
+          archived,
+          path,
+          failure,
+          notUnderstood,
+          decode,
+          store,
+          { version, count: (stale?.count ?? 0) + 1 },
+          announce,
+          origin
+        );
       }
       if (version !== void 0 && (knownVersion === void 0 || version > knownVersion)) {
         workspaceVersions.set(workspace, version);
+        if (knownVersion !== void 0) {
+          if (announce || origin !== void 0) {
+            notifyVersionAdvanced(sessionId, workspace, version, origin);
+          } else invalidateWorkspaceReads(workspace, version);
+        }
       }
       if (store) lastReads.set(readKey(workspace, view, item, archived), value);
       return value;
@@ -1341,7 +1363,7 @@ window.__ModuleLoader__.load({
         ...version === void 0 ? {} : { version }
       };
     }
-    async function requestActiveRow(sessionId, name, fresh = false) {
+    async function requestActiveRow(sessionId, name, fresh = false, origin) {
       return request(
         sessionId,
         "changes",
@@ -1351,7 +1373,10 @@ window.__ModuleLoader__.load({
         "The OpenSpec change row request failed",
         "The OpenSpec change row response was not understood.",
         decodeActiveRow,
-        false
+        false,
+        void 0,
+        false,
+        origin
       );
     }
     async function requestCapabilities(sessionId, fresh = false) {
@@ -1432,62 +1457,6 @@ window.__ModuleLoader__.load({
     function decodePendingReads(value) {
       if (!Array.isArray(value)) return [];
       return value.filter((entry) => typeof entry === "string");
-    }
-    async function requestArchive(sessionId, name, workspace) {
-      const generation = bindingGeneration(sessionId);
-      const response = await fetch(ARCHIVE_PATH, {
-        method: "POST",
-        headers: { accept: "application/json", "content-type": "application/json" },
-        credentials: "same-origin",
-        body: JSON.stringify({
-          session: sessionId,
-          name,
-          ...workspace === void 0 ? {} : { workspace }
-        })
-      });
-      const body = await response.json().catch(() => void 0);
-      if (!response.ok) {
-        const record = isRecord(body) ? body : void 0;
-        const error = record !== void 0 && typeof record.error === "string" ? record.error : void 0;
-        const message = error ?? `The OpenSpec archive request failed (${String(response.status)}).`;
-        if (response.status === 400 && isSessionLoss(message, record)) {
-          if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message);
-          loseBinding(sessionId, message);
-          throw new SessionLostError(message);
-        }
-        if (isRootLoss(message, record)) {
-          if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message);
-          loseBinding(sessionId, message);
-          throw new SessionLostError(message);
-        }
-        if (record?.code === "workspace") {
-          if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message);
-          rebindSession(sessionId);
-          throw new StaleBindingError(message);
-        }
-        if (response.status === 409 && record?.code === "absent") {
-          if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message);
-          throw new AbsentItemError(message);
-        }
-        throw new Error(message);
-      }
-      if (!isRecord(body) || body.ok !== true) {
-        throw new Error("The OpenSpec archive response was not understood.");
-      }
-      const version = integer(body.version);
-      const affected = workspace ?? workspaceOf(sessionId);
-      if (affected !== void 0) invalidateWorkspaceReads(affected, version);
-      notifyBinding({
-        kind: "invalidated",
-        sessionId,
-        ...affected === void 0 ? {} : { workspace: affected },
-        ...version === void 0 ? {} : { version }
-      });
-      if (body.name === void 0) return version === void 0 ? {} : { version };
-      if (typeof body.name !== "string" || body.name === "") {
-        throw new Error("The OpenSpec archive response was not understood.");
-      }
-      return version === void 0 ? { name: body.name } : { name: body.name, version };
     }
 
     // packages/plugin-openspec/src/client/reviewer-settings.ts
@@ -1574,7 +1543,7 @@ window.__ModuleLoader__.load({
       "rulebook.off": "Off",
       "rulebook.skill": "Skill",
       "rulebook.draft": "Panel draft",
-      "rulebook.noDraft": "Panel Archive action",
+      "rulebook.noDraft": "No panel draft",
       "rulebook.custom": "Plugin-managed rules",
       "rulebook.officialOnly": "Official skill only",
       "rulebook.instructions": "Custom instructions",
@@ -1626,8 +1595,6 @@ window.__ModuleLoader__.load({
       "change.apply": "Apply change",
       "change.applyShort": "Apply",
       "change.archive": "Archive",
-      "change.archiving": "Archiving\u2026",
-      "change.archiveRefused": "Archive refused",
       "change.applyComplete": "the change is complete",
       "change.applyNeedsReview": "spec review has not passed",
       "change.deliveryInvalid": "delivery record is invalid",
@@ -1635,8 +1602,6 @@ window.__ModuleLoader__.load({
       "change.applyPlanChanged": "the plan changed after its merge; merge an updated plan PR and record it",
       "change.applyPlanUnverified": "the merged plan PR cannot be verified",
       "change.applyImplementationMerged": "the implementation PR is merged; finish the remaining tasks",
-      "change.archiveImplementationOpen": "the implementation PR is not merged",
-      "change.archiveIncomplete": "every task must be complete before archiving",
       "change.tasks": "tasks",
       "change.finishPlan": "Finish plan",
       "change.finishPlanHint": "Click to ask the agent to finish the plan",
@@ -1686,7 +1651,7 @@ window.__ModuleLoader__.load({
       "review.reviewing": "Review running",
       "review.pass": "PASS",
       "review.passCopy": "Current independent spec review PASS; the plan is open and Apply is enabled.",
-      "review.completeCopy": "Current independent spec review PASS; all tasks are complete, so Archive is available.",
+      "review.completeCopy": "Current independent spec review PASS; all tasks are complete; the archive command draft is available.",
       "review.stale": "Review stale",
       "review.findingsState": "FINDINGS",
       "review.unavailable": "Review not completed",
@@ -1712,13 +1677,13 @@ window.__ModuleLoader__.load({
       "life.readyStatus": "Review PASS received; Apply can start.",
       "life.applyingStatus": "Apply in progress.",
       "life.verifyingStatus": "All tasks are checked; Verify needs a current integration PASS.",
-      "life.completeStatus": "Complete; all tasks and checks are complete. Archive is available.",
+      "life.completeStatus": "Complete; all tasks and checks are complete. Draft the archive command to finish.",
       "life.archivedStatus": "Archive complete; the change is read-only.",
-      "life.recordInvalidStatus": "Delivery record is invalid; Apply and Archive stay closed.",
+      "life.recordInvalidStatus": "Delivery record is invalid; managed Apply writes stay closed.",
       "life.recordInvalidHint": "Fix openspec/changes/<name>/reviews/delivery.json using the delivery guidance.",
       "life.recordArchivedHint": "The change is archived under openspec/changes/archive/; fix its archived delivery.json there.",
       "life.doneDone": "Done-Done",
-      "life.doneDoneStatus": "Done-Done: both PRs are merged, release is confirmed, specs synced and the change archived.",
+      "life.doneDoneStatus": "Done-Done: implementation is merged, release is confirmed, specs synced and the change archived.",
       "life.releasePending": "Release pending",
       "life.releasePendingStatus": "All seven stages are done; release is pending.",
       "life.proposeReadyStatus": "Spec review PASS received; open the plan-only PR and record it.",
@@ -1728,7 +1693,7 @@ window.__ModuleLoader__.load({
       "life.applyPlanChangedStatus": "The plan changed after its recorded merge; merge an updated plan PR and record it before Apply.",
       "life.applyPlanUnverifiedStatus": "The recorded plan PR merge commit cannot be verified; update the delivery record before Apply.",
       "life.completeTasksStatus": "Implementation PR is merged; finish and check the remaining tasks.",
-      "life.archivePendingStatus": "All tasks are checked; sync the delta specs and archive the change.",
+      "life.archivePendingStatus": "Ready to finish: run /openspec-archive-change <name>; the third PR syncs specs, closes evidenced tasks and archives the change.",
       "life.syncPendingStatus": "Change is archived; spec sync is not confirmed.",
       "life.integrationFindingsStatus": "Integration review returned findings; refresh it before the PR merges.",
       "life.integrationFindingsMergedStatus": "Integration review returned findings; refresh it for the merged implementation.",
@@ -2175,10 +2140,6 @@ window.__ModuleLoader__.load({
     function reviewPrompt(change) {
       return `Continue the OpenSpec change ${change}: run the configured independent spec review for the current plan and return the verdict.`;
     }
-    async function archiveChange(sessionId, name, open, workspace) {
-      const archived = await requestArchive(sessionId, name, workspace);
-      if (archived.name !== void 0) open(archivedChangeAddress(archived.name));
-    }
     function OpenSpecTab(props) {
       const { tab } = props.useTabInfo();
       const target = openSpecTarget(tab.navigation.address);
@@ -2275,7 +2236,7 @@ window.__ModuleLoader__.load({
           }
           if (notice.kind !== "invalidated") return;
           const mine = notice.workspace === void 0 ? notice.sessionId === sessionId : notice.workspace === workspaceOf(sessionId);
-          if (mine) latest.current.invalidated?.();
+          if (mine) latest.current.invalidated?.(notice);
         });
       }, [sessionId]);
     }
@@ -2312,6 +2273,7 @@ window.__ModuleLoader__.load({
       };
       const seedView = seed?.view;
       const seedSession = seed?.sessionId;
+      const seedOrigin = seed?.origin;
       useBindingLoss(seedSession, lose);
       (0, import_react.useEffect)(() => {
         if (seedSession === void 0 || seedView === void 0) return void 0;
@@ -2366,9 +2328,10 @@ window.__ModuleLoader__.load({
         rebound() {
           reset();
         },
-        invalidated() {
+        invalidated(notice) {
+          if (seedOrigin !== void 0 && notice.origin === seedOrigin) return;
           if (!started.current || busy.current || shown.current === void 0) return;
-          reload(true);
+          reload(notice.version === void 0 ? true : false);
         }
       });
       const apply2 = (update) => {
@@ -2445,6 +2408,10 @@ window.__ModuleLoader__.load({
             void options.rest().then(
               (rest) => {
                 if (sequence.current !== current) return;
+                if (options.consistent !== void 0 && !options.consistent(fast, rest)) {
+                  reload(false);
+                  return;
+                }
                 busy.current = false;
                 const merged = options.merge(fast, rest);
                 shown.current = merged;
@@ -2469,9 +2436,9 @@ window.__ModuleLoader__.load({
           reset();
           reload();
         },
-        invalidated() {
+        invalidated(notice) {
           if (!started.current || busy.current || shown.current === void 0) return;
-          reload(true);
+          reload(notice.version === void 0 ? true : false);
         }
       });
       const apply2 = (update) => {
@@ -2756,6 +2723,10 @@ window.__ModuleLoader__.load({
           (value) => {
             if (sequence.current !== current) return;
             const bound = binding.current;
+            if (value.version !== void 0 && bound.version !== void 0 && value.version > bound.version) {
+              reload(false);
+              return;
+            }
             const workspace = value.workspace ?? bound.workspace;
             const version = value.version ?? bound.version;
             const tagged = {
@@ -2834,6 +2805,10 @@ window.__ModuleLoader__.load({
               if (sequence.current !== current2) return;
               const next = response.change;
               const bound = binding.current;
+              if (next.version !== void 0 && bound.version !== void 0 && next.version > bound.version) {
+                reload(false);
+                return;
+              }
               if (next.workspace !== void 0 && bound.workspace !== void 0 && next.workspace !== bound.workspace || next.version !== void 0 && bound.version !== void 0 && next.version < bound.version) {
                 return;
               }
@@ -2881,6 +2856,10 @@ window.__ModuleLoader__.load({
             if (sequence.current !== current) return;
             const next = response.change;
             const bound = binding.current;
+            if (next.version !== void 0 && bound.version !== void 0 && next.version > bound.version) {
+              reload(false);
+              return;
+            }
             if (next.workspace !== void 0 && bound.workspace !== void 0 && next.workspace !== bound.workspace || next.version !== void 0 && bound.version !== void 0 && next.version < bound.version) {
               return;
             }
@@ -2969,8 +2948,12 @@ window.__ModuleLoader__.load({
             void options.rest().then(
               (rest) => {
                 if (sequence.current !== current) return;
-                busy.current = false;
                 const header = fast.change;
+                if (rest.version !== void 0 && header.version !== void 0 && rest.version > header.version) {
+                  reload(false);
+                  return;
+                }
+                busy.current = false;
                 const foreign = rest.workspace !== void 0 && header.workspace !== void 0 && rest.workspace !== header.workspace || rest.version !== void 0 && header.version !== void 0 && rest.version < header.version;
                 if (foreign) {
                   setRefreshing(false);
@@ -3016,10 +2999,10 @@ window.__ModuleLoader__.load({
           reset();
           reload();
         },
-        invalidated() {
-          if (!started.current) return;
+        invalidated(notice) {
+          if (!started.current || busy.current) return;
           reset();
-          reload(true);
+          reload(notice.version === void 0 ? true : false);
         }
       });
       return {
@@ -3149,13 +3132,15 @@ window.__ModuleLoader__.load({
       useSessionHold(sessionId);
       const storage = props.storage ?? defaultSegmentStorage();
       const start = initialRootSegment(initialSegment, readSegment(storage, sessionId));
+      const rootOrigin = (0, import_react.useRef)({}).current;
       const [segment, setSegment] = (0, import_react.useState)(start);
       const [specOrder, setSpecOrder] = (0, import_react.useState)("newest");
       const [specQuery, setSpecQuery] = (0, import_react.useState)("");
       const [archiveQuery, setArchiveQuery] = (0, import_react.useState)("");
       const changes = useRead((fresh) => requestChangeList(sessionId, fresh), {
         sessionId,
-        view: "changes"
+        view: "changes",
+        origin: rootOrigin
       });
       const archive = useRead((fresh) => requestArchiveList(sessionId, fresh), {
         sessionId,
@@ -3329,7 +3314,7 @@ window.__ModuleLoader__.load({
       const refreshRow = (name, fresh = true) => {
         const current = (rowSequences.current.get(name) ?? 0) + 1;
         rowSequences.current.set(name, current);
-        requestActiveRow(sessionId, name, fresh).then(
+        requestActiveRow(sessionId, name, fresh, rootOrigin).then(
           (response) => {
             if (rowSequences.current.get(name) !== current) return;
             const previousList = listRef.current;
@@ -3343,7 +3328,7 @@ window.__ModuleLoader__.load({
                 changes: next,
                 counts: { ...value.counts, active: next.length },
                 ...removedKnown ? {
-                  pending: [.../* @__PURE__ */ new Set([...value.pending ?? [], "archive"])]
+                  pending: [.../* @__PURE__ */ new Set([...value.pending ?? [], "archive", "specs"])]
                 } : {},
                 // A forced row check advances the shared version: adopt it so the
                 // new version's totals are requested and old replies cannot win.
@@ -3356,10 +3341,10 @@ window.__ModuleLoader__.load({
               const newKey = `${response.workspace}\0${String(response.version)}`;
               totalsKey.current = newKey;
               if (removedKnown) {
-                setTotals((previous) => ({
+                setTotals(() => ({
                   workspace: response.workspace,
                   version: response.version,
-                  counts: previous.workspace === previousList.workspace && previous.counts.capabilities !== void 0 ? { capabilities: previous.counts.capabilities } : {},
+                  counts: {},
                   failures: {}
                 }));
                 setPreview(void 0);
@@ -3380,15 +3365,17 @@ window.__ModuleLoader__.load({
               if (workspace !== void 0 && version !== void 0) {
                 const key = `${workspace}\0${String(version)}`;
                 totalsRequests.current.delete(`${key}\0archive`);
+                totalsRequests.current.delete(`${key}\0specs`);
                 previewRequests.current.delete(key);
                 setPreview(void 0);
                 setPreviewFailure(void 0);
                 setTotals((previous) => {
-                  if (previous.workspace !== workspace || previous.version !== version || previous.counts.archived === void 0) {
+                  if (previous.workspace !== workspace || previous.version !== version || previous.counts.archived === void 0 && previous.counts.capabilities === void 0) {
                     return previous;
                   }
                   const counts = { ...previous.counts };
                   delete counts.archived;
+                  delete counts.capabilities;
                   return { ...previous, counts };
                 });
               }
@@ -3458,6 +3445,7 @@ window.__ModuleLoader__.load({
           if (notice.kind === "invalidated") {
             const mine = notice.workspace === void 0 ? notice.sessionId === sessionId : notice.workspace === workspaceOf(sessionId);
             if (!mine) return;
+            if (notice.origin === rootOrigin) return;
             setTotals({ counts: {}, failures: {} });
             setPreview(void 0);
             setPreviewFailure(void 0);
@@ -3468,11 +3456,6 @@ window.__ModuleLoader__.load({
           if (notice.kind === "row") {
             const mine = notice.workspace === void 0 ? notice.sessionId === sessionId : notice.workspace === workspaceOf(sessionId);
             if (mine) refreshRow(notice.name, false);
-            return;
-          }
-          if (notice.kind === "advanced") {
-            if (notice.sessionId !== sessionId || notice.workspace !== workspaceOf(sessionId)) return;
-            reloadForNewerVersion({ workspace: notice.workspace, version: notice.version });
             return;
           }
           if (notice.kind === "confirmed") return;
@@ -3495,30 +3478,6 @@ window.__ModuleLoader__.load({
         }),
         [sessionId]
       );
-      const [archiveState, setArchiveState] = (0, import_react.useState)({ busy: false });
-      const archiveChangeAction = (name) => {
-        if (archiveState.busy) return;
-        setArchiveState({ name, busy: true });
-        archiveChange(sessionId, name, open, mergedList?.workspace).then(
-          () => setArchiveState({ busy: false }),
-          (error) => {
-            if (error instanceof SessionLostError || error instanceof StaleBindingError) {
-              setArchiveState({ busy: false });
-              return;
-            }
-            if (error instanceof AbsentItemError) {
-              setArchiveState({ busy: false });
-              changes.reload("verify");
-              return;
-            }
-            setArchiveState({
-              name,
-              busy: false,
-              reason: error instanceof Error ? error.message : String(error)
-            });
-          }
-        );
-      };
       return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
         segment === "changes" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
           ChangeListObservation,
@@ -3577,8 +3536,7 @@ window.__ModuleLoader__.load({
             onSeeArchive: () => choose("archive"),
             onApply: (name) => draft(applyDraft(name)),
             onRepair: (name, action) => draft(repairDraft(action, name)),
-            onArchiveChange: archiveChangeAction,
-            archiveState
+            onArchive: (name) => draft(archiveDraft(name))
           }
         )
       ] });
@@ -3615,33 +3573,6 @@ window.__ModuleLoader__.load({
       (0, import_react.useEffect)(() => {
         if (read.state.phase === "ready") read.ensure(artifact);
       }, [read.state, artifact]);
-      const [archiveState, setArchiveState] = (0, import_react.useState)({
-        busy: false
-      });
-      const archive = () => {
-        if (archiveState.busy) return;
-        setArchiveState({ busy: true });
-        const workspace = read.state.phase === "ready" ? read.state.value.workspace : void 0;
-        archiveChange(sessionId, name, props.open, workspace).then(
-          // Clear busy after success or refusal so the action stays usable.
-          () => setArchiveState({ busy: false }),
-          (error) => {
-            if (error instanceof SessionLostError || error instanceof StaleBindingError) {
-              setArchiveState({ busy: false });
-              return;
-            }
-            if (error instanceof AbsentItemError) {
-              setArchiveState({ busy: false });
-              read.absent(error.message);
-              return;
-            }
-            setArchiveState({
-              busy: false,
-              reason: error instanceof Error ? error.message : String(error)
-            });
-          }
-        );
-      };
       (0, import_react.useEffect)(() => {
         read.reload();
       }, []);
@@ -3747,9 +3678,7 @@ window.__ModuleLoader__.load({
                   }
                 );
               },
-              onArchive: archive,
-              archiving: archiveState.busy,
-              ...archiveState.reason === void 0 ? {} : { archiveReason: archiveState.reason },
+              onArchive: () => draft(archiveDraft(change.name)),
               onOpenCapability: (id) => props.open(capabilityAddress(id))
             }
           ),
@@ -3789,6 +3718,7 @@ window.__ModuleLoader__.load({
           // describe this header.
           rest.workspace !== void 0 && fast.capability.workspace !== void 0 && rest.workspace !== fast.capability.workspace || rest.version !== void 0 && fast.capability.version !== void 0 && rest.version < fast.capability.version ? fast.capability : mergeCapabilityDetail(fast.capability, rest.extra)
         ),
+        consistent: (fast, rest) => !((rest.workspace === void 0 || fast.workspace === void 0 || rest.workspace === fast.workspace) && rest.version !== void 0 && fast.version !== void 0 && rest.version > fast.version),
         needsRest: (fast) => fast.pending.length > 0
       });
       const [section, setSection] = (0, import_react.useState)("requirements");
@@ -4096,14 +4026,6 @@ window.__ModuleLoader__.load({
       const inProgress = active.filter((row) => phaseOf(row) !== "complete");
       const complete = active.filter((row) => phaseOf(row) === "complete");
       const busy = props.refreshing === true;
-      const archiveFacts = (name) => {
-        const state = props.archiveState;
-        const mine = state?.name === name;
-        return {
-          archiving: mine && state.busy === true,
-          ...mine && state.reason !== void 0 ? { archiveReason: state.reason } : {}
-        };
-      };
       return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
         inProgress.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "dsh-openspec-section", children: [
           /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-group-label", children: [
@@ -4118,6 +4040,7 @@ window.__ModuleLoader__.load({
               onOpen: (name) => props.onOpenChange(name, false),
               onOpenArtifact: (kind) => props.onOpenArtifact(row.name, false, kind),
               onApply: () => props.onApply(row.name),
+              onArchive: () => props.onArchive(row.name),
               onRepair: (action) => props.onRepair(row.name, action)
             })
           ) })
@@ -4134,9 +4057,8 @@ window.__ModuleLoader__.load({
               now: props.now,
               onOpen: (name) => props.onOpenChange(name, false),
               onOpenArtifact: (kind) => props.onOpenArtifact(row.name, false, kind),
-              onArchive: () => props.onArchiveChange(row.name),
-              onRepair: (action) => props.onRepair(row.name, action),
-              ...archiveFacts(row.name)
+              onArchive: () => props.onArchive(row.name),
+              onRepair: (action) => props.onRepair(row.name, action)
             })
           ) })
         ] }) : null
@@ -4338,24 +4260,10 @@ window.__ModuleLoader__.load({
       }
       return { enabled: true };
     }
-    function archiveGate(change, t) {
-      const delivery = change.delivery;
-      if (delivery === void 0 || delivery.mode === "legacy") {
-        return allTasksChecked(change) ? { enabled: true } : { enabled: false, reason: t("change.archiveIncomplete") };
-      }
-      if (delivery.mode === "invalid") {
-        return { enabled: false, reason: `${t("change.deliveryInvalid")}: ${delivery.error}` };
-      }
-      if (delivery.record.implementationPr?.state !== "merged") {
-        return { enabled: false, reason: t("change.archiveImplementationOpen") };
-      }
-      return allTasksChecked(change) ? { enabled: true } : { enabled: false, reason: t("change.archiveIncomplete") };
-    }
     function activeChangeCard(props) {
       const { row, t } = props;
       const complete = isComplete(row);
       const apply2 = applyGate(row, t);
-      const archive = archiveGate(row, t);
       const updated = relativeLabel(row.modified, props.now);
       const purpose = summaryText(row.why ?? row.summary) === null ? null : row.why ?? row.summary;
       const head = /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-card-head", children: [
@@ -4410,18 +4318,16 @@ window.__ModuleLoader__.load({
               type: "button",
               variant: complete ? "outline" : "ghost",
               size: "sm",
-              disabled: !archive.enabled || props.archiving === true,
-              ...archive.reason === void 0 ? {} : { title: archive.reason },
+              disabled: props.onArchive === void 0,
               onClick: (event) => {
                 event.stopPropagation();
-                if (archive.enabled && props.archiving !== true) props.onArchive?.();
+                props.onArchive?.();
               },
-              children: props.archiving === true ? t("change.archiving") : t("change.archive")
+              children: t("change.archive")
             }
           )
         ] })
       ] });
-      const refusal = props.archiveReason === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-action-refusal", role: "alert", children: `${t("change.archiveRefused")}: ${props.archiveReason}` });
       return (
         // biome-ignore lint/a11y/useSemanticElements: the card's own buttons cannot nest inside a <button>; the row keeps Enter/Space.
         /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
@@ -4443,8 +4349,7 @@ window.__ModuleLoader__.load({
                 head,
                 purposeNode,
                 facts,
-                nav,
-                refusal
+                nav
               ] })
             ]
           }
@@ -4611,7 +4516,6 @@ window.__ModuleLoader__.load({
       const complete = !archived && isComplete(change);
       const reviewPass = change.review?.canonical?.state === "pass";
       const apply2 = applyGate(change, t);
-      const archive = archiveGate(change, t);
       const locked = !archived && !reviewPass;
       const reviewState = change.review?.effective ?? change.review?.canonical.state ?? "pending";
       const findings = change.review?.canonical?.findings ?? null;
@@ -4643,35 +4547,36 @@ window.__ModuleLoader__.load({
           summaryText(change.summary) === null ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-openspec-purpose", children: change.summary }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-openspec-progress-row", children: [
             change.totalTasks > 0 ? ProgressBar({ done: change.completedTasks, total: change.totalTasks, t }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-meta", children: t("change.tasksNotWritten") }),
-            archived ? null : complete ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-              import_dsh_client_ui_primitives.Button,
-              {
-                type: "button",
-                variant: "outline",
-                size: "sm",
-                disabled: !archive.enabled || props.archiving === true,
-                ...archive.reason === void 0 ? {} : { title: archive.reason },
-                onClick: archive.enabled && props.archiving !== true ? props.onArchive : void 0,
-                children: props.archiving === true ? t("change.archiving") : t("change.archive")
-              }
-            ) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-              import_dsh_client_ui_primitives.Button,
-              {
-                type: "button",
-                variant: "outline",
-                size: "sm",
-                disabled: !apply2.enabled,
-                ...apply2.reason === void 0 ? {} : { title: apply2.reason },
-                onClick: apply2.enabled ? props.onApply : void 0,
-                children: t("change.apply")
-              }
-            )
+            archived ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                import_dsh_client_ui_primitives.Button,
+                {
+                  type: "button",
+                  variant: "outline",
+                  size: "sm",
+                  disabled: !apply2.enabled,
+                  ...apply2.reason === void 0 ? {} : { title: apply2.reason },
+                  onClick: apply2.enabled ? props.onApply : void 0,
+                  children: t("change.apply")
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                import_dsh_client_ui_primitives.Button,
+                {
+                  type: "button",
+                  variant: "outline",
+                  size: "sm",
+                  disabled: props.onArchive === void 0,
+                  onClick: props.onArchive,
+                  children: t("change.archive")
+                }
+              )
+            ] })
           ] }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-openspec-meta", children: [
             updated === null ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: `${t("change.updated")} ${updated}` }),
             change.commit === void 0 || change.commit === null ? null : CommitFactView({ commit: change.commit })
-          ] }),
-          props.archiveReason === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-openspec-action-refusal", role: "alert", children: `${t("change.archiveRefused")}: ${props.archiveReason}` })
+          ] })
         ] }),
         archived ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "dsh-openspec-gate", "aria-label": t("review.title"), children: [
           /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-openspec-gate-head", children: [
@@ -6041,17 +5946,6 @@ window.__ModuleLoader__.load({
       gap: 4px;
       margin-left: auto;
       min-width: 0;
-    }
-    .dsh-openspec-change-body .dsh-openspec-action-refusal {
-      flex: none;
-    }
-    .dsh-openspec-action-refusal {
-      flex: 1 1 160px;
-      min-width: 0;
-      margin: 0;
-      font: var(--dsw-font-xxs-12);
-      color: var(--dsw-alias-state-error-primary);
-      overflow-wrap: anywhere;
     }
     .dsh-openspec-commit {
       display: inline-flex;

@@ -25,8 +25,7 @@ export interface OpenSpecRulebook {
 }
 /**
  * The single read-only description of every business rule the plugin applies
- * to each OpenSpec workflow. Explore, propose, update and apply use the
- * official skills with plugin-owned guidance appended at load time; archive
- * uses the official skill unchanged.
+ * to each OpenSpec workflow. Every workflow uses its official skill with the
+ * matching plugin-owned guidance appended at load time.
  */
-export declare function buildOpenSpecRulebook(guidance: string, runtime: RuntimeStatus | undefined, reviewers?: ReviewerSettingsView): OpenSpecRulebook;
+export declare function buildOpenSpecRulebook(guidance: string, runtime: RuntimeStatus | undefined, archiveGuidance: string | null, reviewers?: ReviewerSettingsView): OpenSpecRulebook;

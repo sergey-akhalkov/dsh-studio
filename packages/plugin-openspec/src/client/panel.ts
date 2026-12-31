@@ -27,13 +27,6 @@ export const CHANGE_PATH = 'api/plugins/dsh-studio-openspec/change'
 /** Document-relative Host route for the capability inventory and one spec. */
 export const SPECS_PATH = 'api/plugins/dsh-studio-openspec/specs'
 
-/**
- * Document-relative Host route that archives one completed change. The click
- * that calls it is the authorization; the route runs the CLI after the engine's
- * archive gate, if the engine is installed.
- */
-export const ARCHIVE_PATH = 'api/plugins/dsh-studio-openspec/archive'
-
 /** Tab-type registry identity; also the key the body slot registers under. */
 export const OPENSPEC_ID = '@dsh-studio/plugin-openspec/panel'
 
@@ -55,6 +48,11 @@ export const PROPOSE_DRAFT = '/openspec-propose '
 /** The one draft the change view writes; never submitted by the panel. */
 export function applyDraft(name: string): string {
   return `/openspec-apply-change ${name}`
+}
+
+/** The completion command draft; never submitted by the panel. */
+export function archiveDraft(name: string): string {
+  return `/openspec-archive-change ${name}`
 }
 
 /** The repair a card status offers; a click only fills a draft. */
@@ -1568,19 +1566,15 @@ export class AbsentItemError extends Error {}
 export type BindingNotice =
   | { readonly kind: 'confirmed'; readonly sessionId: string }
   | { readonly kind: 'rebound'; readonly sessionId: string }
-  | {
-      readonly kind: 'advanced'
-      readonly sessionId: string
-      readonly workspace: string
-      readonly version: number
-    }
   | { readonly kind: 'lost'; readonly sessionId: string; readonly message: string }
-  /** A write this page saw: views of its workspace (or of one session) are stale. */
+  /** A newer workspace version was observed: views of its workspace are stale. */
   | {
       readonly kind: 'invalidated'
       readonly sessionId: string
       readonly workspace?: string
       readonly version?: number
+      /** The list that already holds the new rows; other views still refresh. */
+      readonly origin?: object
     }
   /** One active row's progress was confirmed by another view of this workspace. */
   | {
@@ -1604,6 +1598,27 @@ export function onBindingNotice(listener: (notice: BindingNotice) => void): () =
 
 function notifyBinding(notice: BindingNotice): void {
   for (const listener of [...bindingListeners]) listener(notice)
+}
+
+/**
+ * Announce a newer workspace version. Mounted views join that version without
+ * forcing another Host reconcile; the originating list may ignore the notice
+ * when it already adopted the new rows incrementally.
+ */
+export function notifyVersionAdvanced(
+  sessionId: string,
+  workspace: string,
+  version: number,
+  origin?: object,
+): void {
+  invalidateWorkspaceReads(workspace, version)
+  notifyBinding({
+    kind: 'invalidated',
+    sessionId,
+    workspace,
+    version,
+    ...(origin === undefined ? {} : { origin }),
+  })
 }
 
 /** Ask mounted list views of one workspace to refresh one affected active row. */
@@ -1766,10 +1781,10 @@ export function confirmedSnapshot<T>(sessionId: string, view: ReadView): T | und
 }
 
 /**
- * Drop every page-memory value of one workspace after this page archived a
- * change there, so a later mount cannot paint the pre-archive rows. The known
- * version advances only to the version the Host reported: inventing one would
- * make every later reply look obsolete.
+ * Drop every page-memory value of one workspace when any read sees a newer Host
+ * version, so no later mount paints superseded rows. The known version advances
+ * only to the version the Host reported: inventing one would make every later
+ * reply look obsolete.
  */
 export function invalidateWorkspaceReads(workspace: string, version?: number): void {
   const prefix = `${workspace}\u0000`
@@ -1904,23 +1919,12 @@ function applyBinding(
 }
 
 /**
- * The session's current root no longer matches the binding this panel painted
- * (the Host refused a write for another workspace): drop the permission and
- * every mounted view before the next read confirms the real root.
- */
-export function rebindSession(sessionId: string): void {
-  bindingGenerations.set(sessionId, bindingGeneration(sessionId) + 1)
-  sessionBindings.delete(sessionId)
-  notifyBinding({ kind: 'rebound', sessionId })
-}
-
-/**
  * One panel read. The Host returns `{ error }` for every failure, exactly like
  * the change-list route, so the message reaches the panel unchanged.
  * A response that carries the Host-issued workspace identity records it and the
  * value under that identity; a path or session id never establishes either.
  * A response that belongs to a binding this page already left is discarded, and
- * one older than a write this page saw is read again instead of painted.
+ * one older than a newer workspace version this page saw is read again.
  */
 async function request<T>(
   sessionId: string,
@@ -1933,6 +1937,8 @@ async function request<T>(
   decode: (body: Record<string, unknown>) => T | undefined,
   store = true,
   stale?: { readonly version: number; readonly count: number },
+  announce = true,
+  origin?: object,
 ): Promise<T> {
   const generation = bindingGeneration(sessionId)
   // Only a connection that holds this session may grant paint permission; a
@@ -1983,13 +1989,28 @@ async function request<T>(
         `${failure}: the Host kept returning an older workspace version than this page already saw.`,
       )
     }
-    return request(sessionId, view, item, archived, path, failure, notUnderstood, decode, store, {
-      version,
-      count: (stale?.count ?? 0) + 1,
-    })
+    return request(
+      sessionId,
+      view,
+      item,
+      archived,
+      path,
+      failure,
+      notUnderstood,
+      decode,
+      store,
+      { version, count: (stale?.count ?? 0) + 1 },
+      announce,
+      origin,
+    )
   }
   if (version !== undefined && (knownVersion === undefined || version > knownVersion)) {
     workspaceVersions.set(workspace, version)
+    if (knownVersion !== undefined) {
+      if (announce || origin !== undefined) {
+        notifyVersionAdvanced(sessionId, workspace, version, origin)
+      } else invalidateWorkspaceReads(workspace, version)
+    }
   }
   if (store) lastReads.set(readKey(workspace, view, item, archived), value)
   return value
@@ -2410,6 +2431,7 @@ export async function requestActiveRow(
   sessionId: string,
   name: string,
   fresh: ReadFreshness = false,
+  origin?: object,
 ): Promise<ActiveRowResponse> {
   return request(
     sessionId,
@@ -2421,6 +2443,9 @@ export async function requestActiveRow(
     'The OpenSpec change row response was not understood.',
     decodeActiveRow,
     false,
+    undefined,
+    false,
+    origin,
   )
 }
 
@@ -2539,80 +2564,4 @@ export async function requestCapabilityRest(
 export function decodePendingReads(value: unknown): string[] {
   if (!Array.isArray(value)) return []
   return value.filter((entry): entry is string => typeof entry === 'string')
-}
-
-/**
- * Archive one completed change. The preceding click is the user's
- * authorization; the Host verifies it and runs the CLI. The body also names the
- * workspace whose card the click came from, so a click on a card painted from a
- * root the session has since left is refused instead of archiving a same-named
- * change elsewhere. Returns the archived name the CLI reports when the Host
- * could identify the new row, and the real workspace version the write produced
- * so this page neither invents one nor overwrites the pre-archive rows.
- */
-export async function requestArchive(
-  sessionId: string,
-  name: string,
-  workspace?: string,
-): Promise<{ readonly name?: string; readonly version?: number }> {
-  const generation = bindingGeneration(sessionId)
-  const response = await fetch(ARCHIVE_PATH, {
-    method: 'POST',
-    headers: { accept: 'application/json', 'content-type': 'application/json' },
-    credentials: 'same-origin',
-    body: JSON.stringify({
-      session: sessionId,
-      name,
-      ...(workspace === undefined ? {} : { workspace }),
-    }),
-  })
-  const body: unknown = await response.json().catch(() => undefined)
-  if (!response.ok) {
-    const record = isRecord(body) ? body : undefined
-    const error =
-      record !== undefined && typeof record.error === 'string' ? record.error : undefined
-    const message = error ?? `The OpenSpec archive request failed (${String(response.status)}).`
-    if (response.status === 400 && isSessionLoss(message, record)) {
-      if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message)
-      loseBinding(sessionId, message)
-      throw new SessionLostError(message)
-    }
-    if (isRootLoss(message, record)) {
-      if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message)
-      loseBinding(sessionId, message)
-      throw new SessionLostError(message)
-    }
-    if (record?.code === 'workspace') {
-      // The card belongs to a root the session already left: this page painted
-      // a stale binding, and every view of it must clear before the next read.
-      if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message)
-      rebindSession(sessionId)
-      throw new StaleBindingError(message)
-    }
-    if (response.status === 409 && record?.code === 'absent') {
-      if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message)
-      throw new AbsentItemError(message)
-    }
-    throw new Error(message)
-  }
-  if (!isRecord(body) || body.ok !== true) {
-    throw new Error('The OpenSpec archive response was not understood.')
-  }
-  const version = integer(body.version)
-  // The write advanced the workspace version for every session: this page's
-  // snapshots of that workspace must not paint the pre-archive rows again, and
-  // every mounted view of that workspace must re-read its own data.
-  const affected = workspace ?? workspaceOf(sessionId)
-  if (affected !== undefined) invalidateWorkspaceReads(affected, version)
-  notifyBinding({
-    kind: 'invalidated',
-    sessionId,
-    ...(affected === undefined ? {} : { workspace: affected }),
-    ...(version === undefined ? {} : { version }),
-  })
-  if (body.name === undefined) return version === undefined ? {} : { version }
-  if (typeof body.name !== 'string' || body.name === '') {
-    throw new Error('The OpenSpec archive response was not understood.')
-  }
-  return version === undefined ? { name: body.name } : { name: body.name, version }
 }

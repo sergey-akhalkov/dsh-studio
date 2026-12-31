@@ -4,6 +4,8 @@ import { type ProcessResult } from './process.js';
 import { type OpenSpecRuntimeManager, type RuntimeSelection } from './runtime.js';
 /** The six official upstream workflow skills this plugin exposes. */
 export declare const OPENSPEC_SKILL_NAMES: readonly ['openspec-explore', 'openspec-propose', 'openspec-apply-change', 'openspec-update-change', 'openspec-sync-specs', 'openspec-archive-change'];
+/** Read the archive completion guidance from the packaged asset. */
+export declare function loadArchiveGuidance(): string;
 type ProcessRunner = (executable: string, args: readonly string[], options: {
     cwd?: string;
     env?: NodeJS.ProcessEnv;
@@ -20,6 +22,7 @@ export declare class OpenSpecSkills {
     private readonly abort;
     private readonly cacheDir;
     private readonly guidance;
+    private readonly archiveGuidance;
     private readonly exploreGuidance;
     private readonly updateGuidance;
     private readonly reviewers;

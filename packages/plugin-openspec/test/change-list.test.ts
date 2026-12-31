@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join, sep } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { readWorkspaceChangeHeader } from '../src/host/change-detail.ts'
+import * as changeListModule from '../src/host/change-list.ts'
 import {
   changePhase,
   commitFor,
@@ -16,11 +17,10 @@ import {
   NO_LOCAL_ROOT_MESSAGE,
   proposalWhy,
   readGitLog,
-  archiveWorkspaceChange as runArchiveWorkspaceChange,
   listWorkspaceChanges as runListWorkspaceChanges,
   TIMEOUT_MESSAGE,
 } from '../src/host/change-list.ts'
-import { invalidateOpenSpecCli, withOpenSpecCli } from '../src/host/cli-context.ts'
+import { withOpenSpecCli } from '../src/host/cli-context.ts'
 import type { DeliveryFact } from '../src/host/delivery-record.ts'
 import { CHANGES_ROUTE, registerChangeRoute, SPECS_ROUTE } from '../src/host/index.ts'
 import { ReviewGate } from '../src/host/review-gate.ts'
@@ -36,9 +36,6 @@ const SELECTION = {
 
 const listWorkspaceChanges = (...args: Parameters<typeof runListWorkspaceChanges>) =>
   withOpenSpecCli(SELECTION, () => runListWorkspaceChanges(...args))
-
-const archiveWorkspaceChange = (workspace: string, name: string) =>
-  withOpenSpecCli(SELECTION, () => runArchiveWorkspaceChange(workspace, name))
 
 const PASS_REVIEW = {
   canonical: { state: 'pass' as const, reason: 'current independent review PASS' },
@@ -990,7 +987,7 @@ function routeHarness(
       return services[name]
     },
   }
-  registerChangeRoute(ctx as never, testRuntime(), undefined, reviewGate)
+  registerChangeRoute(ctx as never, testRuntime(), reviewGate)
   const routeOf = (path: string): FetchRoute => {
     const registered = routes.get(path)
     if (registered === undefined) throw new Error(`route ${path} not registered`)
@@ -2608,40 +2605,10 @@ describe('change list route', () => {
   })
 })
 
-describe('archive runner', () => {
-  it('runs one bounded archive command and resolves on success', async () => {
-    const cwd = workspace(true)
-    const children = spawnQueue()
-    const pending = archiveWorkspaceChange(cwd, 'add-auth')
-    complete(children[0], 0, 'archived\n')
-    await expect(pending).resolves.toBeUndefined()
-    const call = spawnMock.mock.calls[0]
-    expect(call?.[0]).toBe(process.execPath)
-    expect(call?.[2]).toMatchObject({ cwd })
-    const commandline = ((call?.[1] as string[] | undefined) ?? []).join(' ')
-    expect(commandline).toContain('archive')
-    expect(commandline).toContain('add-auth')
-    expect(commandline).toContain('--yes')
-  })
-
-  it('keeps an in-flight archive on its acquired executable after the selection changes', async () => {
-    const cwd = workspace(true)
-    const children = spawnQueue()
-    const pending = archiveWorkspaceChange(cwd, 'add-auth')
-    expect(spawnMock).toHaveBeenCalledTimes(1)
-    expect(spawnMock.mock.calls[0]?.[0]).toBe(process.execPath)
-    invalidateOpenSpecCli()
-    complete(children[0], 0, 'archived\n')
-    await expect(pending).resolves.toBeUndefined()
-    expect(spawnMock).toHaveBeenCalledTimes(1)
-  })
-
-  it('refuses a percent-expansion name before spawning', async () => {
-    const cwd = workspace(true)
-    spawnQueue()
-    await expect(archiveWorkspaceChange(cwd, 'a%DSH_REVIEW_SUFFIX%')).rejects.toThrow(
-      /cannot be passed to the CLI safely/u,
-    )
-    expect(spawnMock).not.toHaveBeenCalled()
+describe('archive removal', () => {
+  it('does not export the direct archive runner or timeout constants', () => {
+    expect('archiveWorkspaceChange' in changeListModule).toBe(false)
+    expect('ARCHIVE_TIMEOUT_MS' in changeListModule).toBe(false)
+    expect('ARCHIVE_TIMEOUT_MESSAGE' in changeListModule).toBe(false)
   })
 })

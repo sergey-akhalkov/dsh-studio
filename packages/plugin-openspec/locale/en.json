@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "OpenSpec",
-    "description": "Private managed official OpenSpec standalone runtime with new-DSH-command exposure and recovery, automatic project-context guidance for the official Explore skill, and a read-only right-sidebar panel for the workspace's active and archived changes, capability specs, specification history and git provenance. Explore, Propose and Apply use the official OpenSpec skills, with literal composer drafts and observational runtime, context and workflow diagnostics. Specs stay in each workspace's own openspec/ root."
+    "description": "Private managed official OpenSpec standalone runtime with new-DSH-command exposure and recovery, automatic project-context guidance for the official Explore skill, and a read-only right-sidebar panel for the workspace's active and archived changes, capability specs, specification history and git provenance. Explore, Propose, Apply and Archive use the official OpenSpec skills, with literal composer drafts and observational runtime, context and workflow diagnostics; the panel never mutates project files. Specs stay in each workspace's own openspec/ root."
   }
 }

@@ -313,14 +313,14 @@ async function importClient() {
   return { client, panel }
 }
 
-async function renderMilestone(body: Response) {
+async function renderMilestone(body: Response, translate: (key: string) => string = t) {
   vi.useFakeTimers()
   vi.stubGlobal(
     'fetch',
     vi.fn(async () => body),
   )
   const { client } = await importClient()
-  const view = mount(client.OpenSpecLifeLine, { sessionId: 's1', t } as never)
+  const view = mount(client.OpenSpecLifeLine, { sessionId: 's1', t: translate } as never)
   view.render()
   await vi.advanceTimersByTimeAsync(0)
   view.render()
@@ -1334,6 +1334,74 @@ describe('OpenSpec life line component', () => {
     text = textOf(view.tree)
     expect(text).toContain('life.doneDoneStatus')
     expect(text).toContain('life.integrationStaleMergedStatus')
+    view.destroy()
+  })
+
+  it('shows neutral Done-Done copy for a historical two-PR archived record', async () => {
+    const copy = (key: string): string =>
+      key === 'life.doneDoneStatus'
+        ? 'Done-Done: implementation is merged, release is confirmed, specs synced and the change archived.'
+        : key
+    const historicalRecord = {
+      schema: 1,
+      planPr: {
+        url: 'https://github.com/o/r/pull/1',
+        state: 'merged',
+        mergeCommit: MERGED_SHA,
+      },
+      implementationPr: {
+        url: 'https://github.com/o/r/pull/2',
+        state: 'merged',
+        mergeCommit: 'abcdef0123456789abcdef0123456789abcdef02',
+      },
+      release: { state: 'released', version: 'v1.0.0' },
+      sync: true,
+    }
+    const view = await renderMilestone(
+      milestoneSnapshot({
+        completed: 12,
+        total: 12,
+        archived: true,
+        change: true,
+        delivery: { mode: 'record', record: historicalRecord, planMerge: 'current' },
+      }),
+      copy,
+    )
+    const text = textOf(view.tree)
+    expect(lifeMarksOf(view.tree)).toEqual(['done', 'done', 'done', 'done', 'done', 'done', 'done'])
+    expect(text).toContain('life.doneDone')
+    expect(text).toContain(
+      'Done-Done: implementation is merged, release is confirmed, specs synced and the change archived.',
+    )
+    expect(text).not.toMatch(/\b(?:two|three|2|3)\s+PRs?\b/iu)
+    expect(text).not.toContain('third PR')
+    expect(text).not.toContain('both PRs')
+    expect(historicalRecord).not.toHaveProperty('archivePr')
+    view.destroy()
+  })
+
+  it('names the archive command and third PR as the remaining step', async () => {
+    const copy = (key: string): string =>
+      key === 'life.archivePendingStatus'
+        ? 'Ready to finish: run /openspec-archive-change <name>; the third PR syncs specs, closes evidenced tasks and archives the change.'
+        : key
+    const view = await renderMilestone(
+      milestoneSnapshot({
+        plan: 'merged',
+        impl: 'merged',
+        completed: 12,
+        integration: 'pass',
+      }),
+      copy,
+    )
+    const text = textOf(view.tree)
+    expect(text).toContain(
+      'Ready to finish: run /openspec-archive-change <name>; the third PR syncs specs, closes evidenced tasks and archives the change.',
+    )
+    expect(text).toContain('/openspec-archive-change <name>')
+    expect(text).toContain('third PR')
+    expect(text).not.toContain('Archive is available')
+    expect(text).not.toContain('panel Archive')
     view.destroy()
   })
 

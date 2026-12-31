@@ -30,10 +30,15 @@ const GUIDANCE_SKILLS = new Set([
     UPDATE_SKILL,
 ]);
 const EXPLORE_SKILL = 'openspec-explore';
+const ARCHIVE_SKILL = 'openspec-archive-change';
 const ASSET_CANDIDATES = {
     delivery: [
         new URL('../assets/guidance/delivery-guidance.md', import.meta.url),
         new URL('../../assets/guidance/delivery-guidance.md', import.meta.url),
+    ],
+    archive: [
+        new URL('../assets/guidance/archive-guidance.md', import.meta.url),
+        new URL('../../assets/guidance/archive-guidance.md', import.meta.url),
     ],
     update: [
         new URL('../assets/guidance/update-polish.md', import.meta.url),
@@ -58,6 +63,10 @@ function readGuidance(asset) {
         throw new Error(`${PROVIDER_NAME}: guidance asset ${asset.label} is empty`);
     }
     return text;
+}
+/** Read the archive completion guidance from the packaged asset. */
+export function loadArchiveGuidance() {
+    return readGuidance({ key: 'archive', label: 'archive-guidance.md' });
 }
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -210,6 +219,7 @@ export class OpenSpecSkills {
     abort = new AbortController();
     cacheDir;
     guidance;
+    archiveGuidance;
     exploreGuidance;
     updateGuidance;
     reviewers;
@@ -221,6 +231,7 @@ export class OpenSpecSkills {
         this.reviewers = options.reviewers ?? (() => ({}));
         this.runner = options.runner ?? runProcess;
         this.guidance = readGuidance({ key: 'delivery', label: 'delivery-guidance.md' });
+        this.archiveGuidance = loadArchiveGuidance();
         this.exploreGuidance = loadExploreContextGuidance();
         this.updateGuidance = readGuidance({ key: 'update', label: 'update-polish.md' });
         this.catalog = loadCachedCatalog(options.cacheDir);
@@ -301,7 +312,7 @@ export class OpenSpecSkills {
                     },
                     content: `${stripFrontmatter(raw)}${GUIDANCE_SKILLS.has(skill.name)
                         ? `\n\n${this.guidance}\n${formatReviewerRouting(this.reviewers())}`
-                        : ''}${skill.name === EXPLORE_SKILL ? `\n\n${this.exploreGuidance}` : ''}${skill.name === UPDATE_SKILL ? `\n\n${this.updateGuidance}` : ''}${adapterNote(catalog.version)}`,
+                        : ''}${skill.name === EXPLORE_SKILL ? `\n\n${this.exploreGuidance}` : ''}${skill.name === UPDATE_SKILL ? `\n\n${this.updateGuidance}` : ''}${skill.name === ARCHIVE_SKILL ? `\n\n${this.archiveGuidance}` : ''}${adapterNote(catalog.version)}`,
                 };
             },
         };

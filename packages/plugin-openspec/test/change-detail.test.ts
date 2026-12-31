@@ -3,6 +3,7 @@ import {
   mkdirSync,
   mkdtempSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -31,7 +32,6 @@ import {
 } from '../src/host/change-list.ts'
 import { withOpenSpecCli } from '../src/host/cli-context.ts'
 import {
-  ARCHIVE_ROUTE,
   CHANGE_DETAIL_ROUTE,
   CHANGES_ROUTE,
   canonicalWorkspace,
@@ -39,6 +39,7 @@ import {
   SPECS_ROUTE,
   workspaceIdentity,
 } from '../src/host/index.ts'
+import { ReviewGate } from '../src/host/review-gate.ts'
 import { WORKSPACE_READ_ENTRIES_MAX, WorkspaceReads } from '../src/host/workspace-reads.ts'
 import { testRuntime, withoutRuntimeMetadata } from './helpers/runtime.ts'
 
@@ -1686,7 +1687,10 @@ interface RouteHarness {
 }
 
 /** A desktop shell host has `connection.fetch` but no `webServer` service. */
-function routeHarness(workspaces: ReadonlyMap<string, string>): RouteHarness {
+function routeHarness(
+  workspaces: ReadonlyMap<string, string>,
+  reviewGate?: ReviewGate,
+): RouteHarness {
   const routes = new Map<string, FetchRoute>()
   const removedServiceReads: string[] = []
   const services: Record<string, unknown> = {
@@ -1731,7 +1735,7 @@ function routeHarness(workspaces: ReadonlyMap<string, string>): RouteHarness {
       return callback()
     },
   }
-  registerChangeRoute(ctx as never, testRuntime())
+  registerChangeRoute(ctx as never, testRuntime(), reviewGate)
   return {
     routes,
     removedServiceReads,
@@ -1810,22 +1814,12 @@ function spawnQueue(): FakeChild[] {
 }
 
 describe('openspec read routes', () => {
-  it('registers the three exact GET routes and the archive POST on the desktop shell carrier', () => {
+  it('registers the three exact read routes on the desktop shell carrier', () => {
     const harness = routeHarness(new Map())
-    expect([...harness.routes.keys()]).toEqual([
-      CHANGES_ROUTE,
-      CHANGE_DETAIL_ROUTE,
-      SPECS_ROUTE,
-      ARCHIVE_ROUTE,
-    ])
+    expect([...harness.routes.keys()]).toEqual([CHANGES_ROUTE, CHANGE_DETAIL_ROUTE, SPECS_ROUTE])
     for (const route of harness.routes.values()) {
       expect(route).toMatchObject({
-        methods:
-          route.path === ARCHIVE_ROUTE
-            ? ['POST']
-            : route.path === CHANGES_ROUTE
-              ? ['GET', 'POST']
-              : ['GET'],
+        methods: route.path === CHANGES_ROUTE ? ['GET', 'POST'] : ['GET'],
         requestBody: 'buffered',
       })
     }
@@ -4089,16 +4083,10 @@ describe('openspec read routes', () => {
       CHANGES_ROUTE,
       CHANGE_DETAIL_ROUTE,
       SPECS_ROUTE,
-      ARCHIVE_ROUTE,
     ])
     for (const route of registered) {
       expect(route).toMatchObject({
-        methods:
-          route.path === ARCHIVE_ROUTE
-            ? ['POST']
-            : route.path === CHANGES_ROUTE
-              ? ['GET', 'POST']
-              : ['GET'],
+        methods: route.path === CHANGES_ROUTE ? ['GET', 'POST'] : ['GET'],
         requestBody: 'buffered',
       })
     }
@@ -4133,7 +4121,7 @@ describe('openspec read routes', () => {
       },
     }
     registerChangeRoute(ctx as never, testRuntime())
-    expect(registered).toEqual([CHANGES_ROUTE, CHANGE_DETAIL_ROUTE, SPECS_ROUTE, ARCHIVE_ROUTE])
+    expect(registered).toEqual([CHANGES_ROUTE, CHANGE_DETAIL_ROUTE, SPECS_ROUTE])
     expect(injectCalled).toBe(false)
   })
 
@@ -4337,6 +4325,170 @@ describe('spec-review regressions', () => {
     expect(children).toHaveLength(3)
   })
 
+  it('drops warmed archive and spec caches when a row check finds the change archived', async () => {
+    const cwd = workspace()
+    writeChange(cwd, 'add-auth', {
+      proposal: '# Why\n\nActive.\n',
+      specs: { beta: '# Delta\n\n### Requirement: Beta\n\nText.\n' },
+    })
+    writeSpec(cwd, 'alpha', '# Alpha\n\n## Purpose\n\nShows it.\n')
+    writeChange(
+      cwd,
+      '2026-10-01-alpha-old',
+      {
+        proposal: '# Old.\n',
+        specs: { alpha: '# Delta\n\n### Requirement: Alpha\n\nOld.\n' },
+      },
+      true,
+    )
+    let archived = false
+    let synced = false
+    let activeListCalls = 0
+    let cliCalls = 0
+    autoCli((args) => {
+      cliCalls += 1
+      const command = commandOf(args)
+      if (command[0] === 'list' && command[1] === '--all' && command[2] === '--json') {
+        return {
+          stdout: listOutput(
+            cwd,
+            archived
+              ? [
+                  {
+                    name: '2026-11-11-add-auth',
+                    completedTasks: 1,
+                    totalTasks: 1,
+                    status: 'complete',
+                    archived: true,
+                  },
+                  {
+                    name: '2026-10-01-alpha-old',
+                    completedTasks: 5,
+                    totalTasks: 5,
+                    status: 'complete',
+                    archived: true,
+                  },
+                ]
+              : [
+                  { name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' },
+                  {
+                    name: '2026-10-01-alpha-old',
+                    completedTasks: 5,
+                    totalTasks: 5,
+                    status: 'complete',
+                    archived: true,
+                  },
+                ],
+          ),
+        }
+      }
+      if (command[0] === 'list' && command[1] === '--specs' && command[2] === '--json') {
+        return {
+          stdout: specsOutput(
+            cwd,
+            synced
+              ? [
+                  { id: 'alpha', requirementCount: 1 },
+                  { id: 'beta', requirementCount: 1 },
+                ]
+              : [{ id: 'alpha', requirementCount: 1 }],
+          ),
+        }
+      }
+      if (command[0] === 'list' && command[1] === '--json') {
+        activeListCalls += 1
+        return {
+          stdout: listOutput(
+            cwd,
+            archived
+              ? []
+              : [{ name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' }],
+          ),
+        }
+      }
+      return undefined
+    })
+    const gate = new ReviewGate({
+      workspaceOf: () => cwd,
+      changesOf: () => ['add-auth'],
+      evaluateCanonical: async () => ({ state: 'pending', reason: 'review pending' }),
+    })
+    const harness = routeHarness(
+      new Map([
+        ['s1', cwd],
+        ['s2', cwd],
+      ]),
+      gate,
+    )
+    const warm = await harness.request(SPECS_ROUTE, '?session=s1')
+    expect(warm.status).toBe(200)
+    const warmBody = (await warm.json()) as {
+      capabilities: Array<{ id: string; lastChange: { name: string } | null }>
+      version: number
+    }
+    expect(warmBody.version).toBe(0)
+    expect(warmBody.capabilities.map((row) => row.id)).toEqual(['alpha'])
+    expect(warmBody.capabilities[0]?.lastChange?.name).toBe('2026-10-01-alpha-old')
+
+    // External archive + spec sync: the change folder moves and beta is synced.
+    archived = true
+    synced = true
+    renameSync(
+      join(cwd, 'openspec', 'changes', 'add-auth'),
+      join(cwd, 'openspec', 'changes', 'archive', '2026-11-11-add-auth'),
+    )
+    writeSpec(cwd, 'beta', '# Beta\n\n## Purpose\n\nSynced.\n')
+    const token = encodeURIComponent('openspec/changes/add-auth@absent:v1')
+    const row = await harness.request(
+      CHANGES_ROUTE,
+      `?session=s1&row=add-auth&fresh=1&version=0&observe=${token}`,
+    )
+    expect(row.status).toBe(200)
+    const rowBody = (await row.json()) as { row: null; removed?: boolean; version: number }
+    expect(rowBody.row).toBeNull()
+    expect(rowBody.version).toBe(2)
+    // Joining the current version must not expose the old v0 capability or producer caches.
+    const specs = await harness.request(SPECS_ROUTE, '?session=s1')
+    expect(specs.status).toBe(200)
+    const specsBody = (await specs.json()) as {
+      capabilities: Array<{ id: string; lastChange: { name: string } | null }>
+      version: number
+    }
+    expect(specsBody.version).toBe(2)
+    expect(specsBody.capabilities.map((row) => row.id)).toEqual(['alpha', 'beta'])
+    expect(specsBody.capabilities.find((row) => row.id === 'beta')?.lastChange?.name).toBe(
+      '2026-11-11-add-auth',
+    )
+    expect(specsBody.capabilities.find((row) => row.id === 'alpha')?.lastChange?.name).toBe(
+      '2026-10-01-alpha-old',
+    )
+    const archive = await harness.request(CHANGES_ROUTE, '?session=s1&archive=1')
+    expect(archive.status).toBe(200)
+    const archiveBody = (await archive.json()) as {
+      archived: Array<{ name: string }>
+      version: number
+    }
+    expect(archiveBody.version).toBe(2)
+    expect(archiveBody.archived.map((row) => row.name)).toEqual([
+      '2026-11-11-add-auth',
+      '2026-10-01-alpha-old',
+    ])
+    expect(activeListCalls).toBe(2)
+    const callsAfterWarm = cliCalls
+    const duplicate = await harness.request(
+      CHANGES_ROUTE,
+      `?session=s2&row=add-auth&fresh=1&version=2&observe=${token}`,
+    )
+    expect(duplicate.status).toBe(200)
+    await expect(duplicate.json()).resolves.toMatchObject({ row: null, version: 2 })
+    const joined = await harness.request(CHANGES_ROUTE, '?session=s2&row=add-auth')
+    expect(joined.status).toBe(200)
+    await expect(joined.json()).resolves.toMatchObject({ row: null, version: 2 })
+    expect(activeListCalls).toBe(2)
+    expect(cliCalls).toBe(callsAfterWarm)
+    gate.dispose()
+  })
+
   it('re-reads current state when an old workspace-state read finishes last', async () => {
     const cwd = workspace()
     const reads = new WorkspaceReads()
@@ -4474,25 +4626,6 @@ describe('spec-review regressions', () => {
     const progressBody = (await (await progress).json()) as { progress: { completedTasks: number } }
     expect(progressBody.progress.completedTasks).toBe(2)
     expect((await (await list).json()) as { version: number }).toMatchObject({ version: 1 })
-  })
-
-  it('returns the root loss marker from an archive POST without running the CLI', async () => {
-    const cwd = workspace(false)
-    const harness = routeHarness(new Map([['s1', cwd]]))
-    const route = harness.routes.get(ARCHIVE_ROUTE)
-    if (route === undefined) throw new Error('archive route not registered')
-    const response = await withoutRuntimeMetadata(
-      route.fetch(
-        new Request(`http://localhost${ARCHIVE_ROUTE}`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ session: 's1', name: 'add-auth' }),
-        }),
-      ),
-    )
-    expect(response.status).toBe(500)
-    await expect(response.json()).resolves.toEqual({ error: NO_LOCAL_ROOT_MESSAGE, code: 'root' })
-    expect(spawnMock).not.toHaveBeenCalled()
   })
 
   it('updates a saved delta text, capabilities and requirement counts on the affected row only', async () => {

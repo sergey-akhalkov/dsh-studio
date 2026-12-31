@@ -6,10 +6,6 @@ import { currentOpenSpecCli } from './cli-context.js';
 import { readDeliveryFact } from './delivery-record.js';
 /** Time one `openspec list` call may take before its process tree is killed. */
 export const LIST_TIMEOUT_MS = 60_000;
-/** Time one `openspec archive` call may take before its process tree is killed. */
-export const ARCHIVE_TIMEOUT_MS = 120_000;
-/** The archive CLI call exceeded its bound. */
-export const ARCHIVE_TIMEOUT_MESSAGE = `\`openspec archive\` did not finish within ${String(ARCHIVE_TIMEOUT_MS / 1000)} seconds.`;
 /** Time one `git log` call may take before it is killed. */
 export const GIT_TIMEOUT_MS = 5_000;
 /** Largest `git log` output a read accepts. */
@@ -254,35 +250,6 @@ export async function runOpenSpecJson(workspace, args, label, rootOf = reportedR
         throw new Error(MALFORMED_MESSAGE);
     requireRoot(parsed, workspace, rootOf);
     return parsed;
-}
-/**
- * Archive one completed change through the documented CLI. The name is a
- * validated CLI-reported change name and travels as one quoted argument; no
- * shell command is built from request text.
- * @param workspace - absolute session working directory.
- * @param name - a change name the CLI reported for this workspace.
- * @throws a readable error for a missing CLI, no local root, a timeout, or a failed archive.
- */
-export async function archiveWorkspaceChange(workspace, name) {
-    const selection = currentOpenSpecCli();
-    // cmd.exe expands `%VAR%` even inside quotes, so a CLI-reported name that is
-    // not a plain slug must be refused before it reaches the shell.
-    requireSafeCliName(name, 'change');
-    let isDirectory = false;
-    try {
-        isDirectory = statSync(join(workspace, 'openspec')).isDirectory();
-    }
-    catch {
-        isDirectory = false;
-    }
-    if (!isDirectory)
-        throw new Error(NO_LOCAL_ROOT_MESSAGE);
-    if (selection === undefined)
-        throw new Error(MISSING_CLI_MESSAGE);
-    await runCli(workspace, ['archive', name, '--yes'], 'archive', {
-        ms: ARCHIVE_TIMEOUT_MS,
-        message: ARCHIVE_TIMEOUT_MESSAGE,
-    }, selection.executable);
 }
 function isMissing(error) {
     const code = error?.code;
