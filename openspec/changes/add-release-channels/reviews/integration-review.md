@@ -33,3 +33,12 @@ Generated outputs were refreshed with `DSH_SKIP_UPDATE=1 pnpm gen` after `DSH_SK
 ## Branch refresh
 
 `git fetch origin main` confirmed `origin/main` is `f6a5a59c6`; `git merge --no-edit origin/main` reported already up to date. Branch `implement-release-channels` was pushed at commit `11278c2d1` for the final integration review; no code or base change occurred after the full gate.
+
+## Integration review
+
+- **Reviewer**: Codex (`subagent_codex`), fresh independent read-only sessions
+- **Preferred reviewer**: Codex (`subagent_codex`); **actual reviewer**: Codex (`subagent_codex`); no fallback
+- **Round 1**: reviewed `11278c2d1`; one must-fix bookkeeping finding (task 5.5 unchecked in the reviewed commit) — closed in `6247d8b21`.
+- **Round 2**: reviewed `6247d8b21`; **PASS**. No must-fix or optional findings.
+
+Round 2 met/gap matrix: `daily-release` — met; `hindsight-memory` — met; `portable-setup` — met; `openspec-delivery-flow` — met; `working-contract-fallback` — met; review/gate/tasks — met after task 5.5 closure (only 5.6–5.8 remained at review time). The reviewer confirmed that after the full gate only two bookkeeping lines changed, so the recorded full-gate results remain valid. No code, base, merge or comparison-evidence change occurred after the gate. No visible UI behavior and no GIF.
