@@ -93,6 +93,16 @@ Release preparation SHALL derive the source version from committed `HEAD`, not f
 - **WHEN** the working tree carries a version different from committed `HEAD` and from the requested target
 - **THEN** preparation refuses before writing any file
 
+#### Scenario: Stable retry after failure
+
+- **WHEN** stable preparation fails during generation or the gate after writing target versions and the same command with the same source RC is rerun
+- **THEN** preparation skips the first-attempt pre-bump check, validates the transition from `HEAD`, regenerates, rechecks content equivalence and succeeds
+
+#### Scenario: Change between stable attempts refused
+
+- **WHEN** a vendored runtime file or unrelated lockfile content changes between two stable preparation attempts
+- **THEN** the successful-generation equivalence check against the transformed RC tag tree refuses the stable promotion
+
 ### Requirement: Owner-requested stable release
 
 A stable `X.Y.Z` release SHALL be published only on an explicit owner request naming the stable version and a published same-base RC tag. Its tree SHALL equal the RC tag tree after applying the deterministic version transforms, except for release notes; unrelated lockfile content or vendored runtime changes MUST NOT pass.
@@ -119,7 +129,7 @@ A stable `X.Y.Z` release SHALL be published only on an explicit owner request na
 
 #### Scenario: Changed product content refused
 
-- **WHEN** the tree differs from the named published RC tag outside release notes before the bump or outside the deterministic version transforms after it
+- **WHEN** the tree differs from the named published RC tag outside release notes on the first attempt before the bump or outside the deterministic version transforms after generation
 - **THEN** stable preparation refuses to publish that content as stable
 
 #### Scenario: Changed DSH pin refused
