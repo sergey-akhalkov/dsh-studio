@@ -50,7 +50,7 @@ describe('always-on change-delegation pointer budget', () => {
   })
 
   it('keeps delivery and explore guidance within budget with capture and reviewer rules', () => {
-    expect(Buffer.byteLength(delivery, 'utf8')).toBeLessThanOrEqual(11264)
+    expect(Buffer.byteLength(delivery, 'utf8')).toBeLessThanOrEqual(11776)
     expect(Buffer.byteLength(explore, 'utf8')).toBeLessThanOrEqual(20480)
     expect(delivery).not.toContain('\r')
     expect(explore).not.toContain('\r')
@@ -73,6 +73,9 @@ describe('always-on change-delegation pointer budget', () => {
     expect(delivery).not.toContain('records-only')
     expect(delivery).not.toContain('Apply/Archive')
     expect(delivery).toContain('Done-Done')
+    expect(delivery).toContain("project's documented release policy")
+    expect(delivery).toContain('do not count as delivery release')
+    expect(delivery).not.toContain('never merge/auto-merge/release/direct-push')
     expect(explore).toContain('Capture hands off to Propose')
     expect(explore).toContain('references/create-change.md')
     expect(Buffer.byteLength(archive, 'utf8')).toBeLessThanOrEqual(4096)
@@ -95,5 +98,7 @@ describe('always-on change-delegation pointer budget', () => {
     expect(archiveText).toContain('owner merges')
     expect(archiveText).toContain('resume')
     expect(archiveText).toContain('reopen')
+    expect(archiveText).toContain("project's documented release policy")
+    expect(archiveText).toContain('owner-requested stable releases remain owner-owned')
   })
 })
