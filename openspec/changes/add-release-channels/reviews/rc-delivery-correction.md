@@ -22,6 +22,7 @@ Reviewed `e20092bd9`. One must-fix finding: RC→RC computed the next number onl
 - `DSH_SKIP_UPDATE=1 pnpm exec vitest run scripts/test/release-prepare.test.ts`: 39 tests passed after the final boundary fix.
 - `DSH_SKIP_UPDATE=1 pnpm exec vitest run` for rulebook, skill-provider, budget and working-principles tests: 58 tests passed.
 - `DSH_SKIP_UPDATE=1 pnpm validate:repo`: 2479 files scanned, AGENTS.md 15026/16000 bytes, no problems.
+- `DSH_SKIP_UPDATE=1 pnpm verify:changed`: 73 test files passed; 1411 tests passed, 3 skipped.
 - `openspec validate add-release-channels --strict`: valid.
 
 ## Follow-up plan review: archive/stable ordering
