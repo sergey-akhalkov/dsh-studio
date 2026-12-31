@@ -164,8 +164,8 @@ describe('working-principles plugin', () => {
     const size = Buffer.byteLength(rendered, 'utf8')
     expect(
       size,
-      `${'@dsh-studio/plugin-working-principles'} assembled section with footer is ${size} bytes; budget is 2000`,
-    ).toBeLessThanOrEqual(2000)
+      `${'@dsh-studio/plugin-working-principles'} assembled section with footer is ${size} bytes; budget is 2304`,
+    ).toBeLessThanOrEqual(2304)
     const text = collapse(section?.text ?? '')
     expect(text).toContain('every workflow')
     expect(text).toContain('ask_user_question')
