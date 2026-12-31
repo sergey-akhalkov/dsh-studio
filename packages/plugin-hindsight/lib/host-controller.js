@@ -107,6 +107,7 @@ export class HindsightHostController {
     runtimeManager;
     backupTimer;
     backupTimerKey;
+    durableReadyValue;
     disposers = [];
     diagnostics;
     log;
@@ -185,6 +186,12 @@ export class HindsightHostController {
         }
         return this.clusterWasObserved || this.clusterMarker !== undefined;
     }
+    syncCapabilityDurableReady(ready) {
+        if (this.durableReadyValue === ready)
+            return;
+        this.durableReadyValue = ready;
+        this.clusterService()?.setCapabilityDurableReady?.(MEMORY_CAPABILITY, ready);
+    }
     localNodeId() {
         const cluster = this.clusterService();
         try {
@@ -206,20 +213,26 @@ export class HindsightHostController {
         }
         return this.clusterMarker?.clusterId ?? 'cluster';
     }
-    async ensureRuntimeDirectory(mode) {
+    async ensureRuntimeDirectory(mode, settingsOverride) {
         let manager = this.runtimeManager;
         if (manager === undefined) {
             manager = new RuntimeManager({ rootDir: this.runtimeRoot });
             this.runtimeManager = manager;
         }
+        const verificationEnv = await this.runtimeEnvironment(settingsOverride);
         const current = manager.currentGeneration();
+        const emergency = this.clusterService()?.status().owners?.[MEMORY_CAPABILITY]?.mode === 'emergency';
         let targetId;
-        if (current === null) {
-            targetId = (await manager.stageCandidate()).id;
+        if (emergency && current !== null) {
+            await manager.verifyGeneration(current);
+            targetId = current;
+        }
+        else if (current === null) {
+            targetId = (await manager.stageCandidate(undefined, { env: verificationEnv })).id;
         }
         else {
             try {
-                targetId = (await manager.stageCandidate()).id;
+                targetId = (await manager.stageCandidate(undefined, { env: verificationEnv })).id;
             }
             catch (error) {
                 if (error instanceof RuntimeError &&
@@ -379,6 +392,17 @@ export class HindsightHostController {
         if (kind === 'llm') {
             try {
                 const credentials = this.credentialsService();
+                if (typeof credentials?.resolve === 'function') {
+                    const resolved = await credentials.resolve(HINDSIGHT_LLM_CREDENTIAL_REF);
+                    if (typeof resolved === 'string' && resolved !== '')
+                        return resolved;
+                    if (typeof resolved === 'object' &&
+                        resolved !== null &&
+                        typeof resolved.value === 'string' &&
+                        resolved.value !== '') {
+                        return resolved.value;
+                    }
+                }
                 if (typeof credentials?.get === 'function') {
                     const value = await credentials.get(HINDSIGHT_LLM_CREDENTIAL_REF);
                     if (typeof value === 'string' && value !== '')
@@ -1257,6 +1281,30 @@ export class HindsightHostController {
         }
     }
     async initializeCluster(settings, expectedRevision, proof) {
+        let result;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+            result = await this.initializeClusterAttempt(settings, expectedRevision, proof);
+            if (result.status === 'ready' || !this.sameWriterGenerationChanged(result))
+                return result;
+        }
+        return (result ?? {
+            status: 'blocked',
+            code: 'runtime-unavailable',
+            reason: 'Host is stopping.',
+            created: false,
+            restored: false,
+        });
+    }
+    sameWriterGenerationChanged(result) {
+        if (result.status !== 'blocked')
+            return false;
+        const owner = this.currentOwner();
+        if (owner === null || owner.nodeId !== this.localNodeId() || !this.isOwnerNode())
+            return false;
+        return (result.code === 'ownership-lost' ||
+            /ownership generation changed|writer generation changed/u.test(result.reason ?? ''));
+    }
+    async initializeClusterAttempt(settings, expectedRevision, proof) {
         void expectedRevision;
         void proof;
         if (this.disposed) {
@@ -1302,7 +1350,7 @@ export class HindsightHostController {
         await this.refreshDeliveredSidecars();
         let runtimeDirectory;
         try {
-            runtimeDirectory = await this.ensureRuntimeDirectory('cluster');
+            runtimeDirectory = await this.ensureRuntimeDirectory('cluster', settings);
         }
         catch (error) {
             const reason = `Hindsight runtime activation failed: ${error instanceof Error ? error.message : 'unknown error'}`;
@@ -1446,7 +1494,7 @@ export class HindsightHostController {
         this.runtimeReady = false;
         let runtimeDirectory;
         try {
-            runtimeDirectory = await this.ensureRuntimeDirectory('cluster');
+            runtimeDirectory = await this.ensureRuntimeDirectory('cluster', settings);
         }
         catch (error) {
             const reason = `Hindsight runtime activation failed: ${error instanceof Error ? error.message : 'unknown error'}`;
@@ -1776,8 +1824,9 @@ export class HindsightHostController {
         }
         this.standaloneStarting = true;
         try {
-            const runtimeDirectory = await this.ensureRuntimeDirectory('standalone');
-            const runtimeEnv = await this.runtimeEnvironment(this.workflowSettingsStore?.get().settings);
+            const settings = this.workflowSettingsStore?.get().settings;
+            const runtimeDirectory = await this.ensureRuntimeDirectory('standalone', settings);
+            const runtimeEnv = await this.runtimeEnvironment(settings);
             this.supervisor = new HindsightSupervisor({
                 rootDir: this.dataRoot,
                 mode: 'standalone',
@@ -1958,6 +2007,7 @@ export class HindsightHostController {
         let gateToken;
         try {
             if (!this.clusterConfigured()) {
+                this.syncCapabilityDurableReady(false);
                 const standaloneView = this.workflowSettingsStore?.get();
                 if (standaloneView !== undefined && !standaloneView.settings.enabled) {
                     if (this.supervisor !== undefined) {
@@ -1994,8 +2044,10 @@ export class HindsightHostController {
                 }
             }
             const view = this.workflowSettingsStore?.get();
-            if (view === undefined || !view.initialized)
+            if (view === undefined || !view.initialized) {
+                this.syncCapabilityDurableReady(false);
                 return;
+            }
             const settings = view.settings;
             const transition = await this.applyEffectiveSettings(settings);
             if (transition.paused)
@@ -2008,21 +2060,26 @@ export class HindsightHostController {
                     this.activationResult?.status === 'ready' &&
                     ownerKey !== undefined &&
                     this.lastActivatedOwnerKey === ownerKey;
-                if (stillServingSameOwner)
+                if (stillServingSameOwner) {
+                    this.syncCapabilityDurableReady(true);
                     return;
+                }
                 if (this.activationAdapter !== undefined || this.activationResult !== undefined) {
                     await this.resetClusterRuntime();
                 }
                 this.deferredSettingsKey = undefined;
             }
             if (!settings.enabled) {
+                this.syncCapabilityDurableReady(false);
                 if (this.activationAdapter !== undefined || this.activationResult !== undefined) {
                     await this.resetClusterRuntime();
                 }
                 return;
             }
-            if (settings.remote.url === null || settings.remote.branch === null)
+            if (settings.remote.url === null || settings.remote.branch === null) {
+                this.syncCapabilityDurableReady(false);
                 return;
+            }
             if (localWriter) {
                 if (this.activating)
                     return;
@@ -2060,6 +2117,7 @@ export class HindsightHostController {
                 finally {
                     this.activating = false;
                 }
+                this.syncCapabilityDurableReady(this.activationResult?.status === 'ready');
             }
             else {
                 if (this.activationAdapter !== undefined || this.activationResult !== undefined) {
@@ -2067,7 +2125,10 @@ export class HindsightHostController {
                 }
                 this.lastActivatedOwnerKey = undefined;
                 const deps = await this.clusterDeps(settings);
-                if (deps !== undefined) {
+                if (deps === undefined) {
+                    this.syncCapabilityDurableReady(false);
+                }
+                else {
                     try {
                         const synced = await deps.mirror.sync();
                         this.mirrorLastSyncedAt = Date.now();
@@ -2075,9 +2136,11 @@ export class HindsightHostController {
                         if (synced.manifest !== undefined)
                             this.setWebhookRefs(synced.manifest);
                         await this.refreshDeliveredSidecars();
+                        this.syncCapabilityDurableReady(synced.manifest !== undefined);
                     }
                     catch {
                         // Mirror catch-up retries on the next lifecycle/maintenance tick.
+                        this.syncCapabilityDurableReady(false);
                     }
                 }
             }
@@ -2169,6 +2232,7 @@ export class HindsightHostController {
     async dispose() {
         if (this.disposed)
             return;
+        this.syncCapabilityDurableReady(false);
         this.disposed = true;
         if (this.lifecycleTimer !== undefined) {
             clearInterval(this.lifecycleTimer);

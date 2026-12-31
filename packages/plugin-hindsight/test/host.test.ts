@@ -201,6 +201,7 @@ function fakeCluster(options: { configured?: boolean; settings?: unknown } = {})
     currentWriter: string | null
     entry: { value: unknown; revision: number } | undefined
     writerReadiness: 'ready' | 'unavailable' | 'mismatch' | 'throw'
+    durableReady: Record<string, boolean>
   } = {
     configured: options.configured ?? true,
     clusterId: 'home',
@@ -210,6 +211,7 @@ function fakeCluster(options: { configured?: boolean; settings?: unknown } = {})
     owners: {},
     currentWriter: 'pc-1',
     writerReadiness: 'ready',
+    durableReady: {},
     entry: options.settings === undefined ? undefined : { value: options.settings, revision: 1 },
   }
   const listeners: Array<() => void> = []
@@ -259,6 +261,9 @@ function fakeCluster(options: { configured?: boolean; settings?: unknown } = {})
     },
     currentWriter: (capability?: string) =>
       capability === 'memory-writer' ? state.currentWriter : null,
+    setCapabilityDurableReady: (capability: string, ready: boolean) => {
+      state.durableReady[capability] = ready
+    },
     callCurrentWriter: async (capability: string, method: string, params: unknown) => {
       if (capability === 'memory-writer' && method === 'plugin.hindsight.readiness') {
         if (state.writerReadiness === 'throw') throw new Error('writer unavailable')
@@ -518,6 +523,154 @@ describe('plugin-hindsight Host entry', () => {
     }
   })
 
+  it('retries initialization when the local writer generation advances but stays on this node', async () => {
+    const root = tempDir()
+    const cluster = fakeCluster({ settings: VALID_SETTINGS })
+    cluster.state.owners = {
+      'memory-writer': { ownerNodeId: 'pc-1', generation: 1, mode: 'normal' },
+    }
+    const { ctx, disposers } = fakeContext({ remoteAgentsCluster: cluster.service })
+    const controller = new HindsightHostController(ctx, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_115,
+      autoStartRuntime: false,
+    })
+    await controller.prepare()
+    try {
+      const raw = controller as unknown as {
+        initializeCluster(
+          settings: typeof VALID_SETTINGS,
+          expectedRevision: number,
+          proof: unknown,
+        ): Promise<{ status: string; code?: string; reason?: string }>
+        initializeClusterAttempt(): Promise<{
+          status: string
+          code?: string
+          reason?: string
+        }>
+      }
+      const attempts: number[] = []
+      raw.initializeClusterAttempt = async () => {
+        const current = cluster.state.owners['memory-writer']?.generation ?? 0
+        attempts.push(current)
+        if (attempts.length === 1) {
+          cluster.state.owners = {
+            'memory-writer': { ownerNodeId: 'pc-1', generation: current + 1, mode: 'normal' },
+          }
+          return {
+            status: 'blocked',
+            code: 'publish-failed',
+            reason: 'memory writer ownership generation changed',
+          }
+        }
+        return { status: 'ready' }
+      }
+      const result = await raw.initializeCluster(VALID_SETTINGS, 0, undefined)
+      expect(result.status).toBe('ready')
+      expect(attempts).toEqual([1, 2])
+
+      attempts.length = 0
+      raw.initializeClusterAttempt = async () => {
+        attempts.push(cluster.state.owners['memory-writer']?.generation ?? 0)
+        cluster.state.owners = {
+          'memory-writer': { ownerNodeId: 'pc-2', generation: 3, mode: 'normal' },
+        }
+        return { status: 'blocked', code: 'ownership-lost' }
+      }
+      const moved = await raw.initializeCluster(VALID_SETTINGS, 0, undefined)
+      expect(moved).toMatchObject({ status: 'blocked', code: 'ownership-lost' })
+      expect(attempts).toHaveLength(1)
+    } finally {
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
+    }
+  })
+
+  it('resolves the local LLM credential through the DSH resolve() API', async () => {
+    const root = tempDir()
+    const { ctx, disposers } = fakeContext()
+    const resolve = vi.fn(async (reference: string) =>
+      reference === 'HINDSIGHT_API_LLM_API_KEY'
+        ? { value: 'sentinel-resolved-llm', source: 'stored' }
+        : undefined,
+    )
+    const resolvedContext = {
+      ...ctx,
+      get(name: string) {
+        return name === 'credentials' ? { resolve } : ctx.get(name)
+      },
+    }
+    const controller = new HindsightHostController(resolvedContext, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_121,
+      autoStartRuntime: false,
+    })
+    await controller.prepare()
+    try {
+      const raw = controller as unknown as {
+        runtimeEnvironment(settings: typeof VALID_SETTINGS): Promise<Record<string, string>>
+      }
+      const env = await raw.runtimeEnvironment(VALID_SETTINGS)
+      expect(resolve).toHaveBeenCalledWith('HINDSIGHT_API_LLM_API_KEY')
+      expect(env).toMatchObject({ HINDSIGHT_API_LLM_API_KEY: 'sentinel-resolved-llm' })
+    } finally {
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
+    }
+  })
+
+  it('activates the verified current runtime during emergency ownership without consulting the catalog', async () => {
+    const root = tempDir()
+    const cluster = fakeCluster({ settings: VALID_SETTINGS })
+    cluster.state.owners = {
+      'memory-writer': { ownerNodeId: 'pc-1', generation: 1, mode: 'emergency' },
+    }
+    const { ctx, disposers } = fakeContext({ remoteAgentsCluster: cluster.service })
+    const controller = new HindsightHostController(ctx, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_119,
+      autoStartRuntime: false,
+    })
+    await controller.prepare()
+    try {
+      const calls: string[] = []
+      const raw = controller as unknown as {
+        runtimeManager?: unknown
+        ensureRuntimeDirectory(
+          mode: 'standalone' | 'cluster',
+          settings?: typeof VALID_SETTINGS,
+        ): Promise<string>
+      }
+      raw.runtimeManager = {
+        currentGeneration: () => 'a',
+        stageCandidate: async () => {
+          calls.push('stage')
+          throw new Error('catalog must not be read during emergency')
+        },
+        verifyGeneration: async (id: string) => {
+          calls.push(`verify:${id}`)
+          return { id, directory: join(root, 'runtime', 'runtimes', id), manifest: {} }
+        },
+        activateGeneration: async (id: string) => {
+          calls.push(`activate:${id}`)
+          return {
+            generation: { id, directory: join(root, 'runtime', 'runtimes', id), manifest: {} },
+            previousGeneration: 'a',
+          }
+        },
+      }
+      const directory = await raw.ensureRuntimeDirectory('cluster', VALID_SETTINGS)
+      expect(directory.endsWith(join('runtimes', 'a'))).toBe(true)
+      expect(calls).toEqual(['verify:a', 'activate:a'])
+    } finally {
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
+    }
+  })
+
   it('keeps cluster gateway ownership explicit, publishes credentials and consumes delivered sidecar secrets', async () => {
     const root = tempDir()
     const cluster = fakeCluster()
@@ -734,6 +887,79 @@ describe('plugin-hindsight Host entry', () => {
     }
   })
 
+  it('marks the memory-writer capability durable-ready only after a verified mirror sync or activation', async () => {
+    const root = tempDir()
+    const cluster = fakeCluster({ settings: VALID_SETTINGS })
+    cluster.state.owners = {
+      'memory-writer': { ownerNodeId: 'pc-2', generation: 1, mode: 'normal' },
+    }
+    const { ctx, disposers } = fakeContext({ remoteAgentsCluster: cluster.service })
+    const controller = new HindsightHostController(ctx, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_120,
+      autoStartRuntime: false,
+    })
+    await controller.prepare()
+    try {
+      const raw = controller as unknown as {
+        clusterDeps(settings: unknown): Promise<unknown>
+        syncLifecycle(): Promise<void>
+      }
+      let manifest: unknown
+      raw.clusterDeps = async () => ({
+        mirror: {
+          sync: async () => ({ manifest }),
+        },
+        publisher: {},
+        webhookApi: {},
+      })
+      await raw.syncLifecycle()
+      expect(cluster.state.durableReady['memory-writer']).toBe(false)
+      manifest = {
+        snapshot: { generationId: 'generation-1', createdAt: new Date().toISOString() },
+        banks: [],
+      }
+      await raw.syncLifecycle()
+      expect(cluster.state.durableReady['memory-writer']).toBe(true)
+      let releaseSync!: () => void
+      let holdSync = true
+      const mirror = {
+        sync: async () => {
+          if (holdSync) {
+            await new Promise<void>((resolvePromise) => {
+              releaseSync = resolvePromise
+            })
+          }
+          return { manifest }
+        },
+      }
+      raw.clusterDeps = async () => ({ mirror, publisher: {}, webhookApi: {} })
+      const slowSync = raw.syncLifecycle()
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 10))
+      expect(cluster.state.durableReady['memory-writer']).toBe(true)
+      holdSync = false
+      releaseSync()
+      await slowSync
+      expect(cluster.state.durableReady['memory-writer']).toBe(true)
+      raw.clusterDeps = async () => ({
+        mirror: {
+          sync: async () => ({ manifest }),
+        },
+        publisher: {},
+        webhookApi: {},
+      })
+      manifest = undefined
+      await raw.syncLifecycle()
+      expect(cluster.state.durableReady['memory-writer']).toBe(false)
+      await controller.dispose()
+      expect(cluster.state.durableReady['memory-writer']).toBe(false)
+    } finally {
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
+    }
+  })
+
   it('keeps one backup schedule across lifecycle ticks and fires each period', async () => {
     const root = tempDir()
     const cluster = fakeCluster()
@@ -846,10 +1072,12 @@ describe('plugin-hindsight Host entry', () => {
     const root = tempDir()
     const calls: string[] = []
     let failActivation = false
+    let stagedEnv: NodeJS.ProcessEnv | undefined
     const fakeManager = {
       currentGeneration: () => 'a',
-      stageCandidate: async () => {
+      stageCandidate: async (_requested?: unknown, options?: { env?: NodeJS.ProcessEnv }) => {
         calls.push('stage')
+        stagedEnv = options?.env
         return { id: 'b', directory: join(root, 'runtime', 'runtimes', 'b'), manifest: {} }
       },
       verifyGeneration: async (id: string) => {
@@ -880,7 +1108,8 @@ describe('plugin-hindsight Host entry', () => {
         return { backup: {}, generation: 'a' }
       },
     }
-    const { ctx, disposers } = fakeContext()
+    const { ctx, disposers, credentials } = fakeContext()
+    credentials.env.set('HINDSIGHT_API_LLM_API_KEY', 'sentinel-runtime-llm')
     const controller = new HindsightHostController(ctx, {
       dataDir: root,
       gatewayPort: 0,
@@ -900,6 +1129,7 @@ describe('plugin-hindsight Host entry', () => {
       raw.runtimeManager = fakeManager as unknown as RuntimeManager
       const directory = await raw.ensureRuntimeDirectory('standalone')
       expect(directory.endsWith(join('runtimes', 'b'))).toBe(true)
+      expect(stagedEnv).toMatchObject({ HINDSIGHT_API_LLM_API_KEY: 'sentinel-runtime-llm' })
       expect(calls).toEqual(['stage', 'activate:b:true'])
       expect(raw.lastRuntimeBackupId).toBe('backup-1')
 

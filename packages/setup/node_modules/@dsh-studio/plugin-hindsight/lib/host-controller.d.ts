@@ -71,6 +71,7 @@ export declare class HindsightHostController {
     private runtimeManager;
     private backupTimer;
     private backupTimerKey;
+    private durableReadyValue;
     private disposers;
     private readonly diagnostics;
     private readonly log;
@@ -84,6 +85,7 @@ export declare class HindsightHostController {
     get diagnosticsStatus(): import('./diagnostics.js').HindsightDiagnosticsReport | undefined;
     private clusterService;
     private clusterConfigured;
+    private syncCapabilityDurableReady;
     private localNodeId;
     private clusterId;
     private ensureRuntimeDirectory;
@@ -115,6 +117,8 @@ export declare class HindsightHostController {
     private setWebhookRefs;
     private ownershipCheck;
     private initializeCluster;
+    private sameWriterGenerationChanged;
+    private initializeClusterAttempt;
     private initializeMemoryLocked;
     private activateClusterIfPossible;
     private resolveCommonAncestor;

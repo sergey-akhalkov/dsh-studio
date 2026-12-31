@@ -19,6 +19,12 @@ export interface DshCredentialDescriptorLike {
 export interface DshHindsightCredentialsLike {
   describe?(reference: string): Promise<DshCredentialDescriptorLike> | DshCredentialDescriptorLike
   get?(reference: string): Promise<string | undefined> | string | undefined
+  resolve?(
+    reference: string,
+  ):
+    | Promise<{ readonly value?: string; readonly source?: string } | undefined>
+    | { readonly value?: string; readonly source?: string }
+    | undefined
   set?(reference: string, value: string): Promise<unknown> | unknown
   describeRecord?(key: string): Promise<DshCredentialDescriptorLike> | DshCredentialDescriptorLike
   readRecord?(key: string): Promise<WebhookCredentialRecord | undefined>

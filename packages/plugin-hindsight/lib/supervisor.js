@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, } from 'node:fs';
 import { connect } from 'node:net';
 import { join, resolve } from 'node:path';
+import { terminateProcessesReferencingDirectory } from './runtime-manager.js';
 export const STANDALONE_STORE_MARKER = '.dsh-hindsight-store.json';
 export const STANDALONE_LOCK_FILE = '.lock';
 export const STANDALONE_DETACHED_MARKER = '.dsh-hindsight-cluster-configured';
@@ -263,6 +264,7 @@ function probeStandaloneStore(layout) {
 export class HindsightSupervisor {
     options;
     launcher;
+    cleansDetachedProcesses;
     portOccupied;
     healthFailureThreshold;
     healthIntervalMs;
@@ -284,6 +286,7 @@ export class HindsightSupervisor {
     version;
     stopping = false;
     startingPromise;
+    restartCleanup;
     constructor(options) {
         if (typeof options.rootDir !== 'string' || options.rootDir.trim() === '') {
             throw new Error('Hindsight supervisor requires a root directory');
@@ -294,6 +297,7 @@ export class HindsightSupervisor {
         this.options = options;
         this.mode = options.mode;
         this.launcher = options.launcher ?? defaultProcessLauncher();
+        this.cleansDetachedProcesses = options.launcher === undefined;
         this.portOccupied = options.portOccupied ?? defaultPortOccupied;
         this.healthFailureThreshold = Math.max(1, options.healthFailureThreshold ?? 3);
         this.healthIntervalMs = options.healthIntervalMs ?? 30_000;
@@ -452,6 +456,10 @@ export class HindsightSupervisor {
     scheduleRestart() {
         this.clearHealthTimer();
         this.stopOwnedProcess();
+        const layout = this.layoutValue;
+        if (layout !== undefined && this.cleansDetachedProcesses) {
+            this.restartCleanup = terminateProcessesReferencingDirectory(layout.dataDir).catch(() => undefined);
+        }
         this.consecutiveFailures = 0;
         if (this.restartAttempts === 0)
             this.restartAttempts = 1;
@@ -470,6 +478,12 @@ export class HindsightSupervisor {
         this.restartTimer.unref();
     }
     async restartAfterBackoff() {
+        if (this.stopping || this.state !== 'restarting')
+            return;
+        const cleanup = this.restartCleanup;
+        this.restartCleanup = undefined;
+        if (cleanup !== undefined)
+            await cleanup;
         if (this.stopping || this.state !== 'restarting')
             return;
         const layout = this.layoutValue;
@@ -650,7 +664,16 @@ export class HindsightSupervisor {
         this.stopping = true;
         this.clearHealthTimer();
         this.clearRestartTimer();
+        const hadChild = this.child !== undefined;
+        const restartCleanup = this.restartCleanup;
+        this.restartCleanup = undefined;
         this.stopOwnedProcess();
+        const layout = this.layoutValue;
+        if (layout !== undefined &&
+            this.cleansDetachedProcesses &&
+            (hadChild || restartCleanup !== undefined)) {
+            await terminateProcessesReferencingDirectory(layout.dataDir);
+        }
         this.state = 'stopped';
     }
     /** Lose writer ownership: stop and drop the activation layout so re-promotion is fresh. */

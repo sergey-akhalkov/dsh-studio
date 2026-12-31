@@ -1,4 +1,13 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import {
+  closeSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -10,6 +19,7 @@ import {
   type RuntimeReleaseCandidate,
   readRuntimeManifest,
 } from '../lib/index.js'
+import { terminateProcessesReferencingDirectory } from '../lib/runtime-manager.js'
 
 const tempDirs: string[] = []
 
@@ -151,6 +161,54 @@ describe('Hindsight runtime manager', () => {
       healthy.manager.activateGeneration(staged.id, { dataDir: join(root, 'data') }),
     ).rejects.toMatchObject({ code: 'checksum-mismatch' })
   })
+
+  it('forwards machine-local verification environment to the candidate verifier', async () => {
+    const root = tempDir()
+    const verify = vi.fn(async (_context: RuntimeCandidateContext) => undefined)
+    const { manager: runtime } = manager(root, { verifyCandidate: verify })
+    await runtime.stageCandidate(undefined, {
+      env: { HINDSIGHT_API_LLM_API_KEY: 'sentinel-runtime-llm' },
+    })
+    expect(verify.mock.calls[0]?.[0].env).toEqual({
+      HINDSIGHT_API_LLM_API_KEY: 'sentinel-runtime-llm',
+    })
+  })
+
+  it('keeps a verified candidate when temporary database cleanup is briefly blocked', async () => {
+    const root = tempDir()
+    let held: number | undefined
+    const { manager: runtime } = manager(root, {
+      verifyCandidate: async (context) => {
+        held = openSync(join(context.tempDatabaseDirectory, 'held.lock'), 'w')
+        writeFileSync(held, 'held by the just-stopped database process')
+      },
+    })
+    try {
+      const staged = await runtime.stageCandidate(A)
+      expect(staged.manifest.embed).toBe('1.0.0')
+    } finally {
+      if (held !== undefined) closeSync(held)
+    }
+  })
+
+  it.skipIf(process.platform !== 'win32')(
+    'stops detached processes whose command line references the temporary database',
+    async () => {
+      const directory = tempDir()
+      const child = spawn(
+        'cmd.exe',
+        ['/D', '/S', '/C', `ping -n 60 127.0.0.1 > nul & rem ${directory}`],
+        { stdio: 'ignore', windowsHide: true },
+      )
+      try {
+        await new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 500))
+        await terminateProcessesReferencingDirectory(directory)
+        await expect.poll(() => child.exitCode, { timeout: 10_000 }).not.toBeNull()
+      } finally {
+        if (child.exitCode === null) child.kill()
+      }
+    },
+  )
 
   it('retains the previous working generation when a newer candidate fails verification', async () => {
     const root = tempDir()

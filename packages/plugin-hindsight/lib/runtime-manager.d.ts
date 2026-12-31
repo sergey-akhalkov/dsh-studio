@@ -52,6 +52,8 @@ export interface RuntimeCandidateContext {
     readonly pythonExecutable: string;
     readonly tempDatabaseDirectory: string;
     readonly manifest: RuntimeManifest;
+    /** Machine-local environment for the verified candidate (for example the configured LLM key). */
+    readonly env?: NodeJS.ProcessEnv;
     readonly run: (command: string, args: readonly string[], options?: RuntimeCommandOptions) => Promise<RuntimeCommandResult>;
 }
 export type RuntimeCandidateVerifier = (context: RuntimeCandidateContext) => Promise<void>;
@@ -84,6 +86,12 @@ export interface RuntimeManagerOptions {
     readonly now?: () => Date;
 }
 /**
+ * Stop the detached cmd/postgres processes pg0 leaves behind when a Hindsight
+ * API is terminated. Their command lines name the store's data directory, so
+ * only processes started for that exact store match (pg0 uses forward slashes).
+ */
+export declare function terminateProcessesReferencingDirectory(directory: string): Promise<void>;
+/**
  * Owns plugin-private runtime generations, the latest-stable selection, staging
  * verification, activation pointers and schema-safe data backups.
  */
@@ -109,7 +117,9 @@ export declare class RuntimeManager {
     private installInto;
     private verifyDirectory;
     /** Install and verify a candidate in staging without changing the active runtime. */
-    stageCandidate(requested?: RuntimeReleaseCandidate): Promise<StagedRuntime>;
+    stageCandidate(requested?: RuntimeReleaseCandidate, options?: {
+        readonly env?: NodeJS.ProcessEnv;
+    }): Promise<StagedRuntime>;
     private readManifest;
     /** List complete staged generations, verifying each manifest on demand. */
     listGenerations(): Promise<StagedRuntime[]>;

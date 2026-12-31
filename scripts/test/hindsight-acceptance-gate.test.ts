@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { parse } from 'yaml'
 import { verifyHindsightAcceptance } from '../check-hindsight-acceptance.ts'
+import { REQUIRED_LIVE_CHECKS } from '../lib/hindsight-acceptance-contract.ts'
 
 const CHANGE = 'rework-hindsight-cluster-memory'
 const cleanups: string[] = []
@@ -34,15 +35,59 @@ function writeReport(
   return path
 }
 
+function requiredChecks(): Array<Record<string, unknown>> {
+  return REQUIRED_LIVE_CHECKS.map(([id]) => ({
+    id,
+    required: true,
+    status: 'passed',
+    ...(id === 'settings-owner-flow'
+      ? {
+          details: {
+            ownerCeremony: {
+              kind: 'interactive-webauthn',
+              registration: 'completed',
+              verification: 'owner-approval-broker',
+              assertionsApproved: 5,
+              operations: [
+                'hindsight.initialize',
+                'hindsight.credential.write',
+                'hindsight.settings.update',
+              ],
+            },
+          },
+        }
+      : {}),
+    ...(id === 'two-voter-failover-return'
+      ? {
+          details: {
+            failoverEvidence: {
+              peerTransport: {
+                kind: 'authenticated-peer-rpc',
+                exercised: true,
+                pcCount: 2,
+                remoteRequests: 4,
+              },
+              crossPcRemovalAutomated: true,
+              restoreBeforeServingVerified: true,
+              yieldingVerified: true,
+            },
+          },
+        }
+      : {}),
+  }))
+}
+
 function passReport(): Record<string, unknown> {
   return {
     kind: 'hindsight-windows-acceptance',
     result: 'pass',
-    checks: [
-      { id: 'preflight', required: true, status: 'passed' },
-      { id: 'optional-skip', required: false, status: 'blocked' },
-    ],
-    summary: { passed: 1, failed: 0, blocked: 0, total: 1 },
+    checks: [...requiredChecks(), { id: 'optional-skip', required: false, status: 'blocked' }],
+    summary: {
+      passed: REQUIRED_LIVE_CHECKS.length,
+      failed: 0,
+      blocked: 0,
+      total: REQUIRED_LIVE_CHECKS.length,
+    },
   }
 }
 
@@ -74,6 +119,92 @@ describe('Hindsight acceptance release gate', () => {
     writeReport(archived, passReport(), true)
     expect(verifyHindsightAcceptance(archived).reports).toHaveLength(1)
     expect(verifyHindsightAcceptance(archived)).toMatchObject({ ok: true })
+  })
+
+  it('rejects a stub pass without interactive owner ceremony or real peer transport evidence', () => {
+    const reportWith = (
+      mutate: (checks: Array<Record<string, unknown>>) => void,
+    ): Record<string, unknown> => {
+      const report = passReport()
+      mutate(report.checks as Array<Record<string, unknown>>)
+      return report
+    }
+
+    const ownerWithoutCeremony = workspace()
+    writeReport(
+      ownerWithoutCeremony,
+      reportWith((checks) => {
+        const owner = checks.find((check) => check.id === 'settings-owner-flow')
+        if (owner !== undefined) delete owner.details
+      }),
+    )
+    expect(verifyHindsightAcceptance(ownerWithoutCeremony)).toMatchObject({ ok: false })
+    expect(verifyHindsightAcceptance(ownerWithoutCeremony).reason).toContain(
+      'settings-owner-flow has no verified interactive WebAuthn owner ceremony evidence',
+    )
+
+    const ownerWithOldFake = workspace()
+    writeReport(
+      ownerWithOldFake,
+      reportWith((checks) => {
+        const owner = checks.find((check) => check.id === 'settings-owner-flow')
+        if (owner !== undefined) {
+          owner.details = {
+            ownerApprovalOperations: [
+              'hindsight.initialize',
+              'hindsight.credential.write',
+              'hindsight.settings.update',
+            ],
+            ownerCeremony: {
+              kind: 'in-process-broker',
+              registration: 'completed',
+              verification: 'acceptance-owner://',
+              assertionsApproved: 5,
+              operations: [
+                'hindsight.initialize',
+                'hindsight.credential.write',
+                'hindsight.settings.update',
+              ],
+            },
+          }
+        }
+      }),
+    )
+    expect(verifyHindsightAcceptance(ownerWithOldFake)).toMatchObject({ ok: false })
+
+    const simulatedFailover = workspace()
+    writeReport(
+      simulatedFailover,
+      reportWith((checks) => {
+        const failover = checks.find((check) => check.id === 'two-voter-failover-return')
+        if (failover !== undefined) {
+          failover.details = {
+            pcCount: 2,
+            implementation: 'ClusterPluginService+CapabilityFailoverController',
+            restoreBeforeServingVerified: true,
+            yieldingVerified: true,
+            crossPcRemovalAutomated: false,
+          }
+        }
+      }),
+    )
+    expect(verifyHindsightAcceptance(simulatedFailover)).toMatchObject({ ok: false })
+    expect(verifyHindsightAcceptance(simulatedFailover).reason).toContain(
+      'two-voter-failover-return has no authenticated remote peer transport evidence',
+    )
+
+    const missingRequired = workspace()
+    writeReport(
+      missingRequired,
+      reportWith((checks) => {
+        const index = checks.findIndex((check) => check.id === 'two-voter-failover-return')
+        if (index >= 0) checks.splice(index, 1)
+      }),
+    )
+    expect(verifyHindsightAcceptance(missingRequired)).toMatchObject({ ok: false })
+    expect(verifyHindsightAcceptance(missingRequired).reason).toContain(
+      'two-voter-failover-return is missing or not passed',
+    )
   })
 
   it('allows a blocked report only for an rc with explicit owner-requested interim trailer', () => {
