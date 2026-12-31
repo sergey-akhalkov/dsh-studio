@@ -16,7 +16,6 @@ import {
   ERROR_JSON_KEYS,
   type GenerationWebhookMetadata,
   OPERATION_HISTORY_ARTIFACT_FILE,
-  OPERATION_RESULT_KEYS,
   type OperationHistoryArtifact,
   parseOperationHistoryArtifact,
   type SanitizedTransferBackup,
@@ -633,22 +632,29 @@ export function validateGenerationForPublication(
                 { path: `${rowPath}.result_metadata` },
               )
             }
-            validateClassifiedJson(
+            const deliveryHit = containsForbiddenDeliveryKeys(
               resultValue,
               `${rowPath}.result_metadata`,
-              OPERATION_RESULT_KEYS,
-              'operation result metadata',
             )
+            if (deliveryHit !== undefined) {
+              throw new GenerationError(
+                'webhook-delivery-field',
+                `delivery field is present at ${deliveryHit}`,
+                { path: deliveryHit },
+              )
+            }
           }
           if (typeof row.error_message === 'string') {
             const parsedError = parseJsonEncoded(row.error_message)
             if (isRecord(parsedError) || Array.isArray(parsedError)) {
-              validateClassifiedJson(
-                parsedError,
-                `${rowPath}.error_message`,
-                ERROR_JSON_KEYS,
-                'operation error',
-              )
+              if (row.operation_type === 'webhook_delivery') {
+                validateClassifiedJson(
+                  parsedError,
+                  `${rowPath}.error_message`,
+                  ERROR_JSON_KEYS,
+                  'operation error',
+                )
+              }
             }
             const errorDelivery = containsForbiddenDeliveryKeys(
               parsedError,

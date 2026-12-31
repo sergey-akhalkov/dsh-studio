@@ -392,7 +392,7 @@ function sanitizeStrictJson(raw, path, sensitive, opaqueRef, allowedKeys, what) 
                 }
                 continue;
             }
-            if (!allowedKeys.has(key)) {
+            if (allowedKeys !== undefined && !allowedKeys.has(key)) {
                 throw new SanitizerError('unknown-operation-field', `${fieldPath} is not a classified ${what} field`, { path: fieldPath, opaqueRef });
             }
             if (key === 'last_status_code') {
@@ -457,6 +457,23 @@ function sanitizeOperationError(raw, path, sensitive, opaqueRef) {
     const parsed = parseMaybeJson(raw);
     if (parsed !== raw && (isRecord(parsed) || Array.isArray(parsed))) {
         return JSON.stringify(sanitizeStrictJson(parsed, path, sensitive, opaqueRef, ERROR_JSON_KEYS, 'operation error'));
+    }
+    extractUrlsFromText(raw, sensitive);
+    return raw;
+}
+function sanitizeGenericOperationResult(raw, path, sensitive, opaqueRef) {
+    return sanitizeStrictJson(raw, path, sensitive, opaqueRef, undefined, 'operation result metadata');
+}
+function sanitizeGenericOperationError(raw, path, sensitive, opaqueRef) {
+    if (typeof raw !== 'string') {
+        throw new SanitizerError('invalid-operation-field', `${path} is not a string`, {
+            path,
+            opaqueRef,
+        });
+    }
+    const parsed = parseMaybeJson(raw);
+    if (isRecord(parsed) || Array.isArray(parsed)) {
+        return JSON.stringify(sanitizeStrictJson(parsed, path, sensitive, opaqueRef, undefined, 'operation error'));
     }
     extractUrlsFromText(raw, sensitive);
     return raw;
@@ -626,12 +643,14 @@ function parseAsyncOperations(value, sensitive) {
             })();
         const errorMessage = raw.error_message === undefined || raw.error_message === null
             ? undefined
-            : sanitizeOperationError(raw.error_message, `${path}.error_message`, sensitive, operationId);
+            : raw.operation_type === 'webhook_delivery'
+                ? sanitizeOperationError(raw.error_message, `${path}.error_message`, sensitive, operationId)
+                : sanitizeGenericOperationError(raw.error_message, `${path}.error_message`, sensitive, operationId);
         const cleanResult = raw.result_metadata === undefined || raw.result_metadata === null
             ? undefined
             : raw.operation_type === 'webhook_delivery'
                 ? sanitizeStrictJson(raw.result_metadata, `${path}.result_metadata`, sensitive, operationId, WEBHOOK_RESULT_KEYS, 'webhook result metadata')
-                : sanitizeStrictJson(raw.result_metadata, `${path}.result_metadata`, sensitive, operationId, OPERATION_RESULT_KEYS, 'operation result metadata');
+                : sanitizeGenericOperationResult(raw.result_metadata, `${path}.result_metadata`, sensitive, operationId);
         if (errorMessage !== undefined) {
             // Text errors are redacted later against the complete active+retired registry.
             extractUrlsFromText(JSON.stringify(cleanResult ?? ''), sensitive);

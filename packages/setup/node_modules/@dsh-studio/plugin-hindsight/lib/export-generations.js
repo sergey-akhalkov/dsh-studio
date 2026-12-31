@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { ERROR_JSON_KEYS, OPERATION_HISTORY_ARTIFACT_FILE, OPERATION_RESULT_KEYS, parseOperationHistoryArtifact, WEBHOOK_RESULT_KEYS, } from './backup-sanitizer.js';
+import { ERROR_JSON_KEYS, OPERATION_HISTORY_ARTIFACT_FILE, parseOperationHistoryArtifact, WEBHOOK_RESULT_KEYS, } from './backup-sanitizer.js';
 import { bankFolderName } from './export-archive.js';
 import { packArchive } from './export-zip.js';
 import { compareSnapshotFreshness, createSnapshotMetadata, retainLosingSnapshot, snapshotChecksums, } from './snapshot-version.js';
@@ -459,12 +459,17 @@ export function validateGenerationForPublication(files, options = {}) {
                         if (!isRecord(resultValue) && !Array.isArray(resultValue)) {
                             throw new GenerationError('unknown-operation-field', `${rowPath}.result_metadata is not classified operation result JSON`, { path: `${rowPath}.result_metadata` });
                         }
-                        validateClassifiedJson(resultValue, `${rowPath}.result_metadata`, OPERATION_RESULT_KEYS, 'operation result metadata');
+                        const deliveryHit = containsForbiddenDeliveryKeys(resultValue, `${rowPath}.result_metadata`);
+                        if (deliveryHit !== undefined) {
+                            throw new GenerationError('webhook-delivery-field', `delivery field is present at ${deliveryHit}`, { path: deliveryHit });
+                        }
                     }
                     if (typeof row.error_message === 'string') {
                         const parsedError = parseJsonEncoded(row.error_message);
                         if (isRecord(parsedError) || Array.isArray(parsedError)) {
-                            validateClassifiedJson(parsedError, `${rowPath}.error_message`, ERROR_JSON_KEYS, 'operation error');
+                            if (row.operation_type === 'webhook_delivery') {
+                                validateClassifiedJson(parsedError, `${rowPath}.error_message`, ERROR_JSON_KEYS, 'operation error');
+                            }
                         }
                         const errorDelivery = containsForbiddenDeliveryKeys(parsedError, `${rowPath}.error_message`);
                         if (errorDelivery !== undefined) {

@@ -473,7 +473,7 @@ function sanitizeStrictJson(
   path: string,
   sensitive: Set<string>,
   opaqueRef: string,
-  allowedKeys: ReadonlySet<string>,
+  allowedKeys: ReadonlySet<string> | undefined,
   what: string,
 ): unknown {
   const parsed = parseMaybeJson(raw)
@@ -519,7 +519,7 @@ function sanitizeStrictJson(
         }
         continue
       }
-      if (!allowedKeys.has(key)) {
+      if (allowedKeys !== undefined && !allowedKeys.has(key)) {
         throw new SanitizerError(
           'unknown-operation-field',
           `${fieldPath} is not a classified ${what} field`,
@@ -603,6 +603,37 @@ function sanitizeOperationError(
   if (parsed !== raw && (isRecord(parsed) || Array.isArray(parsed))) {
     return JSON.stringify(
       sanitizeStrictJson(parsed, path, sensitive, opaqueRef, ERROR_JSON_KEYS, 'operation error'),
+    )
+  }
+  extractUrlsFromText(raw, sensitive)
+  return raw
+}
+
+function sanitizeGenericOperationResult(
+  raw: unknown,
+  path: string,
+  sensitive: Set<string>,
+  opaqueRef: string,
+): unknown {
+  return sanitizeStrictJson(raw, path, sensitive, opaqueRef, undefined, 'operation result metadata')
+}
+
+function sanitizeGenericOperationError(
+  raw: unknown,
+  path: string,
+  sensitive: Set<string>,
+  opaqueRef: string,
+): string {
+  if (typeof raw !== 'string') {
+    throw new SanitizerError('invalid-operation-field', `${path} is not a string`, {
+      path,
+      opaqueRef,
+    })
+  }
+  const parsed = parseMaybeJson(raw)
+  if (isRecord(parsed) || Array.isArray(parsed)) {
+    return JSON.stringify(
+      sanitizeStrictJson(parsed, path, sensitive, opaqueRef, undefined, 'operation error'),
     )
   }
   extractUrlsFromText(raw, sensitive)
@@ -815,7 +846,19 @@ function parseAsyncOperations(
     const errorMessage =
       raw.error_message === undefined || raw.error_message === null
         ? undefined
-        : sanitizeOperationError(raw.error_message, `${path}.error_message`, sensitive, operationId)
+        : raw.operation_type === 'webhook_delivery'
+          ? sanitizeOperationError(
+              raw.error_message,
+              `${path}.error_message`,
+              sensitive,
+              operationId,
+            )
+          : sanitizeGenericOperationError(
+              raw.error_message,
+              `${path}.error_message`,
+              sensitive,
+              operationId,
+            )
     const cleanResult =
       raw.result_metadata === undefined || raw.result_metadata === null
         ? undefined
@@ -828,13 +871,11 @@ function parseAsyncOperations(
               WEBHOOK_RESULT_KEYS,
               'webhook result metadata',
             )
-          : sanitizeStrictJson(
+          : sanitizeGenericOperationResult(
               raw.result_metadata,
               `${path}.result_metadata`,
               sensitive,
               operationId,
-              OPERATION_RESULT_KEYS,
-              'operation result metadata',
             )
     if (errorMessage !== undefined) {
       // Text errors are redacted later against the complete active+retired registry.

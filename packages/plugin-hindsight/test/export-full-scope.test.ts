@@ -758,6 +758,8 @@ describe('complete transfer backup and fail-closed sanitizer', () => {
               delta_ops_applied: 1,
               delta_ops_skipped: 0,
               populated_content: 'safe page content',
+              filename: 'page.md',
+              detail: { custom_runtime_field: { nested: true } },
             },
           }),
           operationRow('completed', {
@@ -795,6 +797,10 @@ describe('complete transfer backup and fail-closed sanitizer', () => {
     expect(ops[1]?.result_metadata).toMatchObject({
       progress: { stage: 'storing', detail: { facts_committed: 2 } },
       original_filename: 'note.md',
+    })
+    expect(ops[0]?.result_metadata).toMatchObject({
+      filename: 'page.md',
+      detail: { custom_runtime_field: { nested: true } },
     })
   })
 
