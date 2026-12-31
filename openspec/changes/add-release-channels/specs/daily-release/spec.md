@@ -74,9 +74,28 @@ Each new publication SHALL follow one active release train: stable to a higher-b
 - **WHEN** the current version is the legacy `11.0.0-rc141`
 - **THEN** preparation accepts only `11.1.0-alpha.1` under the new format and refuses further legacy-spelling releases
 
+### Requirement: Retry-safe release preparation
+
+Release preparation SHALL derive the source version from committed `HEAD`, not from an uncommitted working tree, and SHALL make a failed preparation rerunnable for the same target. A rerun MUST preserve unrelated working-tree changes and MUST NOT reset, stash or revert them; a working tree carrying a different target version is refused without writes.
+
+#### Scenario: Generator failure then retry
+
+- **WHEN** version preparation fails during generation after writing target versions
+- **THEN** rerunning the same release command from the same committed HEAD succeeds and preserves unrelated working-tree files
+
+#### Scenario: Gate failure then retry
+
+- **WHEN** the release gate fails after version preparation
+- **THEN** rerunning the same release command for the target version validates the transition from `HEAD`, reruns the gate, and succeeds without resetting the tree
+
+#### Scenario: Different working-tree target refused
+
+- **WHEN** the working tree carries a version different from committed `HEAD` and from the requested target
+- **THEN** preparation refuses before writing any file
+
 ### Requirement: Owner-requested stable release
 
-A stable `X.Y.Z` release SHALL be published only on an explicit owner request naming the stable version and a published same-base RC tag. It SHALL preserve that RC's product content and change only version, internal dependency references, lockfile, generated outputs and release notes.
+A stable `X.Y.Z` release SHALL be published only on an explicit owner request naming the stable version and a published same-base RC tag. Its tree SHALL equal the RC tag tree after applying the deterministic version transforms, except for release notes; unrelated lockfile content or vendored runtime changes MUST NOT pass.
 
 #### Scenario: Stable without owner request
 
@@ -100,13 +119,28 @@ A stable `X.Y.Z` release SHALL be published only on an explicit owner request na
 
 #### Scenario: Changed product content refused
 
-- **WHEN** the tree differs from the named published RC tag outside release notes before the bump or outside the stable metadata allowlist after it
+- **WHEN** the tree differs from the named published RC tag outside release notes before the bump or outside the deterministic version transforms after it
 - **THEN** stable preparation refuses to publish that content as stable
 
 #### Scenario: Changed DSH pin refused
 
 - **WHEN** stable preparation or its gate changes a DSH pin or non-internal dependency relative to the named RC tag
 - **THEN** stable preparation refuses the promotion
+
+#### Scenario: Changed vendored runtime refused
+
+- **WHEN** a vendored runtime file under `packages/setup/node_modules` differs from the transformed RC tag tree
+- **THEN** stable preparation refuses the promotion
+
+#### Scenario: Unrelated lockfile content refused
+
+- **WHEN** `pnpm-lock.yaml` contains a content change beyond the expected internal workspace version transforms
+- **THEN** stable preparation refuses the promotion
+
+#### Scenario: Normal regeneration accepted
+
+- **WHEN** the version bump and normal generation produce only the deterministic transformed tree and release notes
+- **THEN** stable preparation accepts the promotion
 
 ### Requirement: Channel-specific release gates
 

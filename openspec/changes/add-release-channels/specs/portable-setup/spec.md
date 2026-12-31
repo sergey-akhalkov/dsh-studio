@@ -1,5 +1,26 @@
 # portable-setup Delta Spec
 
+## ADDED Requirements
+
+### Requirement: Explicit prerelease local checkout
+
+Running the local installer from an alpha or RC checkout without explicit selection SHALL refuse before changing any profile and MUST name the explicit version or commit-pinned specification option. An explicit local prerelease selection SHALL install that exact version; a stable local checkout keeps its default local development path.
+
+#### Scenario: Prerelease local checkout without parameters
+
+- **WHEN** the installer runs from a local checkout whose setup version is alpha or RC and neither an explicit version nor a specification is supplied
+- **THEN** the installer refuses before changing the profile and names the explicit selection options
+
+#### Scenario: Explicit local prerelease selection
+
+- **WHEN** the user supplies the matching explicit version or commit-pinned specification for a local alpha or RC checkout
+- **THEN** the installer installs that exact prerelease and verifies the installed version
+
+#### Scenario: Stable local checkout
+
+- **WHEN** the installer runs from a local checkout whose setup version is stable and no explicit selection is supplied
+- **THEN** the installer uses that local checkout as before
+
 ## MODIFIED Requirements
 
 ### Requirement: Update by rerunning the installer
