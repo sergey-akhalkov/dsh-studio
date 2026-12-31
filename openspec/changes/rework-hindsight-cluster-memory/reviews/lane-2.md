@@ -155,7 +155,8 @@ finding remained.
 - **Round 4 reviewer**: `lane2-reviewer-credential-r4`, fresh read-only, commit `ca14847e3` (rebased as `d5de4576aebf30e00c658a9dd02ef08d39b285d2`) — **PASS**. No blocking findings. The `gitOutput` module mock intercepts `lib/export-git.js` imported by `lib/host-controller.js`, counts real calls before delegation, and the OneDev transition test asserts zero Git launches separately for readiness probe and verify; previous fixes remain intact and generated/vendored files match.
 - **Status**: **PASS** for task 2.18; same patches were rebased onto latest `origin/main` (`08e8c3d22`) as `82730bc85`, `0a8f326a4`, `a59767955`, `d5de4576a` (+ docs `24c7ae4bf`). Full gate at `24c7ae4bf`: 342 test files passed / 1 skipped, 4368 tests passed / 5 skipped, build 27 packages / 12 bundles, gen:check 1001, validate:repo 2479, clean diff. Prior Lane 2 PASS verdicts apply only to their recorded commits; full Hindsight suite 31 files / 247 tests passed at `ca14847e3`.
 
-## Post-review branch-default and owner-progress fix (pending)
+## Post-review branch-default and owner-progress fix
 
 - **Scope**: task 2.19 — first-run wizard branch defaults to `main`; owner confirmation shows Approved/applying state with first-start note and hides expiry/link.
-- **Status**: implementation and automated tests complete (full Hindsight suite 31 files / 247 tests passed); fresh lane review task 2.20 pending.
+- **Reviewer**: `lane2-reviewer-ux`, fresh read-only, commit `9fc9d737d` — **PASS**. No blocking findings. Default `main` applies only when no saved branch exists; empty saved branch is not replaced and remains invalid; Back/Cancel unchanged. Applying shows Approved, starting text and multi-minute note, hides expiry and verification link, disables Cancel; waiting/denial/expiry/retry/proof behavior unchanged. EN/RU keys consistent; generated and vendored clients match.
+- **Status**: **PASS** for task 2.20 at `9fc9d737d`; non-blocking notes: add tests for a non-`main` saved branch and clearing the field; starting text is generic for credentials/settings operations.

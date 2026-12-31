@@ -7,7 +7,7 @@
 - **Session**: spec-reviewer-r13 (latest round)
 - **Latest verdict**: PASS (round 13)
 - **Reviewed commit**: 510ce6512d347bb58e1ddfd43a03f6309eab2037
-- **Current status**: **Round 13 returned PASS** at `510ce6512`, approving the branch-default and approved-progress plan amendments. Round 12 and round 10 PASS remain historical for their commits only. Tasks 2.17–2.19 are implemented and lane review task 2.20 is pending; task 5.2 real acceptance remains BLOCKED (owner-gated) and final conformance/live acceptance and tasks 5.5–5.8 remain open, so no final acceptance PASS is claimed.
+- **Current status**: **Round 13 returned PASS** at `510ce6512`, approving the branch-default and approved-progress plan amendments. Round 12 and round 10 PASS remain historical for their commits only. Tasks 2.17–2.20 are complete including lane review PASS at `9fc9d737d`; task 5.2 real acceptance remains BLOCKED (owner-gated) and final conformance/live acceptance and tasks 5.5–5.8 remain open, so no final acceptance PASS is claimed.
 
 ## Round 1 — reviewer `spec-reviewer-hindsight`, commit `f245ed554`
 
