@@ -3,9 +3,9 @@
 - **Reviewer**: Codex (`subagent_codex`), fresh independent read-only sessions
 - **Preferred reviewer**: Codex (`subagent_codex`); **actual reviewer**: Codex (`subagent_codex`); no fallback
 - **Session**: fresh subagent sessions per round (no UUID exposed)
-- **Reviewed Commit**: 148e5a670
+- **Reviewed Commit**: 0b8eef8a4
 - **Verdict**: PASS
-- **Findings**: none in round 11; rounds 1, 2, 4, 5, 7, 8, 9 and 10 must-fix findings closed
+- **Findings**: none in round 14; rounds 1, 2, 4, 5, 7, 8, 9, 10, 12 and 13 must-fix findings closed
 - **Redaction**: reviewer requests and reviewed artifacts contained no credentials, tokens, keys or secret values; no redaction was required
 
 ## Round history
@@ -23,13 +23,16 @@
 | 9 | `7bed1044d` | FINDINGS | 1) `stablePreservedPath()` excluded all of `openspec/`, allowing non-archive edits such as `openspec/config.yaml`. Closed in `6b37ae326`: `archiveOnlyChange` bounds exceptions to specs/archive additions or edits and matched active-change deletions; negative config test and plan updates added. |
 | 10 | `6b37ae326` | FINDINGS | 1) `archivedCounterpart()` used a suffix match, so deleting active change `demo` was accepted with archive `2026-12-31-other-demo`. Closed in `148e5a670`: exact `YYYY-MM-DD-<name>` archive folder name required; negative suffix regression test and plan wording updated. |
 | 11 | `148e5a670` | PASS | Fresh reviewer verified the exact archive-name fix and prior findings closed; optional-only note for more parametrized edge tests. Plan coherently covers optional alpha, verified RC completion, stable owner request and both archive/stable orders without weakening product-content checks. |
+| 12 | `96328dead` | FINDINGS | 1) Interim RC blocked-report validation was too loose (missing kind/checks/statuses/summary consistency and failed-check detection). Closed in `065a09ca3`: `blockedReportProblem` validates structure, check statuses/evidence, blocked presence and zero-failed summary counts; tests cover malformed/failed structural cases. 2) Early return skipped remaining active/archived reports; closed in `065a09ca3`: all reports are checked and problems accumulate, with active/archive combination tests. 3) Design/proposal/goals/hindsight spec contradicted the narrow exception and implied interim RC completes delivery; updated to separate interim RC from verified delivery RC. 4) Conformance missed the interim RC scenario and had stale RC/stable PASS wording; updated. |
+| 13 | `065a09ca3` | FINDINGS | Remaining artifact contradictions: 1) hindsight-memory scenario required every report to be blocked, while code allows a PASS+BLOCKED mix with interim trailer; updated to require each report PASS or valid BLOCKED, with mixed-order tests. 2) Conformance claimed alpha needs only valid blocked; separated alpha from interim RC conditions. |
+| 14 | `0b8eef8a4` | PASS | Fresh reviewer confirmed both prior findings closed, no must-fix or optional findings; structural blocked validation, all-report checking, mixed PASS/BLOCKED orders, alpha vs interim RC distinction, stable/unmarked/failed/missing rejection, workflow gate ordering and plan coherence verified. |
 
 ## Verdict
 
-**PASS** (round 11, commit `148e5a670`). The reviewer checked the planning artifacts against the approved release-channel outcome, current release/preparation/workflow/recovery/installer contracts and existing main specs. Review was static; reviewers did not run build, tests, generation, network or file edits. The plan is complete: proposal, design, delta specs for `daily-release`, `hindsight-memory`, `openspec-delivery-flow`, `portable-setup` and `working-contract-fallback`, and executable tasks with lane reviews and the final serial group.
+**PASS** (round 14, commit `0b8eef8a4`). The reviewer checked the planning artifacts against the approved release-channel outcome, current release/preparation/workflow/recovery/installer contracts and existing main specs. Review was static; reviewers did not run build, tests, generation, network or file edits. The plan is complete: proposal, design, delta specs for `daily-release`, `hindsight-memory`, `openspec-delivery-flow`, `portable-setup` and `working-contract-fallback`, and executable tasks with lane reviews and the final serial group.
 
 ## Handoff
 
-- Plan artifacts and implementation corrections are committed on branch `rc-delivery-flow` for PR #130.
+- Plan artifacts and hardening corrections are committed on branch `release-11-1-0-rc` at `0b8eef8a4`; latest published delivery RC is `11.1.0-rc.3` at `96328dead`.
 - The owner merges the PR; release, sync and archive remain separate owner-authorized steps.
 - No UI behavior is changed by the plan, so no prototype or GIF is applicable at implementation; the final group records that reason.
