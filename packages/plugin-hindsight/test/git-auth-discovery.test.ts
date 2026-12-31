@@ -1,8 +1,9 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  findGhExecutable,
   ghCliTokenForHost,
   onedevCliTokenForRemote,
   onedevServerUrlFromPatch,
@@ -26,6 +27,50 @@ describe('Git CLI credential discovery', () => {
     })
     expect(token).toBe('ghs_discovered')
     expect(calls).toEqual(['gh', 'auth', 'token', '--hostname', 'github.com'])
+  })
+
+  it('treats a missing executable, failed command, empty token or empty host as unavailable', () => {
+    const empty = mkdtempSync(join(tmpdir(), 'dsh-hindsight-gh-empty-'))
+    tempDirs.push(empty)
+    expect(
+      findGhExecutable({ PATH: empty, LOCALAPPDATA: empty }, { platform: 'win32' }),
+    ).toBeUndefined()
+    expect(
+      ghCliTokenForHost('github.com', {
+        executable: 'gh',
+        run: () => ({ status: 1, stdout: 'ignored-token\n' }),
+      }),
+    ).toBeUndefined()
+    expect(
+      ghCliTokenForHost('github.com', {
+        executable: 'gh',
+        run: () => ({ status: 0, stdout: ' \n' }),
+      }),
+    ).toBeUndefined()
+    expect(
+      ghCliTokenForHost('', {
+        executable: 'gh',
+        run: () => ({ status: 0, stdout: 'ignored-token\n' }),
+      }),
+    ).toBeUndefined()
+  })
+
+  it('finds the active or installed plugin-managed GitHub CLI executable', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-hindsight-gh-managed-'))
+    tempDirs.push(root)
+    const base = join(root, 'dsh-studio', 'github-cli')
+    const versionDir = join(base, 'versions', '2.108.0')
+    mkdirSync(versionDir, { recursive: true })
+    const executable = join(versionDir, 'gh.exe')
+    writeFileSync(executable, '')
+    writeFileSync(join(base, 'active.json'), JSON.stringify({ version: '2.108.0' }))
+    expect(findGhExecutable({ PATH: '', LOCALAPPDATA: root }, { platform: 'win32' })).toBe(
+      executable,
+    )
+    rmSync(join(base, 'active.json'))
+    expect(findGhExecutable({ PATH: '', LOCALAPPDATA: root }, { platform: 'win32' })).toBe(
+      executable,
+    )
   })
 
   it('reuses the stored OneDev token only for the configured OneDev origin', async () => {

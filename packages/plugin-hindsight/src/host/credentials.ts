@@ -6,7 +6,12 @@ import type {
 } from './webhook-delivery-sidecar.js'
 
 export const HINDSIGHT_LLM_CREDENTIAL_REF = 'HINDSIGHT_API_LLM_API_KEY'
+export const HINDSIGHT_DEEPSEEK_CREDENTIAL_REF = 'DEEPSEEK_API_KEY'
 export const HINDSIGHT_GIT_CREDENTIAL_RECORD = 'dsh-studio-hindsight/git-access-token'
+
+export function isDeepSeekProvider(provider: string | undefined): boolean {
+  return typeof provider === 'string' && provider.toLowerCase() === 'deepseek'
+}
 
 export interface DshCredentialDescriptorLike {
   readonly configured?: boolean
@@ -36,6 +41,46 @@ export interface DshHindsightCredentialsLike {
   ): Promise<WebhookCredentialRecord | undefined>
 }
 
+export interface DshCredentialReadResult {
+  readonly present: boolean
+  readonly value?: string
+  readonly unreadable?: boolean
+}
+
+/** Read a DSH credential reference, distinguishing absence from an unreadable value. */
+export async function readDshCredentialReference(
+  service: DshHindsightCredentialsLike | undefined,
+  reference: string,
+): Promise<DshCredentialReadResult> {
+  try {
+    if (typeof service?.resolve === 'function') {
+      const resolved = await service.resolve(reference)
+      if (typeof resolved === 'string') {
+        return resolved === '' ? { present: false } : { present: true, value: resolved }
+      }
+      if (resolved !== undefined && resolved !== null) {
+        if (typeof resolved.value !== 'string' || resolved.value === '') {
+          return { present: resolved.value !== undefined }
+        }
+        return { present: true, value: resolved.value }
+      }
+    }
+    if (typeof service?.get === 'function') {
+      const value = await service.get(reference)
+      if (typeof value === 'string') {
+        return value === '' ? { present: false } : { present: true, value }
+      }
+    }
+    return { present: false }
+  } catch {
+    return { present: true, unreadable: true }
+  }
+}
+
+export interface DshHindsightCredentialStoreOptions {
+  readonly isDeepSeekProvider?: () => boolean
+}
+
 function normalizeDescriptor(
   value: DshCredentialDescriptorLike | undefined,
   unavailableCause: string,
@@ -54,6 +99,7 @@ function normalizeDescriptor(
 
 export function createDshHindsightCredentialStore(
   credentials: () => DshHindsightCredentialsLike | undefined,
+  options: DshHindsightCredentialStoreOptions = {},
 ): HindsightCredentialStorePort {
   return {
     async status(kind) {
@@ -78,31 +124,67 @@ export function createDshHindsightCredentialStore(
             await service.describe(HINDSIGHT_LLM_CREDENTIAL_REF),
             'LLM credential is not configured.',
           )
-          if (own.configured) return own
-          try {
-            if (typeof service.resolve === 'function') {
-              const resolved = await service.resolve('DEEPSEEK_API_KEY')
-              const value = typeof resolved === 'string' ? resolved : resolved?.value
-              if (typeof value === 'string' && value !== '') {
-                return { configured: true, writable: own.writable, source: 'dsh-deepseek' }
+          if (own.configured) {
+            if (typeof service.resolve === 'function' || typeof service.get === 'function') {
+              const ownRead = await readDshCredentialReference(
+                service,
+                HINDSIGHT_LLM_CREDENTIAL_REF,
+              )
+              if (ownRead.unreadable === true) {
+                return {
+                  configured: false,
+                  writable: own.writable,
+                  cause: 'The Hindsight LLM credential could not be read.',
+                }
+              }
+              if (ownRead.value === undefined) {
+                return {
+                  configured: false,
+                  writable: own.writable,
+                  cause: own.cause ?? 'LLM credential is not configured.',
+                }
               }
             }
-            if (typeof service.get === 'function') {
-              const value = await service.get('DEEPSEEK_API_KEY')
-              if (typeof value === 'string' && value !== '') {
-                return { configured: true, writable: own.writable, source: 'dsh-deepseek' }
-              }
+            return own
+          }
+          if (options.isDeepSeekProvider?.() !== true) return own
+          const shared = await readDshCredentialReference(
+            service,
+            HINDSIGHT_DEEPSEEK_CREDENTIAL_REF,
+          )
+          if (shared.unreadable === true) {
+            return {
+              configured: false,
+              writable: own.writable,
+              cause: 'The shared DSH DeepSeek credential could not be read.',
             }
-          } catch {
-            // Fall back to the Hindsight-specific credential status.
+          }
+          if (shared.value !== undefined) {
+            return { configured: true, writable: own.writable, source: 'dsh-deepseek' }
           }
           return own
         }
         if (typeof service.describeRecord === 'function') {
-          return normalizeDescriptor(
+          const descriptor = normalizeDescriptor(
             await service.describeRecord(HINDSIGHT_GIT_CREDENTIAL_RECORD),
             'Git credential is not configured.',
           )
+          if (descriptor.configured && typeof service.readRecord === 'function') {
+            const record = await service.readRecord(HINDSIGHT_GIT_CREDENTIAL_RECORD)
+            const readable =
+              record !== undefined &&
+              record.kind === 'api-key' &&
+              typeof record.key === 'string' &&
+              record.key !== ''
+            if (!readable) {
+              return {
+                configured: false,
+                writable: descriptor.writable,
+                cause: 'The Git credential could not be read.',
+              }
+            }
+          }
+          return descriptor
         }
         if (typeof service.readRecord === 'function') {
           const record = await service.readRecord(HINDSIGHT_GIT_CREDENTIAL_RECORD)

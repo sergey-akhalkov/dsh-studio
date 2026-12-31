@@ -1,5 +1,36 @@
 export const HINDSIGHT_LLM_CREDENTIAL_REF = 'HINDSIGHT_API_LLM_API_KEY';
+export const HINDSIGHT_DEEPSEEK_CREDENTIAL_REF = 'DEEPSEEK_API_KEY';
 export const HINDSIGHT_GIT_CREDENTIAL_RECORD = 'dsh-studio-hindsight/git-access-token';
+export function isDeepSeekProvider(provider) {
+    return typeof provider === 'string' && provider.toLowerCase() === 'deepseek';
+}
+/** Read a DSH credential reference, distinguishing absence from an unreadable value. */
+export async function readDshCredentialReference(service, reference) {
+    try {
+        if (typeof service?.resolve === 'function') {
+            const resolved = await service.resolve(reference);
+            if (typeof resolved === 'string') {
+                return resolved === '' ? { present: false } : { present: true, value: resolved };
+            }
+            if (resolved !== undefined && resolved !== null) {
+                if (typeof resolved.value !== 'string' || resolved.value === '') {
+                    return { present: resolved.value !== undefined };
+                }
+                return { present: true, value: resolved.value };
+            }
+        }
+        if (typeof service?.get === 'function') {
+            const value = await service.get(reference);
+            if (typeof value === 'string') {
+                return value === '' ? { present: false } : { present: true, value };
+            }
+        }
+        return { present: false };
+    }
+    catch {
+        return { present: true, unreadable: true };
+    }
+}
 function normalizeDescriptor(value, unavailableCause) {
     if (value === undefined) {
         return { configured: false, writable: false, cause: unavailableCause };
@@ -12,7 +43,7 @@ function normalizeDescriptor(value, unavailableCause) {
         ...(configured ? {} : { cause: value.cause ?? value.reason ?? 'Not configured' }),
     };
 }
-export function createDshHindsightCredentialStore(credentials) {
+export function createDshHindsightCredentialStore(credentials, options = {}) {
     return {
         async status(kind) {
             const service = credentials();
@@ -33,30 +64,58 @@ export function createDshHindsightCredentialStore(credentials) {
                         };
                     }
                     const own = normalizeDescriptor(await service.describe(HINDSIGHT_LLM_CREDENTIAL_REF), 'LLM credential is not configured.');
-                    if (own.configured)
+                    if (own.configured) {
+                        if (typeof service.resolve === 'function' || typeof service.get === 'function') {
+                            const ownRead = await readDshCredentialReference(service, HINDSIGHT_LLM_CREDENTIAL_REF);
+                            if (ownRead.unreadable === true) {
+                                return {
+                                    configured: false,
+                                    writable: own.writable,
+                                    cause: 'The Hindsight LLM credential could not be read.',
+                                };
+                            }
+                            if (ownRead.value === undefined) {
+                                return {
+                                    configured: false,
+                                    writable: own.writable,
+                                    cause: own.cause ?? 'LLM credential is not configured.',
+                                };
+                            }
+                        }
                         return own;
-                    try {
-                        if (typeof service.resolve === 'function') {
-                            const resolved = await service.resolve('DEEPSEEK_API_KEY');
-                            const value = typeof resolved === 'string' ? resolved : resolved?.value;
-                            if (typeof value === 'string' && value !== '') {
-                                return { configured: true, writable: own.writable, source: 'dsh-deepseek' };
-                            }
-                        }
-                        if (typeof service.get === 'function') {
-                            const value = await service.get('DEEPSEEK_API_KEY');
-                            if (typeof value === 'string' && value !== '') {
-                                return { configured: true, writable: own.writable, source: 'dsh-deepseek' };
-                            }
-                        }
                     }
-                    catch {
-                        // Fall back to the Hindsight-specific credential status.
+                    if (options.isDeepSeekProvider?.() !== true)
+                        return own;
+                    const shared = await readDshCredentialReference(service, HINDSIGHT_DEEPSEEK_CREDENTIAL_REF);
+                    if (shared.unreadable === true) {
+                        return {
+                            configured: false,
+                            writable: own.writable,
+                            cause: 'The shared DSH DeepSeek credential could not be read.',
+                        };
+                    }
+                    if (shared.value !== undefined) {
+                        return { configured: true, writable: own.writable, source: 'dsh-deepseek' };
                     }
                     return own;
                 }
                 if (typeof service.describeRecord === 'function') {
-                    return normalizeDescriptor(await service.describeRecord(HINDSIGHT_GIT_CREDENTIAL_RECORD), 'Git credential is not configured.');
+                    const descriptor = normalizeDescriptor(await service.describeRecord(HINDSIGHT_GIT_CREDENTIAL_RECORD), 'Git credential is not configured.');
+                    if (descriptor.configured && typeof service.readRecord === 'function') {
+                        const record = await service.readRecord(HINDSIGHT_GIT_CREDENTIAL_RECORD);
+                        const readable = record !== undefined &&
+                            record.kind === 'api-key' &&
+                            typeof record.key === 'string' &&
+                            record.key !== '';
+                        if (!readable) {
+                            return {
+                                configured: false,
+                                writable: descriptor.writable,
+                                cause: 'The Git credential could not be read.',
+                            };
+                        }
+                    }
+                    return descriptor;
                 }
                 if (typeof service.readRecord === 'function') {
                     const record = await service.readRecord(HINDSIGHT_GIT_CREDENTIAL_RECORD);

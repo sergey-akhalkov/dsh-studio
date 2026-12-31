@@ -62,6 +62,7 @@ function tempDir(): string {
 class FakeCredentials {
   readonly env = new Map<string, string>()
   readonly records = new Map<string, { kind?: string; key?: string; payload?: unknown }>()
+  readonly unreadable = new Set<string>()
 
   async describe(reference: string) {
     return { configured: this.env.has(reference), writable: true }
@@ -72,6 +73,7 @@ class FakeCredentials {
   }
 
   get(reference: string) {
+    if (this.unreadable.has(reference)) throw new Error('unreadable credential')
     return this.env.get(reference)
   }
 
@@ -80,6 +82,7 @@ class FakeCredentials {
   }
 
   async readRecord(key: string) {
+    if (this.unreadable.has(`record:${key}`)) throw new Error('unreadable record')
     return this.records.get(key)
   }
 
@@ -669,6 +672,233 @@ describe('plugin-hindsight Host entry', () => {
     }
   })
 
+  it('uses one LLM precedence and provider gate across standalone runtime and readiness status', async () => {
+    const root = tempDir()
+    const { ctx, disposers, credentials } = fakeContext()
+    const controller = new HindsightHostController(ctx, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_123,
+      autoStartRuntime: false,
+    })
+    await controller.prepare()
+    try {
+      const raw = controller as unknown as {
+        runtimeEnvironment(
+          settings?: typeof VALID_SETTINGS,
+        ): Promise<Record<string, string | undefined>>
+        credentialStore: {
+          status(kind: 'llm' | 'git'): Promise<{
+            configured: boolean
+            source?: string
+          }>
+        }
+        workflowSettingsStore: { saveStandalone(input: unknown): unknown }
+      }
+      credentials.env.set('HINDSIGHT_API_LLM_API_KEY', 'dedicated-llm')
+      credentials.env.set('DEEPSEEK_API_KEY', 'shared-dsh')
+      expect(await raw.runtimeEnvironment(VALID_SETTINGS)).toMatchObject({
+        HINDSIGHT_API_LLM_API_KEY: 'dedicated-llm',
+      })
+      expect((await raw.credentialStore.status('llm')).configured).toBe(true)
+      expect((await raw.credentialStore.status('llm')).source).not.toBe('dsh-deepseek')
+
+      credentials.env.delete('HINDSIGHT_API_LLM_API_KEY')
+      expect(await raw.runtimeEnvironment(VALID_SETTINGS)).toMatchObject({
+        HINDSIGHT_API_LLM_API_KEY: 'shared-dsh',
+      })
+      expect(await raw.credentialStore.status('llm')).toMatchObject({
+        configured: true,
+        source: 'dsh-deepseek',
+      })
+
+      const otherProvider = { ...VALID_SETTINGS, llm: { provider: 'openai', model: 'gpt-test' } }
+      raw.workflowSettingsStore.saveStandalone(otherProvider)
+      expect(await raw.runtimeEnvironment(otherProvider)).not.toHaveProperty(
+        'HINDSIGHT_API_LLM_API_KEY',
+      )
+      expect((await raw.credentialStore.status('llm')).configured).toBe(false)
+
+      credentials.env.set('HINDSIGHT_API_LLM_API_KEY', 'dedicated-other')
+      expect(await raw.runtimeEnvironment(otherProvider)).toMatchObject({
+        HINDSIGHT_API_LLM_API_KEY: 'dedicated-other',
+      })
+      expect((await raw.credentialStore.status('llm')).configured).toBe(true)
+    } finally {
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
+    }
+  })
+
+  it('fails closed on an unreadable LLM or Git credential without hiding the other field', async () => {
+    const root = tempDir()
+    const { ctx, disposers, credentials } = fakeContext()
+    credentials.env.set('HINDSIGHT_API_LLM_API_KEY', 'unreadable-dedicated')
+    credentials.unreadable.add('HINDSIGHT_API_LLM_API_KEY')
+    credentials.env.set('DEEPSEEK_API_KEY', 'shared-dsh')
+    credentials.records.set('dsh-studio-hindsight/git-access-token', {
+      kind: 'api-key',
+      key: 'unreadable-git',
+    })
+    credentials.unreadable.add('record:dsh-studio-hindsight/git-access-token')
+    const controller = new HindsightHostController(ctx, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_124,
+      autoStartRuntime: false,
+    })
+    await controller.prepare()
+    try {
+      const raw = controller as unknown as {
+        runtimeEnvironment(
+          settings?: typeof VALID_SETTINGS,
+        ): Promise<Record<string, string | undefined>>
+        credentialStore: {
+          status(kind: 'llm' | 'git'): Promise<{ configured: boolean; cause?: string }>
+        }
+        probeLocalGitAccess(settings?: typeof VALID_SETTINGS): Promise<{ configured: boolean }>
+      }
+      expect(await raw.runtimeEnvironment(VALID_SETTINGS)).not.toHaveProperty(
+        'HINDSIGHT_API_LLM_API_KEY',
+      )
+      expect(await raw.credentialStore.status('llm')).toMatchObject({ configured: false })
+      expect(await raw.credentialStore.status('git')).toMatchObject({ configured: false })
+      expect((await raw.probeLocalGitAccess(VALID_SETTINGS)).configured).toBe(false)
+
+      credentials.unreadable.delete('HINDSIGHT_API_LLM_API_KEY')
+      expect(await raw.runtimeEnvironment(VALID_SETTINGS)).toMatchObject({
+        HINDSIGHT_API_LLM_API_KEY: 'unreadable-dedicated',
+      })
+      credentials.env.delete('HINDSIGHT_API_LLM_API_KEY')
+      expect(await raw.runtimeEnvironment(VALID_SETTINGS)).toMatchObject({
+        HINDSIGHT_API_LLM_API_KEY: 'shared-dsh',
+      })
+      expect(await raw.credentialStore.status('llm')).toMatchObject({
+        configured: true,
+        source: 'dsh-deepseek',
+      })
+      expect((await raw.credentialStore.status('git')).configured).toBe(false)
+    } finally {
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
+    }
+  })
+
+  it('prefers the delivered cluster LLM secret across runtime and readiness through rotation and provider changes', async () => {
+    const root = tempDir()
+    const cluster = fakeCluster({ settings: VALID_SETTINGS })
+    const secrets = new FakeSecrets()
+    secrets.addDescriptor('hindsight-memory/llm-api-key', true)
+    secrets.addDescriptor('hindsight-memory/git-access-token', true)
+    const { ctx, disposers, credentials } = fakeContext({
+      remoteAgentsCluster: cluster.service,
+      remoteAgentsSecrets: secrets,
+    })
+    const llmSecretRecord = secretCredentialKey('hindsight-memory/llm-api-key')
+    const gitSecretRecord = secretCredentialKey('hindsight-memory/git-access-token')
+    credentials.env.set('HINDSIGHT_API_LLM_API_KEY', 'dedicated-llm')
+    credentials.env.set('DEEPSEEK_API_KEY', 'shared-dsh')
+    credentials.records.set(llmSecretRecord, { kind: 'api-key', key: 'delivered-llm' })
+    credentials.records.set(gitSecretRecord, { kind: 'api-key', key: 'delivered-git' })
+    const controller = new HindsightHostController(ctx, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_125,
+      autoStartRuntime: false,
+    })
+    await controller.prepare()
+    try {
+      const raw = controller as unknown as {
+        runtimeEnvironment(
+          settings?: typeof VALID_SETTINGS,
+        ): Promise<Record<string, string | undefined>>
+      }
+      expect((await controller.workflow.getCredentialStatus()).llm).toMatchObject({
+        configured: true,
+        source: 'cluster',
+      })
+      expect(await raw.runtimeEnvironment(VALID_SETTINGS)).toMatchObject({
+        HINDSIGHT_API_LLM_API_KEY: 'delivered-llm',
+      })
+
+      credentials.records.set(llmSecretRecord, { kind: 'api-key', key: 'delivered-llm-v2' })
+      expect(await raw.runtimeEnvironment(VALID_SETTINGS)).toMatchObject({
+        HINDSIGHT_API_LLM_API_KEY: 'delivered-llm-v2',
+      })
+
+      credentials.records.delete(llmSecretRecord)
+      secrets.descriptors.delete('hindsight-memory/llm-api-key')
+      expect((await controller.workflow.getCredentialStatus()).llm).toMatchObject({
+        configured: true,
+        source: 'local',
+      })
+      expect(await raw.runtimeEnvironment(VALID_SETTINGS)).toMatchObject({
+        HINDSIGHT_API_LLM_API_KEY: 'dedicated-llm',
+      })
+
+      const otherProvider = { ...VALID_SETTINGS, llm: { provider: 'openai', model: 'gpt-test' } }
+      cluster.state.entry = { value: otherProvider, revision: 2 }
+      expect(await raw.runtimeEnvironment(otherProvider)).toMatchObject({
+        HINDSIGHT_API_LLM_API_KEY: 'dedicated-llm',
+      })
+      expect((await controller.workflow.getCredentialStatus()).llm.configured).toBe(true)
+      credentials.env.delete('HINDSIGHT_API_LLM_API_KEY')
+      expect(await raw.runtimeEnvironment(otherProvider)).not.toHaveProperty(
+        'HINDSIGHT_API_LLM_API_KEY',
+      )
+      expect((await controller.workflow.getCredentialStatus()).llm.configured).toBe(false)
+
+      cluster.state.entry = { value: VALID_SETTINGS, revision: 3 }
+      expect(await raw.runtimeEnvironment(VALID_SETTINGS)).toMatchObject({
+        HINDSIGHT_API_LLM_API_KEY: 'shared-dsh',
+      })
+      expect((await controller.workflow.getCredentialStatus()).llm).toMatchObject({
+        configured: true,
+        source: 'dsh-deepseek',
+      })
+      expect(secrets.published).toEqual([])
+    } finally {
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
+    }
+  })
+
+  it('resolves the OneDev CLI token from the profile patch for the matching remote origin', async () => {
+    const root = tempDir()
+    const profile = tempDir()
+    writeFileSync(
+      join(profile, 'cordis.patch.yml'),
+      '- id: dsh-studio-onedev-cli\n  config:\n    serverUrl: https://onedev.example.test/\n',
+      'utf8',
+    )
+    const { ctx, disposers, credentials } = fakeContext({ profileContext: { dir: profile } })
+    credentials.records.set('dsh-studio-onedev-cli/access-token', {
+      kind: 'api-key',
+      key: 'tod-token',
+    })
+    const controller = new HindsightHostController(ctx, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_126,
+      autoStartRuntime: false,
+    })
+    await controller.prepare()
+    try {
+      const raw = controller as unknown as {
+        resolveGitCredential(url?: string): Promise<{ value?: string }>
+      }
+      expect(
+        (await raw.resolveGitCredential('https://onedev.example.test/org/memory.git')).value,
+      ).toBe('tod-token')
+      expect(
+        (await raw.resolveGitCredential('https://unmatched.example.test/org/memory.git')).value,
+      ).toBeUndefined()
+    } finally {
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
+    }
+  })
+
   it('activates the verified current runtime during emergency ownership without consulting the catalog', async () => {
     const root = tempDir()
     const cluster = fakeCluster({ settings: VALID_SETTINGS })
@@ -742,7 +972,7 @@ describe('plugin-hindsight Host entry', () => {
         lastActivatedOwnerKey?: string
         gatewayOwnership(): unknown
         runtimeEnvironment(): Promise<Record<string, string | undefined>>
-        credentialValue(kind: 'llm' | 'git'): Promise<string | undefined>
+        resolveGitCredential(): Promise<{ value?: string }>
         clusterDeps(settings: typeof VALID_SETTINGS): Promise<
           | {
               publisher: { options?: { gitEnv?: Record<string, string | undefined> } }
@@ -814,7 +1044,7 @@ describe('plugin-hindsight Host entry', () => {
         kind: 'api-key',
         key: 'sentinel-delivered-git',
       })
-      expect(await raw.credentialValue('git')).toBe('sentinel-delivered-git')
+      expect((await raw.resolveGitCredential()).value).toBe('sentinel-delivered-git')
       const deps = await raw.clusterDeps(VALID_SETTINGS)
       expect(deps).toBeDefined()
       expect(deps?.publisher.options?.gitEnv).toMatchObject({
@@ -1312,9 +1542,17 @@ describe('plugin-hindsight Host entry', () => {
     const secrets = new FakeSecrets()
     secrets.addDescriptor('hindsight-memory/llm-api-key', true)
     secrets.addDescriptor('hindsight-memory/git-access-token', true)
-    const { ctx, disposers } = fakeContext({
+    const { ctx, disposers, credentials } = fakeContext({
       remoteAgentsCluster: cluster.service,
       remoteAgentsSecrets: secrets,
+    })
+    credentials.records.set(secretCredentialKey('hindsight-memory/llm-api-key'), {
+      kind: 'api-key',
+      key: 'sentinel-delivered-llm',
+    })
+    credentials.records.set(secretCredentialKey('hindsight-memory/git-access-token'), {
+      kind: 'api-key',
+      key: 'sentinel-delivered-git',
     })
     const controller = new HindsightHostController(ctx, {
       dataDir: root,

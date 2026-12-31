@@ -4,7 +4,9 @@ export interface GhTokenRunResult {
     readonly stdout: string;
 }
 export type GhTokenRunner = (executable: string, args: readonly string[]) => GhTokenRunResult;
-export declare function findGhExecutable(env?: NodeJS.ProcessEnv): string | undefined;
+export declare function findGhExecutable(env?: NodeJS.ProcessEnv, options?: {
+    readonly platform?: NodeJS.Platform;
+}): string | undefined;
 export declare function ghCliTokenForHost(host: string, options?: {
     readonly executable?: string;
     readonly run?: GhTokenRunner;

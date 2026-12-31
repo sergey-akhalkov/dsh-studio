@@ -23,9 +23,13 @@ function defaultRunGh(executable: string, args: readonly string[]): GhTokenRunRe
   return { status: result.status, stdout: result.stdout ?? '' }
 }
 
-export function findGhExecutable(env: NodeJS.ProcessEnv = process.env): string | undefined {
-  const delimiter = process.platform === 'win32' ? ';' : ':'
-  const names = process.platform === 'win32' ? ['gh.exe', 'gh.cmd'] : ['gh']
+export function findGhExecutable(
+  env: NodeJS.ProcessEnv = process.env,
+  options: { readonly platform?: NodeJS.Platform } = {},
+): string | undefined {
+  const platform = options.platform ?? process.platform
+  const delimiter = platform === 'win32' ? ';' : ':'
+  const names = platform === 'win32' ? ['gh.exe', 'gh.cmd'] : ['gh']
   for (const directory of (env.PATH ?? '').split(delimiter)) {
     if (directory === '') continue
     for (const name of names) {
@@ -33,7 +37,7 @@ export function findGhExecutable(env: NodeJS.ProcessEnv = process.env): string |
       if (existsSync(candidate)) return candidate
     }
   }
-  if (process.platform === 'win32' && env.LOCALAPPDATA !== undefined) {
+  if (platform === 'win32' && env.LOCALAPPDATA !== undefined) {
     const base = join(env.LOCALAPPDATA, 'dsh-studio', 'github-cli')
     const root = join(base, 'versions')
     let activeVersion: string | undefined

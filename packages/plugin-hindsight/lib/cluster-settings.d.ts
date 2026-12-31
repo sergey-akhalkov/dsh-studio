@@ -80,7 +80,7 @@ export interface HindsightCredentialStatus {
     readonly source: 'cluster' | 'local-helper' | 'dsh-deepseek' | 'local' | 'missing';
     readonly revision?: number;
     readonly digest?: string;
-    readonly state: 'ready' | 'missing' | 'non-exportable';
+    readonly state: 'ready' | 'missing' | 'non-exportable' | 'unreadable';
 }
 export interface HindsightWebhookDeliveryDiagnostic {
     readonly deliveryRef: string;
@@ -125,7 +125,7 @@ export interface HindsightClusterSettingsOptions {
         readonly url: string;
         readonly branch: string;
     }) => Promise<LocalGitAccess> | LocalGitAccess;
-    readonly localLlmAccess?: () => Promise<LocalLlmAccess> | LocalLlmAccess;
+    readonly localLlmAccess?: (settings?: HindsightSettingsV1) => Promise<LocalLlmAccess> | LocalLlmAccess;
     readonly runtimeReady?: () => Promise<boolean> | boolean;
     readonly repositoryReady?: () => Promise<{
         readonly ok: boolean;

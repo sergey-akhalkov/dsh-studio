@@ -24,8 +24,11 @@ import {
   createDshHindsightCredentialStore,
   createDshWebhookRecordStore,
   type DshHindsightCredentialsLike,
+  HINDSIGHT_DEEPSEEK_CREDENTIAL_REF,
   HINDSIGHT_GIT_CREDENTIAL_RECORD,
   HINDSIGHT_LLM_CREDENTIAL_REF,
+  isDeepSeekProvider,
+  readDshCredentialReference,
 } from './credentials.js'
 import { HindsightDiagnostics } from './diagnostics.js'
 import { effectiveConfigPath, writeEffectiveHindsightConfig } from './effective-config.js'
@@ -48,6 +51,7 @@ import {
   type HindsightHostContextLike,
   registerHindsightSettingsRoutesWhenAvailable,
 } from './settings-routes.js'
+import { DEFAULT_HINDSIGHT_SETTINGS } from './settings-rules.js'
 import {
   type HindsightClusterSettingsPort,
   HindsightSettingsStore,
@@ -198,6 +202,7 @@ export class HindsightHostController {
   private readonly sidecar: WebhookDeliverySidecar
   private readonly credentialStore = createDshHindsightCredentialStore(
     () => this.ctx.get('credentials') as DshHindsightCredentialsLike | undefined,
+    { isDeepSeekProvider: () => isDeepSeekProvider(this.effectiveLlmProvider()) },
   )
   private readonly historyStore: OperationHistoryStore
   private readonly runtimeRoot: string
@@ -568,88 +573,83 @@ export class HindsightHostController {
     return await run
   }
 
-  private async credentialValue(
-    kind: 'llm' | 'git',
-    remoteUrl?: string,
-  ): Promise<string | undefined> {
-    if (kind === 'llm') {
-      let ownKey: string | undefined
-      try {
-        const credentials = this.credentialsService()
-        if (typeof credentials?.resolve === 'function') {
-          const resolved = await credentials.resolve(HINDSIGHT_LLM_CREDENTIAL_REF)
-          if (typeof resolved === 'string' && resolved !== '') ownKey = resolved
-          if (
-            ownKey === undefined &&
-            typeof resolved === 'object' &&
-            resolved !== null &&
-            typeof resolved.value === 'string' &&
-            resolved.value !== ''
-          ) {
-            ownKey = resolved.value
-          }
-        }
-        if (ownKey === undefined && typeof credentials?.get === 'function') {
-          const value = await credentials.get(HINDSIGHT_LLM_CREDENTIAL_REF)
-          if (typeof value === 'string' && value !== '') ownKey = value
-        }
-        if (ownKey !== undefined) return ownKey
-      } catch {
-        // Fall through to delivered secret storage.
-      }
-      try {
-        const delivered = await this.secretValueReader.readSecret(HINDSIGHT_SECRET_IDS.llmApiKey)
-        if (typeof delivered === 'string' && delivered !== '') return delivered
-      } catch {
-        // Fall through to the shared DSH DeepSeek key.
-      }
-      try {
-        const credentials = this.credentialsService()
-        // Reuse the DeepSeek key that Settings -> Models already configured for DSH.
-        if (typeof credentials?.resolve === 'function') {
-          const resolved = await credentials.resolve('DEEPSEEK_API_KEY')
-          if (typeof resolved === 'string' && resolved !== '') return resolved
-          if (
-            typeof resolved === 'object' &&
-            resolved !== null &&
-            typeof resolved.value === 'string' &&
-            resolved.value !== ''
-          ) {
-            return resolved.value
-          }
-        }
-        if (typeof credentials?.get === 'function') {
-          const value = await credentials.get('DEEPSEEK_API_KEY')
-          if (typeof value === 'string' && value !== '') return value
-        }
-      } catch {
-        // No shared DSH DeepSeek key is readable.
-      }
-      return undefined
+  private effectiveLlmProvider(): string {
+    return (
+      this.workflowSettingsStore?.get().settings.llm.provider ??
+      this.activationSettings?.llm.provider ??
+      DEFAULT_HINDSIGHT_SETTINGS.llm.provider
+    )
+  }
+
+  private async readDeliveredLlmKey(): Promise<{
+    readonly present: boolean
+    readonly value?: string
+  }> {
+    try {
+      const delivered = await this.secretValueReader.readSecret(HINDSIGHT_SECRET_IDS.llmApiKey)
+      if (typeof delivered !== 'string') return { present: false }
+      return delivered === '' ? { present: true } : { present: true, value: delivered }
+    } catch {
+      return { present: true }
     }
+  }
+
+  private async resolveLocalLlmCredential(
+    settings?: HindsightSettingsV1,
+  ): Promise<{ readonly value?: string; readonly source: 'local' | 'dsh-deepseek' }> {
+    const credentials = this.credentialsService()
+    const own = await readDshCredentialReference(credentials, HINDSIGHT_LLM_CREDENTIAL_REF)
+    if (own.present) {
+      return own.unreadable === true || own.value === undefined
+        ? { source: 'local' }
+        : { value: own.value, source: 'local' }
+    }
+    const provider = settings?.llm.provider ?? this.effectiveLlmProvider()
+    if (!isDeepSeekProvider(provider)) return { source: 'local' }
+    const shared = await readDshCredentialReference(credentials, HINDSIGHT_DEEPSEEK_CREDENTIAL_REF)
+    return shared.value === undefined
+      ? { source: 'dsh-deepseek' }
+      : { value: shared.value, source: 'dsh-deepseek' }
+  }
+
+  /** Shared LLM precedence: delivered cluster secret, dedicated key, then eligible DSH DeepSeek key. */
+  private async resolveLlmCredential(settings?: HindsightSettingsV1): Promise<string | undefined> {
+    if (this.clusterConfigured()) {
+      const delivered = await this.readDeliveredLlmKey()
+      if (delivered.present) return delivered.value
+    }
+    return (await this.resolveLocalLlmCredential(settings)).value
+  }
+
+  private async resolveGitCredential(
+    remoteUrl?: string,
+  ): Promise<{ readonly value?: string; readonly unreadable?: boolean }> {
     try {
       const delivered = await this.secretValueReader.readSecret(HINDSIGHT_SECRET_IDS.gitAccessToken)
-      if (typeof delivered === 'string' && delivered !== '') return delivered
+      if (typeof delivered === 'string') {
+        return delivered === '' ? { unreadable: true } : { value: delivered }
+      }
     } catch {
-      // Fall through to the local token record.
+      return { unreadable: true }
     }
     try {
       const record = await this.credentialsService()?.readRecord?.(HINDSIGHT_GIT_CREDENTIAL_RECORD)
-      if (record?.kind === 'api-key' && typeof record.key === 'string' && record.key !== '') {
-        return record.key
+      if (record !== undefined) {
+        if (record.kind !== 'api-key' || typeof record.key !== 'string' || record.key === '') {
+          return { unreadable: true }
+        }
+        return { value: record.key }
       }
     } catch {
-      // No readable Git token; node-local Git helper/SSH may still work.
+      return { unreadable: true }
     }
     const url =
       remoteUrl ??
       this.activationSettings?.remote.url ??
       this.workflowSettingsStore?.get().settings.remote.url
-    if (url != null) {
-      const token = await this.discoverGitCliToken(url)
-      if (token !== undefined) return token
-    }
-    return undefined
+    if (url == null) return {}
+    const token = await this.discoverGitCliToken(url)
+    return token === undefined ? {} : { value: token }
   }
 
   private profileDirectory(): string | undefined {
@@ -699,7 +699,7 @@ export class HindsightHostController {
       env.HINDSIGHT_API_LLM_PROVIDER = settings.llm.provider
       env.HINDSIGHT_API_LLM_MODEL = settings.llm.model
     }
-    const llmKey = await this.credentialValue('llm')
+    const llmKey = await this.resolveLlmCredential(settings)
     if (llmKey !== undefined) env.HINDSIGHT_API_LLM_API_KEY = llmKey
     return env
   }
@@ -726,19 +726,23 @@ export class HindsightHostController {
     let value: LocalGitAccess = { configured: false, source: 'none' }
     try {
       mkdirSync(join(this.dataRoot, 'state'), { recursive: true })
-      const token = await this.credentialValue('git', url)
-      const gitEnv =
-        token === undefined ? {} : createGitCredentialEnv(join(this.dataRoot, 'state'), token)
-      const result = await gitOutput(['ls-remote', '--heads', url, branch], {
-        cwd: join(this.dataRoot, 'state'),
-        timeoutMs: 10_000,
-        allowFailure: true,
-        env: gitEnv,
-      })
-      if (result.code === 0) {
-        value = {
-          configured: true,
-          source: /^(?:ssh:\/\/|git@)/iu.test(url) ? 'ssh' : 'helper',
+      const git = await this.resolveGitCredential(url)
+      if (git.unreadable !== true) {
+        const gitEnv =
+          git.value === undefined
+            ? {}
+            : createGitCredentialEnv(join(this.dataRoot, 'state'), git.value)
+        const result = await gitOutput(['ls-remote', '--heads', url, branch], {
+          cwd: join(this.dataRoot, 'state'),
+          timeoutMs: 10_000,
+          allowFailure: true,
+          env: gitEnv,
+        })
+        if (result.code === 0) {
+          value = {
+            configured: true,
+            source: /^(?:ssh:\/\/|git@)/iu.test(url) ? 'ssh' : 'helper',
+          }
         }
       }
     } catch {
@@ -754,15 +758,18 @@ export class HindsightHostController {
     readonly repository: boolean
     readonly runtime: boolean
   }> {
-    const [llm, gitToken] = await Promise.all([
-      this.credentialValue('llm'),
-      this.credentialValue('git'),
+    const settings =
+      settingsOverride ?? this.activationSettings ?? this.workflowSettingsStore?.get().settings
+    const [llm, git] = await Promise.all([
+      this.resolveLlmCredential(settings),
+      this.resolveGitCredential(),
     ])
     return {
       llm: llm !== undefined,
       git:
-        gitToken !== undefined ||
-        (await this.probeLocalGitAccess(settingsOverride, true)).configured,
+        git.unreadable !== true &&
+        (git.value !== undefined ||
+          (await this.probeLocalGitAccess(settingsOverride, true)).configured),
       repository: true,
       runtime: true,
     }
@@ -851,10 +858,9 @@ export class HindsightHostController {
     if (settings.remote.url === null || settings.remote.branch === null) return undefined
     const remote = settings.remote.url
     const branch = settings.remote.branch
-    const gitEnv = createGitCredentialEnv(
-      join(this.dataRoot, 'state'),
-      await this.credentialValue('git', remote),
-    )
+    const git = await this.resolveGitCredential(remote)
+    if (git.unreadable === true) return undefined
+    const gitEnv = createGitCredentialEnv(join(this.dataRoot, 'state'), git.value)
     const mirror = new FollowerMirror({
       repoDir: join(this.dataRoot, 'mirror.git'),
       remote,
@@ -1180,10 +1186,14 @@ export class HindsightHostController {
       verifyRepository: async (input) => {
         try {
           mkdirSync(join(this.dataRoot, 'state'), { recursive: true })
-          const gitEnv = createGitCredentialEnv(
-            join(this.dataRoot, 'state'),
-            await this.credentialValue('git', input.url),
-          )
+          const git = await this.resolveGitCredential(input.url)
+          if (git.unreadable === true) {
+            return {
+              ok: false,
+              reason: 'The Git credential could not be read. Replace it in Settings and try again.',
+            }
+          }
+          const gitEnv = createGitCredentialEnv(join(this.dataRoot, 'state'), git.value)
           const result = await gitOutput(['ls-remote', '--heads', input.url, input.branch], {
             cwd: join(this.dataRoot, 'state'),
             timeoutMs: 10_000,
@@ -2126,11 +2136,11 @@ export class HindsightHostController {
       secretValues: this.secretValueReader,
       localGitAccess: async (remoteOverride) =>
         await this.probeLocalGitAccess(undefined, false, remoteOverride),
-      localLlmAccess: async () => {
-        const status = await this.credentialStore.status('llm')
+      localLlmAccess: async (settings) => {
+        const local = await this.resolveLocalLlmCredential(settings)
         return {
-          configured: status.configured,
-          source: status.source === 'dsh-deepseek' ? 'dsh-deepseek' : 'local',
+          configured: local.value !== undefined,
+          source: local.source,
         }
       },
       runtimeReady: () => this.clusterMemoryServing(),

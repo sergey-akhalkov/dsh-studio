@@ -12,9 +12,10 @@ function defaultRunGh(executable, args) {
     });
     return { status: result.status, stdout: result.stdout ?? '' };
 }
-export function findGhExecutable(env = process.env) {
-    const delimiter = process.platform === 'win32' ? ';' : ':';
-    const names = process.platform === 'win32' ? ['gh.exe', 'gh.cmd'] : ['gh'];
+export function findGhExecutable(env = process.env, options = {}) {
+    const platform = options.platform ?? process.platform;
+    const delimiter = platform === 'win32' ? ';' : ':';
+    const names = platform === 'win32' ? ['gh.exe', 'gh.cmd'] : ['gh'];
     for (const directory of (env.PATH ?? '').split(delimiter)) {
         if (directory === '')
             continue;
@@ -24,7 +25,7 @@ export function findGhExecutable(env = process.env) {
                 return candidate;
         }
     }
-    if (process.platform === 'win32' && env.LOCALAPPDATA !== undefined) {
+    if (platform === 'win32' && env.LOCALAPPDATA !== undefined) {
         const base = join(env.LOCALAPPDATA, 'dsh-studio', 'github-cli');
         const root = join(base, 'versions');
         let activeVersion;

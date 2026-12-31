@@ -9,6 +9,7 @@ import {
   HindsightClusterSettings,
   type HindsightSecretProvisionerPort,
   type HindsightSecretValueReader,
+  type HindsightSettingsV1,
   type HindsightWebhookReference,
   type LocalGitAccess,
   type LocalLlmAccess,
@@ -214,7 +215,8 @@ function makeNode(
     nodeId?: string
     isRevoked?: () => boolean
     localGitAccess?: () => LocalGitAccess
-    localLlmAccess?: () => LocalLlmAccess
+    localLlmAccess?: (settings?: HindsightSettingsV1) => LocalLlmAccess
+    secretReadError?: boolean
     runtimeReady?: () => boolean
     repositoryReady?: () => Promise<{ ok: boolean }>
   } = {},
@@ -222,6 +224,7 @@ function makeNode(
   const secrets = new FakeSecrets(hub, options.nodeId ?? 'pc-2')
   const reader: HindsightSecretValueReader = {
     async readSecret(secretId) {
+      if (options.secretReadError === true) throw new Error('unreadable secret record')
       return secrets.localValues.get(secretId)
     },
   }
@@ -432,7 +435,10 @@ describe('replicated Hindsight settings and secret readiness', () => {
     await owner.coordinator.publishCredential('git', 'synthetic-git')
     const localNode = makeNode(root, hub, cluster, {
       nodeId: 'pc-local-llm',
-      localLlmAccess: () => ({ configured: true, source: 'dsh-deepseek' }),
+      localLlmAccess: (settings) => ({
+        configured: settings?.llm.provider === 'deepseek',
+        source: 'dsh-deepseek',
+      }),
     })
     const localSnapshot = await localNode.coordinator.evaluate()
     expect(localSnapshot.credentials.llm).toMatchObject({
@@ -445,6 +451,52 @@ describe('replicated Hindsight settings and secret readiness', () => {
     const freshSnapshot = await freshNode.coordinator.evaluate()
     expect(freshSnapshot.credentials.llm.configured).toBe(false)
     expect(freshSnapshot.required.missing).toContain('llm')
+  })
+
+  it('fails closed when the delivered LLM or Git secret is unreadable instead of using a local source', async () => {
+    const root = tempDir()
+    const hub = new SecretHub()
+    const cluster = initialCluster()
+    const owner = makeNode(root, hub, cluster, { nodeId: 'pc-1' })
+    await owner.coordinator.publishCredential('llm', 'synthetic-llm')
+    await owner.coordinator.publishCredential('git', 'synthetic-git')
+    const unreadable = makeNode(root, hub, cluster, {
+      nodeId: 'pc-unreadable',
+      secretReadError: true,
+      localLlmAccess: () => ({ configured: true, source: 'dsh-deepseek' }),
+      localGitAccess: () => ({ configured: true, source: 'helper' }),
+    })
+    const snapshot = await unreadable.coordinator.evaluate()
+    expect(snapshot.credentials.llm).toMatchObject({ configured: false, state: 'unreadable' })
+    expect(snapshot.credentials.git).toMatchObject({ configured: false, state: 'unreadable' })
+    expect(snapshot.required).toMatchObject({ coreReady: false })
+    expect(snapshot.required.missing).toEqual(expect.arrayContaining(['llm', 'git']))
+  })
+
+  it('passes effective settings to the local LLM fallback for provider eligibility', async () => {
+    const root = tempDir()
+    const hub = new SecretHub()
+    const cluster = new FakeCluster({
+      namespace: 'hindsight-memory',
+      schemaVersion: 1,
+      value: { ...VALID_SETTINGS, llm: { provider: 'openai', model: 'gpt-test' } },
+      revision: 3,
+      updatedAt: 1000,
+      updatedBy: 'pc-1',
+      proofId: 'settings-proof-3',
+    })
+    const owner = makeNode(root, hub, cluster, { nodeId: 'pc-1' })
+    await owner.coordinator.publishCredential('git', 'synthetic-git')
+    const localNode = makeNode(root, hub, cluster, {
+      nodeId: 'pc-other-provider',
+      localLlmAccess: (settings) => ({
+        configured: settings?.llm.provider === 'deepseek',
+        source: 'dsh-deepseek',
+      }),
+    })
+    const snapshot = await localNode.coordinator.evaluate()
+    expect(snapshot.credentials.llm.configured).toBe(false)
+    expect(snapshot.required.missing).toContain('llm')
   })
 
   it('stops new secret revisions and readiness on a revoked node', async () => {

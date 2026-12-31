@@ -97,7 +97,12 @@ export declare class HindsightHostController {
     private pauseGatewayMutations;
     private resumeGatewayMutations;
     private withTransition;
-    private credentialValue;
+    private effectiveLlmProvider;
+    private readDeliveredLlmKey;
+    private resolveLocalLlmCredential;
+    /** Shared LLM precedence: delivered cluster secret, dedicated key, then eligible DSH DeepSeek key. */
+    private resolveLlmCredential;
+    private resolveGitCredential;
     private profileDirectory;
     private discoverGitCliToken;
     private runtimeEnvironment;
