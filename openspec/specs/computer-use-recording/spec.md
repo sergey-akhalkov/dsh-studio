@@ -96,13 +96,13 @@ The recorder SHALL continuously capture the visible DSH Desktop window client ar
 
 ### Requirement: Stable and unobscured presentation
 
-The preview SHALL remain visible, unobscured by DSH UI, and geometrically stable throughout recording. The DSH window SHALL remain visible and unminimized. Caption/close chrome MUST remain hidden. Violations SHALL fail the recording without publishing a partial GIF.
+The preview SHALL remain visible, unobscured by DSH UI, and geometrically stable throughout recording. The DSH window SHALL remain visible and unminimized. Caption/close chrome MUST remain hidden. Violations SHALL fail the recording without publishing a partial video.
 
 #### Scenario: Preview moves or resizes
 
 - **WHEN** the preview or DSH window moves, resizes, changes display scaling, or changes zoom during capture
 - **THEN** capture terminates with a geometry failure
-- **AND** no final GIF is published
+- **AND** no final video is published
 
 #### Scenario: DSH interface covers the picture
 
@@ -113,7 +113,7 @@ The preview SHALL remain visible, unobscured by DSH UI, and geometrically stable
 
 - **WHEN** panel hover or focus reveals caption or close chrome
 - **THEN** start is refused or an active recording fails
-- **AND** no successful GIF includes that chrome
+- **AND** no successful video includes that chrome
 
 #### Scenario: Preview becomes hidden
 
@@ -122,12 +122,12 @@ The preview SHALL remain visible, unobscured by DSH UI, and geometrically stable
 
 ### Requirement: Visible interaction feedback
 
-Saved GIFs SHALL preserve the DSH pointer and interaction feedback visible in the selected preview, including movement, single/double clicks, drag, scroll-related feedback, and reduced-motion/static presentation. Encoding and spatial adaptation MUST NOT intentionally replace these with reconstructed cues or remove their visible meaning.
+Saved videos SHALL preserve the DSH pointer and interaction feedback visible in the selected preview, including movement, single/double clicks, drag, scroll-related feedback, and reduced-motion/static presentation. Encoding and spatial adaptation MUST NOT intentionally replace these with reconstructed cues or remove their visible meaning.
 
 #### Scenario: Pointer and click demonstration
 
 - **WHEN** the preview shows pointer travel, a single click, and a double click during recording
-- **THEN** independently decoded GIF playback visibly preserves those distinct events in order
+- **THEN** independently decoded video playback visibly preserves those distinct events in order
 
 #### Scenario: Drag and scroll demonstration
 
@@ -182,7 +182,7 @@ The plugin SHALL expose a Configure page in Plugins for setup and standalone row
 
 - **WHEN** output mode is native window size
 - **THEN** the fixed width and height fields are disabled and ignored
-- **AND** the next take records the whole DSH window at its real pixel size, with only the final GIF compression allowed to adapt dimensions or quality to fit the byte cap
+- **AND** the next take records the whole DSH window at its real pixel size, with only the final MP4/H.264 compression allowed to adapt dimensions or quality to fit the byte cap
 
 #### Scenario: Saved duration is cleared
 
@@ -195,9 +195,14 @@ The plugin SHALL expose a Configure page in Plugins for setup and standalone row
 - **WHEN** fixed-mode width or height is odd/out of range, weight is outside 0.1–20 MB, frame rate is outside 10–30 fps, or duration is non-empty and not a positive integer
 - **THEN** the page reports the field error and does not call mutate
 
+#### Scenario: Settings terminology names the video output
+
+- **WHEN** the Configure page renders labels, hints, validation messages or its output note
+- **THEN** it describes the saved MP4/H.264 video output and does not call the artifact a GIF
+
 ### Requirement: Configurable continuous playback
 
-A successful recording SHALL preserve the complete admitted start-to-stop interval on the configured logical timeline (default 24 fps, range 10–30) with frame periods of 1000/fps ms. It MUST NOT use screenshot polling, omit pauses, accelerate playback, or lower the configured frame rate. Equivalent coalescing of identical holds and gifski's centisecond delay pattern SHALL preserve the same logical timeline.
+A successful recording SHALL preserve the complete admitted start-to-stop interval on the configured logical timeline (default 24 fps, range 10–30) with frame periods of 1000/fps ms. It MUST NOT use screenshot polling, omit pauses, accelerate playback, or lower the configured frame rate. MP4 presentation timestamps SHALL preserve the same logical timeline; identical holds may be coalesced only when decoded playback retains it.
 
 #### Scenario: Actions span several calls
 
@@ -207,7 +212,7 @@ A successful recording SHALL preserve the complete admitted start-to-stop interv
 
 #### Scenario: Successful timing validation
 
-- **WHEN** a saved GIF is independently decoded
+- **WHEN** a saved MP4 is independently decoded
 - **THEN** changing content follows the configured fps logical timeline
 - **AND** playback duration matches the admitted recording interval within one configured frame period
 
@@ -219,12 +224,12 @@ A successful recording SHALL preserve the complete admitted start-to-stop interv
 
 ### Requirement: Hard output-size cap with spatial adaptation
 
-Every saved GIF SHALL be at most 20,000,000 bytes and within any lower admitted byte limit. The recorder SHALL adapt dimensions and spatial quality while preserving the target proportions, duration, cadence, and visible feedback. It MUST NOT truncate or accelerate a recording to fit.
+Every saved video SHALL be at most 20,000,000 bytes and within any lower admitted byte limit. The recorder SHALL adapt spatial quality and, only if the quality range is exhausted, dimensions, while preserving the target proportions, duration, cadence, and visible feedback. It MUST NOT truncate or accelerate a recording to fit.
 
 #### Scenario: Initial encoding exceeds the cap
 
 - **WHEN** the first complete candidate is too large
-- **THEN** the recorder tries bounded lower-resolution or spatial-quality candidates from the full recording
+- **THEN** the recorder tries bounded higher-CRF candidates at the current dimensions first and only then lower-resolution candidates from the full recording
 - **AND** all candidates retain the original timeline
 
 #### Scenario: A candidate fits
@@ -236,7 +241,7 @@ Every saved GIF SHALL be at most 20,000,000 bytes and within any lower admitted 
 
 - **WHEN** no candidate fits within the quality floor and processing bounds
 - **THEN** the recorder reports failure
-- **AND** it returns no oversized or shortened GIF
+- **AND** it returns no oversized or shortened video
 
 ### Requirement: One lifecycle tool with idempotent operations
 
@@ -327,7 +332,7 @@ Cancellation, turn completion, agent disposal, and plugin disposal SHALL termina
 
 - **WHEN** the owner cancels an already saved recording
 - **THEN** the recorder reports already saved
-- **AND** the GIF and metadata remain intact
+- **AND** the MP4 video and metadata remain intact
 
 #### Scenario: Plugin replacement
 
@@ -343,13 +348,30 @@ Cancellation, turn completion, agent disposal, and plugin disposal SHALL termina
 
 ### Requirement: Safe local output and minimal metadata
 
-Successful output SHALL be a non-looping `recording.gif` and versioned `recording.json` under `.dsh/design/recordings/<id>/` in the invoking workspace. Saving MUST be no-overwrite and validated before publication. Metadata SHALL describe media properties without persisting titles, native handles, session text, or absolute machine paths.
+Successful output SHALL be a single-play `recording.mp4` (H.264/AVC High profile, 8-bit 4:2:0, no audio) and versioned `recording.json` under `.dsh/design/recordings/<id>/` in the invoking workspace. Saving MUST be no-overwrite and validated before publication. The lossless `capture.mkv` MUST be deleted before publication; if deletion fails, no successful artifact is reported. Metadata SHALL describe media properties without persisting titles, native handles, session text, or absolute machine paths.
 
 #### Scenario: Successful local save
 
 - **WHEN** finalization succeeds
 - **THEN** the tool returns full local paths, dimensions, size, duration, cadence, and adaptation information
 - **AND** metadata identifies `wgc-dsh-window` as the capture method
+
+#### Scenario: Lossless master is removed
+
+- **WHEN** finalization and MP4 validation succeed
+- **THEN** the owned `capture.mkv` is deleted before the atomic publish
+- **AND** the saved directory contains only `recording.mp4` and `recording.json`
+
+#### Scenario: Lossless master cannot be removed
+
+- **WHEN** the owned `capture.mkv` cannot be deleted before publication
+- **THEN** publication fails with its owned location reported
+- **AND** no successful artifact is reported
+
+#### Scenario: Previous recordings stay untouched
+
+- **WHEN** recordings saved before this change exist in the workspace
+- **THEN** they remain unchanged and readable
 
 #### Scenario: Unsafe destination
 
@@ -376,6 +398,12 @@ Supported recording SHALL use pinned, packaged capture and encoding runtimes wit
 - **WHEN** the packaged runtime lacks the required window-capture capability
 - **THEN** start reports runtime unavailable
 - **AND** it does not use screenshots or another capture source
+
+#### Scenario: Encoding support is missing
+
+- **WHEN** the packaged FFmpeg lacks the `libx264` encoder or the MP4 muxer
+- **THEN** start reports runtime unavailable
+- **AND** it does not fall back to another encoder, download, PATH executable or GIF output
 
 ### Requirement: Lazy recording guidance
 
