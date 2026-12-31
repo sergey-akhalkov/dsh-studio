@@ -1,7 +1,8 @@
 # Integration Review — archive-command-third-pr
 
-- **Reviewer**: pending fresh independent read-only Codex integration review (task 3.6)
-- **Final verdict**: pending
+- **Reviewer**: fresh independent read-only Codex integration reviewer sessions (`subagent_codex`), preferred Codex / actual Codex, no fallback
+- **Final verdict**: PASS at `a16d48f931305d6d567bee63d37be8dbd1953f86` (integration round 3)
+- **Redaction**: reviewed inputs contained source, tests, planning artifacts and sanitized rendered evidence only; no credentials, tokens, keys or secret values were present
 
 ## 3.1 Seam pass
 
@@ -31,3 +32,26 @@
 - `git diff --exit-code` — clean.
 - `openspec validate --specs` — exit 0: 33 passed, 0 failed (existing long-requirement warnings only).
 - `openspec validate archive-command-third-pr --strict` — exit 0: `Change 'archive-command-third-pr' is valid`.
+
+## 3.6 Integration review
+
+### Rounds
+
+| Round | Reviewed commit | Verdict | Findings and closure |
+| --- | --- | --- | --- |
+| 1 | `6918cff04` | FINDINGS | No production regressions, but integration evidence was incomplete: (1) rendered lifecycle lacked entry/working/PR-ready/error/cancel states; (2) fixture second card drafted the first card's command and `Changes 1` disagreed with two rendered cards; (3) conformance cited future §3.7–3.9 PR checks as existing evidence. |
+| 2 | `a5a3c1b19` | FINDINGS | (1) Second-card draft Send entered the first change's lifecycle simulation; (2) Done-Done capture mixed new three-PR success with a historical two-PR record. Closed in `a16d48f93`: separate second-card draft-only state with Send disabled; separate `done` (new cycle) and `doneHistorical` (historical two-PR) states/captures; error postpone returns to entry with main unchanged. |
+| 3 | `a16d48f93` | PASS | Both evidence must-fix findings closed; no new blocking findings; prior 97-scenario proposal/design production matrix remains valid; gate inputs unchanged since `6918cff04`. Deferred optional Host regression parameterization remains non-blocking. |
+
+### Final met/gap matrix (round 3)
+
+| Group | Result and evidence |
+| --- | --- |
+| Delivery-flow delta (23 scenarios: delivery guidance, final PR task, archive completion/third PR, archive binding/managed writes) | **Met** — `src/host/skills.ts`, `rulebook.ts`, `review-gate.ts`, guidance assets, `budget.test.ts`, `skill-provider.test.ts`, `rulebook.test.ts`, `review-gate.test.ts` two-session/full-lifecycle tests, `reviews/lane-1.md`; PR/branch/GIF checks are guidance rules with execution tasks 3.7–3.9 still pending, not claimed as completed |
+| Skills delta (18 scenarios: delivery guidance addendum, rulebook, archive guidance asset, legacy rulebook removal) | **Met** — workspace asset budgets (delivery 11,263/11,264 bytes; archive 2,638/4,096 bytes), exact Archive rulebook instructions, manifest/vendored copy, `skill-provider.test.ts`, `rulebook.test.ts`, `panel.test.ts` |
+| Panel delta (56 scenarios: read-only drafts, card actions, routes/safeguards, snapshot paint, selected runtime, preserved browsing, lifecycle copy) | **Met** — draft-only panel/no direct route tests, 97-scenario `conformance.md` map, 3-route/export-removal tests, external version join/kept-cache/Specs-total tests, runtime tests, neutral Done-Done/historical tests |
+| Proposal goals / non-goals | **Met** — three-PR guidance, schema-1 unchanged, no archivePr/alias/merge automation, evidence-based closure, historical legacy truthfulness |
+| Design D1–D8 | **Met** — guidance split/budgets, procedure/recovery, schema-1 facts, evidence closure, binding without widening, draft-only panel, rulebook cleanup; seam cleanup verified |
+| Approved UX and rendered evidence | **Met** — entry/working/prReady/error/cancel captures show previous main state until merge and recovery; separate new-cycle and historical two-PR Done-Done captures; active/drafted/second-card draft/archived/narrow captures; all updated captures inspected with no clipping or false state claims |
+| Production code, tests, generated outputs | **No changes** between `6918cff04` and final evidence HEAD `a16d48f93` other than fixture/README/conformance; prior full gate and generated-match results apply |
+| Gaps | None blocking. Optional: parameterize Host warmed-cache regression over no-gate and `ReviewGate` variants (both paths currently covered by existing tests; deferred non-blocking). |
