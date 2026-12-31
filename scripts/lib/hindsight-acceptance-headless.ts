@@ -32,17 +32,33 @@ const CHAT_PROVIDER_PATCH = [
   },
 ]
 
-export function configureAcceptanceChatProvider(profileDir: string): void {
+export interface AcceptancePorts {
+  readonly gatewayPort: number
+  readonly hindsightPort: number
+}
+
+export function configureAcceptanceProfile(profileDir: string, ports: AcceptancePorts): void {
   const patchPath = join(profileDir, 'cordis.patch.yml')
   const raw = existsSync(patchPath) ? readFileSync(patchPath, 'utf8') : ''
   const parsed = raw.trim() === '' ? [] : (parse(raw) as unknown)
   const entries = Array.isArray(parsed) ? parsed : []
-  const replacedIds = new Set(CHAT_PROVIDER_PATCH.map((entry) => entry.id))
+  const profileRows = [
+    ...CHAT_PROVIDER_PATCH,
+    {
+      id: 'dsh-studio-hindsight',
+      config: {
+        autoStartRuntime: true,
+        gatewayPort: ports.gatewayPort,
+        hindsightPort: ports.hindsightPort,
+      },
+    },
+  ]
+  const replacedIds = new Set(profileRows.map((entry) => entry.id))
   const kept = entries.filter((entry) => {
     if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return true
     return !replacedIds.has(String((entry as { id?: unknown }).id))
   })
-  writeFileSync(patchPath, stringify([...kept, ...CHAT_PROVIDER_PATCH]), 'utf8')
+  writeFileSync(patchPath, stringify([...kept, ...profileRows]), 'utf8')
 }
 
 export interface HeadlessOutcome {

@@ -54,7 +54,8 @@ import {
   runTwoVoterFailover,
 } from './lib/hindsight-acceptance-failover.ts'
 import {
-  configureAcceptanceChatProvider,
+  type AcceptancePorts,
+  configureAcceptanceProfile,
   headlessSessionSucceeded,
   parseHeadlessOutcome,
 } from './lib/hindsight-acceptance-headless.ts'
@@ -87,8 +88,6 @@ const DEFAULT_REPORT =
 const DEFAULT_PROVIDER = 'deepseek'
 const DEFAULT_MODEL = 'deepseek-chat'
 const DEFAULT_BRANCH = 'main'
-const GATEWAY_PORT = 43_110
-const HINDSIGHT_PORT = 43_111
 const SESSION_TIMEOUT_MS = 6 * 60_000
 const RUNTIME_TIMEOUT_MS = 20 * 60_000
 const INSTALL_TIMEOUT_MS = 20 * 60_000
@@ -1543,6 +1542,7 @@ function hostOutputTail(pre: PreflightResult, proc: HostProcess): string {
 async function waitForStandaloneRuntime(
   pre: PreflightResult,
   proc: HostProcess,
+  ports: AcceptancePorts,
   timeoutMs = RUNTIME_TIMEOUT_MS,
 ): Promise<{ staged: StagedRuntimeInfo; health: { version?: string; healthStatus?: string } }> {
   const runtimeRoot = join(pre.home?.path ?? '', 'hindsight', 'runtime')
@@ -1558,9 +1558,9 @@ async function waitForStandaloneRuntime(
     }
     if (staged === undefined) staged = readStagedRuntime(runtimeRoot)
     if (staged !== undefined) {
-      const health = await probeHindsight(`http://127.0.0.1:${String(HINDSIGHT_PORT)}`)
+      const health = await probeHindsight(`http://127.0.0.1:${String(ports.hindsightPort)}`)
       if (health.healthy) {
-        await waitForAsync(async () => canConnect('127.0.0.1', GATEWAY_PORT), 10_000, 200)
+        await waitForAsync(async () => canConnect('127.0.0.1', ports.gatewayPort), 10_000, 200)
         return {
           staged,
           health: { version: health.version, healthStatus: health.healthStatus },
@@ -4921,6 +4921,11 @@ async function runLive(pre: PreflightResult): Promise<{
   }
   const memoryToken = `acceptance-memory-${randomBytes(12).toString('hex')}`
   redactor.add(memoryToken)
+  // The machine's live DSH owns the default Hindsight ports; this run must stay isolated.
+  const gatewayPort = await freePort()
+  let hindsightPort = await freePort()
+  while (hindsightPort === gatewayPort) hindsightPort = await freePort()
+  const acceptancePorts: AcceptancePorts = { gatewayPort, hindsightPort }
   let abort: LiveAbort | undefined
   try {
     await step('candidate-build', 'install', async () => {
@@ -5034,7 +5039,7 @@ async function runLive(pre: PreflightResult): Promise<{
       if (!bundles.includes('@dsh-studio/setup')) {
         throw new Error('the setup bundle is not selected in the installed profile')
       }
-      configureAcceptanceChatProvider(profileDir)
+      configureAcceptanceProfile(profileDir, acceptancePorts)
       harness.setDetails('candidate-install', {
         build: 'passed',
         generate: 'passed',
@@ -5058,7 +5063,7 @@ async function runLive(pre: PreflightResult): Promise<{
         keepStdinOpen: true,
       })
       cleanups.push(() => proc.stop())
-      const ready = await waitForStandaloneRuntime(pre, proc, RUNTIME_TIMEOUT_MS)
+      const ready = await waitForStandaloneRuntime(pre, proc, acceptancePorts, RUNTIME_TIMEOUT_MS)
       return { proc, ...ready }
     }
     let stagedRuntime: StagedRuntimeInfo | undefined
@@ -5101,7 +5106,7 @@ async function runLive(pre: PreflightResult): Promise<{
       stagedRuntime = fallback
     }
     const runtimeInfo = stagedRuntime
-    const client = new HindsightClient(HINDSIGHT_PORT)
+    const client = new HindsightClient(hindsightPort)
     const bankId = 'acceptance-memory'
 
     await step('standalone-retain', 'standalone', async () => {
@@ -5124,7 +5129,7 @@ async function runLive(pre: PreflightResult): Promise<{
         throw new Error('the plugin did not write the effective Hindsight config')
       }
       const effective = record(JSON.parse(readFileSync(effectiveConfigPath, 'utf8')) as unknown)
-      const gatewayUrl = `http://127.0.0.1:${String(GATEWAY_PORT)}`
+      const gatewayUrl = `http://127.0.0.1:${String(gatewayPort)}`
       const topUrl = effective.apiUrl
       const harnessDsh = record(record(effective.harnesses).dsh)
       if (topUrl !== gatewayUrl || harnessDsh.apiUrl !== gatewayUrl) {
@@ -5183,11 +5188,11 @@ async function runLive(pre: PreflightResult): Promise<{
 
     await step('standalone-forced-stop-recall', 'standalone', async () => {
       const host = await startKeepAlive()
-      const pid = portListenerPid(HINDSIGHT_PORT)
+      const pid = portListenerPid(hindsightPort)
       if (pid === undefined) throw new Error('could not find the plugin-owned Hindsight process')
       killTree(pid)
       const stopped = await waitForAsync(
-        async () => !(await probeHindsight(`http://127.0.0.1:${String(HINDSIGHT_PORT)}`)).healthy,
+        async () => !(await probeHindsight(`http://127.0.0.1:${String(hindsightPort)}`)).healthy,
         15_000,
         300,
       )
@@ -5240,7 +5245,7 @@ async function runLive(pre: PreflightResult): Promise<{
       })
       try {
         await new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 8_000))
-        const lockedHealth = await probeHindsight(`http://127.0.0.1:${String(HINDSIGHT_PORT)}`)
+        const lockedHealth = await probeHindsight(`http://127.0.0.1:${String(hindsightPort)}`)
         if (lockedHealth.healthy)
           throw new Error('locked standalone store was served instead of refused')
         if (!readFileSync(marker).equals(originalMarker)) {
@@ -5248,7 +5253,7 @@ async function runLive(pre: PreflightResult): Promise<{
         }
         if (!existsSync(lockFile)) throw new Error('locked standalone store lock file disappeared')
         const gateway = await httpRequest(
-          `http://127.0.0.1:${String(GATEWAY_PORT)}/v1/default/banks/${bankId}/memories/recall`,
+          `http://127.0.0.1:${String(gatewayPort)}/v1/default/banks/${bankId}/memories/recall`,
           {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
@@ -5268,7 +5273,7 @@ async function runLive(pre: PreflightResult): Promise<{
       })
       try {
         await new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 8_000))
-        const corruptHealth = await probeHindsight(`http://127.0.0.1:${String(HINDSIGHT_PORT)}`)
+        const corruptHealth = await probeHindsight(`http://127.0.0.1:${String(hindsightPort)}`)
         if (corruptHealth.healthy)
           throw new Error('corrupt standalone store was served instead of refused')
         if (!readFileSync(marker).equals(corruptMarker)) {
@@ -5336,6 +5341,8 @@ async function runLive(pre: PreflightResult): Promise<{
       const controller = new harness.plugin.HindsightHostController(ctxStub as never, {
         dataDir: join(homePath, 'hindsight'),
         autoStartRuntime: true,
+        gatewayPort,
+        hindsightPort,
       })
       try {
         await controller.prepare()
@@ -5350,7 +5357,7 @@ async function runLive(pre: PreflightResult): Promise<{
         if (!ready) throw new Error('Host status did not become ready for diagnose')
         const status = await controller.workflow.getStatus()
         const gatewayUrl = controller.gatewayUrl
-        if (gatewayUrl !== `http://127.0.0.1:${String(GATEWAY_PORT)}`) {
+        if (gatewayUrl !== `http://127.0.0.1:${String(gatewayPort)}`) {
           throw new Error('Host gateway is not the loopback gateway')
         }
         if (status.policy !== 'standalone' || status.health !== 'healthy' || !status.ready) {
@@ -5362,7 +5369,7 @@ async function runLive(pre: PreflightResult): Promise<{
         if (effective.apiUrl !== gatewayUrl) {
           throw new Error('effective config does not target the reported gateway')
         }
-        const addresses = listeningAddresses(HINDSIGHT_PORT)
+        const addresses = listeningAddresses(hindsightPort)
         if (addresses.length === 0 || addresses.some((address) => !isLoopbackAddress(address))) {
           throw new Error('Hindsight is not bound only to loopback')
         }
@@ -5378,7 +5385,7 @@ async function runLive(pre: PreflightResult): Promise<{
           health: status.health,
           runtimeVersion: status.runtimeVersion,
           apiVersion: status.apiVersion,
-          gateway: `http://127.0.0.1:${String(GATEWAY_PORT)}`,
+          gateway: `http://127.0.0.1:${String(gatewayPort)}`,
           gatewayInEffectiveConfig: true,
           hindsightLoopbackOnly: true,
           writer: {
@@ -5421,8 +5428,8 @@ async function runLive(pre: PreflightResult): Promise<{
         try {
           await new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 10_000))
           if (host.exitCode() !== null) throw new Error('Harness exited after row disable')
-          const health = await probeHindsight(`http://127.0.0.1:${String(HINDSIGHT_PORT)}`)
-          if (health.healthy || (await canConnect('127.0.0.1', GATEWAY_PORT))) {
+          const health = await probeHindsight(`http://127.0.0.1:${String(hindsightPort)}`)
+          if (health.healthy || (await canConnect('127.0.0.1', gatewayPort))) {
             throw new Error('disabled Hindsight row still started memory services')
           }
         } finally {

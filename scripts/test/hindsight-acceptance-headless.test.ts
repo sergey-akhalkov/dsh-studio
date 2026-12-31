@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { parse, stringify } from 'yaml'
 import {
-  configureAcceptanceChatProvider,
+  configureAcceptanceProfile,
   headlessSessionSucceeded,
   parseHeadlessOutcome,
 } from '../lib/hindsight-acceptance-headless.ts'
@@ -22,15 +22,15 @@ function tempDir(): string {
 }
 
 describe('Hindsight acceptance headless sessions', () => {
-  it('selects the API-key chat provider while keeping existing profile entries', () => {
+  it('configures the API-key chat provider and isolated Hindsight ports', () => {
     const directory = tempDir()
     writeFileSync(
       join(directory, 'cordis.patch.yml'),
       stringify([{ id: 'ui-theme', config: { preference: 'dark' } }]),
       'utf8',
     )
-    configureAcceptanceChatProvider(directory)
-    configureAcceptanceChatProvider(directory)
+    configureAcceptanceProfile(directory, { gatewayPort: 45110, hindsightPort: 45111 })
+    configureAcceptanceProfile(directory, { gatewayPort: 45210, hindsightPort: 45211 })
     const patch = parse(readFileSync(join(directory, 'cordis.patch.yml'), 'utf8')) as Array<{
       id: string
       name?: string
@@ -41,6 +41,12 @@ describe('Hindsight acceptance headless sessions', () => {
     expect(patch.find((entry) => entry.id === 'agent-default-model')?.config).toMatchObject({
       provider: 'deepseek-official',
       model: 'deepseek-flash',
+    })
+    expect(patch.filter((entry) => entry.id === 'dsh-studio-hindsight')).toHaveLength(1)
+    expect(patch.find((entry) => entry.id === 'dsh-studio-hindsight')?.config).toEqual({
+      autoStartRuntime: true,
+      gatewayPort: 45210,
+      hindsightPort: 45211,
     })
   })
 
