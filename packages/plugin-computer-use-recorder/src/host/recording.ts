@@ -30,6 +30,7 @@ import {
 } from './preview.js'
 import { qualifyRuntime } from './runtime.js'
 import {
+  discardPublished,
   discardStaging,
   newRecordingId,
   prepareRecordingDirs,
@@ -489,7 +490,12 @@ export class RecordingManager {
       await removeLosslessMaster(record.paths)
       if ((record.state as RecordingState) === 'cancelled' || abort.signal.aborted)
         return await this.#discardCancelled(record)
-      const video = await publishRecording(record.paths, abort.signal)
+      const publish = this.#deps.publish ?? publishRecording
+      const video = await publish(record.paths, abort.signal)
+      if ((record.state as RecordingState) === 'cancelled' || abort.signal.aborted) {
+        record.cleanup.push(...(await discardPublished(record.paths)))
+        return await this.#discardCancelled(record)
+      }
       record.state = 'saved'
       record.finishedAt = this.#now()
       record.view = {

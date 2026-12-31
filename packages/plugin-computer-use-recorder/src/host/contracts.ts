@@ -1,4 +1,5 @@
 /** Shared contracts between the Host recorder, its HTTP Client observer, and media adapters. */
+import type { RecordingPaths } from './storage.js'
 
 export const PACKAGE_NAME = '@dsh-studio/plugin-computer-use-recorder'
 export const ROW_ID = 'dsh-studio-computer-use-recorder'
@@ -299,6 +300,7 @@ export interface RecordingDeps {
   runner: ProcessRunner
   encoder: Encoder
   reports: ReportStoreLike
+  publish?: (paths: RecordingPaths, signal?: AbortSignal) => Promise<string>
   now?: () => number
   sleep?: (ms: number) => Promise<void>
   workingDirectory?: (agent: unknown) => string | undefined

@@ -162,7 +162,33 @@ export async function publishRecording(
     throw new RecorderError('encoding_cancelled', 'MP4 finalization was cancelled.')
   }
   await rename(paths.stagingDir, paths.finalDir)
+  if (signal?.aborted) {
+    const errors = await discardPublished(paths)
+    if (errors.length > 0) {
+      throw new RecorderError(
+        'cleanup_failed',
+        `Cancelled publication could not be removed: ${errors.join('; ')}`,
+      )
+    }
+    throw new RecorderError('encoding_cancelled', 'MP4 finalization was cancelled.')
+  }
   return join(paths.finalDir, 'recording.mp4')
+}
+
+export async function discardPublished(paths: RecordingPaths): Promise<string[]> {
+  if (!inside(paths.workspace, paths.finalDir)) return []
+  const errors: string[] = []
+  try {
+    await access(paths.finalDir)
+  } catch {
+    return errors
+  }
+  try {
+    await rm(paths.finalDir, { recursive: true, force: false })
+  } catch (error) {
+    errors.push(`${paths.finalDir}: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  return errors
 }
 
 export async function removeLosslessMaster(paths: RecordingPaths): Promise<void> {

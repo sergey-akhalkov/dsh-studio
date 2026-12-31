@@ -143,6 +143,28 @@ describe('recording storage', () => {
     await expect(access(paths.video)).resolves.toBeUndefined()
   })
 
+  it('rolls back a publication that finishes after cancellation', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'recorder-storage-cancel-publish-'))
+    const paths = recordingPaths(workspace, '98989898-9898-4898-8898-989898989898')
+    await prepareRecordingDirs(paths)
+    await writeFile(paths.video, makeMp4({ width: 2, height: 2, durationMs: 80 }))
+    await writeFile(paths.metadata, '{}')
+    let reads = 0
+    const signal = {} as AbortSignal
+    Object.defineProperty(signal, 'aborted', {
+      get: () => {
+        reads += 1
+        return reads > 2
+      },
+    })
+    await expect(publishRecording(paths, signal)).rejects.toMatchObject({
+      code: 'encoding_cancelled',
+    })
+    expect(reads).toBe(3)
+    await expect(access(paths.finalDir)).rejects.toThrow()
+    await expect(access(paths.stagingDir)).rejects.toThrow()
+  })
+
   it('reports a non-directory write target as failure without overwriting files', async () => {
     const workspace = await mkdtemp(join(tmpdir(), 'recorder-storage-broken-'))
     await mkdir(join(workspace, '.dsh', 'design'), { recursive: true })

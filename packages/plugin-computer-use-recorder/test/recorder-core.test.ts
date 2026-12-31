@@ -1,10 +1,24 @@
-import { access, mkdir, mkdtemp, readFile, symlink, unlink, writeFile } from 'node:fs/promises'
+import {
+  access,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  symlink,
+  unlink,
+  writeFile,
+} from 'node:fs/promises'
 import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { describe, expect, it } from 'vitest'
 import { Config, resolveConfig } from '../src/host/config.js'
-import type { ClientReport, NativeWindow, RecordingConfig } from '../src/host/contracts.js'
+import type {
+  ClientReport,
+  NativeWindow,
+  RecordingConfig,
+  RecordingDeps,
+} from '../src/host/contracts.js'
 import {
   buildCaptureArgs,
   buildMp4Args,
@@ -108,6 +122,7 @@ async function makeHarness(
     maxConcurrentRecordings?: number
     config?: RecordingConfig | (() => RecordingConfig)
     encoder?: Encoder
+    publish?: NonNullable<RecordingDeps['publish']>
     spawn?: (args: string[]) => SpawnedProcess
     run?: ProcessRunner['run']
     runtime?: RuntimeProvider
@@ -238,6 +253,7 @@ async function makeHarness(
       runtime,
       runner,
       encoder: overrides.encoder ?? encoder,
+      ...(options.publish === undefined ? {} : { publish: options.publish }),
       now: () => now,
       sleep: async (ms) => {
         now += ms
@@ -1038,6 +1054,45 @@ describe('RecordingManager lifecycle', () => {
         ),
       ),
     ).rejects.toThrow()
+  })
+
+  it('discards a publication that completes after cancel and never becomes saved', async () => {
+    let publishStarted = false
+    let releasePublish: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => {
+      releasePublish = resolve
+    })
+    const publish: NonNullable<RecordingDeps['publish']> = async (paths, signal) => {
+      publishStarted = true
+      await gate
+      await rename(paths.stagingDir, paths.finalDir)
+      expect(signal?.aborted).toBe(true)
+      return join(paths.finalDir, 'recording.mp4')
+    }
+    const harness = await makeHarness({ publish })
+    const started = await harness.manager.execute(
+      { operation: 'start', requestId: 'late-publish' },
+      { agent: harness.agent },
+    )
+    const stopping = harness.manager.execute(
+      { operation: 'stop', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    for (let attempt = 0; attempt < 100 && !publishStarted; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    expect(publishStarted).toBe(true)
+    const cancelling = harness.manager.execute(
+      { operation: 'cancel', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    releasePublish?.()
+    const cancelled = await cancelling
+    expect(cancelled.state).toBe('cancelled')
+    expect((await stopping).state).toBe('cancelled')
+    const finalDir = join(harness.workspace, '.dsh', 'design', 'recordings', started.recordingId!)
+    await expect(access(finalDir)).rejects.toThrow()
+    await expect(access(join(finalDir, 'recording.mp4'))).rejects.toThrow()
   })
 
   it('recovers after plugin replacement while stale finalization cannot publish', async () => {
