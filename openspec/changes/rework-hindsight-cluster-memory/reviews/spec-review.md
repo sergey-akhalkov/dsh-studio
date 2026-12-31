@@ -7,7 +7,7 @@
 - **Session**: spec-reviewer-hindsight-r7
 - **Latest verdict**: PASS (round 7)
 - **Reviewed commit**: 76d8390164dca2de455b16a55071027d934325f8
-- **Current status**: Plan review PASS recorded; implementation has not started
+- **Current status**: Round 7 PASS is historical for `76d8390164dca2de455b16a55071027d934325f8` only. The plan changed after the owner-requested credential-reuse amendment and main release-channel update; **round 8 returned FINDINGS** at `cdbc0814d` and a fresh review is required after the plan repair. Implementation is in progress and has not reached final acceptance.
 
 ## Round 1 — reviewer `spec-reviewer-hindsight`, commit `f245ed554`
 
@@ -78,6 +78,19 @@ Fresh read-only `subagent_codex` session; scope: full current plan at `76d839016
 - Verified `design/approved/index.html` SHA-256 matches the recorded approval hash and that captures and verification record (`19/19` checks) are present.
 - Static read-only plan review only: reviewer made no file changes and ran no installs, builds, servers, or tests. This is **not implementation approval**; real runtime acceptance and final visual verification remain required implementation tasks.
 
+## Round 8 — reviewer `plan-reviewer-r8`, commit `cdbc0814d`
+
+Fresh read-only `subagent_codex` session; scope: current full plan, revised credential-reuse requirement/design, credential-reuse implementation diff/tests, and release-channel alignment. Verdict: **FINDINGS**.
+
+### Blocking findings
+
+1. **P1 — LLM credential precedence differed between readiness and runtime.** Readiness preferred a delivered cluster secret while the runtime resolved the dedicated local key first; the plan must define one shared precedence, fail closed on unreadable credentials instead of falling through, and verify that a newly delivered revision overrides a node-local key at the next resolution without restart.
+2. **P1 — DeepSeek fallback was not gated on the DeepSeek provider.** Arbitrary `llm.provider` was allowed, so a DSH DeepSeek key could be handed to another provider and the UI could report Configured; eligibility must be identical in readiness, UI and runtime with a negative scenario for other providers.
+3. **P2 — OneDev reuse contract was wider than discovery.** The spec promised reuse of the configured OneDev CLI token, while discovery covers only the profile `cordis.patch.yml` server URL plus the plugin-owned DSH credentials record, not `tod-config`; scope must be narrowed consistently or discovery extended.
+4. **P2 — Acceptance gate wording contradicted alpha release policy.** The plan forbids any publication/tag with a blocked acceptance report, while current `AGENTS.md` and `scripts/check-hindsight-acceptance.ts` allow an alpha interim prerelease with a blocked report; RC/stable remain blocked.
+5. **P2 — The amendment lacked task and conformance traceability.** `tasks.md` and `reviews/conformance.md` must cover the reuse paths, precedence/rotation/unreadable/provider-negative checks, and state which checks are automated versus part of live acceptance.
+
+Round 7 PASS is historical only for `76d8390164dca2de455b16a55071027d934325f8` and cannot be transferred to the changed plan.
 ## Current status
 
-**PASS** recorded by the independent round 7 reviewer against commit `76d8390164dca2de455b16a55071027d934325f8`. No implementation approval is claimed. This review-record-only update does not stale the plan PASS.
+**FINDINGS (round 8)** against `cdbc0814d`. Round 7 PASS remains historical for `76d8390164dca2de455b16a55071027d934325f8` only. The plan was revised per task 2.17–2.18; a fresh independent review is required before code work beyond the approved plan and before any PASS claim.

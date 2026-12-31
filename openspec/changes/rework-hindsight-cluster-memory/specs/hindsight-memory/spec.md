@@ -86,7 +86,7 @@ When the effective Hindsight memory service is unavailable, starting, pulling, o
 
 ### Requirement: Live verification before release
 
-Before publication, owner acceptance SHALL pass against the release candidate in an isolated Windows profile: standalone retain/recall, cluster failover and return, full remote backup and restore, and row disable. Automated repository checks MUST NOT require a live Hindsight server, LLM key, or Git remote.
+Before RC or stable publication, owner acceptance SHALL pass against the release candidate in an isolated Windows profile: standalone retain/recall, cluster failover and return, full remote backup and restore, and row disable. Alpha `X.Y.Z-alpha.N` builds MAY publish as interim prereleases for live testing with a recorded failed or blocked acceptance report, but MUST NOT claim a PR-ready PASS and MUST NOT close issues; RC and stable releases and final conformance require the passing acceptance report. Automated repository checks MUST NOT require a live Hindsight server, LLM key, or Git remote.
 
 #### Scenario: Owner acceptance
 
@@ -108,20 +108,20 @@ Before publication, owner acceptance SHALL pass against the release candidate in
 - **WHEN** the repository checks run on a machine with no Hindsight server, LLM key, or Git remote
 - **THEN** they pass without attempting a live memory call
 
-#### Scenario: Failed candidate blocks publication
+#### Scenario: Failed candidate blocks RC and stable publication
 
 - **WHEN** the release-candidate acceptance fails
-- **THEN** the release tag is not pushed and no new market version is published
+- **THEN** no RC or stable release tag is pushed and no new market version is published for an RC or stable candidate; only an alpha interim prerelease with the recorded failed or blocked report may remain published
 
 #### Scenario: Live runtime and full archive round-trip
 
 - **WHEN** the isolated Windows acceptance runs with the managed latest stable compatible Hindsight runtime and a real LLM key
 - **THEN** a session retains memory, a stopped/restarted Harness reopens the durable standalone store and a fresh session recalls it, and the published full generation restores into an empty profile with data, bank configuration, history, pages, and attachment bytes verified, embeddings rebuild, unfinished operations are not replayed, and unique documents merge without a manual queue
 
-#### Scenario: Missing live prerequisite blocks release
+#### Scenario: Missing live prerequisite blocks RC and stable release
 
 - **WHEN** a real Hindsight server, LLM key, owner test remote, or required test PC is unavailable for acceptance
-- **THEN** the acceptance task remains open or blocked with recorded evidence, and no PR-ready PASS, release tag, or market publication is claimed
+- **THEN** the acceptance task remains open or blocked with recorded evidence; no PR-ready PASS, RC or stable release tag, or final conformance PASS is claimed, while an alpha interim prerelease with the recorded blocked report may be published for live testing
 
 ## REMOVED Requirements
 
@@ -699,7 +699,7 @@ After fetch, if a local unpublished generation wins conflict against remote, the
 
 ### Requirement: Cluster-wide settings and credentials
 
-Global Hindsight settings, remote, schedule, timeout, and provider/model SHALL be configured once per cluster and delivered to new nodes via cluster plugin settings. Exportable Git/LLM credentials and webhook sidecar entries MUST travel through the separate secret channel into each node's protected store; no secret enters Raft, Git, logs, or configs. When no dedicated Hindsight credential is available, a node MAY satisfy LLM readiness with the DEEPSEEK_API_KEY already configured in DSH Settings and Git readiness with a verified local Git helper/SSH or the token already configured in the GitHub CLI for the matching host or OneDev CLI for the configured OneDev origin; such node-local sources are not replicated. Required settings, credentials, runtime, and verified repository readiness gate readiness; missing webhook secrets only disable webhooks.
+Global Hindsight settings, remote, schedule, timeout, and provider/model SHALL be configured once per cluster and delivered to new nodes via cluster plugin settings. Exportable Git/LLM credentials and webhook sidecar entries MUST travel through the separate secret channel into each node's protected store; no secret enters Raft, Git, logs, or configs. When no delivered or dedicated Hindsight credential is available, a node MAY satisfy LLM readiness and runtime with the DEEPSEEK_API_KEY already configured in DSH Settings only when the effective `llm.provider` is exactly `deepseek` (case-insensitive), and Git readiness with a verified local Git helper/SSH, the GitHub CLI token for the matching GitHub host, or the OneDev CLI token from the plugin-owned DSH credentials record `dsh-studio-onedev-cli/access-token` when the remote origin matches the OneDev server URL saved in the profile's `cordis.patch.yml` row (the separate `tod-config` file is not consulted); such node-local sources are never replicated. Credential resolution MUST use one precedence shared by readiness and runtime: a delivered cluster secret, then the dedicated Hindsight credential, then the eligible node-local fallback. A present but unreadable credential fails closed instead of falling through, and a newly delivered secret revision overrides a node-local key at the next resolution. Required settings, credentials, runtime, and verified repository readiness gate readiness; missing webhook secrets only disable webhooks.
 
 #### Scenario: New PC inherits Hindsight configuration
 
@@ -708,8 +708,13 @@ Global Hindsight settings, remote, schedule, timeout, and provider/model SHALL b
 
 #### Scenario: Existing node-local credentials are reused
 
-- **WHEN** a node has no dedicated Hindsight LLM or Git credential but has the DSH DEEPSEEK_API_KEY configured and the backup remote is reachable through a local Git helper/SSH or the matching GitHub CLI or OneDev CLI token
-- **THEN** the node uses those node-local credentials without asking the owner to retype them, and they are not replicated through the secret channel
+- **WHEN** a node has no delivered or dedicated Hindsight LLM or Git credential, has the DSH DEEPSEEK_API_KEY configured, uses the `deepseek` provider, and the backup remote is reachable through a local Git helper/SSH, the matching GitHub CLI token, or the OneDev CLI token for the configured OneDev origin
+- **THEN** readiness and runtime use those node-local credentials without asking the owner to retype them, they are not replicated through the secret channel, and a delivered cluster secret takes precedence at the next resolution
+
+#### Scenario: Ineligible or unreadable credential does not fall through
+
+- **WHEN** the effective LLM provider is not `deepseek`, or a stored/delivered credential exists but cannot be read
+- **THEN** the node does not reuse the DSH DEEPSEEK_API_KEY for that ineligible provider, does not silently fall back from the unreadable credential, and reports LLM readiness missing with a cause
 
 #### Scenario: Secret update propagates
 
