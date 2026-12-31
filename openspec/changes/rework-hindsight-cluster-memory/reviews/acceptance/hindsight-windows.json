@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
   "kind": "hindsight-windows-acceptance",
-  "startedAt": "2026-12-31T11:09:31.290Z",
-  "finishedAt": "2026-12-31T11:09:31.342Z",
-  "durationMs": 52,
+  "startedAt": "2026-12-31T18:50:48.603Z",
+  "finishedAt": "2026-12-31T18:50:48.650Z",
+  "durationMs": 47,
   "result": "blocked",
   "commit": {
-    "head": "263fe276f9658d7bf39317753b6f5c50b2c147f6",
-    "branch": "release-rc129",
+    "head": "bf67b1f2390a30218eaa61ee26586befcf6b8a0b",
+    "branch": "hindsight-credential-reuse",
     "dirty": false
   },
   "os": {
