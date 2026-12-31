@@ -857,6 +857,7 @@ describe('release workflow commit gate', () => {
       baseline_tag: 'v1.2.3',
       release_head: PARENT,
       version: '1.2.4',
+      channel: 'stable',
       previous_version: '1.2.3',
       release_sha: SHA,
       publish: 'true',

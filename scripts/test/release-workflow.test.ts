@@ -69,6 +69,7 @@ describe('release workflow', () => {
     expect(runOf('gate', 'git fetch --tags')).not.toBe('')
     expect(jobs.gate?.outputs).toMatchObject({
       version: '${{ steps.check.outputs.version }}',
+      channel: '${{ steps.check.outputs.channel }}',
       publish: '${{ steps.check.outputs.publish }}',
       automated: '${{ steps.check.outputs.automated }}',
       baseline_tag: '${{ steps.check.outputs.baseline_tag }}',
@@ -103,13 +104,19 @@ describe('release workflow', () => {
     expect(run).toContain('AUTOMATED')
     expect(run).toContain('NOTES="release-notes/v${{ needs.gate.outputs.version }}.md"')
     expect(run).toContain('if [ ! -s "$NOTES" ]')
-    expect(run).toContain('gh release create "$TAG" --notes-file "$NOTES" --target "$RELEASE_SHA"')
-    expect(run).toContain('gh release create "$TAG" --generate-notes --target "$RELEASE_SHA"')
+    expect(run).toContain('--prerelease')
+    expect(run).toContain(
+      'gh release create "$TAG" --notes-file "$NOTES" --target "$RELEASE_SHA" ${PRERELEASE:-}',
+    )
+    expect(run).toContain(
+      'gh release create "$TAG" --generate-notes --target "$RELEASE_SHA" ${PRERELEASE:-}',
+    )
     expect(
       jobs.release?.steps?.some(
         (step) =>
           step.env?.RELEASE_SHA === '${{ needs.gate.outputs.release_sha }}' &&
           step.env?.AUTOMATED === '${{ needs.gate.outputs.automated }}' &&
+          step.env?.CHANNEL === '${{ needs.gate.outputs.channel }}' &&
           step.env?.GITHUB_SHA === undefined,
       ),
     ).toBe(true)
@@ -133,6 +140,7 @@ describe('release workflow', () => {
     expect(jobs['close-issues']?.if).toContain("needs.release.result == 'success'")
     expect(jobs['close-issues']?.if).toContain("needs.gate.outputs.resume_stage == 'close-issues'")
     expect(jobs['close-issues']?.if).toContain("needs.gate.outputs.closeout_completed != 'true'")
+    expect(jobs['close-issues']?.if).toContain("needs.gate.outputs.channel == 'stable'")
     for (const job of ['publish', 'release', 'close-issues']) {
       const checkout = jobs[job]?.steps?.find((step) => step.uses === 'actions/checkout@v7')
       expect(checkout?.with?.ref).toBe('${{ needs.gate.outputs.release_sha }}')
@@ -221,9 +229,11 @@ describe('release workflow', () => {
     expect(run.indexOf('exists as an unpublished draft')).toBeGreaterThan(guard)
     expect(run.indexOf('elif [ "$TAG" = "v2.0.0" ]')).toBeGreaterThan(guard)
     expect(run).toContain(
-      'gh release create "$TAG" --notes-file "$RUNNER_TEMP/release-body.md" --target "$RELEASE_SHA"',
+      'gh release create "$TAG" --notes-file "$RUNNER_TEMP/release-body.md" --target "$RELEASE_SHA" ${PRERELEASE:-}',
     )
-    expect(run).toContain('gh release create "$TAG" --generate-notes --target "$RELEASE_SHA"')
+    expect(run).toContain(
+      'gh release create "$TAG" --generate-notes --target "$RELEASE_SHA" ${PRERELEASE:-}',
+    )
     expect(run).not.toContain('--target "$GITHUB_SHA"')
     expect(run).not.toContain('--verify-tag')
     expect(run).not.toContain('gh release edit')
@@ -305,7 +315,7 @@ describe('release workflow', () => {
     expect(jobs.release?.permissions).toEqual({ contents: 'write' })
   })
 
-  it('runs affected-module tests only outside an rc release and gates setup validators by affected input', () => {
+  it('runs affected-module tests only outside an alpha release and gates setup validators by affected input', () => {
     const versions = jobs.versions
     expect(versions?.outputs?.skip_tests).toBe('${{ steps.policy.outputs.skip_tests }}')
     const policy = versions?.steps?.find((step) => step.id === 'policy')

@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
 import { valid as validSemver } from 'semver'
+import { releaseChannel } from './lib/release-channel.ts'
 import {
   inspectBaselineTag,
   isAutomatedSender,
@@ -204,6 +205,7 @@ export function checkAutomatedRelease(options: CheckOptions = {}): CheckOutput {
           baseline_tag: trailers.baselineTag,
           release_head: trailers.head,
           version: trailers.version,
+          channel: releaseChannel(version),
           previous_version: previousVersion,
           release_sha: sha,
           publish: publish ? 'true' : 'false',
@@ -224,6 +226,7 @@ export function checkAutomatedRelease(options: CheckOptions = {}): CheckOutput {
         outputs: {
           automated: 'false',
           version,
+          channel: releaseChannel(version),
           previous_version: previousVersion,
           release_sha: sha,
           publish: 'false',
@@ -244,6 +247,7 @@ export function checkAutomatedRelease(options: CheckOptions = {}): CheckOutput {
         outputs: {
           automated: 'false',
           version,
+          channel: releaseChannel(version),
           previous_version: previousVersion,
           release_sha: sha,
           publish: 'false',
@@ -257,6 +261,7 @@ export function checkAutomatedRelease(options: CheckOptions = {}): CheckOutput {
       outputs: {
         automated: 'false',
         version,
+        channel: releaseChannel(version),
         previous_version: previousVersion,
         release_sha: sha,
         publish: 'true',

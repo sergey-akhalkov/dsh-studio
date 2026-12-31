@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
+import { releaseChannel } from './lib/release-channel.ts'
 import { confirmedCloseoutCompletion } from './lib/release-closeout.ts'
 import {
   inspectBaselineTag,
@@ -327,6 +328,7 @@ export function recoverRelease(options: RecoverOptions): RecoverResult {
       automated: automated ? 'true' : 'false',
       ...(automated ? { baseline_tag: baselineTag, release_head: releaseHead } : {}),
       version,
+      channel: releaseChannel(version),
       previous_version: previousVersion,
       release_sha: sha,
       resume_stage: stage,
