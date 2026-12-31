@@ -235,8 +235,13 @@ function gitShow(tag: string, path: string): string {
   }
 }
 
+function stablePreservedPath(path: string): boolean {
+  // Release notes and OpenSpec records are not product content; archive PRs touch only openspec/.
+  return path.startsWith('release-notes/') || path.startsWith('openspec/')
+}
+
 function validateStablePreBump(tag: string): void {
-  const foreign = changedPaths(tag).filter((path) => !path.startsWith('release-notes/'))
+  const foreign = changedPaths(tag).filter((path) => !stablePreservedPath(path))
   if (foreign.length > 0) {
     throw new Error(`stable source tree differs from ${tag}: ${foreign.join(', ')}`)
   }
@@ -248,7 +253,7 @@ function validateStableContent(
   workspaceNames: ReadonlySet<string>,
 ): void {
   for (const path of changedPaths(tag)) {
-    if (path.startsWith('release-notes/')) continue
+    if (stablePreservedPath(path)) continue
     const workingPath = join(rootDir, path)
     if (!existsSync(workingPath)) {
       throw new Error(`stable content removes ${path} relative to ${tag}`)

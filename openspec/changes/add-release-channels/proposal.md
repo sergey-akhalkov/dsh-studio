@@ -8,7 +8,7 @@ The repository treats every version bump as an owner-gated release, and its alwa
 
 - Add three release channels: `X.Y.Z-alpha.N` (optional agent-internal test builds used only when a deployed test is needed), `X.Y.Z-rc.N` (agent-released, fully verified final delivery; the agent's work ends at RC), and `X.Y.Z` (stable releases only on explicit owner request naming the source RC).
 - Enforce channel-specific gates: alpha skips affected-module Vitest and may publish with a blocked Hindsight acceptance report; RC and stable require the full affected-module gate and a passing Hindsight acceptance report.
-- Gate stable promotion on the named published RC of the same base version, verify product-content equality against its tag by applying only the deterministic version transforms, and exclude automatic DSH dependency updates.
+- Gate stable promotion on the named published RC of the same base version, verify product-content equality against its tag by applying only the deterministic version transforms while preserving release notes and archive-only OpenSpec records, and exclude automatic DSH dependency updates.
 - Publish alpha/RC as prereleases and never close issues from them; alpha never satisfies delivery release, while a verified RC completes the agent's delivery work; issue closeout remains stable-only.
 - Keep alpha/RC in the market index for explicit testing installs, but make the installer choose only a stable version by default; prereleases require an explicit version or commit spec, including a local prerelease checkout.
 - Make release preparation retry-safe after a generator or gate failure without resetting unrelated working-tree changes.

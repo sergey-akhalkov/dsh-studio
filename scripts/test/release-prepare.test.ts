@@ -438,6 +438,32 @@ describe('stable content equivalence', () => {
     expect(await versionFile(root)).toBe('11.1.0-rc.1')
   })
 
+  it('accepts archive-only OpenSpec changes merged after the source rc', async () => {
+    const root = await createRepo('11.1.0-rc.1', {
+      tags: ['v11.1.0-rc.1'],
+      publishedTags: ['v11.1.0-rc.1'],
+      extraFiles: { 'openspec/specs/demo/spec.md': '# Demo' },
+    })
+    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-12-31-demo'), {
+      recursive: true,
+    })
+    await writeFile(
+      join(root, 'openspec', 'changes', 'archive', '2026-12-31-demo', 'proposal.md'),
+      '# Archived demo\n',
+      'utf8',
+    )
+    await writeFile(
+      join(root, 'openspec', 'specs', 'demo', 'spec.md'),
+      '# Demo\n\nSynced spec\n',
+      'utf8',
+    )
+    git(root, ['add', '-A'])
+    git(root, ['commit', '-m', 'archive: demo'])
+    const result = await runPrepare(['--version', '11.1.0', '--from-rc', 'v11.1.0-rc.1'])
+    expect(result.code).toBe(0)
+    expect(await versionFile(root)).toBe('11.1.0')
+  })
+
   it('accepts normal stable regeneration with only version transforms and release notes', async () => {
     const root = await createRepo('11.1.0-rc.1', {
       tags: ['v11.1.0-rc.1'],
