@@ -114,7 +114,7 @@ describe('OpenSpec rulebook', () => {
     expect(propose?.notes.join('\n')).toContain(
       'Host review gate withholds plan text and refuses implementation until current spec-review PASS',
     )
-    expect(propose?.notes.join('\n')).toContain('A local GIF path is not an attachment')
+    expect(propose?.notes.join('\n')).toContain('A local motion-evidence path is not an attachment')
     const update = rulebook.workflows.find((workflow) => workflow.id === 'update')
     expect(update?.label).toBe('Update')
     expect(update?.skill).toBe('openspec-update-change')
@@ -182,7 +182,7 @@ describe('OpenSpec rulebook', () => {
         "Don't Make Me Think and pixel-perfect product consistency",
       )
       expect(workflow?.instructions).toContain('UI and journey audit in integration review')
-      expect(workflow?.instructions).toContain('GIF-stage UX/UI audit, repair and re-record')
+      expect(workflow?.instructions).toContain('motion-evidence UX/UI audit, repair and re-record')
     }
     expect(apply?.notes.join('\n')).toContain(
       'If the platform base, allowed scope, approved prototype reference or approved UX changes, update the plan and its review instead of applying stale feasibility assumptions.',
@@ -203,7 +203,7 @@ describe('OpenSpec rulebook', () => {
     expect(apply?.notes.join('\n')).toContain(
       'Host review gate refuses managed implementation writes without current spec-review PASS',
     )
-    expect(apply?.notes.join('\n')).toContain('A local GIF path is not an attachment')
+    expect(apply?.notes.join('\n')).toContain('A local motion-evidence path is not an attachment')
     expect(apply?.notes.join('\n')).toContain('milestone Apply gate requires a merged plan PR')
     expect(apply?.notes.join('\n')).toContain(
       'preflight verifies the merged implementation, release and evidence-backed closeout tasks',
