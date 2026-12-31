@@ -684,6 +684,11 @@ export class RemoteSessionReadModel {
         readonly models: readonly RemoteModelDescriptor[]
       }>
     | undefined
+  private readonly coldTitles = new Map<
+    string,
+    { readonly updatedAt: number | undefined; readonly title: string | undefined }
+  >()
+  private readonly coldTitleReads = new Map<string, Promise<string | undefined>>()
 
   constructor(options: RemoteReadModelOptions) {
     if (!isNonEmptyString(options.nodeId)) {
@@ -906,6 +911,37 @@ export class RemoteSessionReadModel {
     throw new ReadModelError('forbidden', 'session is outside the permitted workspaces')
   }
 
+  private async coldTitle(
+    sessionId: string,
+    updatedAt: number | undefined,
+  ): Promise<string | undefined> {
+    const cached = this.coldTitles.get(sessionId)
+    if (cached !== undefined && cached.updatedAt === updatedAt) return cached.title
+    const query = this.options.sessionQuery
+    if (query?.readTitle === undefined) return undefined
+    const key = `${sessionId}\u0000${String(updatedAt ?? '')}`
+    let pending = this.coldTitleReads.get(key)
+    if (pending === undefined) {
+      pending = query.readTitle(sessionId).then((snapshot) => snapshot?.title)
+      this.coldTitleReads.set(key, pending)
+      const clear = (): void => {
+        if (this.coldTitleReads.get(key) === pending) this.coldTitleReads.delete(key)
+      }
+      void pending.then(clear, clear)
+    }
+    try {
+      const title = await pending
+      if (this.coldTitles.size >= 1024 && !this.coldTitles.has(sessionId)) {
+        const oldest = this.coldTitles.keys().next().value
+        if (oldest !== undefined) this.coldTitles.delete(oldest)
+      }
+      this.coldTitles.set(sessionId, { updatedAt, title })
+      return title
+    } catch {
+      return undefined
+    }
+  }
+
   /** Pending and recently closed interactions, optionally for one session. */
   pendingInteractions(sessionId?: string): readonly BridgeInteraction[] {
     return this.interactions.list(sessionId)
@@ -1094,11 +1130,7 @@ export class RemoteSessionReadModel {
         )?.values?.title
         if (typeof projected === 'string' && projected.length > 0) title = projected
       } else if (this.options.sessionQuery?.readTitle !== undefined) {
-        try {
-          title = (await this.options.sessionQuery.readTitle(item.sessionId))?.title
-        } catch {
-          title = undefined
-        }
+        title = await this.coldTitle(item.sessionId, item.updatedAt)
       }
       let workspaceId: string | undefined
       for (const workspace of allWorkspaces) {
@@ -1785,6 +1817,7 @@ export class RemoteSessionReadModel {
       }
       try {
         const result = await controller.rename({ sessionId, title: request.title })
+        this.coldTitles.delete(sessionId)
         return { requestId, sessionId, outcome: 'accepted', result }
       } catch (error) {
         return this.actionFailure(error, requestId, sessionId, 'rename-refused')
