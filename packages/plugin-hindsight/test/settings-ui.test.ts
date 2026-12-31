@@ -464,9 +464,10 @@ describe('Hindsight Settings client section', () => {
     ;(render(store).button('Cancel').props.onClick as () => void)()
     expect(store.getSnapshot().wizardOpen).toBe(false)
     expect(store.getSnapshot().draft.repository).toBe('')
-    expect(store.getSnapshot().draft.branch).toBe('')
+    expect(store.getSnapshot().draft.branch).toBe('main')
     store.openWizard('setup')
     expect(store.getSnapshot().draft.repository).toBe('')
+    expect(store.getSnapshot().draft.branch).toBe('main')
   })
 
   it('handles masked write-only credentials, owner waiting/approval, denial/expiry/cancel and burned proof failures', async () => {

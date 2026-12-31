@@ -152,7 +152,7 @@ export interface Notice {
 export function settingsDraftFromSaved(settings: HindsightSettingsV1): SettingsDraft {
   return {
     repository: settings.remote.url ?? '',
-    branch: settings.remote.branch ?? '',
+    branch: settings.remote.branch ?? 'main',
     scheduleMinutes: settings.backup.scheduleMinutes,
   }
 }

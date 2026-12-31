@@ -127,6 +127,7 @@ describe('integrated Hindsight settings journey', () => {
     expect(view.text()).toContain('Repository')
     expect(store.getSnapshot().savedDraft.repository).toBe('')
     expect(store.getSnapshot().draft.repository).toBe('')
+    expect(store.getSnapshot().draft.branch).toBe('main')
 
     // Strict Client validation: a credential-bearing URL never creates an owner request.
     const passwordUrl =
@@ -229,7 +230,10 @@ describe('integrated Hindsight settings journey', () => {
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(store.getSnapshot().owner?.state).toBe('applying')
     view = viewFor(store)
-    expect(view.text()).toContain('Applying owner approval…')
+    expect(view.text()).toContain('Approved')
+    expect(view.text()).toContain('Owner confirmed. Starting memory…')
+    expect(view.text()).toContain('First start can take several minutes')
+    expect(view.text()).not.toContain('This request expires after two minutes.')
     expect(view.button('Cancel approval').props.disabled as boolean).toBe(true)
     await store.refreshOwner()
     expect(h.credentials.writes.length).toBe(llmAttempts + 1)

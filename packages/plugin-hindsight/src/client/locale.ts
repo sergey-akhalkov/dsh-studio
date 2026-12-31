@@ -68,6 +68,10 @@ export const EN: Readonly<Record<string, string>> = {
   'Save changes': 'Save changes',
   'Owner confirmation': 'Owner confirmation',
   'Waiting for owner approval…': 'Waiting for owner approval…',
+  Approved: 'Approved',
+  'Owner confirmed. Starting memory…': 'Owner confirmed. Starting memory…',
+  'First start can take several minutes while the runtime is prepared and backed-up memory is restored. Keep this window open.':
+    'First start can take several minutes while the runtime is prepared and backed-up memory is restored. Keep this window open.',
   'Open verification page': 'Open verification page',
   'This request expires after two minutes.': 'This request expires after two minutes.',
   'Cancel approval': 'Cancel approval',
@@ -184,6 +188,10 @@ export const RU: Readonly<Record<string, string>> = {
   'Save changes': 'Сохранить изменения',
   'Owner confirmation': 'Подтверждение владельца',
   'Waiting for owner approval…': 'Ожидание одобрения владельца…',
+  Approved: 'Подтверждено',
+  'Owner confirmed. Starting memory…': 'Владелец подтвердил. Запускаю память…',
+  'First start can take several minutes while the runtime is prepared and backed-up memory is restored. Keep this window open.':
+    'Первый запуск может занять несколько минут: готовится runtime и восстанавливается резервная копия. Не закрывайте это окно.',
   'Open verification page': 'Открыть страницу подтверждения',
   'This request expires after two minutes.': 'Запрос действует две минуты.',
   'Cancel approval': 'Отменить подтверждение',

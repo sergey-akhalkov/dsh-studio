@@ -258,6 +258,9 @@ window.__ModuleLoader__.load({
       "Save changes": "Save changes",
       "Owner confirmation": "Owner confirmation",
       "Waiting for owner approval\u2026": "Waiting for owner approval\u2026",
+      Approved: "Approved",
+      "Owner confirmed. Starting memory\u2026": "Owner confirmed. Starting memory\u2026",
+      "First start can take several minutes while the runtime is prepared and backed-up memory is restored. Keep this window open.": "First start can take several minutes while the runtime is prepared and backed-up memory is restored. Keep this window open.",
       "Open verification page": "Open verification page",
       "This request expires after two minutes.": "This request expires after two minutes.",
       "Cancel approval": "Cancel approval",
@@ -358,6 +361,9 @@ window.__ModuleLoader__.load({
       "Save changes": "\u0421\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u044F",
       "Owner confirmation": "\u041F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u0435 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430",
       "Waiting for owner approval\u2026": "\u041E\u0436\u0438\u0434\u0430\u043D\u0438\u0435 \u043E\u0434\u043E\u0431\u0440\u0435\u043D\u0438\u044F \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430\u2026",
+      Approved: "\u041F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u043E",
+      "Owner confirmed. Starting memory\u2026": "\u0412\u043B\u0430\u0434\u0435\u043B\u0435\u0446 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u043B. \u0417\u0430\u043F\u0443\u0441\u043A\u0430\u044E \u043F\u0430\u043C\u044F\u0442\u044C\u2026",
+      "First start can take several minutes while the runtime is prepared and backed-up memory is restored. Keep this window open.": "\u041F\u0435\u0440\u0432\u044B\u0439 \u0437\u0430\u043F\u0443\u0441\u043A \u043C\u043E\u0436\u0435\u0442 \u0437\u0430\u043D\u044F\u0442\u044C \u043D\u0435\u0441\u043A\u043E\u043B\u044C\u043A\u043E \u043C\u0438\u043D\u0443\u0442: \u0433\u043E\u0442\u043E\u0432\u0438\u0442\u0441\u044F runtime \u0438 \u0432\u043E\u0441\u0441\u0442\u0430\u043D\u0430\u0432\u043B\u0438\u0432\u0430\u0435\u0442\u0441\u044F \u0440\u0435\u0437\u0435\u0440\u0432\u043D\u0430\u044F \u043A\u043E\u043F\u0438\u044F. \u041D\u0435 \u0437\u0430\u043A\u0440\u044B\u0432\u0430\u0439\u0442\u0435 \u044D\u0442\u043E \u043E\u043A\u043D\u043E.",
       "Open verification page": "\u041E\u0442\u043A\u0440\u044B\u0442\u044C \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u0443 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u044F",
       "This request expires after two minutes.": "\u0417\u0430\u043F\u0440\u043E\u0441 \u0434\u0435\u0439\u0441\u0442\u0432\u0443\u0435\u0442 \u0434\u0432\u0435 \u043C\u0438\u043D\u0443\u0442\u044B.",
       "Cancel approval": "\u041E\u0442\u043C\u0435\u043D\u0438\u0442\u044C \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u0435",
@@ -734,7 +740,7 @@ window.__ModuleLoader__.load({
     function settingsDraftFromSaved(settings) {
       return {
         repository: settings.remote.url ?? "",
-        branch: settings.remote.branch ?? "",
+        branch: settings.remote.branch ?? "main",
         scheduleMinutes: settings.backup.scheduleMinutes
       };
     }
@@ -1116,8 +1122,8 @@ window.__ModuleLoader__.load({
               /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
                 StatusPill,
                 {
-                  kind: owner.state === "failed" || owner.state === "denied" ? "err" : waiting ? "warn" : "neutral",
-                  text: owner.state === "denied" ? t("Deny") : owner.state === "expired" ? t("Expired") : waiting ? t("Waiting") : t("Unavailable")
+                  kind: applying ? "ok" : owner.state === "failed" || owner.state === "denied" ? "err" : waiting ? "warn" : "neutral",
+                  text: applying ? t("Approved") : owner.state === "denied" ? t("Deny") : owner.state === "expired" ? t("Expired") : waiting ? t("Waiting") : t("Unavailable")
                 }
               )
             ] }),
@@ -1145,10 +1151,13 @@ window.__ModuleLoader__.load({
             ] }),
             waiting ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "hs-row", role: "status", "aria-live": "polite", children: [
               /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "hs-spinner", "aria-hidden": "true" }),
-              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: applying ? t("Applying owner approval\u2026") : t("Waiting for owner approval\u2026") })
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: applying ? t("Owner confirmed. Starting memory\u2026") : t("Waiting for owner approval\u2026") })
             ] }) : null,
-            waiting ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "hs-muted", children: t("This request expires after two minutes.") }) : null,
-            !terminal ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("a", { className: "hs-link", href: owner.url, target: "_blank", rel: "noreferrer", children: t("Open verification page") }) : null,
+            waiting && !applying ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "hs-muted", children: t("This request expires after two minutes.") }) : null,
+            applying ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "hs-muted", children: t(
+              "First start can take several minutes while the runtime is prepared and backed-up memory is restored. Keep this window open."
+            ) }) : null,
+            !terminal && !applying ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("a", { className: "hs-link", href: owner.url, target: "_blank", rel: "noreferrer", children: t("Open verification page") }) : null,
             errorMessage !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "hs-error", role: "alert", children: errorMessage }) : null,
             /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "hs-row", children: [
               waiting ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(

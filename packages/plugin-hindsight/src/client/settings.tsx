@@ -429,20 +429,24 @@ function OwnerDialog(props: {
         <h2 id="hs-owner-title">{t('Owner confirmation')}</h2>
         <StatusPill
           kind={
-            owner.state === 'failed' || owner.state === 'denied'
-              ? 'err'
-              : waiting
-                ? 'warn'
-                : 'neutral'
+            applying
+              ? 'ok'
+              : owner.state === 'failed' || owner.state === 'denied'
+                ? 'err'
+                : waiting
+                  ? 'warn'
+                  : 'neutral'
           }
           text={
-            owner.state === 'denied'
-              ? t('Deny')
-              : owner.state === 'expired'
-                ? t('Expired')
-                : waiting
-                  ? t('Waiting')
-                  : t('Unavailable')
+            applying
+              ? t('Approved')
+              : owner.state === 'denied'
+                ? t('Deny')
+                : owner.state === 'expired'
+                  ? t('Expired')
+                  : waiting
+                    ? t('Waiting')
+                    : t('Unavailable')
           }
         />
       </div>
@@ -481,11 +485,22 @@ function OwnerDialog(props: {
       {waiting ? (
         <div className="hs-row" role="status" aria-live="polite">
           <span className="hs-spinner" aria-hidden="true" />
-          <span>{applying ? t('Applying owner approval…') : t('Waiting for owner approval…')}</span>
+          <span>
+            {applying ? t('Owner confirmed. Starting memory…') : t('Waiting for owner approval…')}
+          </span>
         </div>
       ) : null}
-      {waiting ? <p className="hs-muted">{t('This request expires after two minutes.')}</p> : null}
-      {!terminal ? (
+      {waiting && !applying ? (
+        <p className="hs-muted">{t('This request expires after two minutes.')}</p>
+      ) : null}
+      {applying ? (
+        <p className="hs-muted">
+          {t(
+            'First start can take several minutes while the runtime is prepared and backed-up memory is restored. Keep this window open.',
+          )}
+        </p>
+      ) : null}
+      {!terminal && !applying ? (
         <a className="hs-link" href={owner.url} target="_blank" rel="noreferrer">
           {t('Open verification page')}
         </a>
