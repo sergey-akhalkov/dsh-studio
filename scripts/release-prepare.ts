@@ -41,24 +41,31 @@ function parseVersion(text: string, label: string): string {
   throw new Error(`cannot read the shared version from ${label}`)
 }
 
-function workingManifestPath(): string {
-  const setupManifest = join(setupDir, 'package.json')
-  return existsSync(setupManifest) ? setupManifest : join(rootDir, 'package.json')
-}
-
 function readHeadVersion(): string {
-  for (const path of ['packages/setup/package.json', 'package.json']) {
-    try {
-      return parseVersion(git(['show', `HEAD:${path}`]), `HEAD:${path}`)
-    } catch {
-      // try the next manifest path
+  const rootVersion = parseVersion(git(['show', 'HEAD:package.json']), 'HEAD:package.json')
+  try {
+    const setupVersion = parseVersion(
+      git(['show', 'HEAD:packages/setup/package.json']),
+      'HEAD:packages/setup/package.json',
+    )
+    if (setupVersion !== rootVersion) {
+      throw new Error(
+        `committed HEAD manifests disagree: root ${rootVersion}, setup ${setupVersion}`,
+      )
     }
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('disagree')) throw error
+    // A repository without the generated setup manifest still has the root authority.
   }
-  throw new Error('cannot read the shared version from committed HEAD')
+  return rootVersion
 }
 
-function readWorkingVersion(): string {
-  return parseVersion(readFileSync(workingManifestPath(), 'utf8'), 'the working tree')
+function readWorkingVersions(packages: readonly { dir: string }[]): string[] {
+  const files = [join(rootDir, 'package.json'), join(setupDir, 'package.json')]
+  for (const pkg of packages) files.push(join(pkg.dir, 'package.json'))
+  return files
+    .filter((file) => existsSync(file))
+    .map((file) => parseVersion(readFileSync(file, 'utf8'), file))
 }
 
 function baseParts(version: string): [number, number, number] {
@@ -130,7 +137,13 @@ function validateTransition(prevVersion: string, target: string, fromRc: string 
 
   if (targetChannel === 'alpha') {
     const next = prereleaseNumber(target, 'alpha')
-    if (previous === 'legacy' || previous === 'stable') {
+    if (previous === 'legacy') {
+      if (prevVersion !== '11.0.0-rc141' || target !== '11.1.0-alpha.1') {
+        throw new Error(
+          `legacy migration is allowed only from 11.0.0-rc141 to 11.1.0-alpha.1, not ${prevVersion} to ${target}`,
+        )
+      }
+    } else if (previous === 'stable') {
       if (compareBase(targetBase, prevBase) <= 0 || next !== 1) {
         throw new Error(
           `alpha ${target} must start at .1 on a strictly higher base than ${prevVersion}`,
@@ -174,6 +187,23 @@ function validateTransition(prevVersion: string, target: string, fromRc: string 
   }
   if (!tagExists(fromRc))
     throw new Error(`source rc tag ${fromRc} does not exist or is not published`)
+  const localCommit = git(['rev-parse', '--verify', `refs/tags/${fromRc}^{commit}`]).trim()
+  let remoteCommit: string | undefined
+  try {
+    const lines = git(['ls-remote', '--tags', 'origin']).split(/\r?\n/u)
+    const line =
+      lines.find((entry) => entry.endsWith(`refs/tags/${fromRc}^{}`)) ??
+      lines.find((entry) => entry.endsWith(`refs/tags/${fromRc}`))
+    remoteCommit = line?.split(/\s+/u)[0]
+  } catch {
+    remoteCommit = undefined
+  }
+  if (remoteCommit === undefined) {
+    throw new Error(`source rc tag ${fromRc} is not published to origin`)
+  }
+  if (remoteCommit !== localCommit) {
+    throw new Error(`published source rc tag ${fromRc} does not match the local tag`)
+  }
 }
 
 function changedPaths(tag: string): string[] {
@@ -265,13 +295,18 @@ function main(): number {
 
   const targetChannel: ReleaseChannel = releaseChannel(version)
   const headVersion = readHeadVersion()
-  const workingVersion = readWorkingVersion()
+  const packages = listPackages()
+  const workingVersions = readWorkingVersions(packages)
   let attempt: 'first' | 'retry'
-  if (workingVersion === headVersion) attempt = 'first'
-  else if (workingVersion === version) attempt = 'retry'
+  if (workingVersions.every((value) => value === headVersion)) attempt = 'first'
+  else if (
+    workingVersions.every((value) => value === headVersion || value === version) &&
+    workingVersions.some((value) => value === version)
+  )
+    attempt = 'retry'
   else {
     throw new Error(
-      `working tree version ${workingVersion} matches neither committed HEAD ${headVersion} nor requested target ${version}`,
+      `working tree versions ${workingVersions.join(', ')} match neither committed HEAD ${headVersion} nor requested target ${version}`,
     )
   }
 
@@ -280,7 +315,6 @@ function main(): number {
     validateStablePreBump(fromRc)
   }
 
-  const packages = listPackages()
   const workspaceNames = new Set(
     packages.filter((pkg) => pkg.dir !== setupDir).map((pkg) => pkg.manifest.name),
   )

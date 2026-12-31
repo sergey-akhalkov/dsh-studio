@@ -94,7 +94,11 @@ function git(root: string, args: readonly string[]): string {
 
 async function createRepo(
   version: string,
-  options: { tags?: readonly string[]; extraFiles?: Record<string, string> } = {},
+  options: {
+    tags?: readonly string[]
+    publishedTags?: readonly string[]
+    extraFiles?: Record<string, string>
+  } = {},
 ): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), 'dsh-release-prepare-'))
   roots.push(root)
@@ -147,6 +151,13 @@ async function createRepo(
   git(root, ['add', '-A'])
   git(root, ['commit', '-m', 'fixture'])
   for (const tag of options.tags ?? []) git(root, ['tag', tag])
+  if ((options.publishedTags ?? []).length > 0) {
+    const remote = await mkdtemp(join(tmpdir(), 'dsh-release-prepare-remote-'))
+    roots.push(remote)
+    git(remote, ['init', '--bare'])
+    git(root, ['remote', 'add', 'origin', remote])
+    for (const tag of options.publishedTags ?? []) git(root, ['push', 'origin', `refs/tags/${tag}`])
+  }
   workspace.rootDir = root
   workspace.setupDir = join(root, 'packages', 'setup')
   workspace.listPackages = () => [
@@ -242,7 +253,10 @@ describe('release channel gates', () => {
   })
 
   it('runs the full gate with DSH updates disabled for stable', async () => {
-    const root = await createRepo('11.1.0-rc.1', { tags: ['v11.1.0-rc.1'] })
+    const root = await createRepo('11.1.0-rc.1', {
+      tags: ['v11.1.0-rc.1'],
+      publishedTags: ['v11.1.0-rc.1'],
+    })
     const result = await runPrepare(['--version', '11.1.0', '--from-rc', 'v11.1.0-rc.1'])
     expect(result.code).toBe(0)
     expect(control.gateArgs[0]).toEqual(['run', 'verify:changed'])
@@ -288,6 +302,20 @@ describe('release transitions', () => {
     expect(result.code).toBe(0)
   })
 
+  it('refuses legacy migration to any other base', async () => {
+    await createRepo('11.0.0-rc141')
+    const result = await runPrepare(['--version', '11.2.0-alpha.1'])
+    expect(result.code).toBe(1)
+    expect(result.errors).toContain('legacy migration is allowed only from 11.0.0-rc141')
+  })
+
+  it('refuses a different legacy source version', async () => {
+    await createRepo('11.0.0-rc140')
+    const result = await runPrepare(['--version', '11.1.0-alpha.1'])
+    expect(result.code).toBe(1)
+    expect(result.errors).toContain('legacy migration is allowed only from 11.0.0-rc141')
+  })
+
   it.each([
     ['direct rc to rc', '11.1.0-rc.1', ['--version', '11.1.0-rc.2'], 'must follow an alpha'],
     [
@@ -311,7 +339,10 @@ describe('release transitions', () => {
       'only valid for a stable release',
     ],
   ])('refuses %s', async (_label, version, args, message) => {
-    await createRepo(version, version === '11.1.0-rc.1' ? { tags: ['v11.1.0-rc.1'] } : {})
+    await createRepo(
+      version,
+      version === '11.1.0-rc.1' ? { tags: ['v11.1.0-rc.1'], publishedTags: ['v11.1.0-rc.1'] } : {},
+    )
     const result = await runPrepare(args)
     expect(result.code).toBe(1)
     expect(result.errors).toContain(message)
@@ -324,8 +355,15 @@ describe('release transitions', () => {
     expect(result.errors).toContain('does not exist or is not published')
   })
 
-  it('refuses stable naming a different rc than committed HEAD', async () => {
+  it('refuses a local rc tag that was never published to origin', async () => {
     await createRepo('11.1.0-rc.1', { tags: ['v11.1.0-rc.1'] })
+    const result = await runPrepare(['--version', '11.1.0', '--from-rc', 'v11.1.0-rc.1'])
+    expect(result.code).toBe(1)
+    expect(result.errors).toContain('is not published to origin')
+  })
+
+  it('refuses stable naming a different rc than committed HEAD', async () => {
+    await createRepo('11.1.0-rc.1', { tags: ['v11.1.0-rc.1'], publishedTags: ['v11.1.0-rc.1'] })
     const result = await runPrepare(['--version', '11.1.0', '--from-rc', 'v11.1.0-rc.2'])
     expect(result.code).toBe(1)
     expect(result.errors).toContain('must name --from-rc v11.1.0-rc.1')
@@ -339,15 +377,32 @@ describe('release transitions', () => {
     writeFileSync(file, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
     const result = await runPrepare(['--version', '11.1.0-alpha.2'])
     expect(result.code).toBe(1)
-    expect(result.errors).toContain('matches neither committed HEAD')
+    expect(result.errors).toContain('match neither committed HEAD')
     expect(await versionFile(root)).toBe('11.1.0-alpha.9')
+    expect(control.generateCalls).toBe(0)
+  })
+
+  it('refuses a conflicting root manifest version before writing anything', async () => {
+    const root = await createRepo('11.1.0-alpha.1')
+    const rootFile = join(root, 'package.json')
+    const manifest = JSON.parse(readFileSync(rootFile, 'utf8')) as Record<string, unknown>
+    manifest.version = '11.1.0-alpha.9'
+    writeFileSync(rootFile, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
+    const result = await runPrepare(['--version', '11.1.0-alpha.2'])
+    expect(result.code).toBe(1)
+    expect(result.errors).toContain('match neither committed HEAD')
+    expect(await versionFile(root, 'package.json')).toBe('11.1.0-alpha.9')
+    expect(await versionFile(root)).toBe('11.1.0-alpha.1')
     expect(control.generateCalls).toBe(0)
   })
 })
 
 describe('stable content equivalence', () => {
   it('refuses pre-bump product changes outside release notes', async () => {
-    const root = await createRepo('11.1.0-rc.1', { tags: ['v11.1.0-rc.1'] })
+    const root = await createRepo('11.1.0-rc.1', {
+      tags: ['v11.1.0-rc.1'],
+      publishedTags: ['v11.1.0-rc.1'],
+    })
     writeFileSync(join(root, 'src', 'product.ts'), 'export const product = 2\n', 'utf8')
     writeFileSync(join(root, 'release-notes', 'v11.1.0.md'), '# stable\n', { encoding: 'utf8' })
     const result = await runPrepare(['--version', '11.1.0', '--from-rc', 'v11.1.0-rc.1'])
@@ -357,7 +412,10 @@ describe('stable content equivalence', () => {
   })
 
   it('accepts normal stable regeneration with only version transforms and release notes', async () => {
-    const root = await createRepo('11.1.0-rc.1', { tags: ['v11.1.0-rc.1'] })
+    const root = await createRepo('11.1.0-rc.1', {
+      tags: ['v11.1.0-rc.1'],
+      publishedTags: ['v11.1.0-rc.1'],
+    })
     writeFileSync(join(root, 'release-notes', 'v11.1.0.md'), '# stable\n', { encoding: 'utf8' })
     const result = await runPrepare(['--version', '11.1.0', '--from-rc', 'v11.1.0-rc.1'])
     expect(result.code).toBe(0)
@@ -368,6 +426,7 @@ describe('stable content equivalence', () => {
   it('refuses changed vendored runtime between stable attempts', async () => {
     const root = await createRepo('11.1.0-rc.1', {
       tags: ['v11.1.0-rc.1'],
+      publishedTags: ['v11.1.0-rc.1'],
       extraFiles: {
         'packages/setup/node_modules/@dsh-studio/a/runtime.js': 'export const runtime = 1\n',
       },
@@ -386,7 +445,10 @@ describe('stable content equivalence', () => {
   })
 
   it('refuses unrelated lockfile content between stable attempts', async () => {
-    const root = await createRepo('11.1.0-rc.1', { tags: ['v11.1.0-rc.1'] })
+    const root = await createRepo('11.1.0-rc.1', {
+      tags: ['v11.1.0-rc.1'],
+      publishedTags: ['v11.1.0-rc.1'],
+    })
     control.generateFailures = 1
     const first = await runPrepare(['--version', '11.1.0', '--from-rc', 'v11.1.0-rc.1'])
     expect(first.code).toBe(1)
@@ -400,6 +462,7 @@ describe('stable content equivalence', () => {
   it('refuses a changed DSH pin between stable attempts', async () => {
     const root = await createRepo('11.1.0-rc.1', {
       tags: ['v11.1.0-rc.1'],
+      publishedTags: ['v11.1.0-rc.1'],
       extraFiles: {
         'package.json': JSON.stringify(
           {
@@ -432,6 +495,7 @@ describe('stable content equivalence', () => {
   it('refuses an automatic DSH update made during the stable gate', async () => {
     const root = await createRepo('11.1.0-rc.1', {
       tags: ['v11.1.0-rc.1'],
+      publishedTags: ['v11.1.0-rc.1'],
       extraFiles: {
         'package.json': JSON.stringify(
           {
@@ -465,7 +529,10 @@ describe('stable content equivalence', () => {
 
 describe('stable retry preparation', () => {
   it('retries a generator failure with the same command and preserves unrelated files', async () => {
-    const root = await createRepo('11.1.0-rc.1', { tags: ['v11.1.0-rc.1'] })
+    const root = await createRepo('11.1.0-rc.1', {
+      tags: ['v11.1.0-rc.1'],
+      publishedTags: ['v11.1.0-rc.1'],
+    })
     writeFileSync(join(root, 'notes.txt'), 'keep me\n', 'utf8')
     control.generateFailures = 1
     const first = await runPrepare(['--version', '11.1.0', '--from-rc', 'v11.1.0-rc.1'])
@@ -481,7 +548,10 @@ describe('stable retry preparation', () => {
   })
 
   it('retries a gate failure with the same command and preserves unrelated files', async () => {
-    const root = await createRepo('11.1.0-rc.1', { tags: ['v11.1.0-rc.1'] })
+    const root = await createRepo('11.1.0-rc.1', {
+      tags: ['v11.1.0-rc.1'],
+      publishedTags: ['v11.1.0-rc.1'],
+    })
     writeFileSync(join(root, 'notes.txt'), 'keep me\n', 'utf8')
     control.gateFailures = 1
     const first = await runPrepare(['--version', '11.1.0', '--from-rc', 'v11.1.0-rc.1'])
@@ -494,5 +564,23 @@ describe('stable retry preparation', () => {
     expect(control.gateCalls).toBe(2)
     expect(readFileSync(join(root, 'notes.txt'), 'utf8')).toBe('keep me\n')
     expect(await versionFile(root)).toBe('11.1.0')
+  })
+
+  it('retries a partially completed version bump with the same command', async () => {
+    const root = await createRepo('11.1.0-rc.1', {
+      tags: ['v11.1.0-rc.1'],
+      publishedTags: ['v11.1.0-rc.1'],
+    })
+    control.generateFailures = 1
+    const first = await runPrepare(['--version', '11.1.0', '--from-rc', 'v11.1.0-rc.1'])
+    expect(first.code).toBe(1)
+    const setupFile = join(root, 'packages', 'setup', 'package.json')
+    const setup = JSON.parse(readFileSync(setupFile, 'utf8')) as Record<string, unknown>
+    setup.version = '11.1.0-rc.1'
+    writeFileSync(setupFile, `${JSON.stringify(setup, null, 2)}\n`, 'utf8')
+    const retry = await runPrepare(['--version', '11.1.0', '--from-rc', 'v11.1.0-rc.1'])
+    expect(retry.code).toBe(0)
+    expect(await versionFile(root)).toBe('11.1.0')
+    expect(await versionFile(root, 'package.json')).toBe('11.1.0')
   })
 })
