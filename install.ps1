@@ -1086,10 +1086,20 @@ function Resolve-SetupSource([string]$ProfileDirectory, [bool]$Retain) {
   if ($PSScriptRoot) {
     $localSetup = Join-Path $PSScriptRoot 'packages/setup'
     $localManifestPath = Join-Path $localSetup 'package.json'
-    if (-not $SetupVersion -and (Test-Path -LiteralPath $localManifestPath)) {
+    if (Test-Path -LiteralPath $localManifestPath) {
       $localVersion = Assert-SetupManifest (Read-JsonFile $localManifestPath) 'local checkout' ''
-      Write-Ok "using the setup bundle from this checkout: $localSetup"
-      return @{ Spec = (Resolve-Path -LiteralPath $localSetup).Path; Version = $localVersion }
+      $localPrerelease = @((ConvertTo-DshVersion $localVersion).prerelease).Count -gt 0
+      if (-not $localPrerelease -and -not $SetupVersion) {
+        Write-Ok "using the setup bundle from this checkout: $localSetup"
+        return @{ Spec = (Resolve-Path -LiteralPath $localSetup).Path; Version = $localVersion }
+      }
+      if ($localPrerelease -and $SetupVersion -and ([string]$SetupVersion -ceq [string]$localVersion)) {
+        Write-Ok "using the setup bundle from this checkout: $localSetup"
+        return @{ Spec = (Resolve-Path -LiteralPath $localSetup).Path; Version = $localVersion }
+      }
+      if ($localPrerelease -and -not $SetupVersion) {
+        throw "Refusing to install prerelease setup version '$localVersion' from a local checkout without explicit selection; pass -SetupVersion $localVersion or -SetupSpec '$localSetup'."
+      }
     }
   }
 
@@ -1107,6 +1117,14 @@ function Resolve-SetupSource([string]$ProfileDirectory, [bool]$Retain) {
       $versions = @($entry.versions)
       if ($SetupVersion) {
         $versions = @($versions | Where-Object { $_.version -ceq $SetupVersion })
+      } else {
+        $versions = @($versions | Where-Object {
+          try {
+            @((ConvertTo-DshVersion ([string]$_.version)).prerelease).Count -eq 0
+          } catch {
+            $false
+          }
+        })
       }
       $selected = $null
       foreach ($candidate in $versions) {

@@ -962,6 +962,9 @@ function main(): number {
         home,
         '-DryRun',
       ]
+      if (/^[0-9]+\.[0-9]+\.[0-9]+-/.test(localSetupVersion)) {
+        args.push('-SetupVersion', localSetupVersion)
+      }
       if (cli !== undefined) args.push('-DshCli', cli)
       const result = shell(pwsh, args, env, 120_000)
       if (result.status !== 0) throw fail(result)
@@ -973,6 +976,95 @@ function main(): number {
         if (!result.stdout.includes(fragment)) {
           throw new Error(`the local plan lacks "${fragment}"\n${result.stdout.trim()}`)
         }
+      }
+    })
+
+    // A prerelease checkout is an explicit testing source: without a version
+    // or spec selector it must refuse before touching the profile; explicit
+    // matching selection may plan from that checkout.
+    step('a prerelease local checkout requires explicit selection', () => {
+      const checkout = mkdtempSync(join(tmpRoot, 'installer-prerelease-checkout-'))
+      try {
+        cpSync(join(rootDir, 'install.ps1'), join(checkout, 'install.ps1'))
+        mkdirSync(join(checkout, 'packages', 'setup'), { recursive: true })
+        writeFileSync(
+          join(checkout, 'packages', 'setup', 'package.json'),
+          JSON.stringify({ name: '@dsh-studio/setup', version: '2.1.0-alpha.1' }),
+        )
+        const fixture = makeCaseProfile('installer-local-prerelease-', 'ci', {
+          dependencies: {},
+          dsh: { profile: { bundles: [] } },
+        })
+        try {
+          const before = hashTree(fixture.caseProfile)
+          for (const mode of ['normal', 'dry run'] as const) {
+            const extra = ['-NoStopApp', '-NoRestart', '-NoDesktopShortcut']
+            if (mode === 'dry run') extra.push('-DryRun')
+            const result = shell(
+              pwsh,
+              [
+                '-NoProfile',
+                '-File',
+                join(checkout, 'install.ps1'),
+                '-Profile',
+                'ci',
+                '-DshHome',
+                fixture.caseHome,
+                '-DshCli',
+                fixture.stub,
+                ...extra,
+              ],
+              { ...env, DSH_HOME: fixture.caseHome, STUB_DSH_VERSION: dshVersion },
+              240_000,
+            )
+            expectRefused(
+              result,
+              ['2.1.0-alpha.1', '-SetupVersion', '-SetupSpec'],
+              `prerelease local checkout ${mode}`,
+            )
+            assertRefusalLeftProfileAlone(
+              fixture.caseHome,
+              fixture.caseProfile,
+              before,
+              `prerelease local checkout ${mode}`,
+            )
+          }
+          for (const extra of [
+            ['-SetupVersion', '2.1.0-alpha.1', '-DryRun'],
+            ['-SetupSpec', join(checkout, 'packages', 'setup'), '-DryRun'],
+          ]) {
+            const result = shell(
+              pwsh,
+              [
+                '-NoProfile',
+                '-File',
+                join(checkout, 'install.ps1'),
+                '-Profile',
+                'ci',
+                '-DshHome',
+                fixture.caseHome,
+                '-DshCli',
+                fixture.stub,
+                '-NoStopApp',
+                '-NoRestart',
+                '-NoDesktopShortcut',
+                ...extra,
+              ],
+              { ...env, DSH_HOME: fixture.caseHome, STUB_DSH_VERSION: dshVersion },
+              240_000,
+            )
+            if (result.status !== 0) throw fail(result)
+            if (!result.stdout.includes('2.1.0-alpha.1')) {
+              throw new Error(
+                `explicit prerelease selection did not plan 2.1.0-alpha.1\n${result.stdout.trim()}`,
+              )
+            }
+          }
+        } finally {
+          cleanup(fixture.caseHome)
+        }
+      } finally {
+        cleanup(checkout)
       }
     })
 
@@ -996,6 +1088,10 @@ function main(): number {
           name: '@dsh-studio/setup',
           version: '2.1.0-rc.1',
         })
+        const commitAlpha = commitSetupManifest(repository, {
+          name: '@dsh-studio/setup',
+          version: '2.2.0-alpha.1',
+        })
         const served = serveFixtures(home, {
           index: {
             plugins: [
@@ -1017,6 +1113,16 @@ function main(): number {
                       type: 'git',
                       url: repository.url,
                       commit: commit200,
+                      path: 'packages/setup',
+                    },
+                  },
+                  {
+                    version: '2.2.0-alpha.1',
+                    publishTimestamp: 9999999999999,
+                    source: {
+                      type: 'git',
+                      url: repository.url,
+                      commit: commitAlpha,
                       path: 'packages/setup',
                     },
                   },
