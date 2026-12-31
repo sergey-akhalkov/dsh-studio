@@ -32,7 +32,7 @@ describe('packaged runtime provider', () => {
     const cache = join(root, 'cache')
     const provider = new PackagedRuntimeProvider(packageDir, resolveConfig({}), 'win32', {
       LOCALAPPDATA: cache,
-      DSH_RECORDER_GIFSKI: 'C:\\old-gifski.exe',
+      DSH_RECORDER_GIFSKI: 'old-gifski.exe',
     })
     const paths = await provider.resolve()
     expect(paths.ffmpeg).toContain(ffmpeg.compressedSha256)
