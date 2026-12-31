@@ -33,10 +33,14 @@ export async function prepareRecordingDirs(paths) {
     if (!inside(paths.workspace, paths.stagingDir) || !inside(paths.workspace, paths.finalDir)) {
         throw new RecorderError('unsafe_output', 'Recording path escaped the invoking workspace.');
     }
+    await assertSafeParents(paths.workspace, paths.recordingsRoot);
     await mkdir(paths.recordingsRoot, { recursive: true });
     const rootStat = await lstat(paths.recordingsRoot);
     if (rootStat.isSymbolicLink()) {
         throw new RecorderError('unsafe_output', 'Recording root is a symbolic link.');
+    }
+    if (!rootStat.isDirectory()) {
+        throw new RecorderError('unsafe_output', 'Recording root is not a directory.');
     }
     await mkdir(paths.stagingDir, { recursive: false });
     await writeFile(join(paths.stagingDir, '.owner.json'), `${JSON.stringify({
@@ -63,7 +67,34 @@ export async function writeMetadata(paths, metadata) {
         flag: 'wx',
     });
 }
-export async function publishRecording(paths) {
+async function assertSafeParents(workspace, target) {
+    if (!inside(workspace, target)) {
+        throw new RecorderError('unsafe_output', 'Recording path escaped the invoking workspace.');
+    }
+    let current = resolve(workspace);
+    for (const part of relative(resolve(workspace), resolve(target)).split(sep).filter(Boolean)) {
+        current = join(current, part);
+        let info;
+        try {
+            info = await lstat(current);
+        }
+        catch (error) {
+            if (error.code === 'ENOENT')
+                return;
+            throw new RecorderError('unsafe_output', `Recording path could not be inspected: ${current}`);
+        }
+        if (info.isSymbolicLink()) {
+            throw new RecorderError('unsafe_output', `Recording path is a symbolic link: ${current}`);
+        }
+        if (!info.isDirectory()) {
+            throw new RecorderError('unsafe_output', `Recording path component is not a directory: ${current}`);
+        }
+    }
+}
+export async function publishRecording(paths, signal) {
+    if (signal?.aborted) {
+        throw new RecorderError('encoding_cancelled', 'MP4 finalization was cancelled.');
+    }
     const video = parseMp4(await readFile(paths.video));
     if (!video.complete ||
         (video.videoCodec !== 'avc1' && video.videoCodec !== 'avc3') ||
@@ -72,7 +103,15 @@ export async function publishRecording(paths) {
         throw new RecorderError('invalid_mp4', 'Staged MP4 is missing or malformed.');
     }
     await lstat(paths.metadata);
-    await unlink(join(paths.stagingDir, '.owner.json')).catch(() => undefined);
+    const marker = join(paths.stagingDir, '.owner.json');
+    try {
+        await unlink(marker);
+    }
+    catch (error) {
+        if (error.code !== 'ENOENT') {
+            throw new RecorderError('cleanup_failed', `Owned owner marker could not be removed: ${marker}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+    }
     try {
         await access(paths.finalDir, constants.F_OK);
         throw new RecorderError('output_collision', 'Recording output directory already exists.');
@@ -83,8 +122,39 @@ export async function publishRecording(paths) {
         if (error.code !== 'ENOENT')
             throw error;
     }
+    if (signal?.aborted) {
+        throw new RecorderError('encoding_cancelled', 'MP4 finalization was cancelled.');
+    }
     await rename(paths.stagingDir, paths.finalDir);
+    if (signal?.aborted) {
+        const errors = await discardPublished(paths);
+        if (errors.length > 0) {
+            throw new RecorderError('publication_cleanup_failed', `Cancelled publication could not be removed: ${errors.join('; ')}`);
+        }
+        throw new RecorderError('encoding_cancelled', 'MP4 finalization was cancelled.');
+    }
     return join(paths.finalDir, 'recording.mp4');
+}
+export async function discardPublished(paths) {
+    if (!inside(paths.workspace, paths.finalDir))
+        return [];
+    const errors = [];
+    try {
+        await access(paths.finalDir);
+    }
+    catch (error) {
+        if (error.code === 'ENOENT')
+            return errors;
+        errors.push(`${paths.finalDir}: ${error instanceof Error ? error.message : String(error)}`);
+        return errors;
+    }
+    try {
+        await rm(paths.finalDir, { recursive: true, force: false });
+    }
+    catch (error) {
+        errors.push(`${paths.finalDir}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return errors;
 }
 export async function removeLosslessMaster(paths) {
     const master = join(paths.stagingDir, 'capture.mkv');
@@ -105,7 +175,10 @@ export async function discardStaging(paths) {
     try {
         await access(paths.stagingDir);
     }
-    catch {
+    catch (error) {
+        if (error.code === 'ENOENT')
+            return errors;
+        errors.push(`${paths.stagingDir}: ${error instanceof Error ? error.message : String(error)}`);
         return errors;
     }
     try {
@@ -135,6 +208,13 @@ export async function recoverAbandonedStaging(workspaceInput, options = {}) {
     const workspace = resolve(workspaceInput);
     const root = join(workspace, '.dsh', 'design', 'recordings');
     const result = { removed: [], preserved: [], errors: [] };
+    try {
+        await assertSafeParents(workspace, root);
+    }
+    catch (error) {
+        result.errors.push(`${root}: ${error instanceof Error ? error.message : String(error)}`);
+        return result;
+    }
     let entries;
     try {
         entries = await readdir(root);

@@ -1,4 +1,3 @@
-/** Shared contracts between the Host recorder, its HTTP Client observer, and media adapters. */
 export const PACKAGE_NAME = '@dsh-studio/plugin-computer-use-recorder';
 export const ROW_ID = 'dsh-studio-computer-use-recorder';
 export const TOOL_NAME = 'computer_recording';

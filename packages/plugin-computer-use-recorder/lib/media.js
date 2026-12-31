@@ -127,8 +127,10 @@ export function parseBlackIntervals(stderr) {
     }
     return intervals;
 }
-export async function inspectStage(runner, ffmpeg, stagePath, fps = OUTPUT_FPS) {
+export async function inspectStage(runner, ffmpeg, stagePath, fps = OUTPUT_FPS, signal) {
     const frameMs = frameDurationMs(fps);
+    if (signal?.aborted)
+        return { trimStartMs: 0, allBlack: false };
     let stderr;
     try {
         const result = await runner.run(ffmpeg, [
@@ -141,12 +143,14 @@ export async function inspectStage(runner, ffmpeg, stagePath, fps = OUTPUT_FPS) 
             '-f',
             'null',
             '-',
-        ], { timeoutMs: 30_000 });
+        ], { timeoutMs: 30_000, signal });
         stderr = result.stderr;
     }
     catch {
         return { trimStartMs: 0, allBlack: false };
     }
+    if (signal?.aborted)
+        return { trimStartMs: 0, allBlack: false };
     const durationMs = parseFfmpegDurationMs(stderr);
     const leading = parseBlackIntervals(stderr).find((item) => item.startMs <= 20);
     if (!leading || leading.endMs <= 0)
@@ -341,8 +345,12 @@ export class DecoderDiagnosticScanner {
         return this.#found;
     }
 }
-function runProcess(file, args, timeoutMs) {
+export function runProcess(file, args, timeoutMs, signal) {
     return new Promise((resolve) => {
+        if (signal?.aborted) {
+            resolve({ code: null, stderr: 'Finalization cancelled.', stdout: '', diagnostic: false });
+            return;
+        }
         const child = spawn(file, args, {
             shell: false,
             windowsHide: true,
@@ -354,17 +362,27 @@ function runProcess(file, args, timeoutMs) {
         let stderrLength = 0;
         const scanner = new DecoderDiagnosticScanner();
         let settled = false;
+        let stopped = false;
+        let abortListener;
         const finish = (code) => {
             if (settled)
                 return;
             settled = true;
             clearTimeout(timer);
+            if (signal !== undefined && abortListener !== undefined) {
+                signal.removeEventListener('abort', abortListener);
+            }
             const stderr = stderrLength <= 64 * 1024 ? stderrHead : `${stderrHead}\n${stderrTail}`;
             resolve({ code, stderr, stdout: stdout.slice(-64 * 1024), diagnostic: scanner.found });
         };
-        const timer = setTimeout(() => {
+        abortListener = () => {
+            stopped = true;
             child.kill();
-            finish(null);
+        };
+        signal?.addEventListener('abort', abortListener, { once: true });
+        const timer = setTimeout(() => {
+            stopped = true;
+            child.kill();
         }, Math.max(1, timeoutMs));
         child.stdout?.on('data', (chunk) => {
             stdout += chunk.toString('utf8');
@@ -379,10 +397,10 @@ function runProcess(file, args, timeoutMs) {
             scanner.push(text);
         });
         child.once('error', (error) => {
+            stopped = true;
             stderrHead += `\n${error.message}`;
-            finish(null);
         });
-        child.once('close', (code) => finish(code));
+        child.once('close', (code) => finish(stopped ? null : code));
     });
 }
 export function evaluateDecodeResult(result, expected) {
@@ -428,7 +446,7 @@ export function evaluateDecodeResult(result, expected) {
     }
     return validation;
 }
-export async function decodeMp4(ffmpeg, outputPath, expected, timeoutMs) {
+export async function decodeMp4(ffmpeg, outputPath, expected, timeoutMs, signal) {
     const result = await runProcess(ffmpeg, [
         '-hide_banner',
         '-nostats',
@@ -444,7 +462,7 @@ export async function decodeMp4(ffmpeg, outputPath, expected, timeoutMs) {
         '-f',
         'null',
         '-',
-    ], timeoutMs);
+    ], timeoutMs, signal);
     return evaluateDecodeResult(result, expected);
 }
 export class NativeEncoder {
@@ -462,15 +480,21 @@ export class NativeEncoder {
         const attempts = [];
         const deadline = Date.now() + request.deadlineMs;
         for (const candidate of candidates) {
+            if (request.signal?.aborted)
+                throw new RecorderError('encoding_cancelled', 'MP4 finalization was cancelled.');
             const remaining = deadline - Date.now();
             if (remaining <= 0)
                 throw new RecorderError('encoding_timeout', 'MP4 finalization exceeded its deadline.');
             const ffmpegArgs = buildMp4Args(request.stagePath, request.outputPath, candidate.width, candidate.height, candidate.crf, request.frameRate, request.trimStartMs);
             const result = await (this.#pipeline
-                ? this.#pipeline(ffmpegArgs, Math.min(remaining, 60_000))
-                : runProcess(request.ffmpeg, ffmpegArgs, Math.min(remaining, 60_000)));
+                ? this.#pipeline(ffmpegArgs, Math.min(remaining, 60_000), request.signal)
+                : runProcess(request.ffmpeg, ffmpegArgs, Math.min(remaining, 60_000), request.signal));
             const attempt = { ...candidate, accepted: false };
             attempts.push(attempt);
+            if (request.signal?.aborted) {
+                await unlink(request.outputPath).catch(() => undefined);
+                throw new RecorderError('encoding_cancelled', 'MP4 finalization was cancelled.');
+            }
             if (result.code !== 0) {
                 await unlink(request.outputPath).catch(() => undefined);
                 continue;
@@ -501,13 +525,17 @@ export class NativeEncoder {
                         height: candidate.height,
                         fps: request.frameRate,
                         durationMs: request.expectedDurationMs,
-                    }, decodeTimeout)
+                    }, decodeTimeout, request.signal)
                     : decodeMp4(request.ffmpeg, request.outputPath, {
                         width: candidate.width,
                         height: candidate.height,
                         fps: request.frameRate,
                         durationMs: request.expectedDurationMs,
-                    }, decodeTimeout));
+                    }, decodeTimeout, request.signal));
+                if (request.signal?.aborted) {
+                    await unlink(request.outputPath).catch(() => undefined);
+                    throw new RecorderError('encoding_cancelled', 'MP4 finalization was cancelled.');
+                }
                 if (decoded.codec !== 'h264' ||
                     decoded.pixFmt !== 'yuv420p' ||
                     decoded.width !== candidate.width ||
@@ -533,6 +561,9 @@ export class NativeEncoder {
             }
             catch {
                 await unlink(request.outputPath).catch(() => undefined);
+                if (request.signal?.aborted) {
+                    throw new RecorderError('encoding_cancelled', 'MP4 finalization was cancelled.');
+                }
             }
         }
         throw new RecorderError('size_budget_unreachable', 'No MP4 candidate fit the byte budget and decoding/timing checks.');

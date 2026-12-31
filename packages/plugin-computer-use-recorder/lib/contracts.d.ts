@@ -1,4 +1,5 @@
 /** Shared contracts between the Host recorder, its HTTP Client observer, and media adapters. */
+import type { RecordingPaths } from './storage.js';
 export declare const PACKAGE_NAME = "@dsh-studio/plugin-computer-use-recorder";
 export declare const ROW_ID = "dsh-studio-computer-use-recorder";
 export declare const TOOL_NAME = "computer_recording";
@@ -205,6 +206,7 @@ export interface EncodeRequest {
     ffmpeg: string;
     stagePath: string;
     outputPath: string;
+    signal?: AbortSignal;
     sourceWidth: number;
     sourceHeight: number;
     expectedDurationMs: number;
@@ -250,6 +252,7 @@ export interface ProcessRunner {
     run(file: string, args: string[], options?: {
         cwd?: string;
         timeoutMs?: number;
+        signal?: AbortSignal;
     }): Promise<ProcessResult>;
 }
 export interface NativeLocator {
@@ -266,6 +269,7 @@ export interface RecordingDeps {
     runner: ProcessRunner;
     encoder: Encoder;
     reports: ReportStoreLike;
+    publish?: (paths: RecordingPaths, signal?: AbortSignal) => Promise<string>;
     now?: () => number;
     sleep?: (ms: number) => Promise<void>;
     workingDirectory?: (agent: unknown) => string | undefined;

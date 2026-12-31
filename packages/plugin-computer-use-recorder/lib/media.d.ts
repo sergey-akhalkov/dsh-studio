@@ -14,10 +14,11 @@ export declare function parseBlackIntervals(stderr: string): Array<{
 export declare function inspectStage(runner: {
     run(file: string, args: string[], options?: {
         timeoutMs?: number;
+        signal?: AbortSignal;
     }): Promise<{
         stderr: string;
     }>;
-}, ffmpeg: string, stagePath: string, fps?: number): Promise<StageInspection>;
+}, ffmpeg: string, stagePath: string, fps?: number, signal?: AbortSignal): Promise<StageInspection>;
 export declare function parseFfmpegDurationMs(stderr: string): number | undefined;
 export declare function probeStageDurationMs(runner: {
     run(file: string, args: string[], options?: {
@@ -55,27 +56,35 @@ export interface DecodeValidation {
     frames: number;
     hasAudio: boolean;
 }
-export type CandidatePipeline = (ffmpegArgs: string[], timeoutMs: number) => Promise<{
+export type CandidatePipeline = (ffmpegArgs: string[], timeoutMs: number, signal?: AbortSignal) => Promise<{
     code: number | null;
     stderr: string;
     stdout?: string;
 }>;
-export type DecodeValidator = (ffmpeg: string, outputPath: string, expected: DecodeExpectation, timeoutMs: number) => Promise<DecodeValidation>;
+export type DecodeValidator = (ffmpeg: string, outputPath: string, expected: DecodeExpectation, timeoutMs: number, signal?: AbortSignal) => Promise<DecodeValidation>;
+interface ProcessOutput {
+    code: number | null;
+    stderr: string;
+    stdout: string;
+    diagnostic: boolean;
+}
 /** Scans decoder stderr incrementally, checking every byte of each chunk before trimming the window. */
 export declare class DecoderDiagnosticScanner {
     #private;
     push(text: string): void;
     get found(): boolean;
 }
+export declare function runProcess(file: string, args: string[], timeoutMs: number, signal?: AbortSignal): Promise<ProcessOutput>;
 export declare function evaluateDecodeResult(result: {
     code: number | null;
     stderr: string;
     stdout?: string;
     diagnostic?: boolean;
 }, expected: DecodeExpectation): DecodeValidation;
-export declare function decodeMp4(ffmpeg: string, outputPath: string, expected: DecodeExpectation, timeoutMs: number): Promise<DecodeValidation>;
+export declare function decodeMp4(ffmpeg: string, outputPath: string, expected: DecodeExpectation, timeoutMs: number, signal?: AbortSignal): Promise<DecodeValidation>;
 export declare class NativeEncoder implements Encoder {
     #private;
     constructor(pipeline?: CandidatePipeline, validator?: DecodeValidator);
     encode(request: EncodeRequest): Promise<EncodeResult>;
 }
+export {};
