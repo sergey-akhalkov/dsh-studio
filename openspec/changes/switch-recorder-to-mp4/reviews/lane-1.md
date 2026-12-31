@@ -4,7 +4,7 @@
 - **Lane**: 1 — recorder MP4/H.264 output, validation, runtime and settings
 - **Reviewer**: `lane1-recorder-review-r3` (preferred Codex via `subagent_codex`, fresh read-only non-author session; no fallback)
 - **Session**: `lane1-recorder-review-r3`
-- **Reviewed commit**: `c4d9aa4e4a9c50606ec98b1d7ef344a324ee697f` (evidence/context commit `c544f767f20a6e305aa6d72fbc9507ebc5276d4b`; plan context at HEAD `2f26c9ec7e8f7ad096f125538508c48252a4fc20`)
+- **Reviewed commit**: `c4d9aa4e4a9c50606ec98b1d7ef344a324ee697f` (evidence/context commit `c544f767f20a6e305aa6d72fbc9507ebc5276d4b`)
 - **Verdict**: PASS
 - **Scope**: tasks 1.1–1.6, lane diff from `adfe6810eb71ddd07eb67453a596f8c88a61438d` to `c544f767f20a6e305aa6d72fbc9507ebc5276d4b`, recorder source/tests/docs/runtime, proposal/design/computer-use-recording delta spec, Windows acceptance evidence.
 
