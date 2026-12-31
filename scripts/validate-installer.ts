@@ -1029,41 +1029,110 @@ function main(): number {
               `prerelease local checkout ${mode}`,
             )
           }
-          for (const extra of [
-            ['-SetupVersion', '2.1.0-alpha.1', '-DryRun'],
-            ['-SetupSpec', join(checkout, 'packages', 'setup'), '-DryRun'],
+          for (const selector of [
+            ['-SetupVersion', '2.1.0-alpha.1'],
+            ['-SetupSpec', join(checkout, 'packages', 'setup')],
           ]) {
-            const result = shell(
-              pwsh,
-              [
-                '-NoProfile',
-                '-File',
-                join(checkout, 'install.ps1'),
-                '-Profile',
-                'ci',
-                '-DshHome',
-                fixture.caseHome,
-                '-DshCli',
-                fixture.stub,
-                '-NoStopApp',
-                '-NoRestart',
-                '-NoDesktopShortcut',
-                ...extra,
-              ],
-              { ...env, DSH_HOME: fixture.caseHome, STUB_DSH_VERSION: dshVersion },
-              240_000,
-            )
-            if (result.status !== 0) throw fail(result)
-            if (!result.stdout.includes('2.1.0-alpha.1')) {
-              throw new Error(
-                `explicit prerelease selection did not plan 2.1.0-alpha.1\n${result.stdout.trim()}`,
+            const okFixture = makeCaseProfile('installer-local-prerelease-ok-', 'ci', {
+              dependencies: {},
+              dsh: { profile: { bundles: [] } },
+            })
+            try {
+              const result = shell(
+                pwsh,
+                [
+                  '-NoProfile',
+                  '-File',
+                  join(checkout, 'install.ps1'),
+                  '-Profile',
+                  'ci',
+                  '-DshHome',
+                  okFixture.caseHome,
+                  '-DshCli',
+                  okFixture.stub,
+                  '-NoStopApp',
+                  '-NoRestart',
+                  '-NoDesktopShortcut',
+                  ...selector,
+                ],
+                {
+                  ...env,
+                  DSH_HOME: okFixture.caseHome,
+                  STUB_DSH_VERSION: dshVersion,
+                  STUB_INSTALLED_VERSION: '2.1.0-alpha.1',
+                },
+                240_000,
               )
+              if (result.status !== 0) throw fail(result)
+              const installed = readJson<{ version?: string }>(
+                join(okFixture.caseProfile, 'node_modules', '@dsh-studio', 'setup', 'package.json'),
+              )
+              if (installed.version !== '2.1.0-alpha.1') {
+                throw new Error(
+                  `explicit prerelease selection did not install 2.1.0-alpha.1\n${result.stdout.trim()}`,
+                )
+              }
+            } finally {
+              cleanup(okFixture.caseHome)
             }
           }
         } finally {
           cleanup(fixture.caseHome)
         }
       } finally {
+        cleanup(checkout)
+      }
+    })
+
+    step('a stable local checkout keeps its default local installation path', () => {
+      const checkout = mkdtempSync(join(tmpRoot, 'installer-stable-checkout-'))
+      const fixture = makeCaseProfile('installer-local-stable-', 'ci', {
+        dependencies: {},
+        dsh: { profile: { bundles: [] } },
+      })
+      try {
+        cpSync(join(rootDir, 'install.ps1'), join(checkout, 'install.ps1'))
+        mkdirSync(join(checkout, 'packages', 'setup'), { recursive: true })
+        writeFileSync(
+          join(checkout, 'packages', 'setup', 'package.json'),
+          JSON.stringify({ name: '@dsh-studio/setup', version: '2.1.0' }),
+        )
+        const result = shell(
+          pwsh,
+          [
+            '-NoProfile',
+            '-File',
+            join(checkout, 'install.ps1'),
+            '-Profile',
+            'ci',
+            '-DshHome',
+            fixture.caseHome,
+            '-DshCli',
+            fixture.stub,
+            '-NoStopApp',
+            '-NoRestart',
+            '-NoDesktopShortcut',
+          ],
+          {
+            ...env,
+            DSH_HOME: fixture.caseHome,
+            STUB_DSH_VERSION: dshVersion,
+            STUB_INSTALLED_VERSION: '2.1.0',
+          },
+          240_000,
+        )
+        if (result.status !== 0) throw fail(result)
+        if (!result.stdout.includes('using the setup bundle from this checkout')) {
+          throw new Error(`stable local checkout did not use itself\n${result.stdout.trim()}`)
+        }
+        const installed = readJson<{ version?: string }>(
+          join(fixture.caseProfile, 'node_modules', '@dsh-studio', 'setup', 'package.json'),
+        )
+        if (installed.version !== '2.1.0') {
+          throw new Error(`stable local checkout did not install 2.1.0\n${result.stdout.trim()}`)
+        }
+      } finally {
+        cleanup(fixture.caseHome)
         cleanup(checkout)
       }
     })
@@ -1144,6 +1213,7 @@ function main(): number {
         const run = (options: {
           installedVersion: string
           setupVersion?: string
+          setupSpec?: string
           seed?: (manifest: ProfileManifest) => void
         }) => {
           const runHome = mkdtempSync(join(tmpRoot, 'installer-market-'))
@@ -1178,6 +1248,7 @@ function main(): number {
             '-NoDesktopShortcut',
           ]
           if (options.setupVersion !== undefined) args.push('-SetupVersion', options.setupVersion)
+          if (options.setupSpec !== undefined) args.push('-SetupSpec', options.setupSpec)
           try {
             const result = shell(
               pwsh,
@@ -1243,6 +1314,23 @@ function main(): number {
               `the case-mismatch failure does not name "${fragment}"\n${caseMismatch.output.trim()}`,
             )
           }
+        }
+
+        const pinnedRc = run({ installedVersion: '2.1.0-rc.1', setupVersion: '2.1.0-rc.1' })
+        if (pinnedRc.result.status !== 0) throw fail(pinnedRc.result)
+        if (!pinnedRc.output.includes('setup version 2.1.0-rc.1')) {
+          throw new Error(`explicit prerelease pin did not install\n${pinnedRc.output.trim()}`)
+        }
+
+        const pinnedSpec = run({
+          installedVersion: '2.1.0-rc.1',
+          setupSpec: `git+${repository.url}#${commitRc}`,
+        })
+        if (pinnedSpec.result.status !== 0) throw fail(pinnedSpec.result)
+        if (!pinnedSpec.output.includes('setup version 2.1.0-rc.1')) {
+          throw new Error(
+            `commit-pinned prerelease spec did not install\n${pinnedSpec.output.trim()}`,
+          )
         }
 
         const update = run({
