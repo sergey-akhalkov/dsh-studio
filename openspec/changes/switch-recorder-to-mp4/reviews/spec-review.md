@@ -3,9 +3,9 @@
 - **Change**: `switch-recorder-to-mp4`
 - **Plan author**: `lead`
 - **Verdict**: PASS
-- **Reviewer**: `spec-reviewer-mp4-r3` (preferred Codex via `subagent_codex`, fresh read-only non-author session; no fallback)
-- **Session**: `spec-reviewer-mp4-r3`
-- **Reviewed commit**: `f89f5a392a7ce2c0eca7eb253408362bf855790d`
+- **Reviewer**: spec-reviewer-mp4-r4 (preferred Codex via subagent_codex, fresh read-only non-author session; no fallback)
+- **Session**: spec-reviewer-mp4-r4
+- **Reviewed commit**: da137cbd80f9a393fc26086eb6c6df13e026ac5d
 - **Current status**: plan-review PASS recorded; implementation has not started
 - **Scope**: `proposal.md`, `design.md`, `tasks.md`, `specs/computer-use-recording/spec.md`, `specs/telegram-bridge/spec.md`, `specs/openspec-delivery-flow/spec.md`, plus relevant main specs, source, tests and contracts at the reviewed commit
 - **Method**: static read-only review; the reviewer made no edits and ran no builds, installs or tests. This is not implementation approval.
@@ -34,3 +34,9 @@ Fresh read-only `subagent_codex` session; verdict: **FINDINGS**. Four round-1 fi
 Fresh read-only `subagent_codex` session; verdict: **PASS**.
 
 Verified all six plan documents, complete MODIFIED requirement blocks, consistency with main specs, source and test contracts: MP4 validation/publication and master deletion, Telegram animation classification and mesh MIME, prompt/guidance byte budgets, migration, RED/GREEN task shape, independent lane/final reviews, and final motion evidence with repeat-after-change rule. Confirmed the generation order repair (`build → gen → gen:check → validate:repo`) and that all prior repairs remain. No blocking findings; no new findings. Static review only; builds and tests were not run by the reviewer.
+
+## Round 4 — reviewer `spec-reviewer-mp4-r4`, commit `da137cbd80f9a393fc26086eb6c6df13e026ac5d`
+
+Fresh read-only `subagent_codex` session (configured Codex reviewer, no fallback); verdict: **PASS**.
+
+Reviewed the current commit after merging `origin/main` (`0cea9cbff653ff887ec9a3170f133b7ab9358a77`) and recording `reviews/delivery.json` (`da137cbd8`). Git confirmed that all six plan documents (proposal, design, tasks and three delta specs) are unchanged since `f89f5a392a7ce2c0eca7eb253408362bf855790d`. Verified requirements and complete MODIFIED blocks, traceability, MP4 encode/validation contracts, publication and master deletion, Telegram/MIME, guidance budgets, migration, RED/GREEN tasks, independent lane/final reviews and final build/gen gates. No blocking or new findings. `spec-review.md` is consistent with current plan inputs; `delivery.json` records the open plan PR and does not authorize Apply before owner merge. Static review only; the reviewer made no edits and ran no builds, installs or tests. This is not implementation approval.
