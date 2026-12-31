@@ -2342,8 +2342,6 @@ async function runClusterPipeline(
   const oldQuery = `acceptance-wh-query-old-${nonce}`
   const oldPath = `/acceptance-wh-old-${nonce}`
   const oldParam = `acceptance-wh-param-old-${nonce}`
-  const newUser = `acceptance-wh-user-new-${nonce}`
-  const newPass = `acceptance-wh-pass-new-${nonce}`
   const newQuery = `acceptance-wh-query-new-${nonce}`
   const newPath = `/acceptance-wh-new-${nonce}`
   const newParam = `acceptance-wh-param-new-${nonce}`
@@ -2354,8 +2352,12 @@ async function runClusterPipeline(
   const currentParam = `acceptance-wh-param-current-${nonce}`
   const makeWebhookUrl = (user: string, pass: string, path: string, query: string): string =>
     `http://${user}:${pass}@127.0.0.1:${String(sinkPort)}${path}?token=${query}`
+  const makePlainWebhookUrl = (path: string, query: string): string =>
+    `http://127.0.0.1:${String(sinkPort)}${path}?token=${query}`
   const oldUrl = makeWebhookUrl(oldUser, oldPass, oldPath, oldQuery)
-  const newUrl = makeWebhookUrl(newUser, newPass, newPath, newQuery)
+  // Hindsight's aiohttp client rejects URL userinfo combined with an explicit
+  // Authorization header, so live rotation exercises the header on a plain URL.
+  const newUrl = makePlainWebhookUrl(newPath, newQuery)
   const currentUrl = makeWebhookUrl(currentUser, currentPass, currentPath, currentQuery)
   const sentinelValues = [
     oldSecret,
@@ -2369,8 +2371,6 @@ async function runClusterPipeline(
     oldQuery,
     oldPath,
     oldParam,
-    newUser,
-    newPass,
     newQuery,
     newPath,
     newParam,
@@ -2410,7 +2410,10 @@ async function runClusterPipeline(
     request: SinkRequest,
     path: string,
     query: string,
-    auth: string,
+    auth: {
+      readonly authorization?: string
+      readonly header?: { readonly name: string; readonly value: string }
+    },
     secret: string,
   ): boolean => {
     let parsed: URL
@@ -2422,7 +2425,12 @@ async function runClusterPipeline(
     if (request.method.toUpperCase() !== 'POST') return false
     if (parsed.pathname !== path) return false
     if (parsed.searchParams.get('token') !== query) return false
-    if (request.headers.authorization !== auth) return false
+    if (auth.authorization !== undefined && request.headers.authorization !== auth.authorization) {
+      return false
+    }
+    if (auth.header !== undefined && request.headers[auth.header.name] !== auth.header.value) {
+      return false
+    }
     const signature =
       request.headers['x-hindsight-signature'] ?? request.headers['x-hub-signature-256']
     const expected = `sha256=${createHmac('sha256', secret).update(request.body).digest('hex')}`
@@ -2549,7 +2557,7 @@ async function runClusterPipeline(
       http_config: {
         method: 'POST',
         timeout_seconds: 30,
-        headers: { Authorization: oldAuth },
+        headers: { 'X-Acceptance-Header': oldAuth },
         params: { acceptance_param: oldParam },
       },
     })
@@ -2573,9 +2581,18 @@ async function runClusterPipeline(
       500,
     )
     if (!deliveredOld) throw new Error('old webhook delivery did not reach the local sink')
-    const oldRequest = sink.requests
-      .slice(beforeOld)
-      .find((request) => hookMatches(request, oldPath, oldQuery, oldAuth, oldSecret))
+    const oldRequest = sink.requests.slice(beforeOld).find((request) =>
+      hookMatches(
+        request,
+        oldPath,
+        oldQuery,
+        {
+          authorization: `Basic ${Buffer.from(`${oldUser}:${oldPass}`).toString('base64')}`,
+          header: { name: 'x-acceptance-header', value: oldAuth },
+        },
+        oldSecret,
+      ),
+    )
     if (oldRequest === undefined) {
       throw new Error(
         'old webhook delivery did not carry the expected signature, header and URL values',
@@ -2610,7 +2627,9 @@ async function runClusterPipeline(
     if (!deliveredNew) throw new Error('rotated webhook delivery did not reach the local sink')
     const newRequest = sink.requests
       .slice(beforeNew)
-      .find((request) => hookMatches(request, newPath, newQuery, newAuth, newSecret))
+      .find((request) =>
+        hookMatches(request, newPath, newQuery, { authorization: newAuth }, newSecret),
+      )
     if (newRequest === undefined) {
       throw new Error(
         'rotated webhook delivery did not carry the expected signature, header and URL values',
@@ -2652,12 +2671,16 @@ async function runClusterPipeline(
       throw new Error('current synthetic webhook was not listed by Hindsight')
     }
 
+    harness.state.limitations.push(
+      'Hindsight 1.4.1 webhook delivery rejects a URL with embedded userinfo combined with an explicit Authorization header (aiohttp ValueError); live delivery exercises URL userinfo with Basic authorization on the old webhook and an explicit Authorization header on the rotated webhook, while the current full-generation webhook carries both for sanitizer and sidecar coverage.',
+    )
     harness.setDetails('webhook-delivery-rotate-delete', {
       oldDelivered: true,
       rotatedDelivered: true,
       signaturesVerified: true,
       authorizationHeadersVerified: true,
       urlUserinfoAndQueryVerified: true,
+      combinedUserinfoAndAuthorizationDelivery: false,
       retiredWebhookDeleted: true,
       currentWebhookRegistered: true,
       sinkRequestCount: sink.requests.length,
@@ -4816,8 +4839,6 @@ async function runClusterPipeline(
       oldPass,
       oldQuery,
       oldParam,
-      newUser,
-      newPass,
       newQuery,
       newParam,
       currentUser,
