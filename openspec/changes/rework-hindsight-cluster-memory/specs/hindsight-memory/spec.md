@@ -711,10 +711,20 @@ Global Hindsight settings, remote, schedule, timeout, and provider/model SHALL b
 - **WHEN** a node has no delivered or dedicated Hindsight LLM or Git credential, has the DSH DEEPSEEK_API_KEY configured, uses the `deepseek` provider, and the backup remote is reachable through a local Git helper/SSH, the matching GitHub CLI token, or the OneDev CLI token for the configured OneDev origin
 - **THEN** readiness and runtime use those node-local credentials without asking the owner to retype them, they are not replicated through the secret channel, and a delivered cluster secret takes precedence at the next resolution
 
-#### Scenario: Ineligible or unreadable credential does not fall through
+#### Scenario: Ineligible provider does not use the DSH DeepSeek key
 
-- **WHEN** the effective LLM provider is not `deepseek`, or a stored/delivered credential exists but cannot be read
-- **THEN** the node does not reuse the DSH DEEPSEEK_API_KEY for that ineligible provider, does not silently fall back from the unreadable credential, and reports LLM readiness missing with a cause
+- **WHEN** the effective LLM provider is not `deepseek` and no delivered or dedicated Hindsight LLM credential exists
+- **THEN** the node does not use the DSH `DEEPSEEK_API_KEY` as an LLM fallback and reports LLM readiness missing with a cause
+
+#### Scenario: Eligible provider keeps a dedicated credential
+
+- **WHEN** the effective LLM provider is not `deepseek` but a delivered or dedicated Hindsight LLM credential exists and is readable
+- **THEN** that credential remains configured for the provider; only the shared DSH DeepSeek fallback is withheld from non-DeepSeek providers
+
+#### Scenario: Unreadable credential fails closed for its own field
+
+- **WHEN** a selected LLM or Git credential source exists but cannot be read
+- **THEN** the corresponding LLM or Git credential is reported missing with a cause and readiness does not fall through to the next source for that field; the other field's independently readable credential is evaluated normally
 
 #### Scenario: Secret update propagates
 

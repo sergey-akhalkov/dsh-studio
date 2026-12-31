@@ -2,12 +2,12 @@
 
 - **Change**: `rework-hindsight-cluster-memory`
 - **Plan author**: `lead`
-- **Verdict**: PASS
-- **Reviewer**: spec-reviewer-hindsight-r7
-- **Session**: spec-reviewer-hindsight-r7
-- **Latest verdict**: PASS (round 7)
-- **Reviewed commit**: 76d8390164dca2de455b16a55071027d934325f8
-- **Current status**: Round 7 PASS is historical for `76d8390164dca2de455b16a55071027d934325f8` only. The plan changed after the owner-requested credential-reuse amendment and main release-channel update; **round 8 returned FINDINGS** at `cdbc0814d` and a fresh review is required after the plan repair. Implementation is in progress and has not reached final acceptance.
+- **Verdict**: FINDINGS (round 9); round 7 PASS is historical only
+- **Reviewer**: spec-reviewer-r9 (latest round); earlier `spec-reviewer-hindsight-r7`
+- **Session**: spec-reviewer-r9 (latest round)
+- **Latest verdict**: FINDINGS (round 9)
+- **Reviewed commit**: 8c5d652894e027829e82067db09c953c5b9923a4
+- **Current status**: Round 7 PASS is historical for `76d8390164dca2de455b16a55071027d934325f8` only. The plan changed after the owner-requested credential-reuse amendment and main release-channel update; **round 8 returned FINDINGS** at `cdbc0814d`, and **round 9 returned FINDINGS** at `8c5d65289` on the negative-scenario wording; a fresh review is required after the plan repair. Implementation is in progress and has not reached final acceptance.
 
 ## Round 1 — reviewer `spec-reviewer-hindsight`, commit `f245ed554`
 
@@ -91,6 +91,15 @@ Fresh read-only `subagent_codex` session; scope: current full plan, revised cred
 5. **P2 — The amendment lacked task and conformance traceability.** `tasks.md` and `reviews/conformance.md` must cover the reuse paths, precedence/rotation/unreadable/provider-negative checks, and state which checks are automated versus part of live acceptance.
 
 Round 7 PASS is historical only for `76d8390164dca2de455b16a55071027d934325f8` and cannot be transferred to the changed plan.
+## Round 9 — reviewer `spec-reviewer-r9`, commit `8c5d65289`
+
+Fresh read-only `subagent_codex` session; scope: revised plan after round 8. Verdict: **FINDINGS**.
+
+### Blocking finding
+
+1. **P2 — The combined negative scenario forbade valid readiness with another provider and mixed LLM/Git failures.** The single scenario said any non-`deepseek` provider *or* an unreadable stored/delivered credential always requires LLM readiness missing, so a non-DeepSeek provider with a valid dedicated/delivered LLM credential would be rejected and an unreadable Git token would wrongly mark LLM readiness missing. Repair: split into independent scenarios — ineligible provider without a dedicated/delivered LLM key must not use the DSH DeepSeek key; an eligible provider keeps a readable dedicated/delivered credential; an unreadable selected LLM or Git source fails closed for its own field independently. Task 2.17 matrix and conformance updated accordingly.
+
+Round-8 findings #1, #3, #4 and #5 were accepted as repaired in the plan; #2 was repaired except for this scenario wording. Round 7 PASS remains historical for its commit only.
 ## Current status
 
-**FINDINGS (round 8)** against `cdbc0814d`. Round 7 PASS remains historical for `76d8390164dca2de455b16a55071027d934325f8` only. The plan was revised per task 2.17–2.18; a fresh independent review is required before code work beyond the approved plan and before any PASS claim.
+**FINDINGS (round 9)** against `8c5d65289`. Round 7 PASS remains historical for `76d8390164dca2de455b16a55071027d934325f8` only. The plan was revised per task 2.17–2.18; a fresh independent review is required before code work beyond the approved plan and before any PASS claim.
