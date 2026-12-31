@@ -97,7 +97,21 @@ function acceptanceChannel(root: string): ReleaseChannel {
 /** Release gate: alpha test releases may publish with a blocked report; rc and stable stay blocked. */
 export function verifyHindsightAcceptance(root = rootDir): HindsightAcceptanceGateResult {
   const reports = hindsightAcceptanceReports(root)
-  if (reports.length === 0) return { ok: true, reports }
+  if (reports.length === 0) {
+    const channel = acceptanceChannel(root)
+    if (channel === 'alpha') {
+      return {
+        ok: true,
+        reports,
+        interim: true,
+        reason: 'no acceptance report tracked; alpha test release',
+      }
+    }
+    if (channel === 'rc' || channel === 'stable') {
+      return { ok: false, reports, reason: 'no Hindsight acceptance report is tracked' }
+    }
+    return { ok: true, reports }
+  }
   for (const path of reports) {
     const problem = validateReport(path)
     if (problem !== undefined) {

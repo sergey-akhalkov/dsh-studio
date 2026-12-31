@@ -256,12 +256,16 @@ export function checkAutomatedRelease(options: CheckOptions = {}): CheckOutput {
         reason: 'the release tag already exists on this commit; validation only',
       }
     }
+    const channel = releaseChannel(version)
+    if (channel !== 'alpha' && channel !== 'rc' && channel !== 'stable') {
+      return fail(`the release version ${version} is not an alpha, rc or stable release channel`)
+    }
     return {
       code: 0,
       outputs: {
         automated: 'false',
         version,
-        channel: releaseChannel(version),
+        channel,
         previous_version: previousVersion,
         release_sha: sha,
         publish: 'true',

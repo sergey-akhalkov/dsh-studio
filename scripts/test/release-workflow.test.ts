@@ -105,6 +105,9 @@ describe('release workflow', () => {
     expect(run).toContain('NOTES="release-notes/v${{ needs.gate.outputs.version }}.md"')
     expect(run).toContain('if [ ! -s "$NOTES" ]')
     expect(run).toContain('--prerelease')
+    expect(run).toContain('if [ "$CHANNEL" = "alpha" ] || [ "$CHANNEL" = "rc" ]; then')
+    expect(run).toContain('PRERELEASE="--prerelease"')
+    expect(run).not.toContain('CHANNEL" = "stable" ]')
     expect(run).toContain(
       'gh release create "$TAG" --notes-file "$NOTES" --target "$RELEASE_SHA" ${PRERELEASE:-}',
     )
@@ -243,6 +246,7 @@ describe('release workflow', () => {
   })
 
   it('closes issues for the computed tag after the Release', () => {
+    expect(jobs['close-issues']?.if).toContain("needs.gate.outputs.channel == 'stable'")
     expect(jobs['close-issues']?.permissions).toEqual({
       actions: 'read',
       contents: 'read',

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -93,6 +94,17 @@ function passReport(): Record<string, unknown> {
 describe('Hindsight acceptance release gate', () => {
   it('allows repositories without a tracked Hindsight acceptance report', () => {
     expect(verifyHindsightAcceptance(workspace())).toMatchObject({ ok: true, reports: [] })
+  })
+
+  it('treats a missing acceptance report by channel', () => {
+    const alpha = workspace()
+    writeFileSync(join(alpha, 'package.json'), JSON.stringify({ version: '11.1.0-alpha.1' }))
+    expect(verifyHindsightAcceptance(alpha)).toMatchObject({ ok: true, reports: [], interim: true })
+    for (const version of ['11.1.0-rc.1', '11.1.0']) {
+      const root = workspace()
+      writeFileSync(join(root, 'package.json'), JSON.stringify({ version }))
+      expect(verifyHindsightAcceptance(root)).toMatchObject({ ok: false, reports: [] })
+    }
   })
 
   it('blocks a blocked, failed or malformed report for this change', () => {
@@ -233,12 +245,32 @@ describe('Hindsight acceptance release gate', () => {
     expect(verifyHindsightAcceptance(stable)).toMatchObject({ ok: false })
 
     const rcWithOldTrailer = workspace()
-    writeReport(rcWithOldTrailer, {
-      ...blocked,
-      trailer: 'Hindsight-Interim-Release: owner-requested',
+    writeReport(rcWithOldTrailer, blocked)
+    writeFileSync(
+      join(rcWithOldTrailer, 'package.json'),
+      JSON.stringify({ version: '11.1.0-rc.2' }),
+      'utf8',
+    )
+    execFileSync('git', ['init', '--initial-branch=main'], {
+      cwd: rcWithOldTrailer,
+      stdio: 'ignore',
     })
-    const packageFile = join(rcWithOldTrailer, 'package.json')
-    writeFileSync(packageFile, JSON.stringify({ version: '11.1.0-rc.2' }), 'utf8')
+    execFileSync('git', ['add', '.'], { cwd: rcWithOldTrailer, stdio: 'ignore' })
+    execFileSync(
+      'git',
+      [
+        '-c',
+        'user.name=Acceptance Test',
+        '-c',
+        'user.email=acceptance@example.invalid',
+        'commit',
+        '-m',
+        'release: v11.1.0-rc.2',
+        '-m',
+        'Hindsight-Interim-Release: owner-requested',
+      ],
+      { cwd: rcWithOldTrailer, stdio: 'ignore' },
+    )
     expect(verifyHindsightAcceptance(rcWithOldTrailer)).toMatchObject({ ok: false })
   })
 

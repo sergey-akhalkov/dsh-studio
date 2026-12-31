@@ -964,8 +964,13 @@ describe('release workflow commit gate', () => {
     }
   })
 
-  it('accepts valid manual prerelease and build metadata versions', () => {
-    for (const version of ['1.2.4-beta-test.1', '1.2.4+build.1']) {
+  it('refuses new manual publication for legacy or unsupported channels while reading history', () => {
+    for (const version of [
+      '1.2.4-beta-test.1',
+      '1.2.4+build.1',
+      '11.1.0-rc142',
+      '11.1.0-alpha.0',
+    ]) {
       const result = check({
         command: fixture({
           message: 'Release candidate\n',
@@ -973,12 +978,20 @@ describe('release workflow commit gate', () => {
           tags: { 'v1.2.3': BASE },
         }),
       })
-      expect(result.code).toBe(0)
-      expect(result.outputs).toMatchObject({
-        automated: 'false',
-        version,
-        publish: 'true',
+      expect(result.code).toBe(1)
+      expect(result.errors.join(' ')).toContain('not an alpha, rc or stable release channel')
+    }
+    for (const version of ['1.2.4-beta-test.1', '11.1.0-rc142']) {
+      const result = check({
+        command: fixture({
+          message: 'docs: follow-up\n',
+          version,
+          parentVersion: version,
+          tags: { 'v1.2.3': BASE, [`v${version}`]: SHA },
+        }),
       })
+      expect(result.code).toBe(0)
+      expect(result.outputs).toMatchObject({ version, publish: 'false' })
     }
   })
 
