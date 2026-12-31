@@ -13,7 +13,7 @@ import { effectiveConfigPath, writeEffectiveHindsightConfig } from './effective-
 import { FollowerMirror, GenerationPublisher } from './export-generations.js';
 import { gitOutput } from './export-git.js';
 import { createLoopbackForwarder, LoopbackMemoryGateway, MemoryGateway, registerGatewayRpcHandler, } from './gateway.js';
-import { ghCliTokenForHost, onedevCliTokenForRemote } from './git-auth-discovery.js';
+import { findGhExecutable, ghCliTokenForHost, githubCliExecutableFromPatch, onedevCliTokenForRemote, } from './git-auth-discovery.js';
 import { createGitCredentialEnv } from './git-credentials.js';
 import { RuntimeError, RuntimeManager } from './runtime-manager.js';
 import { registerHindsightSettingsRoutesWhenAvailable, } from './settings-routes.js';
@@ -459,8 +459,10 @@ export class HindsightHostController {
             this.workflowSettingsStore?.get().settings.remote.url;
         if (url == null)
             return {};
-        const token = await this.discoverGitCliToken(url);
-        return token === undefined ? {} : { value: token };
+        const discovered = await this.discoverGitCliToken(url);
+        if (discovered.unreadable === true)
+            return { unreadable: true };
+        return discovered.token === undefined ? {} : { value: discovered.token };
     }
     profileDirectory() {
         try {
@@ -477,25 +479,29 @@ export class HindsightHostController {
             remote = new URL(remoteUrl);
         }
         catch {
-            return undefined;
+            return {};
         }
         if (remote.protocol !== 'https:' && remote.protocol !== 'http:')
-            return undefined;
+            return {};
         const key = remote.origin;
         const now = Date.now();
         const cached = this.gitCliTokenCache.get(key);
         if (cached !== undefined && cached.expiresAt > now)
-            return cached.token;
-        let token;
-        token = ghCliTokenForHost(remote.hostname);
-        if (token === undefined) {
-            token = await onedevCliTokenForRemote(this.credentialsService(), remoteUrl, this.profileDirectory());
+            return cached.result;
+        const profileDir = this.profileDirectory();
+        const configuredGh = profileDir === undefined ? undefined : githubCliExecutableFromPatch(profileDir);
+        const executable = findGhExecutable(undefined, configuredGh === undefined ? {} : { executable: configuredGh });
+        let result = executable === undefined ? {} : { token: ghCliTokenForHost(remote.hostname, { executable }) };
+        if (result.token === undefined) {
+            result = await onedevCliTokenForRemote(this.credentialsService(), remoteUrl, profileDir);
         }
+        if (result.unreadable === true)
+            return result;
         this.gitCliTokenCache.set(key, {
-            expiresAt: now + (token === undefined ? 15_000 : 60_000),
-            token,
+            expiresAt: now + (result.token === undefined ? 15_000 : 60_000),
+            result,
         });
-        return token;
+        return result;
     }
     async runtimeEnvironment(settingsOverride) {
         const settings = settingsOverride ?? this.activationSettings ?? this.workflowSettingsStore?.get().settings;
@@ -515,6 +521,11 @@ export class HindsightHostController {
         const branch = remoteOverride?.branch ?? settings?.remote.branch;
         if (url == null || branch == null)
             return { configured: false, source: 'none' };
+        const git = await this.resolveGitCredential(url);
+        if (git.unreadable === true) {
+            this.localGitAccessCache = undefined;
+            return { configured: false, source: 'none' };
+        }
         const key = `${url}\u0000${branch}`;
         const now = Date.now();
         if (!refresh &&
@@ -525,23 +536,20 @@ export class HindsightHostController {
         let value = { configured: false, source: 'none' };
         try {
             mkdirSync(join(this.dataRoot, 'state'), { recursive: true });
-            const git = await this.resolveGitCredential(url);
-            if (git.unreadable !== true) {
-                const gitEnv = git.value === undefined
-                    ? {}
-                    : createGitCredentialEnv(join(this.dataRoot, 'state'), git.value);
-                const result = await gitOutput(['ls-remote', '--heads', url, branch], {
-                    cwd: join(this.dataRoot, 'state'),
-                    timeoutMs: 10_000,
-                    allowFailure: true,
-                    env: gitEnv,
-                });
-                if (result.code === 0) {
-                    value = {
-                        configured: true,
-                        source: /^(?:ssh:\/\/|git@)/iu.test(url) ? 'ssh' : 'helper',
-                    };
-                }
+            const gitEnv = git.value === undefined
+                ? {}
+                : createGitCredentialEnv(join(this.dataRoot, 'state'), git.value);
+            const result = await gitOutput(['ls-remote', '--heads', url, branch], {
+                cwd: join(this.dataRoot, 'state'),
+                timeoutMs: 10_000,
+                allowFailure: true,
+                env: gitEnv,
+            });
+            if (result.code === 0) {
+                value = {
+                    configured: true,
+                    source: /^(?:ssh:\/\/|git@)/iu.test(url) ? 'ssh' : 'helper',
+                };
             }
         }
         catch {

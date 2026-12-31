@@ -13,9 +13,12 @@ export async function readDshCredentialReference(service, reference) {
                 return resolved === '' ? { present: false } : { present: true, value: resolved };
             }
             if (resolved !== undefined && resolved !== null) {
-                if (typeof resolved.value !== 'string' || resolved.value === '') {
-                    return { present: resolved.value !== undefined };
-                }
+                if (resolved.value === undefined)
+                    return { present: false };
+                if (typeof resolved.value !== 'string')
+                    return { present: true, unreadable: true };
+                if (resolved.value === '')
+                    return { present: false };
                 return { present: true, value: resolved.value };
             }
         }
@@ -64,28 +67,29 @@ export function createDshHindsightCredentialStore(credentials, options = {}) {
                         };
                     }
                     const own = normalizeDescriptor(await service.describe(HINDSIGHT_LLM_CREDENTIAL_REF), 'LLM credential is not configured.');
-                    if (own.configured) {
-                        if (typeof service.resolve === 'function' || typeof service.get === 'function') {
-                            const ownRead = await readDshCredentialReference(service, HINDSIGHT_LLM_CREDENTIAL_REF);
-                            if (ownRead.unreadable === true) {
-                                return {
-                                    configured: false,
-                                    writable: own.writable,
-                                    cause: 'The Hindsight LLM credential could not be read.',
-                                };
-                            }
-                            if (ownRead.value === undefined) {
-                                return {
-                                    configured: false,
-                                    writable: own.writable,
-                                    cause: own.cause ?? 'LLM credential is not configured.',
-                                };
-                            }
+                    let ownConfigured = own.configured;
+                    const ownCause = own.cause ?? 'LLM credential is not configured.';
+                    if (typeof service.resolve === 'function' || typeof service.get === 'function') {
+                        const ownRead = await readDshCredentialReference(service, HINDSIGHT_LLM_CREDENTIAL_REF);
+                        if (ownRead.unreadable === true) {
+                            return {
+                                configured: false,
+                                writable: own.writable,
+                                cause: 'The Hindsight LLM credential could not be read.',
+                            };
                         }
-                        return own;
+                        ownConfigured = ownRead.value !== undefined;
                     }
-                    if (options.isDeepSeekProvider?.() !== true)
-                        return own;
+                    if (ownConfigured) {
+                        return {
+                            configured: true,
+                            writable: own.writable,
+                            ...(own.source === undefined ? {} : { source: own.source }),
+                        };
+                    }
+                    if (options.isDeepSeekProvider?.() !== true) {
+                        return { configured: false, writable: own.writable, cause: ownCause };
+                    }
                     const shared = await readDshCredentialReference(service, HINDSIGHT_DEEPSEEK_CREDENTIAL_REF);
                     if (shared.unreadable === true) {
                         return {
@@ -97,7 +101,7 @@ export function createDshHindsightCredentialStore(credentials, options = {}) {
                     if (shared.value !== undefined) {
                         return { configured: true, writable: own.writable, source: 'dsh-deepseek' };
                     }
-                    return own;
+                    return { configured: false, writable: own.writable, cause: ownCause };
                 }
                 if (typeof service.describeRecord === 'function') {
                     const descriptor = normalizeDescriptor(await service.describeRecord(HINDSIGHT_GIT_CREDENTIAL_RECORD), 'Git credential is not configured.');

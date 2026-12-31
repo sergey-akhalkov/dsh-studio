@@ -146,7 +146,8 @@ independently ran 10 `settings-ui`/`settings-journey` tests, checked `pnpm gen:c
 copies match. The fix is a minimal view change with no new abstraction; no blocking
 finding remained.
 
-## Post-review credential-reuse amendment (pending)
+## Post-review credential-reuse amendment
 
-- **Scope**: task 2.17 (DSH `DEEPSEEK_API_KEY` reuse gated on the `deepseek` provider; GitHub CLI/OneDev CLI token reuse; one readiness/runtime precedence; fail-closed unreadable credentials) and the amended `Cluster-wide settings and credentials` spec/design at plan-review round 8.
-- **Status**: **Pending** — implementation and fresh read-only lane review (task 2.18) have not completed. Prior Lane 2 PASS verdicts apply only to their recorded commits and do not cover this amendment.
+- **Scope**: task 2.17 (DSH `DEEPSEEK_API_KEY` reuse gated on the `deepseek` provider; GitHub CLI/OneDev CLI token reuse; one readiness/runtime precedence; fail-closed unreadable credentials) and the amended `Cluster-wide settings and credentials` spec/design at plan-review round 9 PASS.
+- **Round 1 reviewer**: `lane2-reviewer-credential`, fresh read-only, commit `50ae8171e` — **FINDINGS**: (1) configured GitHub CLI executable outside PATH was not used; (2) OneDev record read errors fell through to Git helper; (3) Git readiness cache could hide a newly unreadable credential; (4) empty dedicated LLM key diverged between status and runtime for resolve()/get() forms.
+- **Repair**: source/tests updated on the same task; fresh round 2 review pending. Prior Lane 2 PASS verdicts apply only to their recorded commits.

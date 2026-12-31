@@ -784,6 +784,72 @@ describe('plugin-hindsight Host entry', () => {
     }
   })
 
+  it('treats an empty dedicated LLM key as absent in both resolve() forms and get() for status and runtime', async () => {
+    let mode: 'get' | 'resolve' | 'resolve-string' = 'get'
+    const root = tempDir()
+    const { ctx, disposers } = fakeContext()
+    const credentials = {
+      describe: async (reference: string) => ({
+        configured: reference === 'HINDSIGHT_API_LLM_API_KEY' || reference === 'DEEPSEEK_API_KEY',
+        writable: true,
+      }),
+      get: (reference: string) => {
+        if (mode !== 'get') return undefined
+        if (reference === 'HINDSIGHT_API_LLM_API_KEY') return ''
+        return reference === 'DEEPSEEK_API_KEY' ? 'shared-get' : undefined
+      },
+      resolve: async (reference: string) => {
+        if (mode === 'get') return undefined
+        if (mode === 'resolve-string') {
+          if (reference === 'HINDSIGHT_API_LLM_API_KEY') return ''
+          return reference === 'DEEPSEEK_API_KEY' ? 'shared-string' : undefined
+        }
+        if (reference === 'HINDSIGHT_API_LLM_API_KEY') return { value: '' }
+        return reference === 'DEEPSEEK_API_KEY' ? { value: 'shared-resolve' } : undefined
+      },
+    }
+    const resolvedContext = {
+      ...ctx,
+      get(name: string) {
+        return name === 'credentials' ? credentials : ctx.get(name)
+      },
+    }
+    const controller = new HindsightHostController(resolvedContext, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_127,
+      autoStartRuntime: false,
+    })
+    await controller.prepare()
+    try {
+      const raw = controller as unknown as {
+        runtimeEnvironment(
+          settings?: typeof VALID_SETTINGS,
+        ): Promise<Record<string, string | undefined>>
+        credentialStore: {
+          status(kind: 'llm' | 'git'): Promise<{ configured: boolean; source?: string }>
+        }
+      }
+      for (const [nextMode, expected] of [
+        ['get', 'shared-get'],
+        ['resolve', 'shared-resolve'],
+        ['resolve-string', 'shared-string'],
+      ] as const) {
+        mode = nextMode
+        expect(await raw.runtimeEnvironment(VALID_SETTINGS)).toMatchObject({
+          HINDSIGHT_API_LLM_API_KEY: expected,
+        })
+        expect(await raw.credentialStore.status('llm')).toMatchObject({
+          configured: true,
+          source: 'dsh-deepseek',
+        })
+      }
+    } finally {
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
+    }
+  })
+
   it('prefers the delivered cluster LLM secret across runtime and readiness through rotation and provider changes', async () => {
     const root = tempDir()
     const cluster = fakeCluster({ settings: VALID_SETTINGS })
@@ -2800,10 +2866,24 @@ describe('plugin-hindsight Host entry', () => {
     })
     await controller.prepare()
     try {
+      const raw = controller as unknown as {
+        probeLocalGitAccess(
+          settings?: typeof VALID_SETTINGS,
+          refresh?: boolean,
+        ): Promise<{ configured: boolean }>
+      }
+      const remoteSettings = {
+        ...VALID_SETTINGS,
+        remote: { url: remoteUrl, branch: 'main' },
+      }
       credentials.records.set('dsh-studio-hindsight/git-access-token', {
         kind: 'api-key',
         key: 'sentinel-verify-token',
       })
+      expect((await raw.probeLocalGitAccess(remoteSettings)).configured).toBe(true)
+      credentials.unreadable.add('record:dsh-studio-hindsight/git-access-token')
+      expect((await raw.probeLocalGitAccess(remoteSettings)).configured).toBe(false)
+      credentials.unreadable.delete('record:dsh-studio-hindsight/git-access-token')
       expect(
         await controller.workflow.verifyRepository({ url: remoteUrl, branch: 'main' }),
       ).toEqual({ ok: true })

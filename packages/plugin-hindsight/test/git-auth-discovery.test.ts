@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   findGhExecutable,
   ghCliTokenForHost,
+  githubCliExecutableFromPatch,
   onedevCliTokenForRemote,
   onedevServerUrlFromPatch,
 } from '../lib/git-auth-discovery.js'
@@ -94,9 +95,55 @@ describe('Git CLI credential discovery', () => {
         'https://onedev.example.com/org/memory.git',
         directory,
       ),
-    ).toBe('tod_stored_token')
+    ).toEqual({ token: 'tod_stored_token' })
     expect(
       await onedevCliTokenForRemote(credentials, 'https://github.com/org/memory.git', directory),
+    ).toEqual({})
+    expect(
+      await onedevCliTokenForRemote(
+        {
+          readRecord: async () => {
+            throw new Error('unreadable record')
+          },
+        },
+        'https://onedev.example.com/org/memory.git',
+        directory,
+      ),
+    ).toEqual({ unreadable: true })
+    expect(
+      await onedevCliTokenForRemote(
+        { readRecord: async () => ({ kind: 'api-key', key: '  ' }) },
+        'https://onedev.example.com/org/memory.git',
+        directory,
+      ),
+    ).toEqual({ unreadable: true })
+  })
+
+  it('reads the configured GitHub CLI executable and honors an explicit path outside PATH', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-hindsight-gh-config-'))
+    tempDirs.push(root)
+    const profile = join(root, 'profile')
+    const bin = join(root, 'bin')
+    mkdirSync(profile, { recursive: true })
+    mkdirSync(bin, { recursive: true })
+    const explicit = join(bin, 'gh.exe')
+    writeFileSync(explicit, '')
+    writeFileSync(
+      join(profile, 'cordis.patch.yml'),
+      '- id: dsh-studio-github-cli\n  config:\n    executable: "' +
+        explicit.replaceAll('\\', '\\\\') +
+        '"\n',
+      'utf8',
+    )
+    expect(githubCliExecutableFromPatch(profile)).toBe(explicit)
+    expect(
+      findGhExecutable({ PATH: '', LOCALAPPDATA: '' }, { platform: 'win32', executable: explicit }),
+    ).toBe(explicit)
+    expect(
+      findGhExecutable(
+        { PATH: '', LOCALAPPDATA: '' },
+        { platform: 'win32', executable: join(bin, 'missing.exe') },
+      ),
     ).toBeUndefined()
   })
 })
