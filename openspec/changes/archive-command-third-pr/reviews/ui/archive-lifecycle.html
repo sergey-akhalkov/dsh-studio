@@ -1295,6 +1295,71 @@ body[data-theme="light"] {
     </div>
     <p class="fixture-caption">Draft inserted into the composer, not submitted. Fixture simulation: Send moves to Working; the panel itself never archives or mutates project files.</p>
   </div></section>
+<section class="fixture-state" data-state="draftedSecond">
+  <div class="preview"><div class="dsh-openspec-panel">
+    <div class="fixture-tabs" role="tablist" aria-label="OpenSpec view">
+      <span class="fixture-tab-active">Changes 2</span>
+      <span>Specs 4</span>
+      <span class="">Archive 2</span>
+    </div>
+    <div class="dsh-openspec-scroll">
+    <section class="dsh-openspec-section">
+      <span class="dsh-openspec-group-label">In progress</span>
+      <div class="dsh-openspec-list">
+
+  <div role="button" tabindex="0" class="dsh-openspec-change-row">
+    <span class="dsh-openspec-change-gutter">
+      <span class="dsh-openspec-change-percent" data-state="progress" title="4/6 tasks" aria-hidden="true">66%</span>
+      <span class="dsh-openspec-visually-hidden">4/6 tasks</span>
+    </span>
+    <span class="dsh-openspec-change-body">
+      <span class="dsh-openspec-card-head"><span class="dsh-openspec-card-title">archive-command-third-pr</span><span class="dsh-openspec-card-count">just now</span></span>
+      <span class="dsh-openspec-purpose dsh-openspec-purpose-clamp dsh-openspec-purpose-two" title="Replace the panel direct Archive mutation with the /openspec-archive-change command draft and the third archive PR.">Replace the panel direct Archive mutation with the /openspec-archive-change command draft and the third archive PR.</span>
+      <span class="dsh-openspec-change-nav">
+        <button type="button" class="dsh-openspec-change-nav-item">proposal</button><button type="button" class="dsh-openspec-change-nav-item">design</button><button type="button" class="dsh-openspec-change-nav-item" title="2 requirements">specs 2</button><button type="button" class="dsh-openspec-change-nav-item">tasks 6</button>
+        <span class="dsh-openspec-change-actions">
+          <button type="button" class="button outline sm" >Apply</button>
+          <button type="button" class="button ghost sm" data-action="archive" data-change="archive-command-third-pr">Archive</button>
+        </span>
+      </span>
+    </span>
+  </div>
+      </div>
+    </section>
+    <section class="dsh-openspec-section">
+      <span class="dsh-openspec-group-label">Complete</span>
+      <div class="dsh-openspec-list">
+
+  <div role="button" tabindex="0" class="dsh-openspec-change-row">
+    <span class="dsh-openspec-change-gutter">
+      <span class="dsh-openspec-change-percent" data-state="complete" title="6/6 tasks" aria-hidden="true">100%</span>
+      <span class="dsh-openspec-visually-hidden">6/6 tasks</span>
+    </span>
+    <span class="dsh-openspec-change-body">
+      <span class="dsh-openspec-card-head"><span class="dsh-openspec-card-title">polish-openspec-change-cards</span><span class="dsh-openspec-card-count">just now</span></span>
+      <span class="dsh-openspec-purpose dsh-openspec-purpose-clamp dsh-openspec-purpose-two" title="Align OpenSpec cards with the compact board and preserve the native visual language.">Align OpenSpec cards with the compact board and preserve the native visual language.</span>
+      <span class="dsh-openspec-change-nav">
+        <button type="button" class="dsh-openspec-change-nav-item">proposal</button><button type="button" class="dsh-openspec-change-nav-item">design</button><button type="button" class="dsh-openspec-change-nav-item" title="2 requirements">specs 2</button><button type="button" class="dsh-openspec-change-nav-item">tasks 6</button>
+        <span class="dsh-openspec-change-actions">
+          <button type="button" class="button ghost sm" disabled title="the change is complete">Apply</button>
+          <button type="button" class="button outline sm" data-action="archive" data-change="polish-openspec-change-cards">Archive</button>
+        </span>
+      </span>
+    </span>
+  </div>
+      </div>
+    </section></div>
+  </div></div>
+  <div class="fixture-composer" aria-label="Composer draft">
+    <div class="fixture-composer-box">
+      <span class="fixture-composer-input fixture-draft-text" data-empty="false">/openspec-archive-change polish-openspec-change-cards</span>
+      <span class="fixture-composer-meta">
+        <span>Full access</span>
+        <button type="button" class="button outline sm" disabled>Send ↵</button>
+      </span>
+    </div>
+    <p class="fixture-caption">Second-card draft only: the panel fills the matching command without submitting. The command lifecycle is simulated separately for archive-command-third-pr.</p>
+  </div></section>
 <section class="fixture-state" data-state="archived">
   <div class="preview"><div class="dsh-openspec-panel">
     <div class="fixture-tabs" role="tablist" aria-label="OpenSpec view">
@@ -1460,7 +1525,7 @@ body[data-theme="light"] {
   </div>
   <div class="fixture-sim">
     <span class="fixture-sim-label">Fixture transitions (simulation only; no requests are sent)</span>
-    <div class="fixture-sim-actions"><button type="button" class="fixture-sim-button" data-next="working">Simulate: verify release and retry</button><button type="button" class="fixture-sim-button" data-next="cancel">Simulate: postpone</button></div>
+    <div class="fixture-sim-actions"><button type="button" class="fixture-sim-button" data-next="working">Simulate: verify release and retry</button><button type="button" class="fixture-sim-button" data-next="entry">Simulate: postpone (main unchanged)</button></div>
   </div></div></section>
 <section class="fixture-state" data-state="cancel"><div class="fixture-command-wrap"><div class="fixture-transcript">
   <div class="fixture-message fixture-message-user">
@@ -1546,10 +1611,59 @@ body[data-theme="light"] {
       <p>Done-Done: implementation is merged, release is confirmed, specs synced and the change archived.</p>
       <div class="dsh-openspec-lifeline-actions"><button type="button" class="dsh-openspec-lifeline-action dsh-openspec-lifeline-ghost">Open plan</button></div>
     </div>
-  </div><p class="fixture-note">Rendered scenario: archived schema-1 record from the historical two-PR cycle (merged plan PR + merged implementation PR + confirmed release + sync: true + archived folder; no third-PR field). The neutral Done-Done copy is identical for the new three-PR cycle.</p></div>
+  </div><p class="fixture-note">Rendered scenario: new three-PR cycle. PR #3 merged; implementation merged, release confirmed, specs synced and change archived in main.</p></div>
   <div class="fixture-sim">
     <span class="fixture-sim-label">Fixture transitions (simulation only; no requests are sent)</span>
     <div class="fixture-sim-actions"><button type="button" class="fixture-sim-button" data-next="entry">Simulate: start a new archive command</button></div>
+  </div></div></section>
+<section class="fixture-state" data-state="doneHistorical"><div class="fixture-command-wrap"><div class="fixture-transcript">
+  <div class="fixture-message fixture-message-assistant">
+    <span class="fixture-role">OpenSpec agent</span>
+    <p>Historical two-PR record confirmed: plan PR and implementation PR are merged, the release is confirmed, specs are synced, the change is archived and the final schema-1 delivery record is in main. No third-PR field is present.</p>
+  </div></div><div class="fixture-done-wrap">
+  <div class="preview"><div class="dsh-openspec-panel">
+    <div class="fixture-tabs" role="tablist" aria-label="OpenSpec view">
+      <span class="">Changes 2</span>
+      <span>Specs 4</span>
+      <span class="fixture-tab-active">Archive 2</span>
+    </div>
+    <div class="dsh-openspec-scroll">
+    <section class="dsh-openspec-section">
+      <span class="dsh-openspec-group-label">Archive</span>
+      <div class="dsh-openspec-list">
+  <div role="button" tabindex="0" class="dsh-openspec-change-row dsh-openspec-card-archived">
+    <span class="dsh-openspec-change-gutter">
+      <span class="dsh-openspec-change-percent" data-state="complete" title="6/6 tasks" aria-hidden="true">100%</span>
+      <span class="dsh-openspec-visually-hidden">6/6 tasks</span>
+    </span>
+    <span class="dsh-openspec-change-body">
+      <span class="dsh-openspec-card-head"><span class="dsh-openspec-card-title">2026-11-11-archive-command-third-pr</span><span class="dsh-openspec-card-count">updated 2d ago</span></span>
+      <span class="dsh-openspec-purpose dsh-openspec-purpose-clamp dsh-openspec-purpose-two" title="Replace panel Archive mutation with the third-PR archive command.">Replace panel Archive mutation with the third-PR archive command.</span>
+      <span class="dsh-openspec-change-nav">
+        <button type="button" class="dsh-openspec-change-nav-item">proposal</button><button type="button" class="dsh-openspec-change-nav-item">design</button><button type="button" class="dsh-openspec-change-nav-item" title="2 requirements">specs 2</button><button type="button" class="dsh-openspec-change-nav-item">tasks 6</button>
+        <span class="dsh-openspec-card-tail"><span class="dsh-openspec-commit"><span class="dsh-openspec-commit-ref"><span aria-hidden="true">⑂</span><span title="feat: archive command third PR">7e87448</span></span><span class="dsh-openspec-meta">2026-11-11</span></span></span>
+      </span>
+    </span>
+  </div></div>
+    </section></div>
+  </div></div>
+  <div class="dsh-openspec-lifeline dsh-openspec-lifeline-archived">
+    <div class="dsh-openspec-lifeline-head">
+      <span class="dsh-openspec-lifeline-brand">◇ OpenSpec</span>
+      <span class="dsh-openspec-lifeline-context">archive-command-third-pr</span>
+      <span class="dsh-openspec-lifeline-badge">Done-Done</span>
+    </div>
+    <div class="dsh-openspec-lifeline-steps">
+      <span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Explore</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Propose</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Review</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Apply</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Verify</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Complete</span><span class="dsh-openspec-lifeline-step dsh-openspec-life-done" data-state="done"><span class="dsh-openspec-lifeline-mark" aria-hidden="true">✓</span>Archive</span>
+    </div>
+    <div class="dsh-openspec-lifeline-status">
+      <p>Done-Done: implementation is merged, release is confirmed, specs synced and the change archived.</p>
+      <div class="dsh-openspec-lifeline-actions"><button type="button" class="dsh-openspec-lifeline-action dsh-openspec-lifeline-ghost">Open plan</button></div>
+    </div>
+  </div><p class="fixture-note">Rendered scenario: archived schema-1 record from the historical two-PR cycle (merged plan PR + merged implementation PR + confirmed release + sync: true + archived folder; no third-PR field). No PR #3 was created or merged for this record.</p></div>
+  <div class="fixture-sim">
+    <span class="fixture-sim-label">Fixture transitions (simulation only; no requests are sent)</span>
+    <div class="fixture-sim-actions"><button type="button" class="fixture-sim-button" data-next="entry">Simulate: restart scenario</button></div>
   </div></div></section>
 </main>
 <script>
@@ -1566,11 +1680,15 @@ body[data-theme="light"] {
       const draft = document.querySelector(
         '.fixture-state[data-state="drafted"] .fixture-draft-text',
       )
-      if (draft) {
-        draft.textContent = '/openspec-archive-change ' + name
-        draft.dataset.empty = 'false'
+      if (name === 'archive-command-third-pr') {
+        if (draft) {
+          draft.textContent = '/openspec-archive-change ' + name
+          draft.dataset.empty = 'false'
+        }
+        show('drafted')
+      } else {
+        show('draftedSecond')
       }
-      show('drafted')
     })
   }
   for (const button of document.querySelectorAll('[data-next]')) {
