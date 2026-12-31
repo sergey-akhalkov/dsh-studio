@@ -60,7 +60,7 @@ Implementation commit under review: `6bf9a6dbe` (plus lane commits `7b5b46aff`, 
 | Live verification before release — Alpha test release with blocked acceptance | Alpha interim return in `check-hindsight-acceptance.ts`; `hindsight-acceptance-gate.test.ts` alpha blocked, malformed and missing tests. |
 | Live verification before release — Checks without a server | Existing unit tests remain passing; `hindsight-acceptance-gate.test.ts` validates reports without a server. |
 | Exact upstream pin and update path — Pinned installation | No change to exact-pin behavior; existing repository validation and tests remain untouched. |
-| Exact upstream pin and update path — Update release | Acceptance gate requires pass for ordinary RC/stable; alpha and owner-requested interim RC may publish only with a valid blocked report while Hindsight uses the old flow; interim RC does not complete verified delivery; `check-hindsight-acceptance.ts` and tests. |
+| Exact upstream pin and update path — Update release | Acceptance gate requires pass for ordinary RC/stable; alpha may publish with blocked/invalid/missing reports, while owner-requested interim RC may publish only with a valid blocked report (all reports checked, no failed checks) while Hindsight uses the old flow; interim RC does not complete verified delivery; `check-hindsight-acceptance.ts` and tests. |
 | Exact upstream pin and update path — Alpha test update | Alpha path permits blocked acceptance and publishes a prerelease; `check-hindsight-acceptance.ts`, `hindsight-acceptance-gate.test.ts`, workflow prerelease tests. |
 | Exact upstream pin and update path — No version drift | Existing exact-pin validation remains unchanged and `pnpm validate:repo` passes. |
 

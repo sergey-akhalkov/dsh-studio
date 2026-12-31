@@ -19,7 +19,7 @@ Before ordinary RC or stable publication, acceptance SHALL pass in an isolated p
 #### Scenario: Owner-requested interim RC with blocked acceptance
 
 - **WHEN** an owner-requested interim RC carries `Hindsight-Interim-Release: owner-requested` and the report result is blocked without failed checks
-- **THEN** the interim RC MAY publish only after all reports are checked and validated as blocked without failed checks; it is a prerelease, is not treated as accepted or as a verified delivery RC, does not complete delivery, and stable still requires passing live acceptance
+- **THEN** the interim RC MAY publish only when every active and archived report is checked and each is either a passing report or a structurally valid blocked report without failed checks; it is a prerelease, is not treated as accepted or as a verified delivery RC, does not complete delivery, and stable still requires passing live acceptance
 
 #### Scenario: Alpha test release with blocked acceptance
 

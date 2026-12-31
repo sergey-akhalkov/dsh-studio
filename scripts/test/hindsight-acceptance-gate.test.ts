@@ -410,6 +410,23 @@ describe('Hindsight acceptance release gate', () => {
     commitRepo(activeBlockedArchiveMalformed)
     expect(verifyHindsightAcceptance(activeBlockedArchiveMalformed)).toMatchObject({ ok: false })
 
+    const activePassArchiveBlocked = workspace()
+    writeReport(activePassArchiveBlocked, passReport())
+    writeReport(activePassArchiveBlocked, blockedReport(), true)
+    commitRepo(activePassArchiveBlocked)
+    expect(verifyHindsightAcceptance(activePassArchiveBlocked)).toMatchObject({
+      ok: true,
+      interim: true,
+    })
+
+    const activeBlockedArchivePass = workspace()
+    writeReport(activeBlockedArchivePass, blockedReport())
+    writeReport(activeBlockedArchivePass, passReport(), true)
+    commitRepo(activeBlockedArchivePass)
+    expect(verifyHindsightAcceptance(activeBlockedArchivePass)).toMatchObject({
+      ok: true,
+      interim: true,
+    })
     const bothValidBlocked = workspace()
     writeReport(bothValidBlocked, blockedReport())
     writeReport(bothValidBlocked, blockedReport(), true)
