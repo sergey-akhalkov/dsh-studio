@@ -178,6 +178,70 @@ function applyClient(services?: Record<string, unknown>): {
   return { module, slots, dictionaries, injected }
 }
 
+const ownerConsentQuestion = {
+  id: 'root-session-spawn-consent',
+  question: 'Allow?',
+  detail: 'Scope',
+  options: [{ label: 'Allow access' }, { label: 'Deny' }],
+  intent: { kind: 'approval', approve: 'Allow access', reject: 'Deny' },
+}
+
+interface OwnerConsentTestPending {
+  readonly key: string
+  readonly sessionId: string
+  readonly kind: string
+  readonly questions: readonly unknown[]
+  snapshot(): { readonly channel: string; readonly closed: boolean }
+  subscribe(listener: () => void): () => void
+  answer(answer: unknown): Promise<void>
+  dismiss(): Promise<void>
+}
+
+type OwnerConsentListener = (
+  this: unknown,
+  request: { readonly questions?: readonly unknown[]; readonly signal?: AbortSignal },
+  next: () => Promise<unknown>,
+) => unknown
+
+function setupOwnerConsentFallback() {
+  const owner = {}
+  const published = new Map<
+    string,
+    {
+      readonly pending: OwnerConsentTestPending
+      readonly delegate: () => Promise<void>
+      readonly precedence: number
+    }
+  >()
+  let listener: OwnerConsentListener | undefined
+  const remote = {
+    $on(event: string, nextListener: OwnerConsentListener) {
+      expect(event).toBe('user-questions/request')
+      listener = nextListener
+      return () => {
+        listener = undefined
+      }
+    },
+  }
+  const sessions = {
+    scopeOf(candidate: unknown) {
+      return candidate === owner ? 'session-a' : undefined
+    },
+  }
+  const uiSession = {
+    registerPendingInteraction(precedence: (pending: OwnerConsentTestPending) => number) {
+      return (pending: OwnerConsentTestPending, delegate: () => Promise<void>) => {
+        published.set(pending.key, { pending, delegate, precedence: precedence(pending) })
+        return () => {
+          published.delete(pending.key)
+        }
+      }
+    },
+  }
+  const { module } = applyClient({ remote, sessions, uiSession })
+  return { module, owner, published, getListener: () => listener }
+}
+
 async function flush(): Promise<void> {
   for (let index = 0; index < 8; index += 1) await Promise.resolve()
 }
@@ -191,7 +255,7 @@ describe('owner consent Client registration', () => {
     const registration = loadClient()
     expect(registration.id).toBe('@dsh-studio/plugin-session-tools')
     const { module, slots, dictionaries, injected } = applyClient()
-    expect(module.inject).toEqual(['slots', 'locale'])
+    expect(module.inject).toEqual(['slots', 'locale', 'remote', 'sessions', 'uiSession'])
     expect(dictionaries.en?.['warning.title']).toBe('Starting new sessions')
     expect(dictionaries.ru?.['details.revoke']).toBe('Отозвать доступ')
     expect(dictionaries.en?.['status.pollError']).toBeTruthy()
@@ -215,6 +279,77 @@ describe('owner consent Client registration', () => {
     expect(dockProps).toMatchObject({ sessionId: 'session-a' })
     expect(dockProps).not.toHaveProperty('openSession')
     expect(typeof dockProps?.resolveSessionTitle).toBe('function')
+  })
+
+  it('shows owner consent and returns its answer without the built-in question listener', async () => {
+    const { module, owner, published, getListener } = setupOwnerConsentFallback()
+    const listener = getListener()
+    expect(listener).toBeTypeOf('function')
+    if (listener === undefined) return
+    const next = vi.fn(async () => ({ answers: [] }))
+    const result = listener.call(owner, { questions: [ownerConsentQuestion] }, next)
+    const [entry] = [...published.values()]
+    expect(entry?.precedence).toBe(1)
+    expect(module.selectOwnerConsent?.(entry?.pending)).toMatchObject({
+      item: ownerConsentQuestion,
+    })
+    const props = module.ownerConsentCardProps?.({
+      matched: module.selectOwnerConsent?.(entry?.pending),
+    }) as Record<string, unknown>
+    expect((props.canAnswer as () => boolean)()).toBe(true)
+    await (props.onAllow as () => Promise<void>)()
+    await expect(Promise.resolve(result)).resolves.toEqual({
+      answers: [{ id: ownerConsentQuestion.id, selected: ['Allow access'] }],
+    })
+    expect(next).not.toHaveBeenCalled()
+    expect(published.size).toBe(0)
+    expect(entry?.pending.snapshot()).toMatchObject({ channel: 'none', closed: false })
+  })
+
+  it('delegates foreign owner questions and removes a cancelled owner consent', async () => {
+    const { owner, published, getListener } = setupOwnerConsentFallback()
+    const listener = getListener()
+    if (listener === undefined) throw new Error('owner consent listener was not registered')
+    const foreign = { ...ownerConsentQuestion, id: 'ordinary-question' }
+    const next = vi.fn(async () => ({ answers: [{ id: foreign.id, selected: ['Ok'] }] }))
+    await expect(
+      Promise.resolve(listener.call(owner, { questions: [foreign] }, next)),
+    ).resolves.toEqual({ answers: [{ id: foreign.id, selected: ['Ok'] }] })
+    expect(next).toHaveBeenCalledTimes(1)
+    expect(published.size).toBe(0)
+
+    const controller = new AbortController()
+    const result = listener.call(
+      owner,
+      { questions: [ownerConsentQuestion], signal: controller.signal },
+      vi.fn(async () => ({ answers: [] })),
+    )
+    const entry = [...published.values()][0]
+    const changed = vi.fn()
+    entry?.pending.subscribe(changed)
+    const assertion = expect(Promise.resolve(result)).rejects.toMatchObject({
+      name: 'UserQuestionError',
+      code: 'ASK_ABORTED',
+    })
+    controller.abort()
+    await assertion
+    expect(changed).toHaveBeenCalled()
+    expect(published.size).toBe(0)
+    expect(entry?.pending.snapshot()).toMatchObject({ channel: 'none', closed: false })
+  })
+
+  it('hands an unfinished owner consent back to the next listener on unload', async () => {
+    const { owner, published, getListener } = setupOwnerConsentFallback()
+    const listener = getListener()
+    if (listener === undefined) throw new Error('owner consent listener was not registered')
+    const fallback = { answers: [{ id: 'telegram', selected: ['Allow access'] }] }
+    const next = vi.fn(async () => fallback)
+    const result = listener.call(owner, { questions: [ownerConsentQuestion] }, next)
+    const entry = [...published.values()][0]
+    await entry?.delegate()
+    await expect(Promise.resolve(result)).resolves.toEqual(fallback)
+    expect(next).toHaveBeenCalledTimes(1)
+    expect(published.size).toBe(0)
   })
 
   it('exposes session navigation and title lookup only when DSH services are available', () => {

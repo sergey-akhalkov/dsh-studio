@@ -71,7 +71,7 @@ const RU: Record<string, string> = {
   'status.retry': 'Повторить',
 }
 
-export const inject = ['slots', 'locale']
+export const inject = ['slots', 'locale', 'remote', 'sessions', 'uiSession']
 
 interface ClientSlotOptions {
   readonly name: string
@@ -102,6 +102,34 @@ interface ClientContext {
     inject(name: string, callback: () => () => void): () => void
     register(options: ClientSlotOptions, component: (props: never) => ReactNode): () => void
   }
+}
+
+type OwnerConsentAnswer = {
+  readonly answers: readonly { readonly id: string; readonly selected: readonly string[] }[]
+}
+
+type OwnerConsentNext = () => Promise<unknown>
+
+interface OwnerConsentRequest {
+  readonly questions?: readonly QuestionItemLike[]
+  readonly signal?: AbortSignal
+}
+
+interface OwnerConsentRemote {
+  $on(
+    event: 'user-questions/request',
+    listener: (this: unknown, request: OwnerConsentRequest, next: OwnerConsentNext) => unknown,
+  ): () => void
+}
+
+interface OwnerConsentSessions {
+  scopeOf(owner: unknown): string | undefined
+}
+
+interface OwnerConsentUiSession {
+  registerPendingInteraction(
+    precedence: (pending: OwnerConsentPending) => number,
+  ): (pending: OwnerConsentPending, delegate: () => Promise<void>) => () => void
 }
 
 interface QuestionOptionLike {
@@ -160,6 +188,164 @@ export function selectOwnerConsent(pendingInteraction: unknown): MatchedOwnerCon
   const item = pending.questions[0]
   if (item === undefined || item.id !== QUESTION_ID || item.intent?.kind !== 'approval') return null
   return { pending, item, intent: item.intent }
+}
+
+const OWNER_CONSENT_DELEGATED = Symbol('owner consent delegated')
+let nextOwnerConsentKey = 0
+
+interface OwnerConsentSnapshot {
+  readonly state: 'open'
+  readonly waitState: 'counting'
+  readonly channel: 'waterfall' | 'none'
+  readonly closed: boolean
+}
+
+interface OwnerConsentPending {
+  readonly kind: 'question'
+  readonly key: string
+  readonly sessionId: string
+  readonly questions: readonly QuestionItemLike[]
+  readonly dismissal: 'cancel'
+  snapshot(): OwnerConsentSnapshot
+  getSnapshot(): OwnerConsentSnapshot
+  subscribe(listener: () => void): () => void
+  liveKeys(): readonly string[]
+  answer(answer: OwnerConsentAnswer): Promise<void>
+  dismiss(): Promise<void>
+}
+
+function questionError(code: 'ASK_ABORTED' | 'ASK_CANCELLED'): Error {
+  return Object.assign(new Error(code), { name: 'UserQuestionError', code })
+}
+
+function deferred<T>(): {
+  readonly promise: Promise<T>
+  readonly resolve: (value: T | PromiseLike<T>) => void
+  readonly reject: (reason?: unknown) => void
+} {
+  let resolve!: (value: T | PromiseLike<T>) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((onResolve, onReject) => {
+    resolve = onResolve
+    reject = onReject
+  })
+  return { promise, resolve, reject }
+}
+
+function createOwnerConsentPending(
+  sessionId: string,
+  questions: readonly QuestionItemLike[],
+  signal: AbortSignal | undefined,
+): {
+  readonly pending: OwnerConsentPending
+  readonly result: Promise<OwnerConsentAnswer>
+  delegate(): void
+  isDelegation(error: unknown): boolean
+} {
+  const key = `question:owner-consent:${sessionId}:${++nextOwnerConsentKey}`
+  const completion = deferred<OwnerConsentAnswer>()
+  const listeners = new Set<() => void>()
+  let settled = false
+  let snapshot: OwnerConsentSnapshot = {
+    state: 'open',
+    waitState: 'counting',
+    channel: 'waterfall',
+    closed: false,
+  }
+
+  function notify(): void {
+    for (const listener of [...listeners]) listener()
+  }
+
+  function finish(settle: () => void): void {
+    if (settled) throw new Error(`pending owner consent ${key} is already settled`)
+    settled = true
+    signal?.removeEventListener('abort', abort)
+    snapshot = { ...snapshot, channel: 'none' }
+    notify()
+    settle()
+  }
+
+  function abort(): void {
+    if (settled) return
+    finish(() => completion.reject(questionError('ASK_ABORTED')))
+  }
+
+  function settle(action: () => void): Promise<void> {
+    try {
+      finish(action)
+      return Promise.resolve()
+    } catch (error) {
+      return Promise.reject(error)
+    }
+  }
+
+  const pending: OwnerConsentPending = {
+    kind: 'question',
+    key,
+    sessionId,
+    questions,
+    dismissal: 'cancel',
+    snapshot: () => snapshot,
+    getSnapshot: () => snapshot,
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+    liveKeys: () => [key],
+    answer: (answer) => settle(() => completion.resolve(answer)),
+    dismiss: () => settle(() => completion.reject(questionError('ASK_CANCELLED'))),
+  }
+
+  signal?.addEventListener('abort', abort, { once: true })
+  if (signal?.aborted === true) abort()
+
+  return {
+    pending,
+    result: completion.promise,
+    delegate() {
+      if (!settled) finish(() => completion.reject(OWNER_CONSENT_DELEGATED))
+    },
+    isDelegation: (error) => error === OWNER_CONSENT_DELEGATED,
+  }
+}
+
+function isOwnerConsentRequest(
+  request: OwnerConsentRequest,
+): request is OwnerConsentRequest & { readonly questions: readonly [QuestionItemLike] } {
+  if (!Array.isArray(request.questions) || request.questions.length !== 1) return false
+  const item = request.questions[0]
+  return item !== undefined && item.id === QUESTION_ID && item.intent?.kind === 'approval'
+}
+
+async function answerOwnerConsent(
+  sessions: OwnerConsentSessions,
+  owner: unknown,
+  request: OwnerConsentRequest,
+  next: OwnerConsentNext,
+  publish: (pending: OwnerConsentPending, delegate: () => Promise<void>) => () => void,
+): Promise<unknown> {
+  const sessionId = sessions.scopeOf(owner)
+  if (sessionId === undefined || !isOwnerConsentRequest(request)) return await next()
+  const pending = createOwnerConsentPending(sessionId, request.questions, request.signal)
+  const completed = deferred<void>()
+  const remove = publish(pending.pending, async () => {
+    pending.delegate()
+    await completed.promise
+  })
+  try {
+    try {
+      return await pending.result
+    } catch (error) {
+      if (pending.isDelegation(error)) return await next()
+      throw error
+    }
+  } finally {
+    remove()
+    completed.resolve(undefined)
+  }
 }
 
 function fallbackTranslate(key: string): string {
@@ -1137,6 +1323,20 @@ export function OwnerAccessDock({
 
 export function apply(ctx: ClientContext): void {
   ctx.effect?.(() => ctx.locale.register(NS, { en: EN, ru: RU }), 'session tools: dictionaries')
+  const remote = ctx.get?.('remote') as OwnerConsentRemote | undefined
+  const sessions = ctx.get?.('sessions') as OwnerConsentSessions | undefined
+  const uiSession = ctx.get?.('uiSession') as OwnerConsentUiSession | undefined
+  // DSH's built-in question listener can disappear after client hot reloads; keep owner consent reachable.
+  if (
+    typeof remote?.$on === 'function' &&
+    typeof sessions?.scopeOf === 'function' &&
+    typeof uiSession?.registerPendingInteraction === 'function'
+  ) {
+    const publish = uiSession.registerPendingInteraction(() => 1)
+    remote.$on('user-questions/request', function (request, next) {
+      return answerOwnerConsent(sessions, this, request, next, publish)
+    })
+  }
   const resolveWorkspaceNavigation = ():
     | { openSession: (sessionId: string) => void }
     | undefined => {
