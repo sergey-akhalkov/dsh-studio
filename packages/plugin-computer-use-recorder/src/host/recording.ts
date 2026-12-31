@@ -493,7 +493,14 @@ export class RecordingManager {
       const publish = this.#deps.publish ?? publishRecording
       const video = await publish(record.paths, abort.signal)
       if ((record.state as RecordingState) === 'cancelled' || abort.signal.aborted) {
-        record.cleanup.push(...(await discardPublished(record.paths)))
+        const errors = await discardPublished(record.paths)
+        if (errors.length > 0) {
+          record.cleanup.push(...errors)
+          record.error = {
+            code: 'publication_cleanup_failed',
+            message: `Cancelled publication could not be removed: ${errors.join('; ')}`,
+          }
+        }
         return await this.#discardCancelled(record)
       }
       record.state = 'saved'
@@ -517,10 +524,21 @@ export class RecordingManager {
       this.#prune(this.#now())
       return record.view
     } catch (error) {
+      const failure = errorView(error)
       if ((record.state as RecordingState) === 'cancelled') {
+        if (
+          failure.code === 'cleanup_failed' ||
+          failure.code === 'master_cleanup_failed' ||
+          failure.code === 'publication_cleanup_failed'
+        ) {
+          record.error = failure
+          if (failure.code === 'publication_cleanup_failed') {
+            record.cleanup.push(record.paths.finalDir)
+          }
+        }
         return await this.#discardCancelled(record)
       }
-      await this.#fail(record, errorView(error))
+      await this.#fail(record, failure)
       return this.#view(record)
     } finally {
       if (record.finalizeAbort === abort) record.finalizeAbort = undefined

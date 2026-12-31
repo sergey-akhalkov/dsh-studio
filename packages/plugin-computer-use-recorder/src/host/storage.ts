@@ -166,7 +166,7 @@ export async function publishRecording(
     const errors = await discardPublished(paths)
     if (errors.length > 0) {
       throw new RecorderError(
-        'cleanup_failed',
+        'publication_cleanup_failed',
         `Cancelled publication could not be removed: ${errors.join('; ')}`,
       )
     }
@@ -180,7 +180,9 @@ export async function discardPublished(paths: RecordingPaths): Promise<string[]>
   const errors: string[] = []
   try {
     await access(paths.finalDir)
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return errors
+    errors.push(`${paths.finalDir}: ${error instanceof Error ? error.message : String(error)}`)
     return errors
   }
   try {
@@ -211,7 +213,9 @@ export async function discardStaging(paths: RecordingPaths): Promise<string[]> {
   const errors: string[] = []
   try {
     await access(paths.stagingDir)
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return errors
+    errors.push(`${paths.stagingDir}: ${error instanceof Error ? error.message : String(error)}`)
     return errors
   }
   try {

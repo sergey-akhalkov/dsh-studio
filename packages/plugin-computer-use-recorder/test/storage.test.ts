@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
+  discardPublished,
   discardStaging,
   prepareRecordingDirs,
   publishRecording,
@@ -163,6 +164,15 @@ describe('recording storage', () => {
     expect(reads).toBe(3)
     await expect(access(paths.finalDir)).rejects.toThrow()
     await expect(access(paths.stagingDir)).rejects.toThrow()
+  })
+
+  it('reports non-ENOENT inspection failures when discarding a published directory', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'recorder-storage-inspect-'))
+    const paths = recordingPaths(workspace, '91919191-9191-4191-8191-919191919191')
+    const invalid = { ...paths, finalDir: `${paths.finalDir}\u0000bad` }
+    const errors = await discardPublished(invalid)
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toContain(paths.finalDir)
   })
 
   it('reports a non-directory write target as failure without overwriting files', async () => {

@@ -1,9 +1,11 @@
+import { spawn } from 'node:child_process'
 import {
   access,
   mkdir,
   mkdtemp,
   readFile,
   rename,
+  rm,
   symlink,
   unlink,
   writeFile,
@@ -19,6 +21,7 @@ import type {
   RecordingConfig,
   RecordingDeps,
 } from '../src/host/contracts.js'
+import { RecorderError } from '../src/host/errors.js'
 import {
   buildCaptureArgs,
   buildMp4Args,
@@ -1093,6 +1096,127 @@ describe('RecordingManager lifecycle', () => {
     const finalDir = join(harness.workspace, '.dsh', 'design', 'recordings', started.recordingId!)
     await expect(access(finalDir)).rejects.toThrow()
     await expect(access(join(finalDir, 'recording.mp4'))).rejects.toThrow()
+  })
+
+  it.skipIf(process.platform !== 'win32')(
+    'reports a failed rollback after late publication instead of saving',
+    async () => {
+      let publishStarted = false
+      let releasePublish: (() => void) | undefined
+      const gate = new Promise<void>((resolve) => {
+        releasePublish = resolve
+      })
+      let locker: ReturnType<typeof spawn> | undefined
+      let lockerExited: Promise<void> = Promise.resolve()
+      let locked = ''
+      let ready = ''
+      let script = ''
+      const publish: NonNullable<RecordingDeps['publish']> = async (paths) => {
+        publishStarted = true
+        await gate
+        await rename(paths.stagingDir, paths.finalDir)
+        await writeFile(locked, 'locked')
+        locker = spawn('powershell.exe', ['-NoProfile', '-Command', script], {
+          windowsHide: true,
+          stdio: 'ignore',
+        })
+        lockerExited = new Promise<void>((resolve) => locker?.once('exit', () => resolve()))
+        for (let attempt = 0; attempt < 200; attempt += 1) {
+          try {
+            await readFile(ready)
+            break
+          } catch {
+            await new Promise((resolve) => setTimeout(resolve, 20))
+          }
+        }
+        return join(paths.finalDir, 'recording.mp4')
+      }
+      const harness = await makeHarness({ publish })
+      const started = await harness.manager.execute(
+        { operation: 'start', requestId: 'failed-rollback' },
+        { agent: harness.agent },
+      )
+      const recordingsRoot = join(harness.workspace, '.dsh', 'design', 'recordings')
+      const finalDir = join(recordingsRoot, started.recordingId!)
+      locked = join(finalDir, 'locked.txt')
+      ready = join(harness.workspace, 'lock-ready')
+      script = `$f=[System.IO.File]::Open('${locked.replaceAll("'", "''")}',[System.IO.FileMode]::Open,[System.IO.FileAccess]::Read,[System.IO.FileShare]::None); [System.IO.File]::WriteAllText('${ready.replaceAll("'", "''")}','1'); Start-Sleep -Seconds 30; $f.Close()`
+      try {
+        const stopping = harness.manager.execute(
+          { operation: 'stop', recordingId: started.recordingId },
+          { agent: harness.agent },
+        )
+        for (let attempt = 0; attempt < 100 && !publishStarted; attempt += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 5))
+        }
+        expect(publishStarted).toBe(true)
+        const cancelling = harness.manager.execute(
+          { operation: 'cancel', recordingId: started.recordingId },
+          { agent: harness.agent },
+        )
+        releasePublish?.()
+        const cancelled = await cancelling
+        const stopped = await stopping
+        expect(cancelled.state).toBe('cancelled')
+        expect(stopped.state).toBe('cancelled')
+        expect(cancelled.error).toMatchObject({
+          code: 'publication_cleanup_failed',
+          message: expect.stringContaining(finalDir),
+        })
+        expect(cancelled.cleanup?.some((entry) => entry.includes(finalDir))).toBe(true)
+        await expect(access(finalDir)).resolves.toBeUndefined()
+      } finally {
+        locker?.kill()
+        await lockerExited
+        await rm(finalDir, { recursive: true, force: true })
+      }
+    },
+  )
+
+  it('reports cleanup failure when a cancelled publication cannot be removed', async () => {
+    let publishStarted = false
+    let releasePublish: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => {
+      releasePublish = resolve
+    })
+    let finalDir = ''
+    const publish: NonNullable<RecordingDeps['publish']> = async (paths) => {
+      finalDir = paths.finalDir
+      publishStarted = true
+      await gate
+      await rename(paths.stagingDir, paths.finalDir)
+      throw new RecorderError(
+        'publication_cleanup_failed',
+        `Cancelled publication could not be removed: ${paths.finalDir}: locked`,
+      )
+    }
+    const harness = await makeHarness({ publish })
+    const started = await harness.manager.execute(
+      { operation: 'start', requestId: 'cleanup-failure' },
+      { agent: harness.agent },
+    )
+    const stopping = harness.manager.execute(
+      { operation: 'stop', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    for (let attempt = 0; attempt < 100 && !publishStarted; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    const cancelling = harness.manager.execute(
+      { operation: 'cancel', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    releasePublish?.()
+    const cancelled = await cancelling
+    const stopped = await stopping
+    expect(cancelled.state).toBe('cancelled')
+    expect(cancelled.error).toMatchObject({
+      code: 'publication_cleanup_failed',
+      message: expect.stringContaining(finalDir),
+    })
+    expect(cancelled.cleanup).toContain(finalDir)
+    expect(stopped.error?.code).toBe('publication_cleanup_failed')
+    await rm(finalDir, { recursive: true, force: true })
   })
 
   it('recovers after plugin replacement while stale finalization cannot publish', async () => {
