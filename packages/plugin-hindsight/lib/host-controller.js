@@ -486,22 +486,22 @@ export class HindsightHostController {
         const key = remote.origin;
         const now = Date.now();
         const cached = this.gitCliTokenCache.get(key);
-        if (cached !== undefined && cached.expiresAt > now)
-            return cached.result;
-        const profileDir = this.profileDirectory();
-        const configuredGh = profileDir === undefined ? undefined : githubCliExecutableFromPatch(profileDir);
-        const executable = findGhExecutable(undefined, configuredGh === undefined ? {} : { executable: configuredGh });
-        let result = executable === undefined ? {} : { token: ghCliTokenForHost(remote.hostname, { executable }) };
-        if (result.token === undefined) {
-            result = await onedevCliTokenForRemote(this.credentialsService(), remoteUrl, profileDir);
+        let ghToken = cached !== undefined && cached.expiresAt > now ? cached.ghToken : undefined;
+        if (cached === undefined || cached.expiresAt <= now) {
+            const profileDir = this.profileDirectory();
+            const configuredGh = profileDir === undefined ? undefined : githubCliExecutableFromPatch(profileDir);
+            const executable = findGhExecutable(undefined, configuredGh === undefined ? {} : { executable: configuredGh });
+            ghToken =
+                executable === undefined ? undefined : ghCliTokenForHost(remote.hostname, { executable });
+            this.gitCliTokenCache.set(key, {
+                expiresAt: now + (ghToken === undefined ? 15_000 : 60_000),
+                ghToken,
+            });
         }
-        if (result.unreadable === true)
-            return result;
-        this.gitCliTokenCache.set(key, {
-            expiresAt: now + (result.token === undefined ? 15_000 : 60_000),
-            result,
-        });
-        return result;
+        if (ghToken !== undefined)
+            return { token: ghToken };
+        // OneDev records can become unreadable between calls; re-read them instead of caching.
+        return await onedevCliTokenForRemote(this.credentialsService(), remoteUrl, this.profileDirectory());
     }
     async runtimeEnvironment(settingsOverride) {
         const settings = settingsOverride ?? this.activationSettings ?? this.workflowSettingsStore?.get().settings;

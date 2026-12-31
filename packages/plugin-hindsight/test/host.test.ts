@@ -724,6 +724,19 @@ describe('plugin-hindsight Host entry', () => {
         HINDSIGHT_API_LLM_API_KEY: 'dedicated-other',
       })
       expect((await raw.credentialStore.status('llm')).configured).toBe(true)
+      credentials.env.delete('HINDSIGHT_API_LLM_API_KEY')
+      const mixedCaseProvider = {
+        ...VALID_SETTINGS,
+        llm: { provider: 'DeepSeek', model: 'deepseek-chat' },
+      }
+      raw.workflowSettingsStore.saveStandalone(mixedCaseProvider)
+      expect(await raw.runtimeEnvironment(mixedCaseProvider)).toMatchObject({
+        HINDSIGHT_API_LLM_API_KEY: 'shared-dsh',
+      })
+      expect(await raw.credentialStore.status('llm')).toMatchObject({
+        configured: true,
+        source: 'dsh-deepseek',
+      })
     } finally {
       await controller.dispose()
       for (const dispose of disposers) dispose()
@@ -962,6 +975,64 @@ describe('plugin-hindsight Host entry', () => {
     } finally {
       await controller.dispose()
       for (const dispose of disposers) dispose()
+    }
+  })
+
+  it('re-reads OneDev credentials and fails closed for readiness and verify after an unreadable transition', async () => {
+    const root = tempDir()
+    const profile = tempDir()
+    let hits = 0
+    const server = createServer((_request, response) => {
+      hits += 1
+      response.writeHead(500)
+      response.end()
+    })
+    await new Promise<void>((resolvePromise) => server.listen(0, '127.0.0.1', resolvePromise))
+    const address = server.address()
+    const port = typeof address === 'object' && address !== null ? address.port : 0
+    const origin = `https://127.0.0.1:${port}`
+    const missingGh = join(profile, 'missing-gh.exe').replaceAll('\\', '\\\\')
+    writeFileSync(
+      join(profile, 'cordis.patch.yml'),
+      `- id: dsh-studio-github-cli\n  config:\n    executable: "${missingGh}"\n- id: dsh-studio-onedev-cli\n  config:\n    serverUrl: "${origin}/"\n`,
+      'utf8',
+    )
+    const { ctx, disposers, credentials } = fakeContext({ profileContext: { dir: profile } })
+    credentials.records.set('dsh-studio-onedev-cli/access-token', {
+      kind: 'api-key',
+      key: 'tod-token',
+    })
+    const controller = new HindsightHostController(ctx, {
+      dataDir: root,
+      gatewayPort: 0,
+      hindsightPort: 46_130,
+      autoStartRuntime: false,
+    })
+    await controller.prepare()
+    try {
+      const remoteUrl = `${origin}/remote.git`
+      const remoteSettings = {
+        ...VALID_SETTINGS,
+        remote: { url: remoteUrl, branch: 'main' },
+      }
+      const raw = controller as unknown as {
+        resolveGitCredential(url?: string): Promise<{ value?: string; unreadable?: boolean }>
+        probeLocalGitAccess(settings?: typeof VALID_SETTINGS): Promise<{ configured: boolean }>
+      }
+      expect((await raw.resolveGitCredential(remoteUrl)).value).toBe('tod-token')
+      expect((await raw.resolveGitCredential(remoteUrl)).value).toBe('tod-token')
+      credentials.unreadable.add('record:dsh-studio-onedev-cli/access-token')
+      expect(await raw.resolveGitCredential(remoteUrl)).toMatchObject({ unreadable: true })
+      expect((await raw.probeLocalGitAccess(remoteSettings)).configured).toBe(false)
+      expect(
+        await controller.workflow.verifyRepository({ url: remoteUrl, branch: 'main' }),
+      ).toMatchObject({ ok: false })
+      expect(hits).toBe(0)
+    } finally {
+      await controller.dispose()
+      for (const dispose of disposers) dispose()
+      server.closeAllConnections?.()
+      await new Promise<void>((resolvePromise) => server.close(() => resolvePromise()))
     }
   })
 

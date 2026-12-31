@@ -136,6 +136,7 @@ describe('Git CLI credential discovery', () => {
       'utf8',
     )
     expect(githubCliExecutableFromPatch(profile)).toBe(explicit)
+    expect(findGhExecutable({ PATH: bin, LOCALAPPDATA: '' }, { platform: 'win32' })).toBe(explicit)
     expect(
       findGhExecutable({ PATH: '', LOCALAPPDATA: '' }, { platform: 'win32', executable: explicit }),
     ).toBe(explicit)
