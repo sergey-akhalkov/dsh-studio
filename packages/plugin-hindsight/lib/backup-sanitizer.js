@@ -154,6 +154,7 @@ export const ERROR_JSON_KEYS = new Set([
     'reason',
     'code',
     'status',
+    'ok',
     'last_response_body',
 ]);
 const ALLOWLISTED_REDACTION_FILES = new Set([

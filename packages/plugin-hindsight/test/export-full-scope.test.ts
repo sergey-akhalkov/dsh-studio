@@ -677,6 +677,7 @@ describe('complete transfer backup and fail-closed sanitizer', () => {
             result_metadata: {
               last_status_code: 502,
               last_response_body: JSON.stringify({
+                ok: true,
                 secret: retiredBody,
                 message: 'upstream failed',
               }),
@@ -702,7 +703,7 @@ describe('complete transfer backup and fail-closed sanitizer', () => {
     expect(JSON.parse(String(ops[0]?.error_message))).toEqual({ message: 'provider failed' })
     expect(ops[0]?.result_metadata).toEqual({
       last_status_code: 502,
-      last_response_body: JSON.stringify({ message: 'upstream failed' }),
+      last_response_body: JSON.stringify({ ok: true, message: 'upstream failed' }),
     })
 
     await expect(
