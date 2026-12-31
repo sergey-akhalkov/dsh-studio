@@ -218,9 +218,25 @@ describe('Hindsight acceptance release gate', () => {
     )
   })
 
-  it('allows a blocked report only for an alpha release and ignores the old owner-requested trailer', () => {
+  it('allows a blocked report for alpha or an owner-requested interim rc, never stable or failed rc', () => {
     const commitVersion = (root: string, version: string): void => {
       writeFileSync(join(root, 'package.json'), JSON.stringify({ version }), 'utf8')
+    }
+    const commitRepo = (root: string, version: string, trailer?: string): void => {
+      writeFileSync(join(root, 'package.json'), JSON.stringify({ version }), 'utf8')
+      execFileSync('git', ['init', '--initial-branch=main'], { cwd: root, stdio: 'ignore' })
+      execFileSync('git', ['add', '.'], { cwd: root, stdio: 'ignore' })
+      const args = [
+        '-c',
+        'user.name=Acceptance Test',
+        '-c',
+        'user.email=acceptance@example.invalid',
+        'commit',
+        '-m',
+        `release: v${version}`,
+      ]
+      if (trailer !== undefined) args.push('-m', trailer)
+      execFileSync('git', args, { cwd: root, stdio: 'ignore' })
     }
     const blocked = { ...passReport(), result: 'blocked' }
 
@@ -236,44 +252,49 @@ describe('Hindsight acceptance release gate', () => {
 
     const rc = workspace()
     writeReport(rc, blocked)
-    commitVersion(rc, '11.1.0-rc.1')
+    commitRepo(rc, '11.1.0-rc.1')
     expect(verifyHindsightAcceptance(rc)).toMatchObject({ ok: false })
+
+    const rcWithOwnerException = workspace()
+    writeReport(rcWithOwnerException, blocked)
+    commitRepo(rcWithOwnerException, '11.1.0-rc.1', 'Hindsight-Interim-Release: owner-requested')
+    expect(verifyHindsightAcceptance(rcWithOwnerException)).toMatchObject({
+      ok: true,
+      interim: true,
+    })
+
+    const rcWithFailedReport = workspace()
+    writeReport(rcWithFailedReport, { ...passReport(), result: 'failed' })
+    commitRepo(rcWithFailedReport, '11.1.0-rc.2', 'Hindsight-Interim-Release: owner-requested')
+    expect(verifyHindsightAcceptance(rcWithFailedReport)).toMatchObject({ ok: false })
+
+    const rcWithBlockedButFailedSummary = workspace()
+    writeReport(rcWithBlockedButFailedSummary, {
+      ...passReport(),
+      result: 'blocked',
+      summary: { passed: 0, failed: 1, blocked: 0, total: 1 },
+    })
+    commitRepo(
+      rcWithBlockedButFailedSummary,
+      '11.1.0-rc.3',
+      'Hindsight-Interim-Release: owner-requested',
+    )
+    expect(verifyHindsightAcceptance(rcWithBlockedButFailedSummary)).toMatchObject({ ok: false })
 
     const stable = workspace()
     writeReport(stable, blocked)
-    commitVersion(stable, '11.1.0')
+    commitRepo(stable, '11.1.0', 'Hindsight-Interim-Release: owner-requested')
     expect(verifyHindsightAcceptance(stable)).toMatchObject({ ok: false })
 
-    const rcWithOldTrailer = workspace()
-    writeReport(rcWithOldTrailer, blocked)
-    writeFileSync(
-      join(rcWithOldTrailer, 'package.json'),
-      JSON.stringify({ version: '11.1.0-rc.2' }),
-      'utf8',
+    const malformedWithOwnerException = workspace()
+    writeReport(malformedWithOwnerException, '{broken')
+    commitRepo(
+      malformedWithOwnerException,
+      '11.1.0-rc.4',
+      'Hindsight-Interim-Release: owner-requested',
     )
-    execFileSync('git', ['init', '--initial-branch=main'], {
-      cwd: rcWithOldTrailer,
-      stdio: 'ignore',
-    })
-    execFileSync('git', ['add', '.'], { cwd: rcWithOldTrailer, stdio: 'ignore' })
-    execFileSync(
-      'git',
-      [
-        '-c',
-        'user.name=Acceptance Test',
-        '-c',
-        'user.email=acceptance@example.invalid',
-        'commit',
-        '-m',
-        'release: v11.1.0-rc.2',
-        '-m',
-        'Hindsight-Interim-Release: owner-requested',
-      ],
-      { cwd: rcWithOldTrailer, stdio: 'ignore' },
-    )
-    expect(verifyHindsightAcceptance(rcWithOldTrailer)).toMatchObject({ ok: false })
+    expect(verifyHindsightAcceptance(malformedWithOwnerException)).toMatchObject({ ok: false })
   })
-
   it('wires the gate before publication and before market generation', () => {
     const workflow = parse(
       readFileSync(

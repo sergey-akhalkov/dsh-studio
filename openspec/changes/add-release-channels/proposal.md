@@ -7,7 +7,7 @@ The repository treats every version bump as an owner-gated release, and its alwa
 ## What Changes
 
 - Add three release channels: `X.Y.Z-alpha.N` (optional agent-internal test builds used only when a deployed test is needed), `X.Y.Z-rc.N` (agent-released, fully verified final delivery; the agent's work ends at RC), and `X.Y.Z` (stable releases only on explicit owner request naming the source RC).
-- Enforce channel-specific gates: alpha skips affected-module Vitest and may publish with a blocked Hindsight acceptance report; RC and stable require the full affected-module gate and a passing Hindsight acceptance report.
+- Enforce channel-specific gates: alpha skips affected-module Vitest and may publish with a blocked Hindsight acceptance report; RC and stable require the full affected-module gate and a passing Hindsight acceptance report, except an explicit owner-requested interim RC trailer while Hindsight still uses the old flow may publish with a blocked report and is not an acceptance pass.
 - Gate stable promotion on the named published RC of the same base version, verify product-content equality against its tag by applying only the deterministic version transforms while preserving release notes and archive-only OpenSpec records, and exclude automatic DSH dependency updates.
 - Publish alpha/RC as prereleases and never close issues from them; alpha never satisfies delivery release, while a verified RC completes the agent's delivery work; issue closeout remains stable-only.
 - Keep alpha/RC in the market index for explicit testing installs, but make the installer choose only a stable version by default; prereleases require an explicit version or commit spec, including a local prerelease checkout.
@@ -24,7 +24,7 @@ None.
 ### Modified Capabilities
 
 - `daily-release`: define alpha/RC/stable release channels, channel-specific CI gates, prerelease publication, stable-only issue closeout, and the stable-from-RC promotion rule.
-- `hindsight-memory`: scope live acceptance to RC and stable releases; alpha test releases may publish with a blocked acceptance report.
+- `hindsight-memory`: scope live acceptance to RC and stable releases; alpha and owner-requested interim RC test releases may publish with a blocked report.
 - `portable-setup`: default installer and rerun update selection chooses stable versions; alpha/RC require an explicit version or commit spec.
 - `openspec-delivery-flow`: project release policy controls autonomous alpha/RC releases; stable release, PR merge, auto-merge, spec sync and archive remain owner-owned.
 - `working-contract-fallback`: external-publication guard applies outside the project's documented release flow; optional alpha and final RC releases under that flow are authorized.
