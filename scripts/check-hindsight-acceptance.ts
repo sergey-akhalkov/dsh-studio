@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -94,11 +95,47 @@ function acceptanceChannel(root: string): ReleaseChannel {
   }
 }
 
-/** Release gate: alpha test releases may publish with a blocked report; rc and stable stay blocked. */
+/**
+ * Owner-requested interim RC: explicit trailer plus an rc version allows
+ * publishing while Hindsight still uses the old flow. Stable, failed or
+ * malformed reports and unmarked rc commits stay blocked.
+ */
+export function isOwnerRequestedInterimRc(root = rootDir): boolean {
+  if (acceptanceChannel(root) !== 'rc') return false
+  try {
+    const message = execFileSync('git', ['show', '-s', '--format=%B', 'HEAD'], {
+      cwd: root,
+      encoding: 'utf8',
+    })
+    return /^Hindsight-Interim-Release:\s*owner-requested\s*$/imu.test(message)
+  } catch {
+    return false
+  }
+}
+
+function isBlockedReport(path: string): boolean {
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>
+    if (parsed.result !== 'blocked') return false
+    const summary = parsed.summary
+    if (typeof summary === 'object' && summary !== null && !Array.isArray(summary)) {
+      const failed = (summary as Record<string, unknown>).failed
+      if (typeof failed === 'number' && failed !== 0) return false
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Release gate: alpha test releases and owner-requested interim RCs may publish
+ * with a blocked report; stable and ordinary RC releases stay blocked.
+ */
 export function verifyHindsightAcceptance(root = rootDir): HindsightAcceptanceGateResult {
   const reports = hindsightAcceptanceReports(root)
+  const channel = acceptanceChannel(root)
   if (reports.length === 0) {
-    const channel = acceptanceChannel(root)
     if (channel === 'alpha') {
       return {
         ok: true,
@@ -115,12 +152,20 @@ export function verifyHindsightAcceptance(root = rootDir): HindsightAcceptanceGa
   for (const path of reports) {
     const problem = validateReport(path)
     if (problem !== undefined) {
-      if (acceptanceChannel(root) === 'alpha') {
+      if (channel === 'alpha') {
         return {
           ok: true,
           reports,
           interim: true,
           reason: `${path}: ${problem}; alpha test release`,
+        }
+      }
+      if (channel === 'rc' && isOwnerRequestedInterimRc(root) && isBlockedReport(path)) {
+        return {
+          ok: true,
+          reports,
+          interim: true,
+          reason: `${path}: ${problem}; owner-requested interim test RC`,
         }
       }
       return { ok: false, reports, reason: `${path}: ${problem}` }
@@ -139,9 +184,9 @@ function main(): number {
   }
   if (result.interim === true) {
     console.warn(
-      `check-hindsight-acceptance: INTERIM ALPHA ALLOWED (not an acceptance PASS): ${result.reason ?? 'blocked report'}`,
+      `check-hindsight-acceptance: INTERIM RELEASE ALLOWED (not an acceptance PASS): ${result.reason ?? 'blocked report'}`,
     )
-    console.log('check-hindsight-acceptance: interim alpha release permitted with a blocked report')
+    console.log('check-hindsight-acceptance: interim prerelease permitted with a blocked report')
     return 0
   }
   console.log(

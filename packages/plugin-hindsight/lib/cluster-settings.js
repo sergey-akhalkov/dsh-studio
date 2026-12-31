@@ -117,18 +117,26 @@ export class HindsightClusterSettings {
     async credentialStatus(entries, secretId) {
         const entry = entries.get(secretId);
         let storedValue;
+        let unreadable = false;
         try {
             storedValue = await this.options.secretValues?.readSecret(secretId);
         }
         catch {
             storedValue = undefined;
+            unreadable = true;
         }
         const descriptor = this.options.secrets.getSecretDescriptor?.(secretId);
         const state = entry?.state === 'non-exportable'
             ? 'non-exportable'
-            : storedValue !== undefined && storedValue !== ''
-                ? 'ready'
-                : (entry?.state ?? 'missing');
+            : unreadable
+                ? 'unreadable'
+                : storedValue !== undefined
+                    ? storedValue !== ''
+                        ? 'ready'
+                        : 'unreadable'
+                    : this.options.secretValues !== undefined && entry?.state === 'ready'
+                        ? 'missing'
+                        : (entry?.state ?? 'missing');
         return {
             configured: state === 'ready',
             required: true,
@@ -235,8 +243,8 @@ export class HindsightClusterSettings {
         const entryMap = new Map(readiness.entries.map((entry) => [entry.secretId, entry]));
         const llm = await this.credentialStatus(entryMap, HINDSIGHT_SECRET_IDS.llmApiKey);
         let llmStatus = llm;
-        if (!llm.configured) {
-            const localLlm = await this.options.localLlmAccess?.();
+        if (!llm.configured && llm.state !== 'unreadable') {
+            const localLlm = await this.options.localLlmAccess?.(settingsView.settings);
             if (localLlm?.configured === true) {
                 llmStatus = {
                     configured: true,
@@ -249,7 +257,7 @@ export class HindsightClusterSettings {
         }
         const git = await this.credentialStatus(entryMap, HINDSIGHT_SECRET_IDS.gitAccessToken);
         let gitStatus = git;
-        if (!git.configured) {
+        if (!git.configured && git.state !== 'unreadable') {
             const localGit = await this.options.localGitAccess?.(input.remoteOverride);
             if (localGit?.configured === true) {
                 gitStatus = {

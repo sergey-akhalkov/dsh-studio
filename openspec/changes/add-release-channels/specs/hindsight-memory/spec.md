@@ -4,7 +4,7 @@
 
 ### Requirement: Live verification before release
 
-Before an RC or stable publication, the owner acceptance SHALL pass against the release candidate in an isolated profile: a health check, a first session that stores a fact, a fresh session that recalls it, diagnostics naming the local endpoint, and a row-disable check for tools and injection. Alpha test releases MAY publish with a blocked acceptance report. Automated repository checks MUST NOT require a running Hindsight server or an LLM key.
+Before RC or stable publication, acceptance SHALL pass against the candidate in an isolated profile: health check, fact retain/recall in a fresh session, local-endpoint diagnostics, and row-disable for tools and injection. Alpha and owner-requested interim RCs carrying `Hindsight-Interim-Release: owner-requested` (while Hindsight uses old flow) MAY publish with a blocked report and are not acceptance passes; stable requires pass. Automated checks MUST NOT require a Hindsight server or LLM key.
 
 #### Scenario: Owner acceptance
 
@@ -13,8 +13,13 @@ Before an RC or stable publication, the owner acceptance SHALL pass against the 
 
 #### Scenario: Failed candidate blocks publication
 
-- **WHEN** the release-candidate acceptance fails
+- **WHEN** the release-candidate acceptance returns a failed or malformed report
 - **THEN** no RC or stable tag is pushed and no new RC or stable market version is published, while an alpha test release MAY publish with the blocked report
+
+#### Scenario: Owner-requested interim RC with blocked acceptance
+
+- **WHEN** an owner-requested interim RC carries `Hindsight-Interim-Release: owner-requested` and the report result is blocked without failed checks
+- **THEN** the interim RC MAY publish as a prerelease, is not treated as accepted, and stable still requires passing live acceptance
 
 #### Scenario: Alpha test release with blocked acceptance
 

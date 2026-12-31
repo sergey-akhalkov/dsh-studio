@@ -12,7 +12,7 @@ The approved outcome is the three-channel policy in `proposal.md`: agent-owned a
 
 - One strict channel classifier used by preparation, CI, acceptance gating and workflow publication.
 - Alpha is an optional internal agent test channel: static gate, skipped affected-module Vitest, blocked Hindsight acceptance allowed; it is used only when a deployed test build is needed.
-- RC is the agent's final delivery release: full affected-module gate, passing Hindsight acceptance; the agent's work ends there.
+- RC is the agent's final delivery release: full affected-module gate, normally passing Hindsight acceptance; while Hindsight uses the old flow, an owner-requested interim RC commit carrying the explicit trailer may publish with a blocked report; the agent's work ends there.
 - Stable is owner-requested, preserves the RC's product content and is published as the normal release.
 - Installer default and market latest stay stable; prereleases require explicit selection.
 - Alpha and RC never close issues; alpha never satisfies OpenSpec delivery release, while a verified RC completes agent delivery and satisfies it.
@@ -51,7 +51,7 @@ The approved outcome is the three-channel policy in `proposal.md`: agent-owned a
 
    Alternative considered: always run full tests for alpha too. Rejected because alpha exists to publish a testable build while work is unfinished; static gates still catch build, type, lint, generation and repo drift.
 
-3. **Hindsight gate is channel-aware.** `scripts/check-hindsight-acceptance.ts` reads the checked-out `package.json` version. A blocked/invalid/missing acceptance report passes only when the channel is alpha, returning `{ ok: true, interim: true }` so callers still report "not an acceptance PASS". RC and stable return `{ ok: false }`. `isOwnerInterimRc` and the `Hindsight-Interim-Release: owner-requested` trailer are removed. `generate-market.ts` inherits the same behavior because it calls `verifyHindsightAcceptance()`. Tests cover alpha blocked, RC blocked, stable blocked, and that the old trailer no longer changes any result.
+3. **Hindsight gate is channel-aware.** `scripts/check-hindsight-acceptance.ts` reads the checked-out `package.json` version. Alpha may publish with a blocked/invalid/missing report, returning `{ ok: true, interim: true }` so callers still report "not an acceptance PASS". RC and stable normally require a passing report; while Hindsight uses the old flow, an explicit owner-requested interim RC commit carrying `Hindsight-Interim-Release: owner-requested` may publish with a blocked report (failed checks stay blocked) and is not an acceptance pass. Stable, unmarked RC and failed/malformed RC reports stay blocked. `generate-market.ts` inherits the same behavior because it calls `verifyHindsightAcceptance()`. Tests cover alpha blocked, RC blocked with and without the owner-requested trailer, failed/blocked-summary RC with trailer, stable blocked, and malformed RC with trailer.
 
    Alternative considered: keep an owner trailer bypass for RC. Rejected because RC now means fully verified candidate.
 
@@ -82,7 +82,7 @@ The approved outcome is the three-channel policy in `proposal.md`: agent-owned a
 - [Preparation fails after writing versions] → transitions use committed HEAD as the source and the same command is idempotently retryable; no reset or stash is performed.
 - [Alpha visible in market index] → default installer filters stable; prerelease installs are explicit only; market UI filtering is not changed or verified here.
 - [Legacy `-rc141` rejected by new validation] → allowed only as history; migration target `11.1.0-alpha.1` is a higher base; existing tags remain valid.
-- [Old owner-requested trailer tests] → remove/replace `scripts/test/hindsight-acceptance-gate.test.ts` expectations and update release task text; CI no longer accepts an owner trailer bypass.
+- [Owner-requested interim RC exception] → the trailer bypasses only a blocked report for an explicit RC while Hindsight uses the old flow; failed checks and stable stay blocked; tests in `hindsight-acceptance-gate.test.ts` cover it. Remove when Hindsight migrates to the new flow.
 - [Guidance is packaged for other projects] → wording defers to each project's policy and grants nothing where no policy exists.
 - [Workflow closeout status on skipped jobs] → close-issues job is conditionally skipped for prerelease; test that no `dsh-studio/closeout` status is recorded.
 - [Installer fixture drift] → update `scripts/validate-installer.ts` prerelease cases and run the validator.
@@ -101,7 +101,7 @@ The approved outcome is the three-channel policy in `proposal.md`: agent-owned a
 - Narrow tests: `scripts/test/release-channel.test.ts` (or extended `release-test-policy.test.ts`), `scripts/test/release-prepare.test.ts`, `scripts/test/release-workflow.test.ts`, `scripts/test/hindsight-acceptance-gate.test.ts`, `packages/plugin-openspec/test/rulebook.test.ts`, `skill-provider.test.ts`, `budget.test.ts`, `packages/plugin-working-principles/test/prompt.test.ts`, `budget.test.ts`.
 - Static and generated checks: `pnpm gen`, `pnpm build`, `pnpm gen:check`, `pnpm validate:repo`.
 - Installer validator: `pnpm validate:installer` for default stable selection and explicit prerelease pin.
-- Behavior scenarios: alpha with blocked acceptance passes; RC/stable with blocked acceptance fail; alpha skips affected Vitest and RC/stable run it; stable requires same-base RC; stable starts a higher base at rc.1 or alpha.1; an RC defect fix may go to the next rc without alpha; prerelease GitHub Release is marked prerelease; alpha/RC close no issues; installer default chooses stable.
+- Behavior scenarios: alpha with blocked acceptance passes; RC with blocked acceptance fails unless the commit carries the explicit owner-requested interim trailer; stable with blocked acceptance fails; alpha skips affected Vitest and RC/stable run it; stable requires same-base RC; stable starts a higher base at rc.1 or alpha.1; an RC defect fix may go to the next rc without alpha; prerelease GitHub Release is marked prerelease; alpha/RC close no issues; installer default chooses stable.
 - Stable recovery scenarios: `workflow_dispatch` for `publish`, `release` and `close-issues` emits `channel=stable` and still closes eligible issues once.
 - Stable promotion scenarios: missing or different RC refused; changed product source refused; changed DSH pin refused; deterministic version-transform-only stable bump accepted; every transition-table row accepted or refused as specified.
 - Retry scenarios: stable generator failure then same-`--from-rc` retry succeeds; stable gate failure then retry succeeds; changed vendored runtime or unrelated lockfile content between attempts refuses; unrelated working-tree file preserved; a different working-tree version refuses without writes.

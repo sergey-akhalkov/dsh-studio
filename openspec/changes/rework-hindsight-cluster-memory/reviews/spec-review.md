@@ -2,12 +2,12 @@
 
 - **Change**: `rework-hindsight-cluster-memory`
 - **Plan author**: `lead`
-- **Verdict**: PASS
-- **Reviewer**: spec-reviewer-hindsight-r7
-- **Session**: spec-reviewer-hindsight-r7
-- **Latest verdict**: PASS (round 7)
-- **Reviewed commit**: 76d8390164dca2de455b16a55071027d934325f8
-- **Current status**: Plan review PASS recorded; implementation has not started
+- **Verdict**: PASS (round 10); round 7 PASS is historical only
+- **Reviewer**: spec-reviewer-r10 (latest round); earlier `spec-reviewer-hindsight-r7`
+- **Session**: spec-reviewer-r10 (latest round)
+- **Latest verdict**: PASS (round 10)
+- **Reviewed commit**: 82ebdf24937be8649b3721b17efcf30e73859ef9 (rebased equivalent of `bf0938446` after target-branch refresh; plan inputs identical)
+- **Current status**: Round 7 PASS is historical for `76d8390164dca2de455b16a55071027d934325f8` only. The plan changed after the owner-requested credential-reuse amendment and main release-channel update; **round 8 returned FINDINGS** at `cdbc0814d` and **round 9 returned FINDINGS** at `8c5d65289`; both were repaired, and **round 10 returned PASS** at `bf0938446`. Implementation of task 2.17 and its lane review remain pending, and no implementation or live acceptance PASS is claimed.
 
 ## Round 1 — reviewer `spec-reviewer-hindsight`, commit `f245ed554`
 
@@ -78,6 +78,37 @@ Fresh read-only `subagent_codex` session; scope: full current plan at `76d839016
 - Verified `design/approved/index.html` SHA-256 matches the recorded approval hash and that captures and verification record (`19/19` checks) are present.
 - Static read-only plan review only: reviewer made no file changes and ran no installs, builds, servers, or tests. This is **not implementation approval**; real runtime acceptance and final visual verification remain required implementation tasks.
 
+## Round 8 — reviewer `plan-reviewer-r8`, commit `cdbc0814d`
+
+Fresh read-only `subagent_codex` session; scope: current full plan, revised credential-reuse requirement/design, credential-reuse implementation diff/tests, and release-channel alignment. Verdict: **FINDINGS**.
+
+### Blocking findings
+
+1. **P1 — LLM credential precedence differed between readiness and runtime.** Readiness preferred a delivered cluster secret while the runtime resolved the dedicated local key first; the plan must define one shared precedence, fail closed on unreadable credentials instead of falling through, and verify that a newly delivered revision overrides a node-local key at the next resolution without restart.
+2. **P1 — DeepSeek fallback was not gated on the DeepSeek provider.** Arbitrary `llm.provider` was allowed, so a DSH DeepSeek key could be handed to another provider and the UI could report Configured; eligibility must be identical in readiness, UI and runtime with a negative scenario for other providers.
+3. **P2 — OneDev reuse contract was wider than discovery.** The spec promised reuse of the configured OneDev CLI token, while discovery covers only the profile `cordis.patch.yml` server URL plus the plugin-owned DSH credentials record, not `tod-config`; scope must be narrowed consistently or discovery extended.
+4. **P2 — Acceptance gate wording contradicted alpha release policy.** The plan forbids any publication/tag with a blocked acceptance report, while current `AGENTS.md` and `scripts/check-hindsight-acceptance.ts` allow an alpha interim prerelease with a blocked report; RC/stable remain blocked.
+5. **P2 — The amendment lacked task and conformance traceability.** `tasks.md` and `reviews/conformance.md` must cover the reuse paths, precedence/rotation/unreadable/provider-negative checks, and state which checks are automated versus part of live acceptance.
+
+Round 7 PASS is historical only for `76d8390164dca2de455b16a55071027d934325f8` and cannot be transferred to the changed plan.
+## Round 9 — reviewer `spec-reviewer-r9`, commit `8c5d65289`
+
+Fresh read-only `subagent_codex` session; scope: revised plan after round 8. Verdict: **FINDINGS**.
+
+### Blocking finding
+
+1. **P2 — The combined negative scenario forbade valid readiness with another provider and mixed LLM/Git failures.** The single scenario said any non-`deepseek` provider *or* an unreadable stored/delivered credential always requires LLM readiness missing, so a non-DeepSeek provider with a valid dedicated/delivered LLM credential would be rejected and an unreadable Git token would wrongly mark LLM readiness missing. Repair: split into independent scenarios — ineligible provider without a dedicated/delivered LLM key must not use the DSH DeepSeek key; an eligible provider keeps a readable dedicated/delivered credential; an unreadable selected LLM or Git source fails closed for its own field independently. Task 2.17 matrix and conformance updated accordingly.
+
+Round-8 findings #1, #3, #4 and #5 were accepted as repaired in the plan; #2 was repaired except for this scenario wording. Round 7 PASS remains historical for its commit only.
+## Round 10 — reviewer `spec-reviewer-r10`, commit `bf0938446`
+
+Fresh read-only `subagent_codex` session; scope: amended plan after round 9 repairs. Verdict: **PASS**.
+
+- No blocking findings remain. The split scenarios (ineligible provider, eligible provider with a dedicated credential, per-field unreadable credential) match the shared LLM precedence, preserve dedicated credentials for other providers, and handle LLM/Git failures independently.
+- Task 2.17 covers the same credential resolution for readiness and runtime, rotation, provider change, delivered-secret removal, unreadable sources, and the no-replication rule. OneDev explicitly excludes `tod-config`; standalone/cluster boundaries, secret handling, owner approval and alpha/RC/stable acceptance gates are consistent.
+- Non-blocking editorial notes: replace `both new scenarios` in task 2.17 with wording covering all credential-reuse scenarios, and mark historical PASS/unconditional-exit-1 statements in conformance as historical. These do not block the plan.
+
+This PASS approves the plan contract only, not implementation or live acceptance. Tasks 2.17–2.18 and final delivery checks remain open.
 ## Current status
 
-**PASS** recorded by the independent round 7 reviewer against commit `76d8390164dca2de455b16a55071027d934325f8`. No implementation approval is claimed. This review-record-only update does not stale the plan PASS.
+**PASS (round 10)** against `bf0938446253d54163f158339817744d67b88841` (rebased as `82ebdf24937be8649b3721b17efcf30e73859ef9` with identical plan inputs). Round 7 PASS remains historical for `76d8390164dca2de455b16a55071027d934325f8` only. This approves the amended plan only; task 2.17 implementation, task 2.18 fresh lane review, final conformance, real acceptance and tasks 5.5–5.8 remain open and no implementation/acceptance PASS is claimed.

@@ -13,6 +13,11 @@ export interface GhTokenRunResult {
 
 export type GhTokenRunner = (executable: string, args: readonly string[]) => GhTokenRunResult
 
+export interface GitCliCredentialResult {
+  readonly token?: string
+  readonly unreadable?: boolean
+}
+
 function defaultRunGh(executable: string, args: readonly string[]): GhTokenRunResult {
   const result = spawnSync(executable, [...args], {
     encoding: 'utf8',
@@ -23,9 +28,33 @@ function defaultRunGh(executable: string, args: readonly string[]): GhTokenRunRe
   return { status: result.status, stdout: result.stdout ?? '' }
 }
 
-export function findGhExecutable(env: NodeJS.ProcessEnv = process.env): string | undefined {
-  const delimiter = process.platform === 'win32' ? ';' : ':'
-  const names = process.platform === 'win32' ? ['gh.exe', 'gh.cmd'] : ['gh']
+export function findGhExecutable(
+  env: NodeJS.ProcessEnv = process.env,
+  options: { readonly platform?: NodeJS.Platform; readonly executable?: string } = {},
+): string | undefined {
+  const platform = options.platform ?? process.platform
+  const delimiter = platform === 'win32' ? ';' : ':'
+  const names = platform === 'win32' ? ['gh.exe', 'gh.cmd'] : ['gh']
+  if (options.executable !== undefined && options.executable.trim() !== '') {
+    const configured = options.executable.trim()
+    const hasPath =
+      configured.includes('/') ||
+      configured.includes('\\') ||
+      (platform === 'win32' && /^[A-Za-z]:/u.test(configured))
+    if (hasPath) return existsSync(configured) ? configured : undefined
+    const configuredNames =
+      platform === 'win32' && !/\.(?:exe|cmd|bat)$/iu.test(configured)
+        ? [`${configured}.exe`, `${configured}.cmd`, configured]
+        : [configured]
+    for (const directory of (env.PATH ?? '').split(delimiter)) {
+      if (directory === '') continue
+      for (const name of configuredNames) {
+        const candidate = join(directory, name)
+        if (existsSync(candidate)) return candidate
+      }
+    }
+    return undefined
+  }
   for (const directory of (env.PATH ?? '').split(delimiter)) {
     if (directory === '') continue
     for (const name of names) {
@@ -33,7 +62,7 @@ export function findGhExecutable(env: NodeJS.ProcessEnv = process.env): string |
       if (existsSync(candidate)) return candidate
     }
   }
-  if (process.platform === 'win32' && env.LOCALAPPDATA !== undefined) {
+  if (platform === 'win32' && env.LOCALAPPDATA !== undefined) {
     const base = join(env.LOCALAPPDATA, 'dsh-studio', 'github-cli')
     const root = join(base, 'versions')
     let activeVersion: string | undefined
@@ -79,53 +108,83 @@ export function ghCliTokenForHost(
 
 function unquote(value: string): string {
   const trimmed = value.trim()
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed)
+      if (typeof parsed === 'string') return parsed
+    } catch {
+      // Fall back to stripping the quotes when the scalar uses non-JSON YAML escapes.
+    }
     return trimmed.slice(1, -1)
+  }
+  if (trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1).replaceAll("''", "'")
   }
   return trimmed
 }
 
-/** Read the owner-saved OneDev server URL from the profile's top-level patch rows. */
-export function onedevServerUrlFromPatch(profileDir: string): string | undefined {
+function profilePatchValue(profileDir: string, rowId: string, key: string): string | undefined {
   let text: string
   try {
     text = readFileSync(join(profileDir, 'cordis.patch.yml'), 'utf8')
   } catch {
     return undefined
   }
+  const keyPattern = new RegExp(`^\\s+${key}:\\s*(.+?)\\s*$`, 'u')
   let inRow = false
   for (const line of text.split(/\r?\n/u)) {
-    if (/^-\s+id:\s*['"]?dsh-studio-onedev-cli['"]?\s*$/u.test(line)) {
+    const row = /^-\s+id:\s*(.+?)\s*$/u.exec(line)
+    if (row !== null && unquote(row[1] ?? '') === rowId) {
       inRow = true
       continue
     }
     if (inRow && /^-\s/u.test(line)) break
     if (!inRow) continue
-    const match = /^\s+serverUrl:\s*(.+?)\s*$/u.exec(line)
+    const match = keyPattern.exec(line)
     if (match !== null) return unquote(match[1] ?? '')
   }
   return undefined
+}
+
+/** Read the owner-saved OneDev server URL from the profile's top-level patch rows. */
+export function onedevServerUrlFromPatch(profileDir: string): string | undefined {
+  return profilePatchValue(profileDir, 'dsh-studio-onedev-cli', 'serverUrl')
+}
+
+/** Read the owner-configured GitHub CLI executable from the profile patch rows. */
+export function githubCliExecutableFromPatch(profileDir: string): string | undefined {
+  return profilePatchValue(profileDir, 'dsh-studio-github-cli', 'executable')
 }
 
 export async function onedevCliTokenForRemote(
   credentials: DshHindsightCredentialsLike | undefined,
   remoteUrl: string,
   profileDir: string | undefined,
-): Promise<string | undefined> {
+): Promise<GitCliCredentialResult> {
+  let remote: URL
   try {
-    const remote = new URL(remoteUrl)
-    if (remote.protocol !== 'https:' && remote.protocol !== 'http:') return undefined
-    const serverUrl = profileDir === undefined ? undefined : onedevServerUrlFromPatch(profileDir)
-    if (serverUrl === undefined) return undefined
-    if (new URL(serverUrl).origin !== remote.origin) return undefined
-    const record = await credentials?.readRecord?.(ONEDEV_TOKEN_RECORD)
-    if (record?.kind !== 'api-key' || typeof record.key !== 'string') return undefined
-    const token = record.key.trim()
-    return token === '' ? undefined : token
+    remote = new URL(remoteUrl)
   } catch {
-    return undefined
+    return {}
   }
+  if (remote.protocol !== 'https:' && remote.protocol !== 'http:') return {}
+  const serverUrl = profileDir === undefined ? undefined : onedevServerUrlFromPatch(profileDir)
+  if (serverUrl === undefined) return {}
+  try {
+    if (new URL(serverUrl).origin !== remote.origin) return {}
+  } catch {
+    return {}
+  }
+  let record:
+    | Awaited<ReturnType<NonNullable<DshHindsightCredentialsLike['readRecord']>>>
+    | undefined
+  try {
+    record = await credentials?.readRecord?.(ONEDEV_TOKEN_RECORD)
+  } catch {
+    return { unreadable: true }
+  }
+  if (record === undefined) return {}
+  if (record.kind !== 'api-key' || typeof record.key !== 'string') return { unreadable: true }
+  const token = record.key.trim()
+  return token === '' ? { unreadable: true } : { token }
 }

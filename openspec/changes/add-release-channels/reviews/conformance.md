@@ -38,7 +38,8 @@ Implementation commit under review: `6bf9a6dbe` (plus lane commits `7b5b46aff`, 
 | Owner-requested stable release — Non-archive OpenSpec change refused | `release-prepare.ts` rejects edits outside the archive-only boundary; `release-prepare.test.ts` "refuses non-archive OpenSpec changes merged after the source rc". |
 | Owner-requested stable release — Normal regeneration accepted | `release-prepare.test.ts` "accepts normal stable regeneration with only version transforms and release notes". |
 | Channel-specific release gates — Alpha with blocked acceptance | `scripts/check-hindsight-acceptance.ts` alpha interim branch; `scripts/test/hindsight-acceptance-gate.test.ts` blocked/malformed alpha and missing-report tests. |
-| Channel-specific release gates — RC requires full verification | `scripts/check-hindsight-acceptance.ts` RC refusal; `scripts/release-prepare.ts` RC full gate; `hindsight-acceptance-gate.test.ts` blocked RC; `release-test-policy.test.ts` RC skip_tests false. |
+| Channel-specific release gates — RC without interim exception refuses blocked acceptance | `scripts/check-hindsight-acceptance.ts` RC refusal unless the commit carries `Hindsight-Interim-Release: owner-requested`; `scripts/release-prepare.ts` RC full gate; `hindsight-acceptance-gate.test.ts` blocked RC; `release-test-policy.test.ts` RC skip_tests false. |
+| Channel-specific release gates — Owner-requested interim RC with blocked acceptance | `scripts/check-hindsight-acceptance.ts` owner-requested interim RC branch with blocked-report check; `hindsight-acceptance-gate.test.ts` trailer allowed for blocked RC, refused for failed/malformed report or stable. |
 | Channel-specific release gates — Stable requires full verification | `scripts/check-hindsight-acceptance.ts` stable refusal; `scripts/release-prepare.ts` stable full gate with `DSH_SKIP_UPDATE=1`; tests in `release-prepare.test.ts` and `hindsight-acceptance-gate.test.ts`. |
 | Prerelease publication status — Alpha or RC GitHub Release | `.github/workflows/release.yml` `--prerelease` selection for alpha/RC; `scripts/test/release-workflow.test.ts` assertions on `CHANNEL` and `PRERELEASE`. |
 | Prerelease publication status — Stable GitHub Release | `.github/workflows/release.yml` normal latest-eligible path; `release-workflow.test.ts` normal release assertions. |
@@ -54,7 +55,7 @@ Implementation commit under review: `6bf9a6dbe` (plus lane commits `7b5b46aff`, 
 | Requirement / scenario | Implementation and check evidence |
 | --- | --- |
 | Live verification before release — Owner acceptance | Existing acceptance checks in `scripts/check-hindsight-acceptance.ts` pass-report path; `hindsight-acceptance-gate.test.ts` accepts real pass report. |
-| Live verification before release — Failed candidate blocks publication | RC/stable refusal in `check-hindsight-acceptance.ts`; `hindsight-acceptance-gate.test.ts` blocked RC/stable and missing-report tests. |
+| Live verification before release — Failed candidate blocks publication | RC/stable refusal in `check-hindsight-acceptance.ts`; `hindsight-acceptance-gate.test.ts` failed/malformed RC/stable and missing-report tests; owner-requested interim RC only allows blocked reports. |
 | Live verification before release — Alpha test release with blocked acceptance | Alpha interim return in `check-hindsight-acceptance.ts`; `hindsight-acceptance-gate.test.ts` alpha blocked, malformed and missing tests. |
 | Live verification before release — Checks without a server | Existing unit tests remain passing; `hindsight-acceptance-gate.test.ts` validates reports without a server. |
 | Exact upstream pin and update path — Pinned installation | No change to exact-pin behavior; existing repository validation and tests remain untouched. |

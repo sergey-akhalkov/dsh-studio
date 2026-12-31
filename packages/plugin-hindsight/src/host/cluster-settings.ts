@@ -117,7 +117,7 @@ export interface HindsightCredentialStatus {
   readonly source: 'cluster' | 'local-helper' | 'dsh-deepseek' | 'local' | 'missing'
   readonly revision?: number
   readonly digest?: string
-  readonly state: 'ready' | 'missing' | 'non-exportable'
+  readonly state: 'ready' | 'missing' | 'non-exportable' | 'unreadable'
 }
 
 export interface HindsightWebhookDeliveryDiagnostic {
@@ -166,7 +166,9 @@ export interface HindsightClusterSettingsOptions {
     readonly url: string
     readonly branch: string
   }) => Promise<LocalGitAccess> | LocalGitAccess
-  readonly localLlmAccess?: () => Promise<LocalLlmAccess> | LocalLlmAccess
+  readonly localLlmAccess?: (
+    settings?: HindsightSettingsV1,
+  ) => Promise<LocalLlmAccess> | LocalLlmAccess
   readonly runtimeReady?: () => Promise<boolean> | boolean
   readonly repositoryReady?: () => Promise<
     { readonly ok: boolean; readonly reason?: string } | boolean
@@ -291,18 +293,26 @@ export class HindsightClusterSettings {
   ): Promise<HindsightCredentialStatus> {
     const entry = entries.get(secretId)
     let storedValue: string | undefined
+    let unreadable = false
     try {
       storedValue = await this.options.secretValues?.readSecret(secretId)
     } catch {
       storedValue = undefined
+      unreadable = true
     }
     const descriptor = this.options.secrets.getSecretDescriptor?.(secretId)
     const state: HindsightCredentialStatus['state'] =
       entry?.state === 'non-exportable'
         ? 'non-exportable'
-        : storedValue !== undefined && storedValue !== ''
-          ? 'ready'
-          : (entry?.state ?? 'missing')
+        : unreadable
+          ? 'unreadable'
+          : storedValue !== undefined
+            ? storedValue !== ''
+              ? 'ready'
+              : 'unreadable'
+            : this.options.secretValues !== undefined && entry?.state === 'ready'
+              ? 'missing'
+              : (entry?.state ?? 'missing')
     return {
       configured: state === 'ready',
       required: true,
@@ -426,8 +436,8 @@ export class HindsightClusterSettings {
     const entryMap = new Map(readiness.entries.map((entry) => [entry.secretId, entry]))
     const llm = await this.credentialStatus(entryMap, HINDSIGHT_SECRET_IDS.llmApiKey)
     let llmStatus = llm
-    if (!llm.configured) {
-      const localLlm = await this.options.localLlmAccess?.()
+    if (!llm.configured && llm.state !== 'unreadable') {
+      const localLlm = await this.options.localLlmAccess?.(settingsView.settings)
       if (localLlm?.configured === true) {
         llmStatus = {
           configured: true,
@@ -440,7 +450,7 @@ export class HindsightClusterSettings {
     }
     const git = await this.credentialStatus(entryMap, HINDSIGHT_SECRET_IDS.gitAccessToken)
     let gitStatus = git
-    if (!git.configured) {
+    if (!git.configured && git.state !== 'unreadable') {
       const localGit = await this.options.localGitAccess?.(input.remoteOverride)
       if (localGit?.configured === true) {
         gitStatus = {
