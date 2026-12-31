@@ -234,6 +234,7 @@ describe('integrated Hindsight settings journey', () => {
     expect(view.text()).toContain('Owner confirmed. Starting memory…')
     expect(view.text()).toContain('First start can take several minutes')
     expect(view.text()).not.toContain('This request expires after two minutes.')
+    expect(view.text()).not.toContain('Open verification page')
     expect(view.button('Cancel approval').props.disabled as boolean).toBe(true)
     await store.refreshOwner()
     expect(h.credentials.writes.length).toBe(llmAttempts + 1)
