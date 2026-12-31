@@ -597,7 +597,12 @@ describe('openspec plugin skills', () => {
     expect(text).not.toContain('human-owned')
     expect(text).toContain('Confirmed milestones/Done-Done')
     expect(text).toContain("project's documented release policy")
-    expect(text).toContain('do not count as delivery release')
+    expect(text).toContain(
+      "alpha releases under the project's documented release policy are optional internal test builds and do not count as delivery release",
+    )
+    expect(text).toContain(
+      "a verified RC release completes the agent's delivery work and counts as the delivery release",
+    )
   })
 
   it('keeps archive completion guidance within budget and owns the archive rules', () => {
@@ -622,6 +627,9 @@ describe('openspec plugin skills', () => {
     expect(text).toContain('resume')
     expect(text).toContain('reopen')
     expect(text).toContain("project's documented release policy")
+    expect(text).toContain(
+      "a verified RC release under that policy completes the agent's delivery work and counts as this confirmed release",
+    )
     expect(text).toContain('owner-requested stable releases remain owner-owned')
   })
 

@@ -6,13 +6,13 @@ The repository treats every version bump as an owner-gated release, and its alwa
 
 ## What Changes
 
-- Add three release channels: `X.Y.Z-alpha.N` (agent-released test builds), `X.Y.Z-rc.N` (agent-released, fully verified stable candidates), and `X.Y.Z` (stable releases only on explicit owner request naming the source RC).
+- Add three release channels: `X.Y.Z-alpha.N` (optional agent-internal test builds used only when a deployed test is needed), `X.Y.Z-rc.N` (agent-released, fully verified final delivery; the agent's work ends at RC), and `X.Y.Z` (stable releases only on explicit owner request naming the source RC).
 - Enforce channel-specific gates: alpha skips affected-module Vitest and may publish with a blocked Hindsight acceptance report; RC and stable require the full affected-module gate and a passing Hindsight acceptance report.
-- Gate stable promotion on the named published RC of the same base version, verify product-content equality against its tag by applying only the deterministic version transforms, and exclude automatic DSH dependency updates.
-- Publish alpha/RC as prereleases and never close issues or mark an OpenSpec change released from them; issue closeout and delivery milestones remain stable-only.
+- Gate stable promotion on the named published RC of the same base version, verify product-content equality against its tag by applying only the deterministic version transforms while preserving release notes and archive-only OpenSpec records, and exclude automatic DSH dependency updates.
+- Publish alpha/RC as prereleases and never close issues from them; alpha never satisfies delivery release, while a verified RC completes the agent's delivery work; issue closeout remains stable-only.
 - Keep alpha/RC in the market index for explicit testing installs, but make the installer choose only a stable version by default; prereleases require an explicit version or commit spec, including a local prerelease checkout.
 - Make release preparation retry-safe after a generator or gate failure without resetting unrelated working-tree changes.
-- Replace the unconditional "never release/direct-push" wording in packaged OpenSpec guidance and the fallback contract with a reference to the project's documented release-channel policy. PR merge, auto-merge, spec sync and archive stay owner-owned.
+- Replace the unconditional "never release/direct-push" wording in packaged OpenSpec guidance and the fallback contract with a reference to the project's documented release-channel policy: alpha is optional internal testing, a verified RC ends agent delivery, stable stays owner-requested. PR merge, auto-merge, spec sync and archive stay owner-owned.
 - Make `11.1.0-alpha.1` the first release under the new format; legacy `v11.0.0-rc*` tags remain unchanged history.
 
 ## Capabilities
@@ -27,7 +27,7 @@ None.
 - `hindsight-memory`: scope live acceptance to RC and stable releases; alpha test releases may publish with a blocked acceptance report.
 - `portable-setup`: default installer and rerun update selection chooses stable versions; alpha/RC require an explicit version or commit spec.
 - `openspec-delivery-flow`: project release policy controls autonomous alpha/RC releases; stable release, PR merge, auto-merge, spec sync and archive remain owner-owned.
-- `working-contract-fallback`: external-publication guard applies outside the project's documented release flow; routine alpha/RC releases under that flow are authorized.
+- `working-contract-fallback`: external-publication guard applies outside the project's documented release flow; optional alpha and final RC releases under that flow are authorized.
 
 ## Impact
 

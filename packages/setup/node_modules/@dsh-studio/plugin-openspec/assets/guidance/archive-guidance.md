@@ -1,6 +1,6 @@
 ## OpenSpec archive completion guidance (dsh-studio)
 
-Applies only to `openspec-archive-change`. The owner's `/openspec-archive-change <name>` invocation confirms the implementation PR is merged and the release was published and verified, and requests the third (archive) PR. Agents never merge, enable auto-merge, sync or archive without this explicit command, and never push archive-branch commits to main; alpha/RC releases under the project's documented release policy are routine and do not count as this confirmed release; owner-requested stable releases remain owner-owned; only the owner merges the archive PR.
+Applies only to `openspec-archive-change`. The owner's `/openspec-archive-change <name>` invocation confirms the implementation PR is merged and the release was published and verified, and requests the third (archive) PR. Agents never merge, enable auto-merge, sync or archive without this explicit command, and never push archive-branch commits to main; alpha releases under the project's documented release policy are optional internal test builds and do not count as this confirmed release; a verified RC release under that policy completes the agent's delivery work and counts as this confirmed release; owner-requested stable releases remain owner-owned; only the owner merges the archive PR.
 
 Normal cycle: `/openspec-propose` -> plan PR #1; `/openspec-apply-change` -> implementation PR #2; `/openspec-archive-change` -> archive PR #3. The archive PR replaces any records-only PR and carries the final schema 1 delivery facts.
 

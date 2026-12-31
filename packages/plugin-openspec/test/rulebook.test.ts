@@ -102,7 +102,10 @@ describe('OpenSpec rulebook', () => {
     expect(propose?.instructions).not.toContain('Apply/Archive')
     expect(propose?.instructions).toContain('Done-Done requires archive in main')
     expect(propose?.instructions).toContain(
-      "alpha/RC releases under the project's documented release policy are routine",
+      "alpha releases under the project's documented release policy are optional internal test builds",
+    )
+    expect(propose?.instructions).toContain(
+      'a verified RC release completes agent delivery and counts as delivery release',
     )
     expect(propose?.instructions).toContain(
       'owner-requested stable release, sync, archive and non-release direct pushes remain owner-owned',
@@ -165,7 +168,10 @@ describe('OpenSpec rulebook', () => {
     expect(apply?.instructions).toContain('never accept not-required release')
     expect(apply?.instructions).toContain('Done-Done requires archive in main')
     expect(apply?.instructions).toContain(
-      "alpha/RC releases under the project's documented release policy are routine and do not count as delivery release",
+      "alpha releases under the project's documented release policy are optional internal test builds and do not count as delivery release",
+    )
+    expect(apply?.instructions).toContain(
+      'a verified RC release completes agent delivery and counts as delivery release',
     )
     expect(apply?.instructions).toContain(
       'never merge, auto-merge, sync, archive or direct push except the project-authorized release-commit procedure',

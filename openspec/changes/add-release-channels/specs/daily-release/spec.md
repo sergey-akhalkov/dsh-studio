@@ -23,26 +23,33 @@ New published setup versions SHALL use exactly one of `X.Y.Z-alpha.N`, `X.Y.Z-rc
 
 ### Requirement: Agent alpha and RC release authority
 
-The agent SHALL be permitted to publish alpha and RC releases without owner approval. An alpha release serves live testing of unfinished work on one or more PCs. An RC release SHALL require at least one completed change, all changes included in `main` finalized, and no active live alpha test of the released content.
+The agent SHALL be permitted to publish alpha and RC releases without owner approval. Alpha is an optional agent-internal test build, published only when a deployed build is needed to test unfinished work; the owner is not expected to install or test it. RC is the agent's final delivery release after a completed change, all `main` changes finalized, and the agent's own verification and testing; this verified RC ends the agent's work. Alpha is not required before RC.
 
-#### Scenario: Alpha test release
+#### Scenario: Optional alpha test release
 
 - **WHEN** the agent needs a published build to test unfinished work on one or more PCs
 - **THEN** the agent MAY publish an `X.Y.Z-alpha.N` release without owner approval
+- **AND** when no deployed test build is needed, the agent MAY proceed to the RC without publishing an alpha
 
-#### Scenario: RC after finalized main
+#### Scenario: RC after finalized main and self-verification
 
-- **WHEN** at least one change is complete, all changes included in `main` are finalized, and no live alpha test is active
+- **WHEN** at least one change is complete, all changes included in `main` are finalized, and the agent has verified and tested the released content itself with no live alpha test active
 - **THEN** the agent MAY publish an `X.Y.Z-rc.N` release without owner approval
+- **AND** the agent's delivery work ends at this verified RC release
 
-#### Scenario: RC defect returns to alpha
+#### Scenario: RC defect returns to the next candidate
 
-- **WHEN** live testing finds a defect in an issued RC
-- **THEN** the next publication uses a higher `alpha.N` before a later `rc.N`, and code MUST NOT change under the already issued RC
+- **WHEN** testing finds a defect in an issued RC
+- **THEN** code MUST NOT change under the already issued RC, and the next publication uses the next unused same-base RC, optionally preceded by a higher `alpha.N` when a live test build is needed
 
 ### Requirement: Release channel transitions
 
-Each new publication SHALL follow one active release train: stable to a higher-base alpha.1; alpha.N to alpha.N+1 or the next unused same-base RC; RC to stable on owner request or the next unused same-base alpha on defect. No other transition is allowed, except the legacy migration path.
+Each new publication SHALL follow one active release train: stable to a higher-base alpha.1 or rc.1; alpha.N to alpha.N+1 or the next unused same-base RC; RC to stable on owner request, the next unused same-base alpha, or the next unused same-base RC after a defect. No other transition is allowed, except the legacy migration path.
+
+#### Scenario: Stable to first RC without alpha
+
+- **WHEN** stable `X.Y.Z` is current and the next base needs an RC without a live alpha test build
+- **THEN** the next allowed RC is a higher-base `rc.1` without an alpha release
 
 #### Scenario: Alpha to first RC
 
@@ -51,23 +58,24 @@ Each new publication SHALL follow one active release train: stable to a higher-b
 
 #### Scenario: RC defect returns to next alpha and next RC
 
-- **WHEN** `X.Y.Z-rc.N` is followed by a defect fix
+- **WHEN** `X.Y.Z-rc.N` is followed by a defect fix and deployed testing is needed
 - **THEN** preparation accepts `X.Y.Z-alpha.M` with the next unused alpha number and later accepts `X.Y.Z-rc.K` with the next unused RC number
 
-#### Scenario: No direct RC to RC publication
+#### Scenario: RC defect fix to next RC without alpha
 
-- **WHEN** the current version is `X.Y.Z-rc.N`
-- **THEN** preparation refuses `X.Y.Z-rc.N+1` and accepts only stable `X.Y.Z` or the next unused alpha for a defect
+- **WHEN** `X.Y.Z-rc.N` is followed by a defect fix and no live alpha test is needed
+- **THEN** preparation accepts the next unused same-base RC without an alpha release
+- **AND** the already issued RC stays unchanged
 
-#### Scenario: No higher-base alpha before stable
+#### Scenario: No higher-base prerelease before stable
 
 - **WHEN** an alpha or RC for base `X.Y.Z` is active and its stable release is not published
-- **THEN** preparation refuses a higher-base alpha
+- **THEN** preparation refuses a higher-base alpha or RC
 
 #### Scenario: Stable starts the next base
 
 - **WHEN** stable `X.Y.Z` is published
-- **THEN** the next base `X.Y.(Z+1)` or greater MAY start with `alpha.1`
+- **THEN** the next base `X.Y.(Z+1)` or greater MAY start with `alpha.1` or `rc.1`
 
 #### Scenario: Legacy migration only
 
@@ -105,7 +113,7 @@ Release preparation SHALL derive the source version from committed `HEAD`, not f
 
 ### Requirement: Owner-requested stable release
 
-A stable `X.Y.Z` release SHALL be published only on an explicit owner request naming the stable version and a published same-base RC tag. Its tree SHALL equal the RC tag tree after applying the deterministic version transforms, except for release notes; unrelated lockfile content or vendored runtime changes MUST NOT pass.
+A stable `X.Y.Z` release SHALL be published only on an explicit owner request naming the stable version and a published same-base RC tag. Its tree SHALL equal the RC tag tree after deterministic version transforms, except release notes and archive-only `openspec/` records (specs or archive additions/edits, and active-change deletions matched in the archive). Other `openspec/` edits, unrelated lockfile content or vendored runtime changes MUST NOT pass.
 
 #### Scenario: Stable without owner request
 
@@ -129,7 +137,7 @@ A stable `X.Y.Z` release SHALL be published only on an explicit owner request na
 
 #### Scenario: Changed product content refused
 
-- **WHEN** the tree differs from the named published RC tag outside release notes on the first attempt before the bump or outside the deterministic version transforms after generation
+- **WHEN** the tree differs from the named published RC tag outside release notes and archive-only `openspec/` records as defined above on the first attempt before the bump, or outside the deterministic version transforms and those preserved records after generation
 - **THEN** stable preparation refuses to publish that content as stable
 
 #### Scenario: Changed DSH pin refused
@@ -147,9 +155,18 @@ A stable `X.Y.Z` release SHALL be published only on an explicit owner request na
 - **WHEN** `pnpm-lock.yaml` contains a content change beyond the expected internal workspace version transforms
 - **THEN** stable preparation refuses the promotion
 
+#### Scenario: Archive merged after RC before stable
+
+- **WHEN** a verified RC has been archived and only archive-only `openspec/` records changed (spec edits, archived files and removed active files matched in the exact `YYYY-MM-DD-<name>` archive) before the owner requests stable
+- **THEN** stable preparation accepts the promotion while preserving the RC product content
+
+#### Scenario: Non-archive OpenSpec change refused
+
+- **WHEN** `openspec/config.yaml`, an active change or another `openspec/` path changes outside the archive-only boundary after the RC
+- **THEN** stable preparation refuses the promotion
 #### Scenario: Normal regeneration accepted
 
-- **WHEN** the version bump and normal generation produce only the deterministic transformed tree and release notes
+- **WHEN** the version bump and normal generation produce only the deterministic transformed tree and release notes or archive-only OpenSpec records
 - **THEN** stable preparation accepts the promotion
 
 ### Requirement: Channel-specific release gates

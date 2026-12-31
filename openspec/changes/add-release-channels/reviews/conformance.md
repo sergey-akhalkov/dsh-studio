@@ -11,14 +11,15 @@ Implementation commit under review: `6bf9a6dbe` (plus lane commits `7b5b46aff`, 
 | Release channel formats — Strict alpha format | `scripts/lib/release-channel.ts` strict `alpha.N` regex; `scripts/test/release-channel.test.ts` classification cases. |
 | Release channel formats — Strict RC format | `scripts/lib/release-channel.ts` strict `rc.N` regex; `scripts/test/release-channel.test.ts`. |
 | Release channel formats — Legacy prerelease is history only | Legacy classification in `release-channel.ts`; rejected legacy publication in `scripts/test/release-commit.test.ts` and `release-prepare.test.ts` legacy tests. |
-| Agent alpha and RC release authority — Alpha test release | `scripts/release-prepare.ts` alpha static gate; `scripts/test/release-prepare.test.ts` alpha gate test; `AGENTS.md` §8. |
-| Agent alpha and RC release authority — RC after finalized main | `release-prepare.ts` rc transition and full gate; `scripts/test/release-prepare.test.ts` RC gate and transition tests; `AGENTS.md` §8. |
-| Agent alpha and RC release authority — RC defect returns to alpha | `release-prepare.ts` rc→next-alpha transition; `scripts/test/release-prepare.test.ts` "allows rc defect to return to the next alpha" and next RC test. |
+| Agent alpha and RC release authority — Optional alpha test release | `scripts/release-prepare.ts` alpha static gate; `scripts/test/release-prepare.test.ts` alpha gate and direct stable→rc tests; `AGENTS.md` §8. |
+| Agent alpha and RC release authority — RC after finalized main and self-verification | `release-prepare.ts` rc transition and full gate; `scripts/test/release-prepare.test.ts` RC gate and transition tests; `AGENTS.md` §8. |
+| Agent alpha and RC release authority — RC defect returns to the next candidate | `release-prepare.ts` rc→next-alpha and rc→next-rc transitions; `scripts/test/release-prepare.test.ts` "allows rc defect to return to the next alpha", next RC and direct RC defect tests. |
+| Release channel transitions — Stable to first RC without alpha | `release-prepare.ts` stable→higher-base rc.1 branch; `release-prepare.test.ts` "allows stable to start a higher base rc.1 without alpha" and rc.2 refusal. |
 | Release channel transitions — Alpha to first RC | `release-prepare.ts` max-RC tag calculation; `release-prepare.test.ts` "runs the full gate for rc". |
 | Release channel transitions — RC defect returns to next alpha and next RC | `release-prepare.test.ts` defect alpha and next unused RC tests. |
-| Release channel transitions — No direct RC to RC publication | `release-prepare.test.ts` refusal "direct rc to rc". |
-| Release channel transitions — No higher-base alpha before stable | `release-prepare.test.ts` refusal "higher-base alpha before stable" and "alpha to a different base". |
-| Release channel transitions — Stable starts the next base | `release-prepare.test.ts` "allows stable to start a higher base alpha.1". |
+| Release channel transitions — RC defect fix to next RC without alpha | `release-prepare.ts` next-unused-RC branch; `release-prepare.test.ts` "allows an rc defect fix to the next rc on the same base". |
+| Release channel transitions — No higher-base prerelease before stable | `release-prepare.test.ts` refusal "higher-base alpha before stable" and "alpha to a different base". |
+| Release channel transitions — Stable starts the next base | `release-prepare.test.ts` "allows stable to start a higher base alpha.1" and "allows stable to start a higher base rc.1 without alpha". |
 | Release channel transitions — Legacy migration only | Exact `11.0.0-rc141 -> 11.1.0-alpha.1` branch and negative migration tests in `release-prepare.test.ts`. |
 | Retry-safe release preparation — Generator failure then retry | `release-prepare.ts` HEAD-source transition and retry; `release-prepare.test.ts` "retries a generator failure with the same command and preserves unrelated files". |
 | Retry-safe release preparation — Gate failure then retry | `release-prepare.ts` retry path; `release-prepare.test.ts` gate-failure retry test. |
@@ -29,10 +30,12 @@ Implementation commit under review: `6bf9a6dbe` (plus lane commits `7b5b46aff`, 
 | Owner-requested stable release — Stable from the named RC | `release-prepare.ts` requires named same-base `--from-rc` and published tag; tests in `release-prepare.test.ts` stable gate, absent tag and different-base tag refusals. |
 | Owner-requested stable release — No unrelated dependency update | `release-prepare.ts` transformed-tree equivalence and `DSH_SKIP_UPDATE=1`; `release-prepare.test.ts` changed DSH pin and automatic-update gate tests. |
 | Owner-requested stable release — Missing or different RC refused | `release-prepare.test.ts` absent tag, unpublished tag, different-base RC and different-HEAD-RC refusals. |
-| Owner-requested stable release — Changed product content refused | `release-prepare.ts` pre-bump and post-bump equivalence; `release-prepare.test.ts` pre-bump product-change test. |
+| Owner-requested stable release — Changed product content refused | `release-prepare.ts` pre-bump and post-bump equivalence with only release notes and verified archive-only `openspec/` changes preserved (`archiveOnlyChange`); `release-prepare.test.ts` pre-bump product-change and non-archive `openspec/config.yaml` refusal tests. |
 | Owner-requested stable release — Changed DSH pin refused | `release-prepare.test.ts` changed DSH pin between attempts and automatic gate update tests. |
 | Owner-requested stable release — Changed vendored runtime refused | `release-prepare.test.ts` changed vendored runtime test; `release-prepare.ts` non-manifest path failure. |
 | Owner-requested stable release — Unrelated lockfile content refused | `release-prepare.test.ts` unrelated lockfile content test; `transformLockfileText` equality. |
+| Owner-requested stable release — Archive merged after RC before stable | `release-prepare.ts` `archiveOnlyChange` checks specs/archive edits and active-file deletions matched in an archived folder with exact `YYYY-MM-DD-<name>`; `release-prepare.test.ts` "accepts archive-only OpenSpec changes merged after the source rc" and "refuses deleting an active change when only a different archived change matches the suffix". |
+| Owner-requested stable release — Non-archive OpenSpec change refused | `release-prepare.ts` rejects edits outside the archive-only boundary; `release-prepare.test.ts` "refuses non-archive OpenSpec changes merged after the source rc". |
 | Owner-requested stable release — Normal regeneration accepted | `release-prepare.test.ts` "accepts normal stable regeneration with only version transforms and release notes". |
 | Channel-specific release gates — Alpha with blocked acceptance | `scripts/check-hindsight-acceptance.ts` alpha interim branch; `scripts/test/hindsight-acceptance-gate.test.ts` blocked/malformed alpha and missing-report tests. |
 | Channel-specific release gates — RC requires full verification | `scripts/check-hindsight-acceptance.ts` RC refusal; `scripts/release-prepare.ts` RC full gate; `hindsight-acceptance-gate.test.ts` blocked RC; `release-test-policy.test.ts` RC skip_tests false. |
@@ -78,10 +81,11 @@ Implementation commit under review: `6bf9a6dbe` (plus lane commits `7b5b46aff`, 
 
 | Requirement / scenario | Implementation and check evidence |
 | --- | --- |
-| Project release policy in packaged guidance — Project authorizes alpha and RC releases | `delivery-guidance.md` and `archive-guidance.md` policy wording; `packages/plugin-openspec/test/budget.test.ts` and `skill-provider.test.ts` assertions. |
+| Project release policy in packaged guidance — Project authorizes alpha and RC releases | `delivery-guidance.md` and `archive-guidance.md` policy wording: optional alpha testing, verified RC completion; `packages/plugin-openspec/test/budget.test.ts` and `skill-provider.test.ts` assertions. |
 | Project release policy in packaged guidance — Project has no autonomous release policy | Guidance defers to project policy and grants nothing without one; wording assertions in `budget.test.ts`/`skill-provider.test.ts`. |
 | Project release policy in packaged guidance — Owner-owned operations remain owner-owned | Delivery and archive guidance preserve owner merge/sync/archive/stable ownership; `skill-provider.test.ts`, `rulebook.test.ts`. |
-| Project release policy in packaged guidance — Prerelease does not satisfy delivery release | Delivery guidance says prereleases do not count as delivery release; `budget.test.ts` and `skill-provider.test.ts` assertions; `conformance.md` states no release record change. |
+| Project release policy in packaged guidance — Alpha does not satisfy delivery release | Delivery guidance says alpha test builds do not count as delivery release; `budget.test.ts` and `skill-provider.test.ts` assertions. |
+| Project release policy in packaged guidance — Verified RC satisfies delivery release | Delivery and archive guidance say a verified RC completes agent delivery and counts as the delivery release; `budget.test.ts` and `skill-provider.test.ts` assertions. |
 | Scope consent and approved plan — Approved plan | Existing guidance/tests preserved; `skill-provider.test.ts` and `rulebook.test.ts` pass. |
 | Scope consent and approved plan — Authorized test release | Delivery guidance scope consent exception and `rulebook.ts` summaries; tests in `rulebook.test.ts` and `skill-provider.test.ts`. |
 | Scope consent and approved plan — Material choice | Existing guidance wording and tests unchanged; lane 4 tests pass. |
@@ -91,7 +95,7 @@ Implementation commit under review: `6bf9a6dbe` (plus lane commits `7b5b46aff`, 
 | Requirement / scenario | Implementation and check evidence |
 | --- | --- |
 | Fallback safety rules — Unapproved scope expansion | `packages/plugin-working-principles/assets/working-principles/contract.md` external publication wording; `prompt.test.ts` carve-out test. |
-| Fallback safety rules — Authorized test release | Contract authorizes alpha/RC under project policy; `prompt.test.ts` assertion. |
+| Fallback safety rules — Authorized test release | Contract authorizes optional alpha and final RC releases under project policy; `prompt.test.ts` assertion. |
 | Fallback safety rules — Material ambiguity | Existing prompt test remains passing. |
 | Fallback safety rules — Claim without evidence | Existing prompt test remains passing. |
 
@@ -101,7 +105,7 @@ Implementation commit under review: `6bf9a6dbe` (plus lane commits `7b5b46aff`, 
 | --- | --- |
 | Proposal: three channels and responsibility split | `AGENTS.md` §8; classifier and transition tests; delta daily-release. |
 | Proposal: channel-specific gates | `release-prepare.ts`, `release-test-policy.ts`, `check-hindsight-acceptance.ts`; tests listed above. |
-| Proposal: stable promotion preserves RC product content | `release-prepare.ts` transformed RC tag equality; `release-prepare.test.ts` stable equivalence tests. |
+| Proposal: stable promotion preserves RC product content | `release-prepare.ts` transformed RC tag equality with preserved release notes and archive-only `openspec/` records; `release-prepare.test.ts` stable equivalence and post-RC archive tests. |
 | Proposal: prerelease publication and stable-only closeout | `release.yml`, `check-automated-release.ts`, `release-recover.ts`; workflow/recovery tests. |
 | Proposal: installer stable default and explicit prerelease | `install.ps1`; `validate-installer.ts` passing result. |
 | Proposal: guidance defers to project policy | Guidance assets, rulebook and contract; lane 4 tests. |

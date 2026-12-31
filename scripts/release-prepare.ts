@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { valid } from 'semver'
 import { type ReleaseChannel, releaseChannel } from './lib/release-channel.ts'
@@ -166,12 +166,24 @@ function validateTransition(prevVersion: string, target: string, fromRc: string 
   }
 
   if (targetChannel === 'rc') {
-    if (previous !== 'alpha' || targetBase !== prevBase) {
-      throw new Error(`rc ${target} must follow an alpha on the same base, not ${prevVersion}`)
-    }
-    const nextRc = Math.max(0, ...numericTags(tags, prevBase, 'rc')) + 1
-    if (prereleaseNumber(target, 'rc') !== nextRc) {
-      throw new Error(`rc after ${prevVersion} must be rc.${nextRc} on the same base`)
+    const targetNumber = prereleaseNumber(target, 'rc')
+    if (previous === 'stable') {
+      if (compareBase(targetBase, prevBase) <= 0 || targetNumber !== 1) {
+        throw new Error(
+          `rc ${target} must start at .1 on a strictly higher base than ${prevVersion}`,
+        )
+      }
+    } else if (previous === 'alpha' || previous === 'rc') {
+      if (targetBase !== prevBase) {
+        throw new Error(`rc ${target} must stay on base ${prevBase} after ${prevVersion}`)
+      }
+      const previousRc = previous === 'rc' ? prereleaseNumber(prevVersion, 'rc') : 0
+      const nextRc = Math.max(previousRc, ...numericTags(tags, prevBase, 'rc')) + 1
+      if (targetNumber !== nextRc) {
+        throw new Error(`rc after ${prevVersion} must be rc.${nextRc} on the same base`)
+      }
+    } else {
+      throw new Error(`rc ${target} is not allowed after ${prevVersion}`)
     }
     if (fromRc !== undefined) throw new Error('--from-rc is only valid for a stable release')
     return
@@ -206,11 +218,48 @@ function validateTransition(prevVersion: string, target: string, fromRc: string 
   }
 }
 
-function changedPaths(tag: string): string[] {
-  return git(['diff', '--name-only', '--no-renames', tag, '--'])
+interface StableChange {
+  readonly status: string
+  readonly path: string
+}
+
+function stableChanges(tag: string): StableChange[] {
+  return git(['diff', '--name-status', '--no-renames', tag, '--'])
     .split(/\r?\n/u)
-    .map((path) => path.trim())
-    .filter((path) => path !== '')
+    .map((line) => line.trim())
+    .filter((line) => line !== '')
+    .map((line) => {
+      const [status = '', ...path] = line.split('\t')
+      return { status, path: path.join('\t') }
+    })
+}
+
+function archivedCounterpart(name: string, rest: string): boolean {
+  const archiveRoot = join(rootDir, 'openspec', 'changes', 'archive')
+  if (!existsSync(archiveRoot)) return false
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+  const archivedName = new RegExp('^\\d{4}-\\d{2}-\\d{2}-' + escaped + '$', 'u')
+  return readdirSync(archiveRoot, { withFileTypes: true }).some(
+    (entry) =>
+      entry.isDirectory() &&
+      archivedName.test(entry.name) &&
+      existsSync(join(archiveRoot, entry.name, rest)),
+  )
+}
+
+function archiveOnlyChange(change: StableChange): boolean {
+  if (change.path.startsWith('release-notes/')) return true
+  if (change.status === 'A' || change.status === 'M') {
+    return (
+      change.path.startsWith('openspec/specs/') ||
+      change.path.startsWith('openspec/changes/archive/')
+    )
+  }
+  if (change.status !== 'D') return false
+  const match = /^openspec\/changes\/([^/]+)\/(.+)$/u.exec(change.path)
+  return match?.[1] !== undefined && match[1] !== 'archive' && match[2] !== undefined
+    ? archivedCounterpart(match[1], match[2])
+    : false
 }
 
 function gitShow(tag: string, path: string): string {
@@ -224,9 +273,11 @@ function gitShow(tag: string, path: string): string {
 }
 
 function validateStablePreBump(tag: string): void {
-  const foreign = changedPaths(tag).filter((path) => !path.startsWith('release-notes/'))
+  const foreign = stableChanges(tag).filter((change) => !archiveOnlyChange(change))
   if (foreign.length > 0) {
-    throw new Error(`stable source tree differs from ${tag}: ${foreign.join(', ')}`)
+    throw new Error(
+      `stable source tree differs from ${tag}: ${foreign.map((change) => change.path).join(', ')}`,
+    )
   }
 }
 
@@ -235,8 +286,9 @@ function validateStableContent(
   target: string,
   workspaceNames: ReadonlySet<string>,
 ): void {
-  for (const path of changedPaths(tag)) {
-    if (path.startsWith('release-notes/')) continue
+  for (const change of stableChanges(tag)) {
+    if (archiveOnlyChange(change)) continue
+    const path = change.path
     const workingPath = join(rootDir, path)
     if (!existsSync(workingPath)) {
       throw new Error(`stable content removes ${path} relative to ${tag}`)
