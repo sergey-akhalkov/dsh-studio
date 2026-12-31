@@ -10,4 +10,4 @@ Task lines in `tasks.md` are part of the reviewed plan digest, so their text is 
 - **1.6** Extended the existing disposable Windows acceptance test and fixture with colored text panels, lossless-stage crops, strict decode and publication/master checks instead of adding a second harness. No safe further simplification.
 - **2.1** One bounded box walker in Telegram `media.ts` is shared by `isSilentH264Mp4` and `isAnimationUpload`; GIF path is unchanged and MP4 falls back to a document on any non-silent/non-H.264/truncated input. No safe further simplification.
 - **2.2** Shared wording update only; `.mp4` MIME is one connector ternary; Telegram prompt stayed within 600 bytes and fallback contract within budget. No safe further simplification.
-- **3.1** Wording-only update of delivery guidance and rulebook strings; no new guidance section or file was added and the delivery guidance stayed at 11770/11776 bytes. No safe further simplification.
+- **3.1** Wording-only update of delivery guidance and rulebook strings; no new guidance section or file was added and the delivery guidance stayed at 11771/11776 bytes. No safe further simplification.
