@@ -2,12 +2,12 @@
 
 - **Change**: `rework-hindsight-cluster-memory`
 - **Plan author**: `lead`
-- **Verdict**: PASS (round 12); earlier round 10 PASS and round 7 PASS are historical only
-- **Reviewer**: spec-reviewer-r12 (latest round); earlier `spec-reviewer-alpha3`, `spec-reviewer-r10` and `spec-reviewer-hindsight-r7`
-- **Session**: spec-reviewer-r12 (latest round)
-- **Latest verdict**: PASS (round 12)
-- **Reviewed commit**: 02e3ece625eed107f0fff6b15f29fa375b96d0a3
-- **Current status**: **Round 12 returned PASS** at `02e3ece62`, approving the current amended plan. Round 11 FINDINGS (dialog-scenario contradiction) was repaired; round 10 and round 7 PASS remain historical for their commits only. Tasks 2.17–2.18 and lane 2 review PASS are complete; task 5.2 real Windows acceptance remains BLOCKED (owner-gated) and final conformance/live acceptance and tasks 5.5–5.8 remain open, so no final acceptance PASS is claimed.
+- **Verdict**: FINDINGS (round 13); round 12 PASS is historical only
+- **Reviewer**: pending round 13 reviewer (latest recorded round: `spec-reviewer-r12`)
+- **Session**: pending round 13 reviewer
+- **Latest verdict**: round 12 PASS historical; round 13 review pending after task 2.19 plan amendment
+- **Reviewed commit**: pending round 13 review; round 12 PASS was at `02e3ece625eed107f0fff6b15f29fa375b96d0a3`
+- **Current status**: **Round 12 returned PASS** at `02e3ece62` for the credential-reuse plan. A later owner-requested UX amendment (task 2.19: first-run `main` branch default; explicit Approved/applying owner progress) changed the plan inputs, so round 12 PASS is historical and **fresh round 13 plan review is pending**. Tasks 2.17–2.19 are implemented and lane review task 2.20 is pending; task 5.2 real acceptance remains BLOCKED and final conformance/live acceptance and tasks 5.5–5.8 remain open.
 
 ## Round 1 — reviewer `spec-reviewer-hindsight`, commit `f245ed554`
 

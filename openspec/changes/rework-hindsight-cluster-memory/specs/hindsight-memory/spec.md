@@ -821,7 +821,12 @@ The plugin SHALL register a DSH Settings section labeled “Hindsight memory” 
 
 ### Requirement: Three-step cluster memory wizard
 
-For a configured cluster, setup and reconfiguration SHALL use a three-step Repository → Credentials → Initialize/Save wizard over a separate draft. URL MUST be only `https://host[:port]/path`, `ssh://git@host[:port]/path`, or `git@host:path` without embedded credentials, query, or fragment; branch and schedule MUST validate. Errors MUST keep displayed input, Back and credential detours MUST retain the draft, Cancel MUST restore saved values, and Continue MUST require both credentials Configured.
+For a configured cluster, setup and reconfiguration SHALL use a three-step Repository → Credentials → Initialize/Save wizard over a separate draft. First-run setup with no saved repository branch MUST prefill `main` while keeping the branch editable and validated. URL MUST be only `https://host[:port]/path`, `ssh://git@host[:port]/path`, or `git@host:path` without embedded credentials, query, or fragment; branch and schedule MUST validate. Errors MUST keep displayed input, Back and credential detours MUST retain the draft, Cancel MUST restore saved values, and Continue MUST require both credentials Configured.
+
+#### Scenario: First-run branch defaults to main
+
+- **WHEN** first-run setup opens without a saved repository branch
+- **THEN** the Repository branch is prefilled with `main`, remains editable and validated like any other branch, and the owner can continue without retyping it
 
 #### Scenario: Invalid repository values stay in step one
 
@@ -860,7 +865,7 @@ For a configured cluster, setup and reconfiguration SHALL use a three-step Repos
 
 ### Requirement: Owner confirmation for Hindsight mutations
 
-Cluster settings save, explicit initialization, and credential writes MUST require a single-use owner-device proof from the Remote Agents owner-approval ceremony for the exact operation before any mutation. The UI MUST show the operation, waiting, system-browser handoff, Cancel, and denial/expiry recovery. Cancel, denial, expiry, mismatch, tamper, or replay MUST make no change, and every retry MUST start a fresh ceremony.
+Cluster settings save, explicit initialization, and credential writes MUST require a single-use owner-device proof from the Remote Agents owner-approval ceremony for the exact operation before any mutation. The UI MUST show the operation, waiting, system-browser handoff, Cancel, and denial/expiry recovery. After approval the UI MUST show a distinct approved/applying state, hide the two-minute request-expiry note and verification link, and explain that the first start can take several minutes while the runtime is prepared and backed-up memory is restored. Cancel, denial, expiry, mismatch, tamper, or replay MUST make no change, and every retry MUST start a fresh ceremony.
 
 #### Scenario: Owner confirmation waits before any mutation
 
@@ -871,6 +876,11 @@ Cluster settings save, explicit initialization, and credential writes MUST requi
 
 - **WHEN** the enrolled owner device approves the system-browser verification page
 - **THEN** the Host verifies the single-use proof bound to action, target node, cluster, payload hash, revision or nonce and expiry, consumes it with the operation, then shows the normal busy and result states
+
+#### Scenario: Approved operation shows applying progress
+
+- **WHEN** the owner has approved and the bound operation is applying
+- **THEN** the dialog shows an Approved badge, states that memory is starting, hides the request-expiry note and verification link, explains that first start can take several minutes while the runtime is prepared and backed-up memory is restored, and keeps Cancel disabled until Host verification completes or reports an error
 
 #### Scenario: Cancel during waiting leaves everything unchanged
 
