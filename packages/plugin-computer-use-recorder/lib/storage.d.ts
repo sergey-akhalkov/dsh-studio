@@ -4,7 +4,7 @@ export interface RecordingPaths {
     recordingsRoot: string;
     stagingDir: string;
     finalDir: string;
-    gif: string;
+    video: string;
     metadata: string;
 }
 export declare function newRecordingId(): string;
@@ -12,6 +12,7 @@ export declare function recordingPaths(workspaceInput: string, recordingId: stri
 export declare function prepareRecordingDirs(paths: RecordingPaths): Promise<void>;
 export declare function writeMetadata(paths: RecordingPaths, metadata: RecordingMetadata): Promise<void>;
 export declare function publishRecording(paths: RecordingPaths): Promise<string>;
+export declare function removeLosslessMaster(paths: RecordingPaths): Promise<void>;
 export declare function discardStaging(paths: RecordingPaths): Promise<string[]>;
 export interface StagingRecoveryOptions {
     isProcessAlive?: (pid: number) => boolean;

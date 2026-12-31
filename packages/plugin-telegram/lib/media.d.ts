@@ -16,6 +16,17 @@ export declare function sanitizeFileName(name: string | undefined, fallback: str
 export declare function blockedShareReason(name: string): string | undefined;
 /** Detect the supported image formats from their bytes. */
 export declare function inlineImageMediaTypeOf(bytes: Uint8Array): InlineImageMediaType | undefined;
+/**
+ * Accept only a complete single-video-track H.264 MP4 without audio for Telegram animations.
+ * The walker never allocates from declared sizes and refuses malformed or deeply nested boxes.
+ */
+export declare function isSilentH264Mp4(bytes: Uint8Array): boolean;
+/** GIF and silent H.264 MP4 are uploaded as Telegram animations; everything else is a document. */
+export declare function isAnimationUpload(file: {
+    readonly name: string;
+    readonly mimeType?: string;
+    readonly bytes: Uint8Array;
+}): boolean;
 /** Extract the single media payload from a Telegram message, if it carries one. */
 export declare function telegramMediaOf(message: TelegramMessage): ConnectorMedia | undefined;
 /**

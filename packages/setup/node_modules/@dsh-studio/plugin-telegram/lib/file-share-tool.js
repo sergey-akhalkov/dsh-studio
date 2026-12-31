@@ -12,7 +12,7 @@ const TOOL_OUTPUT_SCHEMA = {
 export function createTelegramFileTool(getRuntime) {
     return {
         name: TELEGRAM_FILE_TOOL,
-        description: 'Share one local file with the owner in this session\u2019s Telegram topic. Call it when you finish a user-facing artifact for Telegram: an HTML report or page, a GIF, a screenshot, an image, a PDF, or another finished file \u2014 including a page you already presented with `present`; `present` alone does not send files to Telegram. Source-code and credential files are refused. Relative paths resolve against the session working directory. Files are sent immediately as a Telegram animation (GIF) or document; the maximum upload is 50 MiB. Returns the Telegram message id, so do not call it again when a prior call reported success.',
+        description: 'Share one local file with the owner in this session\u2019s Telegram topic. Call it when you finish a user-facing artifact for Telegram: an HTML report or page, a GIF, a video, a screenshot, an image, a PDF, or another finished file \u2014 including a page you already presented with `present`; `present` alone does not send files to Telegram. Source-code and credential files are refused. Relative paths resolve against the session working directory. Files are sent immediately as a Telegram animation (GIF or silent H.264 MP4) or document; the maximum upload is 50 MiB. Returns the Telegram message id, so do not call it again when a prior call reported success.',
         parameters: {
             type: 'object',
             properties: {

@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { readFile, stat, unlink } from 'node:fs/promises';
-import { frameDurationMs, OUTPUT_FPS, } from './contracts.js';
+import { CRF_CANDIDATES, frameDurationMs, OUTPUT_FPS, } from './contracts.js';
 import { RecorderError } from './errors.js';
 function even(value) {
     return Math.max(2, Math.round(value / 2) * 2);
@@ -29,8 +29,8 @@ export function candidateLadder(outputWidth, outputHeight, maxAttempts) {
         if (seen.has(key))
             continue;
         seen.add(key);
-        for (const quality of [100, 90, 80]) {
-            candidates.push({ width, height, quality });
+        for (const crf of CRF_CANDIDATES) {
+            candidates.push({ width, height, crf });
             if (candidates.length >= maxAttempts)
                 return candidates;
         }
@@ -82,23 +82,41 @@ export function buildCaptureArgs(hwnd, cropInput, stagePath, config, maxDuration
         stagePath,
     ];
 }
-export function buildY4mArgs(stagePath, width, height, trimStartMs = 0, fps = OUTPUT_FPS) {
+export function buildMp4Args(stagePath, outputPath, width, height, crf, fps = OUTPUT_FPS, trimStartMs = 0) {
     return [
         '-hide_banner',
         '-loglevel',
         'error',
+        '-y',
         ...(trimStartMs > 0 ? ['-ss', (trimStartMs / 1000).toFixed(3)] : []),
         '-i',
         stagePath,
         '-vf',
-        `scale=${width}:${height}:flags=lanczos`,
+        `fps=${fps},scale=${width}:${height}:flags=lanczos,format=yuv420p,setsar=1`,
+        '-c:v',
+        'libx264',
+        '-preset',
+        'slow',
+        '-crf',
+        String(crf),
+        '-profile:v',
+        'high',
+        '-pix_fmt',
+        'yuv420p',
+        '-color_primaries',
+        'bt709',
+        '-color_trc',
+        'iec61966-2-1',
+        '-colorspace',
+        'bt709',
+        '-color_range',
+        'tv',
+        '-an',
+        '-movflags',
+        '+faststart',
         '-r',
         String(fps),
-        '-pix_fmt',
-        'yuv444p',
-        '-f',
-        'yuv4mpegpipe',
-        '-',
+        outputPath,
     ];
 }
 export function parseBlackIntervals(stderr) {
@@ -158,190 +176,283 @@ export async function probeStageDurationMs(runner, ffmpeg, stagePath) {
         return undefined;
     }
 }
-export function buildGifskiArgs(outputPath, width, height, quality, fps = OUTPUT_FPS) {
-    return [
-        '--fps',
-        String(fps),
-        '--quality',
-        String(quality),
-        '--motion-quality',
-        '100',
-        '--lossy-quality',
-        '100',
-        '--repeat',
-        '-1',
-        '--width',
-        String(width),
-        '--height',
-        String(height),
-        '--quiet',
-        '-o',
-        outputPath,
-        '-',
-    ];
+function mp4Error(message) {
+    throw new RecorderError('invalid_mp4', message);
 }
-/** Minimal complete GIF parser used to reject truncated or mismatched candidates without another runtime. */
-export function parseGif(buffer) {
-    if (buffer.length < 13)
-        throw new RecorderError('invalid_gif', 'GIF is shorter than its header.');
-    const signature = buffer.subarray(0, 6).toString('ascii');
-    if (signature !== 'GIF87a' && signature !== 'GIF89a') {
-        throw new RecorderError('invalid_gif', 'File is not a GIF.');
-    }
-    const width = buffer.readUInt16LE(6);
-    const height = buffer.readUInt16LE(8);
-    const packed = buffer[10];
-    let offset = 13;
-    if (packed & 0x80)
-        offset += 3 * (1 << ((packed & 0x07) + 1));
-    let images = 0;
-    let durationCs = 0;
-    let pendingDelay = 0;
-    let loopCount = null;
-    let complete = false;
-    const skipSubBlocks = () => {
-        while (offset < buffer.length) {
-            const size = buffer[offset];
-            offset += 1;
-            if (size === 0)
-                return;
-            if (offset + size > buffer.length) {
-                throw new RecorderError('invalid_gif', 'GIF sub-block is truncated.');
+/** Minimal complete ISO BMFF walker used to reject truncated or wrong-shape MP4 files without ffprobe. */
+export function parseMp4(buffer) {
+    if (buffer.length < 16)
+        mp4Error('MP4 is shorter than its header.');
+    const tracks = [];
+    const containers = new Set(['moov', 'trak', 'mdia', 'minf', 'stbl']);
+    let majorBrand = '';
+    let movieDurationMs = 0;
+    let hasMoov = false;
+    let hasFtyp = false;
+    const walk = (start, end, track) => {
+        let offset = start;
+        while (offset < end) {
+            if (end - offset < 8)
+                mp4Error('MP4 box header is truncated.');
+            let size = buffer.readUInt32BE(offset);
+            const type = buffer.subarray(offset + 4, offset + 8).toString('ascii');
+            let header = 8;
+            if (size === 1) {
+                if (end - offset < 16)
+                    mp4Error(`MP4 box ${type} header is truncated.`);
+                const big = buffer.readBigUInt64BE(offset + 8);
+                if (big > BigInt(Number.MAX_SAFE_INTEGER))
+                    mp4Error(`MP4 box ${type} is too large.`);
+                size = Number(big);
+                header = 16;
             }
-            offset += size;
+            else if (size === 0) {
+                size = end - offset;
+            }
+            if (size < header || offset + size > end)
+                mp4Error(`MP4 box ${type} is truncated.`);
+            const p = offset + header;
+            const boxEnd = offset + size;
+            if (type === 'ftyp') {
+                if (boxEnd - p < 8)
+                    mp4Error('MP4 ftyp box is truncated.');
+                hasFtyp = true;
+                majorBrand = buffer.subarray(p, p + 4).toString('ascii');
+            }
+            else if (type === 'moov') {
+                hasMoov = true;
+                walk(p, boxEnd);
+            }
+            else if (type === 'trak') {
+                const next = { width: 0, height: 0 };
+                tracks.push(next);
+                walk(p, boxEnd, next);
+            }
+            else if (type === 'mvhd') {
+                if (boxEnd - p < 20)
+                    mp4Error('MP4 mvhd box is truncated.');
+                const version = buffer[p];
+                let timescale;
+                let duration;
+                if (version === 1) {
+                    if (boxEnd - p < 32)
+                        mp4Error('MP4 mvhd box is truncated.');
+                    timescale = buffer.readUInt32BE(p + 20);
+                    const value = buffer.readBigUInt64BE(p + 24);
+                    if (value > BigInt(Number.MAX_SAFE_INTEGER))
+                        mp4Error('MP4 movie duration is too large.');
+                    duration = Number(value);
+                }
+                else {
+                    timescale = buffer.readUInt32BE(p + 12);
+                    duration = buffer.readUInt32BE(p + 16);
+                }
+                if (timescale > 0 && duration > 0)
+                    movieDurationMs = (duration / timescale) * 1000;
+            }
+            else if (type === 'tkhd' && track) {
+                const version = buffer[p];
+                const offsetWidth = version === 1 ? p + 88 : p + 76;
+                const minimum = version === 1 ? 96 : 84;
+                if (boxEnd - p < minimum)
+                    mp4Error('MP4 tkhd box is truncated.');
+                track.width = Math.round(buffer.readUInt32BE(offsetWidth) / 65536);
+                track.height = Math.round(buffer.readUInt32BE(offsetWidth + 4) / 65536);
+            }
+            else if (type === 'mdhd' && track) {
+                if (boxEnd - p < 20)
+                    mp4Error('MP4 mdhd box is truncated.');
+                const version = buffer[p];
+                if (version === 1) {
+                    if (boxEnd - p < 32)
+                        mp4Error('MP4 mdhd box is truncated.');
+                    track.timescale = buffer.readUInt32BE(p + 20);
+                    const value = buffer.readBigUInt64BE(p + 24);
+                    if (value > BigInt(Number.MAX_SAFE_INTEGER))
+                        mp4Error('MP4 track duration is too large.');
+                    track.duration = Number(value);
+                }
+                else {
+                    track.timescale = buffer.readUInt32BE(p + 12);
+                    track.duration = buffer.readUInt32BE(p + 16);
+                }
+            }
+            else if (type === 'hdlr' && track) {
+                if (boxEnd - p < 12)
+                    mp4Error('MP4 hdlr box is truncated.');
+                track.handler = buffer.subarray(p + 8, p + 12).toString('ascii');
+            }
+            else if (type === 'stsd' && track) {
+                if (boxEnd - p < 16)
+                    mp4Error('MP4 stsd box is truncated.');
+                const entries = buffer.readUInt32BE(p + 4);
+                if (entries < 1)
+                    mp4Error('MP4 stsd has no sample description.');
+                const entrySize = buffer.readUInt32BE(p + 8);
+                if (entrySize < 8 || p + 8 + entrySize > boxEnd)
+                    mp4Error('MP4 stsd entry is truncated.');
+                track.codec = buffer.subarray(p + 12, p + 16).toString('ascii');
+            }
+            else if (containers.has(type)) {
+                walk(p, boxEnd, track);
+            }
+            offset = boxEnd;
         }
-        throw new RecorderError('invalid_gif', 'GIF sub-block is truncated.');
     };
-    while (offset < buffer.length) {
-        const marker = buffer[offset];
-        offset += 1;
-        if (marker === 0x3b) {
-            complete = offset === buffer.length;
-            break;
-        }
-        if (marker === 0x21) {
-            if (offset >= buffer.length)
-                break;
-            const label = buffer[offset];
-            offset += 1;
-            if (label === 0xf9) {
-                if (offset + 5 > buffer.length || buffer[offset] !== 4) {
-                    throw new RecorderError('invalid_gif', 'Malformed GIF control extension.');
-                }
-                pendingDelay = buffer.readUInt16LE(offset + 2);
-                offset += 5;
-                if (buffer[offset] !== 0)
-                    throw new RecorderError('invalid_gif', 'Malformed GIF control terminator.');
-                offset += 1;
-            }
-            else if (label === 0xff) {
-                if (offset >= buffer.length)
-                    throw new RecorderError('invalid_gif', 'Malformed GIF application block.');
-                const blockSize = buffer[offset];
-                if (blockSize === 11 && offset + 1 + blockSize <= buffer.length) {
-                    const id = buffer.subarray(offset + 1, offset + 1 + blockSize).toString('ascii');
-                    if (id === 'NETSCAPE2.0') {
-                        const subStart = offset + 1 + blockSize;
-                        if (subStart + 4 <= buffer.length &&
-                            buffer[subStart] === 3 &&
-                            buffer[subStart + 1] === 1) {
-                            loopCount = buffer.readUInt16LE(subStart + 2);
-                        }
-                    }
-                }
-                skipSubBlocks();
-            }
-            else {
-                skipSubBlocks();
-            }
-            continue;
-        }
-        if (marker === 0x2c) {
-            if (offset + 9 > buffer.length)
-                throw new RecorderError('invalid_gif', 'GIF image descriptor is truncated.');
-            const imagePacked = buffer[offset + 8];
-            offset += 9;
-            if (imagePacked & 0x80)
-                offset += 3 * (1 << ((imagePacked & 0x07) + 1));
-            if (offset >= buffer.length)
-                throw new RecorderError('invalid_gif', 'GIF image data is truncated.');
-            offset += 1;
-            skipSubBlocks();
-            images += 1;
-            durationCs += pendingDelay;
-            pendingDelay = 0;
-            continue;
-        }
-        throw new RecorderError('invalid_gif', `Unknown GIF block 0x${marker.toString(16)}.`);
-    }
-    return { width, height, imageBlocks: images, durationMs: durationCs * 10, loopCount, complete };
+    walk(0, buffer.length);
+    if (!hasFtyp)
+        mp4Error('MP4 has no ftyp box.');
+    if (!hasMoov)
+        mp4Error('MP4 has no moov box.');
+    const videoTracks = tracks.filter((track) => track.handler === 'vide');
+    const audioTracks = tracks.filter((track) => track.handler === 'soun');
+    if (videoTracks.length !== 1)
+        mp4Error('MP4 must contain exactly one video track.');
+    const video = videoTracks[0];
+    if (!video.codec || video.width < 2 || video.height < 2)
+        mp4Error('MP4 video track is missing codec or dimensions.');
+    const trackDurationMs = video.timescale !== undefined && video.duration !== undefined && video.timescale > 0
+        ? (video.duration / video.timescale) * 1000
+        : 0;
+    return {
+        complete: true,
+        majorBrand,
+        videoCodec: video.codec,
+        width: video.width,
+        height: video.height,
+        durationMs: movieDurationMs > 0 ? movieDurationMs : trackDurationMs,
+        hasAudio: audioTracks.length > 0,
+        videoTracks: videoTracks.length,
+        audioTracks: audioTracks.length,
+    };
 }
-function runPipeline(ffmpeg, ffmpegArgs, gifski, gifskiArgs, timeoutMs) {
+const DECODER_DIAGNOSTIC = /\b(error|corrupt(?:ed|ion)?|invalid(?:\s+\w+)?|truncat(?:ed|ion)?|concealment)\b/iu;
+/** Scans decoder stderr incrementally, checking every byte of each chunk before trimming the window. */
+export class DecoderDiagnosticScanner {
+    #window = '';
+    #found = false;
+    push(text) {
+        const combined = this.#window + text;
+        if (!this.#found && DECODER_DIAGNOSTIC.test(combined))
+            this.#found = true;
+        this.#window = combined.slice(-512);
+    }
+    get found() {
+        return this.#found;
+    }
+}
+function runProcess(file, args, timeoutMs) {
     return new Promise((resolve) => {
-        const left = spawn(ffmpeg, ffmpegArgs, {
+        const child = spawn(file, args, {
             shell: false,
             windowsHide: true,
             stdio: ['ignore', 'pipe', 'pipe'],
         });
-        const right = spawn(gifski, gifskiArgs, {
-            shell: false,
-            windowsHide: true,
-            stdio: ['pipe', 'pipe', 'pipe'],
-        });
-        let stderr = '';
+        let stdout = '';
+        let stderrHead = '';
+        let stderrTail = '';
+        let stderrLength = 0;
+        const scanner = new DecoderDiagnosticScanner();
         let settled = false;
         const finish = (code) => {
             if (settled)
                 return;
             settled = true;
             clearTimeout(timer);
-            resolve({ code, stderr: stderr.slice(-64 * 1024) });
-        };
-        const terminate = () => {
-            left.kill();
-            right.kill();
+            const stderr = stderrLength <= 64 * 1024 ? stderrHead : `${stderrHead}\n${stderrTail}`;
+            resolve({ code, stderr, stdout: stdout.slice(-64 * 1024), diagnostic: scanner.found });
         };
         const timer = setTimeout(() => {
-            terminate();
+            child.kill();
             finish(null);
         }, Math.max(1, timeoutMs));
-        left.stderr?.on('data', (chunk) => {
-            stderr += chunk.toString('utf8');
+        child.stdout?.on('data', (chunk) => {
+            stdout += chunk.toString('utf8');
         });
-        right.stderr?.on('data', (chunk) => {
-            stderr += chunk.toString('utf8');
+        child.stderr?.on('data', (chunk) => {
+            const text = chunk.toString('utf8');
+            stderrLength += text.length;
+            if (stderrHead.length < 64 * 1024) {
+                stderrHead += text.slice(0, 64 * 1024 - stderrHead.length);
+            }
+            stderrTail = (stderrTail + text).slice(-64 * 1024);
+            scanner.push(text);
         });
-        left.stdout?.on('error', () => undefined);
-        right.stdin?.on('error', () => undefined);
-        left.stdout?.pipe(right.stdin);
-        left.once('error', (error) => {
-            stderr += `\n${error.message}`;
-            right.kill();
+        child.once('error', (error) => {
+            stderrHead += `\n${error.message}`;
+            finish(null);
         });
-        right.once('error', (error) => {
-            stderr += `\n${error.message}`;
-            left.kill();
-        });
-        let leftCode = null;
-        let rightCode = null;
-        left.once('close', (code) => {
-            leftCode = code;
-            if (rightCode !== null)
-                finish(leftCode === 0 ? rightCode : leftCode);
-        });
-        right.once('close', (code) => {
-            rightCode = code;
-            if (leftCode !== null)
-                finish(leftCode === 0 ? rightCode : leftCode);
-            else if (code !== 0)
-                left.kill();
-        });
+        child.once('close', (code) => finish(code));
     });
+}
+export function evaluateDecodeResult(result, expected) {
+    if (result.code !== 0) {
+        throw new RecorderError('encoding_failed', `Candidate did not decode cleanly: ${result.stderr.trim().slice(-512) || 'ffmpeg failed.'}`);
+    }
+    if (result.diagnostic === true || DECODER_DIAGNOSTIC.test(result.stderr)) {
+        throw new RecorderError('encoding_failed', 'Candidate decoder reported corrupt or invalid data.');
+    }
+    const videoLine = result.stderr.split(/\r?\n/u).find((line) => line.includes('Video:'));
+    if (videoLine === undefined)
+        throw new RecorderError('encoding_failed', 'Candidate has no video stream.');
+    const video = /Video:\s+([^\s,(]+).*?,\s*([a-z][a-z0-9_]*)(?:\([^)]*\))?,\s*(\d+)x(\d+).*?,\s*([0-9.]+)\s+fps/iu.exec(videoLine);
+    if (!video)
+        throw new RecorderError('encoding_failed', 'Candidate video stream could not be parsed.');
+    const durationMs = parseFfmpegDurationMs(result.stderr);
+    if (durationMs === undefined)
+        throw new RecorderError('encoding_failed', 'Candidate duration could not be measured.');
+    const frameMatches = [...(result.stdout ?? '').matchAll(/^frame=(\d+)\s*$/gmu)];
+    const frames = Number(frameMatches.at(-1)?.[1] ?? 0);
+    const hasAudio = /\bAudio:/u.test(result.stderr);
+    const frameMs = frameDurationMs(expected.fps);
+    const expectedFrames = Math.max(1, Math.round((expected.durationMs / 1000) * expected.fps));
+    const validation = {
+        codec: video[1].toLowerCase(),
+        pixFmt: video[2].toLowerCase(),
+        width: Number(video[3]),
+        height: Number(video[4]),
+        fps: Number(video[5]),
+        durationMs,
+        frames,
+        hasAudio,
+    };
+    if (validation.codec !== 'h264' ||
+        validation.pixFmt !== 'yuv420p' ||
+        validation.width !== expected.width ||
+        validation.height !== expected.height ||
+        Math.abs(validation.fps - expected.fps) > 0.01 ||
+        validation.hasAudio ||
+        Math.abs(validation.durationMs - expected.durationMs) > frameMs ||
+        Math.abs(validation.frames - expectedFrames) > 1) {
+        throw new RecorderError('encoding_failed', 'Candidate stream properties or timing do not match.');
+    }
+    return validation;
+}
+export async function decodeMp4(ffmpeg, outputPath, expected, timeoutMs) {
+    const result = await runProcess(ffmpeg, [
+        '-hide_banner',
+        '-nostats',
+        '-progress',
+        'pipe:1',
+        '-xerror',
+        '-err_detect',
+        'explode',
+        '-i',
+        outputPath,
+        '-map',
+        '0:v:0',
+        '-f',
+        'null',
+        '-',
+    ], timeoutMs);
+    return evaluateDecodeResult(result, expected);
 }
 export class NativeEncoder {
     #pipeline;
-    constructor(pipeline) {
+    #validator;
+    constructor(pipeline, validator) {
         this.#pipeline = pipeline;
+        this.#validator = validator;
     }
     async encode(request) {
         const frameMs = frameDurationMs(request.frameRate);
@@ -353,12 +464,11 @@ export class NativeEncoder {
         for (const candidate of candidates) {
             const remaining = deadline - Date.now();
             if (remaining <= 0)
-                throw new RecorderError('encoding_timeout', 'GIF finalization exceeded its deadline.');
-            const ffmpegArgs = buildY4mArgs(request.stagePath, candidate.width, candidate.height, 0, request.frameRate);
-            const gifskiArgs = buildGifskiArgs(request.outputPath, candidate.width, candidate.height, candidate.quality, request.frameRate);
+                throw new RecorderError('encoding_timeout', 'MP4 finalization exceeded its deadline.');
+            const ffmpegArgs = buildMp4Args(request.stagePath, request.outputPath, candidate.width, candidate.height, candidate.crf, request.frameRate, request.trimStartMs);
             const result = await (this.#pipeline
-                ? this.#pipeline(ffmpegArgs, gifskiArgs, Math.min(remaining, 60_000))
-                : runPipeline(request.ffmpeg, ffmpegArgs, request.gifski, gifskiArgs, Math.min(remaining, 60_000)));
+                ? this.#pipeline(ffmpegArgs, Math.min(remaining, 60_000))
+                : runProcess(request.ffmpeg, ffmpegArgs, Math.min(remaining, 60_000)));
             const attempt = { ...candidate, accepted: false };
             attempts.push(attempt);
             if (result.code !== 0) {
@@ -373,24 +483,51 @@ export class NativeEncoder {
             }
             attempt.bytes = info.size;
             try {
-                const gif = parseGif(await readFile(request.outputPath));
-                if (!gif.complete ||
-                    gif.width !== candidate.width ||
-                    gif.height !== candidate.height ||
-                    gif.imageBlocks < 1 ||
-                    gif.durationMs < frameMs ||
-                    gif.loopCount === 0 ||
-                    Math.abs(gif.durationMs - request.expectedDurationMs) > frameMs) {
+                const mp4 = parseMp4(await readFile(request.outputPath));
+                if (!mp4.complete ||
+                    mp4.videoTracks !== 1 ||
+                    mp4.audioTracks !== 0 ||
+                    (mp4.videoCodec !== 'avc1' && mp4.videoCodec !== 'avc3') ||
+                    mp4.width !== candidate.width ||
+                    mp4.height !== candidate.height ||
+                    Math.abs(mp4.durationMs - request.expectedDurationMs) > frameMs) {
+                    await unlink(request.outputPath).catch(() => undefined);
+                    continue;
+                }
+                const decodeTimeout = Math.min(Math.max(1, deadline - Date.now()), 30_000);
+                const decoded = await (this.#validator
+                    ? this.#validator(request.ffmpeg, request.outputPath, {
+                        width: candidate.width,
+                        height: candidate.height,
+                        fps: request.frameRate,
+                        durationMs: request.expectedDurationMs,
+                    }, decodeTimeout)
+                    : decodeMp4(request.ffmpeg, request.outputPath, {
+                        width: candidate.width,
+                        height: candidate.height,
+                        fps: request.frameRate,
+                        durationMs: request.expectedDurationMs,
+                    }, decodeTimeout));
+                if (decoded.codec !== 'h264' ||
+                    decoded.pixFmt !== 'yuv420p' ||
+                    decoded.width !== candidate.width ||
+                    decoded.height !== candidate.height ||
+                    Math.abs(decoded.fps - request.frameRate) > 0.01 ||
+                    decoded.hasAudio ||
+                    decoded.frames < 1 ||
+                    Math.abs(decoded.durationMs - request.expectedDurationMs) > frameMs ||
+                    Math.abs(decoded.frames - Math.max(1, Math.round(request.expectedDurationMs / frameMs))) >
+                        1) {
                     await unlink(request.outputPath).catch(() => undefined);
                     continue;
                 }
                 attempt.accepted = true;
                 return {
                     bytes: info.size,
-                    width: gif.width,
-                    height: gif.height,
-                    durationMs: gif.durationMs,
-                    imageBlocks: gif.imageBlocks,
+                    width: mp4.width,
+                    height: mp4.height,
+                    durationMs: decoded.durationMs,
+                    frames: decoded.frames,
                     attempts,
                 };
             }
@@ -398,6 +535,6 @@ export class NativeEncoder {
                 await unlink(request.outputPath).catch(() => undefined);
             }
         }
-        throw new RecorderError('size_budget_unreachable', 'No GIF candidate fit the byte budget and timing checks.');
+        throw new RecorderError('size_budget_unreachable', 'No MP4 candidate fit the byte budget and decoding/timing checks.');
     }
 }

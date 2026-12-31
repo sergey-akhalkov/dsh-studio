@@ -140,6 +140,160 @@ export function inlineImageMediaTypeOf(bytes) {
     }
     return undefined;
 }
+/**
+ * Accept only a complete single-video-track H.264 MP4 without audio for Telegram animations.
+ * The walker never allocates from declared sizes and refuses malformed or deeply nested boxes.
+ */
+export function isSilentH264Mp4(bytes) {
+    const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (buffer.length < 24)
+        return false;
+    let boxes = 0;
+    const readBox = (offset, end) => {
+        if (++boxes > 4096 || end - offset < 8)
+            return undefined;
+        let size = buffer.readUInt32BE(offset);
+        const type = buffer.subarray(offset + 4, offset + 8).toString('latin1');
+        let header = 8;
+        if (size === 1) {
+            if (end - offset < 16)
+                return undefined;
+            const big = buffer.readBigUInt64BE(offset + 8);
+            if (big > BigInt(Number.MAX_SAFE_INTEGER))
+                return undefined;
+            size = Number(big);
+            header = 16;
+        }
+        else if (size === 0) {
+            size = end - offset;
+        }
+        if (size < header || offset + size > end)
+            return undefined;
+        return { type, payload: offset + header, end: offset + size };
+    };
+    let offset = 0;
+    let first = true;
+    let hasMoov = false;
+    let hasMdat = false;
+    let moov;
+    while (offset < buffer.length) {
+        const current = readBox(offset, buffer.length);
+        if (!current)
+            return false;
+        if (first) {
+            if (current.type !== 'ftyp' || current.end - current.payload < 8)
+                return false;
+            first = false;
+        }
+        else if (current.type === 'moov') {
+            if (hasMoov)
+                return false;
+            hasMoov = true;
+            moov = { payload: current.payload, end: current.end };
+        }
+        else if (current.type === 'mdat') {
+            if (current.end <= current.payload)
+                return false;
+            hasMdat = true;
+        }
+        else if (!['free', 'skip', 'wide'].includes(current.type)) {
+            return false;
+        }
+        offset = current.end;
+    }
+    if (first || !hasMoov || !hasMdat || moov === undefined)
+        return false;
+    const handlers = [];
+    const codecs = [];
+    const nested = [];
+    const wrongContextContainers = new Set(['moov', 'mdia', 'minf', 'stbl', 'edts', 'dinf']);
+    const walk = (start, end, track, context, depth = 0) => {
+        if (depth > 8)
+            return false;
+        let cursor = start;
+        while (cursor < end) {
+            const current = readBox(cursor, end);
+            if (!current)
+                return false;
+            const { type, payload, end: boxEnd } = current;
+            if (type === 'trak') {
+                if (context !== 'moov' || track !== undefined)
+                    return false;
+                const index = handlers.length;
+                handlers.push(undefined);
+                codecs.push(undefined);
+                nested.push({ mdia: 0, minf: 0, stbl: 0, edts: 0, dinf: 0 });
+                if (!walk(payload, boxEnd, index, 'trak', depth + 1))
+                    return false;
+            }
+            else if (type === 'hdlr') {
+                if (context !== 'mdia' || track === undefined || handlers[track] !== undefined)
+                    return false;
+                if (boxEnd - payload < 12)
+                    return false;
+                handlers[track] = buffer.subarray(payload + 8, payload + 12).toString('latin1');
+            }
+            else if (type === 'stsd') {
+                if (context !== 'stbl' || track === undefined || codecs[track] !== undefined)
+                    return false;
+                if (boxEnd - payload < 8)
+                    return false;
+                const entries = buffer.readUInt32BE(payload + 4);
+                if (entries < 1 || entries > 64)
+                    return false;
+                let entryOffset = payload + 8;
+                const list = [];
+                for (let index = 0; index < entries; index += 1) {
+                    if (entryOffset + 8 > boxEnd)
+                        return false;
+                    const entrySize = buffer.readUInt32BE(entryOffset);
+                    if (entrySize < 8 || entryOffset + entrySize > boxEnd)
+                        return false;
+                    list.push(buffer.subarray(entryOffset + 4, entryOffset + 8).toString('latin1'));
+                    entryOffset += entrySize;
+                }
+                if (entryOffset !== boxEnd)
+                    return false;
+                codecs[track] = list;
+            }
+            else if (track !== undefined &&
+                ((type === 'mdia' && context === 'trak') ||
+                    (type === 'minf' && context === 'mdia') ||
+                    (type === 'stbl' && context === 'minf') ||
+                    (type === 'edts' && context === 'trak') ||
+                    (type === 'dinf' && context === 'minf'))) {
+                const key = type;
+                if (nested[track][key] !== 0)
+                    return false;
+                nested[track][key] = 1;
+                if (!walk(payload, boxEnd, track, type, depth + 1))
+                    return false;
+            }
+            else if (wrongContextContainers.has(type)) {
+                return false;
+            }
+            cursor = boxEnd;
+        }
+        return cursor === end;
+    };
+    if (!walk(moov.payload, moov.end, undefined, 'moov'))
+        return false;
+    if (handlers.length !== 1 || handlers[0] !== 'vide')
+        return false;
+    if (nested[0].mdia !== 1 || nested[0].minf !== 1 || nested[0].stbl !== 1)
+        return false;
+    const videoCodecs = codecs[0];
+    return (videoCodecs !== undefined &&
+        videoCodecs.length >= 1 &&
+        videoCodecs.every((codec) => codec === 'avc1' || codec === 'avc3'));
+}
+/** GIF and silent H.264 MP4 are uploaded as Telegram animations; everything else is a document. */
+export function isAnimationUpload(file) {
+    if (file.mimeType === 'image/gif' || /\.gif$/iu.test(file.name))
+        return true;
+    const mp4 = file.mimeType === 'video/mp4' || /\.mp4$/iu.test(file.name);
+    return mp4 && isSilentH264Mp4(file.bytes);
+}
 function mediaOfFile(kind, file, fallbackName, fallbackMime) {
     return {
         kind,

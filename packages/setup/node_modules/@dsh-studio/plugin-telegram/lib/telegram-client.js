@@ -2,6 +2,7 @@
  * Outbound-only Telegram Bot API client over `fetch`. It opens no listener and
  * never places the token in a message, error, or log.
  */
+import { isAnimationUpload } from './media.js';
 /** One classified Telegram failure. Messages never carry the bot token. */
 export class TelegramError extends Error {
     code;
@@ -336,7 +337,7 @@ export class TelegramClient {
         }
         return Buffer.concat(chunks);
     }
-    /** Send one local file as a Telegram animation (GIF) or document. */
+    /** Send one local file as a Telegram animation (GIF or silent H.264 MP4) or document. */
     async sendFile(chatId, file) {
         const form = new FormData();
         form.set('chat_id', String(chatId));
@@ -345,9 +346,9 @@ export class TelegramClient {
         if (file.caption !== undefined && file.caption !== '') {
             form.set('caption', file.caption.slice(0, 1024));
         }
-        const isGif = file.mimeType === 'image/gif' || /\.gif$/i.test(file.name);
-        const method = isGif ? 'sendAnimation' : 'sendDocument';
-        const field = isGif ? 'animation' : 'document';
+        const animation = isAnimationUpload(file);
+        const method = animation ? 'sendAnimation' : 'sendDocument';
+        const field = animation ? 'animation' : 'document';
         form.set(field, new Blob([new Uint8Array(file.bytes)], { type: file.mimeType ?? 'application/octet-stream' }), file.name);
         const result = await this.request(method, { body: form }, undefined, 120_000);
         requireReceipt(result, method, chatId);

@@ -4,6 +4,7 @@ import { access, lstat, mkdir, readdir, readFile, rename, rm, unlink, writeFile,
 import { hostname as osHostname } from 'node:os';
 import { basename, join, relative, resolve, sep } from 'node:path';
 import { RecorderError } from './errors.js';
+import { parseMp4 } from './media.js';
 export function newRecordingId() {
     return randomUUID();
 }
@@ -20,7 +21,7 @@ export function recordingPaths(workspaceInput, recordingId) {
         recordingsRoot,
         stagingDir,
         finalDir,
-        gif: join(stagingDir, 'recording.gif'),
+        video: join(stagingDir, 'recording.mp4'),
         metadata: join(stagingDir, 'recording.json'),
     };
 }
@@ -63,9 +64,12 @@ export async function writeMetadata(paths, metadata) {
     });
 }
 export async function publishRecording(paths) {
-    const header = await readFile(paths.gif);
-    if (header.length < 13 || header.subarray(0, 3).toString('ascii') !== 'GIF') {
-        throw new RecorderError('invalid_gif', 'Staged GIF is missing or malformed.');
+    const video = parseMp4(await readFile(paths.video));
+    if (!video.complete ||
+        (video.videoCodec !== 'avc1' && video.videoCodec !== 'avc3') ||
+        video.videoTracks !== 1 ||
+        video.audioTracks !== 0) {
+        throw new RecorderError('invalid_mp4', 'Staged MP4 is missing or malformed.');
     }
     await lstat(paths.metadata);
     await unlink(join(paths.stagingDir, '.owner.json')).catch(() => undefined);
@@ -80,7 +84,19 @@ export async function publishRecording(paths) {
             throw error;
     }
     await rename(paths.stagingDir, paths.finalDir);
-    return join(paths.finalDir, 'recording.gif');
+    return join(paths.finalDir, 'recording.mp4');
+}
+export async function removeLosslessMaster(paths) {
+    const master = join(paths.stagingDir, 'capture.mkv');
+    if (!inside(paths.workspace, master)) {
+        throw new RecorderError('unsafe_output', 'Lossless master escaped the invoking workspace.');
+    }
+    try {
+        await unlink(master);
+    }
+    catch (error) {
+        throw new RecorderError('master_cleanup_failed', `Owned lossless master could not be removed: ${master}: ${error instanceof Error ? error.message : String(error)}`);
+    }
 }
 export async function discardStaging(paths) {
     if (!inside(paths.workspace, paths.stagingDir))
