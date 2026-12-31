@@ -504,6 +504,15 @@ describe('mesh Connector', () => {
     expect(
       Buffer.concat(chunks.map((chunk) => Buffer.from(chunk.data, 'base64'))).equals(bytes),
     ).toBe(true)
+    const mp4Path = join(dir, 'demo.mp4')
+    writeFileSync(mp4Path, bytes)
+    await connector.shareFile({ sessionId: live.id, path: mp4Path })
+    const mp4Chunks = calls
+      .filter((call) => call.method === 'hub.fileShare')
+      .map((call) => call.params as HubFileShareChunk)
+      .filter((chunk) => chunk.name === 'demo.mp4')
+    expect(mp4Chunks).toHaveLength(2)
+    expect(mp4Chunks[0]).toMatchObject({ name: 'demo.mp4', mimeType: 'video/mp4' })
     const sourcePath = join(dir, 'source.ts')
     writeFileSync(sourcePath, 'export {}\n')
     await expect(connector.shareFile({ sessionId: live.id, path: sourcePath })).rejects.toThrow(

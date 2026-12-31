@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { afterEach, describe, expect, it } from 'vitest'
 import { TelegramClient, TelegramError } from '../src/host/telegram-client.js'
+import { makeTelegramMp4 } from './mp4-fixture.js'
 
 interface Recorded {
   readonly method: string
@@ -427,5 +428,107 @@ describe('Telegram client over a local fake server', () => {
     expect(requests[1]?.url).toBe('/botbot-token/sendDocument')
     expect(requests[1]?.body).toContain('name="document"; filename="report.html"')
     expect(requests[1]?.body).toContain('<h1>report</h1>')
+  })
+
+  it('uploads silent H.264 MP4 as an animation and audio/codec/malformed MP4 as documents', async () => {
+    const requests: { url: string; body: string }[] = []
+    const server = await startRawServer((request, response, body) => {
+      requests.push({ url: request.url ?? '', body: body.toString('latin1') })
+      reply(response, 200, { ok: true, result: { message_id: 10, chat: { id: -100 } } })
+    })
+    servers.push(server)
+    const client = new TelegramClient({ token: 'bot-token', baseUrl: server.url })
+    await client.sendFile(-100, {
+      name: 'demo.mp4',
+      bytes: makeTelegramMp4(),
+      mimeType: 'video/mp4',
+      caption: 'MP4 animation',
+    })
+    await client.sendFile(-100, {
+      name: 'audio.mp4',
+      bytes: makeTelegramMp4({ withAudio: true }),
+      mimeType: 'video/mp4',
+    })
+    await client.sendFile(-100, {
+      name: 'hevc.mp4',
+      bytes: makeTelegramMp4({ codec: 'hvc1' }),
+      mimeType: 'video/mp4',
+    })
+    await client.sendFile(-100, {
+      name: 'broken.mp4',
+      bytes: makeTelegramMp4({ truncate: true }),
+      mimeType: 'video/mp4',
+    })
+    await client.sendFile(-100, {
+      name: 'duplicate.mp4',
+      bytes: makeTelegramMp4({ duplicateHdlr: true }),
+      mimeType: 'video/mp4',
+    })
+    await client.sendFile(-100, {
+      name: 'duplicate-stsd.mp4',
+      bytes: makeTelegramMp4({ duplicateStsd: true }),
+      mimeType: 'video/mp4',
+    })
+    await client.sendFile(-100, {
+      name: 'extra-track.mp4',
+      bytes: makeTelegramMp4({ extraTrackHandler: 'meta' }),
+      mimeType: 'video/mp4',
+    })
+    await client.sendFile(-100, {
+      name: 'stray-mdia.mp4',
+      bytes: makeTelegramMp4({ strayMdia: true }),
+      mimeType: 'video/mp4',
+    })
+    await client.sendFile(-100, {
+      name: 'root-mdia.mp4',
+      bytes: makeTelegramMp4({ rootMdia: true }),
+      mimeType: 'video/mp4',
+    })
+    await client.sendFile(-100, {
+      name: 'duplicate-mdia.mp4',
+      bytes: makeTelegramMp4({ duplicateContainer: 'mdia' }),
+      mimeType: 'video/mp4',
+    })
+    await client.sendFile(-100, {
+      name: 'duplicate-minf.mp4',
+      bytes: makeTelegramMp4({ duplicateContainer: 'minf' }),
+      mimeType: 'video/mp4',
+    })
+    await client.sendFile(-100, {
+      name: 'duplicate-stbl.mp4',
+      bytes: makeTelegramMp4({ duplicateContainer: 'stbl' }),
+      mimeType: 'video/mp4',
+    })
+    await client.sendFile(-100, {
+      name: 'highbit-ftyp.mp4',
+      bytes: makeTelegramMp4({ highBitFtyp: true }),
+      mimeType: 'video/mp4',
+    })
+    await client.sendFile(-100, {
+      name: 'highbit-codec.mp4',
+      bytes: makeTelegramMp4({ highBitCodec: true }),
+      mimeType: 'video/mp4',
+    })
+    expect(requests).toHaveLength(14)
+    expect(requests[0]?.url).toBe('/botbot-token/sendAnimation')
+    expect(requests[0]?.body).toContain('name="animation"; filename="demo.mp4"')
+    expect(requests[0]?.body).toContain('MP4 animation')
+    for (const index of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]) {
+      expect(requests[index]?.url).toBe('/botbot-token/sendDocument')
+      expect(requests[index]?.body).toContain('name="document"')
+    }
+    expect(requests[1]?.body).toContain('filename="audio.mp4"')
+    expect(requests[2]?.body).toContain('filename="hevc.mp4"')
+    expect(requests[3]?.body).toContain('filename="broken.mp4"')
+    expect(requests[4]?.body).toContain('filename="duplicate.mp4"')
+    expect(requests[5]?.body).toContain('filename="duplicate-stsd.mp4"')
+    expect(requests[6]?.body).toContain('filename="extra-track.mp4"')
+    expect(requests[7]?.body).toContain('filename="stray-mdia.mp4"')
+    expect(requests[8]?.body).toContain('filename="root-mdia.mp4"')
+    expect(requests[9]?.body).toContain('filename="duplicate-mdia.mp4"')
+    expect(requests[10]?.body).toContain('filename="duplicate-minf.mp4"')
+    expect(requests[11]?.body).toContain('filename="duplicate-stbl.mp4"')
+    expect(requests[12]?.body).toContain('filename="highbit-ftyp.mp4"')
+    expect(requests[13]?.body).toContain('filename="highbit-codec.mp4"')
   })
 })
