@@ -2822,24 +2822,30 @@ export class RemoteSessionBridge {
     const record = remote as Record<string, unknown>
     if (typeof record.$on !== 'function') return
     this.remoteEventsWrapped = true
-    const original = (record.$on as (...args: unknown[]) => unknown).bind(remote)
-    const wrapped = (event: unknown, listener: unknown): unknown => {
-      const dispose = original(event, listener)
+    const traced = record as unknown as { readonly [key: symbol]: unknown }
+    const target = (traced[Symbol.for('cordis.original')] ?? record) as Record<string, unknown>
+    const prototype = Object.getPrototypeOf(target) as Record<string, unknown> | null
+    const original = (
+      prototype !== null && typeof prototype.$on === 'function' ? prototype.$on : target.$on
+    ) as (this: unknown, event: unknown, listener: unknown) => unknown
+    const bridge = this
+    const wrapped = function (this: unknown, event: unknown, listener: unknown): unknown {
+      const dispose = original.call(this, event, listener)
       if (
         (event !== 'approval/request' && event !== 'user-questions/request') ||
         typeof listener !== 'function'
       ) {
         return dispose
       }
-      let listeners = this.remoteEventListeners.get(event)
+      let listeners = bridge.remoteEventListeners.get(event)
       if (listeners === undefined) {
         listeners = new Set()
-        this.remoteEventListeners.set(event, listeners)
+        bridge.remoteEventListeners.set(event, listeners)
       }
       const registered = listener as (...args: unknown[]) => unknown
       listeners.add(registered)
-      this.suppressedInteractions.clear()
-      this.reconcileAllInteractionPresentations()
+      bridge.suppressedInteractions.clear()
+      bridge.reconcileAllInteractionPresentations()
       return () => {
         listeners?.delete(registered)
         if (typeof dispose === 'function') dispose()
