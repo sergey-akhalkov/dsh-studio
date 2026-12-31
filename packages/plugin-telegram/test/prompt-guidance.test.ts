@@ -21,6 +21,7 @@ describe('telegram artifact prompt guidance', () => {
     for (const token of [
       'HTML',
       'GIF',
+      'video',
       'screenshot',
       'image',
       'PDF',

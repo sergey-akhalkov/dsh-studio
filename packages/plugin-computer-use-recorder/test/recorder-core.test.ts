@@ -1,18 +1,34 @@
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { spawn } from 'node:child_process'
+import {
+  access,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  symlink,
+  unlink,
+  writeFile,
+} from 'node:fs/promises'
+import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { describe, expect, it } from 'vitest'
 import { Config, resolveConfig } from '../src/host/config.js'
-import type { ClientReport, NativeWindow, RecordingConfig } from '../src/host/contracts.js'
+import type {
+  ClientReport,
+  NativeWindow,
+  RecordingConfig,
+  RecordingDeps,
+} from '../src/host/contracts.js'
+import { RecorderError } from '../src/host/errors.js'
 import {
   buildCaptureArgs,
-  buildGifskiArgs,
-  buildY4mArgs,
+  buildMp4Args,
   candidateLadder,
   inspectStage,
   parseFfmpegDurationMs,
-  parseGif,
+  parseMp4,
 } from '../src/host/media.js'
 import { choosePreview, previewHealthy } from '../src/host/preview.js'
 import { RecordingManager } from '../src/host/recording.js'
@@ -26,39 +42,7 @@ import type {
   RuntimeProvider,
   SpawnedProcess,
 } from './helpers.js'
-
-function gifBytes(frames = 2, delayCs = 4, width = 1, height = 1): Buffer {
-  const parts: Buffer[] = []
-  parts.push(Buffer.from('GIF89a', 'ascii'))
-  const lsd = Buffer.alloc(7)
-  lsd.writeUInt16LE(width, 0)
-  lsd.writeUInt16LE(height, 2)
-  lsd[4] = 0x80
-  parts.push(lsd, Buffer.from([0, 0, 0, 255, 255, 255]))
-  for (let i = 0; i < frames; i += 1) {
-    const gce = Buffer.alloc(8)
-    gce[0] = 0x21
-    gce[1] = 0xf9
-    gce[2] = 4
-    gce.writeUInt16LE(delayCs, 4)
-    parts.push(gce)
-    const image = Buffer.alloc(15)
-    image[0] = 0x2c
-    image.writeUInt16LE(0, 1)
-    image.writeUInt16LE(0, 3)
-    image.writeUInt16LE(width, 5)
-    image.writeUInt16LE(height, 7)
-    image[9] = 0
-    image[10] = 2
-    image[11] = 2
-    image[12] = 0x44
-    image[13] = 0x01
-    image[14] = 0
-    parts.push(image)
-  }
-  parts.push(Buffer.from([0x3b]))
-  return Buffer.concat(parts)
-}
+import { makeMp4 } from './mp4-fixture.js'
 
 function report(now: number, overrides: Record<string, unknown> = {}) {
   return {
@@ -141,6 +125,7 @@ async function makeHarness(
     maxConcurrentRecordings?: number
     config?: RecordingConfig | (() => RecordingConfig)
     encoder?: Encoder
+    publish?: NonNullable<RecordingDeps['publish']>
     spawn?: (args: string[]) => SpawnedProcess
     run?: ProcessRunner['run']
     runtime?: RuntimeProvider
@@ -167,7 +152,7 @@ async function makeHarness(
     },
     run:
       options.run ??
-      (async (file, args) => {
+      (async (_file, args) => {
         if (args.includes('filter=gfxcapture')) {
           return {
             code: 0,
@@ -177,8 +162,17 @@ async function makeHarness(
             timedOut: false,
           }
         }
-        if (file.includes('gifski') && args.includes('--version')) {
-          return { code: 0, signal: null, stderr: '', stdout: 'gifski 1.34.0', timedOut: false }
+        if (args.includes('encoder=libx264')) {
+          return {
+            code: 0,
+            signal: null,
+            stderr: '',
+            stdout: 'libx264 H.264 / AVC',
+            timedOut: false,
+          }
+        }
+        if (args.includes('muxer=mp4')) {
+          return { code: 0, signal: null, stderr: '', stdout: 'Muxer mp4 MP4', timedOut: false }
         }
         return { code: 0, signal: null, stderr: '', stdout: '', timedOut: false }
       }),
@@ -186,7 +180,7 @@ async function makeHarness(
   const runtime: RuntimeProvider = options.runtime ?? {
     platform: 'win32',
     async resolve() {
-      return { ffmpeg: 'ffmpeg.exe', gifski: 'gifski.exe' }
+      return { ffmpeg: 'ffmpeg.exe' }
     },
   }
   const locator: NativeLocator = {
@@ -213,19 +207,23 @@ async function makeHarness(
   const encoder: Encoder = options.encoder ?? {
     async encode(request) {
       encoderRequest = request
-      const gif = gifBytes(2, 4, request.outputWidth, request.outputHeight)
+      const gif = makeMp4({
+        width: request.outputWidth,
+        height: request.outputHeight,
+        durationMs: request.expectedDurationMs,
+      })
       await writeFile(request.outputPath, gif)
       return {
         bytes: gif.length,
         width: request.outputWidth,
         height: request.outputHeight,
         durationMs: request.expectedDurationMs,
-        imageBlocks: 2,
+        frames: 2,
         attempts: [
           {
             width: request.outputWidth,
             height: request.outputHeight,
-            quality: 100,
+            crf: 18,
             bytes: gif.length,
             accepted: true,
           },
@@ -258,6 +256,7 @@ async function makeHarness(
       runtime,
       runner,
       encoder: overrides.encoder ?? encoder,
+      ...(options.publish === undefined ? {} : { publish: options.publish }),
       now: () => now,
       sleep: async (ms) => {
         now += ms
@@ -364,7 +363,7 @@ describe('recorder config and preview selection', () => {
   })
 })
 
-describe('media command construction and GIF validation', () => {
+describe('media command construction and MP4 validation', () => {
   it('builds a cropped, cursor-free gfxcapture command and deterministic candidates', () => {
     const args = buildCaptureArgs(
       '4242',
@@ -395,31 +394,32 @@ describe('media command construction and GIF validation', () => {
     )
     expect(twenty.join(' ')).toContain('max_framerate=20')
     expect(twenty.join(' ')).toContain('fps=20')
-    expect(buildY4mArgs('stage.mkv', 640, 360, 0, 20)).toEqual(expect.arrayContaining(['-r', '20']))
-    const gifski20 = buildGifskiArgs('out.gif', 640, 360, 90, 20)
-    expect(gifski20[gifski20.indexOf('--fps') + 1]).toBe('20')
+    const encoder20 = buildMp4Args('stage.mkv', 'out.mp4', 640, 360, 18, 20)
+    expect(encoder20[encoder20.indexOf('-r') + 1]).toBe('20')
     const ladder = candidateLadder(720, 576, 18)
-    expect(ladder[0]).toEqual({ width: 720, height: 576, quality: 100 })
+    expect(ladder[0]).toEqual({ width: 720, height: 576, crf: 18 })
+    expect(ladder[1]).toEqual({ width: 720, height: 576, crf: 20 })
+    expect(ladder[2]).toEqual({ width: 720, height: 576, crf: 22 })
+    expect(ladder[3]).toEqual({ width: 612, height: 490, crf: 18 })
     expect(ladder.length).toBeLessThanOrEqual(18)
     expect(ladder.some((item) => item.width > 720 || item.height > 576)).toBe(false)
-    expect(buildY4mArgs('stage.mkv', 640, 360)).toContain('scale=640:360:flags=lanczos')
-    expect(buildGifskiArgs('out.gif', 640, 360, 90)).toContain('100')
+    expect(encoder20[encoder20.indexOf('-vf') + 1]).toContain('scale=640:360:flags=lanczos')
     expect(parseFfmpegDurationMs('Duration: 00:00:02.04, start: 0.000000, bitrate: 1 kb/s')).toBe(
       2040,
     )
   })
 
-  it('parses complete multi-frame GIFs and rejects truncation', () => {
-    const gif = parseGif(gifBytes(2, 4))
-    expect(gif).toEqual({
-      width: 1,
-      height: 1,
-      imageBlocks: 2,
+  it('parses complete H.264 MP4s and rejects truncation', () => {
+    const mp4 = parseMp4(makeMp4({ width: 640, height: 360, durationMs: 80 }))
+    expect(mp4).toMatchObject({
+      width: 640,
+      height: 360,
+      videoCodec: 'avc1',
       durationMs: 80,
-      loopCount: null,
+      hasAudio: false,
       complete: true,
     })
-    expect(parseGif(gifBytes(2, 4).subarray(0, -1)).complete).toBe(false)
+    expect(() => parseMp4(makeMp4({ truncateMoov: true }))).toThrow(/truncated/)
   })
 
   it('detects leading black frames and all-black staged video', async () => {
@@ -443,15 +443,19 @@ describe('media command construction and GIF validation', () => {
       'stage.mkv',
     )
     expect(all).toEqual({ durationMs: 2000, trimStartMs: 0, allBlack: true })
-    expect(buildY4mArgs('stage.mkv', 640, 360, 160)).toEqual(
+    expect(buildMp4Args('stage.mkv', 'out.mp4', 640, 360, 18, 24, 160)).toEqual(
       expect.arrayContaining(['-ss', '0.160']),
     )
   })
 })
 
 describe('RecordingManager lifecycle', () => {
-  it('starts, stops and publishes a workspace-local GIF and metadata', async () => {
+  it('starts, stops and publishes a workspace-local MP4 and metadata while removing the master', async () => {
     const harness = await makeHarness()
+    const legacy = join(harness.workspace, '.dsh', 'design', 'recordings', 'legacy')
+    await mkdir(legacy, { recursive: true })
+    await writeFile(join(legacy, 'recording.gif'), Buffer.from('GIF89a-old'))
+    await writeFile(join(legacy, 'recording.json'), '{"schemaVersion":1}')
     const started = await harness.manager.execute(
       { operation: 'start', requestId: 'req-1' },
       { agent: harness.agent },
@@ -486,7 +490,7 @@ describe('RecordingManager lifecycle', () => {
     ])
     expect(concurrentStop).toEqual(stopped)
     expect(stopped.state).toBe('saved')
-    expect(stopped.output?.gif).toContain(join('.dsh', 'design', 'recordings'))
+    expect(stopped.output?.video).toContain(join('.dsh', 'design', 'recordings'))
     const metadata = JSON.parse(await readFile(stopped.output!.metadata!, 'utf8'))
     expect(metadata.captureMethod).toBe('wgc-dsh-window')
     expect(metadata.fps).toBe(24)
@@ -500,9 +504,14 @@ describe('RecordingManager lifecycle', () => {
     expect(serialized).not.toContain('session-1')
     expect(serialized).not.toContain(harness.workspace)
     expect(serialized).not.toContain('4242')
-    expect(
-      await readFile(stopped.output!.gif!).then((value) => value.subarray(0, 3).toString()),
-    ).toBe('GIF')
+    expect((await readFile(stopped.output!.video!)).subarray(4, 8).toString()).toBe('ftyp')
+    expect(await readFile(stopped.output!.metadata!, 'utf8')).toContain('"schemaVersion": 2')
+    expect(await readFile(stopped.output!.metadata!, 'utf8')).toContain(
+      '"artifact": "recording.mp4"',
+    )
+    expect(await readFile(stopped.output!.metadata!, 'utf8')).toContain('"mimeType": "video/mp4"')
+    expect(await readFile(stopped.output!.metadata!, 'utf8')).toContain('"codec": "h264"')
+    await expect(access(join(stopped.output!.video!, '..', 'capture.mkv'))).rejects.toThrow()
     expect(harness.spawnCalls[0]!.join(' ')).toContain('crop=1400:900:0:0')
     expect(harness.getEncoderRequest()).toMatchObject({
       sourceWidth: 1400,
@@ -520,7 +529,49 @@ describe('RecordingManager lifecycle', () => {
       { agent: harness.agent },
     )
     expect(afterSave.state).toBe('saved')
-    expect((await readFile(stopped.output!.gif!)).subarray(0, 3).toString()).toBe('GIF')
+    expect((await readFile(stopped.output!.video!)).subarray(4, 8).toString()).toBe('ftyp')
+    expect(await readFile(join(legacy, 'recording.gif'), 'utf8')).toBe('GIF89a-old')
+    expect(await readFile(join(legacy, 'recording.json'), 'utf8')).toBe('{"schemaVersion":1}')
+  })
+
+  it('fails finalization when the owned lossless master cannot be removed and publishes nothing', async () => {
+    const lockedMasterEncoder: Encoder = {
+      async encode(request) {
+        const mp4 = makeMp4({
+          width: request.outputWidth,
+          height: request.outputHeight,
+          durationMs: request.expectedDurationMs,
+        })
+        await writeFile(request.outputPath, mp4)
+        await unlink(request.stagePath)
+        await mkdir(request.stagePath)
+        return {
+          bytes: mp4.length,
+          width: request.outputWidth,
+          height: request.outputHeight,
+          durationMs: request.expectedDurationMs,
+          frames: 2,
+          attempts: [],
+        }
+      },
+    }
+    const harness = await makeHarness({ encoder: lockedMasterEncoder })
+    const started = await harness.manager.execute(
+      { operation: 'start', requestId: 'locked-master' },
+      { agent: harness.agent },
+    )
+    const stopped = await harness.manager.execute(
+      { operation: 'stop', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    expect(stopped.state).toBe('failed')
+    expect(stopped.error).toMatchObject({ code: 'master_cleanup_failed' })
+    expect(stopped.error?.message).toContain('capture.mkv')
+    expect(stopped.error?.message).toContain(harness.workspace)
+    expect(stopped.output).toBeUndefined()
+    await expect(
+      access(join(harness.workspace, '.dsh', 'design', 'recordings', started.recordingId!)),
+    ).rejects.toThrow()
   })
 
   it('applies live settings changes to subsequent recordings', async () => {
@@ -726,7 +777,7 @@ describe('RecordingManager lifecycle', () => {
           'design',
           'recordings',
           started.recordingId!,
-          'recording.gif',
+          'recording.mp4',
         ),
       ),
     ).rejects.toThrow()
@@ -805,7 +856,7 @@ describe('RecordingManager lifecycle', () => {
   })
 
   it('trims synthetic leading black frames from the staged recording', async () => {
-    const run: ProcessRunner['run'] = async (file, args) => {
+    const run: ProcessRunner['run'] = async (_file, args) => {
       if (args.includes('filter=gfxcapture')) {
         return {
           code: 0,
@@ -815,8 +866,11 @@ describe('RecordingManager lifecycle', () => {
           timedOut: false,
         }
       }
-      if (file.includes('gifski') && args.includes('--version')) {
-        return { code: 0, signal: null, stderr: '', stdout: 'gifski 1.34.0', timedOut: false }
+      if (args.includes('encoder=libx264')) {
+        return { code: 0, signal: null, stderr: '', stdout: 'libx264 H.264 / AVC', timedOut: false }
+      }
+      if (args.includes('muxer=mp4')) {
+        return { code: 0, signal: null, stderr: '', stdout: 'Muxer mp4 MP4', timedOut: false }
       }
       if (args.includes('blackdetect=d=0.04:pix_th=0.10')) {
         return {
@@ -845,7 +899,7 @@ describe('RecordingManager lifecycle', () => {
   })
 
   it('rejects an all-black capture before invoking the encoder', async () => {
-    const run: ProcessRunner['run'] = async (file, args) => {
+    const run: ProcessRunner['run'] = async (_file, args) => {
       if (args.includes('filter=gfxcapture')) {
         return {
           code: 0,
@@ -855,8 +909,11 @@ describe('RecordingManager lifecycle', () => {
           timedOut: false,
         }
       }
-      if (file.includes('gifski') && args.includes('--version')) {
-        return { code: 0, signal: null, stderr: '', stdout: 'gifski 1.34.0', timedOut: false }
+      if (args.includes('encoder=libx264')) {
+        return { code: 0, signal: null, stderr: '', stdout: 'libx264 H.264 / AVC', timedOut: false }
+      }
+      if (args.includes('muxer=mp4')) {
+        return { code: 0, signal: null, stderr: '', stdout: 'Muxer mp4 MP4', timedOut: false }
       }
       if (args.includes('blackdetect=d=0.04:pix_th=0.10')) {
         return {
@@ -889,7 +946,7 @@ describe('RecordingManager lifecycle', () => {
           'design',
           'recordings',
           started.recordingId!,
-          'recording.gif',
+          'recording.mp4',
         ),
       ),
     ).rejects.toThrow()
@@ -917,7 +974,7 @@ describe('RecordingManager lifecycle', () => {
           'design',
           'recordings',
           started.recordingId!,
-          'recording.gif',
+          'recording.mp4',
         ),
       ),
     ).rejects.toThrow()
@@ -945,32 +1002,25 @@ describe('RecordingManager lifecycle', () => {
           'design',
           'recordings',
           started.recordingId!,
-          'recording.gif',
+          'recording.mp4',
         ),
       ),
     ).rejects.toThrow()
   })
 
-  it('prevents a pending encoder from publishing after cancel', async () => {
-    let releaseEncoder: (() => void) | undefined
+  it('waits for a cancelled encoder to stop before discarding and publishing', async () => {
     let encoderStarted = false
-    const gate = new Promise<void>((resolve) => {
-      releaseEncoder = resolve
-    })
+    let encoderSettled = false
     const deferred: Encoder = {
       async encode(request) {
         encoderStarted = true
-        await gate
-        const gif = gifBytes(2, 4, request.sourceWidth, request.sourceHeight)
-        await writeFile(request.outputPath, gif)
-        return {
-          bytes: gif.length,
-          width: request.sourceWidth,
-          height: request.sourceHeight,
-          durationMs: request.expectedDurationMs,
-          imageBlocks: 2,
-          attempts: [],
-        }
+        await new Promise<void>((resolve) => {
+          if (request.signal?.aborted) return resolve()
+          request.signal?.addEventListener('abort', () => resolve(), { once: true })
+        })
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        encoderSettled = true
+        throw new Error('MP4 finalization was cancelled.')
       },
     }
     const harness = await makeHarness({ encoder: deferred })
@@ -991,9 +1041,10 @@ describe('RecordingManager lifecycle', () => {
       { agent: harness.agent },
     )
     expect(cancelled.state).toBe('cancelled')
-    releaseEncoder?.()
+    expect(encoderSettled).toBe(true)
     const stopped = await stopping
     expect(stopped.state).toBe('cancelled')
+    expect(stopped.error).toBeUndefined()
     await expect(
       readFile(
         join(
@@ -1002,44 +1053,198 @@ describe('RecordingManager lifecycle', () => {
           'design',
           'recordings',
           started.recordingId!,
-          'recording.gif',
+          'recording.mp4',
         ),
       ),
     ).rejects.toThrow()
   })
 
-  it('recovers after plugin replacement while stale finalization cannot publish', async () => {
-    let releaseOld: (() => void) | undefined
-    let oldStarted = false
+  it('discards a publication that completes after cancel and never becomes saved', async () => {
+    let publishStarted = false
+    let releasePublish: (() => void) | undefined
     const gate = new Promise<void>((resolve) => {
-      releaseOld = resolve
+      releasePublish = resolve
     })
+    const publish: NonNullable<RecordingDeps['publish']> = async (paths, signal) => {
+      publishStarted = true
+      await gate
+      await rename(paths.stagingDir, paths.finalDir)
+      expect(signal?.aborted).toBe(true)
+      return join(paths.finalDir, 'recording.mp4')
+    }
+    const harness = await makeHarness({ publish })
+    const started = await harness.manager.execute(
+      { operation: 'start', requestId: 'late-publish' },
+      { agent: harness.agent },
+    )
+    const stopping = harness.manager.execute(
+      { operation: 'stop', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    for (let attempt = 0; attempt < 100 && !publishStarted; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    expect(publishStarted).toBe(true)
+    const cancelling = harness.manager.execute(
+      { operation: 'cancel', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    releasePublish?.()
+    const cancelled = await cancelling
+    expect(cancelled.state).toBe('cancelled')
+    expect((await stopping).state).toBe('cancelled')
+    const finalDir = join(harness.workspace, '.dsh', 'design', 'recordings', started.recordingId!)
+    await expect(access(finalDir)).rejects.toThrow()
+    await expect(access(join(finalDir, 'recording.mp4'))).rejects.toThrow()
+  })
+
+  it.skipIf(process.platform !== 'win32')(
+    'reports a failed rollback after late publication instead of saving',
+    async () => {
+      let publishStarted = false
+      let releasePublish: (() => void) | undefined
+      const gate = new Promise<void>((resolve) => {
+        releasePublish = resolve
+      })
+      let locker: ReturnType<typeof spawn> | undefined
+      let lockerExited: Promise<void> = Promise.resolve()
+      let locked = ''
+      let ready = ''
+      let script = ''
+      const publish: NonNullable<RecordingDeps['publish']> = async (paths) => {
+        publishStarted = true
+        await gate
+        await rename(paths.stagingDir, paths.finalDir)
+        await writeFile(locked, 'locked')
+        locker = spawn('powershell.exe', ['-NoProfile', '-Command', script], {
+          windowsHide: true,
+          stdio: 'ignore',
+        })
+        lockerExited = new Promise<void>((resolve) => locker?.once('exit', () => resolve()))
+        for (let attempt = 0; attempt < 200; attempt += 1) {
+          try {
+            await readFile(ready)
+            break
+          } catch {
+            await new Promise((resolve) => setTimeout(resolve, 20))
+          }
+        }
+        return join(paths.finalDir, 'recording.mp4')
+      }
+      const harness = await makeHarness({ publish })
+      const started = await harness.manager.execute(
+        { operation: 'start', requestId: 'failed-rollback' },
+        { agent: harness.agent },
+      )
+      const recordingsRoot = join(harness.workspace, '.dsh', 'design', 'recordings')
+      const finalDir = join(recordingsRoot, started.recordingId!)
+      locked = join(finalDir, 'locked.txt')
+      ready = join(harness.workspace, 'lock-ready')
+      script = `$f=[System.IO.File]::Open('${locked.replaceAll("'", "''")}',[System.IO.FileMode]::Open,[System.IO.FileAccess]::Read,[System.IO.FileShare]::None); [System.IO.File]::WriteAllText('${ready.replaceAll("'", "''")}','1'); Start-Sleep -Seconds 30; $f.Close()`
+      try {
+        const stopping = harness.manager.execute(
+          { operation: 'stop', recordingId: started.recordingId },
+          { agent: harness.agent },
+        )
+        for (let attempt = 0; attempt < 100 && !publishStarted; attempt += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 5))
+        }
+        expect(publishStarted).toBe(true)
+        const cancelling = harness.manager.execute(
+          { operation: 'cancel', recordingId: started.recordingId },
+          { agent: harness.agent },
+        )
+        releasePublish?.()
+        const cancelled = await cancelling
+        const stopped = await stopping
+        expect(cancelled.state).toBe('cancelled')
+        expect(stopped.state).toBe('cancelled')
+        expect(cancelled.error).toMatchObject({
+          code: 'publication_cleanup_failed',
+          message: expect.stringContaining(finalDir),
+        })
+        expect(cancelled.cleanup?.some((entry) => entry.includes(finalDir))).toBe(true)
+        await expect(access(finalDir)).resolves.toBeUndefined()
+      } finally {
+        locker?.kill()
+        await lockerExited
+        await rm(finalDir, { recursive: true, force: true })
+      }
+    },
+  )
+
+  it('reports cleanup failure when a cancelled publication cannot be removed', async () => {
+    let publishStarted = false
+    let releasePublish: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => {
+      releasePublish = resolve
+    })
+    let finalDir = ''
+    const publish: NonNullable<RecordingDeps['publish']> = async (paths) => {
+      finalDir = paths.finalDir
+      publishStarted = true
+      await gate
+      await rename(paths.stagingDir, paths.finalDir)
+      throw new RecorderError(
+        'publication_cleanup_failed',
+        `Cancelled publication could not be removed: ${paths.finalDir}: locked`,
+      )
+    }
+    const harness = await makeHarness({ publish })
+    const started = await harness.manager.execute(
+      { operation: 'start', requestId: 'cleanup-failure' },
+      { agent: harness.agent },
+    )
+    const stopping = harness.manager.execute(
+      { operation: 'stop', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    for (let attempt = 0; attempt < 100 && !publishStarted; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    const cancelling = harness.manager.execute(
+      { operation: 'cancel', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    releasePublish?.()
+    const cancelled = await cancelling
+    const stopped = await stopping
+    expect(cancelled.state).toBe('cancelled')
+    expect(cancelled.error).toMatchObject({
+      code: 'publication_cleanup_failed',
+      message: expect.stringContaining(finalDir),
+    })
+    expect(cancelled.cleanup).toContain(finalDir)
+    expect(stopped.error?.code).toBe('publication_cleanup_failed')
+    await rm(finalDir, { recursive: true, force: true })
+  })
+
+  it('recovers after plugin replacement while stale finalization cannot publish', async () => {
+    let oldStarted = false
     const oldEncoder: Encoder = {
       async encode(request) {
         oldStarted = true
-        await gate
-        const gif = gifBytes(2, 4, request.sourceWidth, request.sourceHeight)
-        await writeFile(request.outputPath, gif)
-        return {
-          bytes: gif.length,
-          width: request.sourceWidth,
-          height: request.sourceHeight,
-          durationMs: request.expectedDurationMs,
-          imageBlocks: 2,
-          attempts: [],
-        }
+        await new Promise<void>((resolve) => {
+          if (request.signal?.aborted) return resolve()
+          request.signal?.addEventListener('abort', () => resolve(), { once: true })
+        })
+        throw new Error('MP4 finalization was cancelled.')
       },
     }
     const freshEncoder: Encoder = {
       async encode(request) {
-        const gif = gifBytes(2, 4, request.sourceWidth, request.sourceHeight)
+        const gif = makeMp4({
+          width: request.sourceWidth,
+          height: request.sourceHeight,
+          durationMs: request.expectedDurationMs,
+        })
         await writeFile(request.outputPath, gif)
         return {
           bytes: gif.length,
           width: request.sourceWidth,
           height: request.sourceHeight,
           durationMs: request.expectedDurationMs,
-          imageBlocks: 2,
+          frames: 2,
           attempts: [],
         }
       },
@@ -1063,11 +1268,10 @@ describe('RecordingManager lifecycle', () => {
       { operation: 'start', requestId: 'new-instance' },
       { agent: harness.agent },
     )
-    releaseOld?.()
     expect((await oldStop).state).toBe('cancelled')
     await expect(
       readFile(
-        join(harness.workspace, '.dsh', 'design', 'recordings', old.recordingId!, 'recording.gif'),
+        join(harness.workspace, '.dsh', 'design', 'recordings', old.recordingId!, 'recording.mp4'),
       ),
     ).rejects.toThrow()
     const saved = await replacement.execute(
@@ -1097,10 +1301,224 @@ describe('RecordingManager lifecycle', () => {
           'design',
           'recordings',
           started.recordingId!,
-          'recording.gif',
+          'recording.mp4',
         ),
       ),
     ).rejects.toThrow()
+  })
+
+  it('cancels finalization while stage inspection is running', async () => {
+    let inspectionStarted = false
+    let inspectionSettled = false
+    let inspectionSignal: AbortSignal | undefined
+    const run: ProcessRunner['run'] = async (_file, args, options) => {
+      if (args.includes('filter=gfxcapture')) {
+        return {
+          code: 0,
+          signal: null,
+          stderr: '',
+          stdout: 'Filter gfxcapture\n  Capture graphics/screen content',
+          timedOut: false,
+        }
+      }
+      if (args.includes('encoder=libx264')) {
+        return {
+          code: 0,
+          signal: null,
+          stderr: '',
+          stdout: 'libx264 H.264 / AVC',
+          timedOut: false,
+        }
+      }
+      if (args.includes('muxer=mp4')) {
+        return { code: 0, signal: null, stderr: '', stdout: 'Muxer mp4 MP4', timedOut: false }
+      }
+      if (args.some((arg) => arg.startsWith('blackdetect='))) {
+        inspectionStarted = true
+        inspectionSignal = options?.signal
+        await new Promise<void>((resolve) => {
+          if (options?.signal?.aborted) resolve()
+          else options?.signal?.addEventListener('abort', () => resolve(), { once: true })
+        })
+        inspectionSettled = true
+        return { code: null, signal: null, stderr: '', timedOut: false }
+      }
+      return { code: 0, signal: null, stderr: '', stdout: '', timedOut: false }
+    }
+    const harness = await makeHarness({ run })
+    const started = await harness.manager.execute(
+      { operation: 'start', requestId: 'inspect-cancel' },
+      { agent: harness.agent },
+    )
+    const stopping = harness.manager.execute(
+      { operation: 'stop', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    for (let attempt = 0; attempt < 100 && !inspectionStarted; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    expect(inspectionStarted).toBe(true)
+    expect(inspectionSignal).toBeDefined()
+    const cancelled = await harness.manager.execute(
+      { operation: 'cancel', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    expect(cancelled.state).toBe('cancelled')
+    expect(inspectionSettled).toBe(true)
+    expect(inspectionSignal?.aborted).toBe(true)
+    expect((await stopping).state).toBe('cancelled')
+    await expect(
+      access(
+        join(
+          harness.workspace,
+          '.dsh',
+          'design',
+          'recordings',
+          started.recordingId!,
+          'recording.mp4',
+        ),
+      ),
+    ).rejects.toThrow()
+  })
+
+  it('cancels every finalizing record before awaiting any of them on dispose', async () => {
+    let calls = 0
+    let firstStarted = false
+    let secondStarted = false
+    let firstSettled = false
+    let releaseSecond: (() => void) | undefined
+    const secondGate = new Promise<void>((resolve) => {
+      releaseSecond = resolve
+    })
+    const encoder: Encoder = {
+      async encode(request) {
+        const index = calls
+        calls += 1
+        if (index === 0) {
+          firstStarted = true
+          await new Promise<void>((resolve) => {
+            if (request.signal?.aborted) return resolve()
+            request.signal?.addEventListener('abort', () => resolve(), { once: true })
+          })
+          await new Promise((resolve) => setTimeout(resolve, 30))
+          firstSettled = true
+          throw new Error('cancelled')
+        }
+        secondStarted = true
+        await secondGate
+        const mp4 = makeMp4({
+          width: request.outputWidth,
+          height: request.outputHeight,
+          durationMs: request.expectedDurationMs,
+        })
+        await writeFile(request.outputPath, mp4)
+        return {
+          bytes: mp4.length,
+          width: request.outputWidth,
+          height: request.outputHeight,
+          durationMs: request.expectedDurationMs,
+          frames: 2,
+          attempts: [],
+        }
+      },
+    }
+    const harness = await makeHarness({ maxConcurrentRecordings: 2, encoder })
+    const secondReport: ClientReport = {
+      ...harness.report,
+      sessionId: 'session-2',
+      rendererId: 'renderer-2',
+      previews: harness.report.previews.map((preview) => ({
+        ...preview,
+        selector: 'preview-2',
+        label: 'Second · Window',
+      })),
+    }
+    const reports = harness.reports
+    reports.latest = (sessionId, _maxAgeMs, currentNow) => {
+      if (sessionId === 'session-1') return [{ report: harness.report, receivedAt: currentNow }]
+      if (sessionId === 'session-2') return [{ report: secondReport, receivedAt: currentNow }]
+      return []
+    }
+    const secondAgent = {
+      id: 'session-2',
+      session: { id: 'session-2', header: { cwd: harness.workspace } },
+    } as never
+    const first = await harness.manager.execute(
+      { operation: 'start', requestId: 'dispose-one' },
+      { agent: harness.agent },
+    )
+    const second = await harness.manager.execute(
+      { operation: 'start', requestId: 'dispose-two' },
+      { agent: secondAgent },
+    )
+    const firstStop = harness.manager.execute(
+      { operation: 'stop', recordingId: first.recordingId },
+      { agent: harness.agent },
+    )
+    for (let attempt = 0; attempt < 100 && !firstStarted; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    const secondStop = harness.manager.execute(
+      { operation: 'stop', recordingId: second.recordingId },
+      { agent: secondAgent },
+    )
+    for (let attempt = 0; attempt < 100 && !secondStarted; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    expect(firstStarted && secondStarted).toBe(true)
+    const disposing = harness.manager.dispose()
+    releaseSecond?.()
+    await disposing
+    expect(firstSettled).toBe(true)
+    expect((await firstStop).state).toBe('cancelled')
+    expect((await secondStop).state).toBe('cancelled')
+    for (const recording of [first, second]) {
+      await expect(
+        access(
+          join(
+            harness.workspace,
+            '.dsh',
+            'design',
+            'recordings',
+            recording.recordingId!,
+            'recording.mp4',
+          ),
+        ),
+      ).rejects.toThrow()
+    }
+  })
+
+  it('refuses a redirected workspace before abandoned-staging recovery can delete outside data', async () => {
+    const harness = await makeHarness()
+    const outside = await mkdtemp(join(tmpdir(), 'recorder-recovery-outside-'))
+    const deadId = 'abababab-abab-4bab-8bab-abababababab'
+    const staging = join(outside, 'design', 'recordings', `.${deadId}.staging`)
+    await mkdir(staging, { recursive: true })
+    const marker = join(staging, '.owner.json')
+    await writeFile(
+      marker,
+      JSON.stringify({
+        schemaVersion: 1,
+        recordingId: deadId,
+        pid: 999999,
+        hostname: hostname(),
+      }),
+    )
+    await symlink(
+      outside,
+      join(harness.workspace, '.dsh'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    )
+    await expect(
+      harness.manager.execute(
+        { operation: 'start', requestId: 'redirected' },
+        {
+          agent: harness.agent,
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'unsafe_output' })
+    expect(await readFile(marker, 'utf8')).toContain(deadId)
+    await expect(access(staging)).resolves.toBeUndefined()
   })
 
   it('evicts terminal results after the retention window while preserving active records', async () => {
@@ -1203,7 +1621,7 @@ describe('RecordingManager lifecycle', () => {
           'design',
           'recordings',
           started.recordingId!,
-          'recording.gif',
+          'recording.mp4',
         ),
       ),
     ).rejects.toThrow()
@@ -1369,7 +1787,7 @@ describe('RecordingManager lifecycle', () => {
         spawnCalls.push(args)
         return new FakeProcess(args[args.length - 1]!)
       },
-      async run(file, args) {
+      async run(_file, args) {
         if (args.includes('filter=gfxcapture')) {
           return {
             code: 0,
@@ -1379,8 +1797,17 @@ describe('RecordingManager lifecycle', () => {
             timedOut: false,
           }
         }
-        if (file.includes('gifski') && args.includes('--version')) {
-          return { code: 0, signal: null, stderr: '', stdout: 'gifski 1.34.0', timedOut: false }
+        if (args.includes('encoder=libx264')) {
+          return {
+            code: 0,
+            signal: null,
+            stderr: '',
+            stdout: 'libx264 H.264 / AVC',
+            timedOut: false,
+          }
+        }
+        if (args.includes('muxer=mp4')) {
+          return { code: 0, signal: null, stderr: '', stdout: 'Muxer mp4 MP4', timedOut: false }
         }
         return { code: 0, signal: null, stderr: '', stdout: '', timedOut: false }
       },
@@ -1415,14 +1842,18 @@ describe('RecordingManager lifecycle', () => {
     ]
     const encoder: Encoder = {
       async encode(request) {
-        const gif = gifBytes(2, 4, request.sourceWidth, request.sourceHeight)
+        const gif = makeMp4({
+          width: request.sourceWidth,
+          height: request.sourceHeight,
+          durationMs: request.expectedDurationMs,
+        })
         await writeFile(request.outputPath, gif)
         return {
           bytes: gif.length,
           width: request.sourceWidth,
           height: request.sourceHeight,
           durationMs: request.expectedDurationMs,
-          imageBlocks: 2,
+          frames: 2,
           attempts: [],
         }
       },
@@ -1438,7 +1869,7 @@ describe('RecordingManager lifecycle', () => {
       runtime: {
         platform: 'win32',
         async resolve() {
-          return { ffmpeg: 'ffmpeg.exe', gifski: 'gifski.exe' }
+          return { ffmpeg: 'ffmpeg.exe' }
         },
       },
       runner,
@@ -1485,7 +1916,7 @@ describe('RecordingManager lifecycle', () => {
     )
     expect(stoppedOne.state).toBe('saved')
     expect(stoppedTwo.state).toBe('saved')
-    expect(stoppedOne.output?.gif).not.toBe(stoppedTwo.output?.gif)
+    expect(stoppedOne.output?.video).not.toBe(stoppedTwo.output?.video)
   })
 })
 

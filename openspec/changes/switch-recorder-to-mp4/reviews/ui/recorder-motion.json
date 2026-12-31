@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "commit": "c5cf8e0eaa3e5f637de56cc32ed71cc0a253b273",
+  "artifact": "recorder-motion.mp4",
+  "bytes": 303068,
+  "width": 1264,
+  "height": 852,
+  "fps": 20,
+  "frames": 320,
+  "durationMs": 16000,
+  "codec": "h264",
+  "audio": false,
+  "sha256": "4AFBF672300CD00D606A7495C983140C7FB0AC469501C7BA6BE1F7D1EC1D53C4",
+  "viewport": "1264x852",
+  "theme": "dark",
+  "browser": "Microsoft Edge (app mode)",
+  "scenario": "Live Configure page video terminology and hints; scroll to full settings and note; change frame rate 24 to 25; save with Saving and Saved feedback; play saved MP4 result viewer",
+  "savedArtifact": {
+    "path": "recorder-demo.mp4",
+    "bytes": 12875,
+    "width": 480,
+    "height": 320,
+    "fps": 10,
+    "frames": 20,
+    "durationMs": 2000,
+    "sha256": "FBCA66512674598B59F3E43EDD0DA83DC22CB9502C87983C8175C03175AD2A56"
+  }
+}

@@ -1,4 +1,3 @@
-/** Shared contracts between the Host recorder, its HTTP Client observer, and media adapters. */
 export const PACKAGE_NAME = '@dsh-studio/plugin-computer-use-recorder';
 export const ROW_ID = 'dsh-studio-computer-use-recorder';
 export const TOOL_NAME = 'computer_recording';
@@ -23,6 +22,8 @@ export const DEFAULT_MAX_CAPTURE_PIXELS = 8_294_400;
 export const DEFAULT_PREFLIGHT_TIMEOUT_MS = 10_000;
 export const DEFAULT_FINALIZATION_TIMEOUT_MS = 120_000;
 export const DEFAULT_MAX_ENCODE_ATTEMPTS = 18;
+export const DEFAULT_CRF = 18;
+export const CRF_CANDIDATES = [18, 20, 22];
 export const REPORT_LEASE_MS = 1_000;
 export const MIN_PREFLIGHT_MS = 2_000;
 export const RUNTIME_MAX_BYTES = 16 * 1024 * 1024;

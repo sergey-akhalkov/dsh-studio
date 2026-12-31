@@ -7,5 +7,6 @@ export declare class NodeProcessRunner implements ProcessRunner {
     run(file: string, args: string[], options?: {
         cwd?: string;
         timeoutMs?: number;
+        signal?: AbortSignal;
     }): Promise<ProcessResult>;
 }

@@ -23,7 +23,7 @@ interface RuntimeAsset {
 interface RuntimeLock {
   schemaVersion: number
   platform: string
-  assets: { ffmpeg: RuntimeAsset; gifski: RuntimeAsset }
+  assets: { ffmpeg: RuntimeAsset }
 }
 
 function sha256(data: Buffer): string {
@@ -50,19 +50,24 @@ export function resolveRuntimePaths(
   const runtimeDir = join(packageDir, 'runtime', 'win32-x64')
   return {
     ffmpeg: config.ffmpegPath ?? env.DSH_RECORDER_FFMPEG ?? join(runtimeDir, 'ffmpeg.exe'),
-    gifski: config.gifskiPath ?? env.DSH_RECORDER_GIFSKI ?? join(runtimeDir, 'gifski.exe'),
   }
 }
 
-/** Verify the pinned executables actually expose the capture and encoder contract. */
+/** Verify the pinned executable actually exposes the capture and H.264/MP4 contract. */
 export async function qualifyRuntime(paths: RuntimePaths, runner: ProcessRunner): Promise<void> {
   let ffmpeg: ProcessResult
-  let gifski: ProcessResult
+  let encoder: ProcessResult
+  let muxer: ProcessResult
   try {
     ffmpeg = await runner.run(paths.ffmpeg, ['-hide_banner', '-h', 'filter=gfxcapture'], {
       timeoutMs: 5_000,
     })
-    gifski = await runner.run(paths.gifski, ['--version'], { timeoutMs: 5_000 })
+    encoder = await runner.run(paths.ffmpeg, ['-hide_banner', '-h', 'encoder=libx264'], {
+      timeoutMs: 5_000,
+    })
+    muxer = await runner.run(paths.ffmpeg, ['-hide_banner', '-h', 'muxer=mp4'], {
+      timeoutMs: 5_000,
+    })
   } catch (error) {
     throw new RecorderError(
       'runtime_unavailable',
@@ -81,11 +86,28 @@ export async function qualifyRuntime(paths: RuntimePaths, runner: ProcessRunner)
       'Packaged FFmpeg does not provide the required gfxcapture source.',
     )
   }
-  const gifskiText = `${gifski.stdout ?? ''}\n${gifski.stderr}`
-  if (gifski.code !== 0 || gifski.timedOut || !/gifski\s+1\.34\./iu.test(gifskiText)) {
+  const encoderText = `${encoder.stdout ?? ''}\n${encoder.stderr}`
+  if (
+    encoder.code !== 0 ||
+    encoder.timedOut ||
+    !encoderText.includes('libx264') ||
+    !encoderText.includes('H.264 / AVC')
+  ) {
     throw new RecorderError(
       'runtime_unavailable',
-      'Packaged gifski is not the expected 1.34.x runtime.',
+      'Packaged FFmpeg does not provide the required libx264 encoder.',
+    )
+  }
+  const muxerText = `${muxer.stdout ?? ''}\n${muxer.stderr}`
+  if (
+    muxer.code !== 0 ||
+    muxer.timedOut ||
+    !muxerText.includes('Muxer mp4') ||
+    !muxerText.includes('MP4')
+  ) {
+    throw new RecorderError(
+      'runtime_unavailable',
+      'Packaged FFmpeg does not provide the required MP4 muxer.',
     )
   }
 }
@@ -119,19 +141,12 @@ export class PackagedRuntimeProvider implements RuntimeProvider {
       )
     }
     const paths = resolveRuntimePaths(this.#packageDir, this.#config, this.platform, this.#env)
-    if (
-      this.#config.ffmpegPath ||
-      this.#config.gifskiPath ||
-      this.#env.DSH_RECORDER_FFMPEG ||
-      this.#env.DSH_RECORDER_GIFSKI
-    ) {
-      for (const [name, path] of Object.entries(paths)) {
-        if (!existsSync(path))
-          throw new RecorderError(
-            'runtime_unavailable',
-            `Required ${name} runtime is missing: ${path}`,
-          )
-      }
+    if (this.#config.ffmpegPath || this.#env.DSH_RECORDER_FFMPEG) {
+      if (!existsSync(paths.ffmpeg))
+        throw new RecorderError(
+          'runtime_unavailable',
+          `Required ffmpeg runtime is missing: ${paths.ffmpeg}`,
+        )
       return paths
     }
     const lockPath = join(this.#packageDir, 'runtime.provenance.json')
@@ -144,19 +159,14 @@ export class PackagedRuntimeProvider implements RuntimeProvider {
     } catch {
       throw new RecorderError('runtime_unavailable', 'Recorder runtime lock is invalid.')
     }
-    if (
-      lock.platform !== 'win32-x64' ||
-      lock.assets?.ffmpeg === undefined ||
-      lock.assets?.gifski === undefined
-    ) {
+    if (lock.platform !== 'win32-x64' || lock.assets?.ffmpeg === undefined) {
       throw new RecorderError(
         'runtime_unavailable',
         'Recorder runtime lock does not describe win32-x64 assets.',
       )
     }
     const ffmpeg = await this.#materialize(lock.assets.ffmpeg)
-    const gifski = await this.#materialize(lock.assets.gifski)
-    return { ffmpeg, gifski }
+    return { ffmpeg }
   }
 
   async #materialize(asset: RuntimeAsset): Promise<string> {

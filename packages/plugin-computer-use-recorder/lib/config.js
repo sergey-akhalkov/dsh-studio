@@ -66,6 +66,9 @@ function evenEdgeIn(raw, name, fallback) {
 /** Validate configuration; invalid values disable recording instead of being silently relaxed. */
 export function resolveConfig(rawInput) {
     const raw = unwrapRecordingConfig(rawInput);
+    if (Object.hasOwn(raw, 'gifskiPath')) {
+        throw new Error('computer-use-recorder: gifskiPath is no longer supported; use ffmpegPath');
+    }
     return {
         frameRate: integerIn(raw, 'frameRate', OUTPUT_FPS, MIN_OUTPUT_FPS, MAX_OUTPUT_FPS),
         maxDurationSeconds: optionalDurationIn(raw),
@@ -80,7 +83,6 @@ export function resolveConfig(rawInput) {
         finalizationTimeoutMs: integerIn(raw, 'finalizationTimeoutMs', DEFAULT_CONFIG.finalizationTimeoutMs, 10_000, 300_000),
         maxEncodeAttempts: integerIn(raw, 'maxEncodeAttempts', DEFAULT_CONFIG.maxEncodeAttempts, 1, 36),
         ffmpegPath: optionalPath(raw, 'ffmpegPath'),
-        gifskiPath: optionalPath(raw, 'gifskiPath'),
     };
 }
 /**
@@ -92,7 +94,7 @@ const configSchema = z.object({
         .union([z.const('native'), z.const('fixed')])
         .default(DEFAULT_OUTPUT_SIZE_MODE)
         .volatile()
-        .description('GIF size: native uses the DSH window pixel size; fixed uses output width x height'),
+        .description('Video size: native uses the DSH window pixel size; fixed uses output width x height'),
     outputWidth: z
         .number()
         .step(2)
@@ -100,7 +102,7 @@ const configSchema = z.object({
         .max(MAX_OUTPUT_EDGE)
         .default(DEFAULT_OUTPUT_WIDTH)
         .volatile()
-        .description('GIF width in pixels (even, 240–1440)'),
+        .description('Video width in pixels (even, 240–1440)'),
     outputHeight: z
         .number()
         .step(2)
@@ -108,7 +110,7 @@ const configSchema = z.object({
         .max(MAX_OUTPUT_EDGE)
         .default(DEFAULT_OUTPUT_HEIGHT)
         .volatile()
-        .description('GIF height in pixels (even, 240–1440)'),
+        .description('Video height in pixels (even, 240–1440)'),
     maxOutputBytes: z
         .number()
         .step(1)
@@ -116,7 +118,7 @@ const configSchema = z.object({
         .max(HARD_MAX_OUTPUT_BYTES)
         .default(DEFAULT_CONFIG.maxOutputBytes)
         .volatile()
-        .description('Maximum GIF file size in bytes'),
+        .description('Maximum MP4 file size in bytes'),
     frameRate: z
         .number()
         .step(1)
@@ -124,7 +126,7 @@ const configSchema = z.object({
         .max(MAX_OUTPUT_FPS)
         .default(OUTPUT_FPS)
         .volatile()
-        .description('GIF frame rate in fps (10–30)'),
+        .description('Video frame rate in fps (10–30)'),
     maxDurationSeconds: z
         .number()
         .step(1)
@@ -165,16 +167,15 @@ const configSchema = z.object({
         .min(10_000)
         .max(300_000)
         .default(DEFAULT_CONFIG.finalizationTimeoutMs)
-        .description('GIF finalization timeout in milliseconds'),
+        .description('Video finalization timeout in milliseconds'),
     maxEncodeAttempts: z
         .number()
         .step(1)
         .min(1)
         .max(36)
         .default(DEFAULT_CONFIG.maxEncodeAttempts)
-        .description('Maximum GIF adaptation attempts'),
+        .description('Maximum video adaptation attempts'),
     ffmpegPath: z.string().description('Optional explicit FFmpeg executable path override'),
-    gifskiPath: z.string().description('Optional explicit gifski executable path override'),
 });
 /** Cordis schema hook consumed by the Plugins page configuration form. */
 export const Config = configSchema;

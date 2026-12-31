@@ -5,9 +5,12 @@ import {
   blockedShareReason,
   decodeVoiceToWav,
   inlineImageMediaTypeOf,
+  isAnimationUpload,
+  isSilentH264Mp4,
   sanitizeFileName,
   telegramMediaOf,
 } from '../src/host/media.js'
+import { makeTelegramMp4 } from './mp4-fixture.js'
 
 describe('Telegram media helpers', () => {
   it('decodes an OGG Opus voice note into canonical 16 kHz mono PCM16 WAV', async () => {
@@ -45,6 +48,44 @@ describe('Telegram media helpers', () => {
     expect(inlineImageMediaTypeOf(Buffer.from('GIF89a000000'))).toBe('image/gif')
     expect(inlineImageMediaTypeOf(Buffer.from('RIFF0000WEBP'))).toBe('image/webp')
     expect(inlineImageMediaTypeOf(Buffer.from('<svg></svg>'))).toBeUndefined()
+  })
+
+  it('recognizes only a complete single-video-track H.264 MP4 without audio as a silent H.264 MP4', () => {
+    const silent = makeTelegramMp4()
+    expect(isSilentH264Mp4(silent)).toBe(true)
+    expect(isSilentH264Mp4(makeTelegramMp4({ withAudio: true }))).toBe(false)
+    expect(isSilentH264Mp4(makeTelegramMp4({ codec: 'hvc1' }))).toBe(false)
+    expect(isSilentH264Mp4(makeTelegramMp4({ codec: 'av01' }))).toBe(false)
+    expect(isSilentH264Mp4(makeTelegramMp4({ secondCodec: 'av01' }))).toBe(false)
+    expect(isSilentH264Mp4(makeTelegramMp4({ badEntryCount: true }))).toBe(false)
+    expect(isSilentH264Mp4(makeTelegramMp4({ duplicateHdlr: true }))).toBe(false)
+    expect(isSilentH264Mp4(makeTelegramMp4({ duplicateStsd: true }))).toBe(false)
+    expect(isSilentH264Mp4(makeTelegramMp4({ misplacedHdlr: true }))).toBe(false)
+    expect(isSilentH264Mp4(makeTelegramMp4({ misplacedStsd: true }))).toBe(false)
+    expect(isSilentH264Mp4(makeTelegramMp4({ extraTrackHandler: 'meta' }))).toBe(false)
+    expect(isSilentH264Mp4(makeTelegramMp4({ strayMdia: true }))).toBe(false)
+    expect(isSilentH264Mp4(makeTelegramMp4({ duplicateContainer: 'mdia' }))).toBe(false)
+    expect(isSilentH264Mp4(makeTelegramMp4({ duplicateContainer: 'minf' }))).toBe(false)
+    expect(isSilentH264Mp4(makeTelegramMp4({ duplicateContainer: 'stbl' }))).toBe(false)
+    expect(isSilentH264Mp4(makeTelegramMp4({ rootMdia: true }))).toBe(false)
+    expect(isSilentH264Mp4(makeTelegramMp4({ highBitFtyp: true }))).toBe(false)
+    expect(isSilentH264Mp4(makeTelegramMp4({ highBitCodec: true }))).toBe(false)
+    expect(isSilentH264Mp4(makeTelegramMp4({ omitMdat: true }))).toBe(false)
+    expect(isSilentH264Mp4(makeTelegramMp4({ omitFtyp: true }))).toBe(false)
+    expect(isSilentH264Mp4(makeTelegramMp4({ truncate: true }))).toBe(false)
+    expect(isSilentH264Mp4(Buffer.from('not an mp4'))).toBe(false)
+    expect(
+      isAnimationUpload({ name: 'demo.gif', mimeType: 'image/gif', bytes: Buffer.from('GIF89a') }),
+    ).toBe(true)
+    expect(isAnimationUpload({ name: 'demo.mp4', mimeType: 'video/mp4', bytes: silent })).toBe(true)
+    expect(
+      isAnimationUpload({
+        name: 'demo.mp4',
+        mimeType: 'video/mp4',
+        bytes: makeTelegramMp4({ withAudio: true }),
+      }),
+    ).toBe(false)
+    expect(isAnimationUpload({ name: 'demo.bin', bytes: silent })).toBe(false)
   })
 
   it('blocks source-code and credential files but allows artifacts and HTML', () => {

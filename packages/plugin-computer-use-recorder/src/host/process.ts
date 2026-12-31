@@ -60,8 +60,11 @@ export class NodeProcessRunner implements ProcessRunner {
   async run(
     file: string,
     args: string[],
-    options: { cwd?: string; timeoutMs?: number } = {},
+    options: { cwd?: string; timeoutMs?: number; signal?: AbortSignal } = {},
   ): Promise<ProcessResult> {
+    if (options.signal?.aborted) {
+      return { code: null, signal: null, stderr: '', timedOut: false, stdout: '' }
+    }
     const child = spawn(file, args, {
       cwd: options.cwd,
       shell: false,
@@ -71,6 +74,10 @@ export class NodeProcessRunner implements ProcessRunner {
     let stderr = ''
     let stdout = ''
     let timedOut = false
+    let aborted = false
+    let spawnFailed = false
+    let settled = false
+    let terminated = false
     child.stderr?.setEncoding('utf8')
     child.stdout?.setEncoding('utf8')
     child.stderr?.on('data', (chunk: string) => {
@@ -79,23 +86,45 @@ export class NodeProcessRunner implements ProcessRunner {
     child.stdout?.on('data', (chunk: string) => {
       stdout = (stdout + chunk).slice(-4 * 1024 * 1024)
     })
+    const stop = (): void => {
+      if (terminated) return
+      terminated = true
+      terminateTree(child)
+    }
+    const onAbort = (): void => {
+      aborted = true
+      stop()
+    }
+    options.signal?.addEventListener('abort', onAbort, { once: true })
     const timer =
       options.timeoutMs === undefined
         ? undefined
         : setTimeout(() => {
             timedOut = true
-            terminateTree(child)
+            stop()
           }, options.timeoutMs)
     const result = await new Promise<ProcessResult>((resolve) => {
+      const finish = (code: number | null, signal: NodeJS.Signals | null): void => {
+        if (settled) return
+        settled = true
+        if (timer) clearTimeout(timer)
+        options.signal?.removeEventListener('abort', onAbort)
+        resolve({
+          code: aborted || spawnFailed ? null : code,
+          signal,
+          stderr: stderr.slice(-STDERR_LIMIT),
+          timedOut,
+          stdout,
+        })
+      }
       child.once('error', (error) => {
+        spawnFailed = true
         stderr = `${stderr}\n${error.message}`.slice(-STDERR_LIMIT)
-        resolve({ code: null, signal: null, stderr, timedOut, stdout })
       })
       child.once('close', (code, signal) => {
-        resolve({ code, signal, stderr: stderr.slice(-STDERR_LIMIT), timedOut, stdout })
+        finish(code, signal)
       })
     })
-    if (timer) clearTimeout(timer)
     return result
   }
 }

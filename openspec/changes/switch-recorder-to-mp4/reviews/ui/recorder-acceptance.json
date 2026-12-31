@@ -1,0 +1,13 @@
+{
+  "width": 480,
+  "height": 320,
+  "fps": 10,
+  "expectedDurationMs": 2000,
+  "bytes": 12117,
+  "frames": 20,
+  "durationMs": 2000,
+  "ssim": 0.998205,
+  "stagePng": "recorder-acceptance-stage.png",
+  "mp4Png": "recorder-acceptance-mp4.png",
+  "metadataSchemaVersion": 2
+}

@@ -419,7 +419,12 @@ export class Connector {
         }
         const caption = request.caption?.trim();
         const normalizedCaption = caption === undefined || caption === '' ? undefined : truncateCaption(caption);
-        const mimeType = name.toLowerCase().endsWith('.gif') ? 'image/gif' : undefined;
+        const lowerName = name.toLowerCase();
+        const mimeType = lowerName.endsWith('.gif')
+            ? 'image/gif'
+            : lowerName.endsWith('.mp4')
+                ? 'video/mp4'
+                : undefined;
         const transferId = randomUUID();
         const chunkSize = 384 * 1024;
         const totalChunks = Math.max(1, Math.ceil(bytes.byteLength / chunkSize));

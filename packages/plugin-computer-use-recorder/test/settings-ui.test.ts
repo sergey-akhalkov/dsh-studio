@@ -226,6 +226,55 @@ async function settled(): Promise<void> {
   await new Promise((resolve) => setImmediate(resolve))
 }
 
+async function assertFullPage(
+  labels: Readonly<Record<string, string>>,
+  translate: (key: string) => string,
+): Promise<void> {
+  const { mutate, props } = readyProps({
+    value: {
+      outputSizeMode: 'fixed',
+      outputWidth: 720,
+      outputHeight: 576,
+      maxOutputBytes: 20_000_000,
+      frameRate: 24,
+    },
+  })
+  const localized = { ...props, t: translate }
+  let view = page(localized)
+  for (const key of [
+    'intro',
+    'sizeMode',
+    'sizeModeNative',
+    'sizeModeFixed',
+    'sizeModeHint',
+    'width',
+    'height',
+    'widthHint',
+    'heightHint',
+    'weightHint',
+    'frameRateHint',
+    'durationHint',
+    'note',
+  ]) {
+    expect(view.text()).toContain(labels[key] ?? key)
+  }
+  expect(view.text()).not.toContain('GIF')
+  change(view.input('width'), '239')
+  change(view.input('height'), '1001')
+  change(view.input('weight'), '0.01')
+  change(view.input('frameRate'), '31')
+  change(view.input('duration'), '0')
+  view = page(localized)
+  ;(view.button(labels.save ?? 'save').props.onClick as () => void)()
+  await settled()
+  expect(mutate).not.toHaveBeenCalled()
+  const after = page(localized)
+  for (const field of ['width', 'height', 'weight', 'frameRate', 'duration']) {
+    expect(after.input(field).props['aria-invalid']).toBe(true)
+    expect(after.text()).toContain(labels[`error.${field}`] ?? `error.${field}`)
+  }
+}
+
 describe('recorder settings model', () => {
   it('derives native defaults and changed-only mode/numeric operations', () => {
     expect(draftFromValues(undefined)).toEqual({
@@ -406,6 +455,14 @@ describe('recorder native settings page', () => {
     expect(EN.summary).toContain('Output size')
     expect(EN.sizeModeNative).toContain('native')
     expect(RU.width).toBe('Ширина, px')
+    expect(EN.weightHint).toContain('MP4')
+    expect(EN.frameRateHint).toContain('Video')
+    expect(EN.note).toContain('capture.mkv')
+    expect(EN.note).not.toContain('GIF')
+    expect(RU.sizeMode).toContain('видео')
+    expect(RU.weightHint).toContain('MP4')
+    expect(RU.note).toContain('capture.mkv')
+    expect(RU.note).not.toContain('GIF')
     for (const dispose of disposers) dispose()
   })
 
@@ -478,6 +535,14 @@ describe('recorder native settings page', () => {
     expect(after.text()).toContain(EN['error.weight'])
     expect(after.text()).toContain(EN['error.frameRate'])
     expect(after.text()).toContain(EN['error.duration'])
+  })
+
+  it('renders the full English settings page with hints, note and validation errors', async () => {
+    await assertFullPage(EN, (key) => EN[key] ?? key)
+  })
+
+  it('renders the full Russian settings page with hints, note and validation errors', async () => {
+    await assertFullPage(RU, (key) => RU[key] ?? key)
   })
 
   it('disables editing in a read-only profile and renders a localized summary', () => {

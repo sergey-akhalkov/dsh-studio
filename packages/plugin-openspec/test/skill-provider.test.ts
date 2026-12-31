@@ -772,13 +772,13 @@ describe('openspec plugin skills', () => {
     )
     expect(text).toContain('contradictory added/changed comparison evidence reopens')
     expect(text).toContain(
-      'Checkbox progress, review records and GIF-delivery bookkeeping do not stale spec PASS',
+      'Checkbox progress, review records and motion-evidence bookkeeping do not stale spec PASS',
     )
     expect(text).toContain(
       'any reference/states/flows/UX change needs renewed user approval and new spec review and stales PASS',
     )
     expect(text).not.toContain('tasks or approved reference stale PASS')
-    expect(text).toContain('GIF-delivery bookkeeping changes do not stale a record')
+    expect(text).toContain('motion-evidence bookkeeping changes do not stale a record')
     expect(text).toContain(
       'or comparison evidence changes, or newly added contradictory evidence, invalidate PASS and reopen the review',
     )
@@ -814,16 +814,16 @@ describe('openspec plugin skills', () => {
       'concrete visible defects and in-scope simplifications required to fix a defect or requirement violation block PASS',
     )
     expect(text).toContain('need repair/re-review after code changes')
-    expect(text).toContain('GIF pass is a final first-time-user audit')
+    expect(text).toContain('For visible behavior, this is a final first-time-user audit')
     expect(text).toContain('fix findings')
     expect(text).toContain(
-      'inspect live path and saved GIF for alignment, spacing, typography, control states, copy, feedback, steps, waits, handoffs and recovery',
+      'inspect live path and saved single-play H.264 MP4 for alignment, spacing, typography, control states, copy, feedback, steps, waits, handoffs and recovery',
     )
     expect(text).toContain('repeat integration review after code changes')
-    expect(text).toContain('re-record the final GIF before PR')
-    expect(text).toContain('Never hide rough steps or attach a stale GIF')
+    expect(text).toContain('re-record the final MP4 before PR')
+    expect(text).toContain('Never hide rough steps or attach stale video')
     expect(text).toContain('apply the same rule to PR updates')
-    expect(text).toContain('for none, state why GIF is not applicable')
+    expect(text).toContain('For no visible behavior, state why it is not applicable')
     expect(text).toContain(
       'Map every delta requirement/scenario, proposal goal, design decision, and every approved prototype state and flow to implementation, code/test and final rendered/interaction evidence',
     )

@@ -1,7 +1,3 @@
-/**
- * Outbound-only Telegram Bot API client over `fetch`. It opens no listener and
- * never places the token in a message, error, or log.
- */
 /** Stable client failure classes the bridge reacts to. */
 export type TelegramErrorCode = 'unauthorized' | 'forbidden' | 'bad-request' | 'thread-not-found' | 'conflict' | 'rate-limited' | 'server' | 'network' | 'aborted' | 'suspended' | 'unknown-creation';
 /** One classified Telegram failure. Messages never carry the bot token. */
@@ -191,7 +187,7 @@ export declare class TelegramClient {
         readonly signal?: AbortSignal;
         readonly maxBytes?: number;
     }): Promise<Uint8Array>;
-    /** Send one local file as a Telegram animation (GIF) or document. */
+    /** Send one local file as a Telegram animation (GIF or silent H.264 MP4) or document. */
     sendFile(chatId: number, file: TelegramFileUpload): Promise<TelegramMessage>;
     /** Edit one message quietly; a null keyboard removes the inline keyboard. */
     editMessageText(chatId: number, messageId: number, text: string, options?: SendOptions): Promise<boolean>;

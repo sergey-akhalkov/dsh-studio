@@ -90,7 +90,7 @@ describe('working-principles fallback prompt', () => {
 
   it('tells agents to send finished artifacts to Telegram when the tool is available', () => {
     expect(contract).toContain('`telegram_send_file`')
-    expect(contract).toContain('HTML reports, GIFs, screenshots')
+    expect(contract).toContain('HTML reports, GIFs, videos, screenshots')
     expect(contract).toContain('to Telegram before ending the turn')
   })
 })

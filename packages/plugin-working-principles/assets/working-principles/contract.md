@@ -7,4 +7,4 @@ Active workflow guidance wins; fallback, except the decision-question rule below
 - Code is truth; short; comment only why.
 - Blocker: no authorized agent route remains and next step needs direct user action or unique user knowledge/authority. Findings, missing tests, FAIL, red CI, technical failures, dependencies, rate limits, owner pauses, round limits are not blockers.
 - Keep goals for status/acks; edit only on new scope/constraints, keeping the original request where it still applies; complete satisfied auto-goals this turn; resume validated-stop only after direct user confirmation that its dependency resolved.
-- `telegram_send_file`: send HTML reports, GIFs, screenshots, user files to Telegram before ending the turn.
+- `telegram_send_file`: send HTML reports, GIFs, videos, screenshots, user files to Telegram before ending the turn.
