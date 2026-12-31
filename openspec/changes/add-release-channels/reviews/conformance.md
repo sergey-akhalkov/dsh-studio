@@ -104,7 +104,7 @@ Implementation commit under review: `6bf9a6dbe` (plus lane commits `7b5b46aff`, 
 | --- | --- |
 | Proposal: three channels and responsibility split | `AGENTS.md` §8; classifier and transition tests; delta daily-release. |
 | Proposal: channel-specific gates | `release-prepare.ts`, `release-test-policy.ts`, `check-hindsight-acceptance.ts`; tests listed above. |
-| Proposal: stable promotion preserves RC product content | `release-prepare.ts` transformed RC tag equality; `release-prepare.test.ts` stable equivalence tests. |
+| Proposal: stable promotion preserves RC product content | `release-prepare.ts` transformed RC tag equality with preserved release notes and archive-only `openspec/` records; `release-prepare.test.ts` stable equivalence and post-RC archive tests. |
 | Proposal: prerelease publication and stable-only closeout | `release.yml`, `check-automated-release.ts`, `release-recover.ts`; workflow/recovery tests. |
 | Proposal: installer stable default and explicit prerelease | `install.ps1`; `validate-installer.ts` passing result. |
 | Proposal: guidance defers to project policy | Guidance assets, rulebook and contract; lane 4 tests. |
