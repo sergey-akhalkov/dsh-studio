@@ -233,4 +233,73 @@ describe('NativeEncoder MP4 admission', () => {
     expect(result.attempts[0]).toMatchObject({ crf: 18, accepted: false })
     expect(result.attempts[1]).toMatchObject({ crf: 20, accepted: true })
   })
+
+  it('stops the active candidate on abort and never starts another attempt', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'recorder-cancel-'))
+    const output = join(directory, 'cancel.mp4')
+    const expected = { width: 640, height: 360, fps: 25, durationMs: 80 }
+    const controller = new AbortController()
+    let calls = 0
+    let settled = false
+    let received: AbortSignal | undefined
+    let started: (() => void) | undefined
+    const startedSignal = new Promise<void>((resolve) => {
+      started = resolve
+    })
+    const run: CandidatePipeline = async (_args, _timeout, signal) => {
+      calls += 1
+      received = signal
+      started?.()
+      await new Promise<void>((resolve) => {
+        if (signal?.aborted) resolve()
+        else signal?.addEventListener('abort', () => resolve(), { once: true })
+      })
+      settled = true
+      return { code: null, stderr: 'aborted' }
+    }
+    const pending = new NativeEncoder(run, validator(expected)).encode(
+      request(output, { maxAttempts: 4, signal: controller.signal }),
+    )
+    await startedSignal
+    controller.abort()
+    await expect(pending).rejects.toMatchObject({ code: 'encoding_cancelled' })
+    expect(settled).toBe(true)
+    expect(calls).toBe(1)
+    expect(received).toBe(controller.signal)
+    await expect(readFile(output)).rejects.toThrow()
+  })
+
+  it('passes the abort signal to decode validation and stops before another candidate', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'recorder-cancel-decode-'))
+    const output = join(directory, 'cancel.mp4')
+    const controller = new AbortController()
+    let calls = 0
+    let decodeStarted = false
+    let decodeSettled = false
+    const run = pipeline((width, height) => {
+      calls += 1
+      return makeMp4({ width, height, durationMs: 80 })
+    })
+    const bad: DecodeValidator = async (_ffmpeg, _path, _expected, _timeout, signal) => {
+      decodeStarted = true
+      await new Promise<void>((resolve) => {
+        if (signal?.aborted) resolve()
+        else signal?.addEventListener('abort', () => resolve(), { once: true })
+      })
+      decodeSettled = true
+      throw new Error('decode cancelled')
+    }
+    const pending = new NativeEncoder(run.run, bad).encode(
+      request(output, { maxAttempts: 4, signal: controller.signal }),
+    )
+    for (let attempt = 0; attempt < 100 && !decodeStarted; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    expect(decodeStarted).toBe(true)
+    controller.abort()
+    await expect(pending).rejects.toMatchObject({ code: 'encoding_cancelled' })
+    expect(decodeSettled).toBe(true)
+    expect(calls).toBe(1)
+    await expect(readFile(output)).rejects.toThrow()
+  })
 })

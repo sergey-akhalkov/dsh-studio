@@ -397,6 +397,7 @@ export interface DecodeValidation {
 export type CandidatePipeline = (
   ffmpegArgs: string[],
   timeoutMs: number,
+  signal?: AbortSignal,
 ) => Promise<{ code: number | null; stderr: string; stdout?: string }>
 
 export type DecodeValidator = (
@@ -404,6 +405,7 @@ export type DecodeValidator = (
   outputPath: string,
   expected: DecodeExpectation,
   timeoutMs: number,
+  signal?: AbortSignal,
 ) => Promise<DecodeValidation>
 
 interface ProcessOutput {
@@ -432,8 +434,17 @@ export class DecoderDiagnosticScanner {
   }
 }
 
-function runProcess(file: string, args: string[], timeoutMs: number): Promise<ProcessOutput> {
+function runProcess(
+  file: string,
+  args: string[],
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<ProcessOutput> {
   return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve({ code: null, stderr: 'Finalization cancelled.', stdout: '', diagnostic: false })
+      return
+    }
     const child = spawn(file, args, {
       shell: false,
       windowsHide: true,
@@ -445,13 +456,21 @@ function runProcess(file: string, args: string[], timeoutMs: number): Promise<Pr
     let stderrLength = 0
     const scanner = new DecoderDiagnosticScanner()
     let settled = false
+    let abortListener: (() => void) | undefined
     const finish = (code: number | null): void => {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      if (signal !== undefined && abortListener !== undefined) {
+        signal.removeEventListener('abort', abortListener)
+      }
       const stderr = stderrLength <= 64 * 1024 ? stderrHead : `${stderrHead}\n${stderrTail}`
       resolve({ code, stderr, stdout: stdout.slice(-64 * 1024), diagnostic: scanner.found })
     }
+    abortListener = () => {
+      child.kill()
+    }
+    signal?.addEventListener('abort', abortListener, { once: true })
     const timer = setTimeout(
       () => {
         child.kill()
@@ -475,7 +494,7 @@ function runProcess(file: string, args: string[], timeoutMs: number): Promise<Pr
       stderrHead += `\n${error.message}`
       finish(null)
     })
-    child.once('close', (code) => finish(code))
+    child.once('close', (code) => finish(signal?.aborted ? null : code))
   })
 }
 
@@ -545,6 +564,7 @@ export async function decodeMp4(
   outputPath: string,
   expected: DecodeExpectation,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<DecodeValidation> {
   const result = await runProcess(
     ffmpeg,
@@ -565,6 +585,7 @@ export async function decodeMp4(
       '-',
     ],
     timeoutMs,
+    signal,
   )
   return evaluateDecodeResult(result, expected)
 }
@@ -590,6 +611,8 @@ export class NativeEncoder implements Encoder {
     const attempts: AdaptationAttempt[] = []
     const deadline = Date.now() + request.deadlineMs
     for (const candidate of candidates) {
+      if (request.signal?.aborted)
+        throw new RecorderError('encoding_cancelled', 'MP4 finalization was cancelled.')
       const remaining = deadline - Date.now()
       if (remaining <= 0)
         throw new RecorderError('encoding_timeout', 'MP4 finalization exceeded its deadline.')
@@ -603,10 +626,14 @@ export class NativeEncoder implements Encoder {
         request.trimStartMs,
       )
       const result = await (this.#pipeline
-        ? this.#pipeline(ffmpegArgs, Math.min(remaining, 60_000))
-        : runProcess(request.ffmpeg, ffmpegArgs, Math.min(remaining, 60_000)))
+        ? this.#pipeline(ffmpegArgs, Math.min(remaining, 60_000), request.signal)
+        : runProcess(request.ffmpeg, ffmpegArgs, Math.min(remaining, 60_000), request.signal))
       const attempt: AdaptationAttempt = { ...candidate, accepted: false }
       attempts.push(attempt)
+      if (request.signal?.aborted) {
+        await unlink(request.outputPath).catch(() => undefined)
+        throw new RecorderError('encoding_cancelled', 'MP4 finalization was cancelled.')
+      }
       if (result.code !== 0) {
         await unlink(request.outputPath).catch(() => undefined)
         continue
@@ -644,6 +671,7 @@ export class NativeEncoder implements Encoder {
                 durationMs: request.expectedDurationMs,
               },
               decodeTimeout,
+              request.signal,
             )
           : decodeMp4(
               request.ffmpeg,
@@ -655,7 +683,12 @@ export class NativeEncoder implements Encoder {
                 durationMs: request.expectedDurationMs,
               },
               decodeTimeout,
+              request.signal,
             ))
+        if (request.signal?.aborted) {
+          await unlink(request.outputPath).catch(() => undefined)
+          throw new RecorderError('encoding_cancelled', 'MP4 finalization was cancelled.')
+        }
         if (
           decoded.codec !== 'h264' ||
           decoded.pixFmt !== 'yuv420p' ||
@@ -682,6 +715,9 @@ export class NativeEncoder implements Encoder {
         }
       } catch {
         await unlink(request.outputPath).catch(() => undefined)
+        if (request.signal?.aborted) {
+          throw new RecorderError('encoding_cancelled', 'MP4 finalization was cancelled.')
+        }
       }
     }
     throw new RecorderError(

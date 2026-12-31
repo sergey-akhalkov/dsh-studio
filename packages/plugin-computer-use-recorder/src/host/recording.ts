@@ -67,6 +67,7 @@ interface RecordingRecord {
   view?: RecordingView
   attempts?: RecordingMetadata['adaptation']
   stopPromise?: Promise<RecordingView>
+  finalizeAbort?: AbortController
   cleanup: string[]
   cadence: { presentedFps: number; maxGapMs: number }
   durationMs?: number
@@ -331,20 +332,40 @@ export class RecordingManager {
       throw new RecorderError('access_denied', 'Recording is unknown or owned by another session.')
     if (record.state === 'saved') return this.#view(record)
     if (record.state === 'cancelled' || record.state === 'failed') return this.#view(record)
+    await this.#cancelRecord(record)
+    this.#prune(this.#now())
+    return this.#view(record)
+  }
+
+  async #cancelRecord(record: RecordingRecord): Promise<void> {
     record.state = 'cancelled'
+    record.finalizeAbort?.abort()
+    if (record.monitor) clearInterval(record.monitor)
+    const pending = record.stopPromise
+    await this.#stopCapture(record)
+    if (pending) await pending.catch(() => undefined)
+    record.cleanup.push(...(await discardStaging(record.paths)))
+    record.finishedAt ??= this.#now()
+  }
+
+  async #discardCancelled(record: RecordingRecord): Promise<RecordingView> {
+    if (record.monitor) clearInterval(record.monitor)
     await this.#stopCapture(record)
     record.cleanup.push(...(await discardStaging(record.paths)))
-    record.finishedAt = this.#now()
+    record.finishedAt ??= this.#now()
     this.#prune(this.#now())
     return this.#view(record)
   }
 
   async #finalize(record: RecordingRecord): Promise<RecordingView> {
+    const abort = new AbortController()
+    record.finalizeAbort = abort
     try {
       record.state = 'finalizing'
       if (record.monitor) clearInterval(record.monitor)
       const capture = await this.#stopCapture(record)
-      if ((record.state as RecordingState) === 'cancelled') return this.#view(record)
+      if ((record.state as RecordingState) === 'cancelled' || abort.signal.aborted)
+        return await this.#discardCancelled(record)
       if (!capture || capture.code !== 0) {
         throw new RecorderError(
           'capture_failed',
@@ -427,11 +448,10 @@ export class RecordingManager {
         outputHeight,
         maxAttempts: record.config.maxEncodeAttempts,
         deadlineMs: record.config.finalizationTimeoutMs,
+        signal: abort.signal,
       })
-      if ((record.state as RecordingState) === 'cancelled') {
-        record.cleanup.push(...(await discardStaging(record.paths)))
-        return this.#view(record)
-      }
+      if ((record.state as RecordingState) === 'cancelled' || abort.signal.aborted)
+        return await this.#discardCancelled(record)
       record.attempts = encoded.attempts
       const metadata: RecordingMetadata = {
         schemaVersion: 2,
@@ -458,7 +478,9 @@ export class RecordingManager {
       }
       await writeMetadata(record.paths, metadata)
       await removeLosslessMaster(record.paths)
-      const video = await publishRecording(record.paths)
+      if ((record.state as RecordingState) === 'cancelled' || abort.signal.aborted)
+        return await this.#discardCancelled(record)
+      const video = await publishRecording(record.paths, abort.signal)
       record.state = 'saved'
       record.finishedAt = this.#now()
       record.view = {
@@ -480,8 +502,13 @@ export class RecordingManager {
       this.#prune(this.#now())
       return record.view
     } catch (error) {
+      if ((record.state as RecordingState) === 'cancelled') {
+        return await this.#discardCancelled(record)
+      }
       await this.#fail(record, errorView(error))
       return this.#view(record)
+    } finally {
+      if (record.finalizeAbort === abort) record.finalizeAbort = undefined
     }
   }
 
@@ -489,6 +516,7 @@ export class RecordingManager {
     if (record.state === 'saved') return
     record.error = error
     if (record.state !== 'cancelled') record.state = 'failed'
+    record.finalizeAbort?.abort()
     if (record.monitor) clearInterval(record.monitor)
     await this.#stopCapture(record)
     record.cleanup.push(...(await discardStaging(record.paths)))
@@ -830,22 +858,14 @@ export class RecordingManager {
   async cancelSession(sessionId: string): Promise<void> {
     for (const record of this.#active()) {
       if (record.sessionId !== sessionId && record.ownerId !== sessionId) continue
-      record.state = 'cancelled'
-      await this.#stopCapture(record)
-      if (record.monitor) clearInterval(record.monitor)
-      record.cleanup.push(...(await discardStaging(record.paths)))
-      record.finishedAt = this.#now()
+      await this.#cancelRecord(record)
     }
   }
 
   async dispose(): Promise<void> {
     this.#disposed = true
     for (const record of this.#active()) {
-      record.state = 'cancelled'
-      if (record.monitor) clearInterval(record.monitor)
-      await this.#stopCapture(record)
-      record.cleanup.push(...(await discardStaging(record.paths)))
-      record.finishedAt = this.#now()
+      await this.#cancelRecord(record)
     }
   }
 }

@@ -1,4 +1,4 @@
-import { access, mkdir, mkdtemp, readFile, symlink, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readFile, symlink, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -107,6 +107,40 @@ describe('recording storage', () => {
     )
     const paths = recordingPaths(workspace, '88888888-8888-4888-8888-888888888888')
     await expect(prepareRecordingDirs(paths)).rejects.toThrow(/symbolic link/)
+  })
+
+  it('refuses a redirected existing parent before creating any directories', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'recorder-storage-parent-link-'))
+    const outside = await mkdtemp(join(tmpdir(), 'recorder-storage-parent-outside-'))
+    await symlink(
+      outside,
+      join(workspace, '.dsh'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    )
+    const paths = recordingPaths(workspace, '89898989-8989-4898-8898-898989898989')
+    await expect(prepareRecordingDirs(paths)).rejects.toMatchObject({
+      code: 'unsafe_output',
+      message: expect.stringContaining('.dsh'),
+    })
+    await expect(access(join(outside, 'design'))).rejects.toThrow()
+    await expect(access(join(outside, 'recordings'))).rejects.toThrow()
+  })
+
+  it('refuses publication when the owned owner marker cannot be removed', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'recorder-storage-marker-'))
+    const paths = recordingPaths(workspace, '97979797-9797-4797-8797-979797979797')
+    await prepareRecordingDirs(paths)
+    await writeFile(paths.video, makeMp4({ width: 2, height: 2, durationMs: 80 }))
+    await writeFile(paths.metadata, '{}')
+    const marker = join(paths.stagingDir, '.owner.json')
+    await unlink(marker)
+    await mkdir(marker)
+    await expect(publishRecording(paths)).rejects.toMatchObject({
+      code: 'cleanup_failed',
+      message: expect.stringContaining('.owner.json'),
+    })
+    await expect(access(paths.finalDir)).rejects.toThrow()
+    await expect(access(paths.video)).resolves.toBeUndefined()
   })
 
   it('reports a non-directory write target as failure without overwriting files', async () => {

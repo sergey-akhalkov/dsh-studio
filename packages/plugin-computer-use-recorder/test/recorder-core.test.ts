@@ -989,30 +989,19 @@ describe('RecordingManager lifecycle', () => {
     ).rejects.toThrow()
   })
 
-  it('prevents a pending encoder from publishing after cancel', async () => {
-    let releaseEncoder: (() => void) | undefined
+  it('waits for a cancelled encoder to stop before discarding and publishing', async () => {
     let encoderStarted = false
-    const gate = new Promise<void>((resolve) => {
-      releaseEncoder = resolve
-    })
+    let encoderSettled = false
     const deferred: Encoder = {
       async encode(request) {
         encoderStarted = true
-        await gate
-        const gif = makeMp4({
-          width: request.sourceWidth,
-          height: request.sourceHeight,
-          durationMs: request.expectedDurationMs,
+        await new Promise<void>((resolve) => {
+          if (request.signal?.aborted) return resolve()
+          request.signal?.addEventListener('abort', () => resolve(), { once: true })
         })
-        await writeFile(request.outputPath, gif)
-        return {
-          bytes: gif.length,
-          width: request.sourceWidth,
-          height: request.sourceHeight,
-          durationMs: request.expectedDurationMs,
-          frames: 2,
-          attempts: [],
-        }
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        encoderSettled = true
+        throw new Error('MP4 finalization was cancelled.')
       },
     }
     const harness = await makeHarness({ encoder: deferred })
@@ -1033,9 +1022,10 @@ describe('RecordingManager lifecycle', () => {
       { agent: harness.agent },
     )
     expect(cancelled.state).toBe('cancelled')
-    releaseEncoder?.()
+    expect(encoderSettled).toBe(true)
     const stopped = await stopping
     expect(stopped.state).toBe('cancelled')
+    expect(stopped.error).toBeUndefined()
     await expect(
       readFile(
         join(
@@ -1051,29 +1041,15 @@ describe('RecordingManager lifecycle', () => {
   })
 
   it('recovers after plugin replacement while stale finalization cannot publish', async () => {
-    let releaseOld: (() => void) | undefined
     let oldStarted = false
-    const gate = new Promise<void>((resolve) => {
-      releaseOld = resolve
-    })
     const oldEncoder: Encoder = {
       async encode(request) {
         oldStarted = true
-        await gate
-        const gif = makeMp4({
-          width: request.sourceWidth,
-          height: request.sourceHeight,
-          durationMs: request.expectedDurationMs,
+        await new Promise<void>((resolve) => {
+          if (request.signal?.aborted) return resolve()
+          request.signal?.addEventListener('abort', () => resolve(), { once: true })
         })
-        await writeFile(request.outputPath, gif)
-        return {
-          bytes: gif.length,
-          width: request.sourceWidth,
-          height: request.sourceHeight,
-          durationMs: request.expectedDurationMs,
-          frames: 2,
-          attempts: [],
-        }
+        throw new Error('MP4 finalization was cancelled.')
       },
     }
     const freshEncoder: Encoder = {
@@ -1113,7 +1089,6 @@ describe('RecordingManager lifecycle', () => {
       { operation: 'start', requestId: 'new-instance' },
       { agent: harness.agent },
     )
-    releaseOld?.()
     expect((await oldStop).state).toBe('cancelled')
     await expect(
       readFile(

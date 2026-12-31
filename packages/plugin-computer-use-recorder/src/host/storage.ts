@@ -57,10 +57,14 @@ export async function prepareRecordingDirs(paths: RecordingPaths): Promise<void>
   if (!inside(paths.workspace, paths.stagingDir) || !inside(paths.workspace, paths.finalDir)) {
     throw new RecorderError('unsafe_output', 'Recording path escaped the invoking workspace.')
   }
+  await assertSafeParents(paths.workspace, paths.recordingsRoot)
   await mkdir(paths.recordingsRoot, { recursive: true })
   const rootStat = await lstat(paths.recordingsRoot)
   if (rootStat.isSymbolicLink()) {
     throw new RecorderError('unsafe_output', 'Recording root is a symbolic link.')
+  }
+  if (!rootStat.isDirectory()) {
+    throw new RecorderError('unsafe_output', 'Recording root is not a directory.')
   }
   await mkdir(paths.stagingDir, { recursive: false })
   await writeFile(
@@ -93,7 +97,39 @@ export async function writeMetadata(
   })
 }
 
-export async function publishRecording(paths: RecordingPaths): Promise<string> {
+async function assertSafeParents(workspace: string, target: string): Promise<void> {
+  if (!inside(workspace, target)) {
+    throw new RecorderError('unsafe_output', 'Recording path escaped the invoking workspace.')
+  }
+  let current = resolve(workspace)
+  for (const part of relative(resolve(workspace), resolve(target)).split(sep).filter(Boolean)) {
+    current = join(current, part)
+    let info: Awaited<ReturnType<typeof lstat>>
+    try {
+      info = await lstat(current)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+      throw new RecorderError('unsafe_output', `Recording path could not be inspected: ${current}`)
+    }
+    if (info.isSymbolicLink()) {
+      throw new RecorderError('unsafe_output', `Recording path is a symbolic link: ${current}`)
+    }
+    if (!info.isDirectory()) {
+      throw new RecorderError(
+        'unsafe_output',
+        `Recording path component is not a directory: ${current}`,
+      )
+    }
+  }
+}
+
+export async function publishRecording(
+  paths: RecordingPaths,
+  signal?: AbortSignal,
+): Promise<string> {
+  if (signal?.aborted) {
+    throw new RecorderError('encoding_cancelled', 'MP4 finalization was cancelled.')
+  }
   const video = parseMp4(await readFile(paths.video))
   if (
     !video.complete ||
@@ -104,13 +140,26 @@ export async function publishRecording(paths: RecordingPaths): Promise<string> {
     throw new RecorderError('invalid_mp4', 'Staged MP4 is missing or malformed.')
   }
   await lstat(paths.metadata)
-  await unlink(join(paths.stagingDir, '.owner.json')).catch(() => undefined)
+  const marker = join(paths.stagingDir, '.owner.json')
+  try {
+    await unlink(marker)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw new RecorderError(
+        'cleanup_failed',
+        `Owned owner marker could not be removed: ${marker}: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+  }
   try {
     await access(paths.finalDir, constants.F_OK)
     throw new RecorderError('output_collision', 'Recording output directory already exists.')
   } catch (error) {
     if (error instanceof RecorderError) throw error
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  if (signal?.aborted) {
+    throw new RecorderError('encoding_cancelled', 'MP4 finalization was cancelled.')
   }
   await rename(paths.stagingDir, paths.finalDir)
   return join(paths.finalDir, 'recording.mp4')

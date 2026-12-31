@@ -227,6 +227,7 @@ export interface EncodeRequest {
   ffmpeg: string
   stagePath: string
   outputPath: string
+  signal?: AbortSignal
   sourceWidth: number
   sourceHeight: number
   expectedDurationMs: number
