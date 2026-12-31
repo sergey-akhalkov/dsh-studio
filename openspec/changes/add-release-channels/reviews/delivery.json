@@ -2,6 +2,11 @@
   "schema": 1,
   "planPr": {
     "url": "https://github.com/sergey-akhalkov/dsh-studio/pull/128",
+    "state": "merged",
+    "mergeCommit": "f6a5a59c6ce68d30261ac2757b2bf29ec9f3a9fe"
+  },
+  "implementationPr": {
+    "url": "https://github.com/sergey-akhalkov/dsh-studio/pull/129",
     "state": "open"
   }
 }

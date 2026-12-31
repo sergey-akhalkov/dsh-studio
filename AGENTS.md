@@ -102,7 +102,13 @@ stable or rc. `scripts/update-dsh.ts` owns the pin rewrite.
 
 ## 8. Release
 
-**A push without a new version is not a release request.** The pushed tip must bump the shared version from its parent; never add fixes under an already-bumped version. After a green affected-module gate: `pnpm release:prepare --version X.Y.Z` (bumps, `gen`, gate; rc runs `verify:changed:static` without Vitest), stage, `git diff --exit-code`, commit, push; CI tags `v<version>` and publishes. Run `validate:composition`/`validate:installer` only when setup inputs change.
+**A push without a new version is not a release request.** The pushed tip must bump the shared version from its parent; never add fixes under an already-bumped version. Use one of three channels:
+
+- `X.Y.Z-alpha.N` — agent-released test build without owner approval. It serves live testing on one or more PCs while work is unfinished. `pnpm release:prepare --version X.Y.Z-alpha.N` runs `verify:changed:static` (no affected-module Vitest); push to `main`. CI publishes a GitHub prerelease, keeps the market entry, and closes no issues. Alpha may publish with a blocked Hindsight acceptance report.
+- `X.Y.Z-rc.N` — agent-released candidate once at least one change is complete, all changes in `main` are finalized, and no live alpha test is active. Use full `verify:changed` and a passing Hindsight acceptance report. CI publishes a prerelease and closes no issues. A defect in an RC returns to the next unused alpha, then the next unused RC.
+- `X.Y.Z` — stable release only on an explicit owner request naming the published same-base RC. Run `pnpm release:prepare --version X.Y.Z --from-rc vX.Y.Z-rc.N`; the tree may differ from that RC only by deterministic version transforms and release notes, and the stable gate runs with `DSH_SKIP_UPDATE=1`. CI publishes the normal stable release and closes issues; the installer selects stable by default.
+
+Legacy `11.0.0-rc141` remains history; the first release under this format is `11.1.0-alpha.1`. Alpha and RC use the manual version-bump path (automated trailers, tracked notes and recovery stay stable-only). Run `validate:composition`/`validate:installer` only when setup inputs change.
 **After every release:** after green CI/release/index, run `pnpm dogfood`, back up profile files, apply released setup in-process via `plugin_manager` (`install_bundle`, released commit spec), and verify version/bundle; never restart/reload or run `install.ps1` from a hosted shell.
 
 ## 9. Tests
@@ -115,7 +121,7 @@ all.
 ## 10. CI gate
 
 `.github/workflows/release.yml` is the only CI workflow: a push to `main`, a PR, or dispatch runs
-build, drift, typecheck, lint, affected-module Vitest (skipped for rc), repo validation, and setup/composition
+build, drift, typecheck, lint, affected-module Vitest (skipped for alpha), repo validation, and setup/composition
 validators when needed on `windows-latest`; a lane branch without a PR gets no run, so local checks
 are authoritative — narrow per commit/handoff, `pnpm verify:changed` per batch/release.
 Any failing step blocks merge or release; a main push with an untagged version also publishes.
@@ -175,7 +181,7 @@ Any failing step blocks merge or release; a main push with an untagged version a
   commit there — never keep working in the main checkout.
 - **Concurrent sessions are normal.** Never stash, revert, or commit another session's changes;
   work on your own branch/worktree.
-- **Never bypass release validation.** No skip markers or manual publication: only rc releases skip
+- **Never bypass release validation.** No skip markers or manual publication: only alpha releases skip
   affected-module Vitest automatically; all other required checks run.
 
 ## 12. Where to look

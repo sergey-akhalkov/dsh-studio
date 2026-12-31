@@ -15,6 +15,13 @@ describe('working-principles fallback prompt', () => {
     expect(contract).toContain('Protect secrets and data')
   })
 
+  it('carves documented alpha and RC releases out of external publication approval', () => {
+    expect(contract).toContain(
+      "publication outside the project's release flow, or irreversible choice",
+    )
+    expect(contract).toContain('Alpha/RC releases under that policy are authorized work')
+  })
+
   it('states the universal decision-question rule and its precedence', () => {
     expect(contract).toContain(
       'Active workflow guidance wins; fallback, except the decision-question rule below applies in every workflow and governs presentation of allowed questions.',

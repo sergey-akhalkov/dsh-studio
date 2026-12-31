@@ -23,7 +23,17 @@ const releaseWindow = vi.hoisted(() => ({
 
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>()
-  return { ...actual, execFileSync: vi.fn(() => '') }
+  return {
+    ...actual,
+    execFileSync: vi.fn((command: string, args?: readonly string[]) => {
+      if (command === 'git' && args?.[0] === 'show' && args[1] === 'HEAD:package.json') {
+        return JSON.stringify({ version: '1.0.0' })
+      }
+      if (command === 'git' && args?.[0] === 'tag') return ''
+      if (command === 'git') throw new Error('missing fixture git object')
+      return ''
+    }),
+  }
 })
 vi.mock('../lib/workspace.ts', () => workspace)
 vi.mock('../lib/release-window.ts', () => releaseWindow)
@@ -127,28 +137,28 @@ describe('release-prepare pinned workspace dependencies', () => {
   })
 
   it('updates pinned sibling specifiers and lockfile importers so frozen install validates', async () => {
-    const root = await prepareFixture('1.1.0-rc.1')
+    const root = await prepareFixture('1.1.0-alpha.1')
     const log = vi.spyOn(console, 'log').mockImplementation(() => {})
     try {
       await import('../release-prepare.ts')
 
       const rootManifest = await readJson(join(root, 'package.json'))
-      expect(rootManifest.version).toBe('1.1.0-rc.1')
-      expect(rootManifest.dependencies).toEqual({ '@dsh-studio/plugin-b': '1.1.0-rc.1' })
+      expect(rootManifest.version).toBe('1.1.0-alpha.1')
+      expect(rootManifest.dependencies).toEqual({ '@dsh-studio/plugin-b': '1.1.0-alpha.1' })
 
       const pluginA = await readJson(join(root, 'packages', 'plugin-a', 'package.json'))
-      expect(pluginA.version).toBe('1.1.0-rc.1')
-      expect(pluginA.dependencies).toEqual({ '@dsh-studio/plugin-b': '1.1.0-rc.1' })
+      expect(pluginA.version).toBe('1.1.0-alpha.1')
+      expect(pluginA.dependencies).toEqual({ '@dsh-studio/plugin-b': '1.1.0-alpha.1' })
 
       const pluginB = await readJson(join(root, 'packages', 'plugin-b', 'package.json'))
-      expect(pluginB.version).toBe('1.1.0-rc.1')
+      expect(pluginB.version).toBe('1.1.0-alpha.1')
 
       const lockfile = await readLockfile(root)
       expect(lockfile).toContain(
-        "      '@dsh-studio/plugin-b':\n        specifier: 1.1.0-rc.1\n        version: link:packages/plugin-b",
+        "      '@dsh-studio/plugin-b':\n        specifier: 1.1.0-alpha.1\n        version: link:packages/plugin-b",
       )
       expect(lockfile).toContain(
-        "      '@dsh-studio/plugin-b':\n        specifier: 1.1.0-rc.1\n        version: link:../plugin-b",
+        "      '@dsh-studio/plugin-b':\n        specifier: 1.1.0-alpha.1\n        version: link:../plugin-b",
       )
       expect(lockfile).not.toContain('specifier: 1.0.0')
 
@@ -175,7 +185,7 @@ describe('release-prepare pinned workspace dependencies', () => {
   })
 
   it('leaves unpinned ranges and non-workspace packages untouched', async () => {
-    const root = await prepareFixture('1.1.0', {
+    const root = await prepareFixture('1.1.0-alpha.1', {
       rootDevDependencies: { '@dsh-studio/plugin-a': '^1.0.0' },
     })
     const log = vi.spyOn(console, 'log').mockImplementation(() => {})
@@ -196,7 +206,7 @@ describe('release-prepare pinned workspace dependencies', () => {
       const rootManifest = await readJson(join(root, 'package.json'))
       expect(rootManifest.devDependencies).toEqual({ '@dsh-studio/plugin-a': '^1.0.0' })
       const updatedB = await readJson(pluginBFile)
-      expect(updatedB.version).toBe('1.1.0')
+      expect(updatedB.version).toBe('1.1.0-alpha.1')
       expect(updatedB.optionalDependencies).toEqual({ '@dsh-studio/external': '1.0.0' })
 
       const lockfile = await readLockfile(root)
@@ -204,7 +214,7 @@ describe('release-prepare pinned workspace dependencies', () => {
         "      '@dsh-studio/plugin-a':\n        specifier: ^1.0.0\n        version: link:packages/plugin-a",
       )
       expect(lockfile).toContain(
-        "      '@dsh-studio/plugin-b':\n        specifier: 1.1.0\n        version: link:packages/plugin-b",
+        "      '@dsh-studio/plugin-b':\n        specifier: 1.1.0-alpha.1\n        version: link:packages/plugin-b",
       )
       expect(lockfile).not.toContain('specifier: 1.0.0\n        version: link:../plugin-b')
     } finally {

@@ -50,9 +50,9 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      # Decide before validate: only an rc release commit (or a recovery
-      # dispatch for one) skips the affected-module Vitest step.
-      - name: Classify the rc release test policy
+      # Decide before validate: only an alpha release commit (or a dispatch
+      # naming one) skips the affected-module Vitest step.
+      - name: Classify the alpha release test policy
         id: policy
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -171,6 +171,7 @@ jobs:
       statuses: read
     outputs:
       version: ${{ steps.check.outputs.version }}
+      channel: ${{ steps.check.outputs.channel }}
       publish: ${{ steps.check.outputs.publish }}
       automated: ${{ steps.check.outputs.automated }}
       baseline_tag: ${{ steps.check.outputs.baseline_tag }}
@@ -320,7 +321,11 @@ jobs:
           TAG: v${{ needs.gate.outputs.version }}
           RELEASE_SHA: ${{ needs.gate.outputs.release_sha }}
           AUTOMATED: ${{ needs.gate.outputs.automated }}
+          CHANNEL: ${{ needs.gate.outputs.channel }}
         run: |
+          if [ "$CHANNEL" = "alpha" ] || [ "$CHANNEL" = "rc" ]; then
+            PRERELEASE="--prerelease"
+          fi
           if [ "$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null)" = "false" ]; then
             echo "the Release for $TAG already exists; leaving it unchanged"
           elif gh release view "$TAG" > /dev/null 2>&1; then
@@ -329,16 +334,16 @@ jobs:
           elif [ "$TAG" = "v2.0.0" ]; then
             gh api repos/$GH_REPO/releases/generate-notes -f tag_name=$TAG --jq .body > "$RUNNER_TEMP/generated-notes.md"
             cat "$RUNNER_TEMP/generated-notes.md" release-notes/v2.0.0.md > "$RUNNER_TEMP/release-body.md"
-            gh release create "$TAG" --notes-file "$RUNNER_TEMP/release-body.md" --target "$RELEASE_SHA"
+            gh release create "$TAG" --notes-file "$RUNNER_TEMP/release-body.md" --target "$RELEASE_SHA" ${PRERELEASE:-}
           elif [ "$AUTOMATED" = "true" ]; then
             NOTES="release-notes/v${{ needs.gate.outputs.version }}.md"
             if [ ! -s "$NOTES" ]; then
               echo "missing tracked release notes: $NOTES"
               exit 1
             fi
-            gh release create "$TAG" --notes-file "$NOTES" --target "$RELEASE_SHA"
+            gh release create "$TAG" --notes-file "$NOTES" --target "$RELEASE_SHA" ${PRERELEASE:-}
           else
-            gh release create "$TAG" --generate-notes --target "$RELEASE_SHA"
+            gh release create "$TAG" --generate-notes --target "$RELEASE_SHA" ${PRERELEASE:-}
           fi
 
   # Closes the issues an archived change names with `Fixes #<n>`. It waits for both the
@@ -347,7 +352,7 @@ jobs:
   close-issues:
     needs: [gate, release]
     if: |
-      always() && needs.gate.result == 'success' && (
+      always() && needs.gate.result == 'success' && needs.gate.outputs.channel == 'stable' && (
         needs.release.result == 'success' ||
         (needs.gate.outputs.resume_stage == 'close-issues' && needs.gate.outputs.closeout_completed != 'true')
       )

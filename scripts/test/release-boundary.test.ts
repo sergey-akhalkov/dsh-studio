@@ -10,7 +10,13 @@ const workspace = vi.hoisted(() => ({
 
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>()
-  return { ...actual, execFileSync: vi.fn(() => '') }
+  return {
+    ...actual,
+    execFileSync: vi.fn((command: string, args?: readonly string[], options?: unknown) => {
+      if (command === 'git') return actual.execFileSync(command, args ?? [], options as never)
+      return ''
+    }),
+  }
 })
 vi.mock('../lib/workspace.ts', () => workspace)
 
@@ -44,7 +50,7 @@ describe('release preparation closeout precompute boundary', () => {
         'node',
         'scripts/release-prepare.ts',
         '--version',
-        fixture.releaseTag.slice(1),
+        '6.2.0-alpha.1',
         '--from',
         fixture.baselineTag,
       ]

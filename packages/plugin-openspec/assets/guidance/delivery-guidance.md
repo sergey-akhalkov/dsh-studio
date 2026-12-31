@@ -3,7 +3,7 @@
 ### Scope and consent
 
 - Explore/Propose clarify outcome/boundaries/non-goals; for alternatives ask one question with the recommended option first and each option's cost.
-- Approved `tasks.md` authorizes only its tasks, not new scope or destructive/publication/contract change; update the plan.
+- Approved `tasks.md` authorizes only its tasks, not new scope or destructive/publication/contract change, except routine alpha/RC releases under the project's documented release policy; update the plan.
 - Before any code work, fetch the latest `main` from `origin` and work from it, never from a stale `main`.
 - Enter the change worktree (`enter_worktree`; verify session cwd/branch: creating it is not entering) before editing; keep work there.
 - The code is the only source of truth: concise; comment only why.
@@ -55,7 +55,7 @@ Copy approved prototype, required local assets and state captures to tracked `op
 
 Host matches plan digest at `planPr.mergeCommit` to current plan inputs; mismatch/unverified keeps Apply and managed writes closed even after fresh PASS until an updated/new plan PR is merged and recorded. Confirmed milestones/Done-Done survive later warnings; warnings/actions stay visible.
 
-Commit/push: `planPr` open when the plan PR opens; after owner-confirmed plan merge, refreshed branch sets `planPr` merged with verified `mergeCommit` before Apply; `implementationPr` open when implementation PR opens. After owner merge and release check, `/openspec-archive-change <name>` prepares the third (archive) PR with final facts; owner merges it. Never infer facts; never merge/auto-merge/release/direct-push. Done-Done: archive in main, all tasks checked, release released, `sync:true`; archived without release = release-pending.
+Commit/push: `planPr` open when the plan PR opens; after owner-confirmed plan merge, refreshed branch sets `planPr` merged with verified `mergeCommit` before Apply; `implementationPr` open when implementation PR opens. After owner merge and release check, `/openspec-archive-change <name>` prepares the third (archive) PR with final facts; owner merges it. Never infer facts; never merge or enable auto-merge; alpha/RC releases under the project's documented release policy are routine and do not count as delivery release; owner-requested stable release, sync, archive and non-release direct pushes remain owner-owned. Done-Done: archive in main, all tasks checked, release released, `sync:true`; archived without release = release-pending.
 
 ### PR delivery
 

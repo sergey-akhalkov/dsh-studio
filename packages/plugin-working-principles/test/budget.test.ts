@@ -11,8 +11,8 @@ describe('working-principles fallback contract', () => {
     const size = Buffer.byteLength(contract, 'utf8')
     expect(
       size,
-      `${'@dsh-studio/plugin-working-principles'} working-principles contract is ${size} bytes; budget is 1860`,
-    ).toBeLessThanOrEqual(1860)
+      `${'@dsh-studio/plugin-working-principles'} working-principles contract is ${size} bytes; budget is 2048`,
+    ).toBeLessThanOrEqual(2048)
   })
 
   it('contains only fallback rules, not removed OpenSpec or goal procedures', () => {

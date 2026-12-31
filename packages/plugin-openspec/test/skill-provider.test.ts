@@ -549,7 +549,7 @@ describe('openspec plugin skills', () => {
   })
 
   it('keeps delivery guidance within the documented budget and includes the PR rule', () => {
-    expect(Buffer.byteLength(guidance, 'utf8')).toBeLessThanOrEqual(11264)
+    expect(Buffer.byteLength(guidance, 'utf8')).toBeLessThanOrEqual(11776)
     expect(guidance).not.toContain('\r')
     expect(guidance.endsWith('\n')).toBe(true)
     const text = guidance.replace(/\s+/gu, ' ')
@@ -596,6 +596,8 @@ describe('openspec plugin skills', () => {
     expect(text).not.toContain('records-only')
     expect(text).not.toContain('human-owned')
     expect(text).toContain('Confirmed milestones/Done-Done')
+    expect(text).toContain("project's documented release policy")
+    expect(text).toContain('do not count as delivery release')
   })
 
   it('keeps archive completion guidance within budget and owns the archive rules', () => {
@@ -619,6 +621,8 @@ describe('openspec plugin skills', () => {
     expect(text).toContain('owner merges')
     expect(text).toContain('resume')
     expect(text).toContain('reopen')
+    expect(text).toContain("project's documented release policy")
+    expect(text).toContain('owner-requested stable releases remain owner-owned')
   })
 
   it('derives update polish audit from current customizations without duplicating policy', () => {

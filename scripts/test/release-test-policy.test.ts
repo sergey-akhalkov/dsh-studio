@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { isRcVersion } from '../lib/release-test-policy.ts'
+import { isRcVersion } from '../lib/release-channel.ts'
 import {
   type Command,
   type CommandResult,
@@ -23,7 +23,7 @@ function fixture(
     readonly parents?: string
   } = {},
 ): Command {
-  const version = options.version ?? '11.0.0-rc1'
+  const version = options.version ?? '11.1.0-alpha.1'
   const previousVersion = options.previousVersion === undefined ? '10.1.1' : options.previousVersion
   return (command, args) => {
     if (command !== 'git') return result('unexpected executable', 1)
@@ -48,30 +48,30 @@ function fixture(
   }
 }
 
-describe('rc release test policy', () => {
+describe('alpha release test policy', () => {
   it.each([
-    ['11.0.0-rc1', true],
-    ['11.0.0-rc.1', true],
-    ['11.0.0-RC2', true],
-    ['11.0.0-rc', true],
-    ['11.0.0', false],
+    ['11.1.0-rc.1', true],
+    ['11.0.0-rc141', false],
+    ['11.0.0-rc1', false],
+    ['11.0.0-RC.1', false],
+    ['11.1.0-alpha.1', false],
+    ['11.1.0', false],
     ['11.0.0-beta.1', false],
-    ['11.0.0-rcfoo', false],
     ['not-a-version', false],
   ])('classifies version %s as rc=%s', (version, expected) => {
     expect(isRcVersion(version)).toBe(expected)
   })
 
-  it('skips tests only when a main push changes the shared version to an rc', () => {
-    const rc = classifyReleaseTestPolicy({
+  it('skips tests only when a main push changes the shared version to an alpha', () => {
+    const alpha = classifyReleaseTestPolicy({
       eventName: 'push',
       ref: 'refs/heads/main',
       command: fixture(),
     })
-    expect(rc).toMatchObject({ code: 0, outputs: { skip_tests: 'true' } })
-    expect(rc.reason).toContain('11.0.0-rc1')
+    expect(alpha).toMatchObject({ code: 0, outputs: { skip_tests: 'true' } })
+    expect(alpha.reason).toContain('11.1.0-alpha.1')
 
-    for (const version of ['11.0.0', '11.0.0-beta.1']) {
+    for (const version of ['11.1.0-rc.1', '11.1.0', '11.0.0-rc141', '11.0.0-beta.1']) {
       expect(
         classifyReleaseTestPolicy({
           eventName: 'push',
@@ -83,7 +83,7 @@ describe('rc release test policy', () => {
     const unchanged = classifyReleaseTestPolicy({
       eventName: 'push',
       ref: 'refs/heads/main',
-      command: fixture({ previousVersion: '11.0.0-rc1' }),
+      command: fixture({ previousVersion: '11.1.0-alpha.1' }),
     })
     expect(unchanged.outputs).toEqual({ skip_tests: 'false' })
   })
@@ -103,7 +103,7 @@ describe('rc release test policy', () => {
     }
   })
 
-  it('skips tests for a verified recovery dispatch naming an rc release commit', () => {
+  it('skips tests for a verified recovery dispatch naming an alpha release commit', () => {
     const recovered = classifyReleaseTestPolicy({
       eventName: 'workflow_dispatch',
       ref: 'refs/heads/main',
@@ -144,6 +144,6 @@ describe('rc release test policy', () => {
     })
     expect(code).toBe(0)
     expect(output).toEqual(['skip_tests=true'])
-    expect(errors.join(' ')).toContain('rc release 11.0.0-rc1 skips')
+    expect(errors.join(' ')).toContain('alpha release 11.1.0-alpha.1 skips')
   })
 })

@@ -297,6 +297,7 @@ describe('verified release recovery', () => {
       baseline_tag: 'v1.2.3',
       release_head: PARENT,
       version: '1.2.4',
+      channel: 'stable',
       release_sha: SHA,
       resume_stage: 'release',
       resume: 'true',
@@ -352,6 +353,7 @@ describe('verified release recovery', () => {
       baseline_tag: 'v1.2.3',
       release_head: PARENT,
       version: '1.2.4',
+      channel: 'stable',
       resume_stage: 'close-issues',
       closeout_issues: '7',
     })
@@ -595,6 +597,7 @@ describe('verified release recovery', () => {
     expect(publish.outputs).toMatchObject({
       baseline_tag: 'v1.2.3',
       release_head: PARENT,
+      channel: 'stable',
       publish: 'true',
       resume_stage: 'publish',
     })

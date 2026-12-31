@@ -101,6 +101,12 @@ describe('OpenSpec rulebook', () => {
     expect(propose?.instructions).not.toContain('human-owned')
     expect(propose?.instructions).not.toContain('Apply/Archive')
     expect(propose?.instructions).toContain('Done-Done requires archive in main')
+    expect(propose?.instructions).toContain(
+      "alpha/RC releases under the project's documented release policy are routine",
+    )
+    expect(propose?.instructions).toContain(
+      'owner-requested stable release, sync, archive and non-release direct pushes remain owner-owned',
+    )
     expect(propose?.notes.join('\n')).toContain('delivery record reviews/delivery.json')
     expect(propose?.notes.join('\n')).toContain(
       'Host review gate withholds plan text and refuses implementation until current spec-review PASS',
@@ -158,6 +164,12 @@ describe('OpenSpec rulebook', () => {
     expect(apply?.instructions).not.toContain('Apply/Archive')
     expect(apply?.instructions).toContain('never accept not-required release')
     expect(apply?.instructions).toContain('Done-Done requires archive in main')
+    expect(apply?.instructions).toContain(
+      "alpha/RC releases under the project's documented release policy are routine and do not count as delivery release",
+    )
+    expect(apply?.instructions).toContain(
+      'never merge, auto-merge, sync, archive or direct push except the project-authorized release-commit procedure',
+    )
     for (const workflow of [propose, apply]) {
       expect(workflow?.instructions).toContain('recorded journey and three-variant selection')
       expect(workflow?.instructions).toContain(
