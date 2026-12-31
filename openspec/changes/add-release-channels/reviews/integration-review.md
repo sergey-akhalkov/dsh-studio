@@ -42,3 +42,11 @@ Generated outputs were refreshed with `DSH_SKIP_UPDATE=1 pnpm gen` after `DSH_SK
 - **Round 2**: reviewed `6247d8b21`; **PASS**. No must-fix or optional findings.
 
 Round 2 met/gap matrix: `daily-release` — met; `hindsight-memory` — met; `portable-setup` — met; `openspec-delivery-flow` — met; `working-contract-fallback` — met; review/gate/tasks — met after task 5.5 closure (only 5.6–5.8 remained at review time). The reviewer confirmed that after the full gate only two bookkeeping lines changed, so the recorded full-gate results remain valid. No code, base, merge or comparison-evidence change occurred after the gate. No visible UI behavior and no GIF.
+
+## Implementation PR
+
+- PR: https://github.com/sergey-akhalkov/dsh-studio/pull/129
+- Branch: `implement-release-channels` -> `main`
+- Head at PR handoff: `57a48c41c` (followed by the delivery-record bookkeeping commit only)
+- GitHub checks: `MERGEABLE`; CI status was pending/unstable at handoff; no merge, auto-merge, release, sync or archive performed.
+- PR includes the change link, lane review records, conformance, integration review, full gate results and the no-GIF applicability statement.
