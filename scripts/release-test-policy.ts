@@ -1,10 +1,10 @@
 import { spawnSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
 import { valid } from 'semver'
-import { isRcVersion } from './lib/release-test-policy.ts'
+import { releaseChannel } from './lib/release-channel.ts'
 
 /**
- * Decide early in CI whether this run is an rc release that skips the
+ * Decide early in CI whether this run is an alpha release that skips the
  * affected-module Vitest step. Ordinary pushes, pull requests, and manual
  * validation runs still execute tests; static validation and setup validators
  * are never controlled here.
@@ -124,14 +124,14 @@ export function classifyReleaseTestPolicy(options: PolicyOptions = {}): PolicyRe
     if (version === previousVersion) {
       return runTests('the commit does not change the shared version')
     }
-    if (!isRcVersion(version)) {
-      return runTests(`release ${version} is not an rc release`)
+    if (releaseChannel(version) !== 'alpha') {
+      return runTests(`release ${version} is not an alpha release`)
     }
     return {
       code: 0,
       outputs: { skip_tests: 'true' },
       errors: [],
-      reason: `rc release ${version} skips the affected-module Vitest step`,
+      reason: `alpha release ${version} skips the affected-module Vitest step`,
     }
   } catch (error) {
     return fail(
