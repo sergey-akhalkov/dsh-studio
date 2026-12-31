@@ -29,15 +29,17 @@ rules, and its rendered text with footer MUST stay within 1,600 bytes and 400 es
 
 ### Requirement: Fallback safety rules
 
-The fallback SHALL require staying within the user's request and asking before scope expansion,
-destructive action, external publication or irreversible choice; asking one options question for
-material ambiguity; requiring observed evidence; and using an isolated worktree while protecting
-secrets and data.
+The fallback SHALL require staying within the user's request and asking before scope expansion, destructive action, external publication outside the project's documented release flow, or irreversible choice; asking one options question for material ambiguity; requiring observed evidence; and using an isolated worktree while protecting secrets and data. Routine alpha and RC releases under the project's documented release-channel policy are authorized work, not unapproved publication.
 
 #### Scenario: Unapproved scope expansion
 
-- **WHEN** the work needs a new outcome, destructive action or external publication
+- **WHEN** the work needs a new outcome, a destructive action, or external publication outside the project's documented release flow
 - **THEN** the fallback requires the user's decision before the action
+
+#### Scenario: Authorized test release
+
+- **WHEN** the project's documented release-channel policy authorizes agent-released alpha or RC versions and the work needs such a test release
+- **THEN** the fallback does not require a separate approval for that release
 
 #### Scenario: Material ambiguity
 

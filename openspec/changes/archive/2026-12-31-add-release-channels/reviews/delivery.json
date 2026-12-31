@@ -7,6 +7,12 @@
   },
   "implementationPr": {
     "url": "https://github.com/sergey-akhalkov/dsh-studio/pull/129",
-    "state": "open"
-  }
+    "state": "merged",
+    "mergeCommit": "ce8dad57c809f5be344332c98977d7ec87f4d94a"
+  },
+  "release": {
+    "state": "released",
+    "version": "v11.1.0-rc.4"
+  },
+  "sync": true
 }
