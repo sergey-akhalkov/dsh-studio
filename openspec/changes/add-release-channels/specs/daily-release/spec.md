@@ -171,7 +171,7 @@ A stable `X.Y.Z` release SHALL be published only on an explicit owner request na
 
 ### Requirement: Channel-specific release gates
 
-Alpha releases SHALL run the static gate, skip affected-module Vitest, and MAY publish with a blocked Hindsight report. RC releases SHALL run the full gate; a blocked Hindsight report is allowed only for an owner-requested interim RC commit carrying `Hindsight-Interim-Release: owner-requested` while Hindsight uses the old flow, and is not an acceptance pass. Stable releases SHALL run the full gate and require a passing report.
+Alpha releases SHALL run the static gate, skip affected-module Vitest, and MAY publish with a blocked Hindsight report. RC releases SHALL run the full gate; an owner-requested interim RC commit carrying `Hindsight-Interim-Release: owner-requested` while Hindsight uses the old flow MAY publish only with a structurally valid blocked report (see scenario), but is not an acceptance pass or verified delivery RC. Stable requires the full gate and a passing report.
 
 #### Scenario: Alpha with blocked acceptance
 
@@ -185,8 +185,8 @@ Alpha releases SHALL run the static gate, skip affected-module Vitest, and MAY p
 
 #### Scenario: Owner-requested interim RC with blocked acceptance
 
-- **WHEN** an RC release commit carries `Hindsight-Interim-Release: owner-requested` and the Hindsight report is blocked without failed checks while Hindsight uses the old flow
-- **THEN** the release gate MUST allow publication as a prerelease, not as an acceptance pass
+- **WHEN** an RC release commit carries `Hindsight-Interim-Release: owner-requested`, all active and archived reports validate, and the Hindsight report is structurally valid blocked without failed checks while Hindsight uses the old flow
+- **THEN** the release gate MUST allow publication as a prerelease, not as an acceptance pass or verified delivery RC; interim RC does not complete delivery
 
 #### Scenario: Stable requires full verification
 

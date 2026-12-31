@@ -91,6 +91,22 @@ function passReport(): Record<string, unknown> {
   }
 }
 
+function blockedReport(): Record<string, unknown> {
+  const checks = requiredChecks().map((check, index) =>
+    index === 0 ? { ...check, status: 'blocked' } : check,
+  )
+  return {
+    kind: 'hindsight-windows-acceptance',
+    result: 'blocked',
+    checks,
+    summary: {
+      passed: REQUIRED_LIVE_CHECKS.length - 1,
+      failed: 0,
+      blocked: 1,
+      total: REQUIRED_LIVE_CHECKS.length,
+    },
+  }
+}
 describe('Hindsight acceptance release gate', () => {
   it('allows repositories without a tracked Hindsight acceptance report', () => {
     expect(verifyHindsightAcceptance(workspace())).toMatchObject({ ok: true, reports: [] })
@@ -109,7 +125,7 @@ describe('Hindsight acceptance release gate', () => {
 
   it('blocks a blocked, failed or malformed report for this change', () => {
     for (const report of [
-      { ...passReport(), result: 'blocked' },
+      blockedReport(),
       { ...passReport(), result: 'failed' },
       { ...passReport(), checks: [{ id: 'x', required: true, status: 'failed' }] },
       { ...passReport(), summary: { passed: 0, failed: 0, blocked: 1, total: 1 } },
@@ -238,7 +254,7 @@ describe('Hindsight acceptance release gate', () => {
       if (trailer !== undefined) args.push('-m', trailer)
       execFileSync('git', args, { cwd: root, stdio: 'ignore' })
     }
-    const blocked = { ...passReport(), result: 'blocked' }
+    const blocked = blockedReport()
 
     const alpha = workspace()
     writeReport(alpha, blocked)
@@ -270,9 +286,13 @@ describe('Hindsight acceptance release gate', () => {
 
     const rcWithBlockedButFailedSummary = workspace()
     writeReport(rcWithBlockedButFailedSummary, {
-      ...passReport(),
-      result: 'blocked',
-      summary: { passed: 0, failed: 1, blocked: 0, total: 1 },
+      ...blockedReport(),
+      summary: {
+        passed: REQUIRED_LIVE_CHECKS.length - 1,
+        failed: 1,
+        blocked: 1,
+        total: REQUIRED_LIVE_CHECKS.length,
+      },
     })
     commitRepo(
       rcWithBlockedButFailedSummary,
@@ -294,6 +314,107 @@ describe('Hindsight acceptance release gate', () => {
       'Hindsight-Interim-Release: owner-requested',
     )
     expect(verifyHindsightAcceptance(malformedWithOwnerException)).toMatchObject({ ok: false })
+  })
+  it('rejects structurally invalid or failed blocked reports even with the owner-requested trailer', () => {
+    const runCase = (report: Record<string, unknown> | string): void => {
+      const root = workspace()
+      writeReport(root, report)
+      writeFileSync(join(root, 'package.json'), JSON.stringify({ version: '11.1.0-rc.9' }), 'utf8')
+      execFileSync('git', ['init', '--initial-branch=main'], { cwd: root, stdio: 'ignore' })
+      execFileSync('git', ['add', '.'], { cwd: root, stdio: 'ignore' })
+      execFileSync(
+        'git',
+        [
+          '-c',
+          'user.name=Acceptance Test',
+          '-c',
+          'user.email=acceptance@example.invalid',
+          'commit',
+          '-m',
+          'release: v11.1.0-rc.9',
+          '-m',
+          'Hindsight-Interim-Release: owner-requested',
+        ],
+        { cwd: root, stdio: 'ignore' },
+      )
+      expect(verifyHindsightAcceptance(root), JSON.stringify(report)).toMatchObject({
+        ok: false,
+      })
+    }
+    const failedCheck = blockedReport()
+    const failedChecks = failedCheck.checks as Array<Record<string, unknown>>
+    failedChecks[0] = { ...failedChecks[0], status: 'failed' }
+    const missingRequired = blockedReport()
+    const missingRequiredChecks = missingRequired.checks as Array<Record<string, unknown>>
+    delete missingRequiredChecks[0]?.required
+
+    for (const report of [
+      { ...blockedReport(), kind: 'other-tool' },
+      { ...blockedReport(), checks: [] },
+      failedCheck,
+      missingRequired,
+      { ...blockedReport(), summary: { passed: 0, failed: 0, blocked: 0, total: 0 } },
+      { ...blockedReport(), summary: { passed: 0, failed: 0, blocked: 1, total: 1 } },
+      {
+        ...blockedReport(),
+        summary: {
+          passed: REQUIRED_LIVE_CHECKS.length - 1,
+          failed: 1,
+          blocked: 1,
+          total: REQUIRED_LIVE_CHECKS.length,
+        },
+      },
+      { ...passReport(), result: 'blocked' },
+      '{broken',
+    ]) {
+      runCase(report)
+    }
+  })
+
+  it('checks all active and archived reports before allowing an interim rc', () => {
+    const commitRepo = (root: string): void => {
+      writeFileSync(join(root, 'package.json'), JSON.stringify({ version: '11.1.0-rc.9' }), 'utf8')
+      execFileSync('git', ['init', '--initial-branch=main'], { cwd: root, stdio: 'ignore' })
+      execFileSync('git', ['add', '.'], { cwd: root, stdio: 'ignore' })
+      execFileSync(
+        'git',
+        [
+          '-c',
+          'user.name=Acceptance Test',
+          '-c',
+          'user.email=acceptance@example.invalid',
+          'commit',
+          '-m',
+          'release: v11.1.0-rc.9',
+          '-m',
+          'Hindsight-Interim-Release: owner-requested',
+        ],
+        { cwd: root, stdio: 'ignore' },
+      )
+    }
+    const activeBlockedArchiveFailed = workspace()
+    writeReport(activeBlockedArchiveFailed, blockedReport())
+    writeReport(activeBlockedArchiveFailed, { ...passReport(), result: 'failed' }, true)
+    commitRepo(activeBlockedArchiveFailed)
+    expect(verifyHindsightAcceptance(activeBlockedArchiveFailed)).toMatchObject({ ok: false })
+
+    const activeFailedArchiveBlocked = workspace()
+    writeReport(activeFailedArchiveBlocked, { ...passReport(), result: 'failed' })
+    writeReport(activeFailedArchiveBlocked, blockedReport(), true)
+    commitRepo(activeFailedArchiveBlocked)
+    expect(verifyHindsightAcceptance(activeFailedArchiveBlocked)).toMatchObject({ ok: false })
+
+    const activeBlockedArchiveMalformed = workspace()
+    writeReport(activeBlockedArchiveMalformed, blockedReport())
+    writeReport(activeBlockedArchiveMalformed, '{broken', true)
+    commitRepo(activeBlockedArchiveMalformed)
+    expect(verifyHindsightAcceptance(activeBlockedArchiveMalformed)).toMatchObject({ ok: false })
+
+    const bothValidBlocked = workspace()
+    writeReport(bothValidBlocked, blockedReport())
+    writeReport(bothValidBlocked, blockedReport(), true)
+    commitRepo(bothValidBlocked)
+    expect(verifyHindsightAcceptance(bothValidBlocked)).toMatchObject({ ok: true, interim: true })
   })
   it('wires the gate before publication and before market generation', () => {
     const workflow = parse(

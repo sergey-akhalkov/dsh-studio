@@ -113,19 +113,66 @@ export function isOwnerRequestedInterimRc(root = rootDir): boolean {
   }
 }
 
-function isBlockedReport(path: string): boolean {
+function blockedReportProblem(path: string): string | undefined {
+  let parsed: unknown
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>
-    if (parsed.result !== 'blocked') return false
-    const summary = parsed.summary
-    if (typeof summary === 'object' && summary !== null && !Array.isArray(summary)) {
-      const failed = (summary as Record<string, unknown>).failed
-      if (typeof failed === 'number' && failed !== 0) return false
-    }
-    return true
+    parsed = JSON.parse(readFileSync(path, 'utf8')) as unknown
   } catch {
-    return false
+    return 'blocked report is not valid JSON'
   }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return 'blocked report must be an object'
+  }
+  const report = parsed as Record<string, unknown>
+  if (report.kind !== 'hindsight-windows-acceptance') return 'blocked report has the wrong kind'
+  if (report.result !== 'blocked') return 'acceptance result is not blocked'
+  if (!Array.isArray(report.checks) || report.checks.length === 0) {
+    return 'blocked report has no checks'
+  }
+  let passed = 0
+  let blocked = 0
+  for (const raw of report.checks) {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      return 'blocked report contains an invalid check'
+    }
+    const check = raw as Record<string, unknown>
+    if (typeof check.id !== 'string' || check.id === '') {
+      return 'blocked report contains a check without an id'
+    }
+    if (typeof check.required !== 'boolean') {
+      return `blocked report check ${check.id} has no required flag`
+    }
+    if (check.status === 'passed') {
+      passed += 1
+      const problem = hindsightCheckEvidenceProblem(check)
+      if (problem !== undefined) return problem
+    } else if (check.status === 'blocked') {
+      blocked += 1
+    } else {
+      return `blocked report check ${check.id} is ${String(check.status ?? 'missing')}, not passed or blocked`
+    }
+  }
+  if (blocked === 0) return 'blocked report has no blocked checks'
+  const summary = report.summary
+  if (typeof summary !== 'object' || summary === null || Array.isArray(summary)) {
+    return 'blocked report has no summary'
+  }
+  const counts = summary as Record<string, unknown>
+  for (const key of ['passed', 'failed', 'blocked', 'total'] as const) {
+    const value = counts[key]
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+      return `blocked report summary ${key} is invalid`
+    }
+  }
+  if (counts.failed !== 0) return 'blocked report summary has failed checks'
+  if (
+    counts.passed !== passed ||
+    counts.blocked !== blocked ||
+    counts.total !== report.checks.length
+  ) {
+    return 'blocked report summary does not match checks'
+  }
+  return undefined
 }
 
 /**
@@ -149,31 +196,35 @@ export function verifyHindsightAcceptance(root = rootDir): HindsightAcceptanceGa
     }
     return { ok: true, reports }
   }
+  const interimReasons: string[] = []
+  const problems: string[] = []
+  const interimRc = channel === 'rc' && isOwnerRequestedInterimRc(root)
   for (const path of reports) {
     const problem = validateReport(path)
-    if (problem !== undefined) {
-      if (channel === 'alpha') {
-        return {
-          ok: true,
-          reports,
-          interim: true,
-          reason: `${path}: ${problem}; alpha test release`,
-        }
-      }
-      if (channel === 'rc' && isOwnerRequestedInterimRc(root) && isBlockedReport(path)) {
-        return {
-          ok: true,
-          reports,
-          interim: true,
-          reason: `${path}: ${problem}; owner-requested interim test RC`,
-        }
-      }
-      return { ok: false, reports, reason: `${path}: ${problem}` }
+    if (problem === undefined) continue
+    if (channel === 'alpha') {
+      interimReasons.push(`${path}: ${problem}; alpha test release`)
+      continue
     }
+    if (interimRc) {
+      const blockedProblem = blockedReportProblem(path)
+      if (blockedProblem === undefined) {
+        interimReasons.push(`${path}: ${problem}; owner-requested interim test RC`)
+      } else {
+        problems.push(
+          `${path}: ${problem} (interim RC requires a structurally valid blocked report: ${blockedProblem})`,
+        )
+      }
+      continue
+    }
+    problems.push(`${path}: ${problem}`)
+  }
+  if (problems.length > 0) return { ok: false, reports, reason: problems.join('; ') }
+  if (interimReasons.length > 0) {
+    return { ok: true, reports, interim: true, reason: interimReasons.join('; ') }
   }
   return { ok: true, reports }
 }
-
 function main(): number {
   const result = verifyHindsightAcceptance()
   if (!result.ok) {
