@@ -336,6 +336,8 @@ async function attachRealPlugins(
       },
     })
   }
+  const workspacePath = join(options.root, 'workspace')
+  mkdirSync(workspacePath, { recursive: true })
   const sessionToolsDir = join(options.root, `session-tools-${options.nodeId}`)
   const remoteStateDir = join(options.root, `remote-${options.nodeId}`)
   const sessionFiber = await base.ctx.plugin(SessionToolsPlugin, {
@@ -356,7 +358,7 @@ async function attachRealPlugins(
     instanceId: options.instanceId,
     voters: ['n1'],
     workers: ['n2'],
-    workspaces: [{ id: 'ws1', title: 'Work', path: '/work' }],
+    workspaces: [{ id: 'ws1', title: 'Work', path: workspacePath }],
     network: {
       host: '127.0.0.1',
       port: options.port,
@@ -876,6 +878,8 @@ async function startRealBasePair() {
   })
   const workerDir = join(root, 'worker-n2')
   mkdirSync(workerDir, { recursive: true })
+  const workspacePath = join(root, 'workspace')
+  mkdirSync(workspacePath, { recursive: true })
   const runtime1 = runtimeFor(ctx1, serviceView(ctx1), {
     root,
     nodeId: 'n1',
@@ -916,8 +920,8 @@ async function startRealBasePair() {
         sessions: ctx2.get('sessions') as never,
         ...(sessionQuery === undefined ? {} : { sessionQuery: sessionQuery as never }),
         workspaceRegistry: ctx2.get('workspaceRegistry') as never,
-        workspaces: [{ id: 'ws1', title: 'Work', path: '/work' }],
-        allowedWorkspaceRoots: ['/work'],
+        workspaces: [{ id: 'ws1', title: 'Work', path: workspacePath }],
+        allowedWorkspaceRoots: [workspacePath],
         capacity: { maxConcurrentRuns: 2 },
       })
       return new WorkerSupervisor({
@@ -934,8 +938,8 @@ async function startRealBasePair() {
           nodeId: context.nodeId,
           statePath: join(workerDir, 'interactions.json'),
         }),
-        workspaces: [{ id: 'ws1', title: 'Work', path: '/work' }],
-        allowedWorkspaceRoots: ['/work'],
+        workspaces: [{ id: 'ws1', title: 'Work', path: workspacePath }],
+        allowedWorkspaceRoots: [workspacePath],
         maxConcurrentRuns: 2,
         defaultTimeBudgetMs: 60_000,
         defaultCostBudget: 100_000,
